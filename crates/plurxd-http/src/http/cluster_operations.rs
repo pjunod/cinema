@@ -43,6 +43,8 @@ use crate::serving_fence::{
 };
 use crate::state::AppState;
 
+pub mod replacement;
+
 pub(crate) const INTERNAL_PATH: &str = "/api/v1/internal/cluster/operations-status";
 const AGGREGATE_TIMEOUT: Duration = plurx_core::cluster::timing::operations::AGGREGATE_TIMEOUT;
 const PEER_STATUS_TIMEOUT: Duration = plurx_core::cluster::timing::operations::PEER_STATUS_TIMEOUT;
@@ -341,28 +343,28 @@ pub(crate) async fn collect_aggregate(
     )
     .await?;
     let local =
-        crate::media_pool::local_snapshot(&crate::media_pool::MediaPoolDeps::from(state)).await;
+        crate::media_pool::local_placement_refusal(&crate::media_pool::MediaPoolDeps::from(state));
     let peers = state.media_pool.placement_owner_reasons().await;
-    annotate_placement(&mut aggregate, &state.node_id, &local, &peers);
+    annotate_placement(&mut aggregate, &state.node_id, local, &peers);
     Ok(aggregate)
 }
 
 /// Placement eligibility per node, from the ingress's own cache: the local
-/// node from its live snapshot, a peer from its cached advertisement. A peer
+/// node from its live, Store-free refusal, a peer from its cached advertisement. A peer
 /// with no cached snapshot is ineligible, and the reason says whether its
 /// self-reported media protocol differs from ours — the cache only ever
 /// holds exact-protocol snapshots, so a skewed peer is simply absent there.
 fn annotate_placement(
     aggregate: &mut ClusterOperationsAggregate,
     local_node_id: &str,
-    local: &crate::media_pool::MediaNodeSnapshot,
+    local: Option<&'static str>,
     peers: &BTreeMap<String, Option<&'static str>>,
 ) {
     let local_protocol = crate::media_pool::PROTOCOL_VERSION;
     for node in &mut aggregate.nodes {
         let node_id = node.membership.node_id.as_str();
         let reason = if node_id == local_node_id {
-            crate::media_pool::placement_refusal(local).map(str::to_owned)
+            local.map(str::to_owned)
         } else {
             match peers.get(node_id) {
                 Some(reason) => reason.map(str::to_owned),
@@ -1094,6 +1096,43 @@ where
     Ok(response)
 }
 
+/// Close the attempts that name this node and have no owner, before the outage
+/// inventory counts them: no owner will ever close them. What stays unproven or
+/// does not finish in time is still counted, and preparing again resumes.
+/// Callers have already drained new admissions.
+pub(crate) async fn close_ownerless_adaptive_attempts(state: &AppState) {
+    #[cfg(target_os = "linux")]
+    if let Some(runtime) = state.resource_runtime.as_deref() {
+        use crate::transcode::adaptive_attempts::{AttemptWorker, OwnerlessRows};
+        let worker = AttemptWorker {
+            node_id: &state.node_id,
+            runtime,
+        };
+        match tokio::time::timeout(
+            ADAPTIVE_OUTAGE_INVENTORY_TIMEOUT,
+            state
+                .transcode
+                .close_ownerless_rows(worker, OwnerlessRows::All),
+        )
+        .await
+        {
+            Ok(Ok(sweep)) if sweep.closed == 0 => {}
+            Ok(Ok(sweep)) => {
+                tracing::info!(
+                    closed = sweep.closed,
+                    "closed adaptive attempts that had no owner"
+                );
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "an ownerless adaptive attempt stays held");
+            }
+            Err(_) => tracing::warn!("closing ownerless adaptive attempts timed out"),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = state;
+}
+
 /// Require a fresh first-page zero under this caller's original outage owner.
 /// Store authority is checked separately from the Store-free admission mutex;
 /// neither an earlier empty page nor a local registry proves durable closure.
@@ -1124,6 +1163,7 @@ pub(crate) async fn require_adaptive_outage_zero(
     if !state.cluster.operations().outage_is_current(token).await {
         return Err(expired());
     }
+    close_ownerless_adaptive_attempts(state).await;
     let page = tokio::time::timeout(
         ADAPTIVE_OUTAGE_INVENTORY_TIMEOUT,
         state.store.unclosed_adaptive_attempts_under_outage(
@@ -1280,40 +1320,46 @@ pub(crate) async fn cancel_restart(
     }
     let operations = state.cluster.operations();
     run_serialized_planned_outage_task(&operations, async move {
-        // This attempt has its own latch. Exact preparation guards use their
-        // own generations, so overlapping cleanup cannot overwrite or erase
-        // either owner.
-        let cancellation = state.cluster.operations().retain_restart_cancel();
-        if let Err(error) = release_current_restart_with_retry(
-            &state.cluster.operations(),
-            &node_id,
-            &state.shutdown,
-        )
-        .await
-        {
-            if !state.shutdown.is_cancelled() {
-                state
-                    .cluster
-                    .operations()
-                    .resolve_outage_release(cancellation);
-            }
-            return Err(error);
-        }
-        let active_sessions = local_owned_media_sessions(&state).await;
-        state
-            .cluster
-            .operations()
-            .cancel_restart_fence(cancellation, active_sessions)
-            .await;
-        let (active_sessions, owned_work, drain) = local_media_drain_snapshot(&state).await;
-        Ok(Json(restart_preparation_response(
-            &state.node_id,
-            active_sessions,
-            owned_work,
-            drain,
-        )))
+        cancel_restart_owned(&state, &node_id).await.map(Json)
     })
     .await
+}
+
+/// Release this node's restart claim and reopen admissions. The caller holds
+/// the planned-outage operation gate.
+async fn cancel_restart_owned(
+    state: &AppState,
+    node_id: &str,
+) -> Result<RestartPreparationResponse, ApiError> {
+    // This attempt has its own latch. Exact preparation guards use their
+    // own generations, so overlapping cleanup cannot overwrite or erase
+    // either owner.
+    let cancellation = state.cluster.operations().retain_restart_cancel();
+    if let Err(error) =
+        release_current_restart_with_retry(&state.cluster.operations(), node_id, &state.shutdown)
+            .await
+    {
+        if !state.shutdown.is_cancelled() {
+            state
+                .cluster
+                .operations()
+                .resolve_outage_release(cancellation);
+        }
+        return Err(error);
+    }
+    let active_sessions = local_owned_media_sessions(state).await;
+    state
+        .cluster
+        .operations()
+        .cancel_restart_fence(cancellation, active_sessions)
+        .await;
+    let (active_sessions, owned_work, drain) = local_media_drain_snapshot(state).await;
+    Ok(restart_preparation_response(
+        &state.node_id,
+        active_sessions,
+        owned_work,
+        drain,
+    ))
 }
 
 fn restart_preparation_response(
@@ -1397,9 +1443,11 @@ async fn local_snapshot(state: &AppState) -> ClusterNodeOperationsStatus {
         media: media_drain_status(active_sessions, owned_work, drain),
         workers: state.peer_status_cache.cached_local_workers().map(Box::new),
         admission: crate::cluster_feature_facts::local_admission(state),
-        refusing_features: crate::cluster_features::refusing_features(
-            &crate::cluster_feature_facts::local_features(state).await,
-        ),
+        // From the sampled toggles: reading them here would make this
+        // Store-free answer wait for a quorum.
+        refusing_features: crate::cluster_feature_facts::cached_local_features(state)
+            .map(|local| crate::cluster_features::refusing_features(&local))
+            .unwrap_or_default(),
     }
 }
 
@@ -1720,6 +1768,10 @@ impl MembershipStatusCache {
 pub(crate) struct PeerStatusCache {
     inner: std::sync::Arc<tokio::sync::Mutex<Option<CachedPeerStatuses>>>,
     local_workers: std::sync::Arc<std::sync::RwLock<Option<CachedLocalWorkers>>>,
+    /// This node's last sampled feature toggles; no expiry, see
+    /// `cluster_feature_facts::background_loop`.
+    feature_toggles:
+        std::sync::Arc<std::sync::RwLock<Option<crate::cluster_features::LocalFeatureInputs>>>,
 }
 
 #[derive(Clone)]
@@ -1750,6 +1802,23 @@ impl From<BTreeMap<String, PeerStatusOutcome>> for PeerStatusCacheRead {
 }
 
 impl PeerStatusCache {
+    pub(crate) fn feature_toggles(&self) -> Option<crate::cluster_features::LocalFeatureInputs> {
+        self.feature_toggles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn store_feature_toggles(
+        &self,
+        toggles: crate::cluster_features::LocalFeatureInputs,
+    ) {
+        *self
+            .feature_toggles
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(toggles);
+    }
+
     fn cached_local_workers(&self) -> Option<super::internal_activity::ActivityWorkers> {
         self.local_workers
             .read()
@@ -3027,4 +3096,4 @@ fn local_hostname() -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

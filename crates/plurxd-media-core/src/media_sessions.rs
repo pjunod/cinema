@@ -1215,8 +1215,8 @@ where
 }
 
 mod control_authority;
-pub use control_authority::classify_control_owner;
 pub(crate) use control_authority::verify_control_authority;
+pub use control_authority::{authorize_control_exchange, classify_control_owner};
 
 /// The one way production code reads a session-keyed route through the
 /// node's applied view (E1c, §4.4), counted by the site that asked and by
@@ -1777,7 +1777,9 @@ pub struct CandidateCatalogContext {
 
 impl CandidateCatalogContext {
     /// Recover the exact discovery scope without treating a transformed
-    /// transport or decoder-only snapshot as the original client claim.
+    /// transport or decoder-only snapshot as the original client claim. The
+    /// query keeps a muxed source copy its request offered: an issued split
+    /// or an encode then drops that authority from the request alone.
     pub fn validated_catalog_query(
         &self,
         request: &SessionRequest,
@@ -1810,7 +1812,8 @@ impl CandidateCatalogContext {
             && query.audio_offset_ms == request.audio_offset_ms
             && query.subtitle_burn == request.subtitle_burn
             && query.presentation == request.presentation
-            && query.audio_claim == request.audio_claim
+            && (query.audio_claim == request.audio_claim
+                || query.offered_muxed_copy_beyond(request))
             && serde_json::to_value(&query.caps).ok()? == serde_json::to_value(&self.caps).ok()?)
         .then_some(query)
     }
@@ -4260,7 +4263,8 @@ impl MediaSessionCoordinator {
     /// fenced. Before commit the live preparation ledger is the authority;
     /// after commit the prepared-response marker plus the playback pointer is.
     /// Status uses the same exact preparation authority as media so a client
-    /// can inspect the successor it is already decoding. Mutating control,
+    /// can inspect the successor it is already decoding. Control follows the
+    /// commit too, and only the commit ([`authorize_control_exchange`]).
     /// Delete and passive presence retain `route_resolution_before` until
     /// predecessor projection finishes.
     pub async fn media_route_resolution_before(
@@ -4453,20 +4457,15 @@ impl MediaSessionCoordinator {
         let staged_authorized = staged.as_ref().is_some_and(|staged| {
             staged.staged_incarnation_id == route.incarnation_id && staged.deadline_ms > now_ms
         });
-        let committed_authorized = if !staged_authorized && prepared_successor_route(route) {
-            let current = tokio::time::timeout_at(
+        let committed_authorized = !staged_authorized
+            && tokio::time::timeout_at(
                 tokio::time::Instant::from_std(request_deadline),
-                self.store
-                    .media_session_route_for_playback(&route.principal, &route.playback_id),
+                control_authority::committed_prepared_successor(self.store.as_ref(), route),
             )
             .await
             .map_err(|_| {
                 StoreError::Database("prepared media authorization timed out".to_owned())
             })??;
-            current.is_some_and(|current| same_media_route(&current, route))
-        } else {
-            false
-        };
         Ok(classify_prepared_media_route(
             resolution,
             staged_authorized || committed_authorized,
@@ -5244,9 +5243,11 @@ impl MediaSessionCoordinator {
     }
 
     /// Shared receiver bytes retain the existing authenticated streaming driver.
+    /// `incarnation` is the assignment that registers the connection.
     pub async fn receiver_forward_stream(
         &self,
         owner_node_id: &str,
+        incarnation: uuid::Uuid,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::Response, PeerTransportError> {
@@ -5255,6 +5256,7 @@ impl MediaSessionCoordinator {
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
         self.transport
+            .for_custody(incarnation)
             .request_stream(
                 owner_node_id,
                 &base,
@@ -5268,9 +5270,11 @@ impl MediaSessionCoordinator {
     }
 
     /// Only the named receiver control/custody operations use signed replies.
+    /// `custody` names the assignment when the owner registers the connection.
     pub async fn receiver_forward_bounded(
         &self,
         owner_node_id: &str,
+        custody: Option<uuid::Uuid>,
         path: &'static str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
@@ -5286,7 +5290,7 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse);
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
-        self.transport
+        self.transport_for(custody)
             .request(
                 owner_node_id,
                 &base,
@@ -5301,9 +5305,11 @@ impl MediaSessionCoordinator {
     }
 
     /// Source body relay: keep byte backpressure and accepted-writer custody.
+    /// `incarnation` is the assignment that registers the connection.
     pub async fn source_forward_stream(
         &self,
         owner_node_id: &str,
+        incarnation: uuid::Uuid,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::Response, PeerTransportError> {
@@ -5312,6 +5318,7 @@ impl MediaSessionCoordinator {
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
         self.transport
+            .for_custody(incarnation)
             .request_stream(
                 owner_node_id,
                 &base,
@@ -5325,9 +5332,11 @@ impl MediaSessionCoordinator {
     }
 
     /// Bounded Source control and custody answers authenticate status/body too.
+    /// `custody` names the assignment when the owner registers the connection.
     pub async fn source_forward_bounded(
         &self,
         owner_node_id: &str,
+        custody: Option<uuid::Uuid>,
         path: &'static str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
@@ -5362,7 +5371,7 @@ impl MediaSessionCoordinator {
                 )
                 .await;
         }
-        self.transport
+        self.transport_for(custody)
             .request(
                 owner_node_id,
                 &base,
@@ -5374,6 +5383,13 @@ impl MediaSessionCoordinator {
                 auth,
             )
             .await
+    }
+
+    fn transport_for(&self, custody: Option<uuid::Uuid>) -> PeerTransport {
+        custody.map_or_else(
+            || self.transport.clone(),
+            |incarnation| self.transport.for_custody(incarnation),
+        )
     }
 
     pub async fn start_remote(
@@ -8153,13 +8169,20 @@ pub async fn lease_loop(state: MediaSessionDeps, cluster: crate::cluster::Cluste
 /// three-second owner heartbeat. Session leases self-fence at their exact
 /// expiry, so cleanup can run coarsely without weakening correctness; the
 /// replicated backend also preflights and avoids an idle Raft proposal.
-pub async fn maintenance_loop(store: Arc<dyn Store>) {
+///
+/// `passed` changes after each pass that succeeded.
+pub async fn maintenance_loop(store: Arc<dyn Store>, passed: tokio::sync::watch::Sender<()>) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        if let Err(error) = store.maintain_media_sessions(unix_ms()).await {
-            tracing::debug!(%error, "media-session lifecycle maintenance unavailable");
+        match store.maintain_media_sessions(unix_ms()).await {
+            Ok(()) => {
+                passed.send_replace(());
+            }
+            Err(error) => {
+                tracing::debug!(%error, "media-session lifecycle maintenance unavailable");
+            }
         }
     }
 }
@@ -8383,6 +8406,20 @@ impl TakeoverGate {
         }
         false
     }
+
+    /// [`Self::wait_for_tick`], or `None` as soon as the process shuts down.
+    pub(crate) async fn wait_for_tick_unless<S: TakeoverSwitches + ?Sized>(
+        &mut self,
+        shutdown: &tokio_util::sync::CancellationToken,
+        interval: &mut tokio::time::Interval,
+        store: &S,
+    ) -> Option<bool> {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => None,
+            enabled = self.wait_for_tick(interval, store) => Some(enabled),
+        }
+    }
 }
 
 /// One clock-admitted inventory page. `cursor` follows the WHOLE page, so a
@@ -8463,6 +8500,7 @@ pub async fn takeover_loop(
     cluster: crate::cluster::Cluster,
     settings_changes: SettingsChangeSource,
     select_node: Box<TakeoverPlacement>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) {
     let mut interval = tokio::time::interval(TAKEOVER_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -8471,11 +8509,13 @@ pub async fn takeover_loop(
     // cannot pin this bounded scanner to the oldest page in the meantime.
     let mut scan_cursor: Option<MediaSessionTakeoverCursor> = None;
     let mut gate = TakeoverGate::new(settings_changes);
-    loop {
-        if !gate
-            .wait_for_tick(&mut interval, state.store.as_ref())
-            .await
-        {
+    // A stopping node takes nothing over: a session adopted now would only be
+    // ended again by the drain. An attempt already past its checks finishes.
+    while let Some(enabled) = gate
+        .wait_for_tick_unless(&shutdown, &mut interval, state.store.as_ref())
+        .await
+    {
+        if !enabled {
             scan_cursor = None;
             continue;
         }
@@ -8525,7 +8565,11 @@ pub async fn takeover_loop(
                     let state = &state;
                     let select_node = select_node.as_ref();
                     let clock = &clock;
+                    let shutdown = &shutdown;
                     async move {
+                        if shutdown.is_cancelled() {
+                            return;
+                        }
                         if let Err(error) = attempt_takeover(state, clock, select_node, route).await
                         {
                             tracing::debug!(%error, "media-session takeover candidate refused");

@@ -212,7 +212,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
             self.assertEqual(command[-5:], [selector, "--", "--exact", "--ignored", "--test-threads=1"])
 
     def test_runtime_sweeps_do_not_trigger_on_prs_or_main_pushes(self) -> None:
-        for name in ("ci", "effort-ci", "lint", "cluster-store-backstop",
+        for name in ("ci", "effort-ci", "lint",
                      "release-readiness", "validation-nightly"):
             workflow = self.read(f".forgejo/workflows/{name}.yml")
             triggers = workflow.split("on:\n", 1)[1].split("\njobs:", 1)[0]
@@ -516,13 +516,16 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("val videoDecoderEvidence = VideoDecoderEvidence()", pipeline)
         self.assertIn("videoDecoderEvidence = videoDecoderEvidence,", pipeline)
         self.assertIn(
-            "return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence)",
+            "return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence, tunnelingRefusals)",
             pipeline,
         )
         self.assertIn(
-            "PreparedFrameRenderersFactory(context, continuousOutput, videoDecoderEvidence)",
+            "PreparedFrameRenderersFactory(context, continuousOutput, videoDecoderEvidence,",
             android_builder,
         )
+        # The selection must know a refused tunnelled output before it opens.
+        self.assertIn("refusesTunneling =", android_builder)
+        self.assertIn("tunnelingRefusals = tunnelingRefusals,", pipeline)
         self.assertIn("autoTransfers.complete(loadEventInfo, mediaLoadData)", pipeline)
         self.assertIn("mediaLoadData.dataType == C.DATA_TYPE_MEDIA", pipeline)
         self.assertIn("autoTransfers.discard(loadEventInfo.uri.toString())", pipeline)
@@ -543,7 +546,9 @@ class EvidenceWorkflowCase(unittest.TestCase):
         hidden = apple_policy.split("case .hidden:", 1)[1].split("case .transport:", 1)[0]
         self.assertIn("case .left, .right, .up, .down, .select, .tapSurface: .reveal", hidden)
         self.assertNotIn("controller.skip", hidden)
-        self.assertIn("skipped Apple HEVC tier normalization", hls)
+        # High-tier titles keep their own init and a real master.
+        self.assertNotIn("tier normalization", hls)
+        self.assertNotIn("should_serve_high_tier_media_playlist", hls)
 
     def test_prepared_switches_preserve_authority_and_real_frame_evidence(self) -> None:
         apple = self.read("clients/apple/Sources/PlayerController.swift")

@@ -1,6 +1,6 @@
 # Sharing host setup — configure the private connection when sharing is enabled
 
-**Status:** native source implemented; broader qualification open · **Updated:** 2026-12-18
+**Status:** native source implemented; broader qualification open · **Updated:** 2026-12-24
 
 Companion to [the sharing implementation](SHARED-LIBRARIES-IMPLEMENTATION.md)
 (peer authority and transport) and [operations](../OPERATIONS.md#sharing-cinema-addresses--set-up-before-creating-invitations)
@@ -127,13 +127,16 @@ email. Device sharing permits network access according to the tailnet policy;
 library authority still requires the existing explicit pairing approval and
 viewer assignments. Restrict the serving device's network policy accordingly.
 
-A recipient pastes that one invitation into Cinema. Import presents Tailscale's
-consent page inside the workflow, using the account of the **importing Cinema
+A recipient pastes that one invitation into Cinema. Choosing Import is the
+recipient's consent: Cinema accepts the device shares with the saved API key
+when that key's user owns the importing server's own Tailscale device
+([own node](SHARING-OWN-NODE.md), `accept`). Otherwise it says why and presents
+Tailscale's consent page, using the account of the **importing Cinema
 server**, which can differ from the account on a phone. A bounded read-only
 probe observes pinned reachability; success automatically continues import once.
 Browser return alone grants nothing. Route/account/draft changes retire the
 attempt; an uncertain import POST is never automatically replayed. Tailscale
-installation/sign-in and the recipient's account consent remain necessary.
+installation and sign-in remain necessary.
 Personal device shares cannot be consumed by externally tagged recipient nodes;
 Cinema does not silently change either tailnet's policy or device ownership.
 
@@ -151,6 +154,43 @@ restart. If a provider creation times out without returning its ID, Cinema
 retains an unconfirmed-outcome observation and never guesses ownership or
 replays that provider mutation. Its unused provider URL was never published;
 review such observations in Private network rather than claiming cleanup proof.
+
+An invitation carries every published serving node, up to four, so its size
+grows with the cluster. Its QR code carries the packed form below. For the v1
+text, one QR code holds 2331 bytes at medium error correction and 2953 at low;
+web, iOS and Android use low correction only for an invitation that does not
+fit at medium. Without a packed form, an invitation over 2953 bytes is offered
+as text only.
+
+### Compact QR payload — what an invitation's QR code carries
+
+The v1 text wraps base64 in base64 and spells every address, pin and consent
+link out: 2,777 bytes for a real four-node invitation, so its QR code is 181
+modules wide with its border. The values themselves are about 500 bytes.
+
+**Packed form (`CINEMA2:`), drawn since 2026-12-26.** Creating an invitation
+also returns `invitation_qr`: those values as bytes, in base32, which a QR code
+stores in its compact character mode. A four-node code is 101 modules wide at
+medium correction. `crates/plurx-core/src/sharing_invitation_pack.rs` is the
+only writer and documents the layout.
+
+- **Exact or absent.** The server unpacks what it packed and sends
+  `invitation_qr` only if that restores the same invitation. A client draws it
+  only if its own scanner reads it. Otherwise the v1 text is drawn as before.
+- **Requests stay v1.** Web, iOS and Android expand a scan to the
+  `cinema-connect-v1` text before anything else sees it, so a newer app still
+  works with an older server. Copied and pasted text is always v1.
+- **Icon.** The Cinema icon covers a square a fifth of the code wide, which
+  medium correction restores. Only packed codes carry it.
+- **Older recipients.** A Cinema from before this form refuses the small code.
+  **Show the larger code** under it draws the v1 text instead.
+
+The rows in `invitation_qr.packed` of `tests/sharing/protocol-cases.json` tie
+the Rust writer to all three scanners.
+
+**`cinema-connect-qr1:`** is an earlier, read-only form: the two JSON documents
+without base64. Scanners still accept it, but nothing draws it, because a
+four-node code would still take about 1,700 bytes.
 
 The legacy `cinema-share-v1` format remains readable. Callers explicitly using
 `include_network: false` retain the already-connected private-network path.

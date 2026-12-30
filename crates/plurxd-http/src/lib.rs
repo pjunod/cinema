@@ -79,6 +79,7 @@ pub(crate) use plurxd_media_core::hdr10plus_generation;
 pub(crate) use plurxd_media_core::hevc_census;
 pub mod http;
 mod https;
+pub use https::managed_certificate_pem;
 pub(crate) use plurxd_base::job_lease;
 mod job_manager;
 pub(crate) use plurxd_app::library_search;
@@ -133,6 +134,7 @@ pub(crate) use plurxd_media_core::producer_spawn;
 pub(crate) use plurxd_media_core::progressive;
 pub(crate) use plurxd_media_core::renditiondir;
 pub(crate) use plurxd_media_core::scratch_put;
+pub(crate) use plurxd_media_core::scrub_previews;
 pub(crate) use plurxd_media_core::shared_cache;
 pub(crate) use plurxd_playback::playback_control;
 pub(crate) use plurxd_telemetry::playstart;
@@ -150,17 +152,20 @@ pub(crate) mod sharing_connection_custody {
 }
 pub(crate) use sharing_connection_custody::SharingConnectionCancellation;
 mod sharing_diagnosis;
+mod sharing_first_viewer;
 mod sharing_handoff;
 mod sharing_host;
 mod sharing_network;
 mod sharing_node;
 #[cfg(test)]
 mod sharing_protocol_fixture;
+mod sharing_route;
 pub(crate) use plurxd_media_core::source_custody;
 pub(crate) use plurxd_media_core::source_input;
 pub(crate) use plurxd_media_core::source_probe;
 mod state;
 pub(crate) use plurxd_base::store_result;
+pub(crate) use plurxd_media_core::still_picture;
 pub(crate) use plurxd_media_core::storeprobe;
 mod subtitle_downloads;
 pub(crate) use plurxd_media::subtitle_names;
@@ -608,16 +613,18 @@ async fn bind_listener(bind: SocketAddr) -> anyhow::Result<tokio::net::TcpListen
 /// not take down the HTTP server.
 fn start_discovery<S: discovery::StandingSource>(
     config: &Config,
-    instance_id: &str,
-    node_id: Option<&str>,
+    identity: discovery::Identity,
+    present_nodes: bool,
     advertiser: MdnsAdvertiser,
     standing: S,
 ) -> Option<discovery::Owner> {
     let lan = !config.server.bind.ip().is_loopback();
     let gdm = gdm_responder_port(lan, config.server.bind).map(|port| discovery::Gdm {
-        instance_id: instance_id.to_owned(),
-        node_id: node_id.map(str::to_owned),
-        name: config.server.name.clone(),
+        identity: identity.clone(),
+        advertised: discovery::Advertised {
+            name: config.server.name.clone(),
+            present_nodes,
+        },
         http_port: config.server.bind.port(),
         port,
     });
@@ -625,8 +632,13 @@ fn start_discovery<S: discovery::StandingSource>(
         return None;
     }
     let config = config.clone();
-    let instance_id = instance_id.to_owned();
-    let node_id = node_id.map(str::to_owned);
+    // Bonjour publishes one record per node, whatever Plex clients are shown.
+    let discovery::Identity {
+        instance_id,
+        node_id,
+        ..
+    } = identity;
+    let node_id = (!config.cluster.advertise_host.trim().is_empty()).then_some(node_id);
     Some(discovery::Owner::start(
         standing,
         move || start_bonjour(&config, &instance_id, node_id.as_deref(), advertiser, lan),
@@ -798,6 +810,13 @@ fn spawn_background_loops(
         std::sync::Arc::clone(&state.transcode)
             .serving_fence_loop(state.cluster.subscribe_authority()),
     );
+    let maintenance_passed = tokio::sync::watch::Sender::new(());
+    #[cfg(target_os = "linux")]
+    tokio::spawn(close_previous_adaptive_attempts(
+        state.clone(),
+        maintenance_passed.subscribe(),
+        background_shutdown.clone(),
+    ));
     state.cluster.start_heartbeat_with_relay();
     tokio::spawn(std::sync::Arc::clone(&state.media_pool).poll_loop());
     tokio::spawn(
@@ -831,16 +850,23 @@ fn spawn_background_loops(
         state.cluster.clone(),
         state.settings_changes.clone(),
         media_session_takeover_placement(state),
+        // Not the background token: that one ends after the drain.
+        state.shutdown.clone(),
     ));
-    tokio::spawn(crate::media_sessions::maintenance_loop(Arc::clone(
-        &state.store,
-    )));
+    tokio::spawn(crate::media_sessions::maintenance_loop(
+        Arc::clone(&state.store),
+        maintenance_passed,
+    ));
     tokio::spawn(crate::artifact_integrity::run(
         state.clone(),
         background_shutdown.clone(),
     ));
     tokio::spawn(crate::source_probe::run(
         state.probe_deps(),
+        background_shutdown.clone(),
+    ));
+    tokio::spawn(crate::scrub_previews::sweep::run(
+        crate::http::scrub_previews::sweep_deps(state),
         background_shutdown.clone(),
     ));
     tokio::spawn(crate::library_search::semantic::worker(
@@ -932,22 +958,9 @@ fn spawn_background_loops(
     tokio::spawn(crate::live_tv::dvr::dvr_library_loop(
         std::sync::Arc::clone(&state.store),
         state.applied.clone(),
-        state.node_id.clone(),
-        move |library_id, path| {
+        move |library_id, path, interval| {
             let jobs = std::sync::Arc::clone(&dvr_scan_jobs);
-            async move {
-                jobs.request_scan(crate::job_manager::ScanRequest {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    library_id,
-                    path,
-                    ids: None,
-                    book: None,
-                    correlation_id: None,
-                    source: Some("dvr".to_owned()),
-                })
-                .await
-                .map(|_| ())
-            }
+            async move { jobs.offer_recording(library_id, path, interval).await }
         },
         background_shutdown.clone(),
     ));
@@ -1902,23 +1915,11 @@ fn truncate_to_bytes(value: &str, budget: usize) -> String {
 /// LAN (docs/CLIENTS.md §3). Multicast is TTL-scoped to the local network, so
 /// this never answers WAN queries (avoids GDM/SSDP reflection abuse).
 async fn gdm_responder<S: discovery::StandingSource>(
-    instance_id: String,
-    node_id: Option<String>,
-    name: String,
-    http_port: u16,
-    gdm_port: u16,
+    gdm: discovery::Gdm,
     standing: S,
 ) -> anyhow::Result<()> {
-    let socket = gdm_socket(gdm_port).await?;
-    gdm_serve(
-        &socket,
-        &instance_id,
-        node_id.as_deref(),
-        &name,
-        http_port,
-        &standing,
-    )
-    .await
+    let socket = gdm_socket(gdm.port).await?;
+    discovery::gdm_run(&socket, gdm, &standing).await
 }
 
 /// Bind the GDM port and join the group Plex clients search on.
@@ -1929,9 +1930,6 @@ async fn gdm_responder<S: discovery::StandingSource>(
 async fn gdm_socket(gdm_port: u16) -> anyhow::Result<tokio::net::UdpSocket> {
     use std::net::Ipv4Addr;
 
-    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, gdm_port))
-        .await
-        .context("binding GDM port")?;
     // Linux test guests can have only loopback and no default multicast
     // route. Join on the same interface as the test client in that build.
     let interface = if cfg!(all(test, target_os = "linux")) {
@@ -1939,51 +1937,28 @@ async fn gdm_socket(gdm_port: u16) -> anyhow::Result<tokio::net::UdpSocket> {
     } else {
         Ipv4Addr::UNSPECIFIED
     };
-    socket
-        .join_multicast_v4(
-            plurx_compat_plex::gdm::GDM_MULTICAST_ADDR.parse()?,
-            interface,
-        )
-        .context("joining GDM multicast group")?;
-    tracing::info!(port = gdm_port, "GDM discovery responder listening");
-    Ok(socket)
+    gdm_socket_on(gdm_port, interface).await
 }
 
-/// Answer GDM searches on an already-bound socket, forever.
-///
-/// Split from the socket setup so the *protocol* half is reachable without
-/// joining a multicast group: what matters here is that only a real `M-SEARCH`
-/// draws a reply. Answering anything else would turn the server into an
-/// amplification reflector for whatever else arrives on the port.
-async fn gdm_serve<S: discovery::StandingSource>(
-    socket: &tokio::net::UdpSocket,
-    instance_id: &str,
-    node_id: Option<&str>,
-    name: &str,
-    http_port: u16,
-    standing: &S,
-) -> anyhow::Result<()> {
-    // Plex clients parse what GDM advertises, so this stays bare semver — the
-    // git build stamp would not survive their version comparisons.
-    let version = crate::version::SEMVER;
-    let mut buf = [0u8; 1024];
-    loop {
-        let (n, addr) = socket.recv_from(&mut buf).await?;
-        if discovery::visible(standing.current()) && plurx_compat_plex::gdm::is_search(&buf[..n]) {
-            let resp = plurx_compat_plex::gdm::response_for(
-                &plurx_compat_plex::gdm::Advertisement {
-                    instance_id,
-                    name,
-                    node_id,
-                },
-                version,
-                http_port,
-            );
-            if let Err(e) = socket.send_to(&resp, addr).await {
-                tracing::warn!(error = %e, "GDM response send failed");
-            }
-        }
+/// A host with no multicast route, such as one with only loopback, refuses the
+/// join. The port is still held, so searches sent straight to it are answered.
+async fn gdm_socket_on(
+    gdm_port: u16,
+    interface: std::net::Ipv4Addr,
+) -> anyhow::Result<tokio::net::UdpSocket> {
+    let group = plurx_compat_plex::gdm::GDM_MULTICAST_ADDR.parse()?;
+    let socket = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, gdm_port))
+        .await
+        .context("binding GDM port")?;
+    match socket.join_multicast_v4(group, interface) {
+        Ok(()) => tracing::info!(port = gdm_port, "GDM discovery responder listening"),
+        Err(error) => tracing::warn!(
+            %error,
+            port = gdm_port,
+            "GDM search group not joined; only searches sent to this host are answered"
+        ),
     }
+    Ok(socket)
 }
 
 fn gdm_bind_port(value: Option<&str>) -> anyhow::Result<u16> {
@@ -2042,6 +2017,79 @@ async fn boot(
     .await
 }
 
+/// Close what earlier runs of this node claimed and can no longer own, so the
+/// rows neither hold their requests' trial domains nor stop the next planned
+/// restart. Resource custody has already settled what those runs left behind;
+/// a run whose processes might survive keeps its rows. The Store can answer
+/// once this node holds serving authority, so that is what starts the first
+/// pass.
+///
+/// A row that such a run had adopted also waits for its route's End, which
+/// lease maintenance on any node may write. This node's own maintenance runs
+/// whichever node that was, so while a row is left, each successful run of it
+/// starts another pass. After a failed pass, regained authority does too.
+/// Preparing a restart closes what it can of the rest.
+#[cfg(target_os = "linux")]
+pub(crate) async fn close_previous_adaptive_attempts(
+    state: AppState,
+    mut maintained: tokio::sync::watch::Receiver<()>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    use transcode::adaptive_attempts::{AttemptWorker, OwnerlessRows};
+    let Some(runtime) = state.resource_runtime.as_deref() else {
+        return;
+    };
+    let worker = AttemptWorker {
+        node_id: &state.node_id,
+        runtime,
+    };
+    let mut serving = state.cluster.subscribe_authority();
+    let sweep = async {
+        loop {
+            if serving.wait_for(|serving| serving.ready).await.is_err() {
+                return;
+            }
+            // Marked before the read, so an End that this pass misses is
+            // followed by a signal that it does not.
+            maintained.borrow_and_update();
+            let failed = match state
+                .transcode
+                .close_ownerless_rows(worker, OwnerlessRows::PreviousInstances)
+                .await
+            {
+                Ok(sweep) => {
+                    if sweep.closed > 0 {
+                        tracing::info!(
+                            closed = sweep.closed,
+                            held = sweep.held,
+                            "closed adaptive attempts of earlier runs"
+                        );
+                    }
+                    if sweep.held == 0 {
+                        return;
+                    }
+                    false
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "an earlier run's adaptive attempt stays held");
+                    true
+                }
+            };
+            let next = tokio::select! {
+                next = maintained.changed() => next,
+                next = serving.changed(), if failed => next,
+            };
+            if next.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        () = sweep => {}
+    }
+}
+
 /// One startup line naming every capacity dimension this node could not
 /// measure and why. Admission refuses work that needs an Unknown dimension,
 /// so this is where a refused direct play or encode is first explained.
@@ -2092,7 +2140,7 @@ pub async fn boot_observing(
             .https
             .enabled
             .then_some(config.server.https.port),
-        std::env::var("PLURX_HTTPS_REDIRECT_PORT"),
+        std::env::var(plurx_core::config::https::HTTPS_REDIRECT_PORT_ENV),
     )?;
     let Boot {
         source_activation_at_boot,
@@ -2241,7 +2289,7 @@ pub async fn boot_observing(
     let native_managed = desktop.is_some();
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let native_managed = false;
-    sharing_host::claim_own_node_egress(&state);
+    sharing_host::claim_route(&state);
     tokio::spawn(sharing_host::run(
         state.clone(),
         background_loops.token(),
@@ -2254,6 +2302,16 @@ pub async fn boot_observing(
     // Independent of every captured manager/sink/transport graph.
     let capture_owners = Arc::clone(&state.live_tv.capture_owners);
     spawn_background_loops(&state, background_loops.token());
+    tokio::spawn(http::cluster_operations::replacement::end_finished_restart(
+        state.clone(),
+        background_loops.token(),
+    ));
+    #[cfg(unix)]
+    http::cluster_operations::replacement::socket::start(
+        state.clone(),
+        &config.storage.data_dir,
+        background_loops.token(),
+    );
 
     let progress = Arc::clone(&state.progress);
     let telemetry_store = Arc::clone(&state.store);
@@ -2270,6 +2328,24 @@ pub async fn boot_observing(
     let raft_core_fatal = Arc::new(std::sync::OnceLock::<String>::new());
     let raft_core_fatal_drain = Arc::clone(&raft_core_fatal);
     let discovery_standing = state.cluster.standing_watch();
+    let discovery_identity = discovery::Identity {
+        instance_id: instance_id.clone(),
+        node_id: node_id.clone(),
+        deployed: state
+            .cluster
+            .deployment_enabled(state.cluster_advertisement),
+        store: Arc::clone(&state.store),
+        cluster: state.cluster.clone(),
+    };
+    let present_nodes = plurx_core::store::stored_switch(
+        state
+            .store
+            .get_setting(keys::CLUSTER_PRESENT_NODES)
+            .await
+            .context("reading whether nodes are shown")?
+            .as_deref(),
+        false,
+    );
     let jellyfin_standard_port = Arc::clone(&state.jellyfin_standard_port);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let desktop_server = if let Some(desktop) = &desktop {
@@ -2315,12 +2391,10 @@ pub async fn boot_observing(
     #[cfg(windows)]
     report_listener_ready()?;
     trigger_shutdown_registration_failpoint("after-listener-bind");
-    let discovery_node_id =
-        (!config.cluster.advertise_host.trim().is_empty()).then_some(node_id.as_str());
     let mdns = start_discovery(
         &config,
-        &instance_id,
-        discovery_node_id,
+        discovery_identity,
+        present_nodes,
         advertiser,
         discovery_standing,
     );
@@ -2372,11 +2446,7 @@ pub async fn boot_observing(
         // Stop new media starts before waiting for tuner/FFmpeg ownership to
         // settle. The HTTP server remains alive during this short phase so
         // existing close/resource requests can finish normally.
-        let expires = crate::media_sessions::unix_ms()
-            .saturating_add(10_000)
-            .try_into()
-            .unwrap_or(u64::MAX);
-        let _ = operations_shutdown.prepare_restart_fence(expires).await;
+        operations_shutdown.fence_until_exit().await;
         crate::telemetry::drain_for_shutdown(&telemetry_store).await;
         if let Err(error) = live_tv_shutdown.shutdown().await {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2429,13 +2499,30 @@ pub async fn boot_observing(
     // unclean stop. A failed write is read the same way, which is honest too.
     // Attempt originals still need ordinary collector services and gates. Their
     // external root must drain before ordinary finalizer seals those services.
+    // Rolling copy closes need the same services and the open store, so they
+    // settle here too, beside the attempts and under the same budget.
     #[cfg(target_os = "linux")]
-    let attempt_root_result = ordinary_finalizer_root
-        .shutdown_adaptive_attempt_root(
-            &mut adaptive_attempt_root,
-            std::time::Instant::now() + Duration::from_secs(30),
+    let (attempt_root_result, copy_drain_result) = {
+        let now = std::time::Instant::now();
+        let deadline = now + Duration::from_secs(30);
+        // Retiring a live copy first writes to the replicated store, which a
+        // dead Raft core refuses for good. A copy that already retired needs
+        // only the local journal, so give the drain long enough for those.
+        let copy_deadline = if raft_core_fatal.get().is_some() {
+            now + Duration::from_secs(5)
+        } else {
+            deadline
+        };
+        tokio::join!(
+            ordinary_finalizer_root
+                .shutdown_adaptive_attempt_root(&mut adaptive_attempt_root, deadline),
+            ordinary_finalizer_root.drain_selected_copies_for_shutdown(copy_deadline),
         )
-        .await;
+    };
+    #[cfg(target_os = "linux")]
+    if let Err(error) = &copy_drain_result {
+        tracing::warn!(%error, "rolling copy shutdown retains unresolved ownership");
+    }
     #[cfg(target_os = "linux")]
     if let Err(error) = &attempt_root_result {
         tracing::warn!(%error, "adaptive attempt shutdown retains original custody");
@@ -2466,7 +2553,7 @@ pub async fn boot_observing(
         && ordinary_finalizer_result.is_ok()
         && capture_result.is_ok();
     #[cfg(target_os = "linux")]
-    let clean = clean && attempt_root_result.is_ok();
+    let clean = clean && attempt_root_result.is_ok() && copy_drain_result.is_ok();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         if let Some(server) = desktop_server {

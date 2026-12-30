@@ -646,7 +646,7 @@ final class PlayerSurfaceView: UIView {
                     placed = known
                 } else {
                     let picture = CaptionInsets(top: 0, bottom: span.bottom).picture(in: videoRect)
-                    CaptionPlacement.layout(scratch, text: node.text, video: picture, safeArea: safeArea,
+                    CaptionPlacement.layout(scratch, text: node.text, video: picture, raster: videoRect, safeArea: safeArea,
                                             traits: traitCollection, displayScale: windowScale)
                     // No visible picture: leave the model position alone.
                     placed = scratch.bounds.isEmpty ? nil : scratch.position
@@ -679,7 +679,7 @@ final class PlayerSurfaceView: UIView {
         let safeArea = captionSafeArea
         let picture = captionInsets.picture(in: videoRect)
         for node in captionNodes {
-            CaptionPlacement.layout(node.layer, text: node.text, video: picture, safeArea: safeArea,
+            CaptionPlacement.layout(node.layer, text: node.text, video: picture, raster: videoRect, safeArea: safeArea,
                                     traits: traitCollection, displayScale: windowScale)
         }
         captionLayoutRect = videoRect
@@ -805,8 +805,10 @@ final class PlayerSurfaceView: UIView {
                 visibility.beginTime = AVCoreAnimationBeginTimeAtZero
                     + Double(itemStart) / 1_000
                 visibility.duration = Double(itemEnd - itemStart) / 1_000
+                // A seek back revisits the interval, so the animation stays for
+                // the window's lifetime, as it does for text captions above.
                 visibility.fillMode = .removed
-                visibility.isRemovedOnCompletion = true
+                visibility.isRemovedOnCompletion = false
                 imageLayer.add(visibility, forKey: "pgs-visibility")
                 synchronized.addSublayer(imageLayer)
                 overlayNodes.append(OverlayNode(

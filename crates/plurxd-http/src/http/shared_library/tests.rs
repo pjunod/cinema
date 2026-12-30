@@ -642,78 +642,143 @@ async fn sharing_catalogue_blocked_http1_body_holds_no_monitor_after_authorizati
         crate::HttpDrain::Complete
     );
 }
-#[tokio::test]
-async fn sharing_artwork_blocked_http1_http2_bytes_own_their_lease_without_a_monitor() {
+/// A grant whose first item has an 8 MiB original poster, with the opaque
+/// resource that names it.
+async fn art_fixture() -> (
+    BodyFixture,
+    plurx_core::sharing_catalogue_details::CatalogueRevisionKey,
+    plurx_core::sharing_artwork::SourceArtResource,
+) {
     use plurx_core::{
         sharing_artwork::{artwork_expiry, ArtKind, ArtVariant, SourceArtReference},
         sharing_catalogue_details::CatalogueRevisionKey,
     };
+    let mut fixture = body_fixture().await;
+    fixture.state.artwork_dir = fixture
+        ._directory
+        .path()
+        .canonicalize()
+        .expect("canonical owned path")
+        .join("artwork");
+    std::fs::create_dir(&fixture.state.artwork_dir).expect("owned artwork fixture");
+    let mut bytes = vec![23u8; 8 * 1024 * 1024];
+    bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    std::fs::write(fixture.state.artwork_dir.join("fixture.png"), bytes).expect("bounded original");
+    let identity = fixture
+        .state
+        .store
+        .sharing_identity(1000)
+        .await
+        .expect("identity");
+    let envelope =
+        CatalogueRevisionKey::generate_sealed(&fixture.state.sharing.key, identity.clone())
+            .expect("fixture key");
+    let key = CatalogueRevisionKey::open(&fixture.state.sharing.key, identity.clone(), &envelope)
+        .expect("fixture key open");
+    let writer = rusqlite::Connection::open(&fixture.path).expect("fixture writer");
+    writer
+        .execute_batch(plurx_core::store::sharing_catalogue_source::CANDIDATE_REVISION_KEY_SCHEMA)
+        .expect("candidate key only");
+    writer
+        .execute(
+            "INSERT INTO sharing_catalogue_keys VALUES(1,?1,?2,?3)",
+            rusqlite::params![
+                identity.server_id.to_string(),
+                identity.catalogue_epoch.to_string(),
+                envelope.as_stored()
+            ],
+        )
+        .expect("key selection");
+    writer
+        .execute(
+            "UPDATE items SET poster_path='fixture.png' WHERE id=?1",
+            [fixture.item],
+        )
+        .expect("poster");
+    drop(writer);
+    let now = clock_ms();
+    let resource = key
+        .issue_art(
+            &SourceArtReference {
+                server_id: identity.server_id,
+                catalogue_epoch: identity.catalogue_epoch,
+                grant_id: fixture.grant,
+                library_id: SourceId::parse(&fixture.library.to_string()).expect("library"),
+                item_id: SourceId::parse(&fixture.item.to_string()).expect("item"),
+                kind: ArtKind::Poster,
+                variant: ArtVariant::Original,
+                expires_at_ms: artwork_expiry(now).expect("expiry"),
+            },
+            now,
+        )
+        .expect("opaque resource");
+    (fixture, key, resource)
+}
+
+/// The peer guard gave this route its 3 s default while the handler budgeted
+/// 5 s, so a slow but healthy poster was refused as
+/// `sharing_authority_unavailable`. The guard is the outer bound: work inside
+/// the handler's budget is answered, and work past it is refused by the
+/// handler. Tokio time is held, so only the test moves these deadlines.
+#[tokio::test]
+async fn sharing_source_artwork_outlasts_the_short_peer_deadline() {
+    use std::time::Duration;
+    let _serial = BODY_FIXTURES.lock().await;
+    let _art_serial = super::super::shared_artwork::ART_FIXTURES.lock().await;
+    let (fixture, _key, resource) = art_fixture().await;
+    let app = sharing::peer_router(fixture.state.clone());
+    crate::ffmpeg::fragment_index_engine_digest().await;
+    tokio::time::pause();
+    for (held_for, expected, code) in [
+        (Duration::from_millis(3_500), StatusCode::OK, None),
+        (
+            Duration::from_millis(4_500),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("sharing_art_unavailable"),
+        ),
+    ] {
+        let pause = super::super::shared_artwork::SOURCE_PAUSE.arm("source_artwork");
+        let request = Request::builder()
+            .uri(format!("/sharing/v1/art/{}", resource.as_str()))
+            .header(
+                "authorization",
+                format!("CinemaShare {}", fixture.secret.expose()),
+            )
+            .body(Body::empty())
+            .expect("art request");
+        let answer = async {
+            let response = app.clone().oneshot(request).await.expect("art answer");
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+                .await
+                .expect("bounded answer");
+            (status, bytes)
+        };
+        let slow = async {
+            let held = pause.reached().await;
+            tokio::time::advance(held_for).await;
+            held.release();
+        };
+        let ((status, bytes), ()) = tokio::join!(answer, slow);
+        let shown = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
+        assert_eq!(status, expected, "held {held_for:?}: {shown}");
+        match code {
+            None => assert_eq!(bytes.len(), 8 * 1024 * 1024),
+            Some(code) => {
+                let refusal: Value = serde_json::from_slice(&bytes).expect("typed refusal");
+                assert_eq!(refusal["code"], code, "held {held_for:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sharing_artwork_blocked_http1_http2_bytes_own_their_lease_without_a_monitor() {
+    use plurx_core::sharing_artwork::ArtVariant;
     let _serial = BODY_FIXTURES.lock().await;
     let _art_serial = super::super::shared_artwork::ART_FIXTURES.lock().await;
     for h2 in [false, true] {
-        let mut fixture = body_fixture().await;
-        fixture.state.artwork_dir = fixture
-            ._directory
-            .path()
-            .canonicalize()
-            .expect("canonical owned path")
-            .join("artwork");
-        std::fs::create_dir(&fixture.state.artwork_dir).expect("owned artwork fixture");
-        let mut bytes = vec![23u8; 8 * 1024 * 1024];
-        bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-        std::fs::write(fixture.state.artwork_dir.join("fixture.png"), bytes)
-            .expect("bounded original");
-        let identity = fixture
-            .state
-            .store
-            .sharing_identity(1000)
-            .await
-            .expect("identity");
-        let envelope =
-            CatalogueRevisionKey::generate_sealed(&fixture.state.sharing.key, identity.clone())
-                .expect("fixture key");
-        let key =
-            CatalogueRevisionKey::open(&fixture.state.sharing.key, identity.clone(), &envelope)
-                .expect("fixture key open");
-        let writer = rusqlite::Connection::open(&fixture.path).expect("fixture writer");
-        writer
-            .execute_batch(
-                plurx_core::store::sharing_catalogue_source::CANDIDATE_REVISION_KEY_SCHEMA,
-            )
-            .expect("candidate key only");
-        writer
-            .execute(
-                "INSERT INTO sharing_catalogue_keys VALUES(1,?1,?2,?3)",
-                rusqlite::params![
-                    identity.server_id.to_string(),
-                    identity.catalogue_epoch.to_string(),
-                    envelope.as_stored()
-                ],
-            )
-            .expect("key selection");
-        writer
-            .execute(
-                "UPDATE items SET poster_path='fixture.png' WHERE id=?1",
-                [fixture.item],
-            )
-            .expect("poster");
-        drop(writer);
-        let now = clock_ms();
-        let resource = key
-            .issue_art(
-                &SourceArtReference {
-                    server_id: identity.server_id,
-                    catalogue_epoch: identity.catalogue_epoch,
-                    grant_id: fixture.grant,
-                    library_id: SourceId::parse(&fixture.library.to_string()).expect("library"),
-                    item_id: SourceId::parse(&fixture.item.to_string()).expect("item"),
-                    kind: ArtKind::Poster,
-                    variant: ArtVariant::Original,
-                    expires_at_ms: artwork_expiry(now).expect("expiry"),
-                },
-                now,
-            )
-            .expect("opaque resource");
+        let (fixture, key, resource) = art_fixture().await;
         let reference = resource.reference_unverified().expect("closed reference");
         assert!(key.verify_art(&resource, fixture.grant, clock_ms()).is_ok());
         let snapshot = fixture
@@ -748,7 +813,7 @@ async fn sharing_artwork_blocked_http1_http2_bytes_own_their_lease_without_a_mon
             "current source scope"
         );
         if !h2 {
-            // The handler bounds the whole request at 5 s and its pre-demand
+            // The handler bounds the whole request at 4 s and its pre-demand
             // authority re-read at 1 s. Both are real request deadlines, but
             // this block proves the variant answer and demand dedup, so the
             // engine attestation the daemon establishes once per process is
@@ -2760,13 +2825,15 @@ async fn sharing_admin_pinned_library_read_bootstraps_empty_matrix_and_fences_co
     }
 }
 
-#[tokio::test]
-async fn sharing_continue_http_keeps_offline_groups_separate_without_stale_titles() {
+const OFFLINE_VIEWER_TOKEN: &str = "synthetic-continue-login";
+
+/// B with one viewer assigned a library, and part-way through a title, on each
+/// of two active imports whose Sources cannot be reached.
+async fn two_offline_sources() -> (AppState, i64, Vec<uuid::Uuid>) {
     use plurx_core::{
         secrets::SharingSecretPurpose,
         store::sharing_catalogue::{RemoteWatch, RemoteWatchUpdate},
     };
-    let _serial = BODY_FIXTURES.lock().await;
     let (_, state) = super::super::tests::test_app_with_state();
     state
         .store
@@ -2778,7 +2845,7 @@ async fn sharing_continue_http_keeps_offline_groups_separate_without_stale_title
         .create_user("continue-current-viewer", "synthetic-hash", false)
         .await
         .expect("viewer");
-    let token = "synthetic-continue-login";
+    let token = OFFLINE_VIEWER_TOKEN;
     state
         .store
         .create_token(&plurx_core::auth::hash_token(token), user.id, None)
@@ -2883,33 +2950,126 @@ async fn sharing_continue_http_keeps_offline_groups_separate_without_stale_title
             .expect("B history");
         imports.push(import);
     }
+    (state, user.id, imports)
+}
+
+async fn offline_viewer_get(app: &Router, path: &str) -> (StatusCode, Value) {
+    let connection = crate::SharingConnectionCancellation::new();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("authorization", format!("Bearer {OFFLINE_VIEWER_TOKEN}"))
+                .extension(connection.clone())
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (status, serde_json::from_slice(&bytes).expect("JSON"))
+}
+
+/// The list is B's own assignments, so a Source that is away hides neither its
+/// own row nor another Source's; only B's authority decides what is listed.
+#[tokio::test]
+async fn sharing_assigned_libraries_list_answers_while_sources_are_away() {
+    let _serial = BODY_FIXTURES.lock().await;
+    let (state, user, imports) = two_offline_sources().await;
+    let app = super::super::router(state.clone());
+    let path = "/api/v1/shared/libraries";
+    let (status, list) = offline_viewer_get(&app, path).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let rows = list["libraries"].as_array().expect("libraries");
+    assert_eq!(rows.len(), 2);
+    for import in &imports {
+        let row = rows
+            .iter()
+            .find(|row| row["import_id"] == json!(import))
+            .expect("every assigned import is listed");
+        assert_eq!(row["library_id"], "12");
+        assert_eq!(row["availability"], "unverified");
+        // Which Source is away is learned from its own route.
+        let (status, _) =
+            offline_viewer_get(&app, &format!("/api/v1/shared/imports/{import}/libraries")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let captured = state
+        .store
+        .sharing_imports()
+        .await
+        .expect("imports")
+        .into_iter()
+        .find(|import| import.id == imports[0])
+        .expect("import");
+    // The first import's library moves to another account.
+    let other = state
+        .store
+        .create_user("other-viewer", "synthetic-hash", false)
+        .await
+        .expect("other viewer");
+    state
+        .store
+        .assign_share_viewers(
+            imports[0],
+            2,
+            vec![Assignment {
+                library_id: source_id("12").expect("ID"),
+                user_id: other.id,
+            }],
+            2000,
+        )
+        .await
+        .expect("move assignment");
+    let (status, list) = offline_viewer_get(&app, path).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = list["libraries"].as_array().expect("libraries");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["import_id"], json!(imports[1]));
+    // An assignment lost while the list was being built still refuses it.
+    let lost = receiver_scope(
+        &captured,
+        vec![source_id("12").expect("ID")],
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("captured scope")
+    .scope;
+    assert!(receiver_json_scoped(
+        &state,
+        OFFLINE_VIEWER_TOKEN,
+        user,
+        vec![lost],
+        Vec::new(),
+        json!({}),
+    )
+    .await
+    .is_err());
+    state
+        .store
+        .delete_token(&plurx_core::auth::hash_token(OFFLINE_VIEWER_TOKEN))
+        .await
+        .expect("logout");
+    let (status, _) = offline_viewer_get(&app, path).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sharing_continue_http_keeps_offline_groups_separate_without_stale_titles() {
+    let _serial = BODY_FIXTURES.lock().await;
+    let (state, _, imports) = two_offline_sources().await;
+    let token = OFFLINE_VIEWER_TOKEN;
     let app = super::super::router(state.clone());
     let call = |path: String| {
         let app = app.clone();
-        let connection = crate::SharingConnectionCancellation::new();
-        async move {
-            let response = app
-                .oneshot(
-                    Request::builder()
-                        .uri(path)
-                        .header("authorization", format!("Bearer {token}"))
-                        .extension(connection.clone())
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            let status = response.status();
-            let bytes = response
-                .into_body()
-                .collect()
-                .await
-                .expect("body")
-                .to_bytes();
-            let value: Value = serde_json::from_slice(&bytes).expect("JSON");
-            drop(connection);
-            (status, value)
-        }
+        async move { offline_viewer_get(&app, &path).await }
     };
     let start = std::time::Instant::now();
     let (status, index) = call("/api/v1/shared/continue-watching".into()).await;
@@ -2953,6 +3113,406 @@ async fn sharing_continue_http_keeps_offline_groups_separate_without_stale_title
         .expect("logout");
     let (status, _) = call("/api/v1/shared/continue-watching".into()).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// The Source's own batch route, without the pinned connection in between.
+struct RoutedSource<'a>(&'a BodyFixture, usize);
+impl crate::sharing::series_titles::ParentRead for RoutedSource<'_> {
+    async fn read(
+        &mut self,
+        batch: MetadataBatch,
+    ) -> Result<plurx_core::sharing_catalogue::CataloguePeerBatch, crate::sharing_client::PeerError>
+    {
+        self.1 += 1;
+        let request = Request::post("/sharing/v1/items:batch")
+            .header(
+                "authorization",
+                format!("CinemaShare {}", self.0.secret.expose()),
+            )
+            .extension(crate::SharingConnectionCancellation::new())
+            .body(Body::from(serde_json::to_vec(&batch).expect("batch")))
+            .expect("request");
+        let response = sharing::peer_router(self.0.state.clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.expect("body");
+        Ok(serde_json::from_slice(&body.to_bytes()).expect("closed Source batch"))
+    }
+}
+
+#[tokio::test]
+async fn sharing_series_titles_come_from_the_sources_own_batch_route() {
+    use crate::sharing::series_titles::{series_titles, ParentRead};
+    use plurx_core::domain::{ItemKind, NewItem};
+    let _serial = BODY_FIXTURES.lock().await;
+    let source = body_fixture().await;
+    let add = |library_id, kind, parent_id, title: &str| {
+        let store = source.state.store.clone();
+        let item = NewItem {
+            library_id,
+            kind,
+            parent_id,
+            title: title.into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        };
+        async move {
+            let id = store.insert_item(&item).await.expect("Source item");
+            (id, source_id(&id.to_string()).expect("ID"))
+        }
+    };
+    let (shared, private) = (source.library, source.private);
+    let (show, show_id) = add(shared, ItemKind::Show, None, "Northfield").await;
+    let (season, _) = add(shared, ItemKind::Season, Some(show), "Season 1").await;
+    let (_, first) = add(shared, ItemKind::Episode, Some(season), "The Ferry").await;
+    let (_, second) = add(shared, ItemKind::Episode, Some(season), "The Weir").await;
+    let (_, orphan) = add(shared, ItemKind::Episode, None, "Orphan").await;
+    let (hidden, _) = add(private, ItemKind::Show, None, "Withheld series").await;
+    let (hidden, _) = add(shared, ItemKind::Season, Some(hidden), "Season 1").await;
+    let (_, ungranted) = add(shared, ItemKind::Episode, Some(hidden), "Ungranted").await;
+
+    let mut reader = RoutedSource(&source, 0);
+    let episodes = [&first, &second, &orphan, &ungranted];
+    let items = reader
+        .read(MetadataBatch {
+            item_ids: episodes.into_iter().cloned().collect(),
+        })
+        .await
+        .expect("the reply's own batch")
+        .items
+        .into_iter()
+        .map(|entry| entry.item.expect("shared episode"))
+        .collect::<Vec<_>>();
+    let library = source_id(&shared.to_string()).expect("ID");
+    let titles = series_titles(
+        &mut reader,
+        &items.iter().collect::<Vec<_>>(),
+        std::slice::from_ref(&library),
+    )
+    .await;
+    assert_eq!(reader.1, 3, "items, seasons, shows");
+
+    let mut proven = Vec::new();
+    let named = episodes.map(|episode| {
+        let mut value = json!({});
+        proven.push((library.clone(), episode.clone()));
+        name_series(&mut value, episode, &titles, &mut proven);
+        value
+    });
+    let northfield = json!({"show_title":"Northfield"});
+    assert_eq!(
+        named,
+        [northfield.clone(), northfield, json!({}), json!({})]
+    );
+    // The show is proven once with the reply, however many episodes name it.
+    assert_eq!(proven.len(), episodes.len() + 1);
+    assert_eq!(proven.iter().filter(|(_, id)| *id == show_id).count(), 1);
+}
+
+/// A real pinned Source answers B's Continue Watching and detail reads. The
+/// Source's routes are the deployed ones; only its batch answers can be made
+/// to fail or stall, from the `refuse_from`th batch of a call on.
+#[tokio::test]
+#[ignore = "requires disposable CGNAT network and PLURX_SHARING_FIXTURE_IP"]
+async fn sharing_continue_and_detail_name_an_episodes_series_from_a_pinned_source() {
+    use plurx_core::{
+        config::{SharingEgressConfig, SharingNetworkConfig},
+        domain::{ItemKind, NewItem},
+        secrets::SharingSecretPurpose,
+        sharing_catalogue_details::CatalogueRevisionKey,
+        sharing_tls::{LiveNodeTls, SharingTlsListener},
+        store::sharing_catalogue::{RemoteWatch, RemoteWatchUpdate},
+    };
+    use std::sync::atomic::AtomicUsize;
+    let _serial = BODY_FIXTURES.lock().await;
+    let address: std::net::IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
+        .expect("explicit disposable CGNAT address")
+        .parse()
+        .expect("numeric address");
+    assert!(is_tailnet_address(address));
+    let std::net::IpAddr::V4(ipv4) = address else {
+        panic!("IPv4 fixture")
+    };
+
+    let source = body_fixture().await;
+    let add = |library_id, kind, parent_id, title: &str| {
+        let store = source.state.store.clone();
+        let item = NewItem {
+            library_id,
+            kind,
+            parent_id,
+            title: title.into(),
+            year: None,
+            season_number: (kind != ItemKind::Show).then_some(1),
+            episode_number: (kind == ItemKind::Episode).then_some(7),
+        };
+        async move { store.insert_item(&item).await.expect("Source item") }
+    };
+    let (shared, private) = (source.library, source.private);
+    let show = add(shared, ItemKind::Show, None, "Northfield").await;
+    let season = add(shared, ItemKind::Season, Some(show), "Season 1").await;
+    let first = add(shared, ItemKind::Episode, Some(season), "The Ferry").await;
+    let second = add(shared, ItemKind::Episode, Some(season), "The Weir").await;
+    let orphan = add(shared, ItemKind::Episode, None, "Orphan").await;
+    let hidden_show = add(private, ItemKind::Show, None, "Withheld series").await;
+    let hidden_season = add(shared, ItemKind::Season, Some(hidden_show), "Season 1").await;
+    let ungranted = add(shared, ItemKind::Episode, Some(hidden_season), "Ungranted").await;
+
+    let remote = source
+        .state
+        .store
+        .sharing_identity(1000)
+        .await
+        .expect("Source identity");
+    let envelope = CatalogueRevisionKey::generate_sealed(&source.state.sharing.key, remote.clone())
+        .expect("revision fixture key");
+    let writer = rusqlite::Connection::open(&source.path).expect("Source fixture writer");
+    writer
+        .execute_batch(plurx_core::store::sharing_catalogue_source::CANDIDATE_REVISION_KEY_SCHEMA)
+        .expect("candidate key table");
+    writer
+        .execute(
+            "INSERT INTO sharing_catalogue_keys VALUES(1,?1,?2,?3)",
+            rusqlite::params![
+                remote.server_id.to_string(),
+                remote.catalogue_epoch.to_string(),
+                envelope.as_stored()
+            ],
+        )
+        .expect("fixture purpose key");
+
+    let batches = Arc::new(AtomicUsize::new(0));
+    let refuse_from = Arc::new(AtomicUsize::new(usize::MAX));
+    let stall = Arc::new(AtomicBool::new(false));
+    let routes = {
+        let (batches, refuse_from, stall) = (batches.clone(), refuse_from.clone(), stall.clone());
+        sharing::peer_router(source.state.clone()).layer(middleware::from_fn(
+            move |request: Request<Body>, next: Next| {
+                let (batches, refuse_from, stall) =
+                    (batches.clone(), refuse_from.clone(), stall.clone());
+                async move {
+                    if request.uri().path() == "/sharing/v1/items:batch"
+                        && batches.fetch_add(1, Ordering::SeqCst) + 1
+                            >= refuse_from.load(Ordering::SeqCst)
+                    {
+                        if stall.load(Ordering::SeqCst) {
+                            std::future::pending::<()>().await;
+                        }
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    next.run(request).await
+                }
+            },
+        ))
+    };
+    let tls_dir = tempfile::tempdir().expect("Source TLS fixture");
+    let tls = Arc::new(
+        LiveNodeTls::open(&tls_dir.path().join("tls"), clock_ms() / 1000).expect("Source TLS"),
+    );
+    let (pin, _) = tls.status().expect("Source SPKI");
+    let listener = tokio::net::TcpListener::bind((address, 0))
+        .await
+        .expect("Source CGNAT listener");
+    let endpoint = Endpoint {
+        ipv4,
+        ipv6: None,
+        ts_fqdn: "source.fixture.ts.net".into(),
+        port: listener.local_addr().expect("Source address").port(),
+        spki_sha256: pin,
+    };
+    let served = tokio::spawn(crate::serve_http(
+        SharingTlsListener::new(listener, tls),
+        routes,
+        std::future::pending(),
+        crate::HTTP_TIMEOUTS,
+    ));
+
+    let receiver_dir = tempfile::tempdir().expect("B fixture");
+    let (_, mut receiver) = super::super::tests::test_app_with_state();
+    receiver.sharing = Arc::new(crate::sharing::SharingManager::new(
+        receiver.sharing.key.clone(),
+        receiver_dir.path().join("unused-tls"),
+        SharingNetworkConfig {
+            bind: "127.0.0.1:32444".parse().expect("unused bind"),
+            egress: SharingEgressConfig::LocalAddress { address },
+            ..SharingNetworkConfig::default()
+        },
+    ));
+    receiver
+        .store
+        .put_setting(plurx_core::store::keys::SHARING_ENABLED, "true")
+        .await
+        .expect("enable B");
+    let user = receiver
+        .store
+        .create_user("series-viewer", "synthetic-hash", false)
+        .await
+        .expect("viewer");
+    let token = "synthetic-series-login";
+    receiver
+        .store
+        .create_token(&plurx_core::auth::hash_token(token), user.id, None)
+        .await
+        .expect("login");
+    let local = receiver
+        .store
+        .sharing_identity(1000)
+        .await
+        .expect("B identity");
+    writer
+        .execute(
+            "UPDATE sharing_exports SET recipient_server_id=?1 WHERE id=?2",
+            rusqlite::params![local.server_id.to_string(), source.grant.to_string()],
+        )
+        .expect("bind grant to B");
+    drop(writer);
+    let import = uuid::Uuid::new_v4();
+    let credential = crate::sharing::ImportCredential::encode(
+        &source.secret,
+        uuid::Uuid::new_v4(),
+        1000,
+        "Fixture B",
+        2000,
+        None,
+    )
+    .expect("closed credential");
+    let seal = |purpose, value: &str| {
+        receiver
+            .sharing
+            .key
+            .seal_sharing(purpose, local.server_id, import, value)
+            .expect("seal")
+    };
+    receiver
+        .store
+        .create_share_import(NewImport {
+            id: import,
+            source: remote,
+            source_name: "Fixture Source".into(),
+            claim_id: uuid::Uuid::new_v4(),
+            credential: seal(SharingSecretPurpose::Credential, credential.expose()),
+            claim_secret: seal(SharingSecretPurpose::Claim, "synthetic-claim"),
+            endpoints: vec![endpoint],
+            now_ms: 1000,
+        })
+        .await
+        .expect("B import");
+    receiver
+        .store
+        .settle_share_claim(import, source.grant, true, 1001)
+        .await
+        .expect("active B import");
+    let library = source_id(&shared.to_string()).expect("ID");
+    receiver
+        .store
+        .assign_share_viewers(
+            import,
+            1,
+            vec![Assignment {
+                library_id: library.clone(),
+                user_id: user.id,
+            }],
+            1002,
+        )
+        .await
+        .expect("assignment");
+    for (n, item) in [first, second, orphan, ungranted].into_iter().enumerate() {
+        receiver
+            .store
+            .save_remote_watch(RemoteWatchUpdate {
+                import_id: import,
+                library_id: library.clone(),
+                item_id: source_id(&item.to_string()).expect("ID"),
+                user_id: user.id,
+                lifecycle_generation: 1,
+                assignment_generation: 2,
+                progress: RemoteWatch {
+                    position_ms: 1000,
+                    duration_ms: Some(60000),
+                    watched: false,
+                    sequence: 1,
+                    updated_at_ms: 2000 - n as i64,
+                },
+            })
+            .await
+            .expect("B history");
+    }
+
+    let app = super::super::router(receiver.clone());
+    let call = |path: &str| {
+        batches.store(0, Ordering::SeqCst);
+        let request = Request::builder()
+            .uri(format!("/api/v1/shared/imports/{import}/{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .extension(crate::SharingConnectionCancellation::new())
+            .body(Body::empty())
+            .expect("request");
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.expect("response");
+            let status = response.status();
+            let body = response.into_body().collect().await.expect("body");
+            let value: Value = serde_json::from_slice(&body.to_bytes()).expect("JSON");
+            assert_eq!(status, StatusCode::OK, "{value}");
+            value
+        }
+    };
+    let rows = |reply: &Value| {
+        assert_eq!(reply["availability"], "online");
+        reply["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|row| {
+                (
+                    row["item"]["title"].as_str().expect("title").to_owned(),
+                    row["item"].get("show_title").cloned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let titled = |named: bool| {
+        let series = named.then(|| json!("Northfield"));
+        vec![
+            ("The Ferry".to_owned(), series.clone()),
+            ("The Weir".to_owned(), series),
+            ("Orphan".to_owned(), None),
+            ("Ungranted".to_owned(), None),
+        ]
+    };
+
+    let reply = call("continue-watching").await;
+    assert_eq!(rows(&reply), titled(true));
+    assert!(!reply.to_string().contains("Withheld series"));
+    assert_eq!(batches.load(Ordering::SeqCst), 3, "items, seasons, shows");
+
+    let detail = call(&format!("items/{first}")).await;
+    assert_eq!(detail["item"]["show_title"], "Northfield");
+    assert_eq!(batches.load(Ordering::SeqCst), 2, "season, show");
+    for (item, lookups) in [(orphan, 0), (ungranted, 2), (season, 0), (source.item, 0)] {
+        let detail = call(&format!("items/{item}")).await;
+        assert!(detail["item"].get("show_title").is_none(), "{detail}");
+        assert_eq!(batches.load(Ordering::SeqCst), lookups);
+    }
+
+    // The first batch is the reply's own; the second and third are the lookups.
+    for stalled in [false, true] {
+        stall.store(stalled, Ordering::SeqCst);
+        for from in [2, 3] {
+            refuse_from.store(from, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            assert_eq!(rows(&call("continue-watching").await), titled(false));
+            assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        }
+        refuse_from.store(1, Ordering::SeqCst);
+        let detail = call(&format!("items/{first}")).await;
+        assert_eq!(detail["item"]["title"], "The Ferry");
+        assert!(detail["item"].get("show_title").is_none());
+    }
+    served.abort();
 }
 
 #[tokio::test]
@@ -3734,7 +4294,7 @@ async fn shared_auto_preserves_unindexed_hdr10_hevc_before_source_start() {
     assert_eq!(auto.decision.delivered_dynamic_range, "hdr10");
     assert!(
         !auto.vod_indexed,
-        "Source Start owns cold index preparation"
+        "a Source Start copies without a whole-film index"
     );
     assert!(matches!(
         auto.delivery,

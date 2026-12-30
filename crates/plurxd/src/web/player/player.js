@@ -25,6 +25,9 @@
  * @property {string} [method]             direct_play | remux | transcode — mutates as the session moves
  * @property {string} [decidedMethod]      the DECISION's method; never mutated (sessionHeight)
  * @property {WeakMap<object, any>} [sessionAudioClaims] audio negotiated per pending create response
+ * @property {WeakMap<object, any>} [sessionAudioTransports] the HLS engine each pending create's audio claim names
+ * @property {string|null} [audioClaimTransport] the HLS engine the installed audio claim names
+ * @property {any} [heightRenderFailedFile] the file whose 7.1.4 render failed, so its creates claim no heights
  * @property {any} [capsSnapshot]          the capability document the decision was asked with
  * @property {{inFlight:boolean,refused:string|null}} [audioRoute] output-route reopen state: one in flight, the last refused (session|claim)
  * @property {boolean} [requiresHls]       the delivery can only be served as HLS
@@ -114,6 +117,7 @@
  * @property {string|null} [attemptId]     `a<n>`, one per open attempt (stats and telemetry)
  * @property {string|null} [attemptReason] cold-start | resume | seek | quality | …
  * @property {number} [attemptAt]          performance.now() at the attempt
+ * @property {{id:string}|null} [diagnosticAttempt] the attempt's diagnostic owner until media attaches
  * @property {any} [openToken]             the open attempt's token (PLAY_OPEN_GATE)
  * @property {{began:number,current:function():boolean,owner:any,promise:Promise<any>,page:any}|null} [nextEpisodePreparation] bounded read-only successor metadata
  * @property {any} [pendingOpenAttempt]    the open attempt this player was minted for, until it settles
@@ -1296,6 +1300,14 @@ function attachHls(video, playlistUrl, startAt){
       &&playbackOwnsAttachedMedia(attachedPlayer)
       &&!playbackAttemptTerminallyStopped(attachedPlayer,startup.mediaAttachment);
     const hls=constructHls(startup,tgt,video,startAt,observesCurrent);
+    // Not one of the observers: a prepared successor adopts those after it has
+    // already applied its own lead.
+    onHlsPictureLead(hls,observesCurrent,ms=>{
+      PLAYER.offset=(PLAYER.offset||0)-ms/1000;
+      // `startAt` was aimed before the lead was known. Aim again before the
+      // first fragment, or the viewer lands that much early.
+      if(ms>0&&startAt>0&&startup.state==='active') hls.startLoad(startAt+ms/1000);
+    });
     wireHlsObservers(hls,startup,video,observesCurrent);
     hls.on(Hls.Events.ERROR,onHlsError(hls,startup,video,observesCurrent));
   }else{

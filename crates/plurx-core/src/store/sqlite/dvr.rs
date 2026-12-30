@@ -1734,8 +1734,7 @@ mod recording_page_tests {
 
     #[tokio::test]
     async fn recording_pages_bind_states_cursor_capture_bound_and_limit_independently() {
-        let store = SqliteStore::open_in_memory().expect("recording page fixture");
-        store.with_conn(|connection| {
+        fn seed(connection: &Connection) -> rusqlite::Result<()> {
             for (id, start, capture, state) in [
                 ("a", 300, 290, "scheduled"),
                 ("b", 300, 280, "done"),
@@ -1749,46 +1748,35 @@ mod recording_page_tests {
                 )?;
             }
             Ok(())
-        }).await.expect("seed independent ordering and state fixtures");
+        }
+        let store = SqliteStore::open_in_memory().expect("recording page fixture");
         store
-            .with_conn(|connection| {
-                // Rewind the subtitle binding and core schema (v167), the empty
-                // DV active-area table (v166), and the indexes through v161.
-                connection.execute_batch(
-                    "DROP INDEX subtitle_translation_segments_unproved;
-                     ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;
-                     ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_node;
-                     ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
-                     DROP TRIGGER dv_active_area_file_delete;
-                     DROP TABLE dv_active_area;
-                     DROP INDEX background_job_waiters_consumer;
-                     DROP INDEX background_jobs_subtitle_operation;
-                     DROP INDEX live_subtitle_translation_operations;
-                     DROP INDEX dvr_recordings_airing_page; PRAGMA user_version=160;",
-                )?;
-                SqliteStore::migrate(connection)?;
-                let plan = with_recording_page(
-                    (300, "a"),
-                    None,
-                    false,
-                    None,
-                    2,
-                    |sql, values| -> rusqlite::Result<String> {
-                        let mut statement =
-                            connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-                        let rows = statement.query_map(values, |row| row.get::<_, String>(3))?;
-                        Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
-                    },
-                )?;
-                assert!(
-                    plan.contains("SEARCH dvr_recordings USING INDEX dvr_recordings_airing_page")
-                        && !plan.contains("TEMP B-TREE"),
-                    "{plan}"
-                );
-                Ok(())
-            })
+            .with_conn(|connection| Ok(seed(connection)?))
             .await
-            .expect("populate, upgrade and seek the recording cursor");
+            .expect("seed independent ordering and state fixtures");
+        // A populated v160 database gains the v161 paging index on upgrade and
+        // seeks the recording cursor through it.
+        let connection = SqliteStore::open_migrated_through(160).expect("v160 predecessor");
+        seed(&connection).expect("seed the v160 predecessor");
+        SqliteStore::migrate(&connection).expect("upgrade the populated predecessor");
+        let plan = with_recording_page(
+            (300, "a"),
+            None,
+            false,
+            None,
+            2,
+            |sql, values| -> rusqlite::Result<String> {
+                let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let rows = statement.query_map(values, |row| row.get::<_, String>(3))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
+            },
+        )
+        .expect("recording page plan");
+        assert!(
+            plan.contains("SEARCH dvr_recordings USING INDEX dvr_recordings_airing_page")
+                && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
         fn ids(rows: &[DvrRecording]) -> Vec<&str> {
             rows.iter().map(|row| row.id.as_str()).collect()
         }

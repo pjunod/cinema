@@ -163,6 +163,8 @@ struct SharedSharingImports {
 struct SharedSharingInvitation: Decodable {
     let id: String
     let invitation: String
+    /// The same invitation packed for a small QR code. A server from before it sends none.
+    let invitationQr: String?
     let expiresAtMs: Int64
 }
 struct SharedSharingLocalLibrary: Decodable, Identifiable {
@@ -285,7 +287,8 @@ final class SharedSharingSecretDraft: ObservableObject {
         Self.registryLock.lock(); Self.registry.removeValue(forKey: draftId); Self.registryLock.unlock()
     }
     let objectWillChange = ObservableObjectPublisher()
-    struct Snapshot { let revision: UInt64; let invitation: String; let pairingCode: String }
+    /// `packedQR` belongs to exactly this `invitation`; any other edit of the text drops it.
+    struct Snapshot { let revision: UInt64; let invitation: String; let pairingCode: String; let packedQR: String? }
     private let lock = NSLock()
     private let authorization = Session.shared.playbackAuthorization
     private var observation: UUID?
@@ -293,6 +296,7 @@ final class SharedSharingSecretDraft: ObservableObject {
     private var revision: UInt64 = 0
     private var invitationValue = ""
     private var codeValue = ""
+    private var packedValue: String?
     init() { installObserver() }
     #if DEBUG
     init(beforeObserver: () -> Void) { beforeObserver(); installObserver() }
@@ -306,16 +310,16 @@ final class SharedSharingSecretDraft: ObservableObject {
     deinit { removeDraftRegistration(); if let observation { Session.shared.removeAuthorizationObserver(observation) } }
     private func current() -> Bool {
         let now = Session.shared.playbackAuthorization
-        return now.generation == authorization.generation && now.origin == authorization.origin && now.token == authorization.token && now.token != nil
+        return now.generation == authorization.generation && Session.shared.isSameServer(authorization.origin) && now.token == authorization.token && now.token != nil
     }
     private func notifyPresentation() {
         if Thread.isMainThread { objectWillChange.send() }
         else { DispatchQueue.main.async { [weak self] in self?.objectWillChange.send() } }
     }
-    func edit(invitation: String? = nil, pairingCode: String? = nil) {
+    func edit(invitation: String? = nil, pairingCode: String? = nil, packedQR: String? = nil) {
         lock.lock(); defer { lock.unlock(); notifyPresentation() }
         guard active, current() else { clearLocked(); return }
-        if let invitation { invitationValue = invitation }
+        if let invitation { invitationValue = invitation; packedValue = packedQR }
         if let pairingCode { codeValue = pairingCode }
         revision += 1
     }
@@ -325,13 +329,13 @@ final class SharedSharingSecretDraft: ObservableObject {
         lock.lock(); defer { lock.unlock(); notifyPresentation() }
         guard active, current() else { clearLocked(); return false }
         guard revision == requestedRevision else { return false }
-        invitationValue = invitation; revision += 1
+        invitationValue = invitation; packedValue = nil; revision += 1
         return true
     }
     func snapshot() -> Snapshot? {
         lock.lock(); defer { lock.unlock() }
         guard active, current() else { clearLocked(); return nil }
-        return Snapshot(revision: revision, invitation: invitationValue, pairingCode: codeValue)
+        return Snapshot(revision: revision, invitation: invitationValue, pairingCode: codeValue, packedQR: packedValue)
     }
     func accepts(_ requestedRevision: UInt64) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -340,9 +344,9 @@ final class SharedSharingSecretDraft: ObservableObject {
     }
     func clear(ifRevision requestedRevision: UInt64) {
         lock.lock(); defer { lock.unlock(); notifyPresentation() }
-        if active, current(), revision == requestedRevision { invitationValue = ""; codeValue = ""; revision += 1 }
+        if active, current(), revision == requestedRevision { invitationValue = ""; codeValue = ""; packedValue = nil; revision += 1 }
     }
-    private func clearLocked() { active = false; invitationValue = ""; codeValue = ""; revision += 1 }
+    private func clearLocked() { active = false; invitationValue = ""; codeValue = ""; packedValue = nil; revision += 1 }
     func retire() {
         lock.lock(); clearLocked(); lock.unlock()
         // Authority is already invalidated; presentation updates run on the UI queue.

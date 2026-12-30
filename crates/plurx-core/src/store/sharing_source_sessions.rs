@@ -608,7 +608,7 @@ fn designation_retirable(d: &str) -> String {
  AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer JOIN library_channel_session_recipes recipe ON recipe.incarnation_id=peer.incarnation_id WHERE {same})
  AND NOT EXISTS(SELECT 1 FROM analysis_requests analysis WHERE analysis.file_id=CAST({d}.file_id AS INTEGER) AND analysis.state IN('queued','running','submitted'))
  AND NOT EXISTS(SELECT 1 FROM analysis_coordination_roles role WHERE role.file_id=CAST({d}.file_id AS INTEGER) AND role.active_custody_id IS NOT NULL)
- AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=CAST({d}.file_id AS INTEGER) AND job.state IN('queued','running','cancelling'))
+ AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=+CAST({d}.file_id AS INTEGER) AND job.state IN('queued','running','cancelling'))
  AND NOT EXISTS(SELECT 1 FROM source_leases custody JOIN analysis_requests analysis ON custody.owner_kind='analysis' AND custody.work_id=analysis.request_id WHERE analysis.file_id=CAST({d}.file_id AS INTEGER))
  AND NOT EXISTS(SELECT 1 FROM source_leases custody JOIN background_jobs job ON custody.owner_kind='job' AND custody.work_id=job.id WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=CAST({d}.file_id AS INTEGER))")
 }
@@ -696,36 +696,38 @@ fn source_index_preparation_condition(
     Ok(Some((condition, values)))
 }
 
-enum SourceIndexPermissionRead {
+enum SourcePreparationPermissionRead {
     Ready,
     Unavailable,
     AssertionRefused,
 }
 
-async fn source_index_permission<B: Backend>(
+async fn source_preparation_permission<B: Backend>(
     backend: &B,
     authority: &SourceSessionWriteAuthority,
 ) -> Result<bool, StoreError> {
     Ok(matches!(
-        source_index_permission_read(backend, authority).await?,
-        SourceIndexPermissionRead::Ready
+        source_preparation_permission_read(backend, authority).await?,
+        SourcePreparationPermissionRead::Ready
     ))
 }
 
-async fn source_index_permission_read<B: Backend>(
+async fn source_preparation_permission_read<B: Backend>(
     backend: &B,
     authority: &SourceSessionWriteAuthority,
-) -> Result<SourceIndexPermissionRead, StoreError> {
+) -> Result<SourcePreparationPermissionRead, StoreError> {
     let Some((condition, values)) = source_index_preparation_condition(authority)? else {
         // A preflight refusal executed no assertion. It cannot establish the
         // concrete guarded-write rejection required for heartbeat refresh.
-        return Ok(SourceIndexPermissionRead::Unavailable);
+        return Ok(SourcePreparationPermissionRead::Unavailable);
     };
     let assertion = format!("INSERT INTO sharing_source_session_bindings(incarnation_id) SELECT NULL WHERE NOT ({condition})");
     match backend.sharing_txn(vec![(assertion, values)]).await {
-        Ok(counts) if counts.as_slice() == [0] => Ok(SourceIndexPermissionRead::Ready),
+        Ok(counts) if counts.as_slice() == [0] => Ok(SourcePreparationPermissionRead::Ready),
         Ok(_) => Err(invalid()),
-        Err(error) if lost_proposal(&error) => Ok(SourceIndexPermissionRead::AssertionRefused),
+        Err(error) if lost_proposal(&error) => {
+            Ok(SourcePreparationPermissionRead::AssertionRefused)
+        }
         Err(error) => Err(error),
     }
 }
@@ -1041,12 +1043,12 @@ async fn prepare_media_authority<B: Backend>(
     let rejected_phase = if rejected {
         Some(SourcePreparationPhase::Activation)
     } else {
-        match source_index_permission_read(backend, &authority).await? {
-            SourceIndexPermissionRead::Ready => None,
-            SourceIndexPermissionRead::AssertionRefused => {
+        match source_preparation_permission_read(backend, &authority).await? {
+            SourcePreparationPermissionRead::Ready => None,
+            SourcePreparationPermissionRead::AssertionRefused => {
                 Some(SourcePreparationPhase::Preparation)
             }
-            SourceIndexPermissionRead::Unavailable => {
+            SourcePreparationPermissionRead::Unavailable => {
                 return Ok(SourcePreparationAuthorityRead::Unavailable)
             }
         }
@@ -1597,13 +1599,44 @@ async fn settle_terminal_worker<T: Backend>(
     {
         return Ok(SourceReleaseOutcome::Refused);
     }
-    let PlaybackPrincipal::Sharing {
-        grant_id,
-        viewer_key,
-    } = &binding.principal
-    else {
-        return Err(invalid());
+    let Some(mut observed) = terminal_release_witness(backend, assignment, terminal).await? else {
+        return Ok(SourceReleaseOutcome::Refused);
     };
+    for _ in 0..4 {
+        let outcome = propose_terminal_release(backend, assignment, terminal, &observed).await?;
+        if outcome != SourceReleaseOutcome::Refused {
+            return Ok(outcome);
+        }
+        // Revoking the grant expires this ended session's job lease, and can
+        // commit between the witness read and the release. Propose again only
+        // when a compared row moved; an unchanged witness is a real refusal,
+        // and a row that is no longer this owner's yields no witness.
+        let Some(current) = terminal_release_witness(backend, assignment, terminal).await? else {
+            return Ok(SourceReleaseOutcome::Refused);
+        };
+        if current == observed {
+            return Ok(SourceReleaseOutcome::Refused);
+        }
+        observed = current;
+    }
+    Err(invalid())
+}
+
+/// The mutable rows a terminal release compares in its own write.
+#[derive(PartialEq, Eq)]
+struct TerminalReleaseWitness {
+    /// The exact job lease as an SQL predicate; `0` when there is none.
+    lease_guard: String,
+    previous_update: i64,
+}
+
+/// `None` when a row is not this owner's to release.
+async fn terminal_release_witness<T: Backend>(
+    backend: &T,
+    assignment: &SourceDispatchAssignment,
+    terminal: &crate::domain::MediaSessionRoute,
+) -> Result<Option<TerminalReleaseWitness>, StoreError> {
+    let binding = &assignment.binding;
     let resource = format!("session:{}", binding.incarnation_id);
     let leases = backend.sharing_read("SELECT json_array(owner_node_id,fence,revision,expires_at_ms) AS payload FROM job_leases WHERE resource=$1",vec![resource.into()]).await?;
     let lease_guard = match leases.as_slice() {
@@ -1617,7 +1650,7 @@ async fn settle_terminal_worker<T: Backend>(
                 || expires < 0
                 || expires > terminal.lease_expires_at_ms
             {
-                return Ok(SourceReleaseOutcome::Refused);
+                return Ok(None);
             }
             format!("owner_node_id={} AND fence={fence} AND revision={revision} AND expires_at_ms={expires}",quote(&node))
         }
@@ -1629,8 +1662,33 @@ async fn settle_terminal_worker<T: Backend>(
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|value| *value >= 0 && *value < i64::MAX)
     else {
-        return Ok(SourceReleaseOutcome::Refused);
+        return Ok(None);
     };
+    Ok(Some(TerminalReleaseWitness {
+        lease_guard,
+        previous_update,
+    }))
+}
+
+async fn propose_terminal_release<T: Backend>(
+    backend: &T,
+    assignment: &SourceDispatchAssignment,
+    terminal: &crate::domain::MediaSessionRoute,
+    witness: &TerminalReleaseWitness,
+) -> Result<SourceReleaseOutcome, StoreError> {
+    let binding = &assignment.binding;
+    let PlaybackPrincipal::Sharing {
+        grant_id,
+        viewer_key,
+    } = &binding.principal
+    else {
+        return Err(invalid());
+    };
+    let TerminalReleaseWitness {
+        lease_guard,
+        previous_update,
+    } = witness;
+    let previous_update = *previous_update;
     let now = now_ms()?.max(previous_update + 1);
     let receipt = format!(
         "{:x}",
@@ -1787,10 +1845,6 @@ pub trait SharingSourceSessionStore: Send + Sync {
     /// Same-write permission for actual admitted preactivation media probes.
     /// This grants no physical settlement or route authority.
     async fn authorize_source_media_preparation(
-        &self,
-        authority: &SourceSessionWriteAuthority,
-    ) -> Result<bool, StoreError>;
-    async fn authorize_source_index_preparation(
         &self,
         authority: &SourceSessionWriteAuthority,
     ) -> Result<bool, StoreError>;
@@ -2053,14 +2107,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         &self,
         authority: &SourceSessionWriteAuthority,
     ) -> Result<bool, StoreError> {
-        source_index_permission(self, authority).await
-    }
-
-    async fn authorize_source_index_preparation(
-        &self,
-        authority: &SourceSessionWriteAuthority,
-    ) -> Result<bool, StoreError> {
-        source_index_permission(self, authority).await
+        source_preparation_permission(self, authority).await
     }
 
     async fn prepare_source_media_authority(

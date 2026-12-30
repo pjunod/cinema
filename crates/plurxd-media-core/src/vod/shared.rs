@@ -2105,7 +2105,8 @@ impl Shared {
         } else {
             let index = index.as_ref().expect("copy recipe has a fragment index");
             let policy = shipped_policy(index.timescale);
-            let tracks = track_durations(index, recipe, duration_ms);
+            let audio_end_ms = self.copy_audio_end_ms(recipe, index).await?;
+            let tracks = track_durations(index, recipe, audio_end_ms);
             plurx_core::segplan::plan_copy(index, &policy, &tracks)
         };
         if plan.is_empty() {
@@ -2171,6 +2172,44 @@ impl Shared {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn build_rendition_with_storage(
+        self: &Arc<Shared>,
+        key: &str,
+        index: Option<FragmentIndex>,
+        recipe: Recipe,
+        plan: SegmentPlan,
+        settings: &VodSettings,
+        private_storage: Option<Arc<super::copy_preparation::PreparationAllowance>>,
+        ephemeral_processing: bool,
+        processed_instance_allowance: Option<Arc<ProcessedInstanceAllowance>>,
+        purpose: AttachmentPurpose,
+        admission: &crate::vodencode::FiniteAdmissionRequest,
+    ) -> Result<Arc<Rendition>, String> {
+        // Every build, a create's, a successor's or one resurrected from
+        // disk, admits copied audio only with its evidence, and the
+        // rendition keeps it.
+        let evidence = self.copied_audio_evidence(&recipe, index.is_some()).await?;
+        let rendition = self
+            .build_admitted_rendition(
+                key,
+                index,
+                recipe,
+                plan,
+                settings,
+                private_storage,
+                ephemeral_processing,
+                processed_instance_allowance,
+                purpose,
+                admission,
+            )
+            .await?;
+        if let Some(evidence) = evidence {
+            let _ = rendition.copied_audio_evidence.set(evidence);
+        }
+        Ok(rendition)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_admitted_rendition(
         self: &Arc<Shared>,
         key: &str,
         index: Option<FragmentIndex>,
@@ -2556,6 +2595,8 @@ impl Shared {
             failed: StdMutex::new(None),
             unplaced: StdMutex::new(HashMap::new()),
             landing_origin: tokio::sync::OnceCell::new(),
+            copied_audio: tokio::sync::OnceCell::new(),
+            copied_audio_evidence: std::sync::OnceLock::new(),
             capacity_hold: StdMutex::new(None),
             ahead_hold: AtomicBool::new(false),
             init_notify: Notify::new(),

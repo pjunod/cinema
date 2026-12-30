@@ -325,6 +325,12 @@ pub struct Generation {
     /// warm at the cut. Its origin is a film-global 1024-sample boundary.
     pub encoded_audio_anchor: Option<u64>,
     pub source_audio: Option<crate::transcode::VodSourceAudio>,
+    /// A copy generation's muxed copied audio, verified unit by unit against
+    /// its prepared source evidence and cut by its canonical clock. Its seek
+    /// must start at least one entry before `start_entry`: the landing then
+    /// discards whole fragments, and units the target entry owns are kept
+    /// from them ([`crate::fmp4::Segmenter::lead_in`]).
+    pub copied_audio: Option<crate::fmp4::CopiedAudioClock>,
     /// Frozen output cadence; copy generations have no encoded grid.
     pub encoded_frame_ticks: Option<u32>,
     /// Explicit reconstructed video phase on the encoder's AAC-preroll
@@ -374,6 +380,14 @@ pub struct Generation {
     /// Carry the source's HDR10+ metadata into this encoded generation's
     /// pictures. `None` for copy generations, which keep it in place.
     pub hdr10plus: Option<Hdr10PlusCarriage>,
+}
+
+impl Generation {
+    /// Whether this generation republishes the source's own video samples.
+    /// Only an encoded generation has a frozen output cadence.
+    pub fn is_copy(&self) -> bool {
+        self.encoded_frame_ticks.is_none()
+    }
 }
 
 /// Where film-indexed segments go. Implemented by the rendition layer
@@ -511,6 +525,7 @@ where
     let mut state = GenerationRun {
         hdr10plus,
         generated_copy: None,
+        entry_init: None,
         generation,
         landing_clock,
         fitted_landing_time: None,
@@ -660,6 +675,9 @@ struct GenerationRun<'a, S> {
     hdr10plus: Option<Hdr10PlusState>,
     /// The stripped copy's generated-HDR10+ rewrite, placed at the landing.
     generated_copy: Option<GeneratedCopyRewrite>,
+    /// The served init, held when the index names parameter sets to write into
+    /// random access samples that lack them.
+    entry_init: Option<Init>,
 }
 
 /// Select a fully proven suffix; the only omitted rows are identified preroll
@@ -775,6 +793,15 @@ impl<S: Sink> GenerationRun<'_, S> {
         match self.generation.identity.served_init_for(&muxer) {
             Ok(served) => {
                 self.video_id = served.video().map(|video| video.id);
+                if self.generation.retain_hevc_parameter_sets
+                    && self
+                        .generation
+                        .index
+                        .as_ref()
+                        .is_some_and(|index| !index.promotion.entry_sets.is_empty())
+                {
+                    self.entry_init = Some(served.clone());
+                }
                 if self.fitted() {
                     self.fitted_init = Some(served.clone());
                 }
@@ -841,7 +868,44 @@ impl<S: Sink> GenerationRun<'_, S> {
         }
     }
 
+    /// Hand the generation one fragment per GOP, as its index counts them.
+    ///
+    /// A copy generation is placed and verified by weighing each fragment
+    /// against one index row, and the index pipe carries video alone, so its
+    /// fragments are single GOPs. This pipe's muxer also waits for audio
+    /// before it writes anything (`delay_moov`), and a keyframe that arrives
+    /// while it waits starts no fragment: a landing GOP shorter than the
+    /// audio's lag behind the seek is written together with the next one.
+    /// Such a fragment weighs two rows and matches neither, so it is cut back
+    /// into the fragments the index describes before anything measures it.
     async fn on_fragment(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+        // Only until the generation has landed: the muxer then holds a sample
+        // of every track, and each fragment answers to its own index row.
+        if self.segmenter.is_some() {
+            return self.on_gop_fragment(fragment).await;
+        }
+        let (Some(_), Some(served), Some(video_id), None) = (
+            self.generation.index.as_ref(),
+            self.served.as_ref(),
+            self.video_id,
+            self.audio_segmenter.as_ref(),
+        ) else {
+            return self.on_gop_fragment(fragment).await;
+        };
+        let pieces = crate::fmp4::split_merged_gops(fragment, &served.tracks, video_id).map_err(
+            |error| {
+                Outcome::Failed(Failure::Stream(format!(
+                    "a fragment holding several GOPs could not be separated: {error}"
+                )))
+            },
+        )?;
+        for piece in pieces {
+            self.on_gop_fragment(piece).await?;
+        }
+        Ok(())
+    }
+
+    async fn on_gop_fragment(&mut self, fragment: Fragment) -> Result<(), Outcome> {
         self.check_fragment_retention(&fragment)?;
         // Before anything measures it. The landing matcher compares video
         // byte counts against the index, and the index for a converting
@@ -1457,7 +1521,23 @@ impl<S: Sink> GenerationRun<'_, S> {
             .served
             .take()
             .expect("the landing buffer fills only after the init");
-        let placed = if let Some(limits) = self.memory_limits {
+        let placed = if let Some(clock) = self.generation.copied_audio.take() {
+            if self.memory_limits.is_some()
+                || self.generation.index.is_none()
+                || self.generation.encoded_audio_anchor.is_some()
+            {
+                return Err(landing_failed(
+                    "copied audio is verified only on an ordinary indexed copy".into(),
+                ));
+            }
+            Segmenter::following_copied_audio(
+                init,
+                self.generation.policy,
+                u64::from(start_entry),
+                starts,
+                clock,
+            )
+        } else if let Some(limits) = self.memory_limits {
             let following = if self.finite_indexed {
                 Segmenter::following_copy_bounded
             } else {
@@ -1486,7 +1566,8 @@ impl<S: Sink> GenerationRun<'_, S> {
                     "placing the generation against its plan: {error}"
                 )))
             })?
-            .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets);
+            .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets)
+            .leading_with_soundtrack(self.generation.is_copy());
         self.segmenter = Some(segmenter);
 
         // Drop the first `discards` video-carrying fragments — the index
@@ -1542,8 +1623,9 @@ impl<S: Sink> GenerationRun<'_, S> {
     /// One fragment after the landing: keep verifying the candidate index,
     /// including after earlier segments were published, drop it while the
     /// discard to the target entry is unfinished, and otherwise cut it.
-    async fn feed_landed(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+    async fn feed_landed(&mut self, mut fragment: Fragment) -> Result<(), Outcome> {
         let video_bytes = self.video_bytes_of(&fragment);
+        let mut indexed = None;
         if let (Some(bytes), Some(row)) = (video_bytes, self.verify_row) {
             let expected = self
                 .generation
@@ -1558,19 +1640,56 @@ impl<S: Sink> GenerationRun<'_, S> {
                      {expected:?}"
                 )));
             }
+            indexed = self
+                .generation
+                .index
+                .as_ref()
+                .and_then(|index| index.rows.get(row))
+                .map(crate::fmp4::IndexedFragment::from);
             self.verify_row = Some(row + 1);
+            // After the row was verified, because the index weighs what the
+            // pipe emits, and before the segmenter places the fragment: writing
+            // reads the fragment's times back from its bytes, which that
+            // placement does not touch.
+            if self.discard_remaining == 0 {
+                if let (Some(init), Some(index)) = (&self.entry_init, &self.generation.index) {
+                    index
+                        .promotion
+                        .entry_sets
+                        .fill(init, &mut fragment, row)
+                        .map_err(|error| {
+                            Outcome::Failed(Failure::Stream(format!(
+                                "writing the parameter sets in force at index row {row}: {error}"
+                            )))
+                        })?;
+                }
+            }
         }
         if self.discard_remaining > 0 {
             if video_bytes.is_some() {
                 self.discard_remaining -= 1;
             }
+            let segmenter = self
+                .segmenter
+                .as_mut()
+                .expect("only called once the landing built the segmenter");
+            if segmenter.copies_audio() {
+                segmenter
+                    .lead_in(fragment, indexed)
+                    .map_err(|error| landing_failed(format!("copied audio lead-in: {error}")))?;
+                let held = segmenter.pending_bytes();
+                self.check_memory_bound(MemoryPartition::Segment, held, 0)?;
+            }
             return Ok(());
         }
-        self.push_to_segmenter(fragment).await?;
-        Ok(())
+        self.push_to_segmenter(fragment, indexed).await
     }
 
-    async fn push_to_segmenter(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+    async fn push_to_segmenter(
+        &mut self,
+        fragment: Fragment,
+        indexed: Option<crate::fmp4::IndexedFragment>,
+    ) -> Result<(), Outcome> {
         self.check_fragment_retention(&fragment)?;
         let pending = self
             .segmenter
@@ -1582,7 +1701,11 @@ impl<S: Sink> GenerationRun<'_, S> {
             .segmenter
             .as_mut()
             .expect("only called once the landing built the segmenter");
-        let published = match segmenter.push(fragment) {
+        let pushed = match indexed {
+            Some(row) => segmenter.push_indexed(fragment, row),
+            None => segmenter.push(fragment),
+        };
+        let published = match pushed {
             Ok(published) => published,
             Err(error) => {
                 return Err(Outcome::Failed(Failure::Stream(format!(

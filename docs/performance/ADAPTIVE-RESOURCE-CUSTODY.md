@@ -39,9 +39,9 @@ application owner is gone. Nonzero original overage is not cleared by task non-e
 Eight runtime/codec regressions are authored for these paths; exact-source
 compilation and behavioral execution are pending. This implements selected
 planning closure, not complete R1 selective recovery, native peak bounds or
-legacy admission coverage. Startup still refuses if
-`has_unreconciled_custody()` remains true after reconciliation, before competing
-legacy native work; its remaining replacement is tracked in the ledger.
+legacy admission coverage. Custody that stays unreconciled after startup
+reconciliation is held and charged while the daemon serves; see
+[Current refusal and platform behavior](#current-refusal-and-platform-behavior).
 
 ## Restart closure of fixed planning graphs — PID namespace extinction
 
@@ -70,8 +70,10 @@ those owner rows and their registration order and checks the request
 fingerprint, so an edited audit fails. A different token, a non-init owner,
 an unknown boot or namespace, a witness registered or started earlier, and any
 graph with scratch, cgroup, tuner, remote or direct-source custody all stay
-held. A changed boot is not used. Native cgroup leaves are not P members; the
-native factory's clean-parent check fences them. The startup gate is unchanged.
+held. A changed boot is not used to settle them; it only stops them from being
+charged or counted ([amendment of 2026-12-23](#current-refusal-and-platform-behavior)). Native cgroup leaves are not P members; the
+native factory's clean-parent check fences them. A start removes only the empty
+ones. The startup gate is unchanged.
 
 ## Historical storage and bridge record through b63cb217c
 
@@ -189,8 +191,13 @@ Worker RPC/admission/publication composition remains open, not advertised ready.
 Unreconciled custody is contained per obligation; it never stops the daemon.
 A recovered job that startup cannot close keeps its original owner and its full
 ledger charge, its protected paths stay excluded from every sweeper
-(`protects_output_path`), and startup scratch cleanup preserves the managed
-scratch root while any recovered obligation exists. Everything else serves.
+(`protects_output_path`), and startup scratch cleanup skips exactly those paths,
+matched by path or, inside the scratch root, by inode, and the directories
+leading to them. It preserves a whole managed scratch root only when a held path
+covers that root, the held paths cannot be read, or the tree exceeds the cleanup
+ceiling on entries or depth. An entry that cleanup refuses, such as a symbolic
+link, normally fails startup; while a job is held it is logged and the rest of
+the scratch waits for a later start. Everything else serves.
 Only a journal or storage failure, which makes every charge untrustworthy,
 fails startup. A successful root wait or file close alone does not establish
 descendant extinction.
@@ -202,6 +209,158 @@ init of a different namespace, or recycled the old nsfs token
 fixed planning graphs and rolling-copy graphs whose scratch already reached
 RetiredClosed (the daemon exited between scratch retirement and the graph's
 final settlement).
+
+The installation lock carries that proof, so `plurxd` keeps one duplicate of it
+until the process exits. Shutting down and dropping the store does not release
+it, and the next daemon cannot start while the old one still finishes blocking
+work.
+
+A rolling-copy close commits its scratch retirement and its graph settlement
+separately. The retired grace and the last application alias lie between them,
+so the two cannot share a transaction without hiding the retired scratch from
+startup recovery. A graceful shutdown closes that window instead: after HTTP has
+drained it retires every rolling copy, ends the grace and waits, for about 30
+seconds at most (5 when the database's Raft core has died), until no copy that can still settle is unsettled. A hard kill, or a
+copy that misses that deadline, is left to startup. If the old daemon was init of
+a PID namespace, as in a container, startup settles a copy whose scratch was
+already retired, and removes the output of any other copy as described below.
+Otherwise the copy stays held and charged.
+
+**Amendment, 2026-12-23 — a direct play of an ended daemon is not charged.**
+Startup proves that an earlier daemon has ended when it was init of a destroyed
+PID namespace (above) or ran on an earlier boot. It then charges nothing for
+that daemon's direct sources and read domains, which were only its own
+descriptors and threads. After a reboot the same holds for its fixed planning
+graphs. The proof is process-local (`resource_custody/ended_processes.rs`): the
+journal keeps those rows unsettled and every start derives the answer again,
+because an older release refuses a journal that settles with a proof it does not
+know. The journal's own producer check skips the same rows: a planning graph
+that a reboot ended holds no producer slot, so it cannot refuse a producer that
+the ledger admits. (Until 2026-12-26 only the ledger skipped them. One leftover
+planning graph of unknown peak then made the journal refuse every new process
+producer, on every start.) They still count toward the journal's limit of 1,024
+active obligations.
+At that limit the journal refuses new work; it always opens. Startup warns with
+the count and the limit, and `resource_ownership.ended_custody` in the system
+report shows both, because `unreconciled_custody` leaves these rows out.
+Every proof from a later daemon relies on `.plurxd.lock`: a later daemon on the
+same data directory proves that the earlier one let go of the lock, and so
+ended. A data directory on a filesystem without working locks is unsafe. Two
+live daemons could open it, and the second would write off work that the first
+still does.
+What has scratch or output, a contained root, hardware, a tuner or a remote
+attempt stays charged by this rule, because files outlive the proof. A
+daemon that was not PID 1 proves nothing on the same boot.
+
+**Amendment, 2026-12-28 — an encode or a copy that a reboot ended holds its
+files and no producer slot.** Its row has scratch, so the rule above keeps it.
+Until this change it was kept whole, with the unknown peak of a process that the
+reboot had ended. One such peak excludes every other producer, in the ledger and
+in the journal. So a host that went down during an encode, a rolling copy or an
+indexed copy refused every new one, at every later start, and nothing settled
+the row.
+
+A reboot ends every process of the earlier boot, whether or not the daemon was
+PID 1 and whether or not the job had a cgroup of its own. If the owner of such a
+producer, and every instance that adopted it, ran on an earlier boot, the ledger
+now charges only the job's `scratch_bytes`. Its processes, CPU, memory,
+descriptors and hardware sessions ended with the boot. The journal's producer
+check skips the same rows, from the same set
+(`ended_processes::rebooted_producers`). A tuner, a remote attempt or a row of
+the older untyped format stays charged in full. A rolling copy that is also
+proven extinct (amendment of 2026-12-20) keeps that rule's charge, with its
+memory and descriptors.
+
+A trial encode is treated the same, but keeps its trial group, because an older
+release refuses a journal with two. No new trial starts while the row is
+unsettled: a request gets no trial permit and uses ordinary admission. The group no longer refuses the ledger's support reservations,
+without which no contained producer starts.
+
+The proof is process-local, as above: nothing is written, and an older release
+opens the journal. The row still counts as unreconciled custody. Its output
+stays on disk, protected and never served, because this start does not remove
+it (see the table below). Each such reboot therefore adds a row and its scratch
+charge, towards the limit of 1,024 rows and the scratch limit. Startup warns with
+the count, and `resource_ownership.ended_custody.rebooted_producers` in the
+system report shows it.
+
+**Amendment, 2026-12-23 — the output of an encode or a rolling copy whose
+container ended is removed at the next start.** An indexed copy counts as an
+encode. This applies to a software root on the same boot, and only to removal:
+output of the ended run is never served or continued. The old daemon must have
+been the init of the PID namespace that ended.
+
+An uncontained root's own record names its PID namespace, and that must be the
+one that ended. A contained root ("native" in the code: launched into a cgroup of
+its own below the delegated root, whatever it encodes) records neither its
+namespace nor its cgroup, only that its recovery is live-only. Its process is
+still known to have ended. A process creates children only in its own PID
+namespace or in one below it, and both end with the daemon that is their init.
+So the end of the daemon's namespace is accepted for a contained root if the
+journal has its process, and nothing weaker is.
+
+As a second check, the daemon compares the namespace of each contained process
+with its own right after the launch. If they differ, it records no process and
+cleans up as after any failed launch. If the kernel does not show the namespace,
+the launch goes on. The kernel hides it for a process that the daemon may not
+trace, and the rule above does not depend on this check.
+
+After a daemon exit in a PID namespace that still exists the root stays held: the
+process may be alive, and no row says in which cgroup to look.
+
+At startup the daemon also removes the empty cgroups that earlier daemons left
+below the delegated root. It does this under the installation lock and before its
+first launch. The kernel refuses to remove a cgroup that has a process or a child
+cgroup, and the daemon ends no process to change that. The lock covers one
+installation, so **a delegated root belongs to one installation**. With two, one
+could remove the empty cgroup that the other is about to launch into, and that
+launch would fail.
+
+A restarted container has another mount namespace, so its start compares what a
+remount keeps: the inodes of the rendition root, the output directory and every
+file, the file lengths, and that all of them lie on one filesystem and mount.
+The mount id is never compared with the recorded one. The device number is, if
+it belongs to a block device: another number is another disk. An anonymous
+number (major 0: overlay, btrfs, tmpfs, ZFS, NFS) belongs to the mount and may
+change. One foreign or different entry leaves the whole output in place and
+charged. A missing file or output directory counts as removed, with one
+exception below.
+
+The start writes the retirement events that a live daemon writes, and the
+settlement, in one transaction. It checks and removes the files once the journal
+has accepted every row, and commits after that. It records no holder: the format
+admits none after the first one has written a cleanup event. An older release
+replays all of these rows.
+
+If this daemon crashes too, or a file cannot be removed, or the commit fails,
+the rows are still those of the ended daemon. The job stays held, the daemon
+starts, and the next start tries again. The same holds if the journal refuses to
+close the readers of an interrupted rolling copy. Only a commit with an unknown
+result stops the start. A journal with a history that cannot be read also stops
+it, even if the history is that of one job: the charges of the other jobs could
+then not be trusted either.
+
+Work in flight at the crash is written down as ended: a sync or read as failed, a
+removal as complete, a reader as closed. A write is recorded as never entered
+although it may have put a file on disk, which this start removed. The format
+has no other outcome that leaves no file and does not hold the job. An unrecorded
+file is accepted only under the two names of the one write in flight and up to
+its planned length.
+
+These stay held at every later start:
+
+| Held | Why | What an operator can do |
+|---|---|---|
+| The container was recreated and the rendition root was in its own layer | The recorded root is gone with the old layer, and the new one has another inode | Keep the rendition root on a volume, before the crash |
+| The disk of the rendition root has another block device number on the same boot | Another number is another disk | Attach the disk so that it gets the old number, and start again before a reboot |
+| The daemon ended between the removal and the commit, and the rendition root is itself the top of a mount with an anonymous device (btrfs subvolume, ZFS dataset, NFS, tmpfs) | The top directory of each such filesystem has the same inode, and the kernel reuses the device number. A missing directory then does not say whether the output is gone or another filesystem is mounted | Make the rendition root a directory below the mount, before the crash |
+| A write had already failed, a removal had an unknown result, or the output was being handed over for reuse | The record does not say what is on disk | None |
+| The process of the job was not recorded yet, or the daemon was not PID 1 | Nothing proves that every process has ended | Run the daemon as PID 1, before the crash |
+| A contained job whose daemon ended in a PID namespace that still exists | The process may be alive, and no row names its cgroup | Run the daemon as PID 1, before the crash |
+| Anything after a reboot, and finished output after a container restart | Not part of this change. An unfinished job is then charged for its files only (amendment of 2026-12-28) | None |
+
+No supported action releases the charge of a job that is held for good. Do not
+edit or delete the journal to get it back.
 
 **Amendment, 2026-12-20 — an extinct joined rolling copy stops serializing
 admission.** The rule above stands: a root wait and closed pipes alone are not
@@ -219,12 +378,73 @@ wait is the whole tree's. Only then does the role spend
 its extinct-copy charge: process, CPU and unknown producer peak leave the live
 ledger; memory, handles and scratch stay charged while the output is
 protected. This is not restart's proof: restart projects the same charge only
-from the PID-namespace `RollingCopyReadersExtinctV1`. The change is
-ledger-only: the journal keeps full R and the unknown-peak claim until
-settlement, so restart derives its charge from its own proof as before.
+from the PID-namespace `RollingCopyReadersExtinctV1`. The durable row does not
+change: the journal keeps full R and the unknown-peak claim until settlement,
+so restart derives its charge from its own proof as before.
 An unfiltered root (a kernel without seccomp errno filters spawns it without
 the filter), a never-entered copy, a non-empty group, contained roles, trial
 members, shared families and fenced ledgers keep full R.
+
+**Amendment, 2026-12-22 — both books admit the next producer, so both honour
+the extinction.** The amendment above changed only the ledger. The journal
+applies the same one-unknown-producer rule inside each prepare and still
+counted the joined copy's unsettled row, so the ledger admitted a replacement
+stream that the journal then refused. The join now records the live fact in the
+journal's process-local memory before the ledger stops counting the copy, and
+the prepare's claim check skips such a row. The row must still be this owner's
+untrialed, unsettled, one-root rolling copy; any other row keeps its peak.
+Nothing about the fact is persisted, and it settles or refunds nothing.
+
+Two unsettled unknown-peak rows can therefore exist. A restart that proves the
+old namespace extinct projects or closes them as before. One that cannot prove
+it holds both: `memory_claims_fit` refuses every new producer while restored
+claims conflict, and stops refusing when reconciliation has settled them. There
+is no separate sticky fence.
+
+A planning prepare the journal definitely refused (`CommitCertainty` other than
+`Unknown`) has no obligation to settle. Cleanup returns P's charge on its
+retained inputs and its own sealed graph's native-absence witness, then M's on
+its application alias fence. An uncertain commit keeps both charged. The claim
+conflict has its own `ErrorKind::ProducerBusy`, which a rolling start answers
+as waitable capacity (503 `transcode_capacity_pending`).
+
+**Amendment, 2026-12-26 — one failed journal write no longer refuses every
+later stream.** The journal refuses every new prepare and arm behind an
+operation whose COMMIT outcome is unknown. Two faults made that permanent until
+restart: every storage error counted as unknown, even one that never reached
+COMMIT, and nothing ever submitted an uncertain prepare again. Now:
+
+| Where the prepare failed | Certainty | What follows |
+|---|---|---|
+| Before COMMIT, storage errors included | `RolledBack` | Nothing was stored. Later prepares continue and the producer's own cleanup returns the charge. |
+| At COMMIT or after it | `Unknown` | The whole charge stays, and later prepares and arms wait. |
+
+The existing maintenance pass (`maintain_planning_cleanup`) resolves an unknown
+prepare of any kind of producer. Once per pass it submits the same retained
+command with the same operation ID. The journal then finds the stored result, or
+reads that there is none and commits it, so nothing is charged twice. If that
+second attempt is refused after the journal read that the operation is absent,
+the refusal is definite. If the journal still cannot be read, the prepare stays
+unknown and held until the next pass. Resolving refunds nothing: the result goes
+back to its original bundle, and that producer's cleanup settles it.
+
+**Amendment, 2026-12-27 — a direct play the journal refused gives its slot
+back.** The retirement of a direct source that never opened its file asked for
+its prepare to succeed first. After a definite refusal it never could, so the
+daemon asked again every second, and the play kept one of the 64 owner slots
+and its memory charge until restart. Retirement now takes the refusal as its
+proof, as planning, copy and finite producers do: the open request is still
+unused, so nothing native exists to close, and no durable row exists to settle.
+Each role is refunded once, after its application owner has closed. If the
+refused prepare also carried the shared read domain, that domain takes no new
+source and leaves with its last member. An uncertain commit is not a refusal
+and stays held for the pass above.
+
+A prepare that was stored but may no longer open (its deadline passed during a
+slow commit, the capacity epoch moved, or the daemon is draining) kept its slot
+the same way. It is no longer cancelled under its living application owner. The
+source is refused, and its retirement records that it never opened and settles
+it. Retiring asks for no new admission.
 
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,
@@ -239,6 +459,25 @@ keeps ordinary legacy behavior and has NO physical ledger; that is not zero
 usage or permission for adaptive expansion. Existing authority there refuses.
 There is no fallback from a failed Unix journal open to empty accounting.
 
+## Container restart tests
+
+The tests that kill a daemon inside a container of its own are opt-in. No CI
+job runs them, because the containers of the CI hosts refuse PID and mount
+namespaces. Run them before shipping a change to how a restarted daemon clears
+what an ended container left behind:
+
+```bash
+make container-restart-check
+```
+
+It needs Linux and either root or a user who may create user namespaces, and
+FFmpeg with libx264. The tests of contained jobs also need x86_64, a user other
+than root, and a delegated cgroup v2 directory that nothing else uses, named in
+`PLURX_TEST_FINITE_NATIVE_ROOT`. Without that variable they are listed as not
+selected. The target prints one line per test and fails when a selected test
+did not run. `BINARY` takes a prebuilt `plurx-core` test binary instead of
+building one; the source path that it was built from must exist on that host.
+
 ## Backup, copies and moves
 
 This local authority is not part of logical cluster snapshots or peer state
@@ -248,12 +487,38 @@ relabel obligations when changing node identity. The offline restore/reidentity
 integration and its refusal cases remain part of the implementation backlog.
 A logical backup of a fresh node never settles the source node's physical work.
 
-The private v1 witness binds the retained directory's platform, canonical path,
-device and inode. It rejects detectable moves/copies and same-path directory
-replacement without rewriting identity. This is an installation-LOCATION guard,
-not authenticated host/deployment continuity, old-owner fencing or a refund.
-Missing/unknown identity does not migrate automatically. A remount may
-conservatively refuse; no supported move, rebind or force-adopt API exists.
+The private witness (`installation.json`) binds the retained directory's
+platform, canonical path, inode and, on Linux, filesystem. It rejects detectable
+moves/copies and same-path directory replacement without rewriting identity. This
+is an installation-LOCATION guard, not authenticated host/deployment continuity,
+old-owner fencing or a refund. No supported move, rebind or force-adopt API exists.
+
+**Amendment, 2026-12-25 — a new device number is still the same installation.**
+Linux assigns device numbers when it probes NVMe partitions, activates LVM
+volumes or mounts btrfs and ZFS, and macOS assigns them at mount. A reboot can
+change them. The witness used to compare the number on Linux, so a server whose
+NVMe partition came back as 259:10 instead of 259:4 refused to start with
+"custody installation binding differs". The number is still written, for diagnosis
+only.
+
+On Linux the identity is now version 2 and names the filesystem: `ext:`, `btrfs:`
+and `zfs:` with the `statfs` filesystem ID, `xfs:` with the UUID, because XFS puts
+its device number in that ID. A version 1 identity, which names no filesystem, is
+accepted on platform, path and inode, and replaced with version 2 at the next
+start, with a warning if the device number differs. That first start cannot detect
+a copy on another filesystem at the same path that kept the inode number, as a
+block clone, `zfs send` or `btrfs send` can. macOS keeps version 1.
+
+- A release from before this change refuses a version 2 witness ("invalid"), as it
+  refuses a newer journal schema. Rolling back past it needs a newer build, not an
+  edit of the file.
+- A filesystem whose own ID changes is another filesystem to this guard:
+  `tune2fs -U`, `xfs_admin -U`, `btrfstune -u`, a btrfs snapshot put in place of
+  the subvolume, or a cloned btrfs disk that is mounted while its original is (the
+  one mounted second gets a temporary ID, so the mount order decides). Restore the
+  ID, or keep the original disk. A filesystem with an all-zero ID is refused.
+- A crash while the witness is replaced leaves `installation-<uuid>.pending`. The
+  next start removes it once the published witness is verified.
 
 Matching fields do not detect coherent VM/filesystem clones, inode reuse,
 coincident cross-host identities or old DB+witness bytes restored INTO the same

@@ -75,6 +75,7 @@ internal data class SentStream(
                         channels = audio.numberValue("channels")?.takeIf { it.value > 0 },
                         bitrateBps = audio.numberValue("bitrate_bps")?.takeIf { it.value > 0 },
                         language = audio.textValue("language"),
+                        objectAudio = audio.textValue("object_audio"),
                     )
                 },
             )
@@ -149,7 +150,9 @@ internal data class SentAudio(
     val channels: SentValue<Long>? = null,
     val bitrateBps: SentValue<Long>? = null,
     val language: SentValue<String>? = null,
+    /** Object audio the sent track carries; null when none or when the server does not say. */
+    val objectAudio: SentValue<String>? = null,
 ) {
     val copies: Boolean get() = action?.value == "copy"
-    val values: List<SentValue<*>> get() = listOfNotNull(action, sourceIndex, codec, channels, bitrateBps, language)
+    val values: List<SentValue<*>> get() = listOfNotNull(action, sourceIndex, codec, channels, bitrateBps, language, objectAudio)
 }

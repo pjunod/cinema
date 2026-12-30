@@ -42,9 +42,11 @@ impl GrowingActivity {
         let mut last = self.0.lock().expect("Source growing activity");
         *last = (*last).max(now);
     }
-    pub(crate) fn expired_at(&self, now: Instant) -> bool {
+    pub(crate) fn idle_at(&self, now: Instant) -> Duration {
         now.saturating_duration_since(*self.0.lock().expect("Source growing activity"))
-            >= Duration::from_millis(u64::from(GROWING_LEASE_TIMEOUT_MS))
+    }
+    pub(crate) fn expired_at(&self, now: Instant) -> bool {
+        self.idle_at(now) >= Duration::from_millis(u64::from(GROWING_LEASE_TIMEOUT_MS))
     }
 }
 
@@ -181,6 +183,10 @@ impl SourceGrowingBacking {
     pub(crate) fn activity_expired_at(&self, now: Instant) -> bool {
         self.activity.expired_at(now)
     }
+    /// How long since the viewer last made contact.
+    pub(super) fn idle_at(&self, now: Instant) -> Duration {
+        self.activity.idle_at(now)
+    }
     fn activity_expired(&self) -> bool {
         self.activity_expired_at(Instant::now())
     }
@@ -269,6 +275,7 @@ impl SourceViewerActor {
             source: None,
             source_request: None,
             writer: std::sync::OnceLock::new(),
+            direct_bytes: false,
         };
         let initial = self.0.gate.current_owned(&self.0.assignment).await?;
         // An observation older than its bound is refreshed by the next read.
@@ -526,6 +533,7 @@ impl SourceViewerActor {
                             file_id: backing.file.id,
                             start_seconds: backing.request.start_seconds,
                             media_origin_seconds: origin,
+                            film_zero_seconds: 0,
                             codecs,
                             supplemental_codecs,
                             frame_rate: frozen_video_frame_rate(probe.as_deref()),
@@ -577,7 +585,7 @@ impl SourceViewerActor {
                                 .and_then(|name| name.strip_suffix(".vtt"))
                                 .and_then(|name| name.parse::<u64>().ok())
                                 .ok_or(unsupported)?;
-                            // The same windowed sparse read the full-VOD
+                            // The same windowed sparse read an encoded
                             // Source uses; no separate whole-track extraction.
                             let bytes = tracks
                                 .segment(
@@ -817,6 +825,8 @@ impl TranscodeManager {
         );
         *stage = "growing.copy_admission";
         let permit = self.admit_source_copy(deadline).await?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.source_workers.copy_admitted.hold().await;
         *stage = "growing.rendition_owner";
         let owners = Arc::new(SourceRenditionOwners::default());
         let source_owner = owners
@@ -1426,19 +1436,20 @@ impl TranscodeManager {
                             checkpoint.first_frame_rendered
                                 && notified_manifest.as_ref() != Some(&checkpoint.manifest_sha256)
                         })
+                        .zip(files.raw_canonical_init())
                         .zip(files.canonical_init())
-                        .map(|(checkpoint, init)| (init, checkpoint))
+                        .map(|((checkpoint, raw_init), init)| (raw_init, init, checkpoint))
                 };
                 // A range carrying generated HDR10+ is not the bytes an
                 // Analysis fill of the plain copy would seal.
                 let candidate =
                     candidate.filter(|_| backing.recipe.video.hdr10plus_generated().is_none());
-                if let Some((init, checkpoint)) = candidate {
+                if let Some((raw_init, init, checkpoint)) = candidate {
                     // Advisory only: a failed authority read skips this
                     // notification; authority loss is the renewal tick's call.
                     if let Ok(authority) = owner.gate.current_owned(&owner.assignment).await {
                         let manifest = checkpoint.manifest_sha256.clone();
-                        let message=crate::copy_analysis::CompletedCopyRange{file:Arc::clone(&backing.file),catalog_namespace:backing.catalog_namespace.clone(),source:backing.observation_source.clone(),authority:crate::copy_analysis::CopyObservationAuthority::Source{assignment:Box::new(owner.assignment.clone()),authority:plurx_core::store::analysis_coordination::AnalysisSourceInterestAuthority::Active(authority)},range_id:backing.range_id,range_epoch:backing.range_epoch,init,checkpoint,recipe:backing.recipe.clone()};
+                        let message=crate::copy_analysis::CompletedCopyRange{file:Arc::clone(&backing.file),catalog_namespace:backing.catalog_namespace.clone(),source:backing.observation_source.clone(),authority:crate::copy_analysis::CopyObservationAuthority::Source{assignment:Box::new(owner.assignment.clone()),authority:plurx_core::store::analysis_coordination::AnalysisSourceInterestAuthority::Active(authority)},range_id:backing.range_id,range_epoch:backing.range_epoch,raw_init,init,checkpoint,recipe:backing.recipe.clone()};
                         if deps.copy_analysis.notify(message) {
                             notified_manifest = Some(manifest);
                         }

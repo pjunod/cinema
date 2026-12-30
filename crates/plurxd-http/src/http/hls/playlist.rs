@@ -307,33 +307,6 @@ async fn native_master_local_before(
             ),
         }
     }
-    // Apple's multivariant eligibility check rejects UHD Blu-ray-style HEVC
-    // High-tier declarations before VideoToolbox sees bytes it can decode.
-    // With no native text renditions, the wrapper buys this session nothing:
-    // serve the same proven fMP4 media playlist from this capability URL. The
-    // initialization-segment response translates the tier declaration into
-    // the Apple eligibility envelope without changing the coded picture.
-    // Bitmap/styled subtitles already use burn-in, so they do not depend on a
-    // multivariant subtitle group.
-    if prepared.is_none()
-        && query.diagnostic.is_none()
-        && should_serve_high_tier_media_playlist(&file, &context)
-    {
-        tracing::info!(
-            target: "plurxd::http::hls",
-            session = %crate::transcode::session_log_id(session),
-            codecs = %context.codecs,
-            "serving high-tier HEVC through the direct media-playlist envelope"
-        );
-        return video_playlist_local_before(
-            state,
-            session,
-            "master.m3u8",
-            playlist_deadline,
-            request_deadline,
-        )
-        .await;
-    }
     let master = if let Some(catalog) = prepared {
         let media = catalog
             .media(&file)

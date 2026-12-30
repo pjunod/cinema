@@ -234,6 +234,51 @@ async fn a_viewer_waiting_at_the_turn_leaves_the_row_queued() {
     }
 }
 
+/// Seek bar pictures of an opened film hold one thread beside the lane. They
+/// leave for an output whose turn came; it is not refused because of them.
+#[tokio::test]
+async fn pictures_beside_the_lane_leave_for_an_output_at_its_turn() {
+    for encoded in [false, true] {
+        let (store, file, base) = d2_store_with_file().await;
+        let manager = node(&store, base.path());
+        if encoded {
+            d2_queue_encoded_row_sized(&store, &file, NODE, "aside", file.size, 64 << 20).await;
+        } else {
+            d2_queue_copy_row(&store, &file, NODE, "aside").await;
+        }
+        let lane = manager.background_heavy_gate();
+        let job = lane.acquire_owned().await.expect("the lane");
+        let pictures = manager
+            .admit_wanted_scrub_previews(None)
+            .await
+            .expect("pictures run beside the job");
+        drop(job);
+        let mut pass = PreparationPass::default();
+        let mut claiming = Box::pin(claim(&store, &manager, OUTPUTS, i64::MAX, &mut pass));
+        let asked = async {
+            while !manager.wanted_scrub_previews_must_wait() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let claimed = tokio::select! {
+            biased;
+            claimed = &mut claiming => claimed,
+            () = asked => {
+                drop(pictures);
+                claiming.await
+            }
+        };
+        match claimed {
+            Some(PreparationClaim::Copy(_, active, _turn)) if !encoded => active.finish().await,
+            Some(PreparationClaim::Encoded(_, active, _turn)) if encoded => active.finish().await,
+            _ => panic!(
+                "the output takes its turn; left behind: {:?}",
+                pass.refusals
+            ),
+        }
+    }
+}
+
 #[tokio::test]
 async fn giving_up_ends_the_wait_and_leaves_no_place_in_the_queue() {
     let (store, file, base) = d2_store_with_file().await;

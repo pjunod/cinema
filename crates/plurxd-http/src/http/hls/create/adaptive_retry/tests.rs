@@ -1,6 +1,7 @@
 //! Real SQLite request/attempt transactions through the production coordinator.
-//! No worker or native graph is registered: the absent-owner cancellation path
-//! may Fence, but these tests never invent a worker Close or native receipt.
+//! No worker or native graph is registered. Without resource custody the
+//! absent-owner cancellation path may only Fence; with it, the worker's own
+//! ownerless Close runs. No test invents a worker Close or native receipt.
 use super::*;
 use plurx_core::{
     domain::MediaSessionRequestClaim,
@@ -838,4 +839,273 @@ async fn a_prepare_counts_its_remote_outcome_exactly_once() {
         !recorded,
         "an unclassified failure is left for the caller to count"
     );
+}
+
+/// A peer's offer can outlive the start of its own maintenance or restart by
+/// up to one heartbeat. The replicated Claim then refuses it, and the create
+/// has to move on rather than hold on an outcome it wrongly calls unknown.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_under_a_durable_outage_is_passed_over_and_the_next_worker_claims() {
+    crate::http::cluster_operations::tests::adaptive_outage_http_regressions::run_owned(
+        |fixture| {
+            Box::pin(async move {
+                let state = fixture.state().clone();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                let (mut context, first) = request(&state).await;
+                // The fixture's only node stands in for the fenced worker, and
+                // another node is the origin.
+                let _outage = fixture.outage(Duration::from_secs(60)).await;
+                let mut origin = state.clone();
+                origin.node_id = "origin-node".into();
+                let notes = crate::media_pool::RemotePlacementNotes::default();
+                assert!(
+                    matches!(
+                        crate::media_pool::REMOTE_PLACEMENT_NOTES
+                            .scope(
+                                notes.clone(),
+                                claim_original(&origin, &mut context, first.clone(), deadline)
+                            )
+                            .await,
+                        Err(AdaptiveOriginFailure::NextWorker(_))
+                    ),
+                    "a fenced worker is a refusal, not an unknown Claim"
+                );
+                assert_eq!(
+                    notes
+                        .lock()
+                        .expect("placement notes")
+                        .iter()
+                        .map(|(reason, worker, _)| (*reason, worker.clone()))
+                        .collect::<Vec<_>>(),
+                    [(
+                        crate::cluster_features::Reason::WorkerFailed,
+                        first.key.worker_node_id.clone()
+                    )],
+                    "the skipped remote worker is counted once"
+                );
+                assert!(context.attempts.is_empty(), "no attempt was claimed");
+                assert_eq!(
+                    current_status(&state, &first.binding, deadline)
+                        .await
+                        .expect("status"),
+                    None
+                );
+                let next = claim(
+                    &state,
+                    &mut context,
+                    candidate(&first, "next-worker"),
+                    deadline,
+                )
+                .await;
+                assert_eq!(next.key.ordinal, 1, "the refusal spent no ordinal");
+                assert_eq!(next.binding, first.binding);
+            })
+        },
+    );
+}
+
+#[tokio::test]
+async fn an_expired_original_deadline_claims_no_worker() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let fixture = crate::transcode::HlsDeliveryFixture::publish_without_process(
+        dir.path(),
+        &Uuid::new_v4().to_string(),
+    )
+    .await;
+    let state = &fixture.state;
+    let (mut context, first) = request(state).await;
+    let binding = first.binding.clone();
+    assert!(matches!(
+        claim_original(state, &mut context, first, tokio::time::Instant::now()).await,
+        Err(AdaptiveOriginFailure::Hold(_))
+    ));
+    let later = tokio::time::Instant::now() + Duration::from_secs(30);
+    assert_eq!(
+        current_status(state, &binding, later)
+            .await
+            .expect("status"),
+        None,
+        "a late candidate leaves no durable claim"
+    );
+}
+
+/// Two workers were lost after Claim. Neither proved its cleanup, so a third
+/// candidate would let one viewer hold three workers at once.
+#[tokio::test]
+async fn two_lost_workers_with_unproved_cleanup_hold_every_later_candidate() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let fixture = crate::transcode::HlsDeliveryFixture::publish_without_process(
+        dir.path(),
+        &Uuid::new_v4().to_string(),
+    )
+    .await;
+    let state = &fixture.state;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut context, first) = request(state).await;
+    let first = claim(state, &mut context, first, deadline).await;
+    // No worker answers Cancel, so each Fence comes from the Store fallback.
+    fence_original(state, &mut context, &first, deadline)
+        .await
+        .expect("first lost worker is fenced");
+    let second = claim(
+        state,
+        &mut context,
+        candidate(&first, "second-worker"),
+        deadline,
+    )
+    .await;
+    fence_original(state, &mut context, &second, deadline)
+        .await
+        .expect("second lost worker is fenced");
+    let before = current_status(state, &first.binding, deadline)
+        .await
+        .expect("status")
+        .expect("both lost attempts");
+    assert_eq!(before.attempts.len(), 2);
+    assert!(before
+        .attempts
+        .iter()
+        .all(|row| row.phase == AttemptPhase::Cleanup));
+    assert!(matches!(
+        claim_original(
+            state,
+            &mut context,
+            candidate(&first, "third-worker"),
+            deadline
+        )
+        .await,
+        Err(AdaptiveOriginFailure::Hold(_))
+    ));
+    assert_eq!(
+        current_status(state, &first.binding, deadline)
+            .await
+            .expect("status"),
+        Some(before)
+    );
+}
+
+/// A lost worker's Fence stops it from winning. It does not prove that its
+/// work ended, so a retry which needs that proof stops at the same cutoff.
+#[tokio::test]
+async fn a_lost_workers_fence_is_not_its_cleanup_receipt() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let fixture = crate::transcode::HlsDeliveryFixture::publish_without_process(
+        dir.path(),
+        &Uuid::new_v4().to_string(),
+    )
+    .await;
+    let state = &fixture.state;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut context, first) = request(state).await;
+    let first = claim(state, &mut context, first, deadline).await;
+    fence_original(state, &mut context, &first, deadline)
+        .await
+        .expect("lost worker is fenced");
+    let cutoff = tokio::time::Instant::now() + Duration::from_millis(200);
+    assert!(!policy_refusal_retry_ready(state, &first, cutoff).await);
+    assert!(tokio::time::Instant::now() >= cutoff);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_draining_or_restarted_worker_refuses_register_without_ending_the_create() {
+    use crate::media_pool::{remote_placement_count, RemotePlacementOutcome};
+    for (status, body) in [
+        (
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            crate::serving_fence::RESTART_DRAIN_JSON.as_bytes(),
+        ),
+        (reqwest::StatusCode::CONFLICT, b"".as_slice()),
+    ] {
+        let failed = remote_placement_count(RemotePlacementOutcome::Failed);
+        assert!(matches!(
+            register_http_refusal("node-b", status, body),
+            AdaptivePrepareFailure::Retry(_)
+        ));
+        assert!(remote_placement_count(RemotePlacementOutcome::Failed) > failed);
+    }
+}
+
+/// Two attempts of a source-scoped create name the same source domains, so the
+/// next worker can claim only after the first attempt is Closed. A worker that
+/// refused before registering has to close it within the create's own cutoff.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_source_scoped_create_reaches_the_next_worker_after_an_unregistered_attempt() {
+    use plurx_core::adaptive_resources::runtime::attempt_root;
+    use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary};
+    let (_dir, runtime, _root, _client) = attempt_root::bookkeeping_fixture().await;
+    let mut state = crate::http::internal_media_sessions::output_capture_test_state();
+    state.resource_runtime = Some(std::sync::Arc::clone(&runtime));
+    let library = state
+        .store
+        .create_library(&NewLibrary {
+            name: "scoped".into(),
+            paths: vec!["/media/scoped".into()],
+            kind: LibraryKind::Movies,
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = state
+        .store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "scoped".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let file = state
+        .store
+        .upsert_file(
+            item,
+            "/media/scoped/source.mkv",
+            10,
+            100,
+            &Default::default(),
+        )
+        .await
+        .expect("file");
+    let generation = state
+        .store
+        .playback_planning_snapshot(file, &[])
+        .await
+        .expect("planning row")
+        .expect("planning snapshot")
+        .generation;
+    let scope = state
+        .store
+        .adaptive_source_scope(file, 10, 100, generation)
+        .await
+        .expect("source scope")
+        .expect("scanned source");
+    assert!(!scope.resource_keys.is_empty());
+
+    let (_, mut first) = request(&state).await;
+    first.worker_instance_id = runtime.owner().owner_id;
+    first.domains = scope.attempt_domains(&state.node_id);
+    first.binding.planning_generation = generation;
+    first.binding.source_scope = Some(scope.clone());
+    let mut context = AdaptiveOriginContext::new(first.binding.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let first = claim(&state, &mut context, first, deadline).await;
+    let mut next = candidate(&first, "next-worker");
+    next.domains = scope.attempt_domains("next-worker");
+
+    fence_original(&state, &mut context, &first, deadline)
+        .await
+        .expect("the refused attempt is fenced");
+    assert!(
+        policy_refusal_retry_ready(&state, &first, deadline).await,
+        "the worker closed what it never registered"
+    );
+    let next = claim(&state, &mut context, next, deadline).await;
+    assert_eq!(next.key.ordinal, 2);
+    assert!(tokio::time::Instant::now() < deadline);
 }

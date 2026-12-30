@@ -30,8 +30,15 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     // only; every claim reads the limit inside its own statement.
     ("http/analysis.rs", "activity_summary", 1, true),
     ("http/developer.rs", "indexing_while_serving", 1, true),
+    // Which id Plex-family clients are shown: it only presents this node.
+    ("http/plex.rs", "machine_identifier", 1, true),
+    // Whether a page load goes to the public address: presentation only.
+    ("http/public_url.rs", "page_redirect", 1, true),
     ("http/system.rs", "configured_server_name", 1, true),
     ("http/system.rs", "features", 1, false),
+    // The room Activity compares a queued output with, to say what it waits
+    // for: display only; no claim or reservation takes this answer.
+    ("http/system.rs", "output_room", 1, true),
     ("http/system.rs", "server_info", 1, false),
     // GET only: the PUT passes `SettingsDtoSource::Authority`.
     ("http/system.rs", "settings_dto", 1, true),
@@ -40,9 +47,10 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("media_pool.rs", "diagnostics", 2, true),
     // The cluster features report (`docs/cluster/CLUSTER-FEATURE-VISIBILITY.md`):
     // display only; no admission or placement decision reads it.
-    ("cluster_feature_facts.rs", "feature_toggles", 2, true),
+    ("cluster_feature_facts.rs", "feature_toggles", 1, true),
     // The playback request path: preference reads.
     ("http/chapter_thumbs.rs", "enabled", 1, true),
+    ("http/scrub_previews.rs", "enabled", 1, true),
     (
         "http/internal_media.rs",
         "subtitle_cluster_source_enabled",
@@ -50,6 +58,9 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
         true,
     ),
     ("http/preparation.rs", "status", 2, false),
+    // Whether a peer may own the play the Picture row describes: display
+    // only; the start's own placement reads `remote_placement_ready`.
+    ("http/picture.rs", "upgrade_outlook", 1, true),
     ("http/stream.rs", "decision_for_file", 1, true),
     ("http/stream.rs", "readrate_setting", 1, true),
     // D3b: the create's one planning read, for the ingress and a remote
@@ -96,12 +107,31 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     // guide work. Each pays the Store's read and acts on it when it does.
     ("http/live_tv.rs", "guide_viewed_on", 1, true),
     ("live_tv.rs", "viewed_configs", 1, true),
-    ("live_tv/dvr.rs", "recordings_library_viewed_ours", 1, true),
+    ("live_tv/dvr.rs", "recordings_library_viewed_on", 1, true),
 ];
 
 /// The direct callers of each helper above, `(helper file, helper,
 /// caller file, caller)`.
 const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
+    (
+        "http/plex.rs",
+        "machine_identifier",
+        "http/plex.rs",
+        "identity",
+    ),
+    ("http/plex.rs", "machine_identifier", "http/plex.rs", "root"),
+    (
+        "http/public_url.rs",
+        "page_redirect",
+        "http/mod.rs",
+        "root_dispatch",
+    ),
+    (
+        "http/public_url.rs",
+        "page_redirect",
+        "http/web.rs",
+        "fallback",
+    ),
     (
         "http/analysis.rs",
         "activity_summary",
@@ -133,6 +163,30 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "chapter_thumbnails",
     ),
     (
+        "http/scrub_previews.rs",
+        "enabled",
+        "http/developer.rs",
+        "scrub_previews",
+    ),
+    (
+        "http/scrub_previews.rs",
+        "enabled",
+        "http/scrub_previews.rs",
+        "best_manifest",
+    ),
+    (
+        "http/scrub_previews.rs",
+        "enabled",
+        "http/scrub_previews.rs",
+        "peer_file",
+    ),
+    (
+        "http/scrub_previews.rs",
+        "enabled",
+        "http/scrub_previews.rs",
+        "sheet_for_file",
+    ),
+    (
         "http/internal_media.rs",
         "subtitle_cluster_source_enabled",
         "http/internal_media.rs",
@@ -158,6 +212,12 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "decision_for_source_file",
     ),
     (
+        "http/picture.rs",
+        "upgrade_outlook",
+        "http/picture.rs",
+        "picture_for_decision",
+    ),
+    (
         "http/stream.rs",
         "readrate_setting",
         "http/stream.rs",
@@ -180,6 +240,24 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "settings_dto",
         "http/system.rs",
         "get_settings",
+    ),
+    (
+        "http/system.rs",
+        "output_room",
+        "http/system.rs",
+        "local_node_work",
+    ),
+    (
+        "http/system.rs",
+        "output_room",
+        "http/system.rs",
+        "output_rooms",
+    ),
+    (
+        "http/system.rs",
+        "output_room",
+        "http/system.rs",
+        "activity_detail",
     ),
     // With `SettingsDtoSource::Authority` (pinned below). The capacity form
     // (cb7bc7588) is its own transaction boundary and answers the same way:
@@ -208,6 +286,13 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "cluster_feature_facts.rs",
         "local_features",
     ),
+    // The background sample the Store-free cluster status route reads.
+    (
+        "cluster_feature_facts.rs",
+        "feature_toggles",
+        "cluster_feature_facts.rs",
+        "sample_feature_toggles",
+    ),
     (
         "http/hls/start_plan.rs",
         "confirm_unbound_remote",
@@ -222,7 +307,7 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "live_tv/dvr.rs",
-        "recordings_library_viewed_ours",
+        "recordings_library_viewed_on",
         "live_tv/dvr.rs",
         "sweep_recordings_library",
     ),
@@ -267,12 +352,6 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "run_due_jobs",
     ),
     ("live_tv.rs", "viewed_configs", "live_tv/dvr.rs", "dvr_loop"),
-    (
-        "live_tv.rs",
-        "viewed_configs",
-        "live_tv/dvr.rs",
-        "reminder_loop",
-    ),
     (
         "live_tv.rs",
         "viewed_configs",

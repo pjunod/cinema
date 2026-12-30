@@ -1,11 +1,14 @@
 """scripts/start-matrix: the path a start took, and the matrix built from them."""
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import io
 import json
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 LOADER = importlib.machinery.SourceFileLoader("start_matrix", str(ROOT / "scripts" / "start-matrix"))
@@ -199,6 +202,137 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(coverage, {"unavailable": ["node-c"], "directory_unavailable": True})
         self.assertEqual(len(asked), 2)
         self.assertTrue(asked[1].endswith(f"&before={NOW - 2000}"))
+
+
+class CheckTests(unittest.TestCase):
+    """What `--check` calls worse, and what it leaves alone as chance."""
+
+    def reading(self, *groups, days=14, at=NOW):
+        rows = [
+            start(f"{number}-{index}", **fields)
+            for number, (count, fields) in enumerate(groups)
+            for index in range(count)
+        ]
+        reading = MATRIX.build(rows, days, at)
+        reading["coverage"] = {"unavailable": [], "directory_unavailable": False}
+        return reading
+
+    def worse(self, before, after):
+        return MATRIX.check(self.reading(*after), self.reading(*before))[0]
+
+    def test_the_same_reading_twice_is_not_worse(self):
+        both = [(20, {}), (12, {"route": "rolling", "ttff_ms": 9000})]
+        self.assertEqual(self.worse(both, both), [])
+        self.assertEqual(self.worse([], []), [])
+
+    def test_a_slower_path_is_reported_only_on_enough_starts(self):
+        def found(count, before, after):
+            return self.worse([(count, {"ttff_ms": before})], [(count, {"ttff_ms": after})])
+
+        line = "slower: indexed copy | sdr-h264 | tvos: median 2.0 s -> 2.6 s"
+        self.assertEqual(found(20, 2000, 2600), [line])
+        self.assertEqual(found(20, 2000, 2400), [])
+        self.assertEqual(found(20, 400, 800), [])
+        self.assertEqual(found(19, 2000, 2600), [])
+        self.assertEqual(len(found(10, 2000, 3500)), 1)
+        self.assertEqual(found(9, 2000, 30000), [])
+        self.assertEqual(found(20, 3500, 2000), [])
+
+    def test_more_starts_over_budget_are_reported_when_the_median_holds(self):
+        before = [(20, {"ttff_ms": 2000})]
+        after = [(16, {"ttff_ms": 2000}), (4, {"ttff_ms": 9000})]
+        self.assertEqual(
+            self.worse(before, after),
+            ["slower: indexed copy | sdr-h264 | tvos: over budget 0% -> 20%"],
+        )
+
+    def test_clients_too_rare_to_judge_alone_are_judged_together(self):
+        def split(ms):
+            return [
+                (7, {"client_build": f"{client}/1", "ttff_ms": ms, "start_kind": "resume"})
+                for client in ("tvos", "ios", "web")
+            ]
+
+        self.assertEqual(
+            self.worse(split(2000), split(4000)),
+            ["slower: indexed copy | resume: median 2.0 s -> 4.0 s"],
+        )
+
+    def test_a_move_to_a_worse_path_is_reported_and_to_a_better_one_is_not(self):
+        rolling = {"route": "rolling", "rolling_reason": "vod_index_pending"}
+        encode, direct = {"engine": "transcode"}, {"route": "direct", "engine": None}
+        kind = "fell back: sdr-h264 | tvos:"
+        for better, worse, line in (
+            ({}, rolling, "a copy from the index or better 90% -> 60%"),
+            ({}, encode, "a copy from the index or better 90% -> 60%"),
+            (direct, {}, "direct play 90% -> 60%"),
+            (encode, dict(rolling, engine="transcode"), "the index at all 90% -> 60%"),
+        ):
+            before, after = [(18, better), (2, worse)], [(12, better), (8, worse)]
+            self.assertEqual(self.worse(before, after), [f"{kind} {line} of starts"])
+            self.assertEqual(self.worse(after, before), [])
+        # Ten starts a side say so only when most of them moved.
+        self.assertEqual(self.worse([(10, {})], [(6, {}), (4, encode)]), [])
+        self.assertEqual(len(self.worse([(10, {})], [(5, {}), (5, encode)])), 1)
+        self.assertEqual(self.worse([(9, {})], [(9, encode)]), [])
+
+    def test_failures_silence_and_new_reasons_are_reported(self):
+        good = [(40, {})]
+        refused = {"outcome": "refused", "route": None, "refusal": "http_500", "ttff_ms": None}
+        self.assertEqual(
+            self.worse(good, [(35, {}), (5, refused)]), ["not started: 0% -> 12% of starts"]
+        )
+        silent = {"outcome": "unobserved", "ttff_ms": None}
+        self.assertEqual(
+            self.worse(good, [(30, {}), (10, silent)]), ["unobserved: 0% -> 25% of starts"]
+        )
+        rolling = {"route": "rolling", "rolling_reason": "new_refusal"}
+        self.assertEqual(
+            self.worse([(100, {})], [(95, {}), (5, rolling)]),
+            ["new rolling reason: new_refusal: 5 starts"],
+        )
+
+    def test_a_partial_or_overlapping_reading_gives_no_verdict(self):
+        fortnight = 14 * 86_400_000
+        before, after = self.reading((20, {})), self.reading((20, {}), at=NOW + fortnight)
+        self.assertIsNone(MATRIX.unjudgeable(after, before))
+        self.assertIn("same starts", MATRIX.unjudgeable(after, dict(before, taken_at_ms=NOW + 2 * MATRIX.SLACK_MS)))
+        silent = {"unavailable": ["node-b"], "directory_unavailable": False}
+        early = dict(after, taken_at_ms=NOW + fortnight - 60_000)
+        self.assertIsNone(MATRIX.unjudgeable(early, before))
+        self.assertIn("this reading", MATRIX.unjudgeable(dict(after, coverage=silent), before))
+        self.assertIn("baseline", MATRIX.unjudgeable(after, dict(before, coverage=None)))
+
+    def test_the_verdict_is_the_exit_code(self):
+        fortnight = 14 * 86_400_000
+        before = self.reading((20, {"ttff_ms": 2000}))
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory, "before.json")
+            saved.write_text(json.dumps(before), encoding="utf-8")
+
+            def run(ms, unavailable=(), count=20):
+                rows = [start(f"n{index}", ttff_ms=ms) for index in range(count)]
+                coverage = {"unavailable": list(unavailable), "directory_unavailable": False}
+                quiet = io.StringIO()
+                with (
+                    mock.patch.object(MATRIX, "fetch", return_value=(rows, NOW + fortnight, coverage)),
+                    mock.patch.dict("os.environ", {"PLURX_ADMIN_TOKEN": "test"}),
+                    contextlib.redirect_stdout(quiet),
+                    contextlib.redirect_stderr(quiet),
+                ):
+                    return MATRIX.main(["--base", "http://node", "--compare", str(saved), "--check"])
+
+            self.assertEqual(run(2000), 0)
+            self.assertEqual(run(5000), 1)
+            self.assertEqual(run(5000, unavailable=["node-b"]), 2)
+            # Too little to judge is not "nothing got worse".
+            self.assertEqual(run(5000, count=9), 2)
+            self.assertEqual(run(5000, count=0), 2)
+            for unreadable in ("not json", "[]", json.dumps({"rows": []})):
+                saved.write_text(unreadable, encoding="utf-8")
+                self.assertEqual(run(2000), 2)
+            saved.unlink()
+            self.assertEqual(run(2000), 2)
 
 
 if __name__ == "__main__":

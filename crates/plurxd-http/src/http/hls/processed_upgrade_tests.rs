@@ -409,6 +409,28 @@ fn a_pairing_refusal_declines_with_its_own_reason_code() {
         status.reason.as_deref(),
         Some("renderer could not pair the base and enhancement layers frame for frame")
     );
+    // Playback info's FEL row reads `processing_skip`: the same sentence, and
+    // never the internal refusal tag.
+    assert_eq!(
+        processing_skip(&session, &generation)
+            .expect("the refusal explains the unused enhancement")
+            .reason,
+        "renderer could not pair the base and enhancement layers frame for frame"
+    );
+
+    // The trial window's own wrapper keeps its sentence and drops the tag.
+    let (_, session, generation) = waiting(9301);
+    let (_, run) = take_on_first_frame(9301, &session).expect("first frame");
+    run.skipped(&format!(
+        "processed window refused: {}",
+        crate::transcode::vod_refusal_error("vod_decoder_plan_refused", "no decoder fits")
+    ));
+    drop(run);
+    let shown = "processed window refused: no decoder fits";
+    let status = enhancement_status(&session, &generation).expect("declined status");
+    assert_eq!(status.reason.as_deref(), Some(shown));
+    let skip = processing_skip(&session, &generation).expect("skip reason");
+    assert_eq!(skip.reason, shown);
 
     let (_, session, generation) = waiting(92);
     let (_, run) = take_on_first_frame(92, &session).expect("first frame");
@@ -416,6 +438,26 @@ fn a_pairing_refusal_declines_with_its_own_reason_code() {
     drop(run);
     let status = enhancement_status(&session, &generation).expect("declined status");
     assert_eq!(status.reason_code.as_deref(), Some("declined"));
+
+    // A refusal that names no Dolby Vision fallback stays a generic decline,
+    // and is untagged in both places too.
+    let (_, session, generation) = waiting(93);
+    let (_, run) = take_on_first_frame(93, &session).expect("first frame");
+    run.skipped(&crate::transcode::vod_refusal_error(
+        "vod_dv_planning_invalid",
+        "the Dolby Vision plan does not fit this source",
+    ));
+    drop(run);
+    let status = enhancement_status(&session, &generation).expect("declined status");
+    assert_eq!(status.reason_code.as_deref(), Some("declined"));
+    assert_eq!(
+        status.reason.as_deref(),
+        Some("the Dolby Vision plan does not fit this source")
+    );
+    assert_eq!(
+        processing_skip(&session, &generation).map(|skip| skip.reason),
+        status.reason
+    );
 }
 
 #[test]
@@ -525,19 +567,42 @@ fn a_processed_successor_begins_at_its_verified_window_unless_the_viewer_passed_
 }
 
 #[test]
-fn android_fel_offer_requires_a_reachable_materialized_switch_interval() {
-    use super::android_fel_offer_interval;
+fn a_fel_offer_requires_a_reachable_materialized_switch_interval() {
+    use super::{fel_offer_head_start_ms, fel_offer_interval};
+    use crate::playback_control::ClientPlatform;
 
-    assert_eq!(android_fel_offer_interval(7_999, 12_000), None);
+    let android = fel_offer_head_start_ms(Some(ClientPlatform::Android)).expect("android runway");
+    assert_eq!(fel_offer_interval(7_999, 12_000, android), None);
     assert_eq!(
-        android_fel_offer_interval(8_000, 12_000),
+        fel_offer_interval(8_000, 12_000, android),
         Some(12_000..15_000)
     );
     assert_eq!(
-        android_fel_offer_interval(12_000, 12_000),
+        fel_offer_interval(12_000, 12_000, android),
         Some(12_000..19_000)
     );
-    assert_eq!(android_fel_offer_interval(16_001, 12_000), None);
+    assert_eq!(fel_offer_interval(16_001, 12_000, android), None);
+    assert_eq!(fel_offer_head_start_ms(Some(ClientPlatform::Web)), None);
+    assert_eq!(fel_offer_head_start_ms(None), None);
+}
+
+#[test]
+fn an_apple_fel_offer_waits_until_the_viewer_is_inside_prepared_media() {
+    use super::{fel_offer_head_start_ms, fel_offer_interval};
+
+    let apple = fel_offer_head_start_ms(Some(crate::playback_control::ClientPlatform::Apple))
+        .expect("apple runway");
+    // 2026-12-20: offers with a 6.006 s floor. AVPlayer acquired one at
+    // 3.084 s, waited for two unprepared entries and spent its overlap.
+    assert_eq!(fel_offer_interval(3_084, 6_006, apple), None);
+    assert_eq!(fel_offer_interval(5_931, 6_006, apple), None);
+    assert_eq!(fel_offer_interval(6_006, 6_006, apple), Some(6_006..13_006));
+    // Every admitted position is inside the interval proved before the offer.
+    for viewer in [6_006, 8_000, 10_006] {
+        let proved = fel_offer_interval(viewer, 6_006, apple).expect("offered");
+        assert!(proved.contains(&viewer), "{viewer} outside {proved:?}");
+    }
+    assert_eq!(fel_offer_interval(10_007, 6_006, apple), None);
 }
 
 #[test]
@@ -712,4 +777,59 @@ fn a_recovery_deadline_names_the_read_it_was_waiting_on() {
         stage.enter(entered);
         assert_eq!(stage.deadline(), named);
     }
+}
+
+#[test]
+fn every_client_that_waits_for_a_runway_starts_rendering_it_early() {
+    use super::renders_private_runway_early;
+    use crate::playback_control::ClientPlatform;
+    use crate::transcode::Presentation;
+
+    for platform in [ClientPlatform::Android, ClientPlatform::Apple] {
+        assert!(renders_private_runway_early(
+            Some(platform),
+            Presentation::Vod,
+            true
+        ));
+        assert!(!renders_private_runway_early(
+            Some(platform),
+            Presentation::Vod,
+            false
+        ));
+    }
+    for platform in [None, Some(ClientPlatform::Web), Some(ClientPlatform::Linux)] {
+        assert!(!renders_private_runway_early(
+            platform,
+            Presentation::Vod,
+            true
+        ));
+    }
+}
+
+/// 2026-12-23: an iPhone's first-frame report started its upgrade 6 s before
+/// its first control exchange. Without the lead its successor began 8 s ahead,
+/// and the viewer passed it before the runway was rendered.
+#[test]
+fn an_upgrade_started_before_the_client_is_named_leaves_the_runway_lead() {
+    use super::leaves_private_runway_lead;
+    use crate::playback_control::ClientPlatform;
+    use crate::transcode::Presentation::{Live, Vod};
+
+    assert!(leaves_private_runway_lead(None, Vod, true, false));
+    for platform in [ClientPlatform::Android, ClientPlatform::Apple] {
+        assert!(leaves_private_runway_lead(Some(platform), Vod, true, false));
+    }
+    // A named client that never waits, a native split, a live presentation
+    // and a node that primes nothing keep the ordinary start.
+    for platform in [ClientPlatform::Web, ClientPlatform::Linux] {
+        assert!(!leaves_private_runway_lead(
+            Some(platform),
+            Vod,
+            true,
+            false
+        ));
+    }
+    assert!(!leaves_private_runway_lead(None, Vod, true, true));
+    assert!(!leaves_private_runway_lead(None, Live, true, false));
+    assert!(!leaves_private_runway_lead(None, Vod, false, false));
 }

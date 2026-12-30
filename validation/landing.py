@@ -33,6 +33,7 @@ Two entry points share one definition of a landing message:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -41,7 +42,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Callable
+from typing import Callable, Iterator
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -225,15 +226,40 @@ class Forge:
 
     def _git_env(self) -> dict:
         """The token travels in the environment, never in an argument list or a
-        stored remote URL, and is not sent after a redirect."""
+        stored remote URL, goes to this forge only, and is not sent after a
+        redirect. Settings already in GIT_CONFIG_* stay."""
 
         env = os.environ.copy()
-        env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "1",
-                    "GIT_CONFIG_KEY_0": "http.followRedirects", "GIT_CONFIG_VALUE_0": "false"})
+        settings = [("http.followRedirects", "false")]
         if self._token:
-            env.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_1": "http.extraHeader",
-                        "GIT_CONFIG_VALUE_1": f"Authorization: token {self._token}"})
+            header = f"http.{self.url}/.extraHeader"
+            # The empty value drops headers set earlier, so exactly one is sent.
+            settings += [(header, ""), (header, f"Authorization: token {self._token}")]
+        try:
+            count = max(0, int(env.get("GIT_CONFIG_COUNT") or 0))
+        except ValueError:
+            count = 0
+        for index, (key, value) in enumerate(settings, count):
+            env[f"GIT_CONFIG_KEY_{index}"], env[f"GIT_CONFIG_VALUE_{index}"] = key, value
+        env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": str(count + len(settings))})
         return env
+
+    @contextlib.contextmanager
+    def signed_in_git(self) -> Iterator[None]:
+        """Sign in every Git command this process starts, until the block ends.
+
+        In a partial clone, any command that reads a file may first download
+        it from the forge, so signing in only the fetches is not enough.
+        """
+
+        before = os.environ.copy()
+        os.environ.update(self._git_env())
+        try:
+            yield
+        finally:
+            for name in set(os.environ) - set(before):
+                del os.environ[name]
+            os.environ.update(before)
 
     def fetch(self, root: Path, number: int) -> tuple[str, str]:
         """Bring main and the pull request's head into `root`; their SHAs."""
@@ -1004,8 +1030,8 @@ def main_land(argv: list[str] | None = None) -> int:
                         help='explicit authenticated ci.yml ordinary-PR source gate; never a status alias')
     parser.add_argument("--qualification-run", type=int, metavar="RUN",
                         help="the ci.yml effort qualification run whose effort-qualification-<pr> receipt "
-                             "binds this effort/ or integration/*-into-main head and current main; "
-                             "required for such a head")
+                             "binds this effort/ or integration/*-into-main head and a base current main "
+                             "contains; required for such a head")
     parser.add_argument("--dry-run", action="store_true",
                         help="make every check and print the landing message; merge nothing")
     parser.add_argument("--forge-url", default=os.environ.get("FORGEJO_URL"),
@@ -1055,9 +1081,11 @@ def main_land(argv: list[str] | None = None) -> int:
         print("land: set $FORGEJO_TOKEN or pass --token-file", file=sys.stderr)
         return 2
     try:
-        land(Forge(url, repo, token), args.pr, args.head, args.root, untested=untested,
-             dry_run=args.dry_run, source_gate_run=args.source_gate_run,
-             qualification_run=args.qualification_run, retries=args.retries, wait=args.wait)
+        forge = Forge(url, repo, token)
+        with forge.signed_in_git():
+            land(forge, args.pr, args.head, args.root, untested=untested,
+                 dry_run=args.dry_run, source_gate_run=args.source_gate_run,
+                 qualification_run=args.qualification_run, retries=args.retries, wait=args.wait)
     except LandConflict as conflict:
         print(f"land: CONFLICT, nothing merged: {conflict}", file=sys.stderr)
         return 1

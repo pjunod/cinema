@@ -7,11 +7,14 @@ enhancement track needs stream association before route selection and a
 two-track reader before composition. This plan covers backlog P57 and
 E-F50C4EBE88 AC-3.
 
-**Status:** open (2026-12-21). The reader exists as an
-[offline diagnostic](../../tools/dv_processing/diagnostics/two_track_reader/README.md)
-and passes the authored cold-seek comparison below. Nothing in the product
-uses it. Next is a count of dual-track titles in the library, which decides
-whether scanning and composition should follow. Real media stays open.
+**Status:** open (2026-12-29). The library's one two-track film starts as
+Dolby Vision 8.1 through the API from both a rolling copy and a copy index,
+at the beginning and an hour in ([results](#the-film-in-production)).
+The display mode on a physical device still needs verification. A film
+whose layers are in two tracks scans as Dolby Vision and plays through the
+same converting copy and FEL renderer as a single-track Profile 7 film. The
+[offline reader](../../tools/dv_processing/diagnostics/two_track_reader/README.md)
+stays as the reference the seek design was checked against.
 
 ## Source association
 
@@ -74,14 +77,87 @@ Dolby Vision records are described in
 
 ## What the product does today
 
-Read from `scan/probe.rs` at `c71a514517` and from FFprobe on the authored
-source. No session was played.
+- **Scan** (`scan/dv_layers.rs`). The source needs exactly one HEVC track whose
+  record is Profile 7 with an enhancement layer and no base layer, and exactly
+  one other picture of the same or twice the size and the same rate. The base
+  must be the first video track, PQ, and on the same time base. Anything else
+  keeps the label of its first picture. The choice is stored with the probe as
+  `plurx_dv_layers_v1`, and the catalogue walk relabels files scanned earlier.
+- **Converting copy** (`fmp4/metadata_track.rs`). FFmpeg copies the picture and,
+  as a second video track, the enhancement track cut down to its RPUs. The
+  fragment reader puts each RPU into the picture that presents and decodes with
+  it, then drops the extra track. A picture without its own RPU, or an RPU
+  without a picture, ends the copy. The result converts to Profile 8.1 like any
+  other Profile 7 copy.
+- **Seeks.** FFmpeg's MP4 demuxer moves the enhancement track to the keyframe
+  before the one the picture starts at. The reader drops that lead-in and gives
+  every track the times it has without the enhancement track. In other
+  containers a seek can land between two enhancement keyframes. The copy keeps
+  the packets before the next one (`-copyinkf`), because an RPU needs no
+  keyframe, and the reader drops any that come before the picture.
+- **FEL rendering** (`--enhancement-track`, `layer_join.h`). The helper reads
+  both tracks through one demuxer and joins their access units by time before
+  the split it has always used.
+- **Other clients** get the base picture as HDR10.
 
-- The scanner and the `0:v:0` maps take the first video stream. When the
-  enhancement track comes first, that is the picture they select.
-- When the base comes first and has its own configuration record, that record
-  says Profile 7 with no RPU and no enhancement layer. The label follows the
-  record's presence, so it still reads Dolby Vision.
+Limits:
+
+- A file with its enhancement track first stays HDR10, because every copy maps
+  the first video track.
+- Starting part-way into a two-track film uses the ordinary converting copy.
+  The immediate FEL start is only offered from the beginning.
+- A seek in a transport stream whose layers have keyframes at different times
+  can still lose the first picture's RPU, and the copy then ends.
+- Transport streams convert, but the helper's FFmpeg has no transport stream
+  demuxer, so they get no FEL rendering.
+- Permanent disk conversion, generated HDR10+ and the FEL refit read both
+  layers from one track, so they leave these files alone.
+
+### The new path on a real film
+
+*13 Hours* (MP4, 3840×2160 base, 1920×1080 enhancement track) was read on
+2026-12-21. The library file was not changed.
+
+| Check | Result |
+|---|---|
+| FEL renderer at four places, against the same pictures joined into one track by `dovi_tool` and `mkvmerge` | 192 of 192 pictures identical. All 192 differ from the base-only render. |
+| Converting copy from 25 seek points in a 24-second excerpt, with copied and with encoded audio | Fragments, times and audio equal the same copy without the enhancement track. |
+| Measured range copy from the same 25 points | Rows, clocks and durations equal it too, and the measured and served pictures agree in size. |
+
+### The film in production
+
+*13 Hours* on the deployed build `b42c66ad66`, 2026-12-26, played through the API
+with the Apple TV capability document. The pictures were checked in the
+returned bytes, not on a device. The film had no copy index, so both starts
+used the rolling copy.
+
+| Check | Result |
+|---|---|
+| Start from 0 s | Dolby Vision 8.1 with E-AC-3. All 177 pictures checked carry Dolby Vision metadata. First segment after 35 s. |
+| Start from 3600 s | The same. All 215 pictures checked carry it. First segment after 38 s. |
+| FEL upgrade during play | Measured, then declined after 183 s of play: mean ΔE ITP 5.53 reconstructed against 3.79 without the enhancement layer, p99 18.74 against 19.34. A second node also holds a refusal. |
+
+The decline is the ordinary quality rule
+([FEL-P81-RECONSTRUCTION.md](FEL-P81-RECONSTRUCTION.md)): on the measuring
+server's encoder, the reconstruction's mean error is higher than with the
+enhancement layer dropped, although its p99 is slightly lower. The film keeps
+playing as Profile 8.1.
+
+### Starts from a copy index
+
+On 2026-12-27, build `613514677a` served *13 Hours* as Dolby Vision 8.1
+with E-AC-3 using the same Apple TV capabilities. The session response
+identified the indexed route (`vod: true`). The earlier decision response
+reported `vod_indexed: false` even when the session used an index.
+
+| Requested position | First segment | Pictures with Dolby Vision metadata | Spacing between pictures |
+|---|---|---|---|
+| 0 s | 2.7 s | 201 of 201 | 41.708–41.709 ms |
+| 3600 s | 4.3 s | 311 of 311 | 41.708–41.709 ms |
+
+Route selection varied by server and attempt. A separate start from zero
+on the same build used the rolling copy. The indexed samples verify metadata
+delivery. The TV's output mode still needs a device check.
 
 ## Qualification
 
@@ -99,6 +175,38 @@ source. No session was played.
   dual-track MKV/MP4, dual-PID TS, Profile 10 AV1 and SDR/HLG base layers.
   Profile 10 is a separate single-layer AV1 case.
 
+### Stream selection and decoded metadata
+
+On 2026-12-29 the scanner's layer selection and configuration parser read
+FFprobe stream documents for the five samples below. They selected video
+stream 0 as the base and stream 1 as the enhancement in both the MP4 and
+the transport stream. They selected no separate enhancement track for
+the single-track Matroska control, the iPhone capture or the AV1 encode.
+
+FFprobe also decoded the first 18 pictures of the AV1 and iPhone samples.
+All 18 in each carried Dolby Vision metadata. The parser reported Profile
+10 with compatibility ID 6 on AV1 and Profile 8 with compatibility ID 4
+on HLG. Client playback of both remains open.
+
+### AV1 Profile 10 fallback
+
+The Profile 10.6 sample below has a PQ base that an HDR10 decoder can use.
+On a server with the HEVC strip filter, the Android capability document
+admitted an AV1 remux and the planner reported that it removed Dolby Vision.
+The copy recipe only installs that filter for HEVC. The first 60 pictures of
+a plain AV1 copy all retained Dolby Vision metadata.
+
+Applying `dovi_rpu=strip=1` to the complete AV1 sample with FFmpeg 9.1
+left 115 of 379 Dolby Vision metadata units in the bitstream. A temporal
+unit can contain several pictures. Counting decoded pictures alone missed
+most of the surviving metadata.
+
+Automatic playback now re-encodes the compatible base for clients that
+cannot use the source profile. The output grade follows the existing client
+and server limits. A client that accepts the original can still copy it.
+This check covers the decision and the copy bytes. Native Profile 10 playback
+and selective removal of AV1 metadata remain open.
+
 ### Initial source probes
 
 FFprobe 9.1 probed all streams and stream groups on the public FATE fixtures
@@ -114,8 +222,8 @@ and the first video stream on the iPhone sample.
 
 The MP4 and TS fixtures establish that inspecting only the first video
 stream misses the Dolby Vision configuration in those files. The probes
-establish container metadata and stream layout. Real-media seek, pairing and
-playback evidence remain open, as do separate-track Matroska and SDR-base
+establish container metadata and stream layout. Real-media evidence for the layouts
+probed here remains open, as do separate-track Matroska and SDR-base
 source probes.
 
 ### The reader on the public samples

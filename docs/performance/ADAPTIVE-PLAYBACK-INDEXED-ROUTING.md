@@ -82,7 +82,10 @@ there every request keeps the legacy copy:
 
 A usable root is a cgroup separate from the daemon's own, named by
 `PLURX_NATIVE_CGROUP_ROOT`, with the memory and pids controllers enabled for
-its children and finite `memory.max` and `pids.max`. Providing one in a
+its children and finite `memory.max` and `pids.max`. An operator can opt a
+Compose deployment in with the
+[container native root kit](ADAPTIVE-PLAYBACK-CONTAINER-ROOT.md), which is
+unproven on real hardware; that turns this route on. A default for any
 supported deployment is open work of the adaptive playback programme, not of
 this route. The daemon logs one startup line, `no delegated native root;
 finite producers run uncontained`, with the reason it has none.

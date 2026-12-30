@@ -157,6 +157,8 @@ class Controller internal constructor(
     retainedSubtitle: SubtitleChoice? = null,
     private val progressiveCaptionIntent: ProgressiveCaptionIntent = ProgressiveCaptionIntent(),
     subtitleTextIntent: SubtitleTextTranslationIntent = SubtitleTextTranslationIntent(),
+    /** Captions recognized on this device; the screen owns it across controllers. */
+    private val deviceCaptions: DeviceCaptionSession? = null,
     private val refreshStoredPlan: suspend (Controller, AISubtitlePlayback, String?, Long?) -> Unit,
     private val replan: (Long, String, PlaybackQuality) -> Unit,
 ) {
@@ -217,6 +219,38 @@ class Controller internal constructor(
             System.identityHashCode(pipeline), force)
     }
 
+    /**
+     * Reads the decoder's own dropped-frame count. Media3 reports drops in
+     * batches of 50, which a steady loss of a few frames fills too slowly.
+     */
+    private fun sampleFrameDropFinding(positionMs: Long, nowMs: Long) {
+        val counters = runCatching { player.videoDecoderCounters }.getOrNull()
+        counters?.ensureUpdated()
+        val size = player.videoSize
+        val evidence = FrameDropEvidence(
+            // The attached decoder's own proof of a picture. `establishedPlayback`
+            // cannot answer this: a pending reopen clears it over a stream that
+            // is still playing.
+            rendered = (counters?.renderedOutputBufferCount ?: 0) > 0,
+            advancing = presentationForeground && player.isPlaying,
+            changing = playbackIntent.pendingSeek != null || directedChangeOutstanding(directedChange) ||
+                // A prepared successor decodes beside this stream, so drops
+                // then say nothing about the stream alone.
+                preparedPlayer != null || stallGuard.requestPending,
+            runwayMs = player.bufferedPosition - player.currentPosition,
+        )
+        framesKeepDropping = frameDropFinding.observe(
+            // A new session, decoder or raster is a new stream to the viewer.
+            stream = listOf(player, sessionId, progressiveStreamId, counters?.let(System::identityHashCode), size.width, size.height),
+            nowMs = nowMs,
+            positionMs = positionMs,
+            rate = player.playbackParameters.speed,
+            dropped = counters?.droppedBufferCount?.toLong(),
+            playing = evidence.playing,
+            eligible = evidence.eligible,
+        )
+    }
+
     /** One `prepared_seam` beacon. Observation only; nothing reads it back. */
     private fun reportPreparedSeam(
         outcome: String,
@@ -265,7 +299,8 @@ class Controller internal constructor(
      * The three rows the info panel shows, computed on demand. A closed panel
      * costs nothing, and the panel cannot change what it is reading.
      */
-    internal val preparedSwitchReading: PreparedSwitchReading get() = preparedSwitch.reading()
+    internal val preparedSwitchReading: PreparedSwitchReading?
+        get() = preparedSwitch.reading(monotonicNowMs())
 
     /**
      * The analytics listener each pipeline gets, tagged with that pipeline's
@@ -297,7 +332,11 @@ class Controller internal constructor(
                             player.bufferedPosition - player.currentPosition >= 10_000L)) {
                     val evidence = autoDecodePressure.evidence
                     scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-                        if (noteAutoDecodeFailure(pressure = evidence)) restartAt(realPosition(), "decode-quality")
+                        if (noteAutoDecodeFailure(pressure = evidence)) {
+                            frameDropFinding.autoReopens()
+                            framesKeepDropping = false
+                            restartAt(realPosition(), "decode-quality")
+                        }
                     }
                 }
             }
@@ -410,7 +449,7 @@ class Controller internal constructor(
     private var compatibilityRemuxUsed = false
 
     /** One final H.264 compatibility transcode; failure after that is terminal. */
-    private var compatibilityTranscodeUsed = false
+    private var compatibilityTranscodeUsed = playbackIntent.originalRefused
     /**
      * The media epoch whose missing picture reached the rescue ladder, and the
      * failure raised for it. The epoch, not the player: a reopen keeps the
@@ -427,7 +466,11 @@ class Controller internal constructor(
     private var forceCompatibilityRemux = false
 
     /** Set by the rescue: this playback must re-encode, whatever the plan said. */
-    private var forceCompatibilityTranscode = false
+    private var forceCompatibilityTranscode = playbackIntent.originalRefused
+
+    /** Original is not offered for a title whose own bytes the device refused. */
+    internal var originalRefused: Boolean by mutableStateOf(playbackIntent.originalRefused)
+        private set
 
     /** Once a real frame rendered, a later fault is transport, not capability. */
     private var establishedPlayback = false
@@ -444,6 +487,18 @@ class Controller internal constructor(
      */
     private var incumbentPresented = false
     private var latestAttempt: PlaybackAttempt? = null
+
+    /**
+     * What a pending create cleared about the session it kept alive.
+     *
+     * A typed reopen leaves [sessionId] naming the playing session until its
+     * successor attaches. If the server refuses, or the create was never sent,
+     * [restoreKeptIncumbent] puts this back. An answered create drops it,
+     * attached or not, because the server replaced the session when it
+     * answered. So does a create whose answer was lost, because it may have:
+     * a seek then opens a session instead of trusting one that may be gone.
+     */
+    private var keptIncumbent: KeptIncumbent? = null
     private var openingDestinationMs: Long? = null
 
     /** One reconnect of the exact HDR recipe; a repeated failure is visible. */
@@ -470,6 +525,12 @@ class Controller internal constructor(
     private var continuousUsed = false
     private var continuousFailedRequest: String? = null
     private var continuousAttachment: ContinuousAttachment? = null
+
+    /** A replaced continuous session's End, held while its commit is outstanding. */
+    private val predecessorEnd = PredecessorEnd(scope, expired = {
+        playbackTelemetry.report(event = "prepared_commit_unsettled", level = "warn",
+            message = "A prepared switch was not accepted in time; its predecessor is ended anyway.")
+    })
     private var continuousExecutedQuality = activeQuality
     private data class OwnedContinuous(val owner: ContinuousAttachment, val source: androidx.media3.exoplayer.source.MediaSource)
     private val continuousPending = LinkedHashMap<String, OwnedContinuous>()
@@ -520,7 +581,7 @@ class Controller internal constructor(
                     Log.i("PlurxPlayback", "continuous previous quality restored request=$request cancelProven=$cancelProven")
                     if (request < 0 && request == continuousAutoRequest && continuousAutoEpoch == mediaMutationEpoch &&
                         autoExecuting() && autoDesiredCandidate?.id == row.text("candidate_id")) {
-                        failAutoPreparation()
+                        failAutoPreparation(confirmed = cancelProven)
                     } else directedChange?.takeIf { it.pending?.sequence == request }?.let { change ->
                         val pending = change.pending
                         if (pending != null && change.incumbentSelection != null && playbackIntent.retainQualityChange(pending, null)) {
@@ -651,7 +712,17 @@ class Controller internal constructor(
     }
 
     private val sessionCreateCoordinator = SessionCreateCoordinator(
-        createSession = ::createOwnedSession,
+        createSession = { body ->
+            var refused = false
+            try {
+                createOwnedSession(body)
+            } catch (failure: Throwable) {
+                refused = refusalStatusOf(failure) != null
+                throw failure
+            } finally {
+                if (!refused) keptIncumbent = null
+            }
+        },
         // A refusal the server explained now arrives as RefusalException,
         // so "is this a 400" has to ask for the status rather than for one of
         // the two exception types that can carry it.
@@ -922,14 +993,16 @@ class Controller internal constructor(
     // Playback info can outlive a route switch that changes no codec claim.
     private val audioTrackOutputs = AudioTrackOutputs<ExoPlayer>()
     private var activeRouteSummary by mutableStateOf(tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context)))
-    val currentDeviceAudio: String? get() = listOfNotNull(
-        audioTrackOutputs.summary(player, activeRouteSummary),
-        "tunnelling off: it could not start this sound on this device".takeIf { tunnelingWithheldOn === player },
-    ).joinToString(" · ").ifEmpty { null }
+    val currentDeviceAudio: String? get() = audioTrackOutputs.summary(player, activeRouteSummary)
+
+    /** What this app decided about that output; the device did not report it. */
+    val currentDeviceAudioNote: String?
+        get() = "Tunnelling off: it could not start this sound on this device".takeIf { tunnelingWithheldOn === player }
 
     /** Tunnelled playback that cannot start falls back to ordinary playback ([TunnelingRecovery]). */
     private val tunneling = TunnelingRecovery(
         remembered = { TunnelingMemory.refused(tunnelingRoute()) },
+        here = builtPlayer.tunnelingRefusals,
         proved = { kind, evidence ->
             val remembered = TunnelingMemory.record(context, tunnelingRoute(), kind)
             playbackTelemetry.report(
@@ -945,8 +1018,7 @@ class Controller internal constructor(
     /** The player whose tunnelling request this controller turned off, if any. */
     private var tunnelingWithheldOn: ExoPlayer? by mutableStateOf(null)
 
-    private fun tunnelingRoute(): String =
-        TunnelingMemory.routeKey(Caps.audioOutputRoute(context)?.devices?.map { it.type })
+    private fun tunnelingRoute(): String = TunnelingMemory.currentRoute(context)
 
     private fun selectorTunneling(target: ExoPlayer = player): Boolean =
         (target.trackSelector as? DefaultTrackSelector)?.parameters?.tunnelingEnabled == true
@@ -1006,6 +1078,11 @@ class Controller internal constructor(
      * kind of sound the selected track is expected to carry. The expectation
      * is the sink's own rule (a coded format the output takes is passed
      * through); [noteSoundTrackOpened] corrects it from the track itself.
+     *
+     * This runs after the selection, when the playback thread may already be
+     * opening the sound track. A refusal remembered for the device is in the
+     * selection itself ([RefusedTunnelingAudioRenderer]); what this adds then
+     * is the request, the note in playback info and the report.
      */
     private fun anticipateSoundTrack(tracks: Tracks) {
         val requested = selectorTunneling()
@@ -1020,11 +1097,7 @@ class Controller internal constructor(
         reportTunnelingWithheld(kind, "selected")
     }
 
-    private fun passthroughEncoding(format: Format): Int? = runCatching {
-        androidx.media3.exoplayer.audio.AudioCapabilities
-            .getCapabilities(context, PLURX_MEDIA_AUDIO_ATTRIBUTES, null)
-            .getEncodingAndChannelConfigForPassthrough(format, PLURX_MEDIA_AUDIO_ATTRIBUTES)?.first
-    }.getOrNull()
+    private fun passthroughEncoding(format: Format): Int? = expectedPassthroughEncoding(context, format)
 
     /** The track itself says what kind of sound it carries and whether it is tunnelled. */
     private fun noteSoundTrackOpened(config: AudioSink.AudioTrackConfig) {
@@ -1050,8 +1123,11 @@ class Controller internal constructor(
     /**
      * Media3 reported a sound track that would not open and is trying again.
      * Its own outcome comes first: the retry opening the track, or the
-     * playback failing, which [handleAudioSinkFailure] answers. When neither
-     * has happened after [SOUND_OPEN_RETRY_GRACE_MS] the open is stuck as
+     * playback failing, which [handleAudioSinkFailure] answers. It tries again
+     * only when earlier outputs are released, so that wait comes before its
+     * time is counted: a quick seek on a device still holding the output of
+     * the last one is not a sound the device refused. When neither has
+     * happened [SOUND_OPEN_RETRY_GRACE_MS] after that, the open is stuck as
      * reported, and it is answered as the failed playback it would have
      * become: untunnelled when tunnelling is to blame, otherwise the same
      * route check, transcode rescue or stop.
@@ -1061,6 +1137,7 @@ class Controller internal constructor(
         val owner = player
         val ticket = tunneling.openFailing(owner)
         scope.launch {
+            AudioOutputReleases.process.awaitReleased(owner.playbackLooper)
             delay(SOUND_OPEN_RETRY_GRACE_MS)
             if (owner !== player || !tunneling.openStillFailing(owner, ticket)) return@launch
             // The screen's scope outlives a released controller.
@@ -1169,6 +1246,15 @@ class Controller internal constructor(
 
     private fun currentPausedRetirement(): PausedRetirement? =
         pausedRetirement?.takeIf { it.sessionId == sessionId }
+
+    /**
+     * The session this client told the server it was finished with, by
+     * reporting the end of the title. Like [pausedRetirement] it names the
+     * session, so a successor retires it by identity.
+     */
+    @Volatile private var endDemandedSession: String? = null
+
+    private fun sessionEndedByClient(): Boolean = sessionId != null && endDemandedSession == sessionId
     private var activeMediaPath: String? = null
 
     private val playbackTelemetry = ControllerPlaybackTelemetry(
@@ -1338,6 +1424,9 @@ class Controller internal constructor(
     private var surfaceEvidenceSampledAtMs: Long? = null
     private var surfaceIntentSequence: Long? = null
 
+    /** Where the ledger counts its fault times from: the start of this player. */
+    internal val surfaceEpochMs = monotonicNowMs()
+
     /** Last 16 faults, for the ledger's SURFACE section. */
     internal val surfaceHistory: List<SurfaceLedgerRow> get() = surfaceOwner.history
 
@@ -1346,18 +1435,33 @@ class Controller internal constructor(
     var statusPollingVisible: () -> Boolean = { false }
     var playbackStallCount by mutableIntStateOf(0)
         private set
+    private val frameDropFinding = FrameDropFinding()
+    /** Whether Playback info says that frames keep dropping. */
+    var framesKeepDropping by mutableStateOf(false)
+        private set
     /** Whether a frame has been presented, and the opening's time to first frame. */
     private val firstFrame = FirstFrameRecord()
     val lastTimeToFirstFrameMs: Long?
         get() = firstFrame.timeToFirstFrameMs
     val presentedFirstFrame: Boolean
         get() = firstFrame.presented
+    val startingElapsedMs: Long?
+        get() = firstFrame.startingElapsedMs(monotonicNowMs())
+
+    /**
+     * The clock a prepared successor's server deadline is measured on. It
+     * must keep counting through deep sleep, because the server's staging
+     * deadline does: [monotonicNowMs] (`System.nanoTime`) pauses, and would
+     * still see budget after the successor was reaped. Declared before
+     * [playbackControl], which stamps every request's send with it.
+     */
+    private val preparationDeadlineClock: () -> Long = android.os.SystemClock::elapsedRealtime
 
     /**
      * This player's passive control reporting. Nothing about playback depends
      * on it: a server that offers no bootstrap leaves it silent.
      */
-    private val playbackControl = PlaybackControlSession(scope)
+    private val playbackControl = PlaybackControlSession(scope, deadlineClock = preparationDeadlineClock)
     private val playbackControlBootstrapFence = PlaybackControlBootstrapFence()
     private val displayModeOwner = displayModeMatcher?.claimOwner()
     private var displayModeStartRequested = false
@@ -1387,7 +1491,8 @@ class Controller internal constructor(
      * wasteful.
      */
     /** Every catalogue this playback adopts passes [autoCandidatesFor]. */
-    private var autoCatalog: List<tv.plurx.app.data.QualityCandidate> = plan.qualityCandidates
+    private var autoCatalog: List<tv.plurx.app.data.QualityCandidate> =
+        autoCandidatesFor(plan.qualityCandidates, forceCompatibilityTranscode)
         set(value) { field = autoCandidatesFor(value, forceCompatibilityTranscode) }
     private var continuousAutoRequest = 0L
     private var continuousAutoEpoch = 0L
@@ -1426,6 +1531,7 @@ class Controller internal constructor(
     private val interceptedTransportCallbacks = ArrayDeque<Pair<ExoPlayer, Boolean>>()
     private var autoPreparing = false
     private var autoVoluntary = true
+    private val autoStepDown = AutoStepDownLedger()
     private var autoMildSamples = 0
     private var autoMildTransferCompletedMs: Long? = null
     private val autoDecoderRejected = playbackIntent.rejectedAutoCandidateIds
@@ -1510,7 +1616,63 @@ class Controller internal constructor(
         captionSelectionRevision = { progressiveCaptionIntent.selectionRevision },
         authorized = { Session.playbackAuthorization().generation == diagnosticAuthorizationGeneration },
     )
+    /** The soundtrack on-device captions would transcribe, rebound to this controller. */
+    internal fun configureDeviceCaptions() {
+        val session = deviceCaptions ?: return
+        val track = plan.audio.firstOrNull { it.index == selectedAudio }
+            ?: plan.audio.firstOrNull { it.default } ?: plan.audio.firstOrNull()
+        if (track == null || !deviceCaptionsEligible(true, fileContext.reference != null)) {
+            session.retire()
+            return
+        }
+        session.configure(DeviceCaptionSession.Source(
+            fileId = plan.fileId, audioIndex = track.index,
+            language = DeviceCaptionLanguage.normalized(track.language),
+            durationMs = { plan.durationMs.takeIf { it > 0 } ?: knownDurationMs() ?: 0L },
+            sample = {
+                DeviceCaptionSession.Sample(positionForPlaybackIntent(), player.playbackParameters.speed,
+                    // Direct play is the file's own bytes, so no correction is in them.
+                    if (directTransport) 0L else audioOffsetMs)
+            },
+            current = {
+                playbackControlBootstrapFence.isActive() &&
+                    Session.playbackAuthorization().generation == diagnosticAuthorizationGeneration
+            },
+            backend = LiveDeviceCaptionBackend(context) { vm.api() },
+            notify = ::raiseDegradedNotice,
+        ))
+    }
+
+    /** Whether the menu offers captioning on this device. */
+    internal val offersDeviceCaptions: Boolean
+        get() {
+            val session = deviceCaptions ?: return false
+            return offersDeviceCaptions(
+                selected = session.selected, hasSource = session.source != null, support = session.support,
+                serverCaptions = progressiveCaptions.selected != null || progressiveCaptions.aiSelected,
+                storedAiTrack = progressiveCaptions.aiOptions?.existing_index != null,
+                tracks = plan.subtitles, deliveredRange = deliveredRange,
+                spoken = session.language, preferred = vm.subLang,
+            )
+        }
+
+    /** The viewer's own choice: turn the current subtitle off, then caption here. */
+    internal fun startDeviceCaptions(language: String?, onSubtitleChanged: (SubtitleChoice) -> Unit) {
+        val session = deviceCaptions ?: return
+        if (!playbackControlBootstrapFence.isActive()) return
+        if (selectedSubtitle != null || progressiveCaptions.selected != null || progressiveCaptions.aiSelected) {
+            if (!switchSubtitle(null)) return
+            onSubtitleChanged(SubtitleChoice(null))
+        }
+        session.start(language)
+    }
+
+    internal val deviceCaptionsSelected: Boolean get() = deviceCaptions?.selected == true
+
+    internal fun showCaptionNotice(message: String) = raiseDegradedNotice(message)
+
     internal fun reloadTranslatedCaption() {
+        deviceCaptions?.deselect()
         progressiveCaptions.off()
         replan(positionForPlaybackIntent(), "subtitle-text-translation", playbackIntent.desiredQuality)
     }
@@ -1646,6 +1808,9 @@ class Controller internal constructor(
                 sinkRetryUsed = true
                 // PlayerScreen's ordinary reload asks for a fresh Caps.snapshot
                 // and /decision before attaching its replacement controller.
+                // That decision is for the new output; a refusal recorded for
+                // the old one must not override it.
+                playbackIntent.clearOriginalRefused()
                 replan(realPosition(), "audio-route", playbackIntent.desiredQuality)
                 raiseRecoveryStep(refusal, "Checking the changed audio output.")
             }
@@ -1729,6 +1894,10 @@ class Controller internal constructor(
         val position = realPosition()
         compatibilityTranscodeUsed = true
         forceCompatibilityTranscode = true
+        playbackIntent.noteOriginalRefused()
+        originalRefused = true
+        // "Retry Original" would ask for the bytes just refused.
+        if (retainedQualityRequest == PlaybackQuality.Original) retainedQualityRequest = null
         // The standing Auto candidate names the bytes the device just refused.
         // Re-reading the catalogue drops the copy routes, and the withdrawn
         // candidate leaves the choice of an encoded route to the server.
@@ -1781,6 +1950,27 @@ class Controller internal constructor(
                     detail = "parked at ${parkedAt}ms; Play reopens",
                 )
                 surfaceOwner.logOnly(mediaMutationEpoch, "paused error parked (${error.errorCodeName})")
+                return
+            }
+            // The title ended, this client released its session, and something
+            // moved the player back into it without going through [executeSeek].
+            if (reopensEndedSession(sessionEndedByClient(), mediaCompatibilityFailure)) {
+                // A seek that went to the end never presents, so its target can
+                // outlive it. Where the player was moved to is newer.
+                val staleTarget = playbackIntent.pendingSeek?.targetMs
+                if (staleTarget != null && plan.durationMs > 0 && staleTarget >= plan.durationMs) {
+                    playbackIntent.beginSeek(realPosition(), realPosition())
+                    sampleTargetPresentationDeadline()
+                }
+                val position = positionForPlaybackIntent()
+                playbackTelemetry.report(
+                    event = "playback_ended_session_reopen",
+                    level = "info",
+                    message = error.errorCodeName,
+                    code = error.errorCode,
+                    detail = "position_ms=$position",
+                )
+                restartAt(position, "ended-session")
                 return
             }
             if (error === unreadablePictureFailure) {
@@ -1969,8 +2159,10 @@ class Controller internal constructor(
             establishedPlayback = true
             openingDestinationMs = null
             openStallTracker.reset()
-            // A seek's first frame is unmeasured and must not read as not started.
-            firstFrame.rendered(playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs)
+            // The telemetry times each attempt; the panel times the opening.
+            val renderedAtMs = monotonicNowMs()
+            playbackTelemetry.firstFrame(renderedAtMs)
+            firstFrame.rendered(renderedAtMs)
             // The client's own presentation proof: an actual frame on the
             // surface, on the generation that is attached, foreground, with
             // playback requested (contract §3.4).
@@ -2257,6 +2449,7 @@ class Controller internal constructor(
                 // sample (contract §3.4): no second detector and no second
                 // timer, just the reading the stall tracker already took.
                 sampleSurface(mediaPositionMs, observedAtMs)
+                sampleFrameDropFinding(mediaPositionMs, observedAtMs)
                 if (openStall != null) {
                     autoUpgradeEvidence.bind(autoTransfersByPlayer[player], mediaMutationEpoch, observedAtMs)
                     autoUpgradeEvidence.stalled(observedAtMs)
@@ -2286,6 +2479,8 @@ class Controller internal constructor(
         if (displayModeStartRequested) return
         displayModeStartRequested = true
         openingDestinationMs = position
+        // The wait starts here; a display-mode match is part of it.
+        firstFrame.opened(observedAtMs)
         val matcher = displayModeMatcher
         val owner = displayModeOwner
         if (matcher == null || owner == null) {
@@ -2404,6 +2599,7 @@ class Controller internal constructor(
         // route change). Only the untunnelled retry's own attempt may go on to
         // prove that tunnelling was the fault.
         tunneling.reopened(untunneledRetry = reason == UNTUNNELED_RETRY)
+        firstFrame.attempt(observedAtMs, seekPending = playbackIntent.pendingSeek != null)
         return playbackTelemetry.begin(reason, observedAtMs, playbackIntent.pendingSeek?.sequence)
             .also { latestAttempt = it }
     }
@@ -2414,6 +2610,7 @@ class Controller internal constructor(
         playbackIntent.noteViewerDestination()
         resetAutoQualityBudgetForViewer()
         val t = targetMs.coerceIn(0, if (plan.durationMs > 0) plan.durationMs else Long.MAX_VALUE)
+        if (staysAtEnd(t)) return
         enqueueSeek { playbackIntent.beginSeek(t, realPosition()) }
     }
 
@@ -2423,10 +2620,26 @@ class Controller internal constructor(
         effectiveProcessingGeneration = null
         playbackIntent.noteViewerDestination()
         resetAutoQualityBudgetForViewer()
+        if (staysAtEnd(realPosition() + deltaMs)) return
         enqueueSeek {
             playbackIntent.beginRelativeSeek(deltaMs, realPosition(), plan.durationMs)
         }
     }
+
+    private fun finishedEndMs(): Long? =
+        finishedTitleEndMs(player.playbackState == Player.STATE_ENDED, realPosition(), plan.durationMs)
+
+    /** Asked of the player and not of the released session: this very seek
+     * would otherwise publish the end, and then find the session released. */
+    private fun staysAtEnd(targetMs: Long): Boolean = !directTransport && !progressiveTransport &&
+        seekStaysAtEnd(finishedEndMs(), playbackIntent.pendingSeek?.targetMs, targetMs)
+
+    /** The title finished and the viewer has not sought back into it. The old
+     * player still reads ended while a seek back opens its new session. */
+    val restsAtEnd: Boolean
+        get() = player.playbackState == Player.STATE_ENDED && playbackIntent.pendingSeek.let { pending ->
+            pending == null || pending.targetMs >= (finishedEndMs() ?: Long.MIN_VALUE)
+        }
 
     private fun enqueueSeek(begin: () -> PlaybackIntent.PendingSeek) {
         if (!playbackControlBootstrapFence.isActive()) return
@@ -2440,6 +2653,7 @@ class Controller internal constructor(
             playbackControl.clearVerdict()
             val pending = begin()
             progressiveCaptions.viewerSeek()
+            deviceCaptions?.seek(pending.targetMs)
             sampleTargetPresentationDeadline()
             val publicationEpoch = mediaMutationEpoch
             seekJob?.cancel()
@@ -2526,9 +2740,10 @@ class Controller internal constructor(
                 armTrackSelections()
             }
             // A cached session holds the whole stream: native seeking, no
-            // session churn. A live one can't be range-sought, so it reopens.
+            // session churn. A live one can't be range-sought, and one this
+            // client ended is gone from the server, so those reopen.
             PlaybackMediaTransport.HlsCopy,
-            PlaybackMediaTransport.HlsTranscode -> if (sessionIsVod) {
+            PlaybackMediaTransport.HlsTranscode -> if (seeksInsideSession(sessionIsVod, sessionEndedByClient())) {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
                 incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
@@ -2611,7 +2826,7 @@ class Controller internal constructor(
                 // The same entry point the reporter's push uses, and idempotent
                 // with it: the ledger answers `Same` for an id it has seen, so
                 // whichever of the two arrives first builds the one pipeline.
-                is PreparedOfferWait.Step.Offered -> onPrepareAction(step.action)
+                is PreparedOfferWait.Step.Offered -> onPrepareAction(step.action, step.requestSentAtMs)
                 is PreparedOfferWait.Step.Reopen -> fallBackDirectedChange(change, step.reason)
                 is PreparedOfferWait.Step.KeepWaiting ->
                     error("awaitPreparedOffer returned a non-terminal step")
@@ -2781,7 +2996,7 @@ class Controller internal constructor(
         )
         // M3. The switch's own measurements, for the developer screen, which
         // is not inside a playback session and so cannot ask this controller.
-        PreparedReplacementAdvisory.recordSwitch(preparedSwitch.reading())
+        preparedSwitch.reading(monotonicNowMs())?.let(PreparedReplacementAdvisory::recordSwitch)
         playbackTelemetry.report(
             event = "quality_switch",
             level = if (via == "prepared") "info" else "warn",
@@ -2999,6 +3214,12 @@ class Controller internal constructor(
     var confirmedSplitAudio by mutableStateOf<Long?>(null)
         private set
 
+    /** [confirmedSplitAudio] where the master offers a choice. A single
+     *  soundtrack is what the server sends for the selected track, and can be
+     *  another track of the same program, so it is no switch. */
+    var switchedSplitAudio by mutableStateOf<Long?>(null)
+        private set
+
     private fun splitAudioOptions(
         tracks: Tracks = player.currentTracks,
         owner: ExoPlayer = player,
@@ -3013,8 +3234,10 @@ class Controller internal constructor(
     }
 
     private fun confirmSplitAudio(tracks: Tracks) {
-        val observed = splitAudioOptions(tracks)?.singleOrNull { it.selected }
+        val options = splitAudioOptions(tracks)
+        val observed = options?.singleOrNull { it.selected }
         confirmedSplitAudio = observed?.sourceIndex
+        switchedSplitAudio = switchedSplitAudio(options)
         val pending = pendingSplitAudio ?: return
         if (player !== pending.player || sessionId != pending.session || mediaMutationEpoch != pending.epoch ||
             pending.authorization != Session.playbackAuthorization().generation ||
@@ -3044,6 +3267,7 @@ class Controller internal constructor(
         playbackControl.clearVerdict()
         progressiveCaptions.off()
         selectedAudio = index
+        configureDeviceCaptions()
         refreshAutoCatalogForViewerRecipe()
         val pending = playbackIntent.beginSeek(position, position)
         val recipe = currentRecipe()
@@ -3099,6 +3323,7 @@ class Controller internal constructor(
         stallGuard.invalidateForUserAction()
         playbackControl.clearVerdict()
         if (clearProgressive) progressiveCaptions.off()
+        deviceCaptions?.deselect()
         selectedSubtitle = index
         subtitleDelivery = route.delivery
         refreshAutoCatalogForViewerRecipe()
@@ -3282,10 +3507,6 @@ class Controller internal constructor(
             routeTicket?.let { applyRouteReopen(body, it, sessionId) } ?: body
         }
         val endingSession = sessionId
-        // A refused route reopen leaves the incumbent playing; these are what
-        // it needs back (the predecessor is kept through a typed create).
-        val incumbentEncoder = encoder
-        val incumbentIsVod = sessionIsVod
         var routeAttached = false
         // A typed Auto recovery keeps its predecessor alive through the create:
         // the server validates previous_session_id against a live session and
@@ -3296,9 +3517,7 @@ class Controller internal constructor(
             sessionId = null
             rebindMediaSessionTransport()
         }
-        clearStatusPolling()
-        encoder = null
-        sessionIsVod = false
+        clearSessionDescription()
         scope.launch {
             try {
                 // M5 §4.6.1: row 6 is the START context, so the whole sequence
@@ -3340,7 +3559,7 @@ class Controller internal constructor(
                     if (localRoute != null) return@launch
                     checkNotNull(attempt)
                     if (routeTicket != null && stallGuard.isCurrent(requestVersion) &&
-                        restoreIncumbentAfterRouteRefusal(endingSession, incumbentEncoder, incumbentIsVod)
+                        endingSession != null && sessionId == endingSession && predecessorAttached()
                     ) {
                         // Not a failure the viewer has to see: the incumbent
                         // keeps playing on the claim it was created with, and
@@ -3433,6 +3652,7 @@ class Controller internal constructor(
                 }
             } finally {
                 settleUnattachedAttempt(attempt)
+                restoreKeptIncumbent(requestVersion)
                 stallGuard.finishRequest(requestVersion)
                 if (routeTicket != null) settleAudioRouteReopen(routeAttached)
                 if (localRoute != null && audioRouteReopen.inFlight === localRoute.attempt) {
@@ -3648,6 +3868,8 @@ class Controller internal constructor(
             surfaceOwner.exhaustedAfterReopenBudget(mediaMutationEpoch, positionMs)
             return
         }
+        // The reopen is certain now; a recovery that stops above must not spend it.
+        selectRefusedStepDownForStall()
         val reason = "stall"
         raiseRecoveryStep(null, "Reconnecting to the stream.")
         val attempt = beginPlaybackAttempt(reason, observedAtMs)
@@ -3677,9 +3899,7 @@ class Controller internal constructor(
             sessionId = null
             rebindMediaSessionTransport()
         }
-        clearStatusPolling()
-        encoder = null
-        sessionIsVod = false
+        clearSessionDescription()
         scope.launch {
             try {
                 val body = bindDecisionPlan(
@@ -3787,6 +4007,7 @@ class Controller internal constructor(
                 }
             } finally {
                 settleUnattachedAttempt(attempt)
+                restoreKeptIncumbent(requestVersion)
                 stallGuard.finishRequest(requestVersion)
             }
         }
@@ -4142,24 +4363,6 @@ class Controller internal constructor(
         }
     }
 
-    /**
-     * A refused route reopen (a lost predecessor CAS answers 409) keeps the
-     * incumbent: put back what [openSession] cleared before its create.
-     * False when the incumbent is no longer what is playing, so the caller's
-     * ordinary failure handling decides instead.
-     */
-    private fun restoreIncumbentAfterRouteRefusal(
-        incumbentSession: String?,
-        incumbentEncoder: String?,
-        incumbentIsVod: Boolean,
-    ): Boolean {
-        if (incumbentSession == null || sessionId != incumbentSession || !predecessorAttached()) return false
-        encoder = incumbentEncoder
-        sessionIsVod = incumbentIsVod
-        startStatusPolling(incumbentSession)
-        return true
-    }
-
     /** Playback ended: no route decision survives it. */
     private fun resetAudioRouteReopen() {
         routeQuietJob?.cancel()
@@ -4466,6 +4669,24 @@ class Controller internal constructor(
         }
     }
 
+    /**
+     * A create is about to be sent. The answer describes its own session, so
+     * nothing here may go on describing the old one, but a session the create
+     * keeps alive needs this back if the server refuses.
+     *
+     * No status poll means an earlier create already cleared the description,
+     * and what that one remembered is still the truth.
+     */
+    private fun clearSessionDescription() {
+        val session = sessionId
+        if (session != null && statusPollingJob != null) {
+            keptIncumbent = KeptIncumbent(session, encoder, sessionIsVod)
+        }
+        clearStatusPolling()
+        encoder = null
+        sessionIsVod = false
+    }
+
     private fun clearStatusPolling() {
         statusPollingJob?.cancel()
         statusPollingJob = null
@@ -4662,6 +4883,7 @@ class Controller internal constructor(
                         }
                 },
                 onGaveUp = ::controlReportingGaveUp,
+                onEndDemanded = { endDemandedSession = claim.sessionId },
             )
         }
     }
@@ -4709,14 +4931,16 @@ class Controller internal constructor(
         playbackControlBootstrapFence.invalidate()
         pendingPreparedControlHandoff = null
         pendingPreparedControlPlayer = null
+        // A commit still owed is what the final exchange carries.
+        val endPredecessor = predecessorEnd.take()
         if (settling != null) {
-            playbackControl.endAfterFinalExchange(
-                vm.viewModelScope,
-                settling,
-                afterFinalExchange,
-            )
+            playbackControl.endAfterFinalExchange(vm.viewModelScope, settling) {
+                endPredecessor()
+                afterFinalExchange()
+            }
         } else {
             playbackControl.end()
+            endPredecessor()
             afterFinalExchange()
         }
     }
@@ -4980,6 +5204,7 @@ class Controller internal constructor(
     }
 
     private fun resetAutoQualityBudgetForViewer() {
+        autoStepDown.reset()
         optionalAutoAttempt = null
         autoSwitchTimes.clear()
         autoLastSwitchMs = null
@@ -5188,6 +5413,7 @@ class Controller internal constructor(
             player.bufferedPosition - player.currentPosition)
         val pressure = ((severe || autoMildSamples >= 2) &&
             (current.peak_bps != null || player.bufferedPosition - player.currentPosition < 10_000L)) || producerPressure
+        if (reopenForRefusedStepDown(current, policyCatalog, link, downsideCost, producerPressure, now)) return
         val aspect = current.width.toDouble() / current.height
         val neededWidth = minOf(target.width_px.toDouble(), target.height_px * aspect)
         val neededHeight = minOf(target.height_px.toDouble(), target.width_px / aspect)
@@ -5222,6 +5448,8 @@ class Controller internal constructor(
         autoDesiredCandidate = chosen
         if (!pressure) autoTransfersByPlayer[player]?.let { autoLastEvaluation = Triple(it, mediaMutationEpoch, now) }
         autoVoluntary = !pressure
+        autoStepDown.began(attempt, if (pressure) stepDownAsk(chosen, current,
+            autoStepDownFallbackCause(link, downsideCost, producerPressure), severe, now) else null)
         autoPreparing = true
         autoPreparedTargetRevision = target.revision
         autoPreparedMutationEpoch = mediaMutationEpoch
@@ -5253,7 +5481,7 @@ class Controller internal constructor(
                     if (mediaMutationEpoch == epoch && player === incumbent &&
                         autoExecuting() &&
                         step.action.effectiveSelection?.candidateId == chosen.id) {
-                        onPrepareAction(step.action)
+                        onPrepareAction(step.action, step.requestSentAtMs)
                     } else failAutoPreparation(attempt)
                 }
                 else -> failAutoPreparation(attempt)
@@ -5435,7 +5663,7 @@ class Controller internal constructor(
             val step = playbackControl.awaitPreparedOffer(now)
             if (step is PreparedOfferWait.Step.Offered && autoBoundaryIsCurrent(boundary) &&
                 step.action.effectiveSelection?.candidateId == chosen.id) {
-                onPrepareAction(step.action)
+                onPrepareAction(step.action, step.requestSentAtMs)
                 // The offer can build nothing: refused, a replay of a staging
                 // that already settled, a closed controller, or an action
                 // without a playlist or media origin. No prepared event will
@@ -5472,11 +5700,11 @@ class Controller internal constructor(
         settleOptionalAutoFailure(boundary.optional, blockTarget = false)
     }
 
-    private fun failAutoPreparation(attempt: OptionalAutoAttempt? = optionalAutoAttempt) {
-        if (attempt != null) settleOptionalAutoFailure(attempt, blockTarget = true)
+    private fun failAutoPreparation(attempt: OptionalAutoAttempt? = optionalAutoAttempt, confirmed: Boolean = true) {
+        if (attempt != null) settleOptionalAutoFailure(attempt, blockTarget = true, confirmed = confirmed)
     }
 
-    private fun settleOptionalAutoFailure(attempt: OptionalAutoAttempt, blockTarget: Boolean) {
+    private fun settleOptionalAutoFailure(attempt: OptionalAutoAttempt, blockTarget: Boolean, confirmed: Boolean = true) {
         if (optionalAutoAttempt !== attempt) return
         val restored = attempt.withdraw(playbackIntent)
         // Even if a newer intent owns the wire, this ended attempt no longer
@@ -5488,6 +5716,91 @@ class Controller internal constructor(
         autoPreparing = false
         autoUpgradeSinceMs = null
         if (restored) playbackControl.reportEvidence()
+        if (restored && blockTarget) keepRefusedStepDown(attempt, confirmed)
+    }
+
+    private fun stepDownAsk(chosen: tv.plurx.app.data.QualityCandidate, current: tv.plurx.app.data.QualityCandidate,
+        cause: AutoStepDownCause?, severe: Boolean, now: Long): AutoRefusedStepDown? {
+        val session = sessionId ?: return null
+        return AutoRefusedStepDown(session, player, current.id, chosen, cause ?: return null, severe, now, mediaMutationEpoch)
+    }
+
+    private fun isCurrentStepDown(stepDown: AutoRefusedStepDown, now: Long): Boolean =
+        stepDown.isCurrent(sessionId, player, autoActiveCandidateId, now)
+
+    /** The next evaluation decides, not this call: a failed successor is still being released here. */
+    private fun keepRefusedStepDown(attempt: OptionalAutoAttempt, confirmed: Boolean) {
+        val now = monotonicNowMs()
+        val kept = autoStepDown.failed(attempt, confirmed) { isCurrentStepDown(it, now) } ?: return
+        autoNextTickMs = 0L
+        surfaceOwner.logOnly(mediaMutationEpoch, "auto_step_down_refused:${kept.cause.name.lowercase()}:severe=${kept.severe}:" +
+            "runway_ms=${player.bufferedPosition - player.currentPosition}:${kept.candidate.id}")
+    }
+
+    private fun refusedStepDownAction(refused: AutoRefusedStepDown, current: tv.plurx.app.data.QualityCandidate,
+        candidates: List<tv.plurx.app.data.QualityCandidate>, link: Double?, cost: Double?,
+        producerPressure: Boolean, stalled: Boolean, now: Long): AutoRefusedStepDownAction {
+        autoSwitchTimes.removeAll { now - it >= 3_600_000L }
+        return autoRefusedStepDownAction(refused, current, candidates, autoDecoderRejected, link, cost, producerPressure,
+            runwayMs = player.bufferedPosition - player.currentPosition, playbackRate = player.playbackParameters.speed,
+            switchBudgetOpen = autoSwitchTimes.size < 6 && autoLastSwitchMs?.let { now - it < 60_000L } != true,
+            needsFreshLink = !stalled && refused.mutationEpoch != mediaMutationEpoch)
+    }
+
+    /** True when the evaluation reopened, so it asks for nothing else. Its own gate already holds. */
+    private fun reopenForRefusedStepDown(current: tv.plurx.app.data.QualityCandidate,
+        candidates: List<tv.plurx.app.data.QualityCandidate>, link: Double?, cost: Double?,
+        producerPressure: Boolean, now: Long): Boolean {
+        val refused = autoStepDown.refused ?: return false
+        if (!isCurrentStepDown(refused, now)) { autoStepDown.settled(); return false }
+        // The outgoing selection is not this player's until its handoff
+        // settles, and a reopen that cannot start must not spend the need.
+        if (!refused.confirmed || pendingPreparedControlHandoff != null || !playbackControlBootstrapFence.isActive()) return false
+        return when (val action = refusedStepDownAction(refused, current, candidates, link, cost, producerPressure, stalled = false, now)) {
+            AutoRefusedStepDownAction.KeepPlaying -> false
+            AutoRefusedStepDownAction.Recovered -> { autoStepDown.settled(); false }
+            is AutoRefusedStepDownAction.Reopen -> {
+                adoptRefusedStepDown(action.candidate, now)
+                surfaceOwner.logOnly(mediaMutationEpoch, "auto_step_down_reopen:${refused.cause.name.lowercase()}:${action.candidate.id}")
+                restartAt(realPosition(), "auto-step-down")
+                true
+            }
+        }
+    }
+
+    /**
+     * The evidence a refused step-down was asked on can expire during the stall
+     * it predicted. Reopening the same delivery then repeats it, so the
+     * step-down stands in when the stall's own evidence named no rung. Decided
+     * on the real buffer: a stall with film still loaded must not lower Auto.
+     */
+    private fun selectRefusedStepDownForStall() {
+        val now = monotonicNowMs()
+        val refused = autoStepDown.refused?.takeIf { isCurrentStepDown(it, now) } ?: return
+        if (autoDesiredCandidate != null && autoDesiredCandidate?.id != autoActiveCandidateId) return
+        if (!tv.plurx.app.data.Session.displayAwareAuto || !tv.plurx.app.data.Session.autoAbr ||
+            autoRouteProtocol != "route-v1" || !autoExecuting() || !player.playWhenReady ||
+            playbackIntent.pendingSeek != null || pendingPreparedControlHandoff != null) return
+        val candidates = measuredCostCatalog()
+        val current = candidates.firstOrNull { it.hasValidIdentity && it.id == autoActiveCandidateId } ?: return
+        val action = refusedStepDownAction(refused, current, candidates, link = null, cost = null,
+            producerPressure = autoActiveProductionPressure(sessionStatus, sessionStatusAgeMs?.let { now - it }, now,
+                sessionId, current.id, player.bufferedPosition - player.currentPosition), stalled = true, now)
+        if (action !is AutoRefusedStepDownAction.Reopen) return
+        adoptRefusedStepDown(action.candidate, now)
+        surfaceOwner.logOnly(mediaMutationEpoch, "auto_quality_recovery:refused_step_down:${action.candidate.id}")
+    }
+
+    /** The caller reopens in the same turn. A reopen is charged to the switch budget like any other switch. */
+    private fun adoptRefusedStepDown(next: tv.plurx.app.data.QualityCandidate, now: Long) {
+        autoStepDown.settled()
+        optionalAutoAttempt = null
+        autoLastSwitchMs = now
+        autoSwitchTimes.add(now)
+        autoDesiredCandidate = next
+        playbackIntent.requestAutomaticCandidate(next.id, next.target_height)
+        autoPreparing = false
+        autoUpgradeSinceMs = null
     }
 
     private var continuousProbeLastMs: Long? = null
@@ -5580,6 +5893,10 @@ class Controller internal constructor(
         val visibilityChanged = presentationForeground != visible
         if (visibilityChanged) stallGuard.invalidateObservation()
         presentationForeground = visible
+        // Resuming from the background or a sleep: the deadline timer is an
+        // uptime delay and may not have fired yet, so read the sleep-inclusive
+        // clock before any reversible work continues.
+        if (visible) expirePreparationIfDue()
         val lifecycle = lifecyclePlaybackTransition(
             ownerPaused = lifecyclePaused,
             foreground = foreground,
@@ -5733,6 +6050,27 @@ class Controller internal constructor(
         if (incumbentPresented && predecessorAttached()) establishedPlayback = true
     }
 
+    /**
+     * The newest create is over. If the server left the playing session alone,
+     * describe that session again.
+     *
+     * Asked of the newest create, not of the newest attempt: a node failover
+     * begins an attempt on the same session and sends no create, so it would
+     * never settle this.
+     */
+    private fun restoreKeptIncumbent(requestVersion: Long) {
+        if (!stallGuard.isNewestRequest(requestVersion)) return
+        val kept = keptIncumbent ?: return
+        keptIncumbent = null
+        // A released or handed-over session is no longer the one named here.
+        if (sessionId != kept.session || !predecessorAttached()) return
+        encoder = kept.encoder
+        sessionIsVod = kept.isVod
+        startStatusPolling(kept.session)
+    }
+
+    private class KeptIncumbent(val session: String, val encoder: String?, val isVod: Boolean)
+
     /** A generation change: the faults about the old one stop being about anything. */
     private fun attachSurfaceGeneration() {
         surfaceEvidencePositionMs = null
@@ -5833,6 +6171,8 @@ class Controller internal constructor(
      */
     private fun controlReportingGaveUp(failure: String) {
         surfaceOwner.logOnly(mediaMutationEpoch, "control reporting stopped ($failure)")
+        // No later exchange can carry the commit, so nothing is left to wait for.
+        predecessorEnd.release()
         // The item may still be attached and able to play out its buffer, but
         // the session behind it is gone: Play must open the replacement rather
         // than run into the playlist's 404.
@@ -6212,6 +6552,42 @@ class Controller internal constructor(
     private var preparedListener: Player.Listener? = null
     private var preparedStartedAtMs = 0L
     private var preparedReadinessDeadlineJob: Job? = null
+
+    /** Fires at the ledger's reversible-phase deadline; it re-checks phase and id when it runs. */
+    private var preparationDeadlineJob: Job? = null
+
+    /**
+     * Withdraw a preparation whose server deadline, less the commit reserve,
+     * has passed while it is still reversible: free the successor and send the
+     * ordinary `failed` through [abandonPreparedReplacement], with `EXPIRED`
+     * recorded only in the client log. [forActionId] is the staging the caller
+     * was armed for, so a stale callback for a replaced or settled staging,
+     * or one that runs after the switch, does nothing.
+     */
+    private fun expirePreparationIfDue(forActionId: String? = preparedLedger.actionId): Boolean {
+        if (!preparedLedger.reversibleDeadlinePassed(preparationDeadlineClock(), forActionId)) return false
+        abandonPreparedReplacement(failed = true, reason = PreparedFailureReason.EXPIRED)
+        return true
+    }
+
+    /**
+     * (Re)arm the timer on the ledger's current deadline. The delay is an
+     * uptime timer and may run late across a deep sleep; that is harmless,
+     * because the check it triggers reads the sleep-inclusive clock, as do
+     * the staging steps and the resume path. It never starts a fresh relative
+     * budget: the remaining time is always recomputed from the absolute bound.
+     */
+    private fun armPreparationDeadline() {
+        preparationDeadlineJob?.cancel()
+        preparationDeadlineJob = null
+        val actionId = preparedLedger.actionId ?: return
+        val remaining = preparedLedger.reversibleRemainingMs(preparationDeadlineClock()) ?: return
+        preparationDeadlineJob = scope.launch {
+            delay(remaining.coerceAtLeast(1))
+            if (preparedLedger.actionId != actionId) return@launch
+            if (!expirePreparationIfDue(actionId)) armPreparationDeadline()
+        }
+    }
     private data class AutoStagedObservation(val player: ExoPlayer, val meter: AutoTransferEvidence,
         val sessionId: String, val candidateId: String, val recipeDigest: List<Int>,
         val startedAtMs: Long, val deadlineMs: Long, val credentialOrigin: String, val credentialToken: String?,
@@ -6469,7 +6845,9 @@ class Controller internal constructor(
         if (retired === continuousPlayer) continuousAttachment?.closeAdmission()
         retired.release()
         if (retired === continuousPlayer) {
-            continuousAttachment?.finishAfterRelease()
+            continuousAttachment?.let { attachment ->
+                predecessorEnd.retire(commitOutstanding = commitOutstanding()) { attachment.finishAfterRelease() }
+            }
             continuousAttachment = null
         }
         val reopen = preparedRollbackReopen ?: return
@@ -6493,6 +6871,11 @@ class Controller internal constructor(
      */
     private var pendingAcknowledgement: ActionAcknowledgement? = null
 
+    /** The successor is on screen and the server has not yet accepted that it is. */
+    private fun commitOutstanding(): Boolean = pendingAcknowledgement?.let {
+        it.state == AcknowledgementState.COMMITTED && pendingPreparedControlHandoff?.owns(it) == true
+    } ?: false
+
     /**
      * The server named a successor. Build the second pipeline and align it.
      *
@@ -6502,17 +6885,22 @@ class Controller internal constructor(
      * readiness bound — is read by [pollPreparedReplacement] on the tick that
      * already runs every second.
      */
-    private fun onPrepareAction(action: ControlAction) {
+    private fun onPrepareAction(action: ControlAction, sentAtMs: Long? = null) {
         // The session fences this too, and this is the second lock on the same
         // door: an action that reached a released controller would read the
         // playhead off a released ExoPlayer and stand up a pipeline nothing is
         // left running to release.
         if (controlObservationIsClosed) return
-        when (val offer = preparedLedger.offer(action)) {
+        when (val offer = preparedLedger.offer(action, sentAtMs)) {
             // The server replays a staging byte-identically until it settles,
             // so this is what most exchanges carrying a `prepare` are. Building
-            // again would put a third pipeline on the device.
-            is PreparationOffer.Same -> Unit
+            // again would put a third pipeline on the device. The ledger has
+            // already applied this response's (possibly shorter) deadline, so
+            // a late reply whose budget is gone withdraws now, and a live
+            // successor's timer is re-armed on the earlier bound.
+            is PreparationOffer.Same -> {
+                if (!expirePreparationIfDue()) armPreparationDeadline()
+            }
             is PreparationOffer.Refuse -> Unit
             is PreparationOffer.Start -> {
                 offer.supersedes?.let(::publishAcknowledgement)
@@ -6533,6 +6921,10 @@ class Controller internal constructor(
         val playlist = action.playlistUrl ?: return
         val originMs = action.mediaOriginMs ?: return
         preparedStartedAtMs = monotonicNowMs()
+        // An offer whose budget is already spent (a replay carrying
+        // `expires_in_ms: 0`, a reply delivered after a sleep) builds nothing:
+        // it is withdrawn with the ordinary `failed` before any pipeline exists.
+        if (expirePreparationIfDue()) return
         val built = try {
             buildSuccessorPlayer(context, vm, plan.isAudioOnly)
         } catch (_: Exception) {
@@ -6548,6 +6940,7 @@ class Controller internal constructor(
         preparedPlayer = built.player
         preparedAcquisition = null
         preparedInitialLocalMs = null
+        armPreparationDeadline()
         if (monotonicNowMs() - preparedStartedAtMs >= PREPARED_OVERLAP_BOUND_MS) {
             abandonPreparedReplacement(failed = true, reason = PreparedFailureReason.CONSTRUCTION_OVERLAP)
             return
@@ -6703,6 +7096,9 @@ class Controller internal constructor(
         }
         val successor = preparedPlayer ?: return
         if (!preparedLedger.isLive) return
+        // Each staging step re-reads the sleep-inclusive clock: a timer that
+        // a suspension made late is not the only thing that may notice.
+        if (expirePreparationIfDue()) return
         // A boundary preparation whose owner moved on (backgrounded, another
         // selection, a different rung) is withdrawn, not failed.
         autoBoundaryAttempt?.let { boundary ->
@@ -6838,6 +7234,7 @@ class Controller internal constructor(
                 if (rendezvous !== hold) return@launch
                 val successor = preparedPlayer ?: return@launch
                 if (!preparedLedger.isLive) return@launch
+                if (expirePreparationIfDue()) return@launch
                 if (monotonicNowMs() - preparedStartedAtMs >= PREPARED_OVERLAP_BOUND_MS) {
                     abandonPreparedReplacement(failed = true, reason = PreparedFailureReason.RENDEZVOUS_OVERLAP)
                     return@launch
@@ -7009,7 +7406,12 @@ class Controller internal constructor(
         // [enqueueSeek] holds it, and it runs once on the first frame (or on
         // the predecessor an Auto rollback restored), while a rollback reopen
         // goes to its destination.
+        // The last reversible point. Past `switched()` the deadline no longer
+        // applies: cleanup belongs to the reveal/rollback and settlement owners.
+        if (expirePreparationIfDue()) return false
         if (!preparedLedger.switched()) return false
+        preparationDeadlineJob?.cancel()
+        preparationDeadlineJob = null
         // Armed here rather than at the end of this function. `switched()` is
         // what makes an abandon settle instead of abort, and the settle is
         // gated on this clock — so any window where one is set and the other is
@@ -7462,6 +7864,8 @@ class Controller internal constructor(
     private fun releaseSuccessor() {
         preparedReadinessDeadlineJob?.cancel()
         preparedReadinessDeadlineJob = null
+        preparationDeadlineJob?.cancel()
+        preparationDeadlineJob = null
         // The preparation a boundary asked for is gone with its pipeline.
         if (!preparedLedger.isSwitched) autoBoundaryAttempt = null
         autoStagedPlaylistJob?.cancel()
@@ -7517,17 +7921,30 @@ class Controller internal constructor(
                 !playbackControlBootstrapFence.isActive() || controlObservationIsClosed
             ) {
                 pendingAcknowledgement = null
+                predecessorEnd.release()
                 return
             }
             if (!handoff.receiptAccepted(value, response.delivery?.preparation,
                     response.action.type, sessionId)) return
+            // Read while the handoff still names the predecessor's selection.
+            val switched = playbackControlObservation()
+                ?.let(PlaybackControlMapping::snapshot)
+                ?.let { switchedSnapshot(it, value) }
             pendingAcknowledgement = null
             optionalAutoAttempt = null
             pendingPreparedControlHandoff = null
             pendingPreparedControlPlayer = null
-            // The server has retired the predecessor. Stop its reporter without
-            // sending End, then claim the successor that actually rendered.
-            playbackControl.end()
+            // The server keeps the predecessor for a drain, and the successor's
+            // control closed with it, until it hears that the viewer moved. Say
+            // so on the predecessor's reporter and stop it, without sending
+            // End, then claim the successor that actually rendered. A continuous
+            // predecessor's own End follows that report.
+            if (switched != null) {
+                playbackControl.endAfterFinalExchange(vm.viewModelScope, switched, predecessorEnd.take())
+            } else {
+                playbackControl.end()
+                predecessorEnd.release()
+            }
             playbackControlBootstrapFence.invalidate()
             effectiveProcessing = null
             effectiveProcessingGeneration = null
@@ -7548,6 +7965,7 @@ class Controller internal constructor(
             startPlaybackControl(bootstrap, claim)
         } else {
             pendingAcknowledgement = null
+            predecessorEnd.release()
         }
     }
 }
@@ -8296,6 +8714,7 @@ class BuiltPlayer internal constructor(
     internal val continuousSources: ContinuousSourceRegistry = ContinuousSourceRegistry(),
     internal val continuousOutput: ContinuousOutputEvidence = ContinuousOutputEvidence(),
     internal val videoDecoderEvidence: VideoDecoderEvidence = VideoDecoderEvidence(),
+    internal val tunnelingRefusals: TunnelingRefusals = TunnelingRefusals(),
 )
 
 @UnstableApi
@@ -8341,6 +8760,7 @@ private fun buildPipeline(context: Context, vm: AppViewModel, role: PlayerRole):
     val continuousSources = ContinuousSourceRegistry()
     val continuousOutput = ContinuousOutputEvidence()
     val videoDecoderEvidence = VideoDecoderEvidence()
+    val tunnelingRefusals = TunnelingRefusals()
     val player = PlurxPlayerBuilder(context, role).build(
         dataSource = Net.dataSourceFactory(),
         audioLanguage = vm.audioLang,
@@ -8348,6 +8768,7 @@ private fun buildPipeline(context: Context, vm: AppViewModel, role: PlayerRole):
         continuousSources = continuousSources,
         continuousOutput = continuousOutput,
         videoDecoderEvidence = videoDecoderEvidence,
+        tunnelingRefusals = tunnelingRefusals,
     )
     player.addAnalyticsListener(object : AnalyticsListener {
         override fun onMediaItemTransition(eventTime: AnalyticsListener.EventTime, mediaItem: MediaItem?, reason: Int) {
@@ -8363,7 +8784,23 @@ private fun buildPipeline(context: Context, vm: AppViewModel, role: PlayerRole):
             autoTransfers.discard(loadEventInfo.uri.toString())
         }
     })
-    return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence)
+    return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence, tunnelingRefusals)
+}
+
+/** Plays one of the player's own tracks, for a source the server listed none for. */
+internal fun Player.pinTrack(group: androidx.media3.common.Tracks.Group, index: Int) {
+    trackSelectionParameters = trackSelectionParameters.buildUpon()
+        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+        .setTrackTypeDisabled(group.type, false)
+        .build()
+}
+
+/** Shows none of the player's own text tracks. */
+internal fun Player.dropText() {
+    trackSelectionParameters = trackSelectionParameters.buildUpon()
+        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        .build()
 }
 
 // Keep the pending language choice tied to one of the two supported caption tasks.
@@ -8391,6 +8828,10 @@ internal fun TrackMenu(
     progressiveCaptions: ProgressiveCaptions,
     onAISubtitles: (String, String?) -> Unit,
     onDismiss: () -> Unit,
+    deviceCaptions: DeviceCaptionSession? = null,
+    offersDeviceCaptions: Boolean = false,
+    /** Toggle, or start in the chosen language. True when the menu has nothing more to ask. */
+    onDeviceCaptions: (String?) -> Boolean = { true },
 ) {
     LaunchedEffect(progressiveCaptions) { progressiveCaptions.loadAIOptions() }
     var choosingSpokenLanguage by remember { mutableStateOf(false) }
@@ -8436,10 +8877,8 @@ internal fun TrackMenu(
                             modifier = initialFocusModifier(enabled),
                         ) {
                             progressiveCaptions.off()
-                            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
-                                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-                                .build()
+                            deviceCaptions?.deselect()
+                            player.pinTrack(group, i)
                             onDismiss()
                         }
                     }
@@ -8463,15 +8902,12 @@ internal fun TrackMenu(
                 TrackRow(
                     label = "Off",
                     selected = progressiveCaptions.selected == null && !progressiveCaptions.aiSelected &&
-                        selectedServerSubtitle == null && (serverOwnsSubtitles || !tracks.isTypeSelected(C.TRACK_TYPE_TEXT)),
+                        deviceCaptions?.selected != true && selectedServerSubtitle == null && (serverOwnsSubtitles || !tracks.isTypeSelected(C.TRACK_TYPE_TEXT)),
                     enabled = true,
                     modifier = initialFocusModifier(enabled = true),
                 ) {
                     if (!serverOwnsSubtitles) {
-                        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                            .build()
+                        player.dropText()
                     }
                     onServerSubtitle(null)
                     onDismiss()
@@ -8496,10 +8932,8 @@ internal fun TrackMenu(
                                 modifier = initialFocusModifier(enabled),
                             ) {
                                 progressiveCaptions.off()
-                                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                                    .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
-                                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                                    .build()
+                                deviceCaptions?.deselect()
+                                player.pinTrack(group, i)
                                 onDismiss()
                             }
                         }
@@ -8530,6 +8964,22 @@ internal fun TrackMenu(
                     }
                     TrackRow("Earlier by 250 ms", false, true) { progressiveCaptions.setOffset(progressiveCaptions.offsetMs - 250) }
                     TrackRow("Later by 250 ms", false, true) { progressiveCaptions.setOffset(progressiveCaptions.offsetMs + 250) }
+                }
+            }
+
+            if (deviceCaptions != null && offersDeviceCaptions) {
+                val running = deviceCaptions.selected
+                TrackRow(if (running) "Stop device captions" else "Caption on this device", running, true) {
+                    if (onDeviceCaptions(null)) onDismiss()
+                }
+                Text(deviceCaptionDetail(deviceCaptions.support, deviceCaptions.language),
+                    color = Muted, style = MaterialTheme.typography.bodySmall)
+                if (deviceCaptions.choosingLanguage) {
+                    deviceCaptions.languages.forEach { language ->
+                        TrackRow("Spoken language: ${languageName(language) ?: language}", false, true) {
+                            if (onDeviceCaptions(language)) onDismiss()
+                        }
+                    }
                 }
             }
 
@@ -8639,6 +9089,13 @@ internal fun serverSubtitleLabel(track: SubTrack): String =
     // subtitle should carry the burn-in warning.
     if (track.isPgsOverlay) "Overlay" else if (!track.isNativeHls) "Burn-in" else null,
 ).distinct().joinToString(" · ").ifBlank { "Subtitle" }
+
+internal fun deviceCaptionDetail(support: DeviceSpeechSupport?, language: String?): String = when {
+    support is DeviceSpeechSupport.Unavailable -> support.reason
+    support is DeviceSpeechSupport.Downloadable -> "Downloads a language model first"
+    support == null && language == null -> "Choose the spoken language"
+    else -> "Spoken language \u00B7 this device"
+}
 
 internal fun languageName(code: String?): String? {
     if (code.isNullOrBlank() || code == "und") return null
@@ -8870,7 +9327,8 @@ internal class SharedPlayerController(private val context: android.content.Conte
     }
 
     val owner: SharedPlaybackOwner = SharedPlaybackOwner(scope, { tv.plurx.app.data.SharedDecisionClient.create() }, renderer,
-        preparedHandoff = vm.preferences.value.preparedReplacement)
+        preparedHandoff = vm.preferences.value.preparedReplacement,
+        deadlineClock = android.os.SystemClock::elapsedRealtime)
 
     val sharedCaptions = SharedProgressiveCaptions(api = { vm.api() }, scope = scope,
         currentBinding = { owner.captionReadBinding.value }, player = { active }, mediaOriginMs = { activeOriginMs })
@@ -8925,8 +9383,11 @@ internal class SharedPlayerController(private val context: android.content.Conte
             }
         }
     }
+    private var originHold: tv.plurx.app.data.Session.OriginHold? = null
     private fun observeAuthorization() {
         if (authorizationObserver == null) authorizationObserver = tv.plurx.app.data.Session.observeAuthorizationChanges { beginStop() }.id
+        // The plan, its B control channel and its progress name one origin.
+        if (originHold == null) originHold = tv.plurx.app.data.Session.holdOrigin()
     }
     fun start(plan: tv.plurx.app.data.SharedPlaybackPlan) {
         if (stopped || owner.currentPlan != null || authorizationObserver != null) return
@@ -8966,6 +9427,7 @@ internal class SharedPlayerController(private val context: android.content.Conte
         stopped = true
         sharedCaptions.release()
         authorizationObserver?.let { tv.plurx.app.data.Session.removeAuthorizationObserver(it) }; authorizationObserver = null
+        originHold?.close(); originHold = null
         return owner.beginStop(watched)
     }
     suspend fun stop(watched: Boolean = false) { beginStop(watched).join() }

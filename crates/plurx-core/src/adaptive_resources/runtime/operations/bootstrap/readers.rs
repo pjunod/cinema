@@ -608,10 +608,14 @@ impl NodeResourceRuntime {
         };
         let bundle_id = bundle.id;
         let role = bundle.roles.get_mut(index).ok_or(OperationError::State)?;
+        // A step the departed client queued ran under that client's deadline
+        // and may have failed since. Its failure is not the waiter's.
+        let mut inherited_step = role.transition.is_some();
         loop {
             if Instant::now() >= deadline {
                 return Err(OperationError::Deadline);
             }
+            let inherited = std::mem::take(&mut inherited_step);
             match self
                 .drive_reader(role, bundle_id, member, lease, true, deadline)
                 .await
@@ -631,6 +635,9 @@ impl NodeResourceRuntime {
                         return Err(OperationError::Physical(error));
                     }
                 }
+                // The next pass resubmits that SAME command, once, under the
+                // waiter's own deadline.
+                Err(OperationError::Custody(_)) if inherited => {}
                 Err(error) => return Err(error),
             }
         }

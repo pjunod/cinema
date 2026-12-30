@@ -174,6 +174,8 @@ impl TranscodeManager {
             source_audio_index: None,
             speaker_atmos_source: std::sync::OnceLock::new(),
             media_origin_exact: true,
+            picture_lead_ms: 0,
+            muxer_picture_lead_ms: std::sync::OnceLock::new(),
             method,
             start_seconds,
             media_origin_seconds: 0.0,

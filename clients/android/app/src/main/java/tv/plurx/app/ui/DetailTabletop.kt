@@ -34,9 +34,10 @@ import tv.plurx.app.data.ItemAnnotations
 import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.MediaFileDto
 import tv.plurx.app.ui.components.MediaFactChip
-import tv.plurx.app.ui.components.NetworkImage
+import tv.plurx.app.ui.components.ItemArt
+import tv.plurx.app.ui.components.ItemArtwork
 import tv.plurx.app.ui.components.detailMediaFacts
-import tv.plurx.app.ui.components.imageUrl
+import tv.plurx.app.ui.components.posterArt
 import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
@@ -75,12 +76,12 @@ internal fun DetailTabletopTop(
     onSynopsisClipped: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val backdrop = item.backdrop
-    val poster = item.poster.takeIf { backdrop == null }
+    val backdrop = ItemArt.of(item, wide = true, either = false)
+    val poster = item.posterArt.takeIf { backdrop == null }
     val ground = Bg
     Box(modifier.background(ground)) {
         if (backdrop != null) {
-            NetworkImage(imageUrl(backdrop), Modifier.fillMaxSize())
+            ItemArtwork(backdrop, Modifier.fillMaxSize())
             // Back's scrim: the arrow holds 3:1 over the brightest frame.
             Column(Modifier.fillMaxWidth()) {
                 Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).background(ground.copy(alpha = 0.7f)))
@@ -92,8 +93,8 @@ internal fun DetailTabletopTop(
             Spacer(Modifier.height(64.dp))
             if (poster != null) {
                 // The poster whole, never cropped or stretched to the width.
-                NetworkImage(
-                    imageUrl(poster),
+                ItemArtwork(
+                    poster,
                     Modifier.weight(1f).fillMaxWidth().padding(bottom = 16.dp),
                     contentScale = ContentScale.Fit,
                 )
@@ -107,14 +108,17 @@ internal fun DetailTabletopTop(
                     .padding(start = side, end = side, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    item.title,
-                    color = OnBg,
-                    style = MaterialTheme.typography.headlineMedium.copy(fontSize = 32.sp, lineHeight = 38.sp),
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                // Two lines of the name, so the synopsis keeps the room it has without a logo.
+                DetailTitle(item, titleLogoSize(FormFactor.Compact)) {
+                    Text(
+                        item.title,
+                        color = OnBg,
+                        style = MaterialTheme.typography.headlineMedium.copy(fontSize = 32.sp, lineHeight = 38.sp),
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(meta, color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 item.overview?.takeIf { it.isNotBlank() }?.let { overview ->
                     Text(
@@ -181,6 +185,7 @@ internal fun DetailTabletopBelow(
     actions: @Composable () -> Unit,
     tags: @Composable () -> Unit,
     offload: @Composable () -> Unit,
+    binge: @Composable () -> Unit = {},
 ) {
     val item = detail.item
     Column(Modifier.fillMaxWidth()) {
@@ -205,6 +210,7 @@ internal fun DetailTabletopBelow(
             }
             tags()
             offload()
+            binge()
         }
     }
 }

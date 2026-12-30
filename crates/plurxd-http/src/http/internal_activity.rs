@@ -45,8 +45,8 @@ const MAX_ANALYSIS_PROGRESS: usize = 64;
 const MAX_SOURCE_PROCESSED: usize = 64;
 const SOURCE_RESPONSE_RESERVE_BYTES: usize = 32 * 1024;
 const MAX_NODE_ID_BYTES: usize = 256;
-const MAX_USER_BYTES: usize = 256;
-const MAX_TITLE_BYTES: usize = 2 * 1024;
+pub(super) const MAX_USER_BYTES: usize = 256;
+pub(super) const MAX_TITLE_BYTES: usize = 2 * 1024;
 const PEER_CONCURRENCY: usize = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -110,6 +110,10 @@ pub struct NodeWork {
     /// (`crate::http::system::disk_work`). Absent from an older peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_work: Option<serde_json::Value>,
+    /// Bytes this node can still give one output preparation, as its claim
+    /// measures it. Absent from an older peer and while the node cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_room_bytes: Option<i64>,
 }
 
 impl NodeWork {
@@ -177,6 +181,7 @@ impl NodeWork {
         self.processes.clear();
         self.retained_output.clear();
         self.disk_work = None;
+        self.output_room_bytes = None;
         self
     }
 }
@@ -539,7 +544,7 @@ pub(super) async fn local_receiver_processed(state: &AppState) -> Vec<ReceiverPr
         .collect()
 }
 
-fn valid_source_stop_id(id: &str) -> bool {
+pub(super) fn valid_source_stop_id(id: &str) -> bool {
     id.strip_prefix("source-s-").is_some_and(|digest| {
         digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
     })
@@ -554,10 +559,12 @@ pub(super) async fn local_source_processed(state: &AppState) -> Vec<SourceProces
     }
     let ids = activities.iter().map(|row| row.item_id).collect::<Vec<_>>();
     let titles = state.store.item_titles(&ids).await.unwrap_or_default();
+    let labels = super::activity_shared::processed_labels(state, &activities).await;
     activities
         .into_iter()
-        .filter(|row| valid_source_stop_id(&row.stop_id))
-        .map(|row| SourceProcessedRow {
+        .zip(labels)
+        .filter(|(row, _)| valid_source_stop_id(&row.stop_id))
+        .map(|(row, (viewer, share))| SourceProcessedRow {
             stop_id: row.stop_id,
             session_id: row.session_id,
             node_id: state.node_id.clone(),
@@ -565,8 +572,8 @@ pub(super) async fn local_source_processed(state: &AppState) -> Vec<SourceProces
                 titles.get(&row.item_id).cloned().unwrap_or(row.title),
                 MAX_TITLE_BYTES,
             ),
-            viewer: bounded_text(row.viewer, MAX_USER_BYTES),
-            grant: bounded_text(row.grant, 64),
+            viewer: bounded_text(viewer, MAX_USER_BYTES),
+            grant: bounded_text(share, 64),
             file_id: row.file_id,
             item_id: row.item_id,
             started_unix: row.started_unix,
@@ -574,6 +581,9 @@ pub(super) async fn local_source_processed(state: &AppState) -> Vec<SourceProces
         })
         .collect()
 }
+
+/// The longest build label a worker reports (`git describe` output).
+const MAX_BUILD_BYTES: usize = 128;
 
 /// Bounded physical observations, not a promise that a particular job can run.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -583,6 +593,10 @@ pub struct ActivityWorkers {
     /// Exact current indexing engine; absent on peers predating reconciliation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis_engine: Option<String>,
+    /// This binary's build label, which with the engine decides what copy
+    /// recipes it makes; absent on peers predating recipe reconciliation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_build: Option<String>,
     pub observed_at_ms: i64,
     pub heavy_limit: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -610,6 +624,7 @@ impl ActivityWorkers {
     pub(crate) fn capacity_only(mut self) -> Self {
         self.subtitles = None;
         self.analysis_engine = None;
+        self.analysis_build = None;
         self.children.clear();
         self
     }
@@ -622,6 +637,10 @@ impl ActivityWorkers {
             && self.analysis_engine.as_ref().is_none_or(|engine| {
                 engine.len() == 64 && engine.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
+            && self
+                .analysis_build
+                .as_ref()
+                .is_none_or(|build| build.len() <= MAX_BUILD_BYTES)
             && self.children.iter().all(|child| child.len() <= 256)
             && self.child_count >= self.children.len()
             && self.heavy_in_use <= self.heavy_limit
@@ -657,6 +676,9 @@ async fn local_workers_with_details(state: &AppState, detailed: bool) -> Activit
         } else {
             None
         },
+        analysis_build: detailed
+            .then(|| crate::version::BUILD.to_owned())
+            .filter(|build| build.len() <= MAX_BUILD_BYTES),
         observed_at_ms: crate::state::clock_ms(),
         heavy_limit: crate::transcode::BACKGROUND_HEAVY_LIMIT,
         probe_batch_limit: Some(state.transcode.software_budget().await.clamp(1, 2)),
@@ -718,6 +740,9 @@ pub struct ActivityDelivery {
     /// falls back to the single serving node it always showed.
     #[serde(flatten)]
     pub route: ActivityRoute,
+    /// Present when this stream is served over a share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<super::activity_shared::SharedPlayback>,
 }
 
 /// What a sessionless delivery (direct play, progressive remux) knows about
@@ -1093,6 +1118,10 @@ impl crate::subtitle_translation::TranslationOwners for PeerActivityClient {
         let outcome = self.owner_snapshot(target).await?;
         Ok(outcome.translation_owner(target))
     }
+
+    async fn learner(&self, target: &str) -> Result<bool, ClusterError> {
+        self.directory.is_learner(target).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -1100,13 +1129,20 @@ impl crate::background_jobs::analysis_reconcile::PeerEngines for PeerActivityCli
     async fn extend_engines(
         &self,
         engines: &mut BTreeMap<String, String>,
+        builds: &mut BTreeMap<String, String>,
     ) -> Result<(), crate::api_error::ApiError> {
-        extend_peer_engines(engines, self.snapshots().await, crate::clock::clock_ms())
+        extend_peer_engines(
+            engines,
+            builds,
+            self.snapshots().await,
+            crate::clock::clock_ms(),
+        )
     }
 }
 
 fn extend_peer_engines(
     engines: &mut BTreeMap<String, String>,
+    builds: &mut BTreeMap<String, String>,
     replies: Result<SharedPeerActivity, ClusterError>,
     now: i64,
 ) -> Result<(), crate::api_error::ApiError> {
@@ -1120,6 +1156,9 @@ fn extend_peer_engines(
                     if let Some(engine) = &worker.analysis_engine {
                         if engine.len() == 64 && engine.bytes().all(|b| b.is_ascii_hexdigit()) {
                             engines.insert(id.clone(), engine.clone());
+                            if let Some(build) = &worker.analysis_build {
+                                builds.insert(id.clone(), build.clone());
+                            }
                         }
                     }
                 }
@@ -1508,7 +1547,7 @@ pub async fn stop_source_processed(
     } else {
         state
             .transcode
-            .stop_source_processed_session(&request.stop_id)
+            .stop_source_session(&request.stop_id)
             .await
             .map_err(|_| ())
     };
@@ -1648,6 +1687,10 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                     .as_ref()
                     .is_none_or(|facts| facts.bounded())
                 && delivery.route.bounded()
+                && delivery
+                    .shared
+                    .as_ref()
+                    .is_none_or(super::activity_shared::SharedPlayback::bounded)
         })
         && snapshot.placements.len() <= MAX_STREAM_PLACEMENTS
         && snapshot.placements.iter().all(StreamPlacement::bounded)
@@ -1691,7 +1734,7 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
         })
 }
 
-fn bounded_text(value: String, max_bytes: usize) -> String {
+pub(super) fn bounded_text(value: String, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
         return value;
     }
@@ -1745,6 +1788,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
     })
     .await
     .unwrap_or_default();
+    let mut shared = super::activity_shared::local_shared(state, true).await;
     for candidate in candidates {
         match candidate {
             ActivityCandidate::Transcode(candidate) => {
@@ -1771,6 +1815,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                         ..DeliveryViewer::default()
                     },
                     route,
+                    shared: None,
                 });
             }
             ActivityCandidate::Vod(session) => {
@@ -1783,7 +1828,12 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     &sharing_sources,
                     &state.node_id,
                 );
-                deliveries.push(vod_delivery(*session, route));
+                let mut row = vod_delivery(*session, route);
+                row.shared = row
+                    .session_id
+                    .as_ref()
+                    .and_then(|id| shared.sessions.remove(id));
+                deliveries.push(row);
             }
             ActivityCandidate::Remux(stream) => {
                 deliveries.push(ActivityDelivery {
@@ -1809,6 +1859,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                         position_age_ms: stream.position_age_ms,
                     },
                     route: ActivityRoute::local(&state.node_id),
+                    shared: None,
                 });
             }
             ActivityCandidate::Direct(play) => {
@@ -1835,10 +1886,15 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                         position_age_ms: play.position_age_ms,
                     },
                     route: ActivityRoute::local(&state.node_id),
+                    shared: None,
                 });
             }
         }
     }
+    deliveries.extend(shared.rows.into_iter().map(|(_, row)| row));
+    deliveries
+        .iter_mut()
+        .for_each(super::activity_shared::seal_ids);
     deliveries.sort_by(|left, right| {
         right
             .started_unix
@@ -1903,6 +1959,7 @@ fn vod_delivery(
             ..DeliveryViewer::default()
         },
         route,
+        shared: None,
     }
 }
 
@@ -2314,7 +2371,12 @@ mod tests {
     fn failed_peer_inventory_refuses_reconciliation_without_changing_local_facts() {
         let mut engines = BTreeMap::from([("local".to_owned(), "ab".repeat(32))]);
         let original = engines.clone();
-        let result = extend_peer_engines(&mut engines, Err(ClusterError::for_test()), 100_000);
+        let result = extend_peer_engines(
+            &mut engines,
+            &mut BTreeMap::new(),
+            Err(ClusterError::for_test()),
+            100_000,
+        );
         assert!(matches!(
             result,
             Err(crate::api_error::ApiError::Conflict(_))
@@ -2340,6 +2402,7 @@ mod tests {
             let mut observation = workers.clone();
             observation.observed_at_ms = observed;
             observation.analysis_engine = Some(engine);
+            observation.analysis_build = (id != "ahead").then(|| format!("build-of-{id}"));
             snapshot.workers = Some(Box::new(observation));
             replies.push((
                 id.to_owned(),
@@ -2348,7 +2411,14 @@ mod tests {
         }
         replies.push(("offline".to_owned(), PeerActivityOutcome::Unreachable));
         let mut engines = BTreeMap::new();
-        extend_peer_engines(&mut engines, Ok(replies.into()), 100_000).expect("read peer engines");
+        let mut builds = BTreeMap::new();
+        extend_peer_engines(&mut engines, &mut builds, Ok(replies.into()), 100_000)
+            .expect("read peer engines");
+        assert_eq!(
+            builds,
+            BTreeMap::from([("fresh".to_owned(), "build-of-fresh".to_owned())]),
+            "only a counted worker's build counts, and an older peer reports none"
+        );
         assert_eq!(
             engines,
             BTreeMap::from([
@@ -2415,6 +2485,53 @@ mod tests {
         }))
         .expect("old peer wire remains supported");
         assert!(old.workers.is_none());
+    }
+
+    #[tokio::test]
+    async fn subtitle_engine_device_crosses_the_snapshot_and_is_stripped_with_it() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let mut workers = local_workers(&state).await;
+        workers.subtitles = Some(
+            serde_json::from_value(serde_json::json!({
+                "node_id":"node-a", "label":"mac", "eligible":true,
+                "observed_at_ms":1, "expires_at_ms":2, "models":[], "waits":[],
+                "engine":{"contract":"c", "platform":"macos-arm64",
+                    "binary_sha256":"", "status":"available", "device":"metal"}
+            }))
+            .expect("observation"),
+        );
+        let device = |body: &[u8]| {
+            let outcome = decode_snapshot(body, "node-a");
+            let worker = outcome.subtitle_worker()?;
+            let wire = serde_json::to_value(worker).expect("worker wire");
+            wire["engine"]["device"].as_str().map(str::to_owned)
+        };
+
+        let mut snapshot = empty_snapshot("node-a".into());
+        attach_workers(&mut snapshot, workers.clone());
+        let mut wire = serde_json::to_value(&snapshot).expect("snapshot wire");
+        let body = serde_json::to_vec(&wire).expect("body");
+        assert_eq!(device(&body).as_deref(), Some("metal"));
+        wire["workers"]["subtitles"]["engine"]
+            .as_object_mut()
+            .expect("engine object")
+            .remove("device")
+            .expect("device on the wire");
+        let body = serde_json::to_vec(&wire).expect("body");
+        assert_eq!(device(&body).as_deref(), Some("cpu"));
+
+        // Over the worker reserve: the observation goes, engine and all.
+        workers.children = vec!["\u{0000}".repeat(256); 64];
+        workers.child_count = 64;
+        let mut snapshot = empty_snapshot("node-a".into());
+        attach_workers(&mut snapshot, workers);
+        let stripped = snapshot.workers.as_ref().expect("capacity remains");
+        assert!(stripped.subtitles.is_none());
+        let body = serde_json::to_string(&snapshot).expect("body");
+        assert!(!body.contains("metal"));
+        assert!(decode_snapshot(body.as_bytes(), "node-a")
+            .subtitle_worker()
+            .is_none());
     }
 
     #[test]
@@ -2806,6 +2923,7 @@ mod tests {
     #[test]
     fn producer_obeys_the_exact_json_byte_budget_after_escaping() {
         let delivery = ActivityDelivery {
+            shared: None,
             stop_id: None,
             vod_observation: None,
             method: "x".repeat(32),
@@ -2856,6 +2974,7 @@ mod tests {
             )),
         });
         let delivery = ActivityDelivery {
+            shared: None,
             stop_id: None,
             vod_observation: None,
             method: "direct".into(),
@@ -2912,6 +3031,7 @@ mod tests {
     #[test]
     fn saturated_deliveries_preserve_analysis_progress_within_the_wire_budget() {
         let delivery = ActivityDelivery {
+            shared: None,
             stop_id: None,
             vod_observation: None,
             method: "x".repeat(32),
@@ -2980,6 +3100,7 @@ mod tests {
             ActivityWorkers {
                 subtitles: None,
                 analysis_engine: None,
+                analysis_build: None,
                 observed_at_ms: 1,
                 heavy_limit: 1,
                 probe_batch_limit: Some(1),
@@ -3064,6 +3185,7 @@ mod tests {
             &mut snapshot,
             vec![
                 ActivityDelivery {
+                    shared: None,
                     stop_id: None,
                     vod_observation: None,
                     method: "x".repeat(32),

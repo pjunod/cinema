@@ -28,7 +28,7 @@ head you mean to land, when you ask for it.
    the PR's diff touches one of its inputs
    (`validation/worker_control_scope.py` lists them; a missing base or head
    SHA or an unreadable diff counts as touching them). Scope decides this, so
-   an unaffected PR never queues on the two-slot heavy pool, and the gate
+   an unaffected PR never queues for a heavy-class VM, and the gate
    requires the proof to pass when scope selected it and to be skipped when
    scope did not. A source-gate landing accepts a proof its origin's lane
    skipped for that reason on the origin's authenticated identity alone.

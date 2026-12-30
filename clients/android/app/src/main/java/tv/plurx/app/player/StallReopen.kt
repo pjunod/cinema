@@ -118,8 +118,14 @@ internal class ControllerStallGuard(
         }
     }
 
+    /** No request has begun since this one, though a viewer action may have revoked it. */
+    fun isNewestRequest(version: Long): Boolean = pendingRequest == version
+
     fun defersPredecessorRecovery(recipeReplacementPending: Boolean): Boolean =
         recipeReplacementPending || pendingRequest == requestVersion
+
+    /** A create that may still replace the attached stream; a refused one no longer can. */
+    val requestPending: Boolean get() = pendingRequest == requestVersion
 
     fun isCurrent(version: Long): Boolean = version == requestVersion
 

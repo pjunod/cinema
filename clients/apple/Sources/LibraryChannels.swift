@@ -119,6 +119,8 @@ struct LibraryChannel: Codable, Identifiable, Equatable {
     var now: LibraryChannelProgramme?
     var next: LibraryChannelProgramme?
     var matching: SubjectMatchingSummary?
+    /// How the schedule's build went, in a list answer.
+    var buildState: String? = nil
 }
 
 struct LibraryChannelDefinition: Codable, Equatable {
@@ -304,6 +306,14 @@ struct DeveloperReadiness: Codable {
 
 // MARK: - Following player
 
+/// What has gone wrong or moved, apart from the words in the controller's
+/// `message`. The other layouts print the message; Encore says its own.
+enum LibraryChannelProblem: Equatable {
+    /// `reason` is nil where the server's code gives a viewer nothing to add.
+    case joinFailed(LibraryChannel, reason: String?)
+    case favouriteNotSaved, endedEarly, movedOnWhilePaused
+}
+
 @MainActor
 final class LibraryChannelPlayerController: ObservableObject {
     static let shared = LibraryChannelPlayerController()
@@ -314,9 +324,28 @@ final class LibraryChannelPlayerController: ObservableObject {
         return controller
     }
 
+    @Published private(set) var problem: LibraryChannelProblem?
+
+    #if DEBUG
+    func testingProblem(_ problem: LibraryChannelProblem) { self.problem = problem }
+
+    /// Stands a screen test on a playing channel without a server's session.
+    /// No playback path runs; `stop()` clears it.
+    func testingWatch(_ channel: LibraryChannel, resolved: LibraryChannelResolved, title: String) {
+        watching = channel
+        self.resolved = resolved
+        self.title = title
+        message = "Following live · seeking and watch history are off"
+    }
+    #endif
+
     @Published private(set) var channels: [LibraryChannel] = []
     @Published private(set) var programmes: [LibraryChannelProgramme] = []
-    @Published private(set) var watching: LibraryChannel?
+    @Published private(set) var watching: LibraryChannel? {
+        // The tuned session's lease and control calls name one origin.
+        didSet { originHold = watching == nil ? nil : (originHold ?? Session.shared.holdOrigin()) }
+    }
+    private var originHold: Session.OriginHold?
     @Published private(set) var resolved: LibraryChannelResolved?
     @Published private(set) var title: String?
     @Published private(set) var message = "Choose a channel to join its schedule."
@@ -354,10 +383,10 @@ final class LibraryChannelPlayerController: ObservableObject {
         self.model = model
         if profileOrigin != model.origin || api == nil {
             await stop()
-            api = model.requireAPI()
             profileOrigin = model.origin
             playbackId = UUID().uuidString
         }
+        api = model.requireAPI()
         await refresh()
     }
 
@@ -391,6 +420,7 @@ final class LibraryChannelPlayerController: ObservableObject {
         let expected = tuneSequence
         busy = true
         playbackError = nil
+        problem = nil
         message = "Joining \(channel.name)…"
         do {
             let resolveStarted = monotonicMs()
@@ -490,7 +520,10 @@ final class LibraryChannelPlayerController: ObservableObject {
             }
         } catch is CancellationError {
         } catch {
-            if expected == tuneSequence { message = error.localizedDescription }
+            if expected == tuneSequence {
+                message = error.localizedDescription
+                problem = .joinFailed(channel, reason: EncoreChannelText.failureReason(error))
+            }
         }
         if expected == tuneSequence { busy = false }
     }
@@ -541,6 +574,7 @@ final class LibraryChannelPlayerController: ObservableObject {
             } else {
                 paused = false
                 player.play()
+                problem = nil
                 message = "Following live · seeking and watch history are off"
             }
         } else {
@@ -566,6 +600,7 @@ final class LibraryChannelPlayerController: ObservableObject {
         if let progressObserver { player.removeTimeObserver(progressObserver) }
         progressObserver = nil
         playbackError = nil
+        problem = nil
         audioSessionObserver.stop()
         systemPaused = false
         player.pause()
@@ -632,8 +667,12 @@ final class LibraryChannelPlayerController: ObservableObject {
         guard let api else { return }
         do {
             try await api.setLibraryChannelFavourite(channel.id, favourite: !channel.favourite)
+            if problem == .favouriteNotSaved { problem = nil }
             await refresh()
-        } catch { message = error.localizedDescription }
+        } catch {
+            message = error.localizedDescription
+            problem = .favouriteNotSaved
+        }
     }
 
     private func scheduleBoundary(channel: LibraryChannel, occurrence: LibraryChannelResolved, sequence: UInt64) {
@@ -644,6 +683,7 @@ final class LibraryChannelPlayerController: ObservableObject {
             guard let self, self.tuneSequence == sequence else { return }
             if self.paused {
                 self.message = "The programme changed while paused. Resume to rejoin live."
+                self.problem = .movedOnWhilePaused
             } else {
                 await self.tune(channel)
             }
@@ -702,6 +742,7 @@ final class LibraryChannelPlayerController: ObservableObject {
                     self.playbackControl.playerChanged()
                     if let resolved = self.resolved, resolved.endsAtMs > self.serverNowMs() {
                         self.message = "This programme ended early. Waiting for its scheduled boundary."
+                        self.problem = .endedEarly
                     } else {
                         await self.tune(channel)
                     }
@@ -715,6 +756,7 @@ final class LibraryChannelPlayerController: ObservableObject {
                     // left set, the reporter would keep the producer on Hold.
                     self.systemPaused = false
                     self.paused = false
+                    self.problem = nil
                     self.message = "Following live · seeking and watch history are off"
                     self.playbackControl.playerChanged()
                 case .playbackStalled, .newErrorLogEntry, .timeControl,
@@ -835,9 +877,32 @@ final class LibraryChannelPlayerController: ObservableObject {
 
 // MARK: - Browse, guide, and authoring
 
+/// The three arrangements of the Channels screen on television, outside Encore.
+enum LibraryChannelLayout {
+    static let key = "libraryChannelTVLayout"
+    static let standard = "guide_preview"
+    static func name(_ value: String) -> String {
+        switch value {
+        case "guide_over_picture": "Guide over picture"
+        case "channel_browser": "Channel browser"
+        default: "Guide + preview"
+        }
+    }
+    static func choices(current: String, choose: @escaping (String) -> Void) -> [RemoteChoice] {
+        ["guide_preview", "guide_over_picture", "channel_browser"].map { layout in
+            RemoteChoice(id: layout, label: name(layout), selected: current == layout) { choose(layout) }
+        }
+    }
+}
+
 struct LibraryChannelsView: View {
+    /// Raised by Live TV when this view should take focus as it opens.
+    var focusRequest = 0
+    /// Drawn as a view of Live TV, whose title and profile button it keeps.
+    var embedded = false
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var channelNavigation: RemoteNavigationCoordinator
+    @Environment(\.encoreLayout) private var encoreLayout
     @State private var channelOwner = UUID()
     @State private var channelCoverOwner = UUID()
     @StateObject private var controller = LibraryChannelPlayerController.shared
@@ -854,22 +919,53 @@ struct LibraryChannelsView: View {
     @State private var channelMore = false
     @State private var chromeGeneration = 0
     @StateObject private var channelPictureInPicture = PictureInPictureController()
+    /// Encore's page, whose header Live TV may already be drawing.
+    var encoreState: EncoreChannelsState?
+    @StateObject private var ownEncoreState = EncoreChannelsState()
+    /// What the viewer asked for from full screen, which has to close first.
+    @State private var afterFullscreen: (() -> Void)?
+    @State private var returnsToFullscreen = false
+    private var encore: EncoreChannelsState { encoreState ?? ownEncoreState }
+    #if os(iOS)
+    /// Live TV's views, which Encore's phone page draws under the picture.
+    var switcher: AnyView?
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var channelCaptions = LiveTvCaptions()
+    @State private var channelMuted = false
+    @State private var onScreen = false
+    #endif
     #if os(tvOS)
     @State private var channelControl: String?
+    /// An arrival asked for before the guide had loaded.
+    @State private var arrivalPending = false
+    var focusEncoreHeader: ((EncoreChannelsTool) -> Void)?
+    @FocusState private var ownHeaderFocus: EncoreChannelsTool?
+    @State private var encoreReturn = 0
     #endif
     @State private var fullscreen = false
-    @AppStorage("libraryChannelTVLayout") private var tvLayout = "guide_preview"
+    @AppStorage(LibraryChannelLayout.key) private var tvLayout = LibraryChannelLayout.standard
 
-    var body: some View {
+    /// Encore on iPhone and iPad draws a page of its own, edge to edge.
+    @ViewBuilder private var page: some View {
+        #if os(iOS)
+        if encoreLayout { encoreTouchPage } else { arrangements }
+        #else
+        arrangements
+        #endif
+    }
+
+    private var arrangements: some View {
         GeometryReader { proxy in
             let wide = proxy.size.width >= 900
             Group {
                 #if os(tvOS)
+                if encoreLayout { encorePage } else {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack {
                         Text("Library channels").font(.title2.bold())
                         Spacer()
-                        Button(layoutLabel) { openChannelLayout() }
+                        Button("Layout · " + LibraryChannelLayout.name(tvLayout)) { openChannelLayout() }
                             .accessibilityIdentifier("channel-layout")
                             .remoteControl("channel:layout", label: "Layout") { openChannelLayout() }
                     }
@@ -892,6 +988,7 @@ struct LibraryChannelsView: View {
                     }
                 }
                 }
+                }
                 #else
                 if wide {
                     HStack(spacing: 24) {
@@ -906,17 +1003,29 @@ struct LibraryChannelsView: View {
                 }
                 #endif
             }
-            .padding()
+            .encorePagePadding()
         }
+    }
+
+    var body: some View {
+        page
         #if os(tvOS)
         .buttonStyle(TVReadableButtonStyle(prominent: false))
         #endif
-        .navigationTitle("Library channels")
+        .navigationTitle(embedded ? "Live TV" : encoreLayout ? "Channels" : "Library channels")
+        #if os(iOS)
+        // An iPad's page has its own heading row, as Live TV's does.
+        .toolbar(encoreLayout && !embedded && horizontalSizeClass == .regular ? .hidden : .automatic, for: .navigationBar)
+        .navigationBarTitleDisplayMode(encoreLayout ? .inline : .automatic)
+        #endif
         .toolbar {
             #if os(iOS)
-            ToolbarItem(placement: .primaryAction) {
-                Button { creating = true } label: { Label("Make a channel", systemImage: "plus") }
+            if !encoreLayout {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { creating = true } label: { Label("Make a channel", systemImage: "plus") }
+                }
             }
+            EncoreProfileToolbarItem(encore: encoreLayout && !embedded, root: .libraryChannels)
             #endif
         }
         .sheet(isPresented: $creating, onDismiss: { creationSeed = nil }) {
@@ -926,7 +1035,7 @@ struct LibraryChannelsView: View {
             NavigationStack { LibraryChannelEditor(channel: channel, seed: nil) { Task { await controller.refresh() } } }
         }
         .onReceive(NotificationCenter.default.publisher(for: .makeLibraryChannelFromItem)) { note in
-            guard let itemId = note.userInfo?["itemId"] as? Int,
+            guard let itemId = note.userInfo?["itemId"] as? Int, itemId > 0,
                   let kind = note.userInfo?["kind"] as? String,
                   let title = note.userInfo?["title"] as? String else { return }
             creationSeed = LibraryChannelCreationSeed(itemId: itemId, kind: kind, title: title)
@@ -935,33 +1044,48 @@ struct LibraryChannelsView: View {
         .fullScreenCover(item: $personalPlayback, onDismiss: {
             if let channel = returnChannel {
                 returnChannel = nil
-                Task { await controller.tune(channel) }
+                Task {
+                    if encoreLayout {
+                        if returnsToFullscreen { returnsToFullscreen = false; fullscreen = true }
+                        await encore.watch(channel, controller: controller)
+                        return
+                    }
+                    await controller.tune(channel)
+                }
             }
+            #if os(tvOS)
+            encoreReturn += 1
+            #endif
         }) { context in
             PlayerView(
                 itemId: context.itemId, fileId: context.fileId, startMs: 0,
                 durationMs: context.durationMs, title: context.title,
                 overview: context.overview, selection: .none,
-                returnToChannel: { personalPlayback = nil },
+                returnToChannel: returnChannel == nil ? nil : { personalPlayback = nil },
                 onPlayNext: { personalPlayback = $0 }, onPlaybackStopped: { _ in }
             ).environmentObject(model)
         }
         .fullScreenCover(isPresented: $fullscreen) {
-            channelFullscreenSurface
+            fullscreenSurface
                 .remoteScope("library-channel-player")
                 .background(RemoteOwnedPresentationProbe(navigation: channelNavigation, token: channelCoverOwner, scope: "library-channel-player"))
-                .onDisappear { channelNavigation.detachPresentation(channelCoverOwner) }
+                .onDisappear {
+                    channelNavigation.detachPresentation(channelCoverOwner)
+                    #if os(tvOS)
+                    if let next = afterFullscreen { afterFullscreen = nil; next() } else { encoreReturn += 1 }
+                    #else
+                    if let next = afterFullscreen { afterFullscreen = nil; next() }
+                    #endif
+                }
                 .diagnosticReportHost(owner: "channel-player")
 
         }
-        .onAppear { channelNavigation.setOrder(scope: "library-channels", keys: ["channel:layout"], columns: 1) }
+        .onAppear { channelNavigation.setOrder(scope: "library-channels", keys: encoreLayout ? [] : ["channel:layout"], columns: 1) }
         .remoteScope("library-channels")
         .background(RemoteOwnedPresentationProbe(navigation: channelNavigation, token: channelOwner, scope: "library-channels"))
         .remoteChoicePresentation(isPresented: $showingLayout, scope: "library-channels:layout") {
-            RemoteChoicePanel(scope: "library-channels:layout", title: "Layout", choices:
-                ["guide_preview", "guide_over_picture", "channel_browser"].map { layout in
-                    RemoteChoice(id: layout, label: layoutName(layout), selected: tvLayout == layout) { tvLayout = layout }
-                })
+            RemoteChoicePanel(scope: "library-channels:layout", title: "Layout",
+                              choices: LibraryChannelLayout.choices(current: tvLayout) { tvLayout = $0 })
         }
         .sheet(item: $programmeDetails, onDismiss: {
             focusedProgrammeId = controller.programmes.contains(where: { $0.id == programmeOpenerId })
@@ -985,8 +1109,18 @@ struct LibraryChannelsView: View {
                 .buttonStyle(TVReadableButtonStyle(prominent: false))
                 #endif
         }
+        #if os(tvOS)
+        .onChange(of: focusRequest, initial: true) { _, request in if request > 0 { arrivalPending = true; arrive() } }
+        .onChange(of: controller.programmes.map(\.id)) { _, _ in arrive() }
+        #endif
         .task {
+            encore.titles.connect { [model] itemId in try await model.itemDetail(itemId) }
+            encore.titles.refresh()
+            encore.schedule.connect { [model] ids, from, to in
+                try await model.requireAPI().libraryChannelGuide(ids: ids, from: from, to: to)
+            }
             await controller.load(model: model)
+            encore.finishedLoading()
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
                 await controller.refresh()
@@ -994,29 +1128,110 @@ struct LibraryChannelsView: View {
         }
         .onDisappear {
             channelNavigation.detachPresentation(channelOwner)
-            if !fullscreen { Task { await controller.stop() } }
+            #if os(tvOS)
+            if !fullscreen { Task { await encore.stop(controller: controller) } }
+            #else
+            onScreen = false
+            if !encoreLayout { if !fullscreen { Task { await controller.stop() } } }
+            else if !fullscreen && mayRelease { Task { await encore.stop(controller: controller) } }
+            #endif
+        }
+        #if os(iOS)
+        .onAppear { onScreen = true; channelMuted = controller.player.isMuted }
+        // Encore leaves the app as Live TV does: a channel stops unless
+        // picture in picture is carrying it.
+        .onChange(of: scenePhase) { _, phase in
+            guard encoreLayout, phase == .background, mayRelease, controller.watching != nil || controller.busy else { return }
+            Task { await encore.stop(controller: controller) }
+        }
+        .onChange(of: channelPictureInPicture.isActive) { _, active in
+            guard encoreLayout, !active, !onScreen, controller.watching != nil else { return }
+            Task { await encore.stop(controller: controller) }
+        }
+        .onChange(of: controller.player.currentItem.map(ObjectIdentifier.init), initial: true) { _, _ in
+            guard encoreLayout else { return }
+            if let item = controller.player.currentItem {
+                channelCaptions.attach(item: item, player: controller.player, captionsAdvertised: false)
+            } else { channelCaptions.detach() }
+        }
+        #endif
+    }
+
+    #if os(tvOS)
+    /// Encore's page. Live TV draws the header over it; opened by itself, as it
+    /// is where Live TV is switched off, the page has one of its own.
+    private var encorePage: some View {
+        VStack(alignment: .leading, spacing: EncoreLiveMetrics.headerGap) {
+            if encoreState == nil {
+                HStack(spacing: 16) {
+                    Text("Channels").font(.system(size: 44, weight: .bold)).foregroundStyle(Palette.onBg).accessibilityAddTraits(.isHeader)
+                    EncoreChannelsTools(state: encore, focus: $ownHeaderFocus, key: { $0 }, input: { _ in
+                        LiveTvRemoteAdapter(scope: .guide, state: { .browser }) { _, _ in false }
+                    })
+                }
+                .frame(height: EncoreLiveMetrics.headerHeight)
+                .focusSection()
+            }
+            EncoreChannelsPage(state: encore, controller: controller, focusRequest: focusRequest + encoreReturn, fullscreen: $fullscreen,
+                               pictureInPicture: channelPictureInPicture, watchFromStart: watchFromStart, openTitle: openTitle,
+                               focusHeader: focusEncoreHeader ?? { ownHeaderFocus = $0 == .segment ? .favourites : $0 })
         }
     }
+
+    /// The programme that is on, on the channel being watched or the first one.
+    private func arrive() {
+        guard arrivalPending, let channel = controller.watching ?? controller.channels.first else { return }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let guide = controller.programmes.filter { $0.channelId == channel.id }
+        guard let target = guide.first(where: { $0.isOnNow(atMs: now) }) ?? guide.first else { return }
+        arrivalPending = false
+        focusedProgrammeId = target.id
+    }
+    #endif
+
+    /// The local title from its beginning, in the ordinary player. A channel
+    /// that was playing is joined again afterwards, where it has got to.
+    private func watchFromStart(_ programme: LibraryChannelProgramme, on channel: LibraryChannel) {
+        if fullscreen {
+            returnsToFullscreen = controller.watching != nil
+            afterFullscreen = { watchFromStart(programme, on: channel) }
+            fullscreen = false
+            return
+        }
+        returnChannel = controller.watching
+        let title = encore.titles[programme.itemId]
+        personalPlayback = PlayContext(itemId: programme.itemId, fileId: programme.fileId, startMs: 0,
+                                       durationMs: Int(programme.endsAtMs - programme.startsAtMs), title: encore.name(programme),
+                                       overview: title?.item.overview ?? "Started from \(channel.name).")
+        Task { await encore.stop(controller: controller) }
+    }
+
+    /// The title's own page. Channels stops as the page takes its place.
+    private func openTitle(_ itemId: Int) {
+        let open = { channelNavigation.navigate(to: .item(itemId)) }
+        if fullscreen { afterFullscreen = open; fullscreen = false } else { open() }
+    }
+
+    #if os(iOS)
+    private var mayRelease: Bool { !channelPictureInPicture.isActive && !channelPictureInPicture.isStarting }
+
+    private var touchPlayer: EncoreChannelTouchPlayer {
+        EncoreChannelTouchPlayer(
+            pictureInPicture: channelPictureInPicture, captions: channelCaptions, muted: channelMuted,
+            toggleMute: { channelMuted.toggle(); controller.player.isMuted = channelMuted },
+            watchFromStart: watchFromStart, openTitle: openTitle)
+    }
+
+    private var encoreTouchPage: some View {
+        EncoreChannelsTouchPage(state: encore, controller: controller, captions: channelCaptions,
+                                pictureInPicture: channelPictureInPicture, fullscreen: $fullscreen, player: touchPlayer,
+                                switcher: switcher, newChannel: { creating = true }, edit: { editing = $0 })
+    }
+    #endif
 
     private func openChannelLayout() {
         channelNavigation.openModal(scope: "library-channels:layout", opener: "channel:layout") { showingLayout = false }
         showingLayout = true
-    }
-
-    private func layoutName(_ value: String) -> String {
-        switch value {
-        case "guide_over_picture": "Guide over picture"
-        case "channel_browser": "Channel browser"
-        default: "Guide + preview"
-        }
-    }
-
-    private var layoutLabel: String {
-        switch tvLayout {
-        case "guide_over_picture": "Layout · Guide over picture"
-        case "channel_browser": "Layout · Channel browser"
-        default: "Layout · Guide + preview"
-        }
     }
 
     private var playerPane: some View {
@@ -1065,6 +1280,22 @@ struct LibraryChannelsView: View {
             }
             Text(controller.message).font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    @ViewBuilder private var fullscreenSurface: some View {
+        #if os(tvOS)
+        if encoreLayout {
+            EncoreChannelFullScreen(state: encore, controller: controller, pictureInPicture: channelPictureInPicture,
+                                    close: { fullscreen = false }, play: watchFromStart, openTitle: openTitle)
+                .marqueeDarkGround()
+        } else { channelFullscreenSurface }
+        #else
+        if encoreLayout {
+            EncoreChannelTouchFullScreen(state: encore, controller: controller, captions: channelCaptions,
+                                         pictureInPicture: channelPictureInPicture, player: touchPlayer, close: { fullscreen = false })
+                .marqueeDarkGround()
+        } else { channelFullscreenSurface }
+        #endif
     }
 
     private var channelFullscreenSurface: some View {
@@ -1255,7 +1486,27 @@ struct LibraryChannelsView: View {
     }
 }
 
+/// Deleting a channel cannot be undone, so Encore's editor asks first.
+struct EncoreDeleteChannelButton: View {
+    let channel: LibraryChannel
+    @Binding var asking: Bool
+    let delete: () -> Void
+
+    func press() { asking = true }
+
+    var body: some View {
+        Button("Delete channel", role: .destructive, action: press)
+            .alert("Delete \(channel.name)?", isPresented: $asking) {
+                Button("Delete channel", role: .destructive, action: delete)
+                Button("Keep", role: .cancel) {}
+            } message: {
+                Text("The channel and its schedule are removed\(channel.visibility == .shared ? " for every viewer" : ""). Its titles stay in your library. This cannot be undone.")
+            }
+    }
+}
+
 private struct LibraryChannelEditor: View {
+    @Environment(\.encoreLayout) private var encoreLayout
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -1263,6 +1514,7 @@ private struct LibraryChannelEditor: View {
     let seed: LibraryChannelCreationSeed?
     let saved: () -> Void
 
+    @State private var confirmingDelete = false
     @State private var name = ""
     @State private var description = ""
     @State private var visibility: LibraryChannelVisibility = .personal
@@ -1393,7 +1645,11 @@ private struct LibraryChannelEditor: View {
                 Section {
                     Button("Apply after this programme") { Task { await rebuild(afterProgramme: true, reshuffle: false) } }
                     Button("Reshuffle next rotation") { Task { await rebuild(afterProgramme: false, reshuffle: true) } }
-                    Button("Delete channel", role: .destructive) { Task { await deleteChannel() } }
+                    if let channel, encoreLayout {
+                        EncoreDeleteChannelButton(channel: channel, asking: $confirmingDelete) { Task { await deleteChannel() } }
+                    } else {
+                        Button("Delete channel", role: .destructive) { Task { await deleteChannel() } }
+                    }
                 }
             }
         }
@@ -1440,8 +1696,9 @@ private struct LibraryChannelEditor: View {
     @ViewBuilder private var subjectResults: some View {
                 if let result = subjectPreview {
                     Text("\(result.matched) matches; checked \(result.processed) of \(result.total)")
-                    Text(result.complete ? "Scan complete" : "Partial selection · \(result.state)").font(.caption)
-                    if let error = result.error { Text(error).font(.caption) }
+                    Text(result.complete ? "Scan complete" : encoreLayout ? "Still looking for matches" : "Partial selection · \(result.state)")
+                        .font(.caption)
+                    if let error = result.error { Text(encoreLayout ? "Matching stopped. Preview the matches again." : error).font(.caption) }
                     Picker("Results", selection: $subjectFilter) {
                         Text("Matched").tag("match"); Text("Uncertain").tag("uncertain"); Text("Excluded").tag("no_match")
                     }
@@ -1532,7 +1789,7 @@ private struct LibraryChannelEditor: View {
     }
 
     private var draftKey: String {
-        "library-channel-draft-v2:\(model.origin):\(model.userId ?? 0):\(channel?.id ?? "new")"
+        "library-channel-draft-v2:\(model.identityOrigin):\(model.userId ?? 0):\(channel?.id ?? "new")"
     }
 
     private func persistDraft() {
@@ -1608,13 +1865,18 @@ private struct LibraryChannelEditor: View {
         }
     }
 
+    /// The other layouts print what was thrown; Encore says it in plain words.
+    private func said(_ error: Error, _ plain: String) -> String {
+        encoreLayout ? EncoreChannelText.editorFailure(error, plain) : error.localizedDescription
+    }
+
     private func searchTitles() async {
         busy = true
         do {
             let response = try await model.requireAPI().search(searchText, limit: 30)
             searchResults = (response.results ?? []).filter { ["movie", "show", "episode"].contains($0.kind) }
             message = nil
-        } catch { message = error.localizedDescription }
+        } catch { message = said(error, "Couldn't search your library. Try again.") }
         busy = false
     }
 
@@ -1639,7 +1901,7 @@ private struct LibraryChannelEditor: View {
             let result = try await model.requireAPI().subjectPreview(id, verdict: filter, cursor: cursor)
             guard !Task.isCancelled, request == subjectPollRequest, filter == subjectFilter, id == subjectJobId, captured == recipe else { return }
             subjectPreview = result; previewSeed = result.previewSeed
-        } catch { if !Task.isCancelled, request == subjectPollRequest { if cursor != nil { subjectCursor = nil }; message = error.localizedDescription } }
+        } catch { if !Task.isCancelled, request == subjectPollRequest { if cursor != nil { subjectCursor = nil }; message = said(error, "Couldn't check for matches. Trying again.") } }
     }
     private func loadPreview() async {
         busy = true
@@ -1654,7 +1916,7 @@ private struct LibraryChannelEditor: View {
                 if captured == recipe { preview = result; previewSeed = result.previewSeed; subjectPreview = nil; subjectJobId = nil }
             }
             message = nil
-        } catch { message = error.localizedDescription }
+        } catch { message = said(error, "Couldn't preview the matches. Try again.") }
         busy = false
     }
 
@@ -1669,7 +1931,7 @@ private struct LibraryChannelEditor: View {
             if let channel { _ = try await model.requireAPI().updateLibraryChannel(channel, definition: attempted) }
             else { _ = try await model.requireAPI().createLibraryChannel(attempted) }
             clearDraft(); saved(); dismiss()
-        } catch { message = error.localizedDescription }
+        } catch { message = said(error, "Couldn't save this channel. Check that your server is on, then try again.") }
         busy = false
     }
 
@@ -1683,7 +1945,7 @@ private struct LibraryChannelEditor: View {
                 reshuffle: reshuffle
             )
             message = afterProgramme ? "The new schedule will begin after this programme." : "The next rotation was rebuilt."
-        } catch { message = error.localizedDescription }
+        } catch { message = said(error, reshuffle ? "Couldn't reshuffle. Try again." : "Couldn't change the schedule. Try again.") }
         busy = false
     }
 
@@ -1691,6 +1953,6 @@ private struct LibraryChannelEditor: View {
         guard let channel else { return }
         busy = true
         do { try await model.requireAPI().deleteLibraryChannel(channel); clearDraft(); saved(); dismiss() }
-        catch { message = error.localizedDescription; busy = false }
+        catch { message = said(error, "Couldn't delete this channel. Try again."); busy = false }
     }
 }

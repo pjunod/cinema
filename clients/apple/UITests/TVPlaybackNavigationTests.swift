@@ -186,6 +186,38 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         XCTAssertEqual(try timelineSeconds(position), reversed, accuracy: 1)
     }
 
+    /// The panel used to be as tall as the screen inside the page's safe area.
+    /// It stretched the page, and the controls went off the bottom edge.
+    func testPlaybackInfoLeavesTheControlsWhereTheyWere() throws {
+        let server = try TVNavigationServer(playableTitles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openLibrary(origin: origin)
+        defer { app.terminate() }
+        let movie = app.buttons["item:1"]
+        reachForSetup(movie, in: app, limit: 8)
+        remote.press(.select)
+        let play = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "Play")).firstMatch
+        reachForSetup(play, in: app, limit: 8)
+        remote.press(.select)
+        let pause = app.buttons["player-play-pause"], info = app.buttons["player-playback-info"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 20), app.debugDescription)
+        reachForSetup(pause, in: app, limit: 8)
+        remote.press(.select)
+        waitUntil("Paused before Playback info", app: app, timeout: 5) { pause.label == "Play" }
+        reachForSetup(info, in: app, limit: 10)
+        assertFocus(info, in: app, context: "Playback info opener", captureOnSuccess: false)
+        let before = info.frame
+        remote.press(.select)
+        let panel = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH %@", "playback-info-")).firstMatch
+        XCTAssertTrue(panel.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(info.frame.midY, before.midY, accuracy: 2, "Playback info moved the controls")
+        XCTAssertLessThanOrEqual(info.frame.maxY, app.frame.maxY)
+        remote.press(.menu)
+        assertFocus(info, in: app, context: "Playback info Back restores its opener")
+    }
+
     /// Playback info (design §3, Apple TV): Select opens a topic, Left and
     /// Right step through every page, Up and Down page long content and land
     /// on the first group of the next screen or the last of the previous one,
@@ -500,10 +532,16 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         let library = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared fixture movies")).firstMatch
         reachForSetup(library, in: app, limit: 8)
         assertFocus(library, in: app, context: "Shared library source row")
+        // The library's card reads a few titles for its posters. Wait for that
+        // read, so the count below is the list's own and not a race with it.
+        let items = "/api/v1/shared/imports/11111111-1111-4111-8111-111111111111/libraries/1/items"
+        let previewed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in server.requestCount(items) >= 1 }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [previewed], timeout: 10), .completed, app.debugDescription)
+        let before = server.requestCount(items)
         remote.press(.select)
         let refresh = app.buttons["Refresh list"]
         XCTAssertTrue(refresh.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertEqual(server.requestCount("/api/v1/shared/imports/11111111-1111-4111-8111-111111111111/libraries/1/items"), 1)
+        XCTAssertEqual(server.requestCount(items), before + 1, "Opening a Shared library reads its list once")
         remote.press(.menu)
         assertFocus(library, in: app, context: "Shared list Back restores library row")
         remote.press(.menu)
@@ -545,13 +583,6 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         reachForSetup(fullscreen, in: app, limit: 8)
         assertFocus(fullscreen, in: app, context: "Fullscreen setup")
         remote.press(.select)
-    }
-
-    private func waitUntil(_ context: String, app: XCUIApplication, timeout: TimeInterval,
-                           condition: @escaping () -> Bool) {
-        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: timeout), .completed,
-                       "\(context): \(app.debugDescription)")
     }
 }
 #endif

@@ -18,10 +18,10 @@ jobs:
   lint:
     if: github.server_url != 'https://github.com'
     name: rustfmt + clippy
-    runs-on: [ci-fleet-plurx-light-v1]
+    runs-on: [ci-fleet-plurx-heavy-v1]
     container:
-      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --cpus 3 --pids-limit 4096
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 10g --memory-swap 10g --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -30,6 +30,33 @@ jobs:
         shell: bash
     timeout-minutes: 40
     steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=10737418240 memory.swap.max=0 'cpu.max=300000 100000' cpuset.cpus.effective=0-2 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -40,10 +67,15 @@ jobs:
         with:
           desktop: "true"
       - uses: https://github.com/Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - name: Size Cargo parallelism from the container's limits
+        run: python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV"
       - name: Run rustfmt and Clippy
         id: lint
         continue-on-error: true
         run: make fmt-check lint
+      - name: Report lint memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
       - name: Publish the lint result
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         env:

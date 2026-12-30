@@ -23,6 +23,8 @@ pub fn eligible(file: &MediaFile) -> bool {
         && matches!(file.dolby_vision.bl_compat_id, Some(1 | 6))
         && plurx_core::playback::checked_without_own_hdr10plus(file)
         && matches!(file.video_codec.as_deref(), Some("hevc" | "h265"))
+        // The scan and the copy read the RPUs beside the picture they describe.
+        && !plurx_core::playback::dolby_vision_layers_are_split(file)
 }
 
 /// Whether a session's request is a stripping copy.
@@ -111,7 +113,6 @@ pub(crate) async fn rendition_generated(
 
 /// Select the scan and recipe for a shared Source copy. The live owner and
 /// the rehearsal both keep the plain copy if the scan cannot time its pairs.
-#[cfg(unix)]
 pub(crate) async fn source_generated(
     store: &dyn Store,
     file: &MediaFile,
@@ -135,7 +136,6 @@ pub(crate) async fn source_generated(
 }
 
 /// The first video stream's time base in a probe, as `(num, den)`.
-#[cfg(unix)]
 fn source_video_time_base(probe: Option<&str>) -> Option<(u32, u32)> {
     let document: serde_json::Value = serde_json::from_str(probe?).ok()?;
     let stream = crate::hdr10plus_generation::video_stream_index(probe?)?;

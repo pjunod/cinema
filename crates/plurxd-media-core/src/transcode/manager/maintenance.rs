@@ -24,11 +24,20 @@ impl Drop for SelectedCopyTicketAttempt {
 impl TranscodeManager {
     #[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
     pub(super) async fn reconcile_selected_copy_tickets_for_test(&self) {
-        self.reconcile_selected_copy_tickets().await;
+        self.reconcile_selected_copy_tickets(Self::selected_copy_ticket_deadline())
+            .await;
     }
 
+    /// One pass's bound on one ticket.
     #[cfg(target_os = "linux")]
-    async fn reconcile_selected_copy_tickets(&self) {
+    fn selected_copy_ticket_deadline() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(1)
+    }
+
+    /// Work on the next parked ticket. A caller that is cancelled puts the
+    /// same ticket back.
+    #[cfg(target_os = "linux")]
+    async fn reconcile_selected_copy_tickets(&self, deadline: std::time::Instant) {
         let next = {
             let mut cursor = self
                 .retired_copy_cursor
@@ -57,7 +66,6 @@ impl TranscodeManager {
         let Some(mut attempt) = next else {
             return;
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
         let ticket = attempt
             .ticket
             .as_mut()
@@ -89,6 +97,100 @@ impl TranscodeManager {
                 "selected copy original retirement remains held for next reap pass"),
         }
     }
+
+    /// Settle every rolling copy before the process exits.
+    ///
+    /// A copy close commits its scratch retirement and its final settlement
+    /// separately, with the retired grace and the last application alias
+    /// between them. A daemon that exits in that window leaves the obligation
+    /// for the next start to recover, so a graceful stop finishes the closes
+    /// first. The caller has already drained HTTP: nobody can fetch a retired
+    /// object any more, so the grace promise is cut short here.
+    ///
+    /// Each pass drives the original owners (the same retirement, ticket and
+    /// repair the reap loop uses, which may run beside this). Completion is
+    /// read from the core book, not from the ticket registry, because a ticket
+    /// leaves that registry while it is being worked on.
+    #[cfg(target_os = "linux")]
+    pub async fn drain_selected_copies_for_shutdown(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        const PASS: Duration = Duration::from_millis(500);
+        let Some(runtime) = self.resource_runtime.as_ref() else {
+            return Ok(());
+        };
+        let settled = tokio::time::timeout_at(deadline.into(), async {
+            while runtime.has_unsettled_copy() {
+                self.retire_selected_copies_for_shutdown().await;
+                let parked = self
+                    .retired_copy_tickets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len();
+                // Together, so one ticket that waits out its bound does not
+                // spend the budget of the others.
+                let ticket_deadline = deadline.min(Self::selected_copy_ticket_deadline());
+                futures_util::future::join_all(
+                    (0..parked).map(|_| self.reconcile_selected_copy_tickets(ticket_deadline)),
+                )
+                .await;
+                if let Err(error) = runtime
+                    .maintain_failed_copy_admissions(deadline.min(std::time::Instant::now() + PASS))
+                    .await
+                {
+                    tracing::warn!(target: "plurxd::transcode", %error,
+                        "rolling copy repair did not run during shutdown");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        settled.map_err(|_| {
+            "rolling copy closes did not settle before the shutdown deadline; \
+             the next start recovers them"
+                .into()
+        })
+    }
+
+    /// Start the ordinary retirement of every live rolling copy and end the
+    /// grace of every retired one. Repeating it joins the same retirement.
+    ///
+    /// The cause is not `authority_fence`: this node has not lost authority,
+    /// and its routes stay eligible for takeover as after any restart.
+    #[cfg(target_os = "linux")]
+    async fn retire_selected_copies_for_shutdown(&self) {
+        let live = self
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, session)| session.selected_core_copy)
+            .map(|(id, session)| (id.clone(), Arc::clone(session)))
+            .collect::<Vec<_>>();
+        for (id, session) in live {
+            // The detached owner does the work; the drain waits on the core
+            // book, so one stuck producer cannot hold up the other closes.
+            let _ = spawn_rolling_retirement_owner(
+                Arc::clone(&self.sessions),
+                Arc::clone(&self.retired_presentations),
+                Arc::clone(&self.active_session_count),
+                Arc::clone(&self.store),
+                Arc::clone(&self.recent_marker_ambiguities),
+                id,
+                session,
+                None,
+                "shutdown",
+            );
+        }
+        let now = Instant::now();
+        for retired in self.retired_presentations.lock().await.values() {
+            if retired.session.selected_core_copy {
+                retired.session.retired_release.shorten_to(now);
+            }
+        }
+    }
+
     /// Hold a session that has run far enough ahead of the client, and let it
     /// go again once the client has caught up.
     ///
@@ -828,7 +930,33 @@ impl TranscodeManager {
         self: Arc<Self>,
         #[cfg(target_os = "linux")] compact_source_starts: Box<dyn Fn() + Send + Sync>,
     ) {
-        let mut ticker = tokio::time::interval(FLOW_CONTROL_REPAIR_INTERVAL);
+        self.reap_loop_every(
+            FLOW_CONTROL_REPAIR_INTERVAL,
+            #[cfg(target_os = "linux")]
+            compact_source_starts,
+        )
+        .await;
+    }
+
+    /// The daemon's loop with no maintenance tick after its immediate first
+    /// one, so whatever a test then sees reconciled was reconciled by a
+    /// wakeup. Work the daemon leaves to its tick, such as a settle that
+    /// returned an error, is never picked up here.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    pub async fn fixture_reap_loop_without_ticks(
+        self: Arc<Self>,
+        compact_source_starts: Box<dyn Fn() + Send + Sync>,
+    ) {
+        self.reap_loop_every(Duration::from_secs(24 * 60 * 60), compact_source_starts)
+            .await;
+    }
+
+    async fn reap_loop_every(
+        self: Arc<Self>,
+        tick: Duration,
+        #[cfg(target_os = "linux")] compact_source_starts: Box<dyn Fn() + Send + Sync>,
+    ) {
+        let mut ticker = tokio::time::interval(tick);
         #[cfg(target_os = "linux")]
         let application_release = self.vod.finite_close_progress_signal();
         #[cfg(not(target_os = "linux"))]
@@ -841,9 +969,9 @@ impl TranscodeManager {
         // owner slots until it is reconciled. Waiting for the tick let a
         // quick run of ranges hold every slot and refuse the next with 503.
         #[cfg(target_os = "linux")]
-        let local_direct_returned = self.local_direct_returned_signal();
+        let local_direct_finished = self.local_direct_finished_signal();
         #[cfg(not(target_os = "linux"))]
-        let local_direct_returned = Arc::new(tokio::sync::Notify::new());
+        let local_direct_finished = Arc::new(tokio::sync::Notify::new());
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
@@ -861,9 +989,9 @@ impl TranscodeManager {
                     self.reconcile_adaptive_attempt_tasks().await;
                     continue;
                 }
-                () = local_direct_returned.notified() => {
+                () = local_direct_finished.notified() => {
                     #[cfg(target_os = "linux")]
-                    self.settle_returned_local_direct().await;
+                    self.reconcile_local_direct_owners(false);
                     continue;
                 }
             }
@@ -878,7 +1006,8 @@ impl TranscodeManager {
             #[cfg(target_os = "linux")]
             self.reconcile_adaptive_attempt_tasks().await;
             #[cfg(target_os = "linux")]
-            self.reconcile_selected_copy_tickets().await;
+            self.reconcile_selected_copy_tickets(Self::selected_copy_ticket_deadline())
+                .await;
             #[cfg(target_os = "linux")]
             self.reconcile_static_artifact_run().await;
             #[cfg(target_os = "linux")]

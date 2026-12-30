@@ -286,6 +286,7 @@ fn selected_copy_request(
         .and_then(|n| {
             n.checked_add(plurx_core::fmp4::playlist_header(parser_limits.target_seconds).len())
         })
+        .and_then(|n| n.checked_add(plurx_core::fmp4::MAX_PICTURE_LEAD_LINE_BYTES))
         .and_then(|n| n.checked_add("#EXT-X-ENDLIST\n".len()))
         .ok_or("selected copy playlist bound overflows")?;
     let app_entries = usize::try_from(max_segments)
@@ -433,6 +434,138 @@ fn selected_copy_request(
     Ok(request)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl TranscodeManager {
+    /// A create plans from the row it read first, and grafts land on that row
+    /// before the selected copy is admitted: the create's own HEVC census, or
+    /// an index pass publishing what it measured. Neither is a new source.
+    pub(crate) async fn selected_copy_probe_graft_regression(&self, file_id: i64) {
+        use plurx_core::transcode::hevc_census::{Census, Verdict, REVISION};
+        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
+        let inputs = self
+            .rolling_start_inputs(file_id, None, None)
+            .await
+            .expect("the create's one planning read");
+        let options = CopySessionOptions {
+            transcode_audio: false,
+            preserve_dolby_vision: false,
+            convert_dolby_vision: false,
+            dual_layer_as_copied: false,
+            hdr10plus_generated: false,
+        };
+        let (size, mtime) = (inputs.file.size, inputs.file.mtime);
+        let census = Census {
+            revision: REVISION,
+            verdict: Verdict::Constant,
+            size,
+            mtime,
+            samples: 7,
+            differing: 0,
+            index_attempts: 0,
+            reader: 0,
+        };
+        assert!(self
+            .store
+            .merge_file_probe_hevc_parameter_sets(file_id, size, mtime, &census.to_json())
+            .await
+            .expect("census graft"));
+        assert!(self
+            .store
+            .merge_file_probe_hevc_scan(file_id, size, mtime, r#"{"probed":true}"#)
+            .await
+            .expect("second graft"));
+        let enriched = self
+            .store
+            .get_file_probe_json(file_id)
+            .await
+            .expect("enriched probe");
+        assert_ne!(enriched, inputs.probe_json, "the row was enriched");
+
+        let mut planning = self
+            .collect_selected_copy_planning(
+                &inputs.file,
+                inputs.probe_json.as_deref(),
+                None,
+                &options,
+            )
+            .await
+            .expect("an enriched probe is still the planned source");
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        planning
+            .owner
+            .finish_native(deadline)
+            .await
+            .expect("same original P native close");
+        let mut cleanup = planning.owner.into_cleanup();
+        drop(planning.report);
+        drop(planning.application);
+        cleanup
+            .finish_retirement(deadline)
+            .await
+            .expect("same original P retirement");
+
+        // The row moving to another revision is a change of source, and the
+        // refusal is one a client's create ladder retries from the new row.
+        let used = runtime.accounting().expect("settled accounting").used;
+        let mut resized = inputs.file.clone();
+        resized.size += 1;
+        let mut touched = inputs.file.clone();
+        touched.mtime += 1;
+        let mut moved = inputs.file.clone();
+        moved.path.push("moved");
+        for (field, planned) in [("size", resized), ("mtime", touched), ("path", moved)] {
+            let error = self
+                .collect_selected_copy_planning(
+                    &planned,
+                    inputs.probe_json.as_deref(),
+                    None,
+                    &options,
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("a changed {field} is refused"));
+            assert!(
+                crate::transcode::is_catalog_input_error(&error),
+                "{field}: {error}"
+            );
+        }
+        assert_eq!(
+            runtime.accounting().expect("refusals charge nothing").used,
+            used
+        );
+
+        // A media fact that moved at the same revision is not a graft: the
+        // held source refuses it, whichever document the row carries now.
+        let mut rescanned: serde_json::Value =
+            serde_json::from_str(inputs.probe_json.as_deref().expect("stored probe"))
+                .expect("probe JSON");
+        rescanned["streams"][0]["width"] = serde_json::json!(2);
+        let error = self
+            .collect_selected_copy_planning(
+                &inputs.file,
+                Some(&rescanned.to_string()),
+                None,
+                &options,
+            )
+            .await
+            .err()
+            .expect("a changed media fact is refused");
+        assert!(
+            crate::transcode::is_catalog_input_error(&error) && error.contains("width"),
+            "{error}"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        tokio::time::timeout_at(deadline.into(), async {
+            while runtime.accounting().expect("refused P cleanup").used != used {
+                runtime.maintain_planning_cleanup(deadline).await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the refused planning owner is refunded");
+    }
+}
+
 #[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
 impl TranscodeManager {
     async fn selected_copy_quota_request_fixture(
@@ -516,14 +649,15 @@ impl TranscodeManager {
         // Match production after the original P retirement and cache wait:
         // obtain a real current observation without rebinding the finalized
         // request's demand or allocation epoch.
-        runtime
-            .refresh_admission_capacity(deadline)
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
             .await
             .expect("actual current capacity before original copy R");
         let mut original = runtime
             .prepare_copy_vod(request, deadline)
             .await
             .expect("actual original copy R");
+        drop(sample);
         assert!(crate::playback_cache::is_pinned(&path));
         let application = original
             .take_application_lease(application_bytes)
@@ -623,6 +757,169 @@ impl TranscodeManager {
         );
     }
 
+    /// A shutdown that lands between a copy's scratch retirement and its graph
+    /// settlement waits for the last alias, then settles the same obligation.
+    pub(crate) async fn selected_copy_shutdown_drain_regression(&self, file_id: i64) {
+        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
+        let request = self.selected_copy_quota_request_fixture(file_id).await;
+        let application_bytes =
+            usize::try_from(request.application_owner_bytes).expect("actual application bytes");
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        runtime
+            .refresh_admission_capacity(deadline)
+            .await
+            .expect("actual current capacity before original copy R");
+        assert!(!runtime.has_unsettled_copy());
+        let mut original = runtime
+            .prepare_copy_vod(request, deadline)
+            .await
+            .expect("actual original copy R");
+        let application = original
+            .take_application_lease(application_bytes)
+            .expect("actual original app lease");
+        let native = original
+            .prepare_retirement(true, deadline)
+            .await
+            .expect("scratch retired, graph sealed");
+        drop(original);
+        self.retired_copy_tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                uuid::Uuid::new_v4(),
+                SelectedCopyTerminalTicket {
+                    playback_lane: None,
+                    native,
+                    quota: None,
+                    actor: None,
+                },
+            );
+        self.drain_selected_copies_for_shutdown(
+            std::time::Instant::now() + Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a live application alias still holds the close");
+        assert!(runtime.has_unsettled_copy());
+        drop(application);
+        self.drain_selected_copies_for_shutdown(deadline)
+            .await
+            .expect("the shutdown drain settles the original close");
+        assert!(!runtime.has_unsettled_copy());
+        assert!(
+            self.retired_copy_tickets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "the settled ticket leaves the registry"
+        );
+    }
+
+    /// A shutdown retires a copy that still plays, and settles it and one that
+    /// was already retired long before either's grace ends.
+    pub(crate) async fn selected_copy_shutdown_sessions_regression(&self, file_id: i64) {
+        const GRACE_MS: i64 = 3_600_000;
+        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
+        for already_retired in [false, true] {
+            let session = self.playing_selected_copy_fixture(file_id, GRACE_MS).await;
+            let id = "shutdown-copy".to_owned();
+            self.register_session_for_test(&id, Arc::clone(&session))
+                .await;
+            if already_retired {
+                let (_, ticket) = spawn_rolling_retirement_owner(
+                    Arc::clone(&self.sessions),
+                    Arc::clone(&self.retired_presentations),
+                    Arc::clone(&self.active_session_count),
+                    Arc::clone(&self.store),
+                    Arc::clone(&self.recent_marker_ambiguities),
+                    id.clone(),
+                    Arc::clone(&session),
+                    None,
+                    "test_end",
+                );
+                tokio::time::timeout(Duration::from_secs(60), ticket.settlement.wait())
+                    .await
+                    .expect("the ordinary retirement finishes")
+                    .expect("the ordinary retirement succeeds");
+                assert!(self.sessions.lock().await.is_empty());
+                assert!(self.retired_presentations.lock().await.contains_key(&id));
+                assert!(
+                    session.retired_release.deadline().is_some_and(|until| until
+                        > Instant::now() + Duration::from_secs(GRACE_MS as u64 / 2_000)),
+                    "the retired copy is still inside its grace"
+                );
+            }
+            drop(session);
+            assert!(runtime.has_unsettled_copy());
+            self.drain_selected_copies_for_shutdown(
+                std::time::Instant::now() + Duration::from_secs(60),
+            )
+            .await
+            .expect("the shutdown drain does not wait for the grace");
+            assert!(!runtime.has_unsettled_copy());
+            assert!(self.sessions.lock().await.is_empty());
+            assert!(self.retired_presentations.lock().await.is_empty());
+        }
+    }
+
+    /// A session whose real copy has started and that advertises one segment
+    /// of `grace_ms`, so its retirement promises that long a grace.
+    async fn playing_selected_copy_fixture(&self, file_id: i64, grace_ms: i64) -> Arc<Session> {
+        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
+        let request = self.selected_copy_quota_request_fixture(file_id).await;
+        let application_bytes =
+            usize::try_from(request.application_owner_bytes).expect("actual application bytes");
+        let client_bytes =
+            usize::try_from(request.output.client_state_bytes).expect("actual client partition");
+        let path = runtime
+            .copy_vod_output_path(&request.rendition_id)
+            .expect("configured same copy root");
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
+            .await
+            .expect("actual current capacity before original copy R");
+        let mut original = runtime
+            .prepare_copy_vod(request, deadline)
+            .await
+            .expect("actual original copy R");
+        drop(sample);
+        let application = original
+            .take_application_lease(application_bytes)
+            .expect("actual original app lease");
+        let actor_bytes = crate::playback_control::RollingActorAccounting::owner_bytes()
+            .expect("actual actor layout");
+        let (metadata, client) = original
+            .output()
+            .reserve_metadata_partitions(
+                actor_bytes,
+                client_bytes
+                    .checked_sub(actor_bytes)
+                    .expect("actor fits actual partition"),
+            )
+            .await
+            .expect("same original budget slices");
+        let accounting = crate::playback_control::RollingActorAccounting::new(metadata, client)
+            .expect("actual actor accounting");
+        let (control, registration) = crate::playback_control::RollingControlHandle::spawn_prepublication_producer_with_application(
+            "shutdown-copy-actor", application, accounting);
+        drop(registration);
+        original.start(deadline).await.expect("actual copy starts");
+        let mut session =
+            crate::transcode::test_support::test_session_with_optional_child(path, control, false);
+        session.selected_core_copy = true;
+        session.core_copy = Mutex::new(Some(original));
+        session.retirement_context = Some(self.rolling_retirement_context());
+        session.segments.lock().await.segs.push(SegmentMeta {
+            index: 0,
+            name: "seg00000.m4s".to_owned(),
+            start_ms: 0,
+            end_ms: grace_ms,
+            bytes: 4,
+            visibility: SegmentVisibility::Advertised,
+        });
+        Arc::new(session)
+    }
+
     pub(crate) async fn selected_copy_quota_refusal_regression(&self, file_id: i64) {
         let runtime = self.resource_runtime.as_ref().expect("actual runtime");
         let mut request = self.selected_copy_quota_request_fixture(file_id).await;
@@ -665,8 +962,8 @@ impl TranscodeManager {
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
         // P and quota waits consume the earlier observation. Reobserve the
         // actual node before testing the post-R constructor boundary.
-        runtime
-            .refresh_admission_capacity(deadline)
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
             .await
             .expect("actual current capacity before the constructor refusal");
         let error = runtime
@@ -674,6 +971,7 @@ impl TranscodeManager {
             .await
             .err()
             .expect("actual generic post-R constructor error");
+        drop(sample);
         assert!(
             !error.definitely_before_reservation(),
             "the real constructor refusal must occur after R: {error:?}"
@@ -831,14 +1129,15 @@ impl TranscodeManager {
         // The actual P/journal close can outlive its earlier observation.
         // Production reobserves here while keeping this exact finalized
         // demand and allocation epoch; exercise that same boundary.
-        runtime
-            .refresh_admission_capacity(deadline)
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
             .await
             .expect("actual current capacity after original copy planning close");
         let mut original = runtime
             .prepare_copy_vod(request, deadline)
             .await
             .expect("selected request crosses the actual core pre-R cap validation");
+        drop(sample);
         assert_eq!(
             runtime
                 .accounting()
@@ -990,6 +1289,12 @@ impl TranscodeManager {
         .await
     }
 
+    /// Film a rolling producer's source input reads at source speed before its
+    /// transfer epochs pace it: the same seconds as the ffmpeg burst above.
+    fn source_burst_from_settings(settings: &std::collections::BTreeMap<String, String>) -> f64 {
+        Self::num_from(settings, keys::HLS_BURST_SECS, HLS_BURST_SECS_DEFAULT)
+    }
+
     /// The scratch and ahead limits from settings already read, published as
     /// the current snapshot so the 2 s refresh and this start agree.
     pub(super) fn ahead_limits_for_start(
@@ -1060,14 +1365,20 @@ impl TranscodeManager {
             .playback_planning_snapshot(file.id, &super::QUALITY_PLANNING_KEYS)
             .await
             .map_err(|error| format!("reading copy planning snapshot: {error}"))?
-            .ok_or("rolling copy source is missing")?;
+            .ok_or_else(|| catalog_input_error("rolling copy source is missing"))?;
+        // The revision is the source; its stored probe is not compared here.
+        // Measurements are grafted onto that document at any time, by this
+        // create's own HEVC census among others, and a graft is not another
+        // source. The probe this start planned from is held to the source
+        // itself below, where the comparison knows a graft from a media fact.
         if snapshot.file.id != file.id
             || snapshot.file.path != file.path
             || snapshot.file.size != file.size
             || snapshot.file.mtime != file.mtime
-            || snapshot.probe_json.as_deref() != stored_probe
         {
-            return Err("rolling copy source changed between catalog and admission".into());
+            return Err(catalog_input_error(
+                "rolling copy source changed between catalog and admission",
+            ));
         }
         let stored =
             stored_probe.ok_or("rolling copy requires a stored probe; rescan the source")?;
@@ -1111,10 +1422,13 @@ impl TranscodeManager {
         let application = planning
             .take_application_lease(application_bytes)
             .map_err(|error| format!("retaining rolling copy planning owner: {error}"))?;
-        planning
-            .prepare_inputs(deadline)
-            .await
-            .map_err(|error| format!("acquiring rolling copy planning inputs: {error}"))?;
+        planning.prepare_inputs(deadline).await.map_err(|error| {
+            rolling_journal_error(
+                "acquiring rolling copy planning inputs",
+                error.journal_refusal(),
+                &error,
+            )
+        })?;
         let report = planning
             .collect_and_refine(deadline)
             .await
@@ -1129,9 +1443,16 @@ impl TranscodeManager {
         let comparison = crate::ffmpeg::compare_probe_documents(stored, report.document())
             .map_err(|error| format!("rolling copy stored probe differs: {error}"))?;
         if !comparison.same {
+            let differences = comparison.rendered_differences();
+            // A rescan replaced the document this start planned from. The next
+            // attempt plans from the new one.
+            if snapshot.probe_json.as_deref() != stored_probe {
+                return Err(catalog_input_error(format!(
+                    "rolling copy source was rescanned during its start at {differences}"
+                )));
+            }
             return Err(format!(
-                "rolling copy source requires rescan at {}",
-                comparison.rendered_differences()
+                "rolling copy source requires rescan at {differences}"
             ));
         }
         Ok(SelectedCopyPlanning {
@@ -1748,6 +2069,7 @@ impl TranscodeManager {
         // already exists.
         let collect_retained = retain_output != Some(false);
         let pacing = Self::pacing_from_settings(&settings, false).await;
+        let source_burst_secs = Self::source_burst_from_settings(&settings);
 
         file.audio_offset_ms = if file.audio_streams.is_empty() {
             0
@@ -1954,6 +2276,7 @@ impl TranscodeManager {
                                 file_id,
                                 start_seconds,
                                 media_origin_seconds: start_seconds,
+                                film_zero_seconds: 0,
                                 codecs: audio_delivery_hls_codecs(
                                     transcoded_hls_codecs_for_plan(&retained_plan),
                                     retained_opts.audio.as_ref(),
@@ -2271,6 +2594,7 @@ impl TranscodeManager {
                 file_id,
                 start_seconds,
                 media_origin_seconds: start_seconds,
+                film_zero_seconds: 0,
                 codecs: hls_codecs.clone(),
                 supplemental_codecs: None,
                 frame_rate: frozen_video_frame_rate(probe_json.as_deref()),
@@ -2571,11 +2895,11 @@ impl TranscodeManager {
             frozen_presentation: Some(frozen_presentation),
             hdr10plus_outcome: std::sync::Mutex::new(None),
             fallback_analysis_interest: std::sync::Mutex::new(None),
-            source_request: self.foreground_source_request(
+            source_request: self.rolling_source_request(
                 &file,
                 &session_id,
-                uuid::Uuid::new_v4(),
-                if source_telemetry {plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Rolling} else {plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::RollingOrTransfer},
+                source_telemetry,
+                source_burst_secs,
             ),
             rolling_provenance,
             rolling_collection,
@@ -2621,16 +2945,26 @@ impl TranscodeManager {
             cache_location: None,
             control,
             publication: Mutex::new(RollingPublicationClock::default()),
-            native_split: rolling_split.then(|| Arc::new(
-                copyseg::NativeSplitInventory::with_budget(
-                    0,
-                    u64::try_from(RollingScratchSizing::session_ceiling(Self::ahead_limits_from(&settings)))
+            native_split: rolling_split.then(|| {
+                Arc::new(
+                    copyseg::NativeSplitInventory::with_budget(
+                        0,
+                        u64::try_from(RollingScratchSizing::session_ceiling(
+                            Self::ahead_limits_from(&settings),
+                        ))
                         .unwrap_or(0),
+                    )
+                    .with_audio_index(
+                        opts.audio
+                            .as_ref()
+                            .and_then(|audio| audio.source_index)
+                            .or(audio_index)
+                            .or_else(|| file.audio_streams.first().map(|stream| stream.index)),
+                    )
+                    .with_unprocessed_projection()
+                    .with_expected_layout(expected_layout.cloned()),
                 )
-                .with_audio_index(opts.audio.as_ref().and_then(|audio| audio.source_index).or(audio_index).or_else(|| file.audio_streams.first().map(|stream| stream.index)))
-                .with_unprocessed_projection()
-                .with_expected_layout(expected_layout.cloned())
-            )),
+            }),
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
             client: std::sync::OnceLock::new(),
@@ -2644,10 +2978,13 @@ impl TranscodeManager {
             automatic,
             kind: session_kind,
             audio_delivery: opts.audio.clone(),
-            source_audio_index: audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)),
+            source_audio_index: audio_index
+                .or_else(|| file.audio_streams.first().map(|stream| stream.index)),
             speaker_atmos_source: std::sync::OnceLock::new(),
             // An accurate transcode starts exactly at the requested start.
             media_origin_exact: true,
+            picture_lead_ms: 0,
+            muxer_picture_lead_ms: std::sync::OnceLock::new(),
             method: crate::delivery::Method::Transcode,
             start_seconds,
             // A transcode seeks accurately, so its media begins exactly where
@@ -3033,6 +3370,7 @@ impl TranscodeManager {
             false,
             None,
             None,
+            None,
             false,
             false,
             false,
@@ -3091,6 +3429,7 @@ impl TranscodeManager {
         playback_id: &str,
         automatic: bool,
         audio_delivery: Option<&plurx_core::playback::audio::AudioDelivery>,
+        audio_claim: Option<&plurx_core::playback::audio::AudioClaim>,
         retain_output: Option<bool>,
         source_telemetry: bool,
         allow_native_split: bool,
@@ -3140,6 +3479,32 @@ impl TranscodeManager {
                 generation: planning_generation,
             ..
         } = self.rolling_start_inputs(file_id, None, plan).await?;
+        // The rolling copy has no object render stage (it runs when the VOD
+        // path refuses, e.g. while the index is pending). A delivery planned
+        // as the render becomes the same claim's answer without that rung,
+        // the lossless bed, which transcodes exactly as the render did.
+        let rolling_audio = audio_delivery
+            .filter(|delivery| delivery.is_object_render())
+            .map(|_| {
+                let claim = audio_claim.ok_or("object render planned without an audio claim")?;
+                let selected = audio_override
+                    .and_then(|index| file.audio_streams.iter().find(|track| track.index == index))
+                    .or_else(|| file.audio_streams.first());
+                let bed = plurx_core::playback::audio::resolve_program_audio(
+                    &file.audio_streams,
+                    &file.audio_equivalence,
+                    selected,
+                    &claim.profile_without_object_render(),
+                    claim.muxed_copy_route(),
+                    audio_offset_ms,
+                );
+                if !bed.transcodes() {
+                    return Err("the rolling copy has no answer for an object render");
+                }
+                Ok(bed)
+            })
+            .transpose()?;
+        let audio_delivery = rolling_audio.as_ref().or(audio_delivery);
         #[cfg(target_os = "linux")]
         let resume_video_index = if start_seconds > 0.0 && self.source_identity.is_some() {
             stored_probe.as_deref().and_then(native_copy_video_index)
@@ -3483,6 +3848,7 @@ impl TranscodeManager {
             Self::rolling_retained_budget_from(&settings)
         };
         let pacing = Self::pacing_from_settings(&settings, true).await;
+        let source_burst_secs = Self::source_burst_from_settings(&settings);
         let retained_resume = !selected_core_copy
             && start_seconds > 0.0
             && file
@@ -3502,7 +3868,7 @@ impl TranscodeManager {
             // Completed retained output is always produced at zero. Reconstruct
             // that recipe for lookup even when the new viewer will seek into it.
             let canonical_args = if segmenting {
-                transcode::copy_pipe_args_with_audio_delivery(
+                transcode::rolling_copy_pipe_args(
                     &file,
                     0.0,
                     audio_index,
@@ -3547,6 +3913,13 @@ impl TranscodeManager {
                 ) == "dvh1"
             {
                 logical["copyseg_dvh1_guard"] = serde_json::json!(1);
+            }
+            // The same for the sets it writes into bare keyframes.
+            if segmenting && video_options.retains_hevc_parameter_sets() {
+                logical["copyseg_entry_sets"] = serde_json::json!([
+                    plurx_core::hevc_configuration::ENTRY_SETS_REVISION,
+                    u32::from(video_options.hevc_parameter_sets_vary()),
+                ]);
             }
             let logical = serde_json::to_vec(&logical).ok();
             match logical {
@@ -3642,11 +4015,18 @@ impl TranscodeManager {
             file_id,
             start_seconds,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs: hls_codecs.clone(),
             supplemental_codecs: hls_supplemental_codecs.clone(),
             frame_rate: frozen_video_frame_rate(probe_json.as_deref()),
         };
         if let Some(production) = retained_provenance.as_ref().filter(|_| may_attach_retained) {
+            // Retained output was made from the start of the film, wherever
+            // this viewer joins it.
+            context.film_zero_seconds = segmenting
+                .then(|| transcode::rolling_copy_film_zero_seconds(&file, 0.0))
+                .flatten()
+                .unwrap_or(0);
             if let Some(attached) = self
                 .attach_rolling_retained(
                     production,
@@ -3728,22 +4108,43 @@ impl TranscodeManager {
         let normalize_cra_prefix = native_cra_resume.is_some();
         #[cfg(not(target_os = "linux"))]
         let proved_cra_origin: Option<f64> = None;
+        // Split renditions and `-copyts` picture clocks are cut from the rebased
+        // mux, and FFmpeg's own HLS muxer writes it.
+        #[cfg(target_os = "linux")]
+        let picture_clocked = hdr10plus_video_index.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let picture_clocked = false;
+        let rolling_mux = segmenting && !native_split && !picture_clocked;
+        let keeps_track_starts = rolling_mux
+            && transcode::rolling_copy_keeps_track_starts(&file, start_seconds, audio_delivery);
+        // A takeover continues media that another owner's clock already started.
+        let film_zero_seconds = (rolling_mux && takeover.is_none())
+            .then(|| transcode::rolling_copy_film_zero_seconds(&file, start_seconds))
+            .flatten();
         // Freeze the achieved media origin before actor admission. The actor,
         // retry recipe, and response contract must describe one immutable
         // presentation even if the start future is later cancelled.
-        let MediaOrigin {
-            seconds: media_origin_seconds,
-            exact: media_origin_exact,
-        } = if let Some(origin) = proved_cra_origin {
+        let origin = if let Some(origin) = proved_cra_origin {
             MediaOrigin::exact(origin)
         } else if selected_core_copy {
             // The only selected seek is exactly zero. The keyframe probe's
             // source-backed implementation returns zero without native entry.
             MediaOrigin::exact(0.0)
         } else {
-            probe_media_origin_measured(&file.path, start_seconds).await
+            probe_media_origin(CopyOriginRequest {
+                file: &file,
+                start_seconds,
+                audio_index,
+                transcode_audio: options.transcode_audio,
+                audio: audio_delivery,
+                keeps_track_starts,
+            })
+            .await
         };
-        context.media_origin_seconds = media_origin_seconds;
+        let media_origin_seconds = origin.seconds;
+        // Cues are cut against the media's clock, not the player's.
+        context.media_origin_seconds = origin.media_zero;
+        context.film_zero_seconds = film_zero_seconds.unwrap_or(0);
         let frozen_presentation = FrozenHlsPresentation::new(file.clone(), context, &copy_kind);
         let presentation_contract_fingerprint = frozen_presentation.contract_fingerprint.clone();
         // Release the planning settings before selected copy charges R.
@@ -3971,10 +4372,15 @@ impl TranscodeManager {
         };
         #[cfg(target_os = "linux")]
         let mut picture_clock = None;
+        let pipe_args = if keeps_track_starts || film_zero_seconds.is_some() {
+            transcode::rolling_copy_pipe_args
+        } else {
+            transcode::copy_pipe_args_with_audio_delivery
+        };
         let initial_args = if selected_core_copy {
             None
         } else if segmenting {
-            Some(transcode::copy_pipe_args_with_audio_delivery(
+            Some(pipe_args(
                 execution_file
                     .as_ref()
                     .ok_or("legacy copy execution source is absent")?,
@@ -4028,15 +4434,20 @@ impl TranscodeManager {
         let retry = if selected_core_copy || proved_cra_origin.is_some() {
             None
         } else {
+            let mut args = legacy_args(
+                &upload
+                    .as_ref()
+                    .ok_or("legacy copy upload is absent")?
+                    .base_url(1),
+            );
+            // The retry answers for the same captions.
+            if let Some(seconds) = film_zero_seconds {
+                transcode::place_hls_film_zero(&mut args, seconds);
+            }
             build_prepublication_copy_retry(
                 segmenting,
                 video_options,
-                legacy_args(
-                    &upload
-                        .as_ref()
-                        .ok_or("legacy copy upload is absent")?
-                        .base_url(1),
-                ),
+                args,
                 &presentation_contract_fingerprint,
                 self.runtime_cache.clone(),
             )
@@ -4050,10 +4461,18 @@ impl TranscodeManager {
                         .max(0)
                 });
         let completion_tolerance_ms = (transcode::SEGMENT_SECONDS as i64).saturating_mul(1_000);
+        #[cfg(target_os = "linux")]
+        let copy_progress_budget = if selected_core_copy {
+            CORE_COPY_PROGRESS_STALL
+        } else {
+            PROGRESS_STALL
+        };
+        #[cfg(not(target_os = "linux"))]
+        let copy_progress_budget = PROGRESS_STALL;
         let policy = if segmenting {
             crate::playback_control::InitialProducerPolicy::copy(
                 presentation_contract_fingerprint,
-                PROGRESS_STALL,
+                copy_progress_budget,
                 retry.as_ref().map(|retry| retry.actor_recipe.clone()),
             )
         } else {
@@ -4098,11 +4517,11 @@ impl TranscodeManager {
             frozen_presentation: Some(frozen_presentation),
             hdr10plus_outcome: std::sync::Mutex::new(None),
             fallback_analysis_interest: std::sync::Mutex::new(None),
-            source_request: self.foreground_source_request(
+            source_request: self.rolling_source_request(
                 &file,
                 &session_id,
-                uuid::Uuid::new_v4(),
-                if source_telemetry {plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Rolling} else {plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::RollingOrTransfer},
+                source_telemetry,
+                source_burst_secs,
             ),
             rolling_provenance,
             rolling_collection,
@@ -4155,20 +4574,35 @@ impl TranscodeManager {
                 )
                 .with_writer_layout()
                 .with_startup_secs(rolling_startup_media_ms(1.0) as f64 / 1_000.0)
-                .with_audio_index(audio_delivery.and_then(|audio| audio.source_index).or(audio_index).or_else(|| file.audio_streams.first().map(|stream| stream.index)))
+                .with_audio_index(
+                    audio_delivery
+                        .and_then(|audio| audio.source_index)
+                        .or(audio_index)
+                        .or_else(|| file.audio_streams.first().map(|stream| stream.index)),
+                )
                 .with_eac3_channels(split_eac3_channels)
                 .with_expected_layout(expected_layout.cloned());
                 let split = if options.convert_dolby_vision {
                     split
                 } else {
-                    split.with_unprocessed_projection().with_hdr10_in_band(linux_hdr10_in_band)
+                    split
+                        .with_unprocessed_projection()
+                        .with_hdr10_in_band(linux_hdr10_in_band)
                 };
                 #[cfg(target_os = "linux")]
-                let split = if warm_head.is_some() { split.compare_prepared_head() } else { split };
+                let split = if warm_head.is_some() {
+                    split.compare_prepared_head()
+                } else {
+                    split
+                };
                 #[cfg(target_os = "linux")]
                 let split = if resumed_split {
-                    split.require_resume_clock().with_native_cra_resume(native_cra_resume)
-                } else { split };
+                    split
+                        .require_resume_clock()
+                        .with_native_cra_resume(native_cra_resume)
+                } else {
+                    split
+                };
                 Arc::new(split)
             }),
             publication_worker_started: AtomicBool::new(false),
@@ -4184,9 +4618,12 @@ impl TranscodeManager {
             automatic,
             kind: copy_kind,
             audio_delivery: audio_delivery.cloned(),
-            source_audio_index: audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)),
+            source_audio_index: audio_index
+                .or_else(|| file.audio_streams.first().map(|stream| stream.index)),
             speaker_atmos_source: std::sync::OnceLock::new(),
-            media_origin_exact,
+            media_origin_exact: origin.exact,
+            picture_lead_ms: (origin.lead_seconds * 1_000.0).round() as i64,
+            muxer_picture_lead_ms: std::sync::OnceLock::new(),
             method: crate::delivery::Method::HlsCopy,
             start_seconds,
             media_origin_seconds,
@@ -4328,7 +4765,13 @@ impl TranscodeManager {
                     )
                     .await;
                     start_settlement.disarm();
-                    return Err(format!("selected copy root did not start: {error}"));
+                    // R's journal prepare resolves here, not at admission. The
+                    // session's ordinary close still owns its grant and charge.
+                    return Err(rolling_journal_error(
+                        "selected copy root did not start",
+                        error.journal_refusal(),
+                        &error,
+                    ));
                 }
                 if let Err(error) = spawn_core_copy_result_owner(
                     Arc::clone(&session),
@@ -4860,6 +5303,28 @@ fn rolling_admission_error(
     rolling_refusal_message(what, Some(refusal), before_reservation, error)
 }
 
+/// The custody journal admits a prepare after the ledger has. Its definite
+/// refusal for another unsettled producer committed nothing and entered
+/// nothing, so it is the same waitable busy capacity as a ledger refusal; any
+/// other failure at that step keeps its plain error.
+#[cfg(target_os = "linux")]
+fn rolling_journal_error(
+    what: &str,
+    journal_refusal: Option<plurx_core::adaptive_resources::AdmissionRefusal>,
+    error: &dyn std::fmt::Display,
+) -> String {
+    if let Some(refusal) = journal_refusal {
+        let (dimension, unknown) =
+            crate::cluster_features::classify_ledger_refusal(Some(refusal), None);
+        crate::cluster_features::record_admission_refusal(
+            crate::cluster_features::AdmissionPath::CopyVod,
+            dimension,
+            unknown,
+        );
+    }
+    rolling_refusal_message(what, journal_refusal, journal_refusal.is_some(), error)
+}
+
 /// A refused FFprobe image fails every source the same way until the operator
 /// configures a self-contained FFprobe, so it is answered as `unsupported_build`;
 /// any other collection failure (an I/O fault identifying the probe included)
@@ -4935,6 +5400,29 @@ mod rolling_admission_tests {
             let error = super::rolling_refusal_message("admitting", refusal, before, &"x");
             assert_eq!(error, "admitting: x", "{refusal:?} before={before}");
         }
+    }
+
+    /// The custody journal refusing a replacement for a producer that has not
+    /// settled is busy capacity (a retryable 503), not the internal error a
+    /// viewer restarting a stream used to get. Any other failure at the same
+    /// step is still a plain error.
+    #[test]
+    fn only_a_journal_refusal_for_another_producer_is_busy_capacity() {
+        let what = "acquiring rolling copy planning inputs";
+        let busy = super::rolling_journal_error(
+            what,
+            Some(AdmissionRefusal::InsufficientEvidence),
+            &"unknown producer peak conflicts with an active producer",
+        );
+        assert!(
+            matches!(
+                crate::transcode::capacity_refusal(&busy),
+                Some((crate::transcode::CapacityRefusal::Waitable { .. }, _))
+            ),
+            "{busy}"
+        );
+        let fault = super::rolling_journal_error(what, None, &"custody SQLite operation failed");
+        assert_eq!(fault, format!("{what}: custody SQLite operation failed"));
     }
 
     /// Only a refused FFprobe image is the terminal `unsupported_build` answer;

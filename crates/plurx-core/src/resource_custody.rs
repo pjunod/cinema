@@ -15,8 +15,14 @@
 
 mod codec;
 pub(crate) mod codec_v2;
+#[cfg(any(target_os = "linux", test))]
+mod container_exit;
+#[cfg(target_os = "linux")]
+pub(crate) use container_exit::outside_pid_namespace;
 #[cfg(target_os = "linux")]
 mod direct_exit;
+#[cfg(any(target_os = "linux", test))]
+mod ended_processes;
 mod planning_exit;
 #[cfg(target_os = "linux")]
 mod reboot_exit;
@@ -45,9 +51,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
+#[cfg(all(target_os = "linux", test))]
+pub(crate) use worker::fixtures::CommitFault;
 #[cfg(target_os = "linux")]
 pub(crate) use worker::owned_operation_requested_bytes;
 pub use worker::{CustodyJournal, PendingOperation};
+
+/// The journal refuses new obligations beyond this many unsettled ones.
+pub const ACTIVE_OBLIGATION_LIMIT: usize = codec::ACTIVE_LIMIT;
 
 // Numeric projection only. A caller must separately hold one of the two
 // accepted extinction proofs for this exact local rolling-copy graph:
@@ -71,6 +82,47 @@ pub(crate) fn extinct_rolling_copy_capacity(
     Some(resources)
 }
 
+/// What a producer still takes once the host has rebooted: the disk space of
+/// its files. Its processes, memory, descriptors and hardware sessions ended
+/// with the boot (`ended_processes::rebooted_producers`).
+pub(crate) fn rebooted_producer_capacity(resources: ResourceVector) -> ResourceVector {
+    ResourceVector {
+        scratch_bytes: resources.scratch_bytes,
+        ..ResourceVector::default()
+    }
+}
+
+/// Obligations of THIS process whose rolling-copy process tree was proven
+/// extinct live (`runtime::operations::copy_vod::joined_copy_extinct`).
+/// Their rows keep full R and the unknown-peak claim until settlement, but no
+/// longer own a live producer, so journal admission stops counting that peak
+/// exactly when the ledger does. Process-local evidence, never persisted: a
+/// restart derives its own exemption from `RollingCopyReadersExtinctV1`.
+#[derive(Clone, Default)]
+struct LiveExtinctCopies(Arc<std::sync::Mutex<std::collections::BTreeSet<Uuid>>>);
+impl LiveExtinctCopies {
+    /// A poisoned set records nothing: the row then keeps serializing, and
+    /// `false` tells the caller to keep the ledger's claim too.
+    #[cfg(any(test, target_os = "linux"))]
+    fn record(&self, obligation: Uuid) -> bool {
+        let Ok(mut copies) = self.0.lock() else {
+            return false;
+        };
+        copies.insert(obligation);
+        true
+    }
+    fn settled(&self, obligation: Uuid) {
+        if let Ok(mut copies) = self.0.lock() {
+            copies.remove(&obligation);
+        }
+    }
+    fn contains(&self, obligation: Uuid) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|copies| copies.contains(&obligation))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -79,6 +131,9 @@ pub enum ErrorKind {
     IdentityMismatch,
     InvalidCommand,
     Conflict,
+    /// Another unsettled producer holds the node's producer slot. A later
+    /// request can outlive this; every other conflict is a custody fault.
+    ProducerBusy,
     Exhausted,
     QueueFull,
     Deadline,

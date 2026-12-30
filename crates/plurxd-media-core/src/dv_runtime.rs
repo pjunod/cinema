@@ -672,6 +672,8 @@ pub(crate) struct RuntimeRecipe {
     pub(crate) source_tick: (u32, u32),
     pub(crate) source_origin: plurx_core::transcode::dv_processing::DvSourceOrigin,
     pub(crate) native_bl: (u32, u32),
+    /// The held source's separate enhancement track, if it has one.
+    pub(crate) enhancement_index: Option<u8>,
     /// The held demux origin the Encoding froze for its soundtrack.
     pub(crate) source_clock: plurx_core::transcode::VodSourceClock,
     /// Selected held stream side data. Parse failures affect explicit targets
@@ -697,6 +699,9 @@ pub(crate) struct RuntimeRecipe {
     pub(crate) destination: plurx_core::transcode::dv_processing::DvDestination,
     pub(crate) hdr10_splice_video: bool,
     pub(crate) mode: plurx_core::transcode::dv_processing::DvProcessingMode,
+    /// The title's scan-time pairing record, cited by every receipt that
+    /// composes the enhancement layer. It never decides whether one does.
+    pub(crate) title_pairing: plurx_core::transcode::dv_processing::DvTitlePairing,
     /// Where the renderer was admitted to decode; it sized the graph's CPU debit.
     pub(crate) decode: crate::dv_segment::RendererDecode,
     /// The node's live FEL reconstruction slot, held for this graph's life
@@ -979,6 +984,7 @@ impl RuntimeRecipe {
         if owners.mark_report_logged(physical_owner, &generation) {
             tracing::info!(target: "plurxd::vodserve",
                 effective_processing = %serde_json::to_string(&report).expect("bounded processing report"),
+                title_pairing = %serde_json::to_string(&receipt.title_pairing()).expect("bounded pairing record"),
                 "accepted DV processing report");
         }
         Some(report)
@@ -1361,6 +1367,7 @@ impl RuntimeRecipe {
                             .map_err(|_| "picture count exceeds renderer bound")?,
                         bl: self.native_bl,
                         el: (0, 0),
+                        enhancement_index: self.enhancement_index,
                     },
                     source: self.source.clone(),
                     source_offsets: self.source_offsets.clone(),
@@ -1580,7 +1587,8 @@ impl RuntimeRecipe {
                         &durations,
                         &source_rpus,
                     )
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())?
+                    .with_title_pairing(self.title_pairing.clone()),
                 );
                 trace_window_stage(entry.index, "receipt", &mut stage_started);
                 Ok(WindowOutcome::Completed((verified, selected)))
@@ -1953,6 +1961,8 @@ struct RenderRow {
     polynomial_segments: Option<u32>,
     mmr_segments: Option<u32>,
     applied_operations: Option<Vec<plurx_core::transcode::dv_processing::DvOperation>>,
+    /// How the layers were composed; absent when nothing was.
+    composition: Option<String>,
 }
 #[cfg(target_os = "linux")]
 impl RenderRow {
@@ -2387,6 +2397,9 @@ impl PrivateWindow {
                 || rendered.el_bound != (mode == DvProcessingMode::Fel)
                 || rendered.nlq_active != (mode == DvProcessingMode::Fel)
                 || rendered.render_errors != 0
+                || rendered.composition.as_deref()
+                    != (mode == DvProcessingMode::Fel)
+                        .then_some(plurx_core::transcode::dv_processing::FEL_COMPOSITION)
                 || pair.bl_width == 0
                 || pair.bl_height == 0
                 || pair.bl_width > 4096

@@ -815,17 +815,22 @@ final class LiveTvTests: XCTestCase {
         XCTAssertTrue(settings.contains("LiveTvAdminModel()"))
     }
 
-    /// Nothing on Apple is still in development, so Settings has no Developer
-    /// category, screen or navigation row. What used to sit there lives in its
+    /// The finished Developer cards are gone. A Developer heading holds only
+    /// what is still being built (on-device captions, advisory, no switch); it
+    /// is not an Apple TV category. What used to sit there lives in its
     /// proper section with the same saved keys: Shared libraries in Sharing,
     /// the Cinema remote switch and Screen invitations in Remotes & devices,
     /// and the Dolby Vision F+ switches in Playback with their detail collapsed.
-    func testDeveloperIsGoneAndItsCardsLiveInTheirOwnSections() throws {
+    func testDeveloperHoldsOnlyUnbuiltWorkAndFinishedCardsLiveInTheirSections() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../Sources")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("LiveTvDeveloperView.swift").standardizedFileURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("DolbyVisionRefitDeveloperCard.swift").standardizedFileURL.path))
         let settings = try Self.appleSource("SettingsView.swift")
-        XCTAssertFalse(settings.contains("Section(\"Developer\")"))
+        let developer = try XCTUnwrap(settings.components(separatedBy: "Section(\"Developer\")").last)
+            .components(separatedBy: ".settingsCategory(.about")[0]
+        XCTAssertEqual(developer.components(separatedBy: "NavigationLink(").count, 2)
+        XCTAssertTrue(developer.contains("DeviceCaptionSettingsView()"))
+        XCTAssertFalse(developer.contains("Toggle("))
         XCTAssertFalse(settings.contains("case developer"))
         XCTAssertFalse(settings.contains("LiveTvDeveloperView"))
         XCTAssertFalse(settings.contains("Leaves Developer"))
@@ -849,7 +854,7 @@ final class LiveTvTests: XCTestCase {
         // Sharing.
         let sharing = try Self.appleSource("SharedSharingSettingsView.swift")
         XCTAssertTrue(sharing.contains("SharedSharingEnableSection()"))
-        XCTAssertTrue(sharing.contains("Toggle(\"Enable Shared libraries\""))
+        XCTAssertTrue(sharing.contains("Toggle(\"Shared libraries\""))
         XCTAssertTrue(sharing.contains("SettingsDisclosure(\"Details\")"))
         XCTAssertFalse(sharing.contains("Developer"))
         // No client toggle for server behaviour that is now always on.
@@ -1531,7 +1536,8 @@ final class LiveTvTests: XCTestCase {
         XCTAssertTrue(opener.contains("await Task.yield()"))
         XCTAssertTrue(opener.contains("coverControl = requestedOpener == .pillActivity && dvr.indicatorLabel == nil"))
         XCTAssertTrue(source.contains("Button { coverSheetOpener = .pillInfo; showStreamInfo() }"))
-        XCTAssertTrue(source.contains("Button { coverSheetOpener = .pillMore; showingMore = true }"))
+        XCTAssertTrue(source.contains("else { coverSheetOpener = .pillMore; showingMore = true }"),
+                      "Encore opens its side panel instead; the coordinator returns focus from it")
     }
 
     /// The defects the 2026-09-27 report ("navigation is so bad it is almost
@@ -1548,7 +1554,7 @@ final class LiveTvTests: XCTestCase {
         //    copies are gated off while it is up.
         let cover = source
             .components(separatedBy: ".fullScreenCover(isPresented: $fullscreen, onDismiss: {")[1]
-            .components(separatedBy: "#if os(iOS)")[0]
+            .components(separatedBy: ".sheet(item: rootProgrammeDetail,")[0]
         for sheet in ["coverSheet($showingLayout)", "coverSheet($showingMore)"] {
             XCTAssertTrue(cover.contains(".sheet(isPresented: \(sheet),\n                       onDismiss: { returnFocusToCoverSheetOpener() })"),
                           "\(sheet) returns focus from onDismiss, after the sheet has gone")
@@ -1583,7 +1589,8 @@ final class LiveTvTests: XCTestCase {
         }
         XCTAssertEqual(source.components(separatedBy: ".focused($focusedControl, equals: .guide)").count - 1, 1)
         XCTAssertEqual(source.components(separatedBy: ".focused($focusedControl, equals: .channels)").count - 1, 1)
-        XCTAssertEqual(source.components(separatedBy: ".focused($focusedControl, equals: .more)").count - 1, 1)
+        // One in each of two headers, Encore's and the others', never both drawn.
+        XCTAssertEqual(source.components(separatedBy: ".focused($focusedControl, equals: .more)").count - 1, 2)
         XCTAssertTrue(source.contains("guard let target, !target.isOnCover else { return }"),
                       "a pill taking focus is not the viewer leaving the page's list or grid")
 
@@ -1591,7 +1598,7 @@ final class LiveTvTests: XCTestCase {
         //    threw focus onto the toolbar. `busy` is checked in the action.
         //    Select on a row watches full screen in the same press, through
         //    the one tune path and the one presentation flag.
-        XCTAssertTrue(source.contains("Button { if !live.busy { watchFullScreen(channel) } } label: {"))
+        XCTAssertTrue(source.contains("let press = { if !live.busy { watchFullScreen(channel) } }"))
         let watchFullScreen = source
             .components(separatedBy: "private func watchFullScreen(_ channel: LiveTvChannel) {")[1]
             .components(separatedBy: "private func selectAiring(")[0]
@@ -1671,7 +1678,7 @@ final class LiveTvTests: XCTestCase {
         //    view it switched away from; closing it returns to the Guide pill
         //    through a deferred write.
         XCTAssertTrue(source.contains("restoreBrowseFocusAfterCover()"))
-        XCTAssertTrue(source.contains("Button { browse = .list; fullscreen = false } label: {"))
+        XCTAssertTrue(source.contains("Button { showView(.list); fullscreen = false } label: {"))
         XCTAssertFalse(source.contains("Button { requestChannelFocus(); fullscreen = false }"))
         XCTAssertTrue(source.contains("if browseBeforeTemporaryGuide == nil { browseBeforeTemporaryGuide = browse }"))
         XCTAssertTrue(source.contains("coverControl = overlayVisible ? .pillGuide : .reveal"))
@@ -2675,10 +2682,10 @@ final class LiveTvTests: XCTestCase {
         let source = try String(
             contentsOf: testsDirectory.appendingPathComponent("../Sources/LiveTvView.swift").standardizedFileURL,
             encoding: .utf8)
-        // The mutually exclusive iOS inline, iPad tablet watch panel
-        // (298eced8e), tvOS browse-picture, and fullscreen sites all hand the
-        // element to AVKit.
-        XCTAssertEqual(source.components(separatedBy: "allowsPictureInPicture: true").count - 1, 4,
+        // The mutually exclusive iPhone full-width and Small pictures, iPad
+        // picture (298eced8e), Encore's one touch picture, tvOS
+        // browse-picture, and fullscreen sites all hand the element to AVKit.
+        XCTAssertEqual(source.components(separatedBy: "allowsPictureInPicture: true").count - 1, 6,
                        "every live picture surface must allow picture-in-picture")
         XCTAssertFalse(source.contains("allowsPictureInPicture: false"))
         // Entering PiP backgrounds the app. Stopping on that would kill the one
@@ -2802,7 +2809,7 @@ final class LiveTvTests: XCTestCase {
         // column, so the 620 pt On now list is a LazyVStack that keeps the
         // row width — and keeps the focus binding the restore coordinator
         // keys on.
-        XCTAssertTrue(source.contains("LazyVStack(spacing: 4)"),
+        XCTAssertTrue(source.contains("LazyVStack(spacing: encoreLayout ? EncoreLiveMetrics.rowGap : 4)"),
                       "the television list owns its own width")
         XCTAssertTrue(source.contains(".focused($focusedChannelId, equals: channel.id)"),
                       "the restore coordinator keys on the row's focus binding")

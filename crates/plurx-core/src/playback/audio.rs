@@ -196,6 +196,24 @@ impl AudioClaim {
         })
     }
 
+    /// The profile for an output that cannot carry the object render: a
+    /// STORED output (a 12-channel PCM film is about 12 GB, so the render is
+    /// live only) and a producer with no render stage (the rolling copy a
+    /// VOD refusal falls back to). It withholds the player's object render
+    /// declaration, so the same claim resolves the lossless bed or whatever
+    /// ranks below it.
+    pub fn profile_without_object_render(&self) -> DeviceProfile {
+        let mut stored = self.clone();
+        for evidence in stored
+            .sinks
+            .iter_mut()
+            .filter_map(|sink| sink.evidence.as_mut())
+        {
+            evidence.object_render_layouts = ObjectRenderLayouts::default();
+        }
+        stored.profile()
+    }
+
     pub fn valid_snapshot(&self) -> bool {
         self.muxed_copy.is_none_or(|claim| {
             let detailed = self
@@ -431,12 +449,170 @@ pub struct AudioSinkEvidence {
     /// without it has always had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_max_channels: Option<u8>,
+    /// Speaker layouts at which this player build was qualified to play the
+    /// server's own lossless re-encode in `codec` (FLAC or ALAC at the
+    /// source layout), muxed in fragmented MP4. It is the per-player half of
+    /// the lossless rank's qualification; `carrier::LOSSLESS_ENCODE_CELLS` is
+    /// the server's half, and the rank needs both
+    /// (docs/streaming/AUDIO-CARRIER-QUALIFICATION.md). Absent declares
+    /// none, so a player without a receipt keeps the lossy ladder.
+    #[serde(default, skip_serializing_if = "LosslessLayouts::is_empty")]
+    pub lossless_encode_layouts: LosslessLayouts,
+    /// Speaker layouts at which this player build was qualified to play the
+    /// server's object render (`plurx-object-render`: TrueHD Atmos objects
+    /// rendered to channel PCM) in `codec`, muxed in fragmented MP4. Only a
+    /// decoded `pcm_s24le` sink declares it. It is the per-player half of
+    /// the object-render rank; `carrier::OBJECT_RENDER_CELLS` is the
+    /// server's half (docs/streaming/AUDIO-CARRIER-QUALIFICATION.md).
+    #[serde(default, skip_serializing_if = "ObjectRenderLayouts::is_empty")]
+    pub object_render_layouts: ObjectRenderLayouts,
 }
 
 impl AudioSinkEvidence {
     /// At least one way to reproduce the codec on this route.
     pub fn any(self) -> bool {
         self.decode || self.offload || self.passthrough
+    }
+}
+
+/// A set of the speaker layouts the lossless rank can write
+/// (`lossless_layout`), spelled on the wire as a list of FFmpeg layout names.
+/// Fixed and small so the evidence stays `Copy`; an unknown name is refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct LosslessLayouts(u8);
+
+impl LosslessLayouts {
+    /// Every layout the lossless rank writes, in wire order.
+    pub const NAMES: [&'static str; 5] = ["mono", "stereo", "5.1", "5.1(side)", "7.1"];
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn contains(self, layout: &str) -> bool {
+        Self::bit(layout).is_some_and(|bit| self.0 & bit != 0)
+    }
+
+    fn bit(layout: &str) -> Option<u8> {
+        Self::NAMES
+            .iter()
+            .position(|name| *name == layout)
+            .map(|index| 1 << index)
+    }
+
+    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let mut set = 0;
+        for name in names {
+            let bit = Self::bit(name)?;
+            if set & bit != 0 {
+                return None;
+            }
+            set |= bit;
+        }
+        Some(Self(set))
+    }
+
+    /// The channel count each layout name stands for.
+    pub fn channels(layout: &str) -> Option<u8> {
+        match layout {
+            "mono" => Some(1),
+            "stereo" => Some(2),
+            "5.1" | "5.1(side)" => Some(6),
+            "7.1" => Some(8),
+            _ => None,
+        }
+    }
+
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        Self::NAMES
+            .into_iter()
+            .enumerate()
+            .filter(move |(index, _)| self.0 & (1 << index) != 0)
+            .map(|(_, name)| name)
+    }
+}
+
+impl Serialize for LosslessLayouts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.names())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LosslessLayouts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // An explicit null declares nothing, like an absent field.
+        let names = Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default();
+        if names.len() > Self::NAMES.len() {
+            return Err(serde::de::Error::custom("too many lossless_encode_layouts"));
+        }
+        Self::from_names(names.iter().map(String::as_str)).ok_or_else(|| {
+            serde::de::Error::custom("lossless_encode_layouts names an unknown or repeated layout")
+        })
+    }
+}
+
+/// The speaker layouts the object render writes, spelled on the wire as a
+/// list of FFmpeg layout names. Fixed and small so the evidence stays `Copy`;
+/// an unknown or repeated name is refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ObjectRenderLayouts(u8);
+
+impl ObjectRenderLayouts {
+    /// Every layout the object render writes, in wire order.
+    pub const NAMES: [&'static str; 1] = [OBJECT_RENDER_LAYOUT];
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn contains(self, layout: &str) -> bool {
+        Self::bit(layout).is_some_and(|bit| self.0 & bit != 0)
+    }
+
+    fn bit(layout: &str) -> Option<u8> {
+        Self::NAMES
+            .iter()
+            .position(|name| *name == layout)
+            .map(|index| 1 << index)
+    }
+
+    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let mut set = 0;
+        for name in names {
+            let bit = Self::bit(name)?;
+            if set & bit != 0 {
+                return None;
+            }
+            set |= bit;
+        }
+        Some(Self(set))
+    }
+
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        Self::NAMES
+            .into_iter()
+            .enumerate()
+            .filter(move |(index, _)| self.0 & (1 << index) != 0)
+            .map(|(_, name)| name)
+    }
+}
+
+impl Serialize for ObjectRenderLayouts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.names())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ObjectRenderLayouts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // An explicit null declares nothing, like an absent field.
+        let names = Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default();
+        if names.len() > Self::NAMES.len() {
+            return Err(serde::de::Error::custom("too many object_render_layouts"));
+        }
+        Self::from_names(names.iter().map(String::as_str)).ok_or_else(|| {
+            serde::de::Error::custom("object_render_layouts names an unknown or repeated layout")
+        })
     }
 }
 
@@ -717,7 +893,16 @@ impl AudioDelivery {
     /// Whether this delivery encodes to a lossy codec (the ranks below a
     /// same-program companion copy).
     pub fn is_lossy_encode(&self) -> bool {
-        matches!(&self.action, AudioAction::Encode { codec, .. } if !is_lossless_codec(codec))
+        matches!(&self.action, AudioAction::Encode { codec, .. }
+            if !is_lossless_codec(codec) && codec != OBJECT_RENDER_CODEC)
+    }
+
+    /// Whether this delivery is the object render: its PCM is produced by
+    /// `plurx-object-render` from the source's objects, not by FFmpeg from
+    /// the source's decoded bed, so the producer feeds it as its own input.
+    pub fn is_object_render(&self) -> bool {
+        matches!(&self.action, AudioAction::Encode { codec, layout, .. }
+            if codec == OBJECT_RENDER_CODEC && layout.as_deref() == Some(OBJECT_RENDER_LAYOUT))
     }
 
     /// Canonical byte semantics, excluding the explanatory reason. This is
@@ -852,6 +1037,20 @@ impl AudioDelivery {
                     && codec.len() <= 64
                     && !codec.chars().any(char::is_control)
                     && *channels > 0
+                    && self.downmix.is_none()
+            }
+            AudioAction::Encode {
+                codec,
+                channels,
+                layout,
+                bitrate_kbps,
+                sample_rate,
+            } if codec == OBJECT_RENDER_CODEC => {
+                *channels == OBJECT_RENDER_CHANNELS
+                    && *sample_rate == OBJECT_RENDER_SAMPLE_RATE
+                    && *bitrate_kbps
+                        == lossless_budget_kbps(OBJECT_RENDER_CHANNELS, OBJECT_RENDER_SAMPLE_RATE)
+                    && layout.as_deref() == Some(OBJECT_RENDER_LAYOUT)
                     && self.downmix.is_none()
             }
             AudioAction::Encode {
@@ -1064,7 +1263,7 @@ fn same_program_companions<'a>(
     let measured = move |stream: &AudioStream| {
         equivalence
             .iter()
-            .any(|pair| pair.sibling_of(selected.index) == Some(stream.index))
+            .any(|pair| pair.copy_for(selected.index) == Some(stream.index))
     };
     streams.iter().filter(move |stream| {
         stream.index != selected.index
@@ -1292,7 +1491,19 @@ fn encoded_fallback(
         };
     }
 
-    // Ranked fallback (brief 3.2), for versioned claims only: a lossless
+    // Ranked fallback (brief 3.2), for versioned claims only. An object
+    // program the client cannot take as it is keeps its heights as a 7.1.4
+    // render before it is folded to its bed.
+    if let Some(render) = object_render(
+        source,
+        profile,
+        route,
+        super::carrier::carries_object_render,
+    ) {
+        return render;
+    }
+
+    // A lossless
     // source the client cannot take as it is keeps every sample as FLAC or
     // ALAC at its own layout before any lossy encode is considered.
     if let Some(lossless) = lossless_at_layout(
@@ -1367,6 +1578,72 @@ fn encoded_fallback(
     )
 }
 
+/// The object render's output (`plurx-object-render`): 24-bit PCM at 7.1.4,
+/// 48 kHz, in FFmpeg's channel order. A delivery is an object render exactly
+/// when it encodes to this codec at this layout ([`AudioDelivery::is_object_render`]).
+pub const OBJECT_RENDER_CODEC: &str = "pcm_s24le";
+pub const OBJECT_RENDER_LAYOUT: &str = "7.1.4";
+pub const OBJECT_RENDER_CHANNELS: u8 = 12;
+pub const OBJECT_RENDER_SAMPLE_RATE: u32 = 48_000;
+
+/// Rank 2b of the ranked fallback (docs/streaming/AUDIO-TRANSPORT-PARITY-PLAN.md
+/// §3.2): a TrueHD Atmos program rendered from its objects to 7.1.4 channel
+/// PCM. It sits below every form that keeps the objects themselves (copy, a
+/// JOC companion) and above the lossless bed, because heights outrank the
+/// folded 7.1 bed. The output is channels, not objects, so the delivery never
+/// claims to carry objects and is never labelled Atmos.
+///
+/// It needs, like the lossless rank, both halves of its qualification: the
+/// player's declared `object_render_layouts` on a decoded `pcm_s24le` sink,
+/// and the server's `qualified` carrier cell. The sink must also decode 12
+/// channels and its route must take at least 12: a route that folds to 7.1 or
+/// fewer would lose the heights the render exists for, so it keeps the
+/// lossless bed instead. Safari on macOS claims 12 on any output of 8 or more:
+/// it cannot tell a display with heights from a plain 7.1 output, where macOS
+/// folds them (`browserHeightSinks`).
+fn object_render(
+    source: &AudioStream,
+    profile: &DeviceProfile,
+    route: AudioRoute,
+    qualified: impl Fn(Packager, &str, &str, u32) -> bool,
+) -> Option<AudioDelivery> {
+    if source.codec != "truehd"
+        || source.object_audio() != Some(ObjectAudio::TruehdAtmos)
+        || source.sample_rate != Some(i64::from(OBJECT_RENDER_SAMPLE_RATE))
+    {
+        return None;
+    }
+    let sink = profile.audio_sink_claims.get(OBJECT_RENDER_CODEC)?;
+    let evidence = sink.evidence?;
+    (evidence
+        .object_render_layouts
+        .contains(OBJECT_RENDER_LAYOUT)
+        && sink
+            .decode_channels()
+            .is_some_and(|ceiling| ceiling >= OBJECT_RENDER_CHANNELS)
+        && sink.max_channels >= OBJECT_RENDER_CHANNELS
+        && sink.sample_rates_hz.contains(&OBJECT_RENDER_SAMPLE_RATE)
+        && qualified(
+            route.packager(),
+            OBJECT_RENDER_CODEC,
+            OBJECT_RENDER_LAYOUT,
+            OBJECT_RENDER_SAMPLE_RATE,
+        ))
+    .then(|| AudioDelivery {
+        source_index: None,
+        action: AudioAction::Encode {
+            codec: OBJECT_RENDER_CODEC.to_owned(),
+            channels: OBJECT_RENDER_CHANNELS,
+            layout: Some(OBJECT_RENDER_LAYOUT.to_owned()),
+            bitrate_kbps: lossless_budget_kbps(OBJECT_RENDER_CHANNELS, OBJECT_RENDER_SAMPLE_RATE),
+            sample_rate: OBJECT_RENDER_SAMPLE_RATE,
+        },
+        downmix: None,
+        reason: "7.1.4 PCM (object render) places the source's objects, heights included"
+            .to_owned(),
+    })
+}
+
 /// Lossless re-encode targets, in preference order.
 const LOSSLESS_CODECS: [&str; 2] = ["flac", "alac"];
 
@@ -1394,7 +1671,7 @@ fn is_lossless_source(source: &AudioStream) -> bool {
 /// FFmpeg can silently substitute 7.1(wide) for ALAC 7.1 when only
 /// given a channel count. FLAC in MP4 also maps back 5.1 to side 5.1.
 /// Allow only explicit speaker maps the writer can preserve.
-fn lossless_layout(codec: &str, channels: u8, layout: &str) -> bool {
+pub(super) fn lossless_layout(codec: &str, channels: u8, layout: &str) -> bool {
     matches!(
         (codec, channels, layout),
         ("flac" | "alac", 1, "mono")
@@ -1413,8 +1690,11 @@ fn lossless_budget_kbps(channels: u8, sample_rate: u32) -> u32 {
 /// Rank 3 of the ranked fallback: FLAC or ALAC at the source's own channel
 /// count and rate, for a client whose versioned claim says it decodes that
 /// codec at that channel count (its decode ceiling, not its output's) and
-/// rate, on a packager that carries the codec and
-/// is `qualified` to carry the encoded stream.
+/// rate, on a packager `qualified` to carry the encoded stream. The
+/// qualification is its own receipt (`carrier::LOSSLESS_ENCODE_CELLS`), not
+/// the copy table: carrying a FLAC *source* unchanged and carrying the
+/// server's own FLAC encode are separate claims about separate bytes, and
+/// qualifying one must not admit the other.
 fn lossless_at_layout(
     source: &AudioStream,
     profile: &DeviceProfile,
@@ -1442,8 +1722,10 @@ fn lossless_at_layout(
         (input
             && (sink.max_channels >= source_channels
                 || !receiver_outreaches(profile.audio_sink_claims.values(), sink.max_channels))
-            && carriage(route.packager(), codec) == Carriage::Carried
             && lossless_layout(codec, source_channels, layout)
+            && sink
+                .evidence
+                .is_some_and(|evidence| evidence.lossless_encode_layouts.contains(layout))
             && qualified(route.packager(), codec, layout, rate))
         .then(|| AudioDelivery {
             source_index: None,
@@ -1455,9 +1737,14 @@ fn lossless_at_layout(
                 sample_rate: rate,
             },
             downmix: None,
-            reason: format!(
-                "lossless {codec} keeps the source's {source_channels} channels at {rate} Hz"
-            ),
+            reason: if source.object_audio().is_some_and(|o| o != ObjectAudio::None) {
+                format!(
+                    "lossless {codec} keeps the source's {source_channels}-channel bed at {rate} Hz; \
+                     its objects are not carried"
+                )
+            } else {
+                format!("lossless {codec} keeps the source's {source_channels} channels at {rate} Hz")
+            },
         })
     })
 }
@@ -1987,6 +2274,189 @@ mod tests {
         }
     }
 
+    /// The lossless rank needs the player's own receipt as well as the
+    /// server's cell: a client that decodes FLAC but declares no tested
+    /// layout (Android, web, iOS and Linux today) keeps the lossy ladder, and
+    /// a declaration covers only the layouts it names.
+    #[test]
+    fn a_player_without_a_lossless_receipt_keeps_the_lossy_ladder() {
+        let mut truehd = source("truehd", 8);
+        truehd.channel_layout = Some("7.1".into());
+        let undeclared = versioned(&[("aac", 8), ("eac3", 8), ("flac", 8)]);
+        assert_eq!(
+            resolve_audio(Some(&truehd), &undeclared, AudioRoute::Progressive, 0).codec(),
+            Some("eac3")
+        );
+        let mut side_only = undeclared.clone();
+        side_only
+            .audio_sink_claims
+            .get_mut("flac")
+            .and_then(|sink| sink.evidence.as_mut())
+            .expect("flac evidence")
+            .lossless_encode_layouts = LosslessLayouts::from_names(["5.1(side)"]).expect("layout");
+        assert_eq!(
+            resolve_audio(Some(&truehd), &side_only, AudioRoute::Progressive, 0).codec(),
+            Some("eac3")
+        );
+        let tested = tested_lossless(undeclared);
+        assert_eq!(
+            resolve_audio(Some(&truehd), &tested, AudioRoute::Progressive, 0)
+                .presentation_identity(),
+            Some(("flac", 8))
+        );
+
+        // The wire spelling is a list of layout names; anything else is refused.
+        let evidence: AudioSinkEvidence = serde_json::from_str(
+            r#"{"decode":true,"lossless_encode_layouts":["7.1","5.1(side)"]}"#,
+        )
+        .expect("declared layouts");
+        assert!(evidence.lossless_encode_layouts.contains("7.1"));
+        assert!(!evidence.lossless_encode_layouts.contains("5.1"));
+        assert_eq!(
+            serde_json::to_value(evidence).expect("evidence")["lossless_encode_layouts"],
+            serde_json::json!(["5.1(side)", "7.1"])
+        );
+        for bad in [r#"["7.1","7.1"]"#, r#"["7.1.4"]"#] {
+            assert!(serde_json::from_str::<AudioSinkEvidence>(&format!(
+                r#"{{"decode":true,"lossless_encode_layouts":{bad}}}"#
+            ))
+            .is_err());
+        }
+        assert!(!serde_json::to_string(&AudioSinkEvidence::default())
+            .expect("evidence")
+            .contains("lossless_encode_layouts"));
+        // Only a decoded FLAC or ALAC sink may declare.
+        let caps = |codec: &str| -> super::super::DeviceCaps {
+            serde_json::from_value(serde_json::json!({
+                "v": 2, "audio": [codec], "audio_sink_version": 2,
+                "audio_sinks": [{"codec": codec, "max_channels": 8, "sample_rates_hz": [48000],
+                    "evidence": {"decode": true, "lossless_encode_layouts": ["7.1"]}}]
+            }))
+            .expect("caps")
+        };
+        assert!(caps("flac").validate_audio_sinks().is_ok());
+        assert!(caps("eac3").validate_audio_sinks().is_err());
+        // ALAC is never written at 7.1 (it would come out wide), so it may
+        // not declare it; an explicit null declares nothing.
+        assert!(caps("alac").validate_audio_sinks().is_err());
+        let null: AudioSinkEvidence =
+            serde_json::from_str(r#"{"decode":true,"lossless_encode_layouts":null}"#)
+                .expect("null declares nothing");
+        assert!(null.lossless_encode_layouts.is_empty());
+    }
+
+    #[test]
+    fn a_tested_height_route_gets_the_object_render_before_the_lossless_bed() {
+        let mut atmos = source("truehd", 8);
+        atmos.channel_layout = Some("7.1".into());
+        atmos.profile = Some("Dolby TrueHD + Dolby Atmos".into());
+        let render_sink = |profile: &mut DeviceProfile, route_channels: u8, declared: bool| {
+            let sink = profile
+                .audio_sink_claims
+                .get_mut(OBJECT_RENDER_CODEC)
+                .expect("pcm sink");
+            sink.max_channels = route_channels;
+            let evidence = sink.evidence.as_mut().expect("pcm evidence");
+            evidence.decode_max_channels = Some(16);
+            if declared {
+                evidence.object_render_layouts =
+                    ObjectRenderLayouts::from_names([OBJECT_RENDER_LAYOUT]).expect("layout");
+            }
+        };
+        let base = tested_lossless(versioned(&[
+            ("aac", 8),
+            ("eac3", 8),
+            ("flac", 8),
+            (OBJECT_RENDER_CODEC, 16),
+        ]));
+        let route = AudioRoute::Progressive;
+
+        let mut declared = base.clone();
+        render_sink(&mut declared, 16, true);
+        let render = resolve_audio(Some(&atmos), &declared, route, 0);
+        assert!(render.is_object_render(), "{render:?}");
+        assert_eq!(
+            render.presentation_identity(),
+            Some((OBJECT_RENDER_CODEC, 12))
+        );
+        assert!(render.valid_snapshot());
+        assert!(!render.is_lossy_encode());
+        assert!(!render.carries_objects(std::slice::from_ref(&atmos), Some(0)));
+        assert!(!render.reason.contains("Atmos"));
+
+        // Without the player's declaration, on a route that folds to 7.1, for
+        // a bed-only TrueHD or at another rate, the lossless bed stays.
+        let mut undeclared = base.clone();
+        render_sink(&mut undeclared, 16, false);
+        let mut folded = base.clone();
+        render_sink(&mut folded, 8, true);
+        let mut bed = atmos.clone();
+        bed.profile = Some("Dolby TrueHD".into());
+        let mut hi_rate = atmos.clone();
+        hi_rate.sample_rate = Some(96_000);
+        for (stream, profile) in [
+            (&atmos, &undeclared),
+            (&atmos, &folded),
+            (&bed, &declared),
+            (&hi_rate, &declared),
+        ] {
+            let delivery = resolve_audio(Some(stream), profile, route, 0);
+            assert!(!delivery.is_object_render(), "{delivery:?}");
+        }
+        assert_eq!(
+            resolve_audio(Some(&atmos), &folded, route, 0).presentation_identity(),
+            Some(("flac", 8))
+        );
+
+        // A copy the client can take still wins, and a stored render that
+        // is not exactly the render shape is refused.
+        let mut tampered = render.clone();
+        if let AudioAction::Encode { channels, .. } = &mut tampered.action {
+            *channels = 10;
+        }
+        assert!(!tampered.valid_snapshot());
+
+        // Wire spelling and caps validation of the player's declaration.
+        let evidence: AudioSinkEvidence = serde_json::from_str(
+            r#"{"decode":true,"decode_max_channels":16,"object_render_layouts":["7.1.4"]}"#,
+        )
+        .expect("declared render layout");
+        assert!(evidence
+            .object_render_layouts
+            .contains(OBJECT_RENDER_LAYOUT));
+        assert!(serde_json::from_str::<AudioSinkEvidence>(
+            r#"{"decode":true,"object_render_layouts":["7.1"]}"#
+        )
+        .is_err());
+        assert!(!serde_json::to_string(&AudioSinkEvidence::default())
+            .expect("evidence")
+            .contains("object_render_layouts"));
+        let caps = |codec: &str, ceiling: u8| -> super::super::DeviceCaps {
+            serde_json::from_value(serde_json::json!({
+                "v": 2, "audio": ["aac"], "audio_sink_version": 2,
+                "audio_sinks": [{"codec": codec, "max_channels": 16, "sample_rates_hz": [48000],
+                    "evidence": {"decode": true, "decode_max_channels": ceiling,
+                        "object_render_layouts": ["7.1.4"]}}]
+            }))
+            .expect("caps")
+        };
+        assert!(caps(OBJECT_RENDER_CODEC, 16).validate_audio_sinks().is_ok());
+        assert!(caps(OBJECT_RENDER_CODEC, 8).validate_audio_sinks().is_err());
+        assert!(caps("flac", 16).validate_audio_sinks().is_err());
+    }
+
+    /// A player whose FLAC and ALAC sinks declare a receipt for every layout
+    /// the lossless rank writes.
+    fn tested_lossless(mut profile: DeviceProfile) -> DeviceProfile {
+        let all = LosslessLayouts::from_names(LosslessLayouts::NAMES).expect("all layouts");
+        for sink in profile.audio_sink_claims.values_mut() {
+            if let (Some(evidence), "flac" | "alac") = (&mut sink.evidence, sink.codec.as_str()) {
+                evidence.lossless_encode_layouts = all;
+            }
+        }
+        profile
+    }
+
     fn versioned(sinks: &[(&str, u8)]) -> DeviceProfile {
         let mut profile = claimed(sinks);
         for sink in profile.audio_sink_claims.values_mut() {
@@ -2062,6 +2532,7 @@ mod tests {
     #[test]
     fn measured_joc_precedes_a_plain_companion_and_lossless_bed_on_object_renderers() {
         let (mut file, tv) = atmos_program();
+        let tv = tested_lossless(tv);
         let selected = &file.audio_streams[0];
         let resolve = |route| {
             resolve_program_audio(
@@ -2105,7 +2576,7 @@ mod tests {
             )
         };
         assert_eq!(rank(&tv).source_index, Some(2));
-        let plain = versioned(&[("ac3", 6), ("eac3", 6), ("flac", 8)]);
+        let plain = tested_lossless(versioned(&[("ac3", 6), ("eac3", 6), ("flac", 8)]));
         assert_eq!(rank(&plain), lossless);
         assert_eq!(encoded_copy_index(&file, 0, &plain, 0), Some(1));
         assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(2));
@@ -2172,6 +2643,273 @@ mod tests {
         assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(1));
     }
 
+    /// Parity (AC-1) of the whole program decision. Every route takes its
+    /// claim from one capability document, as a session create does. A row
+    /// names what each delivery sends: the source track it copies, or the
+    /// codec it encodes. A route may differ from its neighbours only where the
+    /// carrier table gives its packager a different cell. A direct play has no
+    /// column: it serves the file, so every row must copy its own track there.
+    ///
+    /// The split column is one rendition per soundtrack, so it never names a
+    /// sibling. The split route decides only whether that rendition copies,
+    /// or a prepared TrueHD rendition does (`admits_split_truehd`);
+    /// one that does not is encoded on the lattice, as the media owner does.
+    /// The owner keeps the muxed copy when that would replace a copy.
+    #[test]
+    fn every_route_makes_the_same_program_decision_its_packager_can_carry() {
+        let caps: super::super::DeviceCaps = {
+            let sink = |codec: &str, channels: u8| {
+                serde_json::json!({"codec": codec, "max_channels": channels,
+                    "sample_rates_hz": [48000], "passthrough": false,
+                    "evidence": {"decode": true, "objects": codec == "eac3"}})
+            };
+            serde_json::from_value(serde_json::json!({
+                "v": 2, "audio": ["aac", "ac3", "eac3", "mp3", "flac", "truehd", "dts"],
+                "audio_sink_version": 2,
+                "audio_sinks": [sink("aac", 6), sink("ac3", 6), sink("eac3", 6), sink("mp3", 2),
+                    sink("flac", 8), sink("truehd", 8), sink("dts", 8)],
+                "hls_audio_sample_entries": ["mlpa", "mp4a.A9"],
+            }))
+            .expect("capability document")
+        };
+        // A client without a TrueHD or DTS decoder.
+        let mut lossy = caps.clone();
+        lossy.audio.retain(|c| c != "truehd" && c != "dts");
+        lossy
+            .audio_sinks
+            .retain(|s| s.codec != "truehd" && s.codec != "dts");
+        // A receiver that takes the TrueHD and DTS-HD bitstreams.
+        let mut receiver = caps.clone();
+        receiver.hls_truehd_sample_entry = Some("mlpa".into());
+        for sink in &mut receiver.audio_sinks {
+            if sink.codec == "truehd" || sink.codec == "dts" {
+                sink.passthrough = true;
+                let evidence = sink.evidence.as_mut().expect("versioned evidence");
+                evidence.passthrough = true;
+            }
+        }
+        // A client that decodes ALAC.
+        let mut alac = caps.clone();
+        alac.audio.push("alac".into());
+        let mut sink = alac.audio_sinks[0].clone();
+        sink.codec = "alac".into();
+        alac.audio_sinks.push(sink);
+
+        let track = |index, codec: &str, channels| AudioStream {
+            index,
+            ..source(codec, channels)
+        };
+        let alone = |codec: &str, channels| vec![track(0, codec, channels)];
+        let profiled = |codec: &str, channels, profile: &str| {
+            vec![AudioStream {
+                profile: Some(profile.to_owned()),
+                ..track(0, codec, channels)
+            }]
+        };
+        let atmos = profiled("truehd", 8, "Dolby TrueHD + Dolby Atmos");
+        let joc = profiled("eac3", 6, "Dolby Digital Plus + Dolby Atmos");
+        assert!(atmos[0].object_audio().is_some() && joc[0].object_audio().is_some());
+        let paired = |codec: &str| vec![track(0, codec, 8), track(1, "eac3", 6)];
+        let same_program = [AudioEquivalence {
+            a: 0,
+            b: 1,
+            lag_us: 2_000,
+        }];
+
+        // Columns: progressive, muxed HLS, rolling HLS, split HLS, encoded VOD.
+        const OWN: &str = "copy 0";
+        const SIBLING: &str = "copy 1";
+        const ENCODE: &str = "encode eac3";
+        const LATTICE: &str = "encode aac";
+        let rows = [
+            ("AAC", &caps, alone("aac", 6), [OWN; 5]),
+            ("AC-3", &caps, alone("ac3", 6), [OWN; 5]),
+            ("E-AC-3", &caps, alone("eac3", 6), [OWN; 5]),
+            (
+                "MP3",
+                &caps,
+                alone("mp3", 2),
+                [OWN, OWN, OWN, LATTICE, LATTICE],
+            ),
+            (
+                "FLAC",
+                &caps,
+                alone("flac", 6),
+                [OWN, OWN, ENCODE, LATTICE, LATTICE],
+            ),
+            (
+                "TrueHD the client decodes",
+                &caps,
+                alone("truehd", 8),
+                [ENCODE, OWN, ENCODE, LATTICE, LATTICE],
+            ),
+            (
+                "DTS the client decodes",
+                &caps,
+                alone("dts", 6),
+                [ENCODE, OWN, ENCODE, LATTICE, LATTICE],
+            ),
+            (
+                "TrueHD it decodes, with a sibling",
+                &caps,
+                paired("truehd"),
+                [SIBLING, OWN, SIBLING, LATTICE, SIBLING],
+            ),
+            (
+                "TrueHD it cannot take, with a sibling",
+                &lossy,
+                paired("truehd"),
+                [SIBLING, SIBLING, SIBLING, LATTICE, SIBLING],
+            ),
+            (
+                "DTS it cannot take, with a sibling",
+                &lossy,
+                paired("dts"),
+                [SIBLING, SIBLING, SIBLING, LATTICE, SIBLING],
+            ),
+            (
+                "TrueHD it cannot take, alone",
+                &lossy,
+                alone("truehd", 8),
+                [ENCODE, ENCODE, ENCODE, LATTICE, LATTICE],
+            ),
+            (
+                "ALAC the client decodes",
+                &alac,
+                alone("alac", 6),
+                [OWN, OWN, ENCODE, LATTICE, LATTICE],
+            ),
+            ("E-AC-3 Atmos", &caps, joc, [OWN; 5]),
+            (
+                "TrueHD Atmos 7.1 its decoder takes",
+                &caps,
+                atmos.clone(),
+                [ENCODE, OWN, ENCODE, LATTICE, LATTICE],
+            ),
+            (
+                "TrueHD Atmos 7.1 its receiver takes",
+                &receiver,
+                atmos,
+                [ENCODE, OWN, ENCODE, OWN, LATTICE],
+            ),
+            (
+                "DTS-HD MA 7.1 its receiver takes",
+                &receiver,
+                profiled("dts", 8, "DTS-HD MA"),
+                [ENCODE, OWN, ENCODE, LATTICE, LATTICE],
+            ),
+            (
+                "TrueHD its receiver takes, with a sibling",
+                &receiver,
+                paired("truehd"),
+                [SIBLING, OWN, SIBLING, OWN, SIBLING],
+            ),
+        ];
+        for (name, caps, streams, expected) in rows {
+            let selected = &streams[0];
+            let direct = direct_play_audio(Some(selected));
+            assert!(
+                matches!(&direct.action, AudioAction::Copy { codec, channels }
+                    if *codec == selected.codec && Some(i64::from(*channels)) == selected.channels),
+                "{name} on direct play: {direct:?}"
+            );
+            let equivalence = if streams.len() > 1 {
+                &same_program[..]
+            } else {
+                &[]
+            };
+            let claim = AudioClaim::for_muxed_copy(caps, Some(selected), 0)
+                .expect("valid claim")
+                .expect("a versioned claim");
+            let resolve = |route, offset| {
+                resolve_program_audio(
+                    &streams,
+                    equivalence,
+                    Some(selected),
+                    &claim.profile(),
+                    route,
+                    offset,
+                )
+            };
+            let routes = [
+                AudioRoute::Progressive,
+                claim.muxed_copy_route(),
+                AudioRoute::RollingHls,
+                AudioRoute::SplitAudio,
+                AudioRoute::EncodedVod,
+            ];
+            let mut encoded = None;
+            for (column, route) in routes.into_iter().enumerate() {
+                let mut delivery = resolve(route, 0);
+                if route == AudioRoute::SplitAudio && claim.admits_split_truehd(selected, 0) {
+                    assert!(
+                        !claim.admits_split_truehd(selected, 40),
+                        "{name}: an offset encodes"
+                    );
+                    delivery = direct.clone();
+                } else if route == AudioRoute::SplitAudio && delivery.transcodes() {
+                    delivery =
+                        resolve_audio(Some(selected), &claim.profile(), AudioRoute::EncodedVod, 0);
+                }
+                assert!(delivery.valid_snapshot(), "{name} on {route:?}");
+                let sent = match &delivery.action {
+                    AudioAction::Copy { codec, channels } => {
+                        let index = delivery.delivered_index(Some(0)).expect("a copied track");
+                        let copied = streams.iter().find(|s| s.index == index).expect("a track");
+                        assert_eq!(
+                            (codec, i64::from(*channels)),
+                            (&copied.codec, copied.channels.expect("channels")),
+                            "{name} on {route:?}"
+                        );
+                        format!("copy {index}")
+                    }
+                    AudioAction::Encode { codec, .. } => format!("encode {codec}"),
+                    AudioAction::None => "nothing".to_owned(),
+                };
+                if route == AudioRoute::EncodedVod {
+                    // The encoded picture's own soundtrack is always the
+                    // lattice. Its independent child carries the copy.
+                    assert_eq!(sent, LATTICE, "{name}");
+                    let file = crate::domain::MediaFile {
+                        audio_streams: streams.clone(),
+                        audio_equivalence: equivalence.to_vec(),
+                        ..atmos_program().0
+                    };
+                    let child = encoded_copy_index(&file, 0, &claim.profile(), 0)
+                        .map_or(LATTICE.to_owned(), |index| format!("copy {index}"));
+                    assert_eq!(child, expected[column], "{name} beside an encoded picture");
+                } else {
+                    assert_eq!(sent, expected[column], "{name} on {route:?}: {delivery:?}");
+                    // A route that encodes what the client could take says
+                    // that its own packager is what refuses the copy.
+                    let takes = caps.audio.contains(&selected.codec);
+                    if route != AudioRoute::SplitAudio && takes && delivery.transcodes() {
+                        let refusal = super::super::carrier::refusal_reason(
+                            route.packager(),
+                            &selected.codec,
+                        )
+                        .expect("only a refused carrier may differ");
+                        assert!(
+                            delivery.reason.starts_with(&refusal),
+                            "{name} on {route:?}: {delivery:?}"
+                        );
+                    }
+                    // Where the other routes encode, they encode one recipe.
+                    if delivery.transcodes() && route != AudioRoute::SplitAudio {
+                        assert!(
+                            encoded
+                                .get_or_insert_with(|| delivery.clone())
+                                .same_bytes(&delivery),
+                            "{name} on {route:?}: {delivery:?} vs {encoded:?}"
+                        );
+                    }
+                }
+                // A sync offset is applied by encoding, on every route.
+                assert!(resolve(route, 40).transcodes(), "{name} on {route:?}");
+            }
+        }
+    }
+
     /// Even without profile facts a measured sibling can avoid a lossy
     /// encode. Only a recorded equivalence for exactly that pair proves it.
     #[test]
@@ -2206,6 +2944,16 @@ mod tests {
                 .reason
                 .starts_with("its measured same-program track is copied"));
         }
+        // The largest lag in the library is still a copy. The same lag the
+        // other way round is early sound, and is not.
+        let lagged = |lag_us| [AudioEquivalence { a: 0, b: 1, lag_us }];
+        let copied = |equivalence: &[AudioEquivalence]| {
+            let route = AudioRoute::RollingHls;
+            resolve_program_audio(&streams, equivalence, Some(&streams[0]), &tv, route, 0)
+                .source_index
+        };
+        assert_eq!(copied(&lagged(38_125)), Some(1));
+        assert_eq!(copied(&lagged(-38_125)), None);
         // No record, a record for another pair, a sibling marked as
         // commentary, or a route that seals the selected index: unchanged.
         let mut commentary = streams.clone();
@@ -2422,7 +3170,7 @@ mod tests {
 
     #[test]
     fn lossless_requires_exact_writer_and_receipt_including_layout_and_rate() {
-        let device = versioned(&[("aac", 2), ("flac", 8), ("alac", 8)]);
+        let device = tested_lossless(versioned(&[("aac", 2), ("flac", 8), ("alac", 8)]));
         let resolve = |input: &AudioStream| {
             lossless_at_layout(
                 input,
@@ -2452,6 +3200,8 @@ mod tests {
                 "5.1(side)",
                 "-bits_per_raw_sample:a",
                 "24",
+                "-frame_size:a",
+                "4096",
                 "-ar",
                 "48000"
             ]
@@ -2493,19 +3243,74 @@ mod tests {
         .is_some());
     }
 
+    /// The encoded-lossless receipt is the only gate on rank 3: a packager
+    /// that has no copy cell for FLAC still carries the server's own FLAC
+    /// encode once that encode is qualified, and qualifying the encode admits
+    /// no FLAC source copy.
+    #[test]
+    fn a_qualified_lossless_encode_does_not_need_or_grant_a_copy_cell() {
+        assert_eq!(
+            carriage(Packager::SplitAudioRendition, "flac"),
+            Carriage::Refused
+        );
+        let apple = tested_lossless(versioned(&[("aac", 8), ("eac3", 8), ("flac", 8)]));
+        let mut truehd = source("truehd", 8);
+        truehd.channel_layout = Some("7.1".into());
+        let split_flac = |packager, codec: &str, layout: &str, rate| {
+            (packager, codec, layout, rate) == (Packager::SplitAudioRendition, "flac", "7.1", 48000)
+        };
+        let delivery = lossless_at_layout(&truehd, &apple, AudioRoute::SplitAudio, 8, split_flac)
+            .expect("FLAC 7.1");
+        assert_eq!(delivery.codec(), Some("flac"));
+        assert!(delivery.valid_snapshot());
+        assert!(
+            delivery.reason.contains("8 channels"),
+            "{}",
+            delivery.reason
+        );
+        // Unqualified elsewhere: the rolling pipe keeps the lossy ladder.
+        assert!(
+            lossless_at_layout(&truehd, &apple, AudioRoute::RollingHls, 8, split_flac).is_none()
+        );
+        // A FLAC source on the split rendition is still not copied.
+        let mut flac = source("flac", 8);
+        flac.channel_layout = Some("7.1".into());
+        assert_ne!(
+            resolve_audio(Some(&flac), &apple, AudioRoute::SplitAudio, 0).action,
+            AudioAction::Copy {
+                codec: "flac".into(),
+                channels: 8
+            }
+        );
+        // An Atmos source delivers its lossless bed and says so.
+        truehd.profile = Some("Dolby TrueHD + Dolby Atmos".into());
+        assert_eq!(truehd.object_audio(), Some(ObjectAudio::TruehdAtmos));
+        let bed = lossless_at_layout(&truehd, &apple, AudioRoute::SplitAudio, 8, split_flac)
+            .expect("FLAC bed");
+        assert!(
+            bed.reason.contains("objects are not carried"),
+            "{}",
+            bed.reason
+        );
+        assert!(bed.valid_snapshot());
+    }
+
     /// Ranked fallback, rank 3: a lossless source the route cannot copy keeps
     /// every sample as FLAC or ALAC at its own layout, only for a versioned
     /// claim that decodes it there, and only where the packager carries it.
     #[test]
     fn a_lossless_source_stays_lossless_at_its_layout_where_the_claim_and_carrier_allow() {
         // Rank 3 as it will run once a packager is qualified for the encoded
-        // stream: every carrying packager stands in as qualified here.
+        // stream: every packager that copies the codec stands in as qualified
+        // to carry its encode here.
         let lossless = |input: &AudioStream, profile: &DeviceProfile, route: AudioRoute| {
             let channels = super::channels(input);
-            lossless_at_layout(input, profile, route, channels, |_, _, _, _| true)
+            let copies =
+                |packager, codec: &str, _: &str, _| carriage(packager, codec) == Carriage::Carried;
+            lossless_at_layout(input, profile, route, channels, copies)
                 .unwrap_or_else(|| resolve_audio(Some(input), profile, route, 0))
         };
-        let apple = versioned(&[("aac", 8), ("eac3", 8), ("alac", 8)]);
+        let apple = tested_lossless(versioned(&[("aac", 8), ("eac3", 8), ("alac", 8)]));
         let mut truehd = source("truehd", 8);
         truehd.channel_layout = Some("7.1".into());
         assert_ne!(
@@ -2546,7 +3351,7 @@ mod tests {
         );
 
         // FLAC is preferred when both are claimed.
-        let both = versioned(&[("aac", 8), ("flac", 8), ("alac", 8)]);
+        let both = tested_lossless(versioned(&[("aac", 8), ("flac", 8), ("alac", 8)]));
         assert_eq!(
             lossless(&truehd, &both, AudioRoute::Progressive).codec(),
             Some("flac")
@@ -2555,7 +3360,7 @@ mod tests {
         let rolling = lossless(&back, &apple, AudioRoute::RollingHls);
         assert_eq!(rolling.codec(), Some("eac3"));
         // Too few channels on the sink: not this rank.
-        let stereo = versioned(&[("aac", 6), ("eac3", 6), ("alac", 2)]);
+        let stereo = tested_lossless(versioned(&[("aac", 6), ("eac3", 6), ("alac", 2)]));
         assert_ne!(
             lossless(&back, &stereo, AudioRoute::Progressive).codec(),
             Some("alac")
@@ -2603,12 +3408,123 @@ mod tests {
             *bitrate_kbps = 640;
         }
         assert!(!tampered.valid_snapshot());
-        // Production qualifies no packager yet, so today's answer stands.
-        assert!(crate::playback::carrier::LOSSLESS_ENCODE_CELLS.is_empty());
+        // Production qualifies FLAC beds on the muxed remux only: a client
+        // claiming ALAC alone keeps the lossy answer, one claiming FLAC gets
+        // the lossless bed, and the rolling pipe carries neither.
+        assert!(crate::playback::carrier::LOSSLESS_ENCODE_CELLS
+            .iter()
+            .all(|(packager, codec, ..)| *packager == Packager::MuxedRemux && *codec == "flac"));
         assert_eq!(
             resolve_audio(Some(&truehd), &apple, AudioRoute::Progressive, 0).codec(),
             Some("eac3")
         );
+        let apple_flac = tested_lossless(versioned(&[
+            ("aac", 8),
+            ("eac3", 8),
+            ("alac", 8),
+            ("flac", 8),
+        ]));
+        let bed = resolve_audio(Some(&truehd), &apple_flac, AudioRoute::Progressive, 0);
+        assert_eq!(bed.codec(), Some("flac"));
+        assert!(matches!(
+            bed.action,
+            AudioAction::Encode {
+                channels: 8,
+                sample_rate: 48_000,
+                ..
+            }
+        ));
+        assert_eq!(
+            resolve_audio(Some(&truehd), &apple_flac, AudioRoute::RollingHls, 0).codec(),
+            Some("eac3")
+        );
+    }
+
+    /// The web player's HLS claim in Safari on macOS (`browserAudioSinks`): an
+    /// 8-channel output gets the TrueHD bed as FLAC on the muxed copy. Without
+    /// the declared layouts, or on a stereo output, it keeps the lossy ladder.
+    #[test]
+    fn safari_takes_a_truehd_bed_as_flac_on_the_muxed_copy() {
+        let claim = |channels: u8, declared: bool| {
+            let sink = |codec: &str| {
+                let mut evidence = serde_json::json!({"decode": true, "offload": false,
+                    "passthrough": false, "objects": false});
+                if codec == "flac" && declared {
+                    evidence["lossless_encode_layouts"] = serde_json::json!(["5.1(side)", "7.1"]);
+                }
+                serde_json::json!({"codec": codec, "max_channels": channels,
+                    "passthrough": false, "sample_rates_hz": [44100, 48000], "evidence": evidence})
+            };
+            let caps: DeviceCaps = serde_json::from_value(serde_json::json!({
+                "v": 2, "audio": ["aac", "flac", "eac3"], "audio_sink_version": 2,
+                "audio_sinks": [sink("aac"), sink("flac"), sink("eac3")],
+            }))
+            .expect("capability document");
+            AudioClaim::from_caps(&caps)
+                .expect("valid caps")
+                .expect("a claim")
+        };
+        let mut truehd = source("truehd", 8);
+        truehd.channel_layout = Some("7.1".into());
+        truehd.sample_rate = Some(48_000);
+        let codec = |claim: &AudioClaim| {
+            resolve_audio(Some(&truehd), &claim.profile(), claim.muxed_copy_route(), 0)
+                .codec()
+                .map(str::to_owned)
+        };
+        assert_eq!(codec(&claim(8, true)).as_deref(), Some("flac"));
+        assert_eq!(codec(&claim(8, false)).as_deref(), Some("eac3"));
+        assert_ne!(codec(&claim(2, true)).as_deref(), Some("flac"));
+    }
+
+    /// Safari on macOS claims a 12-channel PCM sink for the object render
+    /// alone (`browserHeightSinks`): an Atmos TrueHD gets the render, and a
+    /// PCM or bed-only source keeps the FLAC it had.
+    #[test]
+    fn safari_takes_an_atmos_truehd_as_the_height_render() {
+        let caps: DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v": 2, "audio": ["aac", "flac", "eac3"], "audio_sink_version": 2,
+            "audio_sinks": [
+                {"codec": "flac", "max_channels": 8, "passthrough": false,
+                 "sample_rates_hz": [44100, 48000],
+                 "evidence": {"decode": true, "offload": false, "passthrough": false,
+                    "objects": false, "lossless_encode_layouts": ["5.1(side)", "7.1"]}},
+                {"codec": "pcm_s24le", "max_channels": 12, "passthrough": false,
+                 "sample_rates_hz": [48000],
+                 "evidence": {"decode": true, "offload": false, "passthrough": false,
+                    "objects": false, "decode_max_channels": 12,
+                    "object_render_layouts": ["7.1.4"]}},
+            ],
+        }))
+        .expect("capability document");
+        let claim = AudioClaim::from_caps(&caps)
+            .expect("valid caps")
+            .expect("a claim");
+        let resolve = |codec: &str, profile: Option<&str>, stored: bool| {
+            let mut stream = source(codec, 8);
+            stream.channel_layout = Some("7.1".into());
+            stream.sample_rate = Some(48_000);
+            stream.profile = profile.map(str::to_owned);
+            let device = if stored {
+                claim.profile_without_object_render()
+            } else {
+                claim.profile()
+            };
+            resolve_audio(Some(&stream), &device, claim.muxed_copy_route(), 0)
+        };
+        let atmos = Some("Dolby TrueHD + Dolby Atmos");
+        assert!(resolve("truehd", atmos, false).is_object_render());
+        for delivery in [
+            resolve("truehd", atmos, true),
+            resolve("truehd", Some("Dolby TrueHD"), false),
+            resolve("pcm_s24le", None, false),
+        ] {
+            assert_eq!(
+                delivery.presentation_identity(),
+                Some(("flac", 8)),
+                "{delivery:?}"
+            );
+        }
     }
 
     /// A reworded reason must not orphan a prepared intent or a retained
@@ -2764,13 +3680,14 @@ mod tests {
     /// The fallback ranks encode to what the client's decoder takes, not to
     /// what its output reproduces: a decoder on a stereo output is sent the
     /// source's surround layout and folds it itself. The muxed, split and
-    /// rolling packagers agree when the source needs the same fallback.
+    /// rolling packagers agree when the source needs the same fallback; the
+    /// muxed remux alone is qualified for a FLAC bed and keeps it.
     /// A claim that states no decode ceiling, and a
     /// receiver that only passes the bitstream through, keep their answers.
     #[test]
     fn a_decoder_is_encoded_for_at_its_decode_ceiling_not_its_output_channels() {
         let codecs = ["aac", "ac3", "eac3", "flac", "truehd", "dts"];
-        let laptop = stereo_output_decoder(&codecs, Some(8));
+        let laptop = tested_lossless(stereo_output_decoder(&codecs, Some(8)));
         let mut dts_ma = source("dts", 8);
         dts_ma.profile = Some("DTS-HD MA".into());
         let mut truehd = source("truehd", 8);
@@ -2783,7 +3700,16 @@ mod tests {
         ];
         for input in [&dts_ma, &truehd] {
             let split = resolve_audio(Some(input), &laptop, AudioRoute::SplitAudio, 0);
-            for route in routes {
+            // The muxed remux is qualified for a FLAC bed, so it keeps the
+            // source's eight channels for the decoder to fold.
+            assert_eq!(
+                resolve_audio(Some(input), &laptop, AudioRoute::Progressive, 0)
+                    .presentation_identity(),
+                Some(("flac", 8)),
+                "{}",
+                input.codec
+            );
+            for route in [AudioRoute::SplitAudio, AudioRoute::RollingHls] {
                 let delivery = resolve_audio(Some(input), &laptop, route, 0);
                 assert_eq!(
                     delivery.action,

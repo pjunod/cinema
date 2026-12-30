@@ -406,3 +406,286 @@ async fn the_picture_row_reads_the_verdict_play_reaches_for_a_4k_profile_7_on_a_
     assert_eq!(row["picture"]["now"], now, "{row}");
     assert_ne!(row["picture"]["state"], "enhanced", "{row}");
 }
+
+/// The Picture row promises Full FEL only when this device's Play on this node
+/// would attempt it: from the stored probe document, through the route.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_picture_row_promises_full_fel_only_when_play_would_attempt_it() {
+    use plurx_core::domain::{AudioStream, DolbyVisionFacts, ItemKind, NewItem, ProbeResult};
+    use plurx_core::store::keys;
+    use plurx_core::transcode::dv_fel_qualification as q;
+    use plurx_core::transcode::{EncoderCaps, Pipeline, VaapiHdrPolicy};
+
+    let (app, mut state, _fixture) = test_app_with_fixture_store();
+    let work = crate::test_tempdir().expect("work");
+    let _admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let store = Arc::clone(&state.store);
+    store
+        .put_setting(keys::DV_FEL_REENCODE, "1")
+        .await
+        .expect("FEL re-encode on");
+    let node = |name: &str, caps: EncoderCaps| {
+        Arc::new(
+            crate::transcode::TranscodeManager::new(
+                Arc::clone(&store),
+                work.path().join(name),
+                caps,
+                Pipeline::Cpu,
+            )
+            .with_hdr10_passthrough_vaapi(true),
+        )
+    };
+    state.replace_transcode_for_test(node(
+        "fel-hardware",
+        EncoderCaps {
+            vaapi: true,
+            vaapi_hdr_policy: Some(VaapiHdrPolicy::MesaRadeonsiVbaq),
+            vaapi_driver: Some("Mesa Gallium driver for AMD fixture (radeonsi)".into()),
+            ..Default::default()
+        },
+    ));
+    let hardware = router(state.clone());
+    let movie = store
+        .insert_item(&NewItem {
+            library_id: seed.lib,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Dune".into(),
+            year: Some(2021),
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("movie");
+    let path = work.path().join("Dune FEL.mkv");
+    std::fs::write(&path, b"\x1a\x45\xdf\xa3 profile 7 placeholder").expect("write");
+    let metadata = std::fs::metadata(&path).expect("metadata");
+    let (size, mtime) = (
+        metadata.len() as i64,
+        metadata
+            .modified()
+            .expect("mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_secs() as i64,
+    );
+    let probe = json!({"format": {"duration": "9000.0"}, "streams": [
+        {"index": 0, "codec_type": "video", "codec_name": "hevc", "profile": "Main 10",
+         "level": 153, "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le",
+         "field_order": "progressive", "sample_aspect_ratio": "1:1",
+         "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001",
+         "time_base": "1/1000", "start_pts": 0, "color_transfer": "smpte2084",
+         "color_primaries": "bt2020", "color_space": "bt2020nc", "color_range": "tv"},
+        {"index": 1, "codec_type": "audio", "codec_name": "aac", "sample_rate": "48000",
+         "channels": 2, "channel_layout": "stereo"}]});
+    let store_probe = |document: Value| {
+        let store = Arc::clone(&store);
+        let path = path.to_string_lossy().into_owned();
+        async move {
+            store
+                .upsert_file(
+                    movie,
+                    &path,
+                    size,
+                    mtime,
+                    &ProbeResult {
+                        duration_ms: Some(9_000_000),
+                        container: Some("mkv".into()),
+                        video_codec: Some("hevc".into()),
+                        video_profile: Some("Main 10".into()),
+                        width: Some(3840),
+                        height: Some(2160),
+                        bit_depth: Some(10),
+                        hdr: Some("dolby_vision".into()),
+                        hdr_format: Some("Dolby Vision · Profile 7 (HDR10-compatible)".into()),
+                        dolby_vision: DolbyVisionFacts {
+                            profile: Some(7),
+                            level: Some(6),
+                            bl_compat_id: Some(1),
+                            el_present: Some(true),
+                            rpu_present: Some(true),
+                            in_band_only: false,
+                        },
+                        bitrate: Some(60_000_000),
+                        audio_streams: vec![AudioStream {
+                            index: 1,
+                            codec: "aac".into(),
+                            channels: Some(2),
+                            sample_rate: Some(48_000),
+                            language: Some("eng".into()),
+                            default: true,
+                            ..Default::default()
+                        }],
+                        raw_json: Some(document.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("Profile 7 source")
+        }
+    };
+    let file = store_probe(probe.clone()).await;
+    let device = |present: Value| {
+        json!({"caps": {"v": 2,
+            "client": {"kind": "android", "build": "109"},
+            "video": [{"codec": "hevc", "profiles": ["main10"], "max_height": 2160,
+                       "present": present, "dv_profiles": [5, 8]}],
+            "audio": ["aac"],
+            "audio_sinks": [{"codec": "aac", "max_channels": 2, "sample_rates_hz": [48000]}],
+            "containers": ["mp4"], "transports": ["hls"],
+            "hls_hevc_sample_entries": ["hvc1"],
+            "display": {"hdr": true, "dolby_vision": true}}})
+    };
+    let tv = login(&app, "4K TV").await;
+    let row = |app: &Router, body: Value| {
+        let (app, tv) = (app.clone(), tv.clone());
+        async move {
+            let (status, answer) = call(
+                &app,
+                post(&format!("/api/v1/files/{file}/picture"), Some(&tv), body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["picture"]["now"], "Dolby Vision 8.1", "{answer}");
+            answer["picture"].clone()
+        }
+    };
+    #[track_caller]
+    fn stays(row: &Value, why: &str) {
+        assert_eq!(row["state"], "none", "{row}");
+        assert_eq!(
+            row["next"],
+            format!("Stays on the Dolby Vision 8.1 conversion: {why}"),
+            "{row}"
+        );
+        assert!(row.get("action").is_none(), "{row}");
+    }
+    let hdr = json!(["sdr", "pq"]);
+
+    // Unscanned and unmeasured: the promise stands.
+    let open = row(&hardware, device(hdr.clone())).await;
+    assert_eq!(open["state"], "can_prepare", "{open}");
+
+    // The same title on a display that lists Dolby Vision without HDR10.
+    stays(
+        &row(&hardware, device(json!(["sdr"]))).await,
+        "this device does not report support for the rebuilt picture",
+    );
+
+    // A stored verdict for the recipe one device's play asks for. Its decoder
+    // rate limit is under the native recipe's peak, and a measured refusal
+    // says nothing about a higher rate, so it does not cover the native one.
+    let mut capped = device(hdr.clone());
+    capped["caps"]["video"][0]["max_bitrate_bps"] = json!(75_000_000);
+    let planning = store
+        .playback_planning_snapshot(file, &crate::transcode::QUALITY_PLANNING_KEYS)
+        .await
+        .expect("planning")
+        .expect("planned file");
+    let caps: plurx_core::playback::DeviceCaps =
+        serde_json::from_value(capped["caps"].clone()).expect("caps");
+    let request = state
+        .transcode
+        .device_fel_request(&planning, Some(&caps), (false, true, true))
+        .await
+        .expect("this device's recipe");
+    let mut verdict = q::FelVerdict::unmeasurable(request.identity.clone(), size, mtime, 1);
+    verdict.windows = vec![
+        q::WindowScore {
+            start_ms: 0,
+            served_mean: 3.0,
+            served_p99: 4.0,
+            dropped_mean: 1.0,
+            dropped_p99: 2.0,
+            samples: 2,
+        };
+        q::MIN_WINDOWS
+    ];
+    let mut measured = probe.clone();
+    measured[q::VARIANTS_KEY] = json!({request.identity.clone(): q::FelRecipeVerdict {
+        verdict,
+        request,
+        encoder: None,
+    }});
+    assert_eq!(store_probe(measured).await, file);
+    stays(
+        &row(&hardware, capped).await,
+        "the enhancement layer adds less than re-encoding loses",
+    );
+    let uncapped = row(&hardware, device(hdr.clone())).await;
+    assert_eq!(uncapped["state"], "can_prepare", "{uncapped}");
+
+    // The complete-title scan found no full layer. Storing a probe drops the
+    // title's scan, so the record is written onto the stored document the way
+    // the scan's publication writes it.
+    assert_eq!(store_probe(probe.clone()).await, file);
+    let database = state.artwork_dir.with_file_name("plurx.db");
+    for el_kind in [
+        json!({"state": "consistent", "value": "mel"}),
+        json!({"state": "inconsistent"}),
+    ] {
+        let scan = json!({"schema": 1, "complete": true, "decoded_frames": 10,
+            "valid_l1_frames": 10, "missing_l1_frames": 0, "invalid_l1_frames": 0,
+            "max_l1_pq": 2081, "mastering_luminance": {"state": "unknown"},
+            "mastering_primaries": {"state": "unknown"}, "el_kind": el_kind});
+        let written = rusqlite::Connection::open(&database)
+            .expect("writer")
+            .execute(
+                "UPDATE files SET probe_json=json_set(probe_json,'$.plurx_dv_title_v1',json(?1))
+                 WHERE id=?2",
+                rusqlite::params![scan.to_string(), file],
+            )
+            .expect("title scan");
+        assert_eq!(written, 1);
+        stays(
+            &row(&hardware, device(hdr.clone())).await,
+            "the title scan found no full enhancement layer",
+        );
+    }
+
+    // A node that cannot rebuild it, on the title that was promised above.
+    assert_eq!(store_probe(probe.clone()).await, file);
+    state.replace_transcode_for_test(node("fel-software", EncoderCaps::default()));
+    let software = router(state.clone());
+    stays(
+        &row(&software, device(hdr.clone())).await,
+        "this server cannot rebuild the enhancement layer with its current encoder",
+    );
+    // A peer that advertises the work owns such a play only while the media
+    // pool may place it there.
+    let mut peer =
+        crate::media_pool::local_snapshot(&crate::media_pool::MediaPoolDeps::from(&state)).await;
+    peer.node_id = "gpu-peer".into();
+    peer.encoders = vec![serde_json::from_value(
+        json!({"family": "vaapi", "max_target_height": 2160, "decoders": ["hevc"]}),
+    )
+    .expect("encoder offer")];
+    peer.adaptive_fel_stage = true;
+    peer.adaptive_worker_quote = Some(crate::media_pool::AdaptiveWorkerQuote {
+        version: 1,
+        owner_id: uuid::Uuid::new_v4(),
+        serving_generation: 1,
+    });
+    state.media_pool.cache_snapshot_for_test(peer).await;
+    stays(
+        &row(&software, device(hdr.clone())).await,
+        "this server cannot rebuild the enhancement layer with its current encoder",
+    );
+    store
+        .put_setting(keys::CLUSTER_MEDIA_POOL_ENABLED, "1")
+        .await
+        .expect("media pool on");
+    let placed = row(&software, device(hdr)).await;
+    assert_eq!(placed["state"], "can_prepare", "{placed}");
+    let stored = store
+        .get_file_probe_json(file)
+        .await
+        .expect("probe read")
+        .expect("probe document");
+    assert!(
+        !stored.contains(q::REQUESTS_KEY),
+        "the row asked for a measurement: {stored}"
+    );
+}

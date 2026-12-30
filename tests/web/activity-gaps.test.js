@@ -41,7 +41,7 @@ function overview(extra = {}) {
     oldest_queued_ms: {}, nodes: {}, ...extra};
 }
 function load(detail = {}, extra = {}) {
-  const h = loadActivity({api: extra.api, me: extra.me});
+  const h = loadActivity({api: extra.api, me: extra.me, hash: extra.hash});
   h.run(`ACTIVITY_DATA.detail = ${j({deliveries: [], live_tv: [], scans: [], offline: [], trakt: {}, producing: null, ...detail})}`);
   h.run(`ACTIVITY_DATA.overview = ${j(extra.overview || overview())}`);
   h.run("ACTIVITY_CLUSTER.at = Date.now(); var LIBS_CACHE = []");
@@ -75,6 +75,65 @@ test("Show on a cause filters Work by its error code, as a chip that a refresh k
   assert.doesNotMatch(h.run("activityWorkQuery()"), /error_code/);
 });
 
+test("a cause made only of requests lists them in place, from the analysis history", async () => {
+  const cause = {group: "analysis", kind: "fragment_index", code: "copy_publication_retry", count: 2, retry_count: 2, request_only: 2, nodes: [NODE_A], retryable: true, last_ms: Date.now()};
+  const row = (id, code, extra = {}) => ({row_key: `request:${id}`, request_id: id, job_id: "", file_id: "7", item_id: "70", title: `Title ${id}`, component: "fragment_index",
+    target_node_id: NODE_A, attempts: 5, request_error_code: code, job_error_code: "", updated_at_ms: Date.now() - 60000, ...extra});
+  const calls = [];
+  const h = load({}, {hash: "#/activity", overview: overview({causes: [cause]}), api: async (url) => {
+    calls.push(url);
+    // The history's search matches more than the code: a title can contain it.
+    return {rows: [row("a", "copy_publication_retry"), row("b", "copy_publication_retry", {item_id: null}), row("c", "index_source_io", {title: "copy_publication_retry the movie"}),
+      row("d", "copy_publication_retry", {component: "skip_markers", title: "Another kind of work"})], next_cursor: null};
+  }});
+  const item = () => JSON.parse(h.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail).map(a => ({key: a.key, acts: a.acts, det: a.det ? a.det() : null})))"))
+    .find((i) => i.key === "attn:cause:analysis:copy_publication_retry");
+  const closed = item();
+  assert.match(closed.acts, /aria-expanded="false"[^>]*>Show them</);
+  assert.doesNotMatch(closed.acts, /activityShowCause/, "the Work list has no rows for requests");
+  assert.match(closed.acts, /Retry all 2/);
+  assert.match(text(closed.det), /Loading/);
+
+  h.run("activityToggle('attn:cause:analysis:copy_publication_retry')");
+  await new Promise((done) => setTimeout(done, 0));
+  assert.deepEqual(calls, ["/analysis/jobs?filter=counted&limit=100&q=copy_publication_retry"], "the list reads the requests the cause counts");
+  const open = item();
+  assert.match(open.acts, /aria-expanded="true"[^>]*>Hide them</);
+  assert.match(open.det, /<a href="#\/item\/70">Title a<\/a>/);
+  assert.match(text(open.det), /Title b/);
+  assert.doesNotMatch(open.det, /the movie/, "another cause's request is not listed");
+  assert.doesNotMatch(open.det, /Another kind of work/, "nor the same code under another kind of work");
+  assert.match(text(open.det), /2 requests/);
+  assert.match(text(open.det), /fragment index/);
+  assert.match(text(open.det), /never reached a worker/);
+
+  // Work's own cause list opens the same requests under its own key.
+  assert.doesNotMatch(h.run("activityCausesHtml('analysis', ACTIVITY_DATA.overview)"), /Title a/);
+  h.run("activityToggle('cause-requests:analysis:copy_publication_retry')");
+  const lane = h.run("activityCausesHtml('analysis', ACTIVITY_DATA.overview)");
+  assert.match(lane, /aria-expanded="true"[^>]*>Hide</);
+  assert.match(lane, /Title a/);
+  assert.equal(calls.length, 1, "the list both views share was read once");
+
+  // A cause that has job rows still opens them in Work, and lists nothing here.
+  const mixed = load({}, {overview: overview({causes: [{...cause, count: 3}]})});
+  const acts = mixed.run("activityAttentionItems(ACTIVITY_DATA.detail)[0].acts");
+  assert.match(acts, /activityShowCause\(/);
+  assert.doesNotMatch(acts, /aria-expanded/);
+});
+
+test("a changed source is explained for every kind of work, not only analysis", () => {
+  const h = load();
+  const info = JSON.parse(h.run("JSON.stringify(analysisErrorInfo('source_changed'))"));
+  assert.equal(info.title, "Source file changed");
+  assert.doesNotMatch(`${info.title} ${info.detail} ${info.next}`, /analysis|index/i);
+  assert.match(info.detail, /replaced or modified while this work was running/);
+  const causes = [{group: "subtitles", kind: "subtitle_extract", code: "source_changed", count: 1, retry_count: 0, request_only: 0, nodes: [], retryable: false, last_ms: Date.now()}];
+  const item = JSON.parse(load({}, {overview: overview({causes})}).run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail)[0])"));
+  assert.match(item.t, /failed: source file changed$/);
+  assert.match(item.s, /Wait for the file copy or replacement to finish/);
+});
+
 test("Retry all counts what it would retry and is absent at zero", () => {
   const causes = [
     {group: "analysis", kind: "fragment_index_build", code: "source_unavailable", count: 9, retry_count: 4, nodes: [], retryable: true, last_ms: Date.now()},
@@ -88,6 +147,62 @@ test("Retry all counts what it would retry and is absent at zero", () => {
   const attention = h.run("activityAttentionItems(ACTIVITY_DATA.detail).map(a => a.acts).join('')");
   assert.match(attention, /Retry all 4/);
   assert.equal((attention.match(/Retry all/g) || []).length, 1);
+});
+
+test("failures being retried are said so, and a cause made only of them reads as in progress", () => {
+  const cause = (code, count, retry_count, retrying) => ({group: "analysis", kind: "fragment_index_build", code, count, retry_count, retrying, request_only: 0, nodes: [], retryable: retry_count > 0, last_ms: Date.now()});
+  const causes = [cause("source_unavailable", 5, 3, 2), cause("index_source_io", 2, 0, 2), cause("index_process_failed", 1, 0, 0)];
+  const h = load({}, {overview: overview({causes})});
+  const items = JSON.parse(h.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
+  const [mixed, working, stuck] = ["source_unavailable", "index_source_io", "index_process_failed"].map((code) => items.find((i) => i.key === `attn:cause:analysis:${code}`));
+  // Some of a cause being retried: still a failure to attend to, and it says how many are under way.
+  assert.equal(mixed.tone, "bad");
+  assert.match(mixed.t, /^5 analysis jobs failed: /);
+  assert.match(mixed.s, /^2 being retried\. /);
+  assert.match(mixed.acts, /Retry all 3/);
+  // All of a cause being retried: work in progress, not a failure nothing can retry.
+  assert.equal(working.tone, "acc");
+  assert.match(working.t, /^2 analysis jobs being retried: /);
+  assert.match(working.s, /They failed and are being retried now/);
+  assert.doesNotMatch(working.acts, /Retry all/);
+  // No retry under way and none offered: unchanged.
+  assert.equal(stuck.tone, "bad");
+  assert.match(stuck.t, /^1 analysis job failed: /);
+  assert.doesNotMatch(stuck.s, /being retried/);
+  const lane = h.run("activityCausesHtml('analysis', ACTIVITY_DATA.overview)");
+  assert.match(lane, /data-key="cause:index_source_io"><span class="act-dot acc"><\/span><div class="b"><b>[^<]* · 2 jobs · being retried<\/b>/);
+  assert.match(lane, /data-key="cause:source_unavailable"><span class="act-dot (bad|warn|)"><\/span><div class="b"><b>[^<]* · 5 jobs<\/b><span>2 being retried\. /);
+  // An overview that does not send the count (an older server) changes nothing.
+  const old = JSON.parse(load({}, {overview: overview({causes: [{...causes[1], retrying: undefined}]})}).run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail)[0])"));
+  assert.equal(old.tone, "bad");
+  assert.match(old.t, /jobs failed: /);
+  // One in-progress request-only cause reads in the singular.
+  const one = JSON.parse(load({}, {overview: overview({causes: [cause("index_source_io", 1, 0, 1)]})}).run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail)[0])"));
+  assert.match(one.t, /^1 analysis job being retried: /);
+  assert.match(one.s, /It failed and is being retried now/);
+});
+
+test("Needs attention counts the causes past the third and opens their groups in Work", () => {
+  const cause = (group, code, count) => ({group, kind: "x", code, count, retry_count: 0, request_only: 0, nodes: [], retryable: false, last_ms: Date.now()});
+  const causes = [cause("analysis", "a", 9), cause("analysis", "b", 8), cause("analysis", "c", 7), cause("analysis", "d", 6), cause("subtitles", "e", 5), cause("analysis", "f", 4)];
+  const items = (list) => JSON.parse(load({}, {overview: overview({causes: list})}).run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
+  const more = items(causes).find((i) => i.key === "attn:causes-more");
+  assert.equal(more.t, "And 3 more causes");
+  assert.match(more.s, /^15 failed jobs\./);
+  assert.equal((more.acts.match(/<button/g) || []).length, 2, "one button per group");
+  assert.equal(items(causes.slice(0, 4)).find((i) => i.key === "attn:causes-more").t, "And 1 more cause");
+  assert.equal(items(causes.slice(0, 3)).some((i) => i.key === "attn:causes-more"), false);
+  // The button opens that group's failures, where every cause is listed.
+  const h = load({}, {overview: overview({causes}), api: async () => ({jobs: [], total: 0, next_cursor: null})});
+  h.run("activityShowWork('analysis', 'failed')");
+  assert.equal(new URLSearchParams(h.run("activityWorkQuery()")).get("group"), "analysis");
+  assert.equal((h.run("activityCausesHtml('analysis', ACTIVITY_DATA.overview)").match(/class="act-cause"/g) || []).length, 5);
+});
+
+test("a superseded pipeline never tells the operator to retry", () => {
+  const info = JSON.parse(load().run('JSON.stringify(analysisErrorInfo("pipeline_superseded"))'));
+  assert.match(info.next, /^No action is needed/);
+  assert.doesNotMatch(info.next, /^Retry|then retry/i);
 });
 
 test("Retry all keeps asking from the server's cursor while it says there is more, even past a page of skips", async () => {
@@ -108,6 +223,30 @@ test("Retry all keeps asking from the server's cursor while it says there is mor
   assert.ok(h.toasts.some((t) => /Retried 512 failed jobs; 1 already had a retry; 500 skipped/.test(t)), `toasts: ${h.toasts}`);
 });
 
+test("Retry all says a released copy index request is rebuilt at the next play, not that it was retried", async () => {
+  const answers = [{retried: 0, released: 3, existing: 0, skipped: 0, more: true, cursor: "c1"}, {retried: 2, released: 1, existing: 0, skipped: 0, more: false, cursor: null}];
+  const h = load({}, {api: async (url) => url === "/cluster/jobs/retry-cause" ? answers.shift() : {}});
+  await h.run("activityRetryCause('analysis', 'copy_publication_retry')");
+  assert.ok(h.toasts.some((t) => /^Retried 2 failed jobs; released 4 failed copy index requests, rebuilt when the title is next played as a copy\.$/.test(t)), `toasts: ${h.toasts}`);
+
+  const only = [{retried: 0, released: 500, existing: 0, skipped: 0, more: true, cursor: "c1"}, {retried: 0, released: 1, existing: 0, skipped: 0, more: false, cursor: null}];
+  const g = load({}, {api: async (url) => url === "/cluster/jobs/retry-cause" ? only.shift() : {}});
+  await g.run("activityRetryCause('analysis', 'copy_publication_retry')");
+  assert.ok(g.toasts.some((t) => /^Released 501 failed copy index requests, rebuilt/.test(t)), `toasts: ${g.toasts}`);
+  assert.ok(!g.toasts.some((t) => /Retried/.test(t)), "nothing was retried");
+
+  // A request settled as superseded is not said to be retried either.
+  const settled = [{retried: 1, released: 0, superseded: 2, existing: 0, skipped: 0, more: true, cursor: "c1"}, {retried: 0, released: 0, superseded: 1, existing: 0, skipped: 0, more: false, cursor: null}];
+  const s = load({}, {api: async (url) => url === "/cluster/jobs/retry-cause" ? settled.shift() : {}});
+  await s.run("activityRetryCause('analysis', 'index_source_io')");
+  assert.ok(s.toasts.some((t) => /^Retried 1 failed job; settled 3 requests for a retired indexing engine as superseded\.$/.test(t)), `toasts: ${s.toasts}`);
+
+  // One answer carries the server's own note.
+  const one = load({}, {api: async (url) => url === "/cluster/jobs/retry-cause" ? {retried: 0, released: 1, existing: 0, skipped: 0, more: false, cursor: null, note: "Released 1 failed copy index request, rebuilt when the title is next played as a copy."} : {}});
+  await one.run("activityRetryCause('analysis', 'copy_publication_retry')");
+  assert.ok(one.toasts.some((t) => /^Released 1 failed copy index request, rebuilt/.test(t)), `toasts: ${one.toasts}`);
+});
+
 test("a failed job with a retry says Retrying or Fixed by retry, and offers no second Retry", () => {
   const h = load();
   const live = {id: "f1", state: "failed", retry_supported: true, retry: {job_id: "f1-r", state: "running"}};
@@ -119,6 +258,91 @@ test("a failed job with a retry says Retrying or Fixed by retry, and offers no s
   assert.doesNotMatch(h.run(`activityJobActions(${j(fixed)}, true)`), />Retry</);
   assert.match(h.run(`activityJobActions(${j(live)}, true)`), /Open the retry/);
   assert.match(h.run(`activityJobActions(${j(plain)}, false)`), />Retry</);
+});
+
+test("a file verdict is shown as settled, in plain tone, and offers no Retry", () => {
+  const h = load();
+  const verdict = {id: "v1", kind: "fragment_index_build", group: "analysis", state: "failed", error_code: "unsupported", settled: true, retry_supported: false, failed_attempts: 1, retry: null};
+  const failure = {...verdict, id: "v2", error_code: "source_unavailable", settled: false, retry_supported: true};
+  assert.match(h.run(`activityJobState(${j(verdict)})`), /Settled/);
+  assert.doesNotMatch(h.run(`activityJobState(${j(verdict)})`), /Failed|class="[^"]*bad/);
+  assert.doesNotMatch(h.run(`activityJobProgressHtml(${j(verdict)})`), /class="d bad"/);
+  assert.doesNotMatch(h.run(`activityJobActions(${j(verdict)}, true)`), />Retry</);
+  // So is a video that ends before its own declared duration on a clean exit.
+  const short = {...verdict, id: "v3", error_code: "source_video_short"};
+  assert.match(h.run(`activityJobState(${j(short)})`), /Settled/);
+  assert.match(h.run(`activityJobProgressHtml(${j(short)})`), /Selected video ended early/);
+  assert.doesNotMatch(h.run(`activityJobProgressHtml(${j(short)})`), /class="d bad"/);
+  assert.doesNotMatch(h.run(`activityJobActions(${j(short)}, true)`), />Retry</);
+  // And a video whose content does not parse: only another file helps.
+  const damaged = {...verdict, id: "v4", error_code: "source_video_damaged"};
+  assert.match(h.run(`activityJobState(${j(damaged)})`), /Settled/);
+  assert.match(h.run(`activityJobProgressHtml(${j(damaged)})`), /video is damaged/);
+  assert.doesNotMatch(h.run(`activityJobActions(${j(damaged)}, true)`), />Retry</);
+  assert.match(h.run(`activityJobState(${j(failure)})`), /Failed/);
+  assert.match(h.run(`activityJobProgressHtml(${j(failure)})`), /class="d bad"/);
+  assert.match(h.run(`activityJobActions(${j(failure)}, false)`), />Retry</);
+});
+
+test("jobs that wait for one server are one Needs attention line per server", () => {
+  const bound = (id, node) => ({id, kind: "artifact_hydrate", group: "prep", state: "queued", blocked: true, node_bound: true, target_node_id: node, refused_by: node, waits_for_node: node,
+    reason: "It can only run on that server, so it waits for it: source is in maintenance and is not taking new work.", created_at_ms: 1});
+  const pinned = {id: "p1", kind: "library_scan", group: "library", state: "queued", blocked: true, node_bound: false, target_node_id: NODE_B, refused_by: NODE_B, suggested_node: NODE_A,
+    reason: "It is set to run on a node that is not taking work: source is in maintenance and is not taking new work. Run it on another node.", created_at_ms: 1};
+  // Bound to the same server, but blocked for another reason: the server did
+  // not count it, so it keeps its own line.
+  const refused = {id: "r1", kind: "artifact_verify", group: "prep", state: "queued", blocked: true, node_bound: true, target_node_id: NODE_B, refused_by: NODE_B,
+    reason: "source turned it down twice (source_unreadable); it waits for another node to take it.", created_at_ms: 1};
+  const blocked = [bound("h1", NODE_B), bound("h2", NODE_B), bound("h3", NODE_B), pinned, refused];
+  const waiting_on_nodes = [{node_id: NODE_B, count: 3, bound: 3, unreachable: 0, more: false, reason: "source is in maintenance and is not taking new work."}];
+  const cluster = {clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "nas", [NODE_B]: "source"}};
+  const attention = (o) => JSON.parse(load(cluster, {overview: overview(o)}).run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
+  const h = load(cluster, {overview: overview({blocked, blocked_total: 5, waiting_on_nodes}), api: async () => ({jobs: [], total: 0, next_cursor: null})});
+  const items = JSON.parse(h.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
+  assert.deepEqual(items.map((i) => i.key), [`attn:waits:${NODE_B}`, "attn:blocked:p1", "attn:blocked:r1"],
+    "the three counted jobs are one line; every other blocked job keeps its own");
+  const waits = items[0];
+  assert.equal(waits.t, "3 jobs wait for source");
+  assert.equal(waits.s, "source is in maintenance and is not taking new work. They can only run on that server.");
+  assert.doesNotMatch(waits.t + waits.s + waits.acts, /another node|Run on|serve again/);
+  assert.match(items[1].acts, /Run on nas now/, "a job that can move still offers the move");
+  // One job, and a sample the server cut short.
+  const one = (extra) => attention({blocked: [bound("h1", NODE_B)], waiting_on_nodes: [{...waiting_on_nodes[0], count: 1, bound: 1, ...extra}]})[0];
+  assert.equal(one({}).t, "1 job waits for source");
+  assert.match(one({}).s, /It can only run on that server\.$/);
+  assert.equal(one({count: 50, bound: 50, more: true}).t, "50 jobs or more wait for source");
+  // The rows stay reachable: Show them opens that server's queue in Work.
+  h.run(`activityShowNodeQueue(${j(NODE_B)})`);
+  const query = new URLSearchParams(h.run("activityWorkQuery()"));
+  assert.deepEqual([query.get("state"), query.get("node_id"), query.get("group")], ["queued", NODE_B, null]);
+  // A bound row offers no move anywhere, in the list or opened.
+  for (const inDetail of [false, true]) assert.doesNotMatch(h.run(`activityJobActions(${j(blocked[0])}, ${inDetail})`), /Run on/);
+  assert.equal(h.run(`activityRunOnButtons(${j(blocked[0])})`), "");
+  // A hydration handed back while its holder is down says what it waits for.
+  assert.equal(h.run(`activityAttemptWords(${j({outcome: "yielded", error_code: "artwork_holder_unreachable"})}, ${j(blocked[0])}).reason`), "Waiting for the server that holds the artwork");
+  // A bound row the server did not count (an older server) still shows by itself.
+  assert.deepEqual(attention({blocked: [bound("h1", NODE_B)]}).map((i) => i.key), ["attn:blocked:h1"]);
+});
+
+test("jobs waiting for an unreachable artwork holder are one line for that server, and each row says why", () => {
+  const waiting = (id) => ({id, kind: "artifact_hydrate", group: "prep", state: "queued", blocked: true, node_bound: false, refused_by: NODE_B, waits_for_node: NODE_B,
+    reason: `It copies artwork that ${NODE_B} holds, and ${NODE_B} cannot be reached; it waits for that server.`, not_before_ms: Date.now() + 60000, created_at_ms: 1});
+  const cluster = {clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "nas", [NODE_B]: "source"}};
+  const h = load(cluster, {overview: overview({blocked: [waiting("a1"), waiting("a2")], blocked_total: 2,
+    waiting_on_nodes: [{node_id: NODE_B, count: 2, bound: 0, unreachable: 2, more: false, reason: "source cannot be reached."}]}),
+    api: async () => ({jobs: [], total: 0, next_cursor: null})});
+  const items = JSON.parse(h.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
+  assert.deepEqual(items.map((i) => [i.key, i.t, i.s]), [[`attn:waits:${NODE_B}`, "2 jobs wait for source", "source cannot be reached. They copy artwork that server holds."]]);
+  // Nothing pins these jobs to the holder, so Show them opens the blocked list.
+  assert.match(items[0].acts, /activityShowWork\("all","blocked"\)/);
+  // The queued row says why, not only when it is tried next, and offers no move.
+  assert.match(h.run(`activityJobProgressHtml(${j(waiting("a1"))})`), /cannot be reached; it waits for that server/);
+  assert.doesNotMatch(h.run(`activityJobActions(${j(waiting("a1"))}, true)`), /Run on/);
+  // Some of each on one server.
+  const mixed = JSON.parse(load(cluster, {overview: overview({blocked: [waiting("a1")],
+    waiting_on_nodes: [{node_id: NODE_B, count: 3, bound: 2, unreachable: 1, more: false, reason: "source is in maintenance and is not taking new work."}]})})
+    .run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"))[0];
+  assert.equal(mixed.s, "source is in maintenance and is not taking new work. 2 jobs can only run on that server; 1 job copies artwork that server holds.");
 });
 
 // ---- run, drain, pause ----------------------------------------------------------------
@@ -156,8 +380,9 @@ test("the All control and the group header show the state the server reports", (
   assert.match(lane, /retries are declined while draining/);
   assert.doesNotMatch(h.run(`activityJobActions(${j({id: "f", group: "analysis", state: "failed", retry_supported: true})}, true)`), />Retry</);
   assert.match(h.run("activityGroupHeaderHtml('dv', ACTIVITY_DATA.overview)"), /All background work is draining/);
-  // A cause made only of requests that never had a job has no rows to show.
-  assert.equal((lane.match(/>Show</g) || []).length, 1);
+  // A cause made only of requests that never had a job opens them in place.
+  assert.equal((lane.match(/>Show</g) || []).length, 2);
+  assert.equal((lane.match(/activityShowCause\(/g) || []).length, 1, "only job rows are in the Work list");
 });
 
 // ---- recordings -------------------------------------------------------------------------
@@ -272,6 +497,17 @@ test("a lane says when the overview lists fewer running jobs than the group runs
   assert.match(html, /4 more jobs running, not listed here/);
 });
 
+test("a finished library scan says what it added, and only when every scan's result is known", () => {
+  const done = {group: "library", kind: "library_scan", count: 1, succeeded: 1, failed: 0, last_ms: Date.now(), title: "Movies scan"};
+  const scan = {jobs: 1, added: 3, updated: 1, unchanged: 2114, removed: 0};
+  const h = load({});
+  const say = (row) => h.run(`activityFinishedDetail(${j(row)})`);
+  assert.equal(say({...done, scan}), "Library scan · 3 added, 1 updated, 2,114 unchanged");
+  assert.equal(say({...done, scan: null}), "Library · all succeeded");
+  assert.equal(say({...done, count: 3, succeeded: 2, failed: 1, scan: {...scan, jobs: 2, removed: 4}}),
+    "Library · 2 succeeded, 1 failed · 3 added, 1 updated, 2,114 unchanged, 4 removed");
+});
+
 test("an offline download opens with a link to its title, and a stream's detail names its control path", () => {
   const h = load({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "atlas", [NODE_B]: "birch"}});
   h.run("ACTIVITY_UI.open.add('offline:o1')");
@@ -350,6 +586,7 @@ test("a standalone server's Now, Work and Starts never talk about nodes either",
   // Work: the queue split, a wait reason, and an opened job with its history.
   assert.match(text(h.run("activityAnalysisHeaderHtml(ACTIVITY_DATA.overview)")), /2 queued for an engine this server doesn’t run/);
   assert.equal(h.run(`activityJobWaitText(${j({waiting_on: "root_unreadable:/srv/media"})})`), "Waiting until this server can read /srv/media");
+  assert.equal(h.run(`activityJobWaitText(${j({waiting_on: "output_capacity:solo", target_node_id: "solo"})})`), "Waiting for playback cache space on this server");
   const job = {id: "job-solo", kind: "fragment_index_build", group: "analysis", state: "failed", error_code: "source_unavailable", failed_attempts: 1, created_at_ms: 1};
   h.run(`ACTIVITY_DATA.jobDetail.set('job-solo', {at: Date.now(), detail: ${j({job, attempts: [{node_id: "solo", outcome: "failed", error_code: "source_unavailable", started_at_ms: now - 5000, finished_at_ms: now - 4000}]})}})`);
   const detail = text(h.run(`activityJobDetailHtml(${j(job)})`));
@@ -395,4 +632,70 @@ test("#/activity/analysis opens the Analysis group in Work", () => {
   assert.equal(h.run("ACTIVITY_UI.work.group"), "analysis");
   assert.equal(h.run("ACTIVITY_UI.work.cause"), null);
   assert.equal(h.run("ACTIVITY_UI.work.q"), "");
+});
+
+test("a queued output its node has no room for says so, by the node's name", () => {
+  const h = load({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "atlas", [NODE_B]: "birch"}});
+  const wait = (job) => h.run(`activityJobWaitText(${j(job)})`);
+  assert.equal(wait({waiting_on: `output_capacity:${NODE_B}`, target_node_id: NODE_B}), "Waiting for playback cache space on birch");
+  assert.equal(wait({target_node_id: NODE_B}), "Waiting for birch");
+});
+
+test("Needs attention starts folded, keeps counts and acknowledges only the seen occurrence", () => {
+  const h = load({}, {me: {id: "operator", is_admin: true}, overview: overview({overdue_manual: 2})});
+  const now = () => h.run("activityNowHtml()");
+  h.run("var saved = new Map(); var localStorage = {getItem:k=>saved.get(k), setItem:(k,v)=>saved.set(k,v)}");
+  assert.match(now(), /1 warning/);
+  assert.match(now(), /aria-expanded="false"[^>]*>Show details/);
+  assert.doesNotMatch(now(), /manual library jobs waiting/);
+  h.run("activityToggle('lane:attn')");
+  assert.match(now(), /2 manual library jobs waiting/);
+  h.run("activityAcknowledge('attn:manual')");
+  assert.doesNotMatch(now(), /manual library jobs waiting|Show details/);
+  assert.doesNotMatch(now(), /lane:attn/);
+  assert.match(h.run("activityStripHtml(ACTIVITY_DATA.detail)"), /Restore acknowledged.*1 acknowledged/);
+  h.run("activitySeenOwner = ''");
+  assert.doesNotMatch(now(), /lane:attn/, "the saved state survives a reload");
+  h.run("ME.id='another'");
+  assert.match(now(), /1 warning/);
+  h.run("ME.id='operator'; ACTIVITY_DATA.overview.overdue_manual=3");
+  assert.match(now(), /1 warning/, "a changed count needs review");
+  h.run("activityAcknowledge(); activityAcknowledge(null)");
+  assert.match(now(), /3 manual library jobs waiting/);
+  h.run("activityAcknowledge(); ACTIVITY_DATA.overview.overdue_manual=0");
+  assert.doesNotMatch(now(), /lane:attn/);
+  h.run("ACTIVITY_DATA.overview.overdue_manual=3");
+  assert.match(now(), /1 warning/, "an issue that returns is new");
+  assert.equal(h.calls.length, 0);
+});
+
+test("acknowledging one cause leaves the others and a newer failure visible", () => {
+  const cause = {group: "analysis", kind: "x", code: "source_unavailable", count: 2,
+    retry_count: 0, request_only: 0, nodes: [], retryable: false, last_ms: 20};
+  const h = load({}, {overview: overview({causes: [cause], overdue_manual: 2})});
+  const now = () => h.run("activityNowHtml()");
+  assert.match(now(), /1 error · 1 warning/);
+  h.run("activityToggle('lane:attn'); activityAcknowledge('attn:cause:analysis:source_unavailable')");
+  assert.match(now(), /1 warning · 1 acknowledged/);
+  assert.doesNotMatch(now(), /data-alert="attn:cause:/);
+  h.run("ACTIVITY_DATA.overview.causes[0].last_ms++");
+  assert.match(now(), /data-alert="attn:cause:analysis:source_unavailable"/);
+  assert.match(now(), /Show them/);
+});
+
+test("the clock alone cannot bring back an acknowledged queue outage", () => {
+  const h = load({analysis: {available: true, health: {verdict: "dead", claimable: 5, last_ready_at_ms: 100000}}});
+  h.run("var ageLabel = '1 hour ago'; fmtAgo = () => ageLabel; activityNowHtml(); activityAcknowledge(); ageLabel = '2 hours ago'");
+  assert.doesNotMatch(h.run("activityNowHtml()"), /lane:attn/);
+  h.run("ACTIVITY_DATA.detail.analysis.health.last_ready_at_ms++");
+  assert.match(h.run("activityNowHtml()"), /lane:attn/);
+});
+
+test("restoring in another tab is picked up on the next poll", () => {
+  const h = load({}, {me: {id: "admin", is_admin: true}, overview: overview({overdue_manual: 1})});
+  h.run("var memo = new Map(); var localStorage = {getItem:k=>memo.get(k), setItem:(k,v)=>memo.set(k,v)}");
+  h.run("activityNowHtml(); activityAcknowledge()");
+  assert.doesNotMatch(h.run("activityNowHtml()"), /lane:attn/);
+  h.run("memo.clear()");
+  assert.match(h.run("activityNowHtml()"), /1 warning/);
 });

@@ -460,7 +460,7 @@ async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
         .expect("media file");
     let (manager, _work, _cache) = cached_manager(&store);
     assert!(
-        manager.decode_probe_identity.is_none(),
+        manager.decode_probe_identity.identity().is_none(),
         "the node under test has no bound FFprobe"
     );
     let mut options = manager.options_for_tone_map(
@@ -516,6 +516,45 @@ async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
         .await
         .expect("a probe fallback keeps the normalized rendition producible");
     assert_eq!(fallback, catalog);
+
+    // While discovery is still running the node does not yet know which plan it
+    // will key renditions by, so a start waits instead of planning unbound.
+    let (binding, discoverer) = crate::system_info::DecodeProbeBinding::discovering();
+    let manager = manager.with_decode_probe_binding(binding);
+    let held = Arc::new(std::fs::File::open(placeholder_source()).expect("open held source"));
+    // Background planning holds the shared producer lane while it waits, so a
+    // cancelled job leaves at once.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let abandoned = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.resolve_held_movie_plan(
+            &file,
+            &options,
+            Encoder::Software,
+            BoundPlanCaller::Pretranscode
+                .decode_fact_source(Arc::clone(&held), Arc::new(tokio::sync::Semaphore::new(1))),
+            Instant::now() + Duration::from_secs(60),
+            Some(&cancelled),
+        ),
+    )
+    .await
+    .expect("a cancelled job does not wait for discovery");
+    assert_eq!(abandoned.expect("catalog plan"), catalog);
+
+    let start = manager.resolve_vod_movie_plan(&file, &options, Encoder::Software, held);
+    tokio::pin!(start);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut start)
+            .await
+            .is_err(),
+        "a start planned before FFprobe discovery settled"
+    );
+    discoverer.complete(Err(
+        crate::decode_facts::DecodePlanFallbackReason::ProbeFailed,
+    ));
+    let settled = start.await.expect("a settled failure plans from the catalog");
+    assert_eq!(settled, catalog);
 }
 
 #[cfg(unix)]
@@ -797,6 +836,144 @@ async fn channel_playback_repair_installs_normalized_native_hls_retry() {
     );
 }
 
+/// 2026-12-20: a core copy that was still publishing was ended by its startup
+/// deadline 30 s after it began, because nothing reported its progress.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_publishing_core_copy_outlives_startup_and_a_full_window() {
+    use plurx_core::adaptive_resources::runtime::copy_vod::CopyProducerProgress;
+
+    let (control, mut registration) =
+        crate::playback_control::RollingControlHandle::spawn_prepublication_producer_for_test(
+            "core-copy-progress",
+        );
+    registration.register().await.expect("register executor");
+    control
+        .bind_response_publication_contract(
+            "frozen-presentation".into(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("bind frozen presentation");
+    let attempt = control
+        .begin_initial_producer_attempt(crate::playback_control::InitialProducerPolicy::copy(
+            "frozen-presentation".into(),
+            CORE_COPY_PROGRESS_STALL,
+            None,
+        ))
+        .await
+        .expect("install copy policy");
+    let (sender, receiver) = tokio::sync::watch::channel(CopyProducerProgress::default());
+    let observed = control.clone();
+    let observer = tokio::spawn(async move {
+        observe_core_copy_progress(&observed, attempt, receiver).await;
+    });
+
+    // Produce past the 30 s startup budget at real time, the slowest pace
+    // that sustains playback, with the longest admitted keyframe interval.
+    for step in 1..=16_i64 {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(control.renew_media("segment").await, "live at step {step}");
+        if step % 4 == 0 {
+            sender.send_modify(|progress| progress.received_ms = step * 4_000);
+        }
+    }
+    // A full window stops the parser on purpose, for longer than the
+    // progress budget.
+    sender.send_modify(|progress| progress.waiting_for_room = true);
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(control.renew_media("segment").await);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), registration.next_decision())
+            .await
+            .is_err(),
+        "a producing or deliberately held copy was ended"
+    );
+
+    // Once it has room again, a copy that stops producing is still caught.
+    sender.send_modify(|progress| progress.waiting_for_room = false);
+    let decision = tokio::time::timeout(CORE_COPY_PROGRESS_STALL * 2, registration.next_decision())
+        .await
+        .expect("a wedged copy is still ended");
+    let crate::playback_control::RollingProducerExecutorPoll::Decision(decision) = decision else {
+        panic!("a wedged copy did not produce a decision");
+    };
+    assert_eq!(
+        decision.as_ref().reason(),
+        crate::playback_control::ProducerDecisionReason::ProgressDeadline
+    );
+    drop(sender);
+    observer.await.expect("observer ends with its producer");
+}
+
+/// A core copy that reached its end was failed five seconds later, because
+/// the actor completes a copy only on a real process exit as well.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_finished_core_copy_completes_only_with_its_real_exit() {
+    use crate::playback_control::{
+        CopyProducerExitClassification, InitialProducerPolicy, ProducerDecisionReason,
+        RollingControlHandle, RollingProducerCompletionDisposition, RollingProducerExecutorPoll,
+    };
+    use std::os::unix::process::ExitStatusExt as _;
+
+    for exited in [true, false] {
+        let (control, mut registration) =
+            RollingControlHandle::spawn_prepublication_producer_for_test("core-copy-completion");
+        registration.register().await.expect("register executor");
+        control
+            .bind_response_publication_contract(
+                "frozen-presentation".into(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("bind frozen presentation");
+        let attempt = control
+            .begin_initial_producer_attempt(InitialProducerPolicy::copy(
+                "frozen-presentation".into(),
+                CORE_COPY_PROGRESS_STALL,
+                None,
+            ))
+            .await
+            .expect("install copy policy");
+        settle_core_copy_result(
+            &control,
+            attempt,
+            CopyProducerExitClassification::Completed,
+            exited.then(|| std::process::ExitStatus::from_raw(0)),
+        )
+        .await
+        .expect("the parser's verdict is accepted");
+        let poll = tokio::time::timeout(Duration::from_secs(10), registration.next_decision())
+            .await
+            .expect("a finished copy is settled");
+        match poll {
+            RollingProducerExecutorPoll::ClassifyExit(probe) if exited => {
+                let evidence = completion_playlist_evidence(
+                    probe.probe_sequence,
+                    probe.producer_attempt,
+                    Some(b"#EXTM3U\n#EXTINF:6.000,\nseg00000.m4s\n#EXT-X-ENDLIST\n"),
+                );
+                assert_eq!(
+                    control
+                        .classify_producer_exit_before(evidence, probe.deadline)
+                        .await
+                        .expect("completion evidence is current"),
+                    RollingProducerCompletionDisposition::CompleteUnverifiedDuration
+                );
+            }
+            RollingProducerExecutorPoll::Decision(decision) if !exited => assert_eq!(
+                decision.as_ref().reason(),
+                ProducerDecisionReason::ExitClassificationDeadline,
+                "completion is never inferred from the parser alone"
+            ),
+            _ => panic!("unexpected settlement when exited={exited}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn channel_playback_repair_validates_distinct_init_before_publication() {
     let dir = crate::test_tempdir().expect("copy init directory");
@@ -849,6 +1026,7 @@ async fn channel_playback_repair_validates_distinct_init_before_publication() {
             file_id: 91,
             start_seconds: 6275.560,
             media_origin_seconds: 6275.560,
+            film_zero_seconds: 0,
             codecs: "hvc1.2.4.L153.B0,mp4a.40.2".into(),
             supplemental_codecs: None,
             frame_rate: Some(24.0),
@@ -2749,6 +2927,7 @@ fn frozen_codec_evidence_changes_identity_without_rewriting_the_legacy_shape() {
         file_id: file.id,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "avc1.64001F".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -2799,6 +2978,7 @@ fn frozen_hls_presentation_fingerprint_covers_master_affecting_facts() {
         file_id: file.id,
         start_seconds: 12.5,
         media_origin_seconds: 12.5,
+        film_zero_seconds: 0,
         codecs: "hvc1.2.4.L150.B0,mp4a.40.2".into(),
         supplemental_codecs: Some("dvh1.08.09".into()),
         frame_rate: Some(23_976.0 / 1_000.0),
@@ -2835,6 +3015,7 @@ fn an_fmp4_avc_master_is_attempt_media_not_generation_metadata() {
         file_id: file.id,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "avc1.640034,mp4a.40.2".into(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -2867,6 +3048,7 @@ fn a_rolling_transcode_freezes_the_rung_geometry() {
             file_id: 5,
             start_seconds: 0.0,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs: "avc1.640034,mp4a.40.2".into(),
             supplemental_codecs: None,
             frame_rate: None,
@@ -2891,6 +3073,7 @@ fn a_rolling_transcode_of_an_unprobed_source_freezes_no_geometry() {
             file_id: 5,
             start_seconds: 0.0,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs: "avc1.640034,mp4a.40.2".into(),
             supplemental_codecs: None,
             frame_rate: None,
@@ -2915,6 +3098,7 @@ fn a_rolling_transcode_never_upscales_its_declaration() {
             file_id: 5,
             start_seconds: 0.0,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs: "avc1.640034,mp4a.40.2".into(),
             supplemental_codecs: None,
             frame_rate: None,
@@ -2984,6 +3168,7 @@ fn normalized_rolling_and_vod_presentations_share_the_resolved_square_pixel_rast
         file_id: file.id,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "avc1.640034".to_owned(),
         supplemental_codecs: None,
         frame_rate: Some(30.0),
@@ -3045,6 +3230,7 @@ fn a_copy_session_keeps_the_source_geometry() {
             file_id: 5,
             start_seconds: 0.0,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs: "hvc1.2.4.H150.90,mp4a.40.2".into(),
             supplemental_codecs: None,
             frame_rate: None,
@@ -3088,6 +3274,29 @@ fn frozen_frame_rate_prefers_average_and_rejects_zero_denominator() {
         frozen_video_frame_rate(Some(&invalid_average)),
         Some(30_000.0 / 1_001.0)
     );
+}
+
+/// A TV that matches its mode to the content has no 23.992 Hz mode. Rounded
+/// Matroska timestamps and a long last MP4 frame both produce such averages.
+#[test]
+fn frozen_frame_rate_declares_the_cadence_a_rounded_average_stands_for() {
+    let rate = |average: &str| {
+        let probe = serde_json::json!({
+            "streams": [{"codec_type": "video", "avg_frame_rate": average}]
+        })
+        .to_string();
+        frozen_video_frame_rate(Some(&probe)).expect("a declared rate")
+    };
+    assert_eq!(rate("11444/477"), 24.0);
+    assert_eq!(rate("176889856/7372987"), 24.0);
+    assert_eq!(rate("1000000/41667"), 24.0);
+    assert_eq!(rate("24000/1001"), 24_000.0 / 1_001.0);
+    assert_eq!(rate("23976/1000"), 24_000.0 / 1_001.0);
+    assert_eq!(rate("30000/1001"), 30_000.0 / 1_001.0);
+    assert_eq!(rate("60/1"), 60.0);
+    // Genuinely irregular content keeps its measurement.
+    assert_eq!(rate("47/2"), 23.5);
+    assert_eq!(rate("15/1"), 15.0);
 }
 
 #[test]

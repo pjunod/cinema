@@ -139,14 +139,16 @@ A selected missing CVVDP RGB16 packing case requires its pinned NumPy 2.2.6
 wheel on CPython 3.12 on Linux x86_64. Preparation verifies the official wheel and
 complete package closure, stages it under `target/validation/python-deps`, and
 checks the actual import before any selected test body. Only the operations
-process receives that NumPy namespace; no global install, image change or model
-runtime is involved. The execution markers and qualification artifact retain
+process receives that NumPy namespace; no global install or model runtime is
+involved. The CI image carries the wheel as a file, so a VM runner needs no
+download; without that file it comes from the official URL. The execution markers and qualification artifact retain
 the actual interpreter/package identity. An unavailable dependency fails
 preparation instead of crediting a skip. Default unenrolled execution is unchanged.
 
 The source-gate provider uses unchanged `rust_units.Keys` with one closed
 metadata projection: only the scope step's API-token env plumbing is removed.
-Original compile/test recipe bytes must match their reviewed digest. Actual
+Original compile/test recipe bytes must match their
+[reviewed pins](RECIPE-PINS.md). Actual
 workflow hashes and projected recipe hashes are both retained in the completion
 witness. Standard Rust selector/cache keys and ordinary branch behavior are
 unchanged; no projected key is published as a standard crate receipt.
@@ -159,7 +161,7 @@ unchanged; no projected key is published as a standard crate receipt.
 | `workflow_dispatch` of `rust-units.yml` on any branch | The same stage against `base` (default `origin/main`). Its receipts count for later PR runs. |
 | Docs-only or client-only PR | The content selector still runs: Rust tests may read those files. It builds nothing when every content key is unchanged. |
 
-The stage is six jobs (names are part of receipt authentication):
+The stage is seven jobs (names are part of receipt authentication):
 
 1. **`Rust units: select`** (any `general` runner, in the `plurx-ci` image like
    every general job — [GENERAL-LANE-IMAGE.md](GENERAL-LANE-IMAGE.md)). Computes
@@ -180,12 +182,12 @@ The stage is six jobs (names are part of receipt authentication):
    shard for a small change, about 15 for the whole suite; §8 says why shards are
    this small).
 3. **`Rust units shard i`** (matrix from the plan, each in a fresh one-job
-   CI Fleet Firecracker VM of 2 vCPU and 6 GiB on the non-voter slots the
+   CI Fleet Firecracker VM of 3 vCPU and 5 GiB on the non-voter slots the
    `ci-fleet-plurx-shards-v1` policy lists, the same `plurx-ci` image in a
-   container of 2 CPUs and 4 GiB without swap, which a first step checks;
+   container of 3 CPUs and 3 GiB without swap, which a first step checks;
    sized from measured shard VMs, see the workflow).
    Runs `cargo-nextest nextest run --archive-file …
-   --partition slice:i/N --profile ci --test-threads 2` with the plan's
+   --partition slice:i/N --profile ci --test-threads 3` with the plan's
    filtersets. Shard 1 also runs `make vodencode-restart-check`'s two ignored
    real-FFmpeg restart tests serially. The shard reads a fresh nextest JUnit
    report for each invocation and checks that its case outcomes, totals and
@@ -196,12 +198,21 @@ The stage is six jobs (names are part of receipt authentication):
    once (a missing shard, missing test or skipped planned case fails it; a test
    in two shards or one outside the plan is an integrity failure), publishes
    one receipt per crate, and lists failures.
-5. **`Rust units: merge-base check of failures`** runs only when something
-   failed. It checks the merge-base out in place (head's tools kept aside),
-   runs exactly the failing tests there, and classifies each: **fails at the
-   merge-base too → pre-existing on main**; passes there, is skipped there,
-   or does not exist there → **new**. This classification is diagnostic only.
-6. **`Rust unit verdict`** is the stage's single result. Every due case needs
+5. **`Rust units: second run of failures`** runs only when something failed:
+   exactly those tests again at the head, from the shards' archive, in a
+   light VM (3 CPUs, 4 GiB). If every one passes, they are
+   **environment-sensitive**: still red, each still needs a pass on a shard,
+   and the merge-base is not built. Diagnostic. A flaky test the change adds
+   reads as environment-sensitive here, not as new.
+6. **`Rust units: merge-base check of failures`** runs unless the second run
+   answered that nothing failed again; a second run that broke or never ran
+   does not skip it. One job, so one CPU budget (4), runs all the failures at
+   the head, from the shards' archive, then at the merge-base. There it builds
+   only the packages that can hold them (`rust_units baseline-packages`), and
+   the whole workspace if that build fails. **Fails at the merge-base →
+   pre-existing on main**; **passes at both → environment-sensitive**;
+   anything else → **new**. Diagnostic.
+7. **`Rust unit verdict`** is the stage's single result. Every due case needs
    an authenticated same-key historical PASS or a PASS from the current run.
    A baseline failure cannot substitute for that positive evidence. Missing,
    malformed or unknown required outputs fail closed. The main promotion
@@ -231,8 +242,8 @@ adjustments follow from that, both in files that are key inputs:
   spawn them; a test keeps the filter equal to that set.
 
 A test that only passed because a process-local lock serialized it against
-another would also surface here; the merge-base check reports it as new or
-pre-existing like any other failure.
+another would also surface here; the merge-base check classifies it like any
+other failure.
 
 ## 2. Run the same selection locally — one command
 
@@ -296,6 +307,10 @@ literal re-keys only its reader.
 their selected tests. Add `--units-scope workspace` to use the lane's feature
 selection and publish adoptable receipts when workspace inputs match.
 See [RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md).
+
+## 4b. Workspace scope and the workspace receipt
+
+Workspace scope (`scope: workspace`, `adopt: false`) and the verified `rust-units-workspace-<run>` receipt are described in [RUST-UNIT-WORKSPACE-RECEIPT.md](RUST-UNIT-WORKSPACE-RECEIPT.md).
 
 ## 5. Continuing after a failure
 
@@ -440,7 +455,9 @@ from the executor VMs through DynamoDB. The executor image, the executor role
 and the `plurx-fanout-ci` key (Forgejo secrets `AWS_FANOUT_CI_KEY_ID` and
 `AWS_FANOUT_CI_SECRET`, given only to that step) join the trusted base.
 `validation/fanout/**` is a harness input, so a change to the fan-out code or
-image re-keys every crate. The AWS side (bucket, table, executor VPC and
+image re-keys every crate. The pinned CI image may move while the fan-out is off;
+a launch then refuses the older AMI until `bake` has run and its record is
+committed. The AWS side (bucket, table, executor VPC and
 template, roles, the CI user and a guard that ends any fan-out VM older than
 two hours) is `validation/fanout/stack.yaml`.
 
@@ -455,13 +472,13 @@ reclaimed VMs replaced without a lost batch.
 
 ## 6. Known constraints carried over
 
-- Environment: the `plurx-ci@sha256:6a989b4d…` image (Jellyfin FFmpeg 8, Rust
+- Environment: the pinned `plurx-ci` image (Jellyfin FFmpeg 8, Rust
   1.97.1), the same as ci.yml's full Rust lane, not the fast Rust gate's Ubuntu
   24.04 / FFmpeg 6. A change of image is a change of every key.
 - `hiqlite-store`: kept by building the whole unit workspace (§1).
   `plurx-cluster-check`, `cluster-integration-tests` and `hiqlite-contract-tests`
   stay in their ci.yml lanes.
-- Memory: two test threads per shard inside the shard VM's 4 GiB container; the
+- Memory: three test threads per shard inside the shard VM's 3 GiB container; the
   `unit-memory-*` labels remain reserved for coverage.
 - Pre-existing failures: the merge-base check diagnoses their origin; it never
   authorizes promotion. Every failing case remains due until a valid positive
@@ -566,12 +583,4 @@ a session asks for it with the `lane` label
 
 ## Execution log
 
-| Date | Model | Session | Milestone | Commit / PR | Outcome / evidence |
-|---|---|---|---|---|---|
-| 2026-11-12 | claude-opus (subagent) | https://claude.ai/code/session_01BCWLA2XZeAA1hHD47D9JB2 | Rust selection, receipts, nextest fan-out, docs | branch `claude/ci-unit-fanout` | Built; measurements in §8. |
-| 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | Shards of about 700 tests: cap 6 → 20 | branch `claude/rust-unit-smaller-shards` | Prediction in §8 "Shard size"; measured run pending. |
-| 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | First full run at fifteen shards (forge run 11663) | PR 2169, head `695b0aeee` | 10,425 tests in shards of 654 to 769. Thirteen shards on 3-CPU runners took 11 to 17 minutes of tests (672 to 1,032 s); the two on the slowest general runners took 40 and 50 minutes (2,425 and 2,992 s, 41 and 51 minutes as jobs), against 40 and 55 predicted and a 90-minute limit. No shard was lost. Two tests failed, neither from this change: one timing assertion on a slowest runner that passes at the merge-base, one that also fails there. |
-| 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | Per-test checkpoints, verdict claims from a killed shard's log, sliced partitions (§5a) | branch `claude/rust-unit-checkpoints` | Design reviewed adversarially before code; nextest behaviour from probe run 11658; a measured kill is pending. |
-| 2026-12-03 | claude-fable-5-2 | effort E-1FA51D7D3D | Per-test checkpoints on the real crates (forge runs 11786, 11810) | PR 2173, head `39bfdeca5` | Fifteen shards of 694 to 696 tests; 10,436 passes and 10,436 distinct checkpoint lines. Two timing-sensitive `plurxd` tests failed on a slowest runner; the same-head rerun ran those two only and adopted the rest. An earlier run (11757) left 12 passed tests without a checkpoint, the §5a "Names" defect, fixed before this one. |
-| 2026-12-03 | claude-fable-5-2 | effort E-1FA51D7D3D | Measured kill of a shard (forge runs 11878, 11909) | throwaway branch, main `82c8ce33f` plus a workflow edit, deleted | Shard 8 of 15 sent itself SIGTERM after 350 of its 696 tests had a checkpoint, about five minutes in, and left no receipt. The verdict accepted the 350 checkpoints. The next run on the same commit planned one shard of 348 tests: the 346 without a pass and two failures from other shards. No test with a checkpoint ran again. Not measured: a VM that disappears without notice, where the log tail may not reach the forge. |
-| 2026-12-09 | claude-opus-5-5 | effort E-5F914D7C8C | Development checks publish receipts the lane adopts (§4a) | branch `claude/lane-reuses-dev-checks` | Proof in RUST-UNIT-DEV-CHECKS.md. |
+In [RUST-UNIT-FANOUT-LOG.md](RUST-UNIT-FANOUT-LOG.md).

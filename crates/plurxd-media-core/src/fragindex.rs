@@ -33,8 +33,10 @@ use plurx_core::content_analysis::{
     VideoCompletionExpectation,
 };
 use plurx_core::domain::MediaFile;
+use plurx_core::error::StoreError;
 use plurx_core::fmp4::{self, FragmentReader, Init, PromotionInputs, TrackKind, Unit};
 use plurx_core::segplan::{FragmentIndex, IndexRow, SourceIdentity};
+use plurx_core::store::Store;
 use plurx_core::transcode;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -100,7 +102,6 @@ pub fn measured_index_read_rate() -> u64 {
 }
 const PACKET_PROBE_HEAD_PACKETS: u32 = 256;
 const PACKET_PROBE_ATTEMPT_MAX_BYTES: u64 = 1024 * 1024;
-const PACKET_PROBE_AGGREGATE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const PACKET_PROBE_TAIL_OFFSETS_SECS: [i64; 3] = [128, 512, 2_048];
 
 type IndexProgress = dyn Fn(u64, i64, usize) + Send + Sync;
@@ -129,7 +130,11 @@ pub enum IndexOutcome {
     Built(Box<FragmentIndex>),
     /// This file cannot be indexed by this path at all, and retrying will not
     /// change that. Recorded as terminal until the file's own identity
-    /// changes, so the background job stops asking.
+    /// changes, so the background job stops asking, and shown as a settled
+    /// verdict, not a failure. So it is only ever a statement about what this
+    /// engine made of this file's bytes under this recipe (or that the
+    /// recipe's own inputs are gone): a host or run condition is
+    /// [`run_failure`].
     Unsupported(String),
     /// A production failure with a stable operator code and bounded facts.
     /// Raw parser tests may still use the legacy variants above; production
@@ -166,6 +171,17 @@ impl IndexFailure {
         self.transient_allowlisted = transient;
         self
     }
+}
+
+/// A pass that could not run, or could not finish, for a reason of this
+/// host or this run: the store, the source's I/O, a permit, a descriptor.
+/// It says nothing about the file's bytes, so it is never
+/// [`IndexOutcome::Unsupported`], which is kept as a verdict until the file
+/// changes. `transient` when another attempt can end differently by itself.
+fn run_failure(code: IndexFailureCode, reason: impl Into<String>, transient: bool) -> IndexOutcome {
+    IndexOutcome::Failed(Box::new(
+        IndexFailure::new(code, reason, 0).transient(transient),
+    ))
 }
 
 fn index_process_exit_failure(status: std::process::ExitStatus, rows: usize) -> IndexFailure {
@@ -597,47 +613,179 @@ fn head_packet_origin(
     Ok((origin, count))
 }
 
-fn tail_packet_end(
-    raw: &[u8],
-    stream_index: u32,
-) -> Result<Option<(i128, i128, u64)>, CompletionExpectationError> {
-    let document = packet_document(raw)?;
-    let packets = document
-        .get("packets")
-        .and_then(serde_json::Value::as_array)
-        .expect("packet_document checked the array");
-    let mut minimum: Option<i128> = None;
-    let mut maximum_end: Option<i128> = None;
-    let mut count = 0_u64;
-    for packet in packets {
-        let packet_stream = packet_integer(packet.get("stream_index"));
-        if packet_stream != Some(i128::from(stream_index)) {
-            continue;
+/// The most of one packet object, or of the document around the packets, that
+/// is held. A packet is four short fields.
+const PACKET_RECORD_MAX_BYTES: usize = 4 * 1024;
+
+/// Splits a packet probe's JSON into its packet objects as it arrives, so no
+/// more than one of them is ever held.
+#[derive(Default)]
+struct PacketFramer {
+    /// The packet object being read.
+    record: Vec<u8>,
+    /// The document without its packets, and without the whitespace and
+    /// commas between them.
+    enclosing: Vec<u8>,
+    depth: u32,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl PacketFramer {
+    fn push(
+        &mut self,
+        chunk: &[u8],
+        mut packet: impl FnMut(&[u8]) -> Result<(), CompletionExpectationError>,
+    ) -> Result<(), CompletionExpectationError> {
+        let malformed = |reason: &str| CompletionExpectationError::Unverified(reason.to_owned());
+        for &byte in chunk {
+            if !self.in_string && byte == b'{' {
+                self.depth += 1;
+            }
+            let in_packet = self.depth >= 2;
+            if in_packet || self.in_string || !(byte.is_ascii_whitespace() || byte == b',') {
+                let held = if in_packet {
+                    &mut self.record
+                } else {
+                    &mut self.enclosing
+                };
+                if held.len() == PACKET_RECORD_MAX_BYTES {
+                    return Err(malformed("a packet probe record exceeds its bound"));
+                }
+                held.push(byte);
+            }
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.in_string = false;
+                }
+            } else if byte == b'"' {
+                self.in_string = true;
+            } else if byte == b'}' {
+                self.depth = self
+                    .depth
+                    .checked_sub(1)
+                    .ok_or_else(|| malformed("invalid packet probe JSON: unbalanced object"))?;
+                if self.depth == 1 {
+                    packet(&self.record)?;
+                    self.record.clear();
+                }
+            }
         }
-        let pts = packet_integer(packet.get("pts")).ok_or_else(|| {
-            CompletionExpectationError::Unverified(
-                "a selected-video EOF packet has no usable PTS".to_owned(),
-            )
-        })?;
-        let duration = packet_integer(packet.get("duration"))
-            .filter(|duration| *duration > 0)
-            .ok_or_else(|| {
-                CompletionExpectationError::Unverified(
-                    "a selected-video EOF packet has no positive duration".to_owned(),
-                )
-            })?;
-        let end = pts.checked_add(duration).ok_or_else(|| {
-            CompletionExpectationError::Unverified(
-                "selected-video packet end overflowed".to_owned(),
-            )
-        })?;
-        minimum = Some(minimum.map_or(pts, |current| current.min(pts)));
-        maximum_end = Some(maximum_end.map_or(end, |current| current.max(end)));
-        count = count.saturating_add(1);
+        Ok(())
     }
-    Ok(minimum
-        .zip(maximum_end)
-        .map(|(minimum, maximum)| (minimum, maximum, count)))
+
+    /// The document ended: it must be whole, and a packet array.
+    fn finish(&self) -> Result<(), CompletionExpectationError> {
+        if self.depth != 0 {
+            return Err(CompletionExpectationError::Unverified(
+                "invalid packet probe JSON: truncated document".to_owned(),
+            ));
+        }
+        packet_document(&self.enclosing).map(drop)
+    }
+}
+
+/// The selected stream's extent over an EOF probe, reduced packet by packet.
+///
+/// The probe describes every packet from a seek point to the end of the file.
+/// How many that is follows from the frame rate and the keyframe the seek
+/// landed on, not from anything wrong with the source, so it is not a limit.
+struct TailPackets {
+    stream_index: u32,
+    framer: PacketFramer,
+    /// How much the probe printed.
+    bytes: u64,
+    minimum: Option<i128>,
+    maximum_end: Option<i128>,
+    count: u64,
+    refused: Option<CompletionExpectationError>,
+}
+
+impl TailPackets {
+    fn new(stream_index: u32) -> Self {
+        Self {
+            stream_index,
+            framer: PacketFramer::default(),
+            bytes: 0,
+            minimum: None,
+            maximum_end: None,
+            count: 0,
+            refused: None,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        if self.refused.is_some() {
+            return;
+        }
+        let Self {
+            stream_index,
+            framer,
+            minimum,
+            maximum_end,
+            count,
+            ..
+        } = self;
+        let reduced = framer.push(chunk, |record| {
+            let Some((pts, end)) = tail_packet_extent(record, *stream_index)? else {
+                return Ok(());
+            };
+            *minimum = Some(minimum.map_or(pts, |current| current.min(pts)));
+            *maximum_end = Some(maximum_end.map_or(end, |current| current.max(end)));
+            *count = count.saturating_add(1);
+            Ok(())
+        });
+        self.refused = reduced.err();
+    }
+
+    /// First timestamp, last packet end and packet count, or `None` when the
+    /// probe returned no packet of the selected stream.
+    fn finish(&self) -> Result<Option<(i128, i128, u64)>, CompletionExpectationError> {
+        if let Some(refused) = &self.refused {
+            return Err(refused.clone());
+        }
+        self.framer.finish()?;
+        Ok(self
+            .minimum
+            .zip(self.maximum_end)
+            .map(|(minimum, maximum)| (minimum, maximum, self.count)))
+    }
+}
+
+/// One EOF packet's start and end, or `None` for another stream's packet.
+fn tail_packet_extent(
+    record: &[u8],
+    stream_index: u32,
+) -> Result<Option<(i128, i128)>, CompletionExpectationError> {
+    let packet: serde_json::Value = serde_json::from_slice(record).map_err(|error| {
+        CompletionExpectationError::Unverified(format!("invalid packet probe JSON: {error}"))
+    })?;
+    if packet_integer(packet.get("stream_index")) != Some(i128::from(stream_index)) {
+        return Ok(None);
+    }
+    let pts = packet_integer(packet.get("pts")).ok_or_else(|| {
+        CompletionExpectationError::Unverified(
+            "a selected-video EOF packet has no usable PTS".to_owned(),
+        )
+    })?;
+    let duration = packet_integer(packet.get("duration"))
+        .filter(|duration| *duration > 0)
+        .ok_or_else(|| {
+            CompletionExpectationError::Unverified(
+                "a selected-video EOF packet has no positive duration".to_owned(),
+            )
+        })?;
+    let end = pts.checked_add(duration).ok_or_else(|| {
+        CompletionExpectationError::Unverified("selected-video packet end overflowed".to_owned())
+    })?;
+    Ok(Some((pts, end)))
 }
 
 /// A metadata probe that produced no document. Its deadline and an external
@@ -737,19 +885,31 @@ async fn packet_probe_attempt(
     request: crate::ffmpeg::HeldPacketProbeRequest,
     timeout: Duration,
 ) -> Result<Vec<u8>, crate::ffmpeg::HeldPacketProbeError> {
+    from_the_start(
+        source,
+        crate::ffmpeg::held_source_packet_probe_json(
+            source,
+            request,
+            timeout,
+            PACKET_PROBE_ATTEMPT_MAX_BYTES,
+        ),
+    )
+    .await
+}
+
+/// Run one packet probe with the shared descriptor at its start, and leave it
+/// there for the next reader.
+async fn from_the_start<T>(
+    source: &std::fs::File,
+    probe: impl std::future::Future<Output = Result<T, crate::ffmpeg::HeldPacketProbeError>>,
+) -> Result<T, crate::ffmpeg::HeldPacketProbeError> {
     let mut view = source;
     view.seek(SeekFrom::Start(0)).map_err(|error| {
         crate::ffmpeg::HeldPacketProbeError::Source(format!(
             "positioning held source before packet probe: {error}"
         ))
     })?;
-    let result = crate::ffmpeg::held_source_packet_probe_json(
-        source,
-        request,
-        timeout,
-        PACKET_PROBE_ATTEMPT_MAX_BYTES,
-    )
-    .await;
+    let result = probe.await;
     let reset = view.seek(SeekFrom::Start(0));
     match (result, reset) {
         (_, Err(error)) => Err(crate::ffmpeg::HeldPacketProbeError::Source(format!(
@@ -757,6 +917,40 @@ async fn packet_probe_attempt(
         ))),
         (result, Ok(_)) => result,
     }
+}
+
+/// Reduce every packet from `start_seconds` to the end of the source. The
+/// extent comes back whether or not the probe finished; it is evidence only
+/// when it did.
+async fn tail_packet_probe(
+    source: &std::fs::File,
+    stream_index: u32,
+    start_seconds: i64,
+    timeout: Duration,
+) -> (TailPackets, Result<(), crate::ffmpeg::HeldPacketProbeError>) {
+    let tail = Arc::new(std::sync::Mutex::new(TailPackets::new(stream_index)));
+    let folded = Arc::clone(&tail);
+    let probed = from_the_start(
+        source,
+        crate::ffmpeg::held_source_packet_probe_fold(
+            source,
+            crate::ffmpeg::HeldPacketProbeRequest {
+                stream_index,
+                start_seconds: Some(start_seconds),
+                packet_limit: None,
+            },
+            timeout,
+            Box::new(move |chunk| lock_tail(&folded).push(chunk)),
+        ),
+    )
+    .await;
+    let reduced = std::mem::replace(&mut *lock_tail(&tail), TailPackets::new(stream_index));
+    (reduced, probed)
+}
+
+fn lock_tail(tail: &std::sync::Mutex<TailPackets>) -> std::sync::MutexGuard<'_, TailPackets> {
+    tail.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 async fn held_source_video_packet_bounds(
@@ -812,35 +1006,19 @@ async fn held_source_video_packet_bounds(
                 output_bytes,
             ));
         }
-        let tail = packet_probe_attempt(
-            source,
-            crate::ffmpeg::HeldPacketProbeRequest {
-                stream_index: context.stream_index,
-                start_seconds: Some(start_seconds),
-                packet_limit: None,
-            },
-            remaining(),
-        )
-        .await
-        .map_err(|error| packet_probe_failure(error, context.stream_index, output_bytes))?;
-        output_bytes = output_bytes.saturating_add(u64::try_from(tail.len()).unwrap_or(u64::MAX));
-        if output_bytes > PACKET_PROBE_AGGREGATE_MAX_BYTES {
-            return Err(packet_probe_failure(
-                crate::ffmpeg::HeldPacketProbeError::OutputLimit,
-                context.stream_index,
-                output_bytes,
-            ));
-        }
-        let Some((tail_minimum, end_ticks, tail_packets)) =
-            tail_packet_end(&tail, context.stream_index).map_err(|error| {
-                let (CompletionExpectationError::Unverified(reason)
-                | CompletionExpectationError::Unsupported(reason)) = error;
-                let mut failure =
-                    IndexFailure::new(IndexFailureCode::IndexCompletionUnverified, reason, 0);
-                failure.diagnostic.selected_stream = Some(context.stream_index);
-                failure.diagnostic.output_bytes = Some(output_bytes);
-                failure
-            })?
+        let (tail, probed) =
+            tail_packet_probe(source, context.stream_index, start_seconds, remaining()).await;
+        output_bytes = output_bytes.saturating_add(tail.bytes);
+        probed.map_err(|error| packet_probe_failure(error, context.stream_index, output_bytes))?;
+        let Some((tail_minimum, end_ticks, tail_packets)) = tail.finish().map_err(|error| {
+            let (CompletionExpectationError::Unverified(reason)
+            | CompletionExpectationError::Unsupported(reason)) = error;
+            let mut failure =
+                IndexFailure::new(IndexFailureCode::IndexCompletionUnverified, reason, 0);
+            failure.diagnostic.selected_stream = Some(context.stream_index);
+            failure.diagnostic.output_bytes = Some(output_bytes);
+            failure
+        })?
         else {
             continue;
         };
@@ -905,6 +1083,25 @@ pub async fn index_stream<R: AsyncRead + Unpin>(
         identity,
         expectation.as_ref(),
         dolby_vision,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+/// A captured copy pipe's index, as a copy that promised (or did not promise)
+/// to keep its in-band HEVC parameter sets.
+#[cfg(test)]
+pub(crate) async fn index_pipe_bytes(pipe: &[u8], retains_parameter_sets: bool) -> IndexOutcome {
+    index_stream_with_progress(
+        pipe,
+        SourceIdentity::new(1, 1, "captured-pipe"),
+        None,
+        DolbyVisionPass::Untouched,
+        retains_parameter_sets,
         None,
         None,
         None,
@@ -1191,6 +1388,7 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     identity: SourceIdentity,
     expectation: Option<&VideoCompletionExpectation>,
     dolby_vision: DolbyVisionPass,
+    retains_parameter_sets: bool,
     progress: Option<&IndexProgress>,
     refit: Option<Arc<plurx_core::transcode::dv_refit_serve::ServedCurveTable>>,
     refit_origin: Option<RefitPacketOrigin>,
@@ -1224,7 +1422,14 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     // and refuse a varying title here rather than mid-playback.
     let mut promotion: Option<PromotionInputs> = None;
     let mut parameter_sets_constant = true;
+    // A copy that keeps its sets because they change is entered by a seek at
+    // any keyframe. One that does not repeat the sets in force there gets them
+    // from this record, written when a generation serves it.
+    let mut entry_sets: Option<fmp4::HevcEntrySetsScan> = None;
     let mut hdr10 = fmp4::Hdr10IndexMetadata::default();
+    // Whether the copy this describes promised its in-band parameter sets and
+    // no fragment has shown one yet.
+    let mut awaiting_parameter_sets = retains_parameter_sets;
     let mut buf = vec![0u8; READ_CHUNK];
 
     loop {
@@ -1443,6 +1648,22 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                         }
                     }
                     let fragment = fragment;
+                    if retains_parameter_sets {
+                        let followed = match entry_sets.as_mut() {
+                            Some(scan) => scan.row(init, &fragment),
+                            None => fmp4::HevcEntrySetsScan::new(init)
+                                .and_then(|scan| entry_sets.insert(scan).row(init, &fragment)),
+                        };
+                        if let Err(error) = followed {
+                            return IndexOutcome::Unsupported(format!(
+                                "following the parameter sets: {error}"
+                            ));
+                        }
+                    }
+                    if awaiting_parameter_sets {
+                        awaiting_parameter_sets =
+                            !fmp4::carries_in_band_parameter_sets(init, &fragment);
+                    }
                     let mut row = match IndexRow::from_fragment(&fragment, init) {
                         Ok(row) => row,
                         Err(reason) => return IndexOutcome::Unsupported(reason.into()),
@@ -1662,9 +1883,20 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
             "validating the HEVC decoder configuration: {error}"
         ));
     }
+    // Retention is chosen only for a source whose sets change in band, and a
+    // retaining copy skips the configuration proof. FFmpeg 9.1's hvc1 muxer
+    // drops the sets of an Annex B source (8.1.3 keeps them), so a stream
+    // with none left is that loss: every later picture would decode against
+    // the opening definitions.
+    if awaiting_parameter_sets {
+        return IndexOutcome::Unsupported(
+            "the copy dropped the in-band HEVC parameter sets it has to keep".into(),
+        );
+    }
 
     let mut built = FragmentIndex::new(timescale, rows, init_sha, identity);
     built.promotion = promotion;
+    built.promotion.entry_sets = entry_sets.map(|scan| scan.finish()).unwrap_or_default();
     built.parameter_sets_constant = parameter_sets_constant;
     if fitted {
         built.dv_refit_origin = resolved_refit_origin;
@@ -1709,11 +1941,21 @@ pub(crate) fn converted_dolby_vision_record(
         .map_err(|error| error.to_string())
 }
 
-// The current hvc1 muxer drops in-band parameter sets after the conversion
-// filter. Do not claim a fitted retaining identity, even with known DTS.
-fn fitted_parameter_set_refusal(video: transcode::CopyVideoOptions) -> Option<&'static str> {
-    (video.dolby_vision_refit().is_some() && video.retains_hevc_parameter_sets())
-        .then_some("fitted copy cannot preserve the required in-band HEVC parameter sets with the current muxer")
+// A copy whose packets go through the Annex B conversion filter (a fitted one,
+// or one that promotes its record) cannot count on the hvc1 muxer to keep
+// in-band parameter sets: FFmpeg 8.1.3 does, 9.1 drops them. Do not claim a
+// retaining identity for either, even with known DTS. A retaining copy skips
+// the configuration proof, so nothing later would notice the loss.
+fn retained_parameter_set_refusal(video: transcode::CopyVideoOptions) -> Option<&'static str> {
+    if !video.retains_hevc_parameter_sets() {
+        return None;
+    }
+    if video.dolby_vision_refit().is_some() {
+        return Some("fitted copy cannot preserve the required in-band HEVC parameter sets with the current muxer");
+    }
+    video.promotes_parameter_sets().then_some(
+        "a copy that promotes its HEVC configuration cannot preserve parameter sets that change in band",
+    )
 }
 
 fn identity_for_transform(
@@ -1725,10 +1967,11 @@ fn identity_for_transform(
     if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
         // A failed pre-repair P5 index is a terminal persisted refusal.
         // Move only the affected recipe so it can rebuild after upgrading.
+        // 2: sources whose parameter sets are only in the header.
         if !video.retains_hevc_parameter_sets()
             && transcode::hevc_copy_tag_for_source(file, video.preserves_dolby_vision()) == "dvh1"
         {
-            recipe.push("--plurx-dvh1-completeness=1".into());
+            recipe.push("--plurx-dvh1-completeness=2".into());
         }
         recipe.push(format!(
             "--plurx-hdr10-index={}",
@@ -1738,6 +1981,12 @@ fn identity_for_transform(
             "--plurx-hevc-proof={}",
             plurx_core::hevc_configuration::REVISION
         ));
+        if video.retains_hevc_parameter_sets() {
+            recipe.push(format!(
+                "--plurx-hevc-entry-sets={}",
+                plurx_core::hevc_configuration::ENTRY_SETS_REVISION
+            ));
+        }
     }
     if let (true, Some(transform)) = (video.converts_dolby_vision(), transform) {
         recipe.push(format!("--plurx-output-transform={transform}"));
@@ -1876,6 +2125,71 @@ pub fn video_identities_with_transforms(
         }
     }
     identities
+}
+
+/// Every copy-video identity this node would build for a file, paired with the
+/// argv fingerprint that names it.
+pub async fn fragment_index_video_identity_options(
+    store: &dyn Store,
+    file: &MediaFile,
+    have_dovi: bool,
+    convert: bool,
+) -> Result<Vec<(transcode::CopyVideoOptions, String)>, StoreError> {
+    let probe_json = store.get_file_probe_json(file.id).await?;
+    let refit = crate::dv_refit_serving::index_digest(store, file, convert)
+        .await
+        .map_err(StoreError::Task)?;
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    Ok(video_identities_with_transforms(
+        file,
+        probe_json.as_deref(),
+        have_dovi,
+        convert,
+        refit,
+        hdr10plus,
+    )
+    .into_iter()
+    .map(|video| {
+        let fingerprint = identity_for(file, video).argv_fingerprint;
+        (video, fingerprint)
+    })
+    .collect())
+}
+
+/// Every copy-video identity any node may build for `file`, over every Dolby
+/// Vision capability, without repeats: which node asks must not decide which
+/// identities count. The file's facts are read once for all of them.
+pub async fn video_identity_options_any_node(
+    store: &dyn Store,
+    file: &MediaFile,
+) -> Result<Vec<(transcode::CopyVideoOptions, String)>, StoreError> {
+    let probe_json = store.get_file_probe_json(file.id).await?;
+    // Read as a converting node: the enumeration drops it for the others.
+    let refit = crate::dv_refit_serving::index_digest(store, file, true)
+        .await
+        .map_err(StoreError::Task)?;
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    let mut all: Vec<(transcode::CopyVideoOptions, String)> = Vec::new();
+    for (have_dovi, convert) in [(false, false), (true, false), (false, true), (true, true)] {
+        for video in video_identities_with_transforms(
+            file,
+            probe_json.as_deref(),
+            have_dovi,
+            convert,
+            refit,
+            hdr10plus,
+        ) {
+            let fingerprint = identity_for(file, video).argv_fingerprint;
+            if !all.iter().any(|(_, known)| *known == fingerprint) {
+                all.push((video, fingerprint));
+            }
+        }
+    }
+    Ok(all)
 }
 
 /// What this pass must do about the muxer's Dolby Vision record.
@@ -2283,6 +2597,8 @@ const DV_TITLE_SCAN_GRACE: Duration = Duration::from_secs(10 * 60);
 /// the child's fd plumbing fixed-size (outputs past the first take fds 4–7).
 const MAX_PASS_OUTPUTS: usize = 5;
 
+/// [`shared_index_pass`] for one identity.
+#[cfg(test)]
 fn index_pass(
     file: &MediaFile,
     video: transcode::CopyVideoOptions,
@@ -2546,347 +2862,6 @@ async fn probe_completion_expectation_inner(
         expectation,
         subtitle_tracks,
         dv_refit_origin,
-    })
-}
-
-trait SourceIndexHooks: std::any::Any + Send + Sync {
-    fn before_spawn(&self) -> crate::seam_hooks::HookFuture<'_>;
-    fn after_spawn(&self, pid: u32) -> crate::seam_hooks::HookFuture<'_>;
-    fn before_reap_retry(&self) -> crate::seam_hooks::HookFuture<'_>;
-    fn inject_wait_failure(&self) -> bool;
-    #[cfg(any(test, feature = "test-support"))]
-    fn as_any(&self) -> &dyn std::any::Any;
-}
-struct NoSourceIndexHooks;
-impl SourceIndexHooks for NoSourceIndexHooks {
-    fn before_spawn(&self) -> crate::seam_hooks::HookFuture<'_> {
-        Box::pin(crate::seam_hooks::HookReady)
-    }
-    fn after_spawn(&self, _: u32) -> crate::seam_hooks::HookFuture<'_> {
-        Box::pin(crate::seam_hooks::HookReady)
-    }
-    fn before_reap_retry(&self) -> crate::seam_hooks::HookFuture<'_> {
-        Box::pin(crate::seam_hooks::HookReady)
-    }
-    fn inject_wait_failure(&self) -> bool {
-        false
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-static NO_SOURCE_INDEX_HOOKS: NoSourceIndexHooks = NoSourceIndexHooks;
-/// Per actual manager, with identical no-op hook fields/awaits in production.
-pub struct SourceIndexHookOwner {
-    slot: crate::seam_hooks::HookSlot<dyn SourceIndexHooks>,
-}
-impl Default for SourceIndexHookOwner {
-    fn default() -> Self {
-        Self {
-            slot: crate::seam_hooks::HookSlot::new(&NO_SOURCE_INDEX_HOOKS),
-        }
-    }
-}
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Default)]
-struct PausingSourceIndexHooks {
-    before: crate::seam_hooks::PauseSlot,
-    after: crate::seam_hooks::PauseSlot,
-    retry: crate::seam_hooks::PauseSlot,
-    failed_wait: std::sync::atomic::AtomicBool,
-    spawned_pid: std::sync::atomic::AtomicU32,
-    #[cfg(all(any(test, feature = "test-support"), unix))]
-    closed_parents: std::sync::atomic::AtomicUsize,
-    #[cfg(all(any(test, feature = "test-support"), unix))]
-    open_parent_at_settlement: std::sync::atomic::AtomicBool,
-}
-#[cfg(any(test, feature = "test-support"))]
-impl SourceIndexHooks for PausingSourceIndexHooks {
-    fn before_spawn(&self) -> crate::seam_hooks::HookFuture<'_> {
-        self.before.hold()
-    }
-    fn after_spawn(&self, pid: u32) -> crate::seam_hooks::HookFuture<'_> {
-        self.spawned_pid
-            .store(pid, std::sync::atomic::Ordering::Release);
-        self.after.hold()
-    }
-    fn before_reap_retry(&self) -> crate::seam_hooks::HookFuture<'_> {
-        self.retry.hold()
-    }
-    fn inject_wait_failure(&self) -> bool {
-        self.failed_wait
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-impl SourceIndexHookOwner {
-    fn record_parent_closed(&self, _closed: bool) {
-        #[cfg(all(any(test, feature = "test-support"), unix))]
-        {
-            let hooks = self.test_hooks();
-            hooks
-                .open_parent_at_settlement
-                .fetch_or(!_closed, std::sync::atomic::Ordering::Release);
-            hooks
-                .closed_parents
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
-    }
-    #[cfg(all(any(test, feature = "test-support"), unix))]
-    pub fn assert_closed_parent_settlements(&self) {
-        let hooks = self.test_hooks();
-        assert!(
-            hooks
-                .closed_parents
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 0
-        );
-        assert!(!hooks
-            .open_parent_at_settlement
-            .load(std::sync::atomic::Ordering::Acquire));
-    }
-}
-#[cfg(any(test, feature = "test-support"))]
-impl SourceIndexHookOwner {
-    fn test_hooks(&self) -> &PausingSourceIndexHooks {
-        self.slot
-            .get_or_install(|| Box::new(PausingSourceIndexHooks::default()))
-            .as_any()
-            .downcast_ref()
-            .expect("Source index test hooks")
-    }
-    pub fn pause_before_spawn(&self) -> Arc<crate::seam_hooks::AsyncPause> {
-        self.test_hooks().before.arm("source_index_before_spawn")
-    }
-    pub fn pause_after_spawn(&self) -> Arc<crate::seam_hooks::AsyncPause> {
-        self.test_hooks().after.arm("source_index_after_spawn")
-    }
-    pub(crate) fn pause_after_spawn_for(
-        &self,
-        bound: std::time::Duration,
-    ) -> Arc<crate::seam_hooks::AsyncPause> {
-        self.test_hooks()
-            .after
-            .arm_for("source_index_after_spawn", bound)
-    }
-    pub fn pause_after_wait_failure(&self) -> Arc<crate::seam_hooks::AsyncPause> {
-        self.test_hooks()
-            .failed_wait
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.test_hooks().retry.arm("source_index_reap_retry")
-    }
-    pub fn spawned_pid(&self) -> u32 {
-        self.test_hooks()
-            .spawned_pid
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-struct SourceIndexExecution<'a> {
-    authority: &'a plurx_core::sharing_source_sessions::SourceSessionWriteAuthority,
-    store: &'a dyn plurx_core::store::Store,
-    source: &'a crate::fragment_index_cluster::SourceFence,
-    deadline: Instant,
-    hooks: &'a SourceIndexHookOwner,
-}
-
-/// Private admitted scan ownership; retained by the Source viewer actor until
-/// the actual child and pipe tasks have settled. No wire constructor.
-pub(crate) struct SourceIndexOperation {
-    assignment: plurx_core::sharing_source_sessions::SourceDispatchAssignment,
-    state: Arc<SourceIndexState>,
-    cancel: tokio_util::sync::CancellationToken,
-}
-/// Minted only after this actual scan's child and pipe tasks have settled.
-/// It is neither route authority nor a general capacity-release capability.
-pub(crate) struct SourceIndexSettlement {
-    assignment: plurx_core::sharing_source_sessions::SourceDispatchAssignment,
-}
-impl SourceIndexSettlement {
-    pub(crate) fn matches(
-        &self,
-        assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
-    ) -> bool {
-        self.assignment.same_identity(assignment)
-    }
-}
-struct SourceIndexState {
-    permit: std::sync::Mutex<Option<crate::vodencode::EncodePermit>>,
-    result: std::sync::Mutex<Option<IndexBuild>>,
-    settled: std::sync::atomic::AtomicBool,
-    changed: tokio::sync::Notify,
-}
-impl SourceIndexOperation {
-    pub(crate) fn cancel(&self) {
-        self.cancel.cancel();
-    }
-    pub(crate) async fn settle(&self) -> SourceIndexSettlement {
-        loop {
-            let notified = self.state.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self
-                .state
-                .settled
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                return SourceIndexSettlement {
-                    assignment: self.assignment.clone(),
-                };
-            }
-            notified.await;
-        }
-    }
-    pub(crate) async fn outcome(&self) -> Result<IndexBuild, String> {
-        let _receipt = self.settle().await;
-        self.state
-            .result
-            .lock()
-            .map_err(|_| "Source index result poisoned".to_owned())?
-            .take()
-            .ok_or_else(|| "Source index result was already consumed".to_owned())
-    }
-}
-
-/// Source copy indexing uses current bounded stored H264/HEVC completion
-/// evidence. Missing/ambiguous evidence never starts a fallback live probe.
-#[allow(clippy::too_many_arguments)]
-/// The copies a Source cold index scans: any H264/HEVC copy, Dolby Vision
-/// included. [`index_pass`] takes the strip, preserve and Profile 7 → 8.1
-/// passes from the same options the copy is cut with, exactly as local
-/// indexing does.
-fn source_index_admits(file: &MediaFile) -> bool {
-    matches!(file.video_codec.as_deref(), Some("h264" | "hevc" | "h265"))
-}
-
-#[allow(clippy::too_many_arguments)] // exact fenced Source inputs and owned resources
-pub(crate) fn start_source_index(
-    file: MediaFile,
-    source: crate::fragment_index_cluster::SourceFence,
-    stored_probe: String,
-    video: transcode::CopyVideoOptions,
-    runtime_cache: std::path::PathBuf,
-    deadline: Instant,
-    permit: crate::vodencode::EncodePermit,
-    authority: Box<plurx_core::sharing_source_sessions::SourceSessionWriteAuthority>,
-    store: Arc<dyn plurx_core::store::Store>,
-    hooks: Arc<SourceIndexHookOwner>,
-) -> Result<SourceIndexOperation, String> {
-    if !source_index_admits(&file)
-        || Instant::now() >= deadline
-        || file.id.to_string() != authority.assignment().binding().file_id().as_str()
-    {
-        return Err("Source index supports bounded H264/HEVC copy only".into());
-    }
-    if stored_probe.len() > 1024 * 1024 {
-        return Err("Source index has no bounded stored completion evidence".into());
-    }
-    let raw = stored_probe.as_str();
-    let expectation = completion_expectation_from_probe(raw, source.object_version()).map_err(
-        |error| match error {
-            CompletionExpectationError::Unsupported(reason)
-            | CompletionExpectationError::Unverified(reason) => reason,
-        },
-    )?;
-    #[cfg(unix)]
-    let input = "/dev/fd/3".to_owned();
-    #[cfg(windows)]
-    let input = crate::ffmpeg::windows_source_path(&source.handle)?
-        .to_string_lossy()
-        .into_owned();
-    let mut pass = index_pass(&file, video, Some(&input), expectation, None)?;
-    // Same conservative CPU4 resource estimate as Source copy: one decoder,
-    // one audio encoder and explicitly bounded filter pools.
-    let mut at = 0;
-    while at < pass.args.len() {
-        if pass.args[at] == "-i" {
-            pass.args
-                .splice(at..at, ["-threads".to_owned(), "1".to_owned()]);
-            at += 2;
-        }
-        at += 1;
-    }
-    pass.args.splice(
-        0..0,
-        [
-            "-filter_threads".to_owned(),
-            "1".to_owned(),
-            "-filter_complex_threads".to_owned(),
-            "1".to_owned(),
-        ],
-    );
-    let output = pass.args.len().saturating_sub(1);
-    pass.args
-        .splice(output..output, ["-threads:a".to_owned(), "1".to_owned()]);
-    let state = Arc::new(SourceIndexState {
-        permit: std::sync::Mutex::new(Some(permit)),
-        result: std::sync::Mutex::new(None),
-        settled: std::sync::atomic::AtomicBool::new(false),
-        changed: tokio::sync::Notify::new(),
-    });
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let assignment = authority.assignment().clone();
-    let owned = Arc::clone(&state);
-    let owned_cancel = cancel.clone();
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        let (fd, handoff) = {
-            use std::os::fd::AsRawFd;
-            (Some(source.handle.as_raw_fd()), None)
-        };
-        #[cfg(windows)]
-        let (fd, handoff) = (None, Some((source.handle.as_ref(), Path::new(&input))));
-        let mut result = if Instant::now() >= deadline
-            || !source.unchanged_in_place()
-            || authority
-                .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-                .is_err()
-        {
-            IndexBuild::plain(IndexOutcome::Unsupported(
-                "Source index authority or start deadline expired".into(),
-            ))
-        } else {
-            let execution = SourceIndexExecution {
-                authority: &authority,
-                store: store.as_ref(),
-                source: &source,
-                deadline,
-                hooks: &hooks,
-            };
-            first_build(
-                build_with_args_owned(
-                    &file,
-                    pass,
-                    fd,
-                    handoff,
-                    &runtime_cache,
-                    deadline.saturating_duration_since(Instant::now()),
-                    Instant::now(),
-                    None,
-                    Some(&owned_cancel),
-                    Some(&execution),
-                )
-                .await,
-            )
-        };
-        result.source_unchanged = source.unchanged_in_place();
-        *owned.result.lock().expect("Source index result") = Some(result);
-        crate::fragment_index_cluster::close_source_before_settlement(source, |closed| {
-            hooks.record_parent_closed(closed);
-        });
-        // Publish settlement only after dropping the parent descriptor and actual permit.
-        drop(owned.permit.lock().expect("Source index permit").take());
-        owned
-            .settled
-            .store(true, std::sync::atomic::Ordering::Release);
-        owned.changed.notify_waiters();
-    });
-    Ok(SourceIndexOperation {
-        assignment,
-        state,
-        cancel,
     })
 }
 
@@ -3252,15 +3227,21 @@ async fn build_attested_pass(
         return Vec::new();
     }
     if videos.len() > MAX_PASS_OUTPUTS {
-        return refuse_all(IndexOutcome::Unsupported(format!(
-            "one index pass writes at most {MAX_PASS_OUTPUTS} identities, not {}",
-            videos.len()
-        )));
+        return refuse_all(run_failure(
+            IndexFailureCode::IndexProcessFailed,
+            format!(
+                "one index pass writes at most {MAX_PASS_OUTPUTS} identities, not {}",
+                videos.len()
+            ),
+            false,
+        ));
     }
     #[cfg(windows)]
     let path = match crate::ffmpeg::windows_source_path(source) {
         Ok(path) => path,
-        Err(reason) => return refuse_all(IndexOutcome::Unsupported(reason)),
+        Err(reason) => {
+            return refuse_all(run_failure(IndexFailureCode::IndexSourceIo, reason, true))
+        }
     };
     let (probed, started) = match probe_completion_expectation(
         source,
@@ -3282,7 +3263,7 @@ async fn build_attested_pass(
     let mut outputs = Vec::with_capacity(videos.len());
     let mut slots = Vec::with_capacity(videos.len());
     for (slot, video) in videos.iter().enumerate() {
-        if let Some(reason) = fitted_parameter_set_refusal(*video) {
+        if let Some(reason) = retained_parameter_set_refusal(*video) {
             builds[slot] = Some(IndexBuild::plain(IndexOutcome::Unsupported(reason.into())));
             continue;
         }
@@ -3290,8 +3271,10 @@ async fn build_attested_pass(
             Ok(mut output) => {
                 if let Some(digest) = video.dolby_vision_refit() {
                     let Some(store) = store else {
-                        builds[slot] = Some(IndexBuild::plain(IndexOutcome::Unsupported(
-                            "a fitted index needs its curve store".into(),
+                        builds[slot] = Some(IndexBuild::plain(run_failure(
+                            IndexFailureCode::IndexProcessFailed,
+                            "a fitted index needs its curve store",
+                            false,
                         )));
                         continue;
                     };
@@ -3332,17 +3315,24 @@ async fn build_attested_pass(
                             )));
                             continue;
                         }
+                        // The store could not be read, or what it returned
+                        // could not be used: nothing about the file.
                         Err(error) => {
-                            builds[slot] =
-                                Some(IndexBuild::plain(IndexOutcome::Unsupported(error)));
+                            builds[slot] = Some(IndexBuild::plain(run_failure(
+                                IndexFailureCode::IndexProcessFailed,
+                                format!("reading the fitted index's curves: {error}"),
+                                true,
+                            )));
                             continue;
                         }
                     }
                 }
                 if let Some(digest) = video.hdr10plus_generated() {
                     let Some(store) = store else {
-                        builds[slot] = Some(IndexBuild::plain(IndexOutcome::Unsupported(
-                            "a generated-HDR10+ index needs its scan store".into(),
+                        builds[slot] = Some(IndexBuild::plain(run_failure(
+                            IndexFailureCode::IndexProcessFailed,
+                            "a generated-HDR10+ index needs its scan store",
+                            false,
                         )));
                         continue;
                     };
@@ -3362,8 +3352,11 @@ async fn build_attested_pass(
                             continue;
                         }
                         Err(error) => {
-                            builds[slot] =
-                                Some(IndexBuild::plain(IndexOutcome::Unsupported(error)));
+                            builds[slot] = Some(IndexBuild::plain(run_failure(
+                                IndexFailureCode::IndexProcessFailed,
+                                format!("reading the generated-HDR10+ scan: {error}"),
+                                true,
+                            )));
                             continue;
                         }
                     };
@@ -3440,12 +3433,16 @@ async fn build_attested_pass(
                 {
                     Ok(input) => Some(input),
                     Err(error) => {
-                        return refuse_all(IndexOutcome::Unsupported(format!(
-                            "source input unavailable: {error}"
-                        )))
+                        return refuse_all(run_failure(
+                            IndexFailureCode::IndexSourceIo,
+                            format!("source input unavailable: {error}"),
+                            true,
+                        ))
                     }
                 },
-                Err(error) => return refuse_all(IndexOutcome::Unsupported(error)),
+                Err(error) => {
+                    return refuse_all(run_failure(IndexFailureCode::IndexSourceIo, error, true))
+                }
             },
             None => None,
         };
@@ -3486,9 +3483,11 @@ async fn build_attested_pass(
                 Ok(()) => built,
                 Err(error) => (0..output_count)
                     .map(|_| {
-                        IndexBuild::plain(IndexOutcome::Unsupported(format!(
-                            "source input cleanup did not settle: {error}"
-                        )))
+                        IndexBuild::plain(run_failure(
+                            IndexFailureCode::IndexProcessFailed,
+                            format!("source input cleanup did not settle: {error}"),
+                            true,
+                        ))
                     })
                     .collect(),
             },
@@ -3560,6 +3559,16 @@ async fn build_with_args(
         .await,
     )
 }
+#[cfg(target_os = "linux")]
+async fn settle_original_index_group(pid: u32) {
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    while !plurx_core::process::bounded::source_group_quiescent(pid as i32, false)
+        .await
+        .unwrap_or(false)
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn build_with_args_shared(
@@ -3573,49 +3582,10 @@ async fn build_with_args_shared(
     progress: Option<SharedIndexProgress>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Vec<IndexBuild> {
-    // The local index scheduler owns cancellation without a replicated
-    // SourceIndexExecution. Preserve that scope through the actual child wait.
+    // The local index scheduler owns cancellation. Preserve that scope through
+    // the actual child wait.
     let inherited = plurx_core::process::bounded::cancellation();
     let cancel = cancel.or(inherited.as_ref());
-    build_with_args_owned(
-        file,
-        pass,
-        source_fd,
-        source_handoff,
-        runtime_cache,
-        budget,
-        started,
-        progress,
-        cancel,
-        None,
-    )
-    .await
-}
-
-#[cfg(target_os = "linux")]
-async fn settle_original_index_group(pid: u32) {
-    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-    while !plurx_core::process::bounded::source_group_quiescent(pid as i32, false)
-        .await
-        .unwrap_or(false)
-    {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn build_with_args_owned(
-    file: &MediaFile,
-    pass: IndexPass,
-    source_fd: Option<SourceFd>,
-    source_handoff: Option<(&std::fs::File, &Path)>,
-    runtime_cache: &Path,
-    budget: Duration,
-    started: Instant,
-    progress: Option<SharedIndexProgress>,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
-    source_owned: Option<&SourceIndexExecution<'_>>,
-) -> Vec<IndexBuild> {
     let IndexPass {
         args,
         outputs,
@@ -3639,11 +3609,15 @@ async fn build_with_args_owned(
     if outputs.is_empty() {
         return Vec::new();
     }
-    if outputs.len() > MAX_PASS_OUTPUTS || (source_owned.is_some() && outputs.len() > 1) {
-        return all(IndexOutcome::Unsupported(format!(
-            "this index pass cannot write {} identities at once",
-            outputs.len()
-        )));
+    if outputs.len() > MAX_PASS_OUTPUTS {
+        return all(run_failure(
+            IndexFailureCode::IndexProcessFailed,
+            format!(
+                "this index pass cannot write {} identities at once",
+                outputs.len()
+            ),
+            false,
+        ));
     }
     if let Some(plan) = &ride_along {
         tracing::info!(
@@ -3661,7 +3635,11 @@ async fn build_with_args_owned(
     }
 
     if cancel.is_some_and(|token| token.is_cancelled()) {
-        return all(IndexOutcome::Unsupported("index cancelled".into()));
+        return all(run_failure(
+            IndexFailureCode::IndexProcessFailed,
+            "index cancelled",
+            true,
+        ));
     }
     // The siblings' pipes: output `i` writes to fd `3 + i` in the child.
     // Both ends are close-on-exec, so no other child inherits a writer and
@@ -3687,8 +3665,10 @@ async fn build_with_args_owned(
     }
     #[cfg(not(unix))]
     if outputs.len() > 1 {
-        return all(IndexOutcome::Unsupported(
-            "this platform builds one identity per index pass".into(),
+        return all(run_failure(
+            IndexFailureCode::IndexProcessFailed,
+            "this platform builds one identity per index pass",
+            false,
         ));
     }
     // The HEVC source tap's output: on Unix the fd after the siblings'.
@@ -3715,9 +3695,11 @@ async fn build_with_args_owned(
     let mut command = tokio::process::Command::new(ffmpeg_bin());
     if ride_along.is_some() {
         if let Err(error) = crate::subtitle_ride_along::configure_stage_limits(&mut command) {
-            return all(IndexOutcome::Unsupported(format!(
-                "bounded subtitle output unavailable: {error}"
-            )));
+            return all(run_failure(
+                IndexFailureCode::IndexProcessFailed,
+                format!("bounded subtitle output unavailable: {error}"),
+                true,
+            ));
         }
     }
     crate::producer_spawn::configure_ffmpeg_runtime(&mut command, runtime_cache);
@@ -3760,48 +3742,6 @@ async fn build_with_args_owned(
     }
     #[cfg(not(windows))]
     let _ = source_handoff;
-    if let Some(execution) = source_owned {
-        execution.hooks.slot.get().before_spawn().await;
-        let now = crate::fragment_index_cluster::unix_ms();
-        if Instant::now() >= execution.deadline
-            || cancel.is_some_and(|token| token.is_cancelled())
-            || execution
-                .authority
-                .validate_observation_freshness(now)
-                .is_err()
-        {
-            return all(IndexOutcome::Unsupported(
-                "Source scan permission expired before spawn".into(),
-            ));
-        }
-        let physical = crate::fragment_index_cluster::open_source_playback_fence(
-            file,
-            Some(execution.source.object_version()),
-        )
-        .await;
-        if physical.is_err() {
-            return all(IndexOutcome::Unsupported(
-                "Source scan physical identity changed".into(),
-            ));
-        }
-        if !matches!(
-            execution
-                .store
-                .authorize_source_index_preparation(execution.authority)
-                .await,
-            Ok(true)
-        ) || execution
-            .authority
-            .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-            .is_err()
-            || Instant::now() >= execution.deadline
-            || cancel.is_some_and(|token| token.is_cancelled())
-        {
-            return all(IndexOutcome::Unsupported(
-                "Source scan current authority unavailable".into(),
-            ));
-        }
-    }
     let source_pause = plurx_core::process::bounded::source_pause_controller();
     // The read-rate sample below times this read alone, and only when no pause
     // was asked for during it: an uncredited hold would count as reading.
@@ -3814,9 +3754,11 @@ async fn build_with_args_owned(
         Some(control) => match control.enlist(&source_cancel).await {
             Ok(guard) => Some(guard),
             Err(error) => {
-                return all(IndexOutcome::Unsupported(format!(
-                    "source scan did not enter active service: {error}"
-                )))
+                return all(run_failure(
+                    IndexFailureCode::IndexProcessFailed,
+                    format!("source scan did not enter active service: {error}"),
+                    true,
+                ))
             }
         },
         None => None,
@@ -3829,9 +3771,11 @@ async fn build_with_args_owned(
         match descriptors.prepare(&mut command, crate::producer_spawn::ChildStdios::CAPTURED) {
             Ok(manifest) => manifest,
             Err(error) => {
-                return all(IndexOutcome::Unsupported(format!(
-                    "preparing index descriptors: {error}"
-                )))
+                return all(run_failure(
+                    IndexFailureCode::IndexProcessFailed,
+                    format!("preparing index descriptors: {error}"),
+                    true,
+                ))
             }
         };
     let (mut child, _child_job) =
@@ -3883,14 +3827,6 @@ async fn build_with_args_owned(
         )
         .transient(true)
     });
-    if let Some(execution) = source_owned {
-        execution
-            .hooks
-            .slot
-            .get()
-            .after_spawn(child.id().unwrap_or(0))
-            .await;
-    }
     let stdout = child.stdout.take();
     #[cfg(unix)]
     let (sibling_readers, tap_reader) = match (stdout.is_some(), sibling_readers, tap_reader) {
@@ -3905,7 +3841,7 @@ async fn build_with_args_owned(
     let (Some(stdout), Some(sibling_readers), Some(tap_reader)) =
         (stdout, sibling_readers, tap_reader)
     else {
-        if source_owned.is_some() || cancel.is_some() {
+        if cancel.is_some() {
             let _ = child.start_kill();
             loop {
                 match child.wait().await {
@@ -4008,6 +3944,7 @@ async fn build_with_args_owned(
         identities[0].clone(),
         &expectation,
         first.dolby_vision,
+        first.video.retains_hevc_parameter_sets(),
         first.refit,
         first.refit_origin.or(refit_origin),
         first.hdr10plus,
@@ -4024,6 +3961,7 @@ async fn build_with_args_owned(
             identity.clone(),
             &expectation,
             output.dolby_vision,
+            output.video.retains_hevc_parameter_sets(),
             output.refit,
             output.refit_origin.or(refit_origin),
             output.hdr10plus,
@@ -4118,15 +4056,7 @@ async fn build_with_args_owned(
         }
         let _ = child.start_kill();
     }
-    let status =
-        if source_owned.is_some_and(|execution| execution.hooks.slot.get().inject_wait_failure()) {
-            Ok(Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "injected initial Source scan wait failure",
-            )))
-        } else {
-            tokio::time::timeout(Duration::from_secs(5), child.wait()).await
-        };
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     let rows = observed.lock().map(|value| value.2).unwrap_or_default();
     let exit_category = match status {
         Ok(Ok(status)) if status.success() => Some("success".to_owned()),
@@ -4200,18 +4130,15 @@ async fn build_with_args_owned(
             Some("exit_grace_exceeded".to_owned())
         }
     };
-    if (source_owned.is_some() || cancel.is_some())
+    if cancel.is_some()
         && matches!(
             exit_category.as_deref(),
             Some("wait_failed" | "exit_grace_exceeded")
         )
     {
-        // Both supervised Source work and an awaited local cancellation retain
-        // their admission here. A failed/timed-out wait is not physical exit.
+        // An awaited local cancellation retains its admission here. A
+        // failed/timed-out wait is not physical exit.
         let _ = child.start_kill();
-        if let Some(execution) = source_owned {
-            execution.hooks.slot.get().before_reap_retry().await;
-        }
         loop {
             match child.wait().await {
                 Ok(_) => break,
@@ -4318,6 +4245,7 @@ async fn index_output<R: AsyncRead + Unpin>(
     identity: SourceIdentity,
     expectation: &VideoCompletionExpectation,
     dolby_vision: DolbyVisionPass,
+    retains_parameter_sets: bool,
     refit: Option<Arc<plurx_core::transcode::dv_refit_serve::ServedCurveTable>>,
     refit_origin: Option<RefitPacketOrigin>,
     hdr10plus: Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
@@ -4329,6 +4257,7 @@ async fn index_output<R: AsyncRead + Unpin>(
         identity,
         Some(expectation),
         dolby_vision,
+        retains_parameter_sets,
         progress,
         refit,
         refit_origin,
@@ -4374,6 +4303,26 @@ fn sibling_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd
 /// was read to its end and every unit of it parsed. A short or unreadable reader is no evidence about the source
 /// either way, so it fails the pass as transient and is never stored as a
 /// refusal.
+///
+/// A video shortfall (`index_video_shortfall`) that passes the same evidence
+/// becomes `source_video_short`, a verdict about the file: the selected video
+/// ends before its own declared duration. One that is still here came from a
+/// child that exited successfully (any other exit has replaced it), and it
+/// stands only when the damaged-read scan reached the end of stderr and saw
+/// no fault, and an HEVC pass's tap was read whole. A damaged read can stop
+/// the video early too, so with one observed the pass failed as a built
+/// index would, and without the scan nothing vouches for the reads. A tap the
+/// scan refused for anything but the source's own configuration (a truncated
+/// stream, a parser limit) vouches for nothing either: the plain shortfall
+/// stays, which is not a verdict.
+///
+/// Video content FFmpeg read and could not parse, with no read or demux error
+/// in the pass and an HEVC tap read whole, is `source_video_damaged`: the
+/// units are left out of every index of this file, whether or not it covers
+/// the duration, so that too is a verdict about the file. Only a pass of one
+/// output gives it: the log is the whole child's and does not say which
+/// output's filter spoke, so a shared pass fails as a pass and each identity
+/// then builds alone.
 fn finish_header_scans(
     outcomes: &mut [IndexOutcome],
     hevc: bool,
@@ -4381,9 +4330,13 @@ fn finish_header_scans(
     evidence: Option<HevcEvidence>,
     expectation: &VideoCompletionExpectation,
 ) {
+    let shortfall = |outcome: &IndexOutcome| {
+        matches!(outcome, IndexOutcome::Failed(failure)
+            if failure.code == IndexFailureCode::IndexVideoShortfall)
+    };
     if !outcomes
         .iter()
-        .any(|outcome| matches!(outcome, IndexOutcome::Built(_)))
+        .any(|outcome| matches!(outcome, IndexOutcome::Built(_)) || shortfall(outcome))
     {
         return;
     }
@@ -4391,44 +4344,88 @@ fn finish_header_scans(
     // corrects), so a truncated or corrupt source no longer fails the child.
     // FFmpeg's own messages for it are matched in the stderr scan instead.
     let fault = faults.as_ref().and_then(|faults| faults.fault());
+    // The tap may refuse the same units it parses for itself, so only its
+    // whole read is asked for, not a sound scan.
+    let content = faults
+        .as_ref()
+        .and_then(|faults| faults.content_fault())
+        .filter(|_| outcomes.len() == 1)
+        .filter(|_| !hevc || matches!(evidence, Some(Ok(_))));
     let version = || expectation.source_object_version.clone();
+    let tap_unsound = matches!(&evidence, Some(Ok(scan))
+        if scan.refusal().is_some() && !scan.refused_configuration());
     let proof = match evidence {
         Some(Ok(scan)) => Ok(scan.finish(version(), expectation.stream_index)),
         Some(Err(error)) => Err(error.to_string()),
         None => Err("the pass ended before its HEVC source tap reader did".to_owned()),
     };
     for outcome in outcomes {
-        if let IndexOutcome::Built(index) = outcome {
-            if let Some(fault) = fault {
-                *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
+        let (rows, short) = match &*outcome {
+            IndexOutcome::Built(index) => (index.rows.len(), false),
+            IndexOutcome::Failed(failure)
+                if failure.code == IndexFailureCode::IndexVideoShortfall =>
+            {
+                (failure.rows, true)
+            }
+            _ => continue,
+        };
+        if let Some(content) = content {
+            *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
+                IndexFailureCode::SourceVideoDamaged,
+                format!(
+                    "ffmpeg could not parse part of the source's video ({content}) and left it out; the index is incomplete"
+                ),
+                rows,
+            )));
+        } else if let Some(fault) = fault {
+            *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
+                IndexFailureCode::IndexProcessFailed,
+                format!(
+                    "ffmpeg reported a damaged source packet ({fault}); the index is incomplete"
+                ),
+                rows,
+            )));
+        } else if (hevc || short) && faults.is_none() {
+            *outcome = IndexOutcome::Failed(Box::new(
+                IndexFailure::new(
                     IndexFailureCode::IndexProcessFailed,
-                    format!("ffmpeg reported a damaged source packet ({fault}); the index is incomplete"),
-                    index.rows.len(),
-                )));
-            } else if hevc && faults.is_none() {
-                *outcome = IndexOutcome::Failed(Box::new(
-                    IndexFailure::new(
-                        IndexFailureCode::IndexProcessFailed,
-                        "the damaged-read scan did not reach stderr EOF; no proof can be published",
-                        index.rows.len(),
-                    )
-                    .transient(true),
-                ));
-            } else if hevc {
-                match &proof {
-                    Ok(proof) => index.promotion.hevc_configuration = Some(proof.clone()),
-                    Err(reason) => {
-                        *outcome = IndexOutcome::Failed(Box::new(
-                            IndexFailure::new(
-                                IndexFailureCode::IndexProcessFailed,
-                                format!("{reason}; no HEVC proof can be published"),
-                                index.rows.len(),
-                            )
-                            .transient(true),
-                        ));
-                    }
+                    if short {
+                        "the damaged-read scan did not reach stderr EOF; a video shortfall cannot be told from a failed read"
+                    } else {
+                        "the damaged-read scan did not reach stderr EOF; no proof can be published"
+                    },
+                    rows,
+                )
+                .transient(true),
+            ));
+        } else if hevc {
+            match (&proof, &mut *outcome) {
+                (Ok(proof), IndexOutcome::Built(index)) => {
+                    index.promotion.hevc_configuration = Some(proof.clone());
+                }
+                (Ok(_), IndexOutcome::Failed(failure)) if !tap_unsound => {
+                    failure.code = IndexFailureCode::SourceVideoShort;
+                }
+                (Ok(_), _) => {}
+                (Err(reason), _) => {
+                    *outcome = IndexOutcome::Failed(Box::new(
+                        IndexFailure::new(
+                            IndexFailureCode::IndexProcessFailed,
+                            if short {
+                                format!(
+                                    "{reason}; a video shortfall cannot be told from a failed read"
+                                )
+                            } else {
+                                format!("{reason}; no HEVC proof can be published")
+                            },
+                            rows,
+                        )
+                        .transient(true),
+                    ));
                 }
             }
+        } else if let IndexOutcome::Failed(failure) = outcome {
+            failure.code = IndexFailureCode::SourceVideoShort;
         }
     }
 }

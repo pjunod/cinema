@@ -1,12 +1,16 @@
 //! Membership-driven LAN discovery, separate from serving readiness.
 use std::future::Future;
+use std::sync::Arc;
 
 use anyhow::Context;
+use plurx_core::error::StoreError;
+use plurx_core::store::{keys, Store, TableWatch};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::cluster::{Standing, StandingWatch};
+use crate::cluster::{Cluster, Standing, StandingWatch};
 
 pub(crate) const PATH: &str = "/api/v1/server/discovery";
 
@@ -83,10 +87,29 @@ impl Drop for Advertisement {
     }
 }
 
-pub(crate) struct Gdm {
+/// This node's id while it is a member of a deployed cluster, which is what
+/// lets a surface present the node at all. `deployed` is the facade's
+/// `deployment_enabled`: a never-joined server that runs its store on a local
+/// one-voter Raft has a standing too, and is still a standalone server.
+pub(crate) fn member_node_id(deployed: bool, standing: Standing, node_id: &str) -> Option<&str> {
+    (deployed && standing != Standing::Standalone).then_some(node_id)
+}
+
+/// What a responder needs to say who this node is.
+#[derive(Clone)]
+pub(crate) struct Identity {
     pub(crate) instance_id: String,
-    pub(crate) node_id: Option<String>,
-    pub(crate) name: String,
+    pub(crate) node_id: String,
+    /// `Cluster::deployment_enabled`, fixed for the life of the process.
+    pub(crate) deployed: bool,
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) cluster: Cluster,
+}
+
+pub(crate) struct Gdm {
+    pub(crate) identity: Identity,
+    /// What boot read, until this node's own copy is looked at.
+    pub(crate) advertised: Advertised,
     pub(crate) http_port: u16,
     pub(crate) port: u16,
 }
@@ -114,7 +137,7 @@ impl Owner {
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => {}
-                    result = super::gdm_responder(gdm.instance_id, gdm.node_id, gdm.name, gdm.http_port, gdm.port, standing) => {
+                    result = super::gdm_responder(gdm, standing) => {
                         if let Err(error) = result {
                             tracing::warn!(%error, "GDM discovery responder unavailable");
                         }
@@ -203,6 +226,134 @@ impl Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         self.stop.cancel();
+    }
+}
+
+/// The replicated part of a GDM answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Advertised {
+    pub(crate) name: String,
+    pub(crate) present_nodes: bool,
+}
+
+/// The server name and the `cluster.present_nodes` switch as this node's own
+/// replica holds them. Local on purpose, never a consistent read: anyone on
+/// the LAN can search, and what a search shows needs no authority.
+async fn local_settings(store: &dyn Store) -> Result<(Option<String>, bool), StoreError> {
+    let name = store.local_setting_hint(keys::SERVER_NAME).await?;
+    let present_nodes = store
+        .local_setting_hint(keys::CLUSTER_PRESENT_NODES)
+        .await?;
+    Ok((
+        name,
+        plurx_core::store::stored_switch(present_nodes.as_deref(), false),
+    ))
+}
+
+/// Keep `advertised` at what this node has applied, for as long as it runs.
+///
+/// Each look is armed first, so a change applied during it is seen by the
+/// next. While the local copy cannot be read the last values stand and the
+/// next look comes at [`TableWatch::Interval`]'s own cadence, the one a node
+/// without a trusted applied mark always has: a failed look is not a table
+/// change, so nothing else would bring it back.
+async fn follow_settings<Read>(
+    arm: impl Fn() -> TableWatch,
+    look: impl Fn() -> Read,
+    advertised: watch::Sender<Advertised>,
+) where
+    Read: Future<Output = Result<(Option<String>, bool), StoreError>>,
+{
+    let mut readable = true;
+    loop {
+        let mut wake = arm();
+        match look().await {
+            Ok((name, present_nodes)) => {
+                if !readable {
+                    tracing::info!("GDM settings are readable again");
+                }
+                readable = true;
+                advertised.send_if_modified(|current| {
+                    let next = Advertised {
+                        name: name.unwrap_or_else(|| current.name.clone()),
+                        present_nodes,
+                    };
+                    let changed = *current != next;
+                    *current = next;
+                    changed
+                });
+            }
+            Err(error) => {
+                if readable {
+                    tracing::warn!(%error, "GDM settings unreadable; keeping the last known");
+                }
+                readable = false;
+                wake = TableWatch::Interval;
+            }
+        }
+        wake.changed().await;
+    }
+}
+
+/// Answer searches on `socket` while following the settings they show. One
+/// task owns both, so they end together.
+pub(crate) async fn gdm_run<S: StandingSource>(
+    socket: &tokio::net::UdpSocket,
+    gdm: Gdm,
+    standing: &S,
+) -> anyhow::Result<()> {
+    let (publish, advertised) = watch::channel(gdm.advertised);
+    let identity = gdm.identity;
+    tokio::select! {
+        result = gdm_serve(socket, &identity, gdm.http_port, &advertised, standing) => result,
+        () = follow_settings(
+            || identity.cluster.watch(&["settings"]),
+            || local_settings(identity.store.as_ref()),
+            publish,
+        ) => Ok(()),
+    }
+}
+
+/// Answer GDM searches on an already-bound socket, forever.
+///
+/// Split from the socket setup so the *protocol* half is reachable without
+/// joining a multicast group: what matters here is that only a real `M-SEARCH`
+/// draws a reply. Answering anything else would turn the server into an
+/// amplification reflector for whatever else arrives on the port.
+///
+/// Every fact in an answer is already in memory: a datagram causes no store
+/// or cluster IO, whoever sent it.
+async fn gdm_serve<S: StandingSource>(
+    socket: &tokio::net::UdpSocket,
+    identity: &Identity,
+    http_port: u16,
+    advertised: &watch::Receiver<Advertised>,
+    standing: &S,
+) -> anyhow::Result<()> {
+    // Plex clients parse what GDM advertises, so this stays bare semver — the
+    // git build stamp would not survive their version comparisons.
+    let version = crate::version::SEMVER;
+    let mut buf = [0u8; 1024];
+    loop {
+        let (n, addr) = socket.recv_from(&mut buf).await?;
+        let standing = standing.current();
+        if !visible(standing) || !plurx_compat_plex::gdm::is_search(&buf[..n]) {
+            continue;
+        }
+        let shown = advertised.borrow().clone();
+        let response = plurx_compat_plex::gdm::response_for(
+            &plurx_compat_plex::gdm::Advertisement {
+                instance_id: &identity.instance_id,
+                name: &shown.name,
+                node_id: member_node_id(identity.deployed, standing, &identity.node_id),
+                present_nodes: shown.present_nodes,
+            },
+            version,
+            http_port,
+        );
+        if let Err(error) = socket.send_to(&response, addr).await {
+            tracing::warn!(%error, "GDM response send failed");
+        }
     }
 }
 
@@ -301,7 +452,7 @@ mod tests {
     use super::*;
     use std::sync::{
         atomic::{AtomicU8, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Mutex,
     };
     use std::time::Duration;
 
@@ -489,6 +640,163 @@ mod tests {
         withdrawn(&daemon).await;
     }
 
+    fn identity(deployed: bool) -> Identity {
+        Identity {
+            instance_id: "logical".into(),
+            node_id: "node-b".into(),
+            deployed,
+            store: Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store")),
+            cluster: crate::cluster::Cluster::local(),
+        }
+    }
+
+    fn boot_advertised() -> Advertised {
+        Advertised {
+            name: "Boot name".into(),
+            present_nodes: false,
+        }
+    }
+
+    #[test]
+    fn a_node_is_named_only_as_a_member_of_a_deployed_cluster() {
+        for (deployed, standing, member) in [
+            (false, Standing::Standalone, false),
+            // An address configured ahead of any join.
+            (true, Standing::Standalone, false),
+            // A never-joined server on a local one-voter Raft.
+            (false, Standing::Voter, false),
+            (true, Standing::Voter, true),
+            (true, Standing::Learner, true),
+            (true, Standing::Absent, true),
+        ] {
+            assert_eq!(
+                member_node_id(deployed, standing, "node-b"),
+                member.then_some("node-b"),
+                "deployed={deployed} {standing:?}"
+            );
+        }
+    }
+
+    /// One running responder follows the switch, a rename and a change of
+    /// standing; nothing restarts it. While the local copy cannot be read it
+    /// keeps answering with the last known values, and recovers by itself.
+    #[tokio::test]
+    async fn gdm_follows_the_switch_and_a_rename_without_a_restart() {
+        let (source, standing) = watch::channel(Standing::Voter);
+        let identity = identity(true);
+        let settings = identity.store.clone();
+        let (publish, mut advertised) = watch::channel(boot_advertised());
+        let answers = advertised.clone();
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("server");
+        let address = socket.local_addr().expect("address");
+        // Stands in for the replica's applied mark; `readable` for its image.
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let readable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn({
+            let (settings, changed) = (settings.clone(), changed.clone());
+            let (readable, looks) = (readable.clone(), looks.clone());
+            async move {
+                let follow = follow_settings(
+                    || TableWatch::Notified(changed.clone()),
+                    || async {
+                        looks.fetch_add(1, Ordering::SeqCst);
+                        if !readable.load(Ordering::SeqCst) {
+                            return Err(StoreError::Database("image replaced".into()));
+                        }
+                        local_settings(settings.as_ref()).await
+                    },
+                    publish,
+                );
+                tokio::select! {
+                    result = gdm_serve(&socket, &identity, 32400, &answers, &standing) => result,
+                    () = follow => Ok(()),
+                }
+            }
+        });
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("client");
+        client.connect(address).await.expect("connect");
+        let search = || async {
+            client
+                .send(b"M-SEARCH * HTTP/1.0\r\n\r\n")
+                .await
+                .expect("search");
+            let mut buf = [0; 2048];
+            let read = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buf))
+                .await
+                .expect("a GDM reply")
+                .expect("bytes");
+            String::from_utf8_lossy(&buf[..read]).into_owned()
+        };
+        let cluster_id = "Resource-Identifier: logical\r\n";
+        let node_id = "Resource-Identifier: node-b\r\n";
+
+        let reply = search().await;
+        assert!(reply.contains(cluster_id), "{reply}");
+        assert!(reply.contains("Logical-Identifier: logical\r\n"), "{reply}");
+        assert!(reply.contains("Node-Identifier: node-b\r\n"), "{reply}");
+        assert!(reply.contains("Name: Boot name\r\n"), "{reply}");
+
+        settings
+            .put_setting(keys::CLUSTER_PRESENT_NODES, "1")
+            .await
+            .expect("switch on");
+        settings
+            .put_setting(keys::SERVER_NAME, "Cinema")
+            .await
+            .expect("rename");
+        changed.notify_one();
+        advertised
+            .wait_for(|shown| shown.present_nodes && shown.name == "Cinema")
+            .await
+            .expect("the change is followed");
+        let reply = search().await;
+        assert!(reply.contains(node_id), "{reply}");
+        assert!(reply.contains("Name: Cinema\r\n"), "{reply}");
+
+        // On, but no longer a member: the switch has nothing to show.
+        source.send_replace(Standing::Standalone);
+        let reply = search().await;
+        assert!(reply.contains(cluster_id), "{reply}");
+        assert!(!reply.contains("Node-Identifier"), "{reply}");
+        source.send_replace(Standing::Voter);
+
+        // The switch goes off while the local copy cannot answer.
+        readable.store(false, Ordering::SeqCst);
+        settings
+            .put_setting(keys::CLUSTER_PRESENT_NODES, "0")
+            .await
+            .expect("switch off");
+        let before = looks.load(Ordering::SeqCst);
+        changed.notify_one();
+        until(|| looks.load(Ordering::SeqCst) > before).await;
+        let before = looks.load(Ordering::SeqCst);
+        for _ in 0..20 {
+            let reply = search().await;
+            assert!(reply.contains(node_id), "{reply}");
+            assert!(reply.contains("Name: Cinema\r\n"), "{reply}");
+        }
+        assert!(
+            looks.load(Ordering::SeqCst) <= before + 1,
+            "searches must not cause looks"
+        );
+
+        // No further table change: the failed look is what retries.
+        readable.store(true, Ordering::SeqCst);
+        advertised
+            .wait_for(|shown| !shown.present_nodes)
+            .await
+            .expect("the readable copy is followed again");
+        let reply = search().await;
+        assert!(reply.contains(cluster_id), "{reply}");
+        tasks.abort_all();
+    }
+
     #[tokio::test]
     async fn gdm_answers_only_current_client_serving_standing() {
         let (source, standing) = tokio::sync::watch::channel(Standing::Learner);
@@ -498,15 +806,8 @@ mod tests {
         let address = socket.local_addr().expect("address");
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(async move {
-            crate::gdm_serve(
-                &socket,
-                "standing-node",
-                None,
-                "Discovery",
-                32400,
-                &standing,
-            )
-            .await
+            let (_publish, advertised) = watch::channel(boot_advertised());
+            gdm_serve(&socket, &identity(true), 32400, &advertised, &standing).await
         });
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await

@@ -1,0 +1,1 @@
+- **2026-12-24 · Compact sharing QR:** Claude. A new invitation draws a small QR code with the Cinema icon (`CINEMA2:`); an older recipient gets the larger code on request. Next: scan one with a phone after the next server and app release. [Details](../features/SHARING-HOST-SETUP.md#compact-qr-payload--what-an-invitations-qr-code-carries).

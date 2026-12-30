@@ -4,8 +4,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.asImageBitmap
 import android.graphics.Bitmap
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -68,7 +66,7 @@ internal fun DiagnosticReportHost() {
                         Button(onClick={ DiagnosticRuntime.shareOnLocalNetwork() },enabled=!state.busy,modifier=Modifier.testTag("diagnostics-export-tv")) { Text("Save TV ZIP on a phone") }
                         state.localExportURL?.let { url ->
                             val qr=remember(url) { diagnosticExportQR(url) }
-                            Image(qr.asImageBitmap(),"Scan to save this TV's diagnostic ZIP",Modifier.size(256.dp))
+                            Image(qr.asImageBitmap(),"Scan to save this TV's diagnostic ZIP",Modifier.size(256.dp),filterQuality=androidx.compose.ui.graphics.FilterQuality.High)
                             Text(url,modifier=Modifier.testTag("diagnostics-export-url"),style=MaterialTheme.typography.bodySmall)
                             Text("Your phone must be on the same local network. Save the ZIP, then attach it to an issue.")
                             Button(onClick={ DiagnosticRuntime.stopLocalExport() },modifier=Modifier.testTag("diagnostics-stop-export")) { Text("Stop local download") }
@@ -130,8 +128,4 @@ private fun DiagnosticIncidentFields(state: DiagnosticUI,draft: DiagnosticDraft)
     if (preview) draft.capture.events.takeLast(30).forEach { event -> Text("${event.utc} ${event.domain}/${event.kind} ${event.facts}",style=MaterialTheme.typography.bodySmall) }
 }
 
-internal fun diagnosticExportQR(url: String): Bitmap {
-    val matrix=QRCodeWriter().encode(url,BarcodeFormat.QR_CODE,256,256)
-    val pixels=IntArray(matrix.width*matrix.height) { index -> if (matrix[index%matrix.width,index/matrix.width]) android.graphics.Color.BLACK else android.graphics.Color.WHITE }
-    return Bitmap.createBitmap(pixels,matrix.width,matrix.height,Bitmap.Config.ARGB_8888)
-}
+internal fun diagnosticExportQR(url: String): Bitmap = tv.plurx.app.ui.qrBitmap(url)

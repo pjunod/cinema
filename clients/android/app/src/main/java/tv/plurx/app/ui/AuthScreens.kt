@@ -31,16 +31,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.SemanticsPropertyKey
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.semantics
@@ -51,15 +57,21 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import kotlinx.coroutines.launch
+import tv.plurx.app.data.DiscoveredCluster
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.components.TvButton
 import tv.plurx.app.ui.components.TvOutlinedButton
 import tv.plurx.app.ui.components.TvTextButton
+import tv.plurx.app.ui.theme.Palette
 
 private const val LocalNetworkPermission = "android.permission.ACCESS_LOCAL_NETWORK"
 internal val AuthTextEditingKey = SemanticsPropertyKey<Boolean>("AuthTextEditing")
@@ -69,8 +81,12 @@ internal var SemanticsPropertyReceiver.authTextEditing by AuthTextEditingKey
 private fun AuthScaffold(
     subtitle: String,
     error: String?,
+    aside: (@Composable () -> Unit)? = null,
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
+    // A television (and any wide screen) puts the aside beside the form, where
+    // it is on screen without the form having to scroll to it.
+    val beside = LocalConfiguration.current.screenWidthDp >= 720
     Box(
         Modifier
             .fillMaxSize()
@@ -79,17 +95,25 @@ private fun AuthScaffold(
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Column(
-            modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(48.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("cinema", fontSize = 40.sp, color = Accent, style = MaterialTheme.typography.headlineMedium)
-            Text(subtitle, color = Muted, style = MaterialTheme.typography.bodyMedium)
-            content()
-            if (error != null) {
-                Text(error, color = Accent, style = MaterialTheme.typography.labelMedium)
+            Column(
+                modifier = Modifier.weight(1f, fill = false).widthIn(max = 420.dp).fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text("cinema", fontSize = 40.sp, color = Accent, style = MaterialTheme.typography.headlineMedium)
+                Text(subtitle, color = Muted, style = MaterialTheme.typography.bodyMedium)
+                content()
+                if (error != null) {
+                    Text(error, color = Accent, style = MaterialTheme.typography.labelMedium)
+                }
+                if (!beside) aside?.invoke()
             }
+            if (beside) aside?.invoke()
         }
     }
 }
@@ -98,6 +122,9 @@ private fun AuthScaffold(
 fun ConnectScreen(vm: AppViewModel, busy: Boolean, error: String?) {
     val context = LocalContext.current
     val discovery by vm.serverDiscovery.collectAsStateWithLifecycle()
+    val clusterFacts by vm.clusterFacts.collectAsStateWithLifecycle()
+    val clusters = remember(discovery.servers) { DiscoveredCluster.group(discovery.servers) }
+    var expandedCluster by rememberSaveable { mutableStateOf<String?>(null) }
     var url by rememberSaveable { mutableStateOf(vm.origin) }
     var showManual by rememberSaveable { mutableStateOf(vm.origin.isNotBlank()) }
     var permissionDenied by rememberSaveable { mutableStateOf(false) }
@@ -128,8 +155,13 @@ fun ConnectScreen(vm: AppViewModel, busy: Boolean, error: String?) {
         onDispose { vm.stopServerDiscovery() }
     }
 
+    // Ask each server for its name, and whether it presents its nodes.
+    LaunchedEffect(clusters) {
+        clusters.forEach { cluster -> launch { vm.describe(cluster) } }
+    }
+
     AuthScaffold("Servers on your network", error) {
-        if (discovery.servers.isEmpty()) {
+        if (clusters.isEmpty()) {
             Row(
                 modifier = Modifier.padding(vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -147,25 +179,41 @@ fun ConnectScreen(vm: AppViewModel, busy: Boolean, error: String?) {
             }
         } else {
             Text(
-                if (discovery.servers.size == 1) "1 Cinema server found"
-                else "${discovery.servers.size} Cinema servers found",
+                if (clusters.size == 1) "1 Cinema server found"
+                else "${clusters.size} Cinema servers found",
                 color = Muted,
                 style = MaterialTheme.typography.labelMedium,
             )
-            discovery.servers.forEach { server ->
-                TvOutlinedButton(
-                    onClick = { vm.connect(server) },
-                    enabled = !busy,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        horizontalAlignment = Alignment.Start,
-                    ) {
-                        Text(server.name, style = MaterialTheme.typography.titleSmall)
-                        Text(server.detail, color = Muted, style = MaterialTheme.typography.labelMedium)
+            clusters.forEach { cluster ->
+                val facts = cluster.clusterId?.let { clusterFacts[it] }
+                key(cluster.id) {
+                    ServerRow(
+                        title = cluster.title(facts?.name),
+                        detail = if (cluster.nodes.size == 1) cluster.nodes.first().detail else "Cinema server",
+                        enabled = !busy,
+                        onClick = { vm.connect(cluster) },
+                    )
+                    // Nodes stay in the same single column as the servers, so
+                    // the remote reaches them by moving down.
+                    if (facts?.presentsNodes == true) {
+                        val expanded = expandedCluster == cluster.id
+                        TvTextButton(
+                            onClick = { expandedCluster = if (expanded) null else cluster.id },
+                            enabled = !busy,
+                        ) { Text(if (expanded) "Hide nodes" else "Choose a node", color = Muted) }
+                        if (expanded) {
+                            cluster.nodes.forEach { node ->
+                                key(node.id) {
+                                    ServerRow(
+                                        title = vm.nodeLabel(cluster, node),
+                                        detail = "Use only this node",
+                                        enabled = !busy,
+                                        onClick = { vm.connect(cluster, node) },
+                                    )
+                                }
+                            }
+                        }
                     }
-                    Text("›", color = Muted, fontSize = 24.sp)
                 }
             }
         }
@@ -230,7 +278,7 @@ fun ConnectScreen(vm: AppViewModel, busy: Boolean, error: String?) {
                     CircularProgressIndicator(
                         Modifier.padding(2.dp),
                         strokeWidth = 2.dp,
-                        color = androidx.compose.ui.graphics.Color.White,
+                        color = Palette.accentBadgeInk,
                     )
                 } else {
                     Text("Connect")
@@ -267,10 +315,33 @@ fun ConnectScreen(vm: AppViewModel, busy: Boolean, error: String?) {
 }
 
 @Composable
+private fun ServerRow(title: String, detail: String, enabled: Boolean, onClick: () -> Unit) {
+    TvOutlinedButton(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.weight(1f),
+            horizontalAlignment = Alignment.Start,
+        ) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(detail, color = Muted, style = MaterialTheme.typography.labelMedium)
+        }
+        Text("›", color = Muted, fontSize = 24.sp)
+    }
+}
+
+@Composable
 fun LoginScreen(vm: AppViewModel, busy: Boolean, error: String?) {
     var user by rememberSaveable { mutableStateOf(vm.username ?: "") }
     var pass by remember { mutableStateOf("") }
-    AuthScaffold(vm.serverName ?: vm.origin, error) {
+    val deviceSignIn by vm.deviceSignIn.collectAsStateWithLifecycle()
+    var codeRequest by remember { mutableStateOf(0) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // Polls only while this screen is composed and the app is in front.
+    LaunchedEffect(vm, lifecycle, codeRequest) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { vm.runDeviceSignIn() }
+    }
+    val panel: (@Composable () -> Unit)? = if (deviceSignIn == DeviceSignInState.Hidden) null
+    else ({ DeviceSignInPanel(deviceSignIn) })
+    AuthScaffold(vm.serverName ?: vm.origin, error, aside = panel) {
         AuthTextField(
             value = user,
             onValueChange = { user = it },
@@ -291,11 +362,33 @@ fun LoginScreen(vm: AppViewModel, busy: Boolean, error: String?) {
             enabled = !busy && user.isNotBlank() && pass.isNotBlank(),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            if (busy) CircularProgressIndicator(Modifier.padding(2.dp), strokeWidth = 2.dp, color = androidx.compose.ui.graphics.Color.White)
+            if (busy) CircularProgressIndicator(Modifier.padding(2.dp), strokeWidth = 2.dp, color = Palette.accentBadgeInk)
             else Text("Sign in")
         }
         TvTextButton(onClick = { vm.changeServer() }) { Text("Use a different server", color = Muted) }
+        // Last, so the form's D-pad order is the same with or without it.
+        val scanned = (deviceSignIn as? DeviceSignInState.Waiting)?.scanned == true
+        if (scanned || deviceSignIn == DeviceSignInState.Denied) {
+            NewSignInCodeButton {
+                vm.retryDeviceSignIn()
+                codeRequest++
+            }
+        }
     }
+}
+
+/** Goes away with the old code, so the focus of a remote or a hardware
+ *  keyboard moves to the form first. By touch that would open the on-screen
+ *  keyboard over the new code. */
+@Composable
+internal fun NewSignInCodeButton(onClick: () -> Unit) {
+    val focus = LocalFocusManager.current
+    val input = LocalInputModeManager.current
+    val television = currentFormFactor() == FormFactor.Television
+    TvTextButton(onClick = {
+        if (television || input.inputMode == InputMode.Keyboard) focus.moveFocus(FocusDirection.Up)
+        onClick()
+    }) { Text("Get a new code", color = Muted) }
 }
 
 @Composable
@@ -311,10 +404,7 @@ internal fun AuthTextField(
     trailingIcon: (@Composable () -> Unit)? = null,
     downFocus: FocusRequester? = null,
 ) {
-    val television = currentFormFactor() == FormFactor.Television
-    var editing by remember { mutableStateOf(false) }
-    var activationInProgress by remember { mutableStateOf(false) }
-
+    val entry = tvTextEntry(downFocus)
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
@@ -324,8 +414,28 @@ internal fun AuthTextField(
         leadingIcon = leadingIcon,
         trailingIcon = trailingIcon,
         visualTransformation = visualTransformation,
-        keyboardOptions = keyboardOptions.copy(showKeyboardOnFocus = !television || editing),
-        modifier = modifier
+        keyboardOptions = keyboardOptions.copy(showKeyboardOnFocus = entry.showKeyboard),
+        modifier = modifier.then(entry.modifier),
+    )
+}
+
+/** [showKeyboard] is false on a television until Select; [modifier] goes on the field. */
+internal class TvTextEntry(val showKeyboard: Boolean, val modifier: Modifier)
+
+/**
+ * How a television types: a field with focus is a stop like any other, Select
+ * enters editing and opens the keyboard, and Select again belongs to the field.
+ * With [arrowsLeave] the field is one stop until then: arrows leave it rather
+ * than move a cursor nobody sees. Physical keys for text fields are decoded
+ * here only.
+ */
+@Composable
+internal fun tvTextEntry(downFocus: FocusRequester? = null, arrowsLeave: Boolean = false): TvTextEntry {
+    val focusManager = LocalFocusManager.current
+    val television = currentFormFactor() == FormFactor.Television
+    var editing by remember { mutableStateOf(false) }
+    var activationInProgress by remember { mutableStateOf(false) }
+    return TvTextEntry(!television || editing, Modifier
             .semantics { authTextEditing = editing }
             .onFocusChanged { focus ->
                 if (!focus.isFocused) {
@@ -338,6 +448,17 @@ internal fun AuthTextField(
                 // physical key decoding in this shared form adapter.
                 if (television && downFocus != null && event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN && event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                     downFocus.requestFocus(); return@onPreviewKeyEvent true
+                }
+                val way = if (!television || !arrowsLeave || editing) null else when (event.nativeKeyEvent.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT -> FocusDirection.Left
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> FocusDirection.Right
+                    KeyEvent.KEYCODE_DPAD_UP -> FocusDirection.Up
+                    KeyEvent.KEYCODE_DPAD_DOWN -> FocusDirection.Down
+                    else -> null
+                }
+                if (way != null) {
+                    if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) focusManager.moveFocus(way)
+                    return@onPreviewKeyEvent true
                 }
                 if (!television || !event.nativeKeyEvent.isTvSelectKey()) {
                     return@onPreviewKeyEvent false
@@ -362,8 +483,7 @@ internal fun AuthTextField(
                     }
                     else -> false
                 }
-            },
-    )
+            })
 }
 
 private fun KeyEvent.isTvSelectKey(): Boolean =

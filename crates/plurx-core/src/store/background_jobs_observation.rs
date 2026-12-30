@@ -101,7 +101,8 @@ FROM (
     CASE WHEN held.owner_kind='playback' THEN 0 WHEN {live} THEN 1 ELSE 0 END AS live_demand,
     COALESCE(attempt.started_at_ms, analysis_attempt.started_at_ms, held.started_at_ms) AS started_at_ms,
     held.expires_at_ms AS lease_expires_at_ms,
-    CASE WHEN held.phase='paused' THEN 'source_paused'
+    CASE WHEN held.owner_kind='lease' AND held.phase='paused' THEN 'idle_read'
+      WHEN held.phase='paused' THEN 'source_paused'
       WHEN held.expires_at_ms<=json_extract($1,'$.now_ms') THEN 'cleanup_pending'
       WHEN held.owner_kind='playback' THEN held.phase
       WHEN held.owner_kind='analysis' THEN analysis_attempt.phase
@@ -364,6 +365,59 @@ pub fn kind_supports_retry(kind: &str) -> bool {
 pub(crate) const RETRYABLE_KINDS_SQL: &str =
     "('transcode_prepare','fragment_index_build','artifact_hydrate','dv_refit')";
 
+/// Whether a failed job's last error is a verdict about its file, not about
+/// the run: the work ran to completion on good reads and the answer is that
+/// this revision of the file cannot be done. The verdict settles that
+/// revision. Running it again gives the same answer, so it is not a failure
+/// to attend to and takes no retry; a changed file is a new revision under a
+/// new key and gets new work.
+///
+/// - `fragment_index_build` / `unsupported`: the indexer's
+///   [`IndexRefusal::Unsupported`](crate::segplan::IndexRefusal), "the build
+///   cannot succeed for this source". Every other index failure code names a
+///   budget, a timeout, source I/O or the tool, which another run can change.
+/// - `fragment_index_build` / `source_video_short`: the index process exited
+///   successfully on reads the pass vouches for, and the selected video's
+///   own packets end before the duration that stream declares. The plain
+///   `index_video_shortfall` is no verdict: it is what a pass that did not
+///   check its reads records, and running it again settles which it was.
+/// - `fragment_index_build` / `source_video_damaged`: the pass read the whole
+///   source without a read or demux error, and its video holds NAL units
+///   that do not parse, so no complete index of it can be built.
+/// - `media_probe` / `probe_refused`: FFprobe ran to completion and refused
+///   the file ([`ProbeError::is_file_verdict`](crate::error::ProbeError)). A
+///   probe that could not run retries as `probe_failed`.
+#[must_use]
+pub fn failure_is_file_verdict(kind: &str, code: &str) -> bool {
+    matches!(
+        (kind, code),
+        (
+            "fragment_index_build",
+            "unsupported" | "source_video_short" | "source_video_damaged"
+        ) | ("media_probe", "probe_refused")
+    )
+}
+
+/// [`failure_is_file_verdict`] as a SQL condition over the kind column
+/// `$kind` and the error code column `$code` (NULL is no verdict); a test
+/// holds the two equal.
+macro_rules! file_verdict_sql {
+    ($kind:literal, $code:literal) => {
+        concat!(
+            "((",
+            $kind,
+            " = 'fragment_index_build' AND COALESCE(",
+            $code,
+            ", '') IN ('unsupported','source_video_short','source_video_damaged'))",
+            " OR (",
+            $kind,
+            " = 'media_probe' AND COALESCE(",
+            $code,
+            ", '') = 'probe_refused'))"
+        )
+    };
+}
+
 /// [`job_group`] as a SQL expression over the kind column `$kind`.
 macro_rules! job_group_sql {
     ($kind:literal) => {
@@ -553,7 +607,28 @@ pub struct KindAttemptWindow {
     pub last: Option<FinishedAttempt>,
     #[serde(default)]
     pub nodes: Vec<String>,
+    /// What the succeeded jobs found; only `library_scan` has it.
+    #[serde(default)]
+    pub scan: Option<ScanTotals>,
 }
+
+/// What the library scans in the window recorded, summed from their durable
+/// request results. `jobs` is how many jobs those results cover: a retired
+/// request takes its result with it, and at most [`SCAN_TOTALS_JOBS`] jobs are
+/// read, so the sums describe every scan only when `jobs` equals the kind's
+/// `succeeded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanTotals {
+    pub jobs: i64,
+    pub added: i64,
+    pub updated: i64,
+    pub unchanged: i64,
+    pub removed: i64,
+}
+
+/// The most finished scans one overview read sums (each result can hold up to
+/// [`super::background_jobs_library::MAX_LIBRARY_RESULT_BYTES`]).
+pub(super) const SCAN_TOTALS_JOBS: i64 = 64;
 
 /// Retained failures of one kind and last error code that no later run has
 /// superseded (see [`later_run_ctes`]).
@@ -576,6 +651,10 @@ pub struct FailureCause {
     /// the kind takes one.
     #[serde(default)]
     pub retry_pending: i64,
+    /// Of `count`, those whose newest later run is queued or running: the
+    /// failure is being retried, whatever started the retry.
+    #[serde(default)]
+    pub retrying: i64,
     #[serde(default)]
     pub request_only: bool,
 }
@@ -644,8 +723,12 @@ pub struct JobChurn {
 /// with the most of them. `retry_count` is what `retry-cause` acts on now:
 /// failures of kinds that take the administrator retry (and request-only
 /// analysis failures) with no live later run; `retryable` is
-/// `retry_count > 0`. `request_only` is how many of `count` are analysis
-/// requests without a job row, which the job list cannot show.
+/// `retry_count > 0`. `retrying` is how many of `count` have a queued or
+/// running later run: they are being retried, so they are in neither
+/// `retry_count` nor the failures nothing can retry, and a cause whose
+/// `retrying` equals its `count` is work in progress. `request_only` is how
+/// many of `count` are analysis requests without a job row, which the job
+/// list cannot show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CauseActivity {
     pub group: &'static str,
@@ -653,6 +736,7 @@ pub struct CauseActivity {
     pub code: String,
     pub count: i64,
     pub retry_count: i64,
+    pub retrying: i64,
     pub request_only: i64,
     pub nodes: Vec<String>,
     pub retryable: bool,
@@ -662,7 +746,8 @@ pub struct CauseActivity {
 }
 
 /// A kind's terminal attempts in the last [`JOB_FINISHED_WINDOW_MS`].
-/// `last` is the newest (its job, node and duration).
+/// `last` is the newest (its job, node and duration). `scan` is set only when
+/// it covers every succeeded job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FinishedActivity {
     pub group: &'static str,
@@ -674,6 +759,7 @@ pub struct FinishedActivity {
     pub last_ms: Option<i64>,
     pub nodes: Vec<String>,
     pub last: Option<FinishedAttempt>,
+    pub scan: Option<ScanTotals>,
 }
 
 /// The overview's server-side arithmetic over [`JobOverviewObservation`].
@@ -756,6 +842,7 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
                 last_ms,
                 nodes: row.nodes.clone(),
                 last: row.last.clone(),
+                scan: row.scan.filter(|scan| scan.jobs == row.succeeded),
             });
         }
     }
@@ -792,6 +879,7 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
                     code: row.code.clone(),
                     count: 0,
                     retry_count: 0,
+                    retrying: 0,
                     request_only: 0,
                     nodes: Vec::new(),
                     retryable: false,
@@ -803,6 +891,7 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
         let cause = &mut causes[index];
         cause.count += row.count;
         cause.retry_count += retry_count;
+        cause.retrying += row.retrying;
         if row.request_only {
             cause.request_only += row.count;
         }
@@ -838,6 +927,9 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
 
 /// Yield codes that say the node was interrupted or busy for the moment,
 /// not that it cannot run the job; they never make a job blocked.
+/// `title_qualification_continuation` is here because a title turn hands
+/// back under it only after storing its verdict or finding nothing due
+/// (`hand_back_code` in the title worker): the job waits for its own work.
 macro_rules! transient_yield_sql {
     ($code:literal) => {
         concat!(
@@ -845,7 +937,7 @@ macro_rules! transient_yield_sql {
             $code, " LIKE '%busy' OR ", $code,
             " IN ('lease_lost','pass_deadline','worker_retired','retention_capacity','waiting_for_playback_capacity',",
             "'awaiting_artifact_repair','cache_maintenance','source_changed','source_attestation_timeout',",
-            "'library_turn_limit'))"
+            "'library_turn_limit','title_qualification_continuation'))"
         )
     };
 }
@@ -866,9 +958,16 @@ const WAITING_ON_SQL: &str = r#"(SELECT scan.waiting_on FROM background_library_
 ///   `root_unreadable:<path>`; `detail` is the path).
 /// - `target_removed`: the job is pinned to a node membership has removed
 ///   (`refused_by` is that node).
+/// - `holder_unreachable`: its last attempt was handed back because the
+///   node that holds the artwork it copies could not be asked
+///   (`artwork_holder_unreachable`). `refused_by` is that holder, which the
+///   hand-back left in the job's checkpoint (`waiting_for_node`). The job is
+///   tried again on its own; it is blocked because it cannot finish until
+///   the holder answers.
 /// - `refused`: its last two attempts both yielded (a node-local refusal:
 ///   requeued without being charged) on the same node with the same code,
-///   and that code is not a transient interruption. `refused_by` is that
+///   and that code is neither a transient interruption nor a title turn's
+///   settled hand-back. `refused_by` is that
 ///   node, `detail` the code, `suggested_node` the newest other node that
 ///   succeeded a job of the same kind in the last 30 minutes.
 pub(super) fn blocked_sql() -> String {
@@ -879,6 +978,11 @@ pub(super) fn blocked_sql() -> String {
   WHEN job.target_node_id IS NOT NULL AND EXISTS (SELECT 1 FROM settings
       WHERE settings.key = 'internal.cluster_job_owner_removed.' || job.target_node_id)
     THEN json_object('code', 'target_removed', 'refused_by', job.target_node_id)
+  WHEN (SELECT latest.outcome = 'yielded' AND latest.error_code = 'artwork_holder_unreachable'
+      FROM background_job_attempts latest WHERE latest.job_id = job.id
+      ORDER BY latest.fence DESC LIMIT 1)
+    THEN json_object('code', 'holder_unreachable',
+      'refused_by', json_extract(job.checkpoint_json, '$.waiting_for_node'))
   ELSE (SELECT CASE WHEN facts.refused
       THEN json_object('code', 'refused', 'refused_by', facts.node_id, 'detail', facts.code,
         'suggested_node', (SELECT other.owner_node_id FROM background_job_attempts other
@@ -902,14 +1006,15 @@ pub(super) fn kind_queue_sql() -> String {
     format!(
         r#"SELECT json_object('kind', kind, 'running', SUM(state IN ('running','cancelling')),
     'queued', SUM(state = 'queued'), 'blocked', SUM(blocked IS NOT NULL),
-    'failed_24h', SUM(state = 'failed'),
+    'failed_24h', SUM(state = 'failed' AND NOT {verdict}),
     'oldest_queued_ms', MIN(CASE WHEN state = 'queued' THEN created_at_ms END)) AS result_json
-FROM (SELECT job.kind, job.state, job.created_at_ms, {blocked} AS blocked
+FROM (SELECT job.kind, job.state, job.created_at_ms, job.last_error_code, {blocked} AS blocked
   FROM background_jobs job
   WHERE job.state IN ('queued','running','cancelling')
      OR (job.state = 'failed' AND job.updated_at_ms > json_extract($1, '$.failed_after_ms')))
 GROUP BY kind ORDER BY kind LIMIT 128"#,
         blocked = blocked_sql(),
+        verdict = file_verdict_sql!("kind", "last_error_code"),
     )
 }
 
@@ -942,6 +1047,45 @@ WHERE attempt.finished_at_ms > json_extract($1, '$.finished_after_ms')
 GROUP BY job.kind ORDER BY job.kind LIMIT 128
 "#;
 
+/// What the newest succeeded library scans in the window recorded; see
+/// [`ScanTotals`]. Requests that shared one scan each hold a copy of its
+/// result, so equal results for the same input count once; a targeted request
+/// for another path, or scanned again later, holds its own. Changes add up
+/// across scans, but unchanged files are a state: scanning a library twice
+/// does not double them, so each path counts its newest result, and a full
+/// scan's stands for every path in its library. Overlapping targeted paths
+/// (a show and one of its seasons, or a symlink) still count separately.
+pub(super) const SCAN_TOTALS_SQL: &str = r#"
+WITH finished AS (
+  SELECT attempt.job_id FROM background_job_attempts attempt JOIN background_jobs job ON job.id = attempt.job_id
+  WHERE attempt.finished_at_ms > json_extract($1, '$.finished_after_ms')
+    AND attempt.finished_at_ms <= json_extract($1, '$.now_ms')
+    AND attempt.outcome = 'succeeded' AND job.kind = 'library_scan'
+  ORDER BY attempt.finished_at_ms DESC, attempt.job_id DESC LIMIT json_extract($1, '$.scan_jobs')
+), reports AS (
+  SELECT request.job_id AS job_id, request.library_id AS library_id,
+    json_extract(request.input_json, '$.kind') AS kind,
+    rtrim(json_extract(request.input_json, '$.path'), '/') AS path,
+    json_extract(request.result_json, '$.scan.report') AS report,
+    MAX(request.completed_at_ms) AS completed_at_ms
+  FROM finished JOIN background_library_requests request ON request.job_id = finished.job_id
+  WHERE json_extract(request.result_json, '$.outcome') = 'completed'
+  GROUP BY 1, 2, 3, 4, 5
+), ranked AS (
+  SELECT job_id, kind, report,
+    ROW_NUMBER() OVER (PARTITION BY library_id, kind, path ORDER BY completed_at_ms DESC, job_id DESC, report) AS age,
+    MAX(kind = 'full') OVER (PARTITION BY library_id) AS has_full
+  FROM reports
+)
+SELECT json_object('jobs', COUNT(DISTINCT job_id),
+    'added', COALESCE(SUM(json_extract(report, '$.added')), 0),
+    'updated', COALESCE(SUM(json_extract(report, '$.updated')), 0),
+    'unchanged', COALESCE(SUM(CASE WHEN age = 1 AND (kind = 'full' OR NOT has_full)
+      THEN json_extract(report, '$.unchanged') END), 0),
+    'removed', COALESCE(SUM(json_extract(report, '$.removed_files')), 0)) AS result_json
+FROM ranked
+"#;
+
 /// The indexes the later-run lookups seek on: SQLite migration v157, and on
 /// the replicated store an extension install (`IF NOT EXISTS`, indexes
 /// only) checked by [`LATER_RUN_INDEXES_SQL`].
@@ -970,15 +1114,43 @@ pub(crate) fn later_run_index_statements() -> Vec<&'static str> {
 /// A later run counts as superseding its failure, for the counts and the
 /// cause list, when it `succeeded` (fixed) or `failed` (the newer failure
 /// stands for the work, so one piece of work is counted once however often
-/// a retry fails). Either way the older failure is not retried.
+/// a retry fails). Either way the older failure is not retried. A cancelled
+/// run says nothing about the work, with one exception:
+/// [`ARTWORK_NOT_HELD`].
 pub(crate) const SUPERSEDING_RUN_STATES_SQL: &str = "('succeeded','failed')";
+
+/// The code a hydration is stopped (cancelled) with when no other node holds
+/// the artwork. That is the end of the work, not an interruption of it: there
+/// is nothing to copy, so it supersedes an earlier failure to copy it.
+pub const ARTWORK_NOT_HELD: &str = "artwork_not_held";
+
+/// Whether the job aliased `$job` hydrates artwork that no location row
+/// advertises any more. Such a copy has no source and the administrator retry
+/// refuses it (`source_changed`), so its failure is not one to attend to; the
+/// artwork's own derivative job makes it again when it is wanted.
+macro_rules! artwork_unheld_sql {
+    ($job:literal) => {
+        concat!(
+            "(",
+            $job,
+            ".kind = 'artifact_hydrate' AND substr(json_extract(",
+            $job,
+            ".payload_json, '$.artifact_key'), 1, 8) = 'artwork:' AND NOT EXISTS (",
+            "SELECT 1 FROM background_artwork_locations held WHERE held.artifact_key = substr(json_extract(",
+            $job,
+            ".payload_json, '$.artifact_key'), 9)))"
+        )
+    };
+}
 
 /// The newest later run of each failed or cancelled job: the one predicate
 /// for "has a retry". `originals` names a CTE or table of those jobs with
 /// the `background_jobs` columns `id, kind, dedupe_key, created_at_ms,
 /// updated_at_ms, payload_json`. Defines the CTEs `run_of` and
-/// `newest_run(original_id, job_id, run_state)`, where `run_state` is
-/// `queued`, `running`, `succeeded`, `failed` or `cancelled`.
+/// `newest_run(original_id, job_id, run_state, supersedes)`, where
+/// `run_state` is `queued`, `running`, `succeeded`, `failed` or `cancelled`,
+/// and `supersedes` is 1 for a run that settles its failure
+/// ([`SUPERSEDING_RUN_STATES_SQL`], [`ARTWORK_NOT_HELD`]).
 ///
 /// A later run is the same work started again after this job, by any path:
 ///
@@ -1003,17 +1175,32 @@ pub(crate) const SUPERSEDING_RUN_STATES_SQL: &str = "('succeeded','failed')";
 ///   targets the node that takes it). Only when the job's own requests are
 ///   no longer known (no `analysis` waiter) does the source alone decide.
 ///   `submitted` reads `running`, `ready` reads `succeeded`; once a request
-///   has a job, that job is the later run.
+///   has a job, that job is the later run. A forced request (the
+///   administrator retry) names a generation of its own, which is part of its
+///   job's `cache_key` and so of its `dedupe_key`: that job is found through
+///   the request, and is the same work when it reads the same source bytes
+///   with the same `pipeline_digest`. A cancelled one is passed over.
+/// - `subtitle_text_model_operation` and `subtitle_model_operation` also: a
+///   newer operation for the same node and model (`target_node_id` and
+///   `model_id` of the payload), under any key. The self-install pass keys
+///   each operation by the worker boot and its count of failures, so the
+///   operation that replaces a failed one never repeats its key. A cancelled
+///   one is passed over: it ran nothing, and must not bring back a failure an
+///   operation before it had fixed.
 ///
 /// A job whose newest later run succeeded is superseded; one whose newest
-/// later run is queued or running has a live retry. Both lookups seek on
-/// [`LATER_RUN_INDEXES_SCHEMA`].
+/// later run is queued or running has a live retry. The lookups seek on
+/// [`LATER_RUN_INDEXES_SCHEMA`]. The joins through the requests are pinned
+/// with `CROSS JOIN`, or SQLite starts them from every retained `analysis`
+/// waiter or every index request.
 pub(super) fn later_run_ctes(originals: &str) -> String {
     format!(
         r#"run_of AS (
   SELECT original.id AS original_id, run.id AS job_id,
     CASE run.state WHEN 'cancelling' THEN 'running' ELSE run.state END AS run_state,
-    run.created_at_ms AS at_ms
+    run.created_at_ms AS at_ms,
+    (run.state IN {SUPERSEDING_RUN_STATES_SQL} OR (run.kind = 'artifact_hydrate'
+      AND run.state = 'cancelled' AND COALESCE(run.last_error_code, '') = '{ARTWORK_NOT_HELD}')) AS supersedes
   FROM {originals} original JOIN background_jobs run ON run.kind = original.kind
     AND run.dedupe_key = original.dedupe_key
     AND (run.created_at_ms > original.created_at_ms
@@ -1021,7 +1208,7 @@ pub(super) fn later_run_ctes(originals: &str) -> String {
   UNION ALL
   SELECT original.id, NULL,
     CASE request.state WHEN 'submitted' THEN 'running' WHEN 'ready' THEN 'succeeded' ELSE request.state END,
-    request.created_at_ms
+    request.created_at_ms, request.state IN ('ready','failed')
   FROM {originals} original JOIN analysis_requests request ON request.component = 'fragment_index'
     AND request.file_id = json_extract(original.payload_json, '$.file_id')
     AND request.source_size = json_extract(original.payload_json, '$.source_size')
@@ -1032,42 +1219,75 @@ pub(super) fn later_run_ctes(originals: &str) -> String {
       WHERE linked.request_scope = 'analysis' AND linked.request_id = request.request_id)
     AND (request.result_cache_key = json_extract(original.payload_json, '$.cache_key')
       OR (COALESCE(request.result_cache_key, '') = '' AND (EXISTS (
-          SELECT 1 FROM background_job_waiters served JOIN analysis_requests own
+          SELECT 1 FROM background_job_waiters served CROSS JOIN analysis_requests own
             ON own.request_id = served.request_id
           WHERE served.job_id = original.id AND served.request_scope = 'analysis'
             AND own.component = 'fragment_index' AND own.video_identity = request.video_identity
             AND own.pipeline_version = request.pipeline_version)
-        OR NOT EXISTS (SELECT 1 FROM background_job_waiters served JOIN analysis_requests own
+        OR NOT EXISTS (SELECT 1 FROM background_job_waiters served CROSS JOIN analysis_requests own
             ON own.request_id = served.request_id
           WHERE served.job_id = original.id AND served.request_scope = 'analysis'))))
+  UNION ALL
+  SELECT original.id, run.id,
+    CASE run.state WHEN 'cancelling' THEN 'running' ELSE run.state END,
+    run.created_at_ms, run.state IN {SUPERSEDING_RUN_STATES_SQL}
+  FROM {originals} original CROSS JOIN analysis_requests request ON request.component = 'fragment_index'
+    AND request.file_id = json_extract(original.payload_json, '$.file_id')
+    AND request.source_size = json_extract(original.payload_json, '$.source_size')
+    AND request.source_mtime = json_extract(original.payload_json, '$.source_mtime')
+  CROSS JOIN background_job_waiters linked ON linked.request_scope = 'analysis'
+    AND linked.request_id = request.request_id
+  CROSS JOIN background_jobs run ON run.id = linked.job_id AND run.kind = original.kind
+    AND run.dedupe_key != original.dedupe_key AND run.state != 'cancelled'
+    AND (run.created_at_ms > original.created_at_ms
+      OR (run.created_at_ms = original.created_at_ms AND run.id > original.id))
+    AND json_extract(run.payload_json, '$.source_sha256') = json_extract(original.payload_json, '$.source_sha256')
+    AND json_extract(run.payload_json, '$.pipeline_digest') = json_extract(original.payload_json, '$.pipeline_digest')
+  WHERE original.kind = 'fragment_index_build'
+  UNION ALL
+  SELECT original.id, run.id,
+    CASE run.state WHEN 'cancelling' THEN 'running' ELSE run.state END,
+    run.created_at_ms, run.state IN {SUPERSEDING_RUN_STATES_SQL}
+  FROM {originals} original JOIN background_jobs run ON run.kind = original.kind
+    AND run.dedupe_key != original.dedupe_key AND run.state != 'cancelled'
+    AND (run.created_at_ms > original.created_at_ms
+      OR (run.created_at_ms = original.created_at_ms AND run.id > original.id))
+    AND json_extract(run.payload_json, '$.target_node_id') = json_extract(original.payload_json, '$.target_node_id')
+    AND json_extract(run.payload_json, '$.model_id') = json_extract(original.payload_json, '$.model_id')
+  WHERE original.kind IN ('subtitle_text_model_operation','subtitle_model_operation')
 ), newest_run AS (
-  SELECT original_id, job_id, run_state, MAX(at_ms) AS at_ms FROM run_of GROUP BY original_id
+  SELECT original_id, job_id, run_state, supersedes, MAX(at_ms) AS at_ms FROM run_of GROUP BY original_id
 )"#
     )
 }
 
 /// Every retained failed job no later run has superseded (see
 /// [`SUPERSEDING_RUN_STATES_SQL`]), by kind and last error code, at most
-/// `$.cause_limit` rows; see [`FailureCause`].
+/// `$.cause_limit` rows; see [`FailureCause`]. A failure that is a verdict
+/// about the file ([`failure_is_file_verdict`]) is a settled outcome and is
+/// not a cause, nor is a copy of artwork nobody holds (`artwork_unheld_sql`).
 pub(super) fn causes_sql() -> String {
     let runs = later_run_ctes("originals");
     format!(
         r#"WITH originals AS (
   SELECT id, kind, dedupe_key, created_at_ms, updated_at_ms, payload_json,
     COALESCE(last_error_code, 'unknown') AS code
-  FROM background_jobs WHERE state = 'failed'
+  FROM background_jobs WHERE state = 'failed' AND NOT {verdict}
 ), {runs}, counted AS (
   SELECT originals.kind, originals.code, originals.updated_at_ms, run.run_state,
     (SELECT attempt.owner_node_id FROM background_job_attempts attempt WHERE attempt.job_id = originals.id
       ORDER BY attempt.fence DESC LIMIT 1) AS node
   FROM originals LEFT JOIN newest_run run ON run.original_id = originals.id
-  WHERE run.run_state IS NULL OR run.run_state NOT IN {SUPERSEDING_RUN_STATES_SQL}
+  WHERE COALESCE(run.supersedes, 0) = 0 AND NOT {unheld}
 )
 SELECT json_object('kind', kind, 'code', code, 'count', COUNT(*), 'last_ms', MAX(updated_at_ms),
     'retry_pending', SUM(run_state IS NULL OR run_state NOT IN ('queued','running')),
+    'retrying', SUM(run_state IS NOT NULL AND run_state IN ('queued','running')),
     'nodes', json_group_array(DISTINCT COALESCE(node, ''))) AS result_json
 FROM counted GROUP BY kind, code ORDER BY COUNT(*) DESC, kind, code
-LIMIT json_extract($1, '$.cause_limit')"#
+LIMIT json_extract($1, '$.cause_limit')"#,
+        verdict = file_verdict_sql!("kind", "last_error_code"),
+        unheld = artwork_unheld_sql!("originals"),
     )
 }
 
@@ -1077,13 +1297,30 @@ LIMIT json_extract($1, '$.cause_limit')"#
 /// `subtitle_extract` job (counted under Subtitles), and the analysis
 /// reopen refuses that component. Defines the CTE
 /// `request_failure(request_id, component, code, target_node_id,
-/// updated_at_ms, run_state)`, where `run_state` is that of the newest later
-/// request for the same source, component, video identity and target node
-/// created since the failure (`retry_analysis_request_admin` makes one, as
-/// does any later request), mapped as in [`later_run_ctes`]; failures a
+/// updated_at_ms, run_state)`, where `run_state` is that of the
+/// newest later request for the same source, component, video identity and
+/// target node created since the failure (`retry_analysis_request_admin`
+/// makes one, as does any later request), mapped as in [`later_run_ctes`].
+/// The engine is not compared, since a retry names the one its target runs
+/// now; but a later request still queued under a retired engine, or for a
+/// removed target, is no run of anything
+/// ([`analysis_request_unclaimable_sql`]) and holds no failure in flight.
+/// Failures a
 /// later request superseded ([`SUPERSEDING_RUN_STATES_SQL`]: it succeeded,
-/// or failed and is counted itself) are left out.
-const REQUEST_FAILURES_CTE: &str = r#"failed_request AS (
+/// or failed and is counted itself) are left out, and so is one that running
+/// again could not help ([`analysis_failure_actionable_sql`], against the live
+/// engine digest of each reporting node in `live`, the placeholder or
+/// expression for that JSON object).
+///
+/// [`analysis_failure_actionable_sql`]: super::fragment_index_cluster::analysis_failure_actionable_sql
+/// [`analysis_request_unclaimable_sql`]: super::fragment_index_cluster::analysis_request_unclaimable_sql
+fn request_failures_cte(live: &str) -> String {
+    let actionable =
+        super::fragment_index_cluster::analysis_failure_actionable_sql("request", live);
+    let unclaimable =
+        super::fragment_index_cluster::analysis_request_unclaimable_sql("later", live);
+    format!(
+        r#"failed_request AS (
   SELECT request.request_id, request.file_id, request.source_size, request.source_mtime,
     request.component, request.video_identity, request.target_node_id, request.updated_at_ms,
     COALESCE(request.last_error_code, 'unknown') AS code
@@ -1091,6 +1328,7 @@ const REQUEST_FAILURES_CTE: &str = r#"failed_request AS (
     AND request.component != 'subtitle_source'
     AND NOT EXISTS (SELECT 1 FROM background_job_waiters linked
       WHERE linked.request_scope = 'analysis' AND linked.request_id = request.request_id)
+    AND {actionable}
 ), request_run AS (
   SELECT failed.request_id AS original_id,
     CASE later.state WHEN 'submitted' THEN 'running' WHEN 'ready' THEN 'succeeded' ELSE later.state END AS run_state,
@@ -1101,6 +1339,7 @@ const REQUEST_FAILURES_CTE: &str = r#"failed_request AS (
     AND later.created_at_ms >= failed.updated_at_ms
     AND later.video_identity = failed.video_identity AND later.target_node_id = failed.target_node_id
     AND later.request_id != failed.request_id
+    AND NOT (later.state = 'queued' AND {unclaimable})
 ), newest_request_run AS (
   SELECT original_id, run_state, MAX(at_ms) AS at_ms FROM request_run GROUP BY original_id
 ), request_failure AS (
@@ -1108,15 +1347,32 @@ const REQUEST_FAILURES_CTE: &str = r#"failed_request AS (
     run.run_state
   FROM failed_request failed LEFT JOIN newest_request_run run ON run.original_id = failed.request_id
   WHERE run.run_state IS NULL OR run.run_state NOT IN ('succeeded','failed')
-)"#;
+)"#
+    )
+}
 
-/// [`REQUEST_FAILURES_CTE`] by component and code, as request-only
+/// Where the overview's statements read the live engines from their one
+/// JSON parameter.
+const OVERVIEW_LIVE_ENGINES: &str = "json_extract($1, '$.live_engines')";
+
+/// The request ids [`request_causes_sql`] counts, as a subquery for the
+/// analysis history's `counted` filter, so a list of a cause's requests
+/// holds exactly the requests the cause counts. `live` is the history
+/// statement's placeholder for the live engines.
+pub(super) fn counted_request_failures_sql(live: &str) -> String {
+    let failures = request_failures_cte(live);
+    format!("WITH {failures} SELECT request_id FROM request_failure")
+}
+
+/// [`request_failures_cte`] by component and code, as request-only
 /// [`FailureCause`] rows.
 pub(super) fn request_causes_sql() -> String {
+    let failures = request_failures_cte(OVERVIEW_LIVE_ENGINES);
     format!(
-        r#"WITH {REQUEST_FAILURES_CTE}
+        r#"WITH {failures}
 SELECT json_object('kind', component, 'code', code, 'count', COUNT(*), 'last_ms', MAX(updated_at_ms),
     'retry_pending', SUM(run_state IS NULL OR run_state NOT IN ('queued','running')),
+    'retrying', SUM(run_state IS NOT NULL AND run_state IN ('queued','running')),
     'nodes', json_group_array(DISTINCT target_node_id),
     'request_only', json('true')) AS result_json
 FROM request_failure GROUP BY component, code ORDER BY COUNT(*) DESC, component, code
@@ -1124,12 +1380,13 @@ LIMIT json_extract($1, '$.cause_limit')"#
     )
 }
 
-/// One page of [`REQUEST_FAILURES_CTE`] rows with code `$.code` and no live
+/// One page of [`request_failures_cte`] rows with code `$.code` and no live
 /// later request, oldest first, strictly after the keyset `$.after`; with
 /// `$.node_id`, only requests for that target node.
 pub(super) fn request_failures_page_sql() -> String {
+    let failures = request_failures_cte(OVERVIEW_LIVE_ENGINES);
     format!(
-        r#"WITH {REQUEST_FAILURES_CTE}
+        r#"WITH {failures}
 SELECT json_object('request_id', request_id, 'updated_at_ms', updated_at_ms) AS result_json
 FROM request_failure
 WHERE code = json_extract($1, '$.code')
@@ -1233,10 +1490,12 @@ pub struct JobListQuery {
     pub without_live_retry: bool,
     /// Leave out failed or cancelled jobs a later run has superseded: their
     /// newest later run succeeded, or failed and is listed itself
-    /// ([`SUPERSEDING_RUN_STATES_SQL`]).
+    /// ([`SUPERSEDING_RUN_STATES_SQL`]); and copies of artwork nobody holds.
     #[serde(default)]
     pub without_superseded: bool,
-    /// Only kinds the administrator retry takes ([`kind_supports_retry`]).
+    /// Only kinds the administrator retry takes ([`kind_supports_retry`]),
+    /// and no failure that is a verdict about the file
+    /// ([`failure_is_file_verdict`]).
     #[serde(default)]
     pub retryable_only: bool,
     pub offset: usize,
@@ -1245,7 +1504,7 @@ pub struct JobListQuery {
 }
 
 /// Why a queued row cannot start: `code` is `root_unreadable`,
-/// `target_removed` or `refused` (see `blocked_sql`).
+/// `target_removed`, `holder_unreachable` or `refused` (see `blocked_sql`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockedFacts {
     pub code: String,
@@ -1386,10 +1645,11 @@ pub(super) fn job_list_sql(state: Option<JobListState>, front: &str, run_filters
   FROM filtered LEFT JOIN newest_run run ON run.original_id = filtered.id
   WHERE (json_extract($1, '$.without_live_retry') = 0 OR run.run_state IS NULL
       OR run.run_state NOT IN ('queued','running'))
-    AND (json_extract($1, '$.without_superseded') = 0 OR run.run_state IS NULL
-      OR run.run_state NOT IN {SUPERSEDING_RUN_STATES_SQL})
+    AND (json_extract($1, '$.without_superseded') = 0
+      OR (COALESCE(run.supersedes, 0) = 0 AND NOT {unheld}))
 ), paged AS (SELECT * FROM matching ORDER BY {order} {page})"#,
             originals = originals("filtered"),
+            unheld = artwork_unheld_sql!("filtered"),
         )
     } else if finished_rows {
         format!(
@@ -1430,7 +1690,8 @@ pub(super) fn job_list_sql(state: Option<JobListState>, front: &str, run_filters
       OR job.updated_at_ms < json_extract($1, '$.after.updated_at_ms')
       OR (job.updated_at_ms = json_extract($1, '$.after.updated_at_ms')
         AND job.id > json_extract($1, '$.after.id')))
-    AND (json_extract($1, '$.retryable_only') = 0 OR job.kind IN {RETRYABLE_KINDS_SQL})
+    AND (json_extract($1, '$.retryable_only') = 0
+      OR (job.kind IN {RETRYABLE_KINDS_SQL} AND NOT {verdict}))
 ), filtered AS (
   SELECT * FROM listed
   WHERE {blocked_only}
@@ -1448,6 +1709,7 @@ SELECT json_object('job', {job_json}, 'title', x_title, 'library', x_library, 'i
       THEN json_object('job_id', x_retry_job, 'state', x_retry_state) END)) AS result_json
 FROM paged ORDER BY {order}"#,
         fragment_artifact_join = fragment_hydration_artifact_join!(),
+        verdict = file_verdict_sql!("job.kind", "job.last_error_code"),
     )
 }
 
@@ -1488,6 +1750,63 @@ mod activity_tests {
                 .expect("retryable");
             assert_eq!(retryable, super::kind_supports_retry(kind), "{kind}");
         }
+    }
+
+    /// The SQL file-verdict condition and [`failure_is_file_verdict`] agree
+    /// for every kind against each verdict code, another code and none.
+    #[test]
+    fn file_verdict_sql_matches_the_rust_rule_for_every_kind() {
+        let connection = rusqlite::Connection::open_in_memory().expect("sqlite");
+        let sql = format!("SELECT {}", file_verdict_sql!("?1", "?2"));
+        for kind in JOB_METRIC_KINDS.iter().copied().chain(["future_kind"]) {
+            for code in [
+                Some("unsupported"),
+                Some("source_video_short"),
+                Some("source_video_damaged"),
+                Some("index_video_shortfall"),
+                Some("index_process_failed"),
+                Some("probe_refused"),
+                Some("probe_failed"),
+                None,
+            ] {
+                let verdict: bool = connection
+                    .query_row(&sql, rusqlite::params![kind, code], |row| row.get(0))
+                    .expect("verdict");
+                assert_eq!(
+                    verdict,
+                    super::failure_is_file_verdict(kind, code.unwrap_or("")),
+                    "{kind} {code:?}"
+                );
+            }
+        }
+        assert!(super::failure_is_file_verdict(
+            "fragment_index_build",
+            "unsupported"
+        ));
+        assert!(super::failure_is_file_verdict(
+            "fragment_index_build",
+            "source_video_short"
+        ));
+        assert!(super::failure_is_file_verdict(
+            "fragment_index_build",
+            "source_video_damaged"
+        ));
+        assert!(!super::failure_is_file_verdict(
+            "fragment_index_build",
+            "index_video_shortfall"
+        ));
+        assert!(!super::failure_is_file_verdict(
+            "fragment_index_build",
+            "index_process_failed"
+        ));
+        assert!(super::failure_is_file_verdict(
+            "media_probe",
+            "probe_refused"
+        ));
+        assert!(!super::failure_is_file_verdict(
+            "media_probe",
+            "unsupported"
+        ));
     }
 
     /// Every stored kind of this binary is a metric kind, so the test above

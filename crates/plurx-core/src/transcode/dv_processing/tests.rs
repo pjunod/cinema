@@ -914,7 +914,7 @@ fn resolved_source_floor_is_the_completed_plan_black_level_and_semantic_identity
         target,
     };
     assert!(
-        completed_target_policy(export(proposal)).is_err(),
+        completed_target_policy(export(proposal), false).is_err(),
         "no unresolved completed plan"
     );
     let source = DvSourceMastering {
@@ -925,10 +925,10 @@ fn resolved_source_floor_is_the_completed_plan_black_level_and_semantic_identity
     let fallback = proposal.resolve_source(None).expect("renderer floor");
     let mut source_plan = plan(DvDestination::Hdr10);
     source_plan.capability.target =
-        completed_target_policy(export(resolved)).expect("completed target");
+        completed_target_policy(export(resolved), false).expect("completed target");
     let mut fallback_plan = source_plan.clone();
     fallback_plan.capability.target =
-        completed_target_policy(export(fallback)).expect("fallback target");
+        completed_target_policy(export(fallback), false).expect("fallback target");
     assert_eq!(source_plan.capability.target.black_1e4_nits, Some(17));
     assert_eq!(source_plan.capability.target.black_millinit, 1);
     assert_eq!(fallback_plan.capability.target.black_1e4_nits, Some(50));
@@ -1436,6 +1436,25 @@ fn completed_window_report_binds_publication_without_pixel_checksum_authority() 
         report.fel_contributed,
         "actual paired-layer custody does not depend on diagnostic pixel SHA"
     );
+    // The receipt cites the title's pairing record; the record changes
+    // nothing about what the window's own evidence reports.
+    assert_eq!(receipt.title_pairing(), Some(&DvTitlePairing::Unproven));
+    for pairing in [
+        DvTitlePairing::Proven {
+            identity: digest('e'),
+        },
+        DvTitlePairing::Refused {
+            reason: "duplicate or missing EL".into(),
+        },
+    ] {
+        let cited = receipt.clone().with_title_pairing(pairing.clone());
+        assert_eq!(cited.title_pairing(), Some(&pairing));
+        let cited = cited
+            .hdr10_effective_report(&DvProductionRegistry, &plan, session, &shape)
+            .expect("valid focused control")
+            .expect("the same published window");
+        assert_eq!(cited.owner_wire_json(), report.owner_wire_json());
+    }
     assert!(receipt
         .hdr10_effective_report(
             &DvProductionRegistry,
@@ -1548,6 +1567,16 @@ fn completed_base_window_receipt_keeps_display_mapping_and_source_operations() {
         assert_eq!(receipt.counts().operations_applied, counts);
         assert_eq!(receipt.counts().el_accepted, 0);
         assert_eq!(receipt.counts().el_not_required, 2);
+        // A window that used no enhancement layer has no pairing to cite.
+        assert_eq!(
+            receipt
+                .clone()
+                .with_title_pairing(DvTitlePairing::Proven {
+                    identity: digest('e'),
+                })
+                .title_pairing(),
+            None
+        );
         assert!(
             dv_receipt_completed_window(&completed, &keys, &durations, &[vec![], vec![]]).is_err()
         );
@@ -1952,7 +1981,7 @@ fn general_fel_control_rpu() -> dolby_vision::rpu::dovi_rpu::DoviRpu {
 }
 
 #[test]
-fn fresh_general_fel_metadata_keeps_piecewise_mmr_and_refuses_unsupported_nlq() {
+fn fresh_general_fel_metadata_keeps_piecewise_mmr_and_admits_a_binding_clamp() {
     let raw = general_fel_control_rpu()
         .write_hevc_unspec62_nalu()
         .expect("valid general FEL control");
@@ -1969,19 +1998,37 @@ fn fresh_general_fel_metadata_keeps_piecewise_mmr_and_refuses_unsupported_nlq() 
         DvParsedMetadata::from_raw_rpu(&raw).is_err(),
         "synthetic projection remains narrow"
     );
-    let mut clipped = general_fel_control_rpu();
-    clipped
+    let with_nlq = |maximum: (u64, u64), offset: u16| {
+        let mut rpu = general_fel_control_rpu();
+        let nlq = rpu
+            .rpu_data_mapping
+            .as_mut()
+            .and_then(|mapping| mapping.nlq.as_mut())
+            .expect("NLQ");
+        nlq.vdr_in_max_int = [maximum.0; 3];
+        nlq.vdr_in_max = [maximum.1; 3];
+        nlq.nlq_offset = [offset; 3];
+        rpu.write_hevc_unspec62_nalu().expect("NLQ wire control")
+    };
+    // The composer clamps, so limits that bind are admitted: one that binds
+    // on many codes, the exact-equality limit, and a limit of zero.
+    for maximum in [(0, 16_384), (0, 1_047_552), (0, 0), (1, 8_388_607)] {
+        DvFelMetadata::from_raw_rpu(&with_nlq(maximum, 512), (64, 64))
+            .unwrap_or_else(|error| panic!("vdr_in_max {maximum:?}: {error}"));
+    }
+    // The fields' own bounds still hold.
+    assert!(DvFelMetadata::from_raw_rpu(&with_nlq((2, 0), 512), (64, 64)).is_err());
+    let mut steep = general_fel_control_rpu();
+    steep
         .rpu_data_mapping
         .as_mut()
-        .expect("mapping")
-        .nlq
-        .as_mut()
+        .and_then(|mapping| mapping.nlq.as_mut())
         .expect("NLQ")
-        .vdr_in_max = [16_384; 3];
-    let clipped = clipped
+        .linear_deadzone_slope_int = [1; 3];
+    let steep = steep
         .write_hevc_unspec62_nalu()
-        .expect("valid binding NLQ wire control");
-    assert!(DvFelMetadata::from_raw_rpu(&clipped, (64, 64)).is_err());
+        .expect("slope wire control");
+    assert!(DvFelMetadata::from_raw_rpu(&steep, (64, 64)).is_err());
     let mut reused = general_fel_control_rpu();
     reused.header.use_prev_vdr_rpu_flag = true;
     let reused = reused
@@ -1994,6 +2041,17 @@ fn fresh_general_fel_metadata_keeps_piecewise_mmr_and_refuses_unsupported_nlq() 
         (64, 64)
     )
     .is_err());
+}
+
+#[test]
+fn a_composed_picture_names_its_composition_in_its_output_digest() {
+    let export = DvExportPolicy::PqBilinearYuv420p10V1 { raster: (64, 64) };
+    let base = completed_target_policy(export, false).expect("base policy");
+    let composed = completed_target_policy(export, true).expect("composed policy");
+    // Base-layer output did not change, so its stored output stays valid;
+    // FEL output composed before the change must never be taken for this.
+    assert_eq!(base.parameters, export.target_parameters());
+    assert_ne!(composed.parameters, base.parameters);
 }
 
 fn general_fel_hdr10_control_window() -> Vec<u8> {
@@ -2162,6 +2220,29 @@ fn completed_general_fel_factory_and_receipt_keep_conditional_operations() {
             3
         );
         assert_eq!(receipt.counts().el_accepted, 3);
+        // FEL credit belongs to a whole served span: one frame without its
+        // enhancement layer, or without the residual applied, withdraws it.
+        let credited = |mut receipt: DvProcessingReceipt| {
+            let session = "00000000-0000-0000-0000-000000000001";
+            let shape = digest('e');
+            receipt
+                .bind_publication(session, shape.clone())
+                .expect("publication binding");
+            receipt
+                .effective_report(&DvProductionRegistry, &completed, session, &shape)
+                .expect("valid receipt")
+                .expect("published window")
+                .fel_contributed()
+        };
+        assert!(credited(receipt.clone()));
+        let mut unpaired = receipt.clone();
+        unpaired.served_frames[1].el_bound = false;
+        assert!(!credited(unpaired));
+        let mut no_residual = receipt.clone();
+        no_residual.served_frames[2]
+            .applied_operations
+            .retain(|operation| *operation != DvOperation::LinearNlqResidual);
+        assert!(!credited(no_residual));
         assert!(make(destination, &keys[..2], &rpus).is_err());
         assert!(make(destination, &keys, &rpus[..2]).is_err());
     }
@@ -2369,6 +2450,45 @@ fn a_processed_destination_is_admitted_or_names_the_setting_that_keeps_it_off() 
         processed_destination(&sdr),
         ProcessedDestination::Admitted(DvDestination::Sdr)
     );
+}
+
+/// The short question for a copied base layer keeps the shared rule's answer,
+/// whichever display and FEL choices surround it.
+#[test]
+fn a_base_copy_upgrade_is_admitted_exactly_where_the_shared_rule_admits_one() {
+    let p7 = p7_fel_catalog();
+    let hlg = DolbyVisionFacts {
+        profile: Some(8),
+        bl_compat_id: Some(4),
+        ..p7
+    };
+    let plain = DolbyVisionFacts::default();
+    for (catalog, supported) in [(&p7, true), (&hlg, false), (&plain, false)] {
+        for hdr_processing in [false, true] {
+            let answer = base_copy_upgrade_admitted(hdr_processing, catalog);
+            assert_eq!(answer, supported && hdr_processing);
+            for (sdr_display, display_target_enabled, fel_reencode) in [
+                (false, false, false),
+                (true, false, true),
+                (true, true, false),
+                (false, true, true),
+            ] {
+                let rule = processed_destination(&ProcessedDestinationInputs {
+                    sdr_display,
+                    display_target_enabled,
+                    ..destination_inputs(
+                        catalog,
+                        DvPreferences {
+                            hdr_processing,
+                            fel_reencode,
+                            ..DvPreferences::default()
+                        },
+                    )
+                });
+                assert_eq!(answer, matches!(rule, ProcessedDestination::Admitted(_)));
+            }
+        }
+    }
 }
 
 #[test]

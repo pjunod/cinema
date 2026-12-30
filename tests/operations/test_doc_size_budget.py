@@ -25,11 +25,14 @@ from pathlib import Path
 import subprocess
 import unittest
 
+from test_status_page_shape import FOLD
+
 
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWLIST = Path(__file__).resolve().with_name("doc-size-allowlist.txt")
 
 BUDGET_BYTES = 40 * 1024
+STATUS_PAGE = "docs/status/STATUS.md"
 HEAD_MARKER = "## At a glance"
 
 # The documents that were largest when the budget was introduced. Each one has
@@ -59,7 +62,11 @@ def tracked_docs() -> dict[str, int]:
         if not path.endswith(".md") or is_exempt(path):
             continue
         file = ROOT / path
-        if file.is_file():
+        if path == STATUS_PAGE:
+            # Folded after merge, and a pull request may not edit it: measure
+            # what its entries render now, so retiring one takes effect here.
+            sizes[path] = len(FOLD.render_status(ROOT).encode("utf-8"))
+        elif file.is_file():
             sizes[path] = file.stat().st_size
     return sizes
 

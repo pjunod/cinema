@@ -12,6 +12,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -27,10 +31,15 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.components.formatTime
 import tv.plurx.app.ui.components.tvFocusRing
+import tv.plurx.app.ui.currentFormFactor
 import tv.plurx.app.ui.theme.Accent
+import tv.plurx.app.ui.theme.Palette
+import tv.plurx.app.ui.theme.VideoChrome
 
 internal const val TimelineElapsedTag = "player-timeline-elapsed"
 
@@ -54,9 +63,17 @@ internal fun TimelineRow(
     modifier: Modifier = Modifier,
     /** How tall a finger may land; the bar itself is always 4 dp. */
     touchHeight: Dp = 24.dp,
+    /** The file's preview tiles; the tip shows the time alone without them. */
+    previews: ScrubPreviews? = null,
+    /** False where the pending position is already shown over the picture. */
+    tip: Boolean = true,
+    /** The time left at the end instead of the length, and a thumb only while the bar has focus. */
+    countsDown: Boolean = false,
 ) {
+    var focused by remember { mutableStateOf(false) }
     val shownMs = pendingMs ?: positionMs
-    val accent = Accent
+    // On the black scrim in both modes, so Marquee takes its dark accent.
+    val accent = if (Palette.isMarquee) VideoChrome.accent else Accent
     val safeDuration = durationMs.coerceAtLeast(0L)
     val elapsedFraction = if (safeDuration > 0L) {
         positionMs.coerceIn(0L, safeDuration).toFloat() / safeDuration
@@ -86,7 +103,7 @@ internal fun TimelineRow(
                     up = upRequester
                     down = downRequester
                 }
-                .onFocusChanged { onFocusChanged(it.isFocused) }
+                .onFocusChanged { focused = it.isFocused; onFocusChanged(it.isFocused) }
                 .tvFocusRing(MaterialTheme.shapes.extraLarge, focusedScale = 1f)
                 .focusable()
                 .semantics {
@@ -135,15 +152,19 @@ internal fun TimelineRow(
                     )
                 }
                 val thumbFraction = previewFraction ?: elapsedFraction
-                drawCircle(
-                    color = accent,
+                if (!countsDown || focused || pendingMs != null) drawCircle(
+                    color = if (countsDown) Color.White else accent,
                     radius = 6.dp.toPx(),
                     center = Offset(size.width * thumbFraction, size.height / 2f),
                 )
             }
+            if (tip && pendingMs != null) {
+                val tileBox = if (currentFormFactor() == FormFactor.Television) DpSize(256.dp, 144.dp) else DpSize(192.dp, 120.dp)
+                ScrubTip(previews, pendingMs, previewFraction ?: 0f, tileBox, Modifier.matchParentSize())
+            }
         }
         Text(
-            formatTime(safeDuration),
+            if (countsDown) "-" + formatTime((safeDuration - shownMs).coerceAtLeast(0L)) else formatTime(safeDuration),
             color = Color.White,
             style = MaterialTheme.typography.labelMedium,
         )

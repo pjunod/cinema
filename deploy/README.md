@@ -374,8 +374,13 @@ target pulls while the existing voter runs, freezes the pulled image ID, and
 requires its nonempty `org.opencontainers.image.revision` OCI label to match
 the clean checkout before any checkout-owned budget proof runs. It also
 requires the server and discovery companion to resolve to that same frozen ID.
-Only then does it derive and prove one exact startup period and cross the quorum
-boundary with `compose up --no-build --pull never`.
+Only then does it derive and prove one exact startup period, ask the cluster
+whether this voter may go, and replace it with
+`compose up --no-build --pull never`. The replacement is refused while another
+voter is down or not ready, and the command fails if the new container keeps
+restarting. `make docker-up` asks the same way; `docker compose up -d` typed by
+hand does not. See
+[the check](../docs/cluster/DOCKER-REPLACEMENT-CHECK.md).
 
 The post-merge Forgejo job runs `scripts/registry-push` after the complete
 `main` validation fan-out. It publishes the moving `main` tag only after the
@@ -397,6 +402,11 @@ The 40-character checkout SHA and the image's `sha-` tag must name the same
 commit. A mismatch is refused before the startup-budget checker or replacement
 runs; use the exact revision printed by the target rather than guessing which
 commit a moving tag contains.
+
+On Linux, a server that has started once on a build with the 2026-12-25 custody
+change (a new device number is still the same installation) does not start on an
+older one: roll back only to a commit that contains it. Why:
+[custody record](../docs/performance/ADAPTIVE-RESOURCE-CUSTODY.md#backup-copies-and-moves).
 
 If the registry is unavailable, the tracked `build:` block remains the local
 fallback. Build the checked-out revision with `make docker-up`; it preserves
@@ -420,22 +430,43 @@ PLURX_IMAGE_REPOSITORY=registry.example:5000/you/plurxd
 Log each host in once (`docker login registry.example:5000`). For a plain-HTTP
 registry, also list it under `insecure-registries` in `/etc/docker/daemon.json`.
 
-Then deploy the first host as usual, check it, and run `make docker-up` on the
-others at the same commit:
+Then run `make docker-up` on every host at the same commit, together or one by
+one. Hosts take turns, so started together they still compile once:
 
-1. **The first host** finds nothing for this commit. It builds as before, then
-   pushes `registry.example:5000/you/plurxd:build-<commit>-<arch>`.
-2. **Every other host** checks for that tag after it resolves its hardware
+1. **The first host** takes the turn and finds nothing for this commit. It
+   builds as before, then pushes
+   `registry.example:5000/you/plurxd:build-<commit>-<arch>-<variant>`.
+2. **Every other host** waits, naming the host it is waiting for, while its old
+   container keeps running. On its turn it checks for that tag after it resolves its hardware
    overlay. It pulls the image and confirms the commit label matches its own
    `HEAD` and the platform matches its own. Then it proves the startup budget
    against that image and starts it without compiling. The log line names the
    image ID it used.
 
+A cluster member keeps the turn until its container is healthy, so voters
+restart one at a time. If it turns unhealthy instead, that host says so, but the
+next one still goes ahead: deploy a risky commit to one host first. The turn is one small image in the same
+repository, tagged `deploy-turn`, that the deploying host refreshes. It ends
+with the deploy, including after a failed build or Ctrl-C. If a host loses
+power, the next one goes ahead after about ten minutes. If the registry
+cannot carry the turn, the host says so and deploys on its own.
+
+Any host may win the first turn. If one compiles much slower, make it wait
+longer to claim one, in seconds, in its `deploy/.env`: `PLURX_DEPLOY_TURN_DELAY=30`.
+
+Hosts that share a repository share the turn, whatever their architecture or
+cluster. Give separate clusters separate repositories if they should not wait
+for each other. The deploying host and each waiting one read the tag about
+once a minute; on a registry that limits pulls, such as Docker Hub, that
+counts towards the limit.
+
 Things to know:
 
 - **Same commit, clean checkout.** Hosts find each other's builds by commit,
   so check out the same commit everywhere. A checkout with any tracked or
-  untracked change builds locally and shares nothing.
+  untracked change builds locally and shares nothing. Copies you keep of
+  `deploy/.env` or `deploy/docker-compose.override.yml`, such as `.env.bak`,
+  are ignored and do not count.
 - **Same architecture.** An arm64 host does not use an amd64 build. The first
   host of each architecture builds and shares its own copy.
 - **Only the standard image.** Some hosts' Compose files pin their own image:
@@ -445,7 +476,7 @@ Things to know:
   a malformed setting or a refused push prints one line, and the host builds
   for itself. Without the setting nothing is printed and nothing changes.
 - **One build runs everywhere.** Every host then runs the image the first host
-  built, so check that host before deploying the rest.
+  built. To check a commit on one host first, deploy that host alone.
 - **Retention is yours.** Each shared commit adds one image per architecture.
   Use your registry's retention or cleanup policy to remove old `build-*` tags,
   for example keeping the last five.
@@ -455,6 +486,14 @@ Exported in the environment (it does not read `deploy/.env`),
 publishes versioned `sha-<12hex>` and `main` images to (see "Pull a prebuilt
 fleet image" above). `build-` tags are separate: a host's own build of a
 commit, not a published image.
+
+### Contained producers (opt-in)
+
+[`container-native-root/`](container-native-root/README.md) lets a
+containerized plurxd run each finite producer in its own cgroup. No default
+install uses it, and it is unproven on real hardware. Read
+[its guide](../docs/performance/ADAPTIVE-PLAYBACK-CONTAINER-ROOT.md) first: it
+loosens two container boundaries and restricts later downgrades.
 
 ### Project name
 
@@ -887,6 +926,11 @@ replace the binary and `sudo systemctl restart plurxd`.
   a path hidden by `ProtectHome=true` visible.
 - **ffmpeg:** uncomment the `PLURX_FFMPEG` line to use a jellyfin-ffmpeg build
   for the best hardware/tone-mapping support.
+- **Database scratch space:** the server puts SQLite's temporary files in the
+  data directory on every platform, because the unit leaves `/tmp` and
+  `/var/tmp` read-only and an upgrade can need room in proportion to the
+  database. To put them on another disk, set `SQLITE_TMPDIR` to a directory the
+  service can write; `TMPDIR` does not move them.
 
 The unit's `ProtectSystem=strict` and `ReadWritePaths=/var/lib/plurx` keep media
 read-only by default. To opt one non-home library into permanent conversion,

@@ -19,7 +19,11 @@ pub const INDEX_RETRY_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 /// 5: so are the F+ first-packet identity's own deadline, an outside kill of
 /// it, and a source read for it. Its deadline and kills recorded before 5 as
 /// terminal `index_completion_unverified` are due once more.
-pub const INDEX_FAILURE_POLICY_REVISION: u32 = 5;
+/// 6: the EOF packet probe is reduced as it arrives and has no output bound.
+/// Earlier revisions buffered it under one, and recorded a tail with more
+/// packets than fit as a terminal `index_completion_unverified`; those rows
+/// are due once more.
+pub const INDEX_FAILURE_POLICY_REVISION: u32 = 6;
 pub const MAX_INDEX_DIAGNOSTIC_BYTES: usize = 8 * 1_024;
 pub const MAX_INDEX_STDERR_BYTES: usize = 4 * 1_024;
 pub const MAX_INDEX_STDERR_LINES: usize = 16;
@@ -149,7 +153,14 @@ pub enum IndexFailureCode {
     IndexProbeTimeout,
     IndexSourceIo,
     IndexProcessFailed,
+    /// The video ended before its declared duration, on reads nothing vouched
+    /// for: the file or the run could be the cause.
     IndexVideoShortfall,
+    /// The same on reads the pass vouches for: a verdict about the file.
+    SourceVideoShort,
+    /// The pass read the whole source and its video holds NAL units that do
+    /// not parse: a verdict about the file.
+    SourceVideoDamaged,
     IndexCompletionUnverified,
     IndexOutputMalformed,
     IndexRetryWindowExpired,
@@ -164,6 +175,8 @@ impl IndexFailureCode {
             Self::IndexSourceIo => "index_source_io",
             Self::IndexProcessFailed => "index_process_failed",
             Self::IndexVideoShortfall => "index_video_shortfall",
+            Self::SourceVideoShort => "source_video_short",
+            Self::SourceVideoDamaged => "source_video_damaged",
             Self::IndexCompletionUnverified => "index_completion_unverified",
             Self::IndexOutputMalformed => "index_output_malformed",
             Self::IndexRetryWindowExpired => "index_retry_window_expired",
@@ -178,6 +191,8 @@ impl IndexFailureCode {
             "index_source_io" => Self::IndexSourceIo,
             "index_process_failed" => Self::IndexProcessFailed,
             "index_video_shortfall" => Self::IndexVideoShortfall,
+            "source_video_short" => Self::SourceVideoShort,
+            "source_video_damaged" => Self::SourceVideoDamaged,
             "index_completion_unverified" => Self::IndexCompletionUnverified,
             "index_output_malformed" => Self::IndexOutputMalformed,
             "index_retry_window_expired" => Self::IndexRetryWindowExpired,

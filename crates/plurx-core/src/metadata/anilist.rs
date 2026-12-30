@@ -409,9 +409,13 @@ mod tests {
         assert!(c.find_anime("x").await.is_err());
     }
 
+    /// Tests hold a paused clock, and the server moves it past this once it has
+    /// the request it will not answer. A read that times out was received.
+    const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+
     fn short_read_client() -> reqwest::Client {
         reqwest::Client::builder()
-            .read_timeout(std::time::Duration::from_millis(100))
+            .read_timeout(READ_TIMEOUT)
             .build()
             .expect("client")
     }
@@ -422,8 +426,9 @@ mod tests {
         }}})
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn one_anilist_timeout_is_retried_without_disabling_the_pass() {
+        let _clock_held = crate::occupy_blocking_thread();
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -438,6 +443,7 @@ mod tests {
                 let release = release.clone();
                 async move {
                     if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        tokio::time::advance(READ_TIMEOUT).await;
                         release.notified().await;
                     } else {
                         release.notify_waiters();
@@ -464,8 +470,9 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 3);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn two_anilist_timeouts_defer_this_pass_but_the_next_pass_retries() {
+        let _clock_held = crate::occupy_blocking_thread();
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -480,6 +487,7 @@ mod tests {
                 let release = release.clone();
                 async move {
                     if hits.fetch_add(1, Ordering::SeqCst) < 2 {
+                        tokio::time::advance(READ_TIMEOUT).await;
                         release.notified().await;
                     } else {
                         release.notify_waiters();
@@ -512,8 +520,9 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 3);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn one_anilist_image_timeout_is_retried_without_disabling_matching() {
+        let _clock_held = crate::occupy_blocking_thread();
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -536,6 +545,7 @@ mod tests {
                             let release = release.clone();
                             async move {
                                 if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    tokio::time::advance(READ_TIMEOUT).await;
                                     release.notified().await;
                                 } else {
                                     release.notify_waiters();
@@ -627,25 +637,17 @@ mod tests {
                 })
             }
         }
-        let hits = Arc::new(AtomicUsize::new(0));
-        let base = serve(axum::Router::new().fallback({
-            let hits = hits.clone();
-            move || {
-                let hits = hits.clone();
-                async move {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    std::future::pending::<axum::Json<Value>>().await
-                }
-            }
-        }))
-        .await;
         let budget = Arc::new(LostOnRetry(AtomicUsize::new(0)));
-        let mut client = AniListClient::new()
-            .with_base(&base)
-            .with_budget(Some(budget.clone()));
-        client.http = short_read_client();
+        let client = AniListClient::new().with_budget(Some(budget.clone()));
+        // Count what the client builds, against a port that refuses at once. A
+        // server counting arrivals can miss the first request when a loaded
+        // machine lets its short read timeout expire before the accept.
+        let builds = AtomicUsize::new(0);
         let error = client
-            .find_anime("first")
+            .send_with_transport_retry(&client.api_health, || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                client.http.get("http://127.0.0.1:1")
+            })
             .await
             .expect_err("authority lost before retry");
         assert!(
@@ -658,7 +660,7 @@ mod tests {
             "each attempt charges authority"
         );
         assert_eq!(
-            hits.load(Ordering::SeqCst),
+            builds.load(Ordering::SeqCst),
             1,
             "refused retry never reaches the wire"
         );

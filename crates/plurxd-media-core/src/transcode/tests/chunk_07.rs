@@ -714,6 +714,42 @@ async fn manual_library_turn_precedes_waiting_maintenance_and_yields_to_playback
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn soundtrack_preparation_keeps_its_turn_but_leaves_it_to_watched_text() {
+    use crate::fragment_admission::SubtitleCapacity;
+    use std::{future::Future, task::Poll};
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let (manager, _work, _cache) = cached_manager(&store);
+    let producer = manager.admit_fragment(1).await.expect("running producer");
+    let mut queued = Box::pin(manager.admit_split_truehd());
+    std::future::poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(producer);
+    assert!(
+        manager.admit_fragment(1).await.is_none(),
+        "the producer cannot re-take the slot ahead of the preparation"
+    );
+    let started = std::time::Instant::now();
+    let preparation = queued.await.expect("the preparation's turn");
+    assert!(!manager.soundtrack_must_yield(&preparation, started));
+
+    // A watched text translation asks for a slice and is refused the slot.
+    manager.note_viewer_text();
+    assert!(manager.admit_speech().await.is_none());
+    assert!(manager.soundtrack_must_yield(&preparation, started));
+    drop(preparation);
+    assert!(
+        manager.admit_split_truehd().await.is_none(),
+        "the turns belong to the watched translation"
+    );
+    assert!(manager.admit_speech().await.is_some());
+}
+
 #[tokio::test]
 async fn queued_background_admission_keeps_its_turn_without_bypassing_foreground() {
     use std::{future::Future, task::Poll};
@@ -906,6 +942,43 @@ async fn live_waiter_beats_a_queued_finish_at_its_heavy_turn() {
     assert!(!manager.background_worker_in_use());
     drop(viewer);
     assert!(manager.admit_fragment(1).await.is_some());
+}
+
+#[tokio::test]
+async fn a_finish_leaves_the_turns_to_watched_text() {
+    use crate::fragment_admission::SubtitleCapacity;
+    use std::{future::Future, task::Poll};
+    use tokio_util::sync::CancellationToken;
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let (manager, _work, _cache) = cached_manager(&store);
+    let held = manager
+        .admit_fragment(1)
+        .await
+        .expect("existing background work");
+    let cancel = CancellationToken::new();
+    let mut finish = Box::pin(manager.admit_background_progressive_speech_queued(&cancel));
+    std::future::poll_fn(|cx| {
+        assert!(finish.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    // A watched translation's later slice tries the slot once and is refused.
+    manager.note_viewer_text();
+    assert!(manager.admit_speech().await.is_none());
+    drop(held);
+    assert!(
+        finish.await.is_none(),
+        "the queued finish passes its turn on"
+    );
+    assert!(manager
+        .admit_background_progressive_speech_queued(&cancel)
+        .await
+        .is_none());
+    assert!(
+        manager.admit_speech().await.is_some(),
+        "the next try gets it"
+    );
 }
 
 #[tokio::test]

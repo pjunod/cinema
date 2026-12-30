@@ -196,9 +196,24 @@ async function liveTvRequest(path,method,timeout,authenticated=false,keepalive=f
   // browser aborts the only release that could confirm the durable marker, so
   // every ordinary reload while watching cost a 90-second safety wait for a
   // tuner the server had in fact already released.
-  const response=await fetch(API+path,{method,headers,body:body===null?undefined:JSON.stringify(body),cache:"no-store",keepalive,signal:AbortSignal.timeout(timeout)});
+  // Recorded through the same observer as api(): a channel that will not
+  // start must show in a diagnostic report as a refused Live TV request with
+  // the server's typed code, not be absent from it.
+  const started=performance.now(), route=diagnosticRouteFor(path), signal=AbortSignal.timeout(timeout), generation=AUTH_GENERATION;
+  // Like api(): an answer that settles after a sign-out belongs to no report.
+  const observe=(/** @type {number} */status,/** @type {unknown} */code)=>{if(generation===AUTH_GENERATION)observeDiagnosticResponse(route,method,status,started,code);};
+  let response;
+  try{
+    response=await fetch(API+path,{method,headers,body:body===null?undefined:JSON.stringify(body),cache:"no-store",keepalive,signal});
+  }catch(error){
+    if(generation===AUTH_GENERATION)observeDiagnosticRequest("network","error",{route,method,duration_ms:Math.round(performance.now()-started),
+      failure:signal.aborted?"timeout":"browser_network"});
+    throw error;
+  }
+  if(response.ok) observe(response.status,undefined);
   if(!response.ok){
     let payload={}; try{ payload=await response.json(); }catch(e){}
+    observe(response.status,payload&&payload.code);
     const error=new Error(payload.message||payload.error||"Live TV request failed");
     error.status=response.status; error.code=payload.code;
     // The two flat fields every typed Live TV refusal carries, plus the whole
@@ -576,8 +591,7 @@ function liveTvPlaybackInfoReadings(){
   const level=LIVE_TV.hls?.levels?.[LIVE_TV.hls.currentLevel];
   const captions=liveTvCaptionTracks();
   const selectedCaption=captions.find(({track})=>track.mode==="showing");
-  const values={...picture.values},notes={...picture.notes},unsupported={source_read:"No measurement exists",
-    device_audio:"Not reported by this browser"};
+  const values={...picture.values},notes={...picture.notes},unsupported={device_audio:"Not reported by this browser"};
   try{ values.client_loaded=`${bufferRunway(v).toFixed(1)} s`; notes.client_loaded="Media ahead of the playhead"; }catch(e){}
   try{
     if(v.seekable.length){

@@ -9,7 +9,7 @@ use uuid::Uuid;
 pub const PLANNER_WORKER_MAX_STORED_BYTES: usize = 2 * 1024 * 1024;
 pub const PLANNER_WORKER_MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
 pub const PLANNER_WORKER_REQUEST_HEADER_BYTES: usize = 29;
-pub const PLANNER_WORKER_REPLY_BYTES: usize = 24;
+pub const PLANNER_WORKER_REPLY_BYTES: usize = 25;
 pub const PLANNER_RECIPE_REQUEST_MAX_BYTES: usize = PLANNER_WORKER_MAX_STORED_BYTES
     + PLANNER_WORKER_MAX_HELD_BYTES
     + PLANNER_WORKER_REQUEST_HEADER_BYTES
@@ -333,6 +333,12 @@ impl FixedPlanningProbeError {
             ) => Some(*refusal),
             _ => None,
         }
+    }
+    /// The custody journal's definite refusal of this reservation for another
+    /// unsettled producer. Nothing native was entered and cleanup returns the
+    /// charge, so a later request can outlive it like a ledger refusal.
+    pub fn journal_refusal(&self) -> Option<crate::adaptive_resources::AdmissionRefusal> {
+        self.0.journal_refusal()
     }
     /// Only this exact upstream tag proves refusal before P/M reservation.
     /// A generic constructor error may already retain original obligations;

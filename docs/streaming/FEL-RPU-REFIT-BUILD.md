@@ -277,7 +277,7 @@ segment_decode_render --dump-composed SOURCE VIDEO_INDEX FIRST LAST
 
 `JobKind::DvRefit` copies `DvTitleScan`'s shape (`source_probe/title_work.rs`):
 - `may_execute_job` and admission;
-- a demand query of P7 FEL titles without current curves;
+- a demand query of P7 FEL titles without curves ([order](FEL-RPU-REFIT-QUICK.md));
 - a claim with lease, heartbeat and cancellation;
 - `ChildWork::background("Dolby Vision F+ curve fit")` as the Activity
   label;
@@ -360,10 +360,10 @@ review of PR #1565):
   286 of 311 takes 1.1 s against 13.1 s). The helper runs with `--threads 2`
   and the job reserves exactly 3 CPU threads (measured on lab3: 1 thread 39 s
   at 1.0 core, 2 threads 21.9 s at 2.2 cores, 3 threads 16 s at 3.2 cores, 4
-  threads no faster). It is admitted beside live sessions when that fits the
-  software budget and no viewer waits, and yields only when a viewer or an
-  offline download waits for capacity, to a media probe, or to exact playback
-  qualification demand. The scheduler keeps polling the current fit while
+  threads no faster). It starts only while no live session holds a
+  permit and no viewer waits, and yields when a viewer's start registers, an
+  offline download waits, a media probe runs, or exact playback qualification
+  needs the lane. The scheduler keeps polling the current fit while
   qualification awaits its lane, then cancels and reaps the fit before the
   successor acquires it. A yield keeps the
   spool and requeues the same identity; a yield that kept no new scene counts

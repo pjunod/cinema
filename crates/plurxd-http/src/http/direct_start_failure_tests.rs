@@ -637,147 +637,382 @@ async fn local_direct_play_prepares_on_the_real_node_runtime() {
     );
 }
 
+/// One direct-play file, and a daemon state on this node's real runtime.
+struct LocalDirectNode {
+    state: crate::state::AppState,
+    runtime: Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>,
+    file: plurx_core::domain::MediaFile,
+    // Drop order: the state goes before the custody and files it uses.
+    _node: crate::test_runtime::RealRuntime,
+    _root: tempfile::TempDir,
+}
+
+impl LocalDirectNode {
+    async fn open() -> Self {
+        // A failed first range never reaches the slot-release assertion.
+        // Keep the refusal stage and capacity evidence in the test output.
+        let _ = tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_env_filter("plurxd::transcode=warn")
+            .try_init();
+        let node = crate::test_runtime::RealRuntime::open().await;
+        let runtime = node.handle();
+        let root = crate::test_tempdir().expect("direct play root");
+        let path = root.path().join("direct-play.bin");
+        std::fs::write(&path, vec![0x5a_u8; 256 * 1024]).expect("direct play source");
+        let metadata = std::fs::metadata(&path).expect("direct play metadata");
+        let file = plurx_core::domain::MediaFile {
+            audio_equivalence: Vec::new(),
+            downloaded_subtitles: Vec::new(),
+            id: 1,
+            item_id: 1,
+            path,
+            size: metadata.len() as i64,
+            mtime: metadata
+                .modified()
+                .expect("mtime")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix mtime")
+                .as_secs() as i64,
+            duration_ms: None,
+            container: None,
+            video_codec: None,
+            video_codec_tag: None,
+            field_order: None,
+            video_profile: None,
+            width: None,
+            height: None,
+            bit_depth: None,
+            hdr: None,
+            hdr_format: None,
+            max_cll: None,
+            max_fall: None,
+            mastering_max_luminance: None,
+            luminance_source: None,
+            hdr10plus_authored: None,
+            bitrate: None,
+            audio_streams: vec![],
+            subtitle_streams: vec![],
+            scanned_at: 1,
+            audio_offset_ms: 0,
+            probed: true,
+            dolby_vision: Default::default(),
+        };
+        let store: Arc<dyn plurx_core::store::Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("direct play store"));
+        let state = crate::test_state::new_with_runtime(
+            "test".into(),
+            store,
+            crate::dirs::Dirs {
+                artwork: root.path().join("artwork"),
+                transcode: root.path().join("transcode"),
+                cache: root.path().join("cache"),
+                subs: root.path().join("subs"),
+                runtime_cache: root.path().join("runtime"),
+                renditions: root.path().join("renditions"),
+            },
+            "test-node".into(),
+            Default::default(),
+            Default::default(),
+            Arc::new(crate::logbuf::LogBuffer::new(64)),
+            Some(Arc::clone(&runtime)),
+        );
+        Self {
+            state,
+            runtime,
+            file,
+            _node: node,
+            _root: root,
+        }
+    }
+
+    /// Open the file as a direct-play route does.
+    async fn try_open(
+        &self,
+    ) -> Result<
+        crate::transcode::local_direct::LocalDirectOpen,
+        crate::transcode::local_direct::LocalDirectFailure,
+    > {
+        self.state
+            .transcode
+            .open_local_direct(
+                self.state.resource_runtime.as_ref(),
+                plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBinding::Local {
+                    authenticated_user_id: 7,
+                    file_id: self.file.id,
+                },
+                &self.file,
+                Instant::now() + Duration::from_secs(25),
+            )
+            .await
+    }
+
+    /// Open the file, then let it settle.
+    async fn play(&self) {
+        let opened = self
+            .try_open()
+            .await
+            .unwrap_or_else(|error| panic!("local direct open refused: {error:?}"));
+        assert_eq!(opened.length, self.file.size as u64);
+        drop(opened);
+        self.settled().await;
+    }
+
+    /// Drive the manager's maintenance until every owner slot is back.
+    async fn settled(&self) {
+        let manager = &self.state.transcode;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while manager.fixture_local_direct_custody() != (0, 0) {
+                manager.fixture_drive_local_direct();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the direct play settles");
+        self.assert_no_charge();
+    }
+
+    fn assert_no_charge(&self) {
+        assert_eq!(
+            self.runtime.accounting().expect("ledger accounting").used,
+            plurx_core::adaptive_resources::ResourceVector::default(),
+            "a settled play leaves no charge behind"
+        );
+    }
+}
+
+/// The disk refuses to store the charge of a direct play, so the play gets a
+/// 503. Its owner slot used to stay taken until the process ended, and 64 such
+/// failures refused every later direct play.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_play_the_journal_refused_gives_its_owner_slot_back() {
+    let node = LocalDirectNode::open().await;
+    for _ in 0..3 {
+        let journal = rusqlite::Connection::open(node._node.custody_journal())
+            .expect("second journal connection");
+        journal
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("journal write lock");
+        let refused = node
+            .state
+            .transcode
+            .open_local_direct(
+                node.state.resource_runtime.as_ref(),
+                plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBinding::Local {
+                    authenticated_user_id: 7,
+                    file_id: node.file.id,
+                },
+                &node.file,
+                Instant::now() + Duration::from_secs(25),
+            )
+            .await;
+        assert!(refused.is_err(), "the charge cannot be stored");
+        assert_eq!(
+            node.state.transcode.fixture_local_direct_custody(),
+            (1, 0),
+            "the play was refused after it took its owner slot"
+        );
+        journal
+            .execute_batch("ROLLBACK")
+            .expect("the disk recovers");
+        drop(journal);
+        node.settled().await;
+    }
+    node.play().await;
+}
+
+/// A viewer's direct play stops a background playback trial and waits for it
+/// to clean up. That can take longer than the second a capacity sample is
+/// good for, so a sample taken before the wait refused the play with a 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_play_opens_after_a_playback_trial_is_slow_to_clean_up() {
+    let node = LocalDirectNode::open().await;
+    let admissions = node.state.transcode.admissions();
+    let hold = admissions
+        .try_admit_software(2, 1, plurxd_admission::admission::Priority::Live)
+        .expect("the trial's producer");
+    let epoch = admissions.capture_trial_epoch().expect("an idle lane");
+    let exclusion = node
+        .state
+        .store
+        .local_dvr_trial_exclusion(tokio::time::Instant::now() + Duration::from_secs(20))
+        .await
+        .expect("durable capture snapshot")
+        .expect("no capture is due");
+    let mut trial = hold
+        .try_acquire_playback_trial_lane(epoch.with_exclusion(exclusion, None))
+        .expect("the trial lane");
+    trial.arm_native();
+    let cleanup = tokio::spawn(async move {
+        trial.stop_token().cancelled().await;
+        // Longer than a capacity sample is good for.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        trial.known_finished();
+    });
+    node.play().await;
+    cleanup.await.expect("the trial cleaned up");
+}
+
+/// A host that stalls between the capacity sample and the reservation leaves
+/// the sample too old to reserve on. The node may have plenty of room, so the
+/// open takes another sample instead of refusing the play. The clock samples
+/// are judged by starts far enough ahead that the first one is expired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_play_samples_capacity_again_when_the_first_sample_expires() {
+    let node = LocalDirectNode::open().await;
+    node.runtime
+        .fixture_hold_evidence_clock_ahead(Duration::from_millis(2500));
+    node.play().await;
+}
+
+/// A direct play with the daemon's maintenance loop running but never ticking
+/// after its first tick, so whatever frees an owner slot is a wakeup.
+struct TicklessDirectPlay {
+    node: LocalDirectNode,
+    reaper: tokio::task::JoinHandle<()>,
+}
+
+impl TicklessDirectPlay {
+    async fn start() -> Self {
+        let node = LocalDirectNode::open().await;
+        // The loop's immediate first tick calls back after it has reconciled
+        // the slots, so every slot freed later is freed by a wakeup.
+        let ticked = Arc::new(tokio::sync::Notify::new());
+        let reaper = tokio::spawn(
+            Arc::clone(&node.state.transcode).fixture_reap_loop_without_ticks({
+                let ticked = Arc::clone(&ticked);
+                Box::new(move || ticked.notify_one())
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(60), ticked.notified())
+            .await
+            .expect("the reap loop finishes its first pass");
+        Self { node, reaper }
+    }
+
+    fn custody(&self) -> (usize, usize) {
+        self.node.state.transcode.fixture_local_direct_custody()
+    }
+
+    async fn released(&self, what: String) {
+        // No tick can free a slot here, so this bound is only a hang guard: a
+        // settle writes the durable ledger, and a stalled host can hold one
+        // write for many seconds.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while self.custody() != (0, 0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{what} still held 60 s after finishing: (active, settling) = {:?}; \
+                 no wakeup freed it",
+                self.custody()
+            )
+        });
+    }
+
+    async fn finish(self) {
+        self.reaper.abort();
+        let _ = self.reaper.await;
+        self.node.assert_no_charge();
+    }
+}
+
 /// A direct play is a run of range requests, each holding one of 64 owner
 /// slots until the manager reconciles it. Slots were reconciled only on the
 /// 15-second maintenance tick (two ticks to free one), so a player asking
 /// for ranges faster than about two a second held them all and the next
 /// range got 503 "every owner slot is held" (seen live in production). With the
-/// daemon's maintenance loop running, finished ranges must give their slots
-/// back within moments, and more ranges than there are slots must open one
-/// after another.
+/// daemon's maintenance loop running but never ticking, finished ranges must
+/// still give their slots back, and more ranges than there are slots must open
+/// one after another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finished_direct_ranges_free_their_owner_slots_without_waiting_for_the_tick() {
-    use plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBinding;
-    use plurx_core::adaptive_resources::ResourceVector;
-    use plurx_core::domain::MediaFile;
     const SLOTS: usize = 64;
-
-    let node = crate::test_runtime::RealRuntime::open().await;
-    let runtime = node.handle();
-    let root = crate::test_tempdir().expect("direct play root");
-    let path = root.path().join("direct-play.bin");
-    std::fs::write(&path, vec![0x5a_u8; 256 * 1024]).expect("direct play source");
-    let metadata = std::fs::metadata(&path).expect("direct play metadata");
-    let file = MediaFile {
-        audio_equivalence: Vec::new(),
-        downloaded_subtitles: Vec::new(),
-        id: 1,
-        item_id: 1,
-        path,
-        size: metadata.len() as i64,
-        mtime: metadata
-            .modified()
-            .expect("mtime")
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("unix mtime")
-            .as_secs() as i64,
-        duration_ms: None,
-        container: None,
-        video_codec: None,
-        video_codec_tag: None,
-        field_order: None,
-        video_profile: None,
-        width: None,
-        height: None,
-        bit_depth: None,
-        hdr: None,
-        hdr_format: None,
-        max_cll: None,
-        max_fall: None,
-        mastering_max_luminance: None,
-        luminance_source: None,
-        hdr10plus_authored: None,
-        bitrate: None,
-        audio_streams: vec![],
-        subtitle_streams: vec![],
-        scanned_at: 1,
-        audio_offset_ms: 0,
-        probed: true,
-        dolby_vision: Default::default(),
-    };
-    let store: Arc<dyn plurx_core::store::Store> =
-        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("direct play store"));
-    let state = crate::test_state::new_with_runtime(
-        "test".into(),
-        store,
-        crate::dirs::Dirs {
-            artwork: root.path().join("artwork"),
-            transcode: root.path().join("transcode"),
-            cache: root.path().join("cache"),
-            subs: root.path().join("subs"),
-            runtime_cache: root.path().join("runtime"),
-            renditions: root.path().join("renditions"),
-        },
-        "test-node".into(),
-        Default::default(),
-        Default::default(),
-        Arc::new(crate::logbuf::LogBuffer::new(64)),
-        Some(Arc::clone(&runtime)),
-    );
-    let manager = Arc::clone(&state.transcode);
-    let reaper = tokio::spawn(Arc::clone(&manager).reap_loop(Box::new(|| {})));
-    // Let the loop take its immediate first tick, so every slot freed below
-    // is freed by a wakeup and not by a tick.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let open = || {
-        manager.open_local_direct(
-            state.resource_runtime.as_ref(),
-            DirectSourceBinding::Local {
-                authenticated_user_id: 7,
-                file_id: file.id,
-            },
-            &file,
-            Instant::now() + Duration::from_secs(25),
-        )
-    };
-    let released = |what: String| {
-        let manager = Arc::clone(&manager);
-        async move {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while manager.fixture_local_direct_custody() != (0, 0) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "{what} still held 5 s after finishing: (active, settling) = {:?}; \
-                     the maintenance tick is 15 s",
-                    manager.fixture_local_direct_custody()
-                )
-            });
-        }
-    };
+    let play = TicklessDirectPlay::start().await;
 
     // Every slot held at once: the next range is refused, as seen live.
     let mut held = Vec::with_capacity(SLOTS);
     for range in 0..SLOTS {
-        match open().await {
+        match play.node.try_open().await {
             Ok(opened) => held.push(opened),
             Err(error) => panic!("held range {range} refused: {error:?}"),
         }
     }
-    assert_eq!(manager.fixture_local_direct_custody(), (SLOTS, 0));
-    assert!(open().await.is_err(), "a 65th concurrent range has no slot");
+    assert_eq!(play.custody(), (SLOTS, 0));
+    assert!(
+        play.node.try_open().await.is_err(),
+        "a 65th concurrent range has no slot"
+    );
 
     // They finish, and every slot comes back without a tick.
     drop(held);
-    released(format!("one of {SLOTS} finished ranges")).await;
+    play.released(format!("one of {SLOTS} finished ranges"))
+        .await;
 
     // A player's run of back-to-back ranges, more than there are slots.
     for range in 0..SLOTS + 8 {
-        match open().await {
+        match play.node.try_open().await {
             Ok(opened) => drop(opened),
             Err(error) => panic!("range {range} refused: {error:?}"),
         }
-        released(format!("range {range}")).await;
+        play.released(format!("range {range}")).await;
     }
-    reaper.abort();
-    let _ = reaper.await;
+
+    // A real player does not wait for that. Its next range lands a few
+    // milliseconds after the last one ended, while the shared read domain is
+    // still settling, and has to open all the same.
+    for range in 0..200_u64 {
+        match play.node.try_open().await {
+            Ok(opened) => drop(opened),
+            Err(error) => panic!("range {range}, soon after the last, refused: {error:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(range % 20)).await;
+    }
+    play.released("the last of the player's ranges".into())
+        .await;
+    play.finish().await;
+}
+
+/// The wakeup that frees a slot must come after Tokio has marked the slot's
+/// task finished. Sent by the task itself it came before, and a host that
+/// took the task's thread away in between let the reap loop, awake on another
+/// worker, spend the wakeup on a task it could not join yet: the slot stayed
+/// held until the 15-second tick. Each task here is held at that point, with
+/// its worker's queue handed to another thread, for several times as long as
+/// the loop used to keep looking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_range_task_that_returns_slowly_still_frees_its_owner_slot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let play = TicklessDirectPlay::start().await;
+    let returns = Arc::new(AtomicUsize::new(0));
+    let returning = {
+        let returns = Arc::clone(&returns);
+        move || {
+            returns.fetch_add(1, Ordering::SeqCst);
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(500)));
+        }
+    };
+    *play
+        .node
+        .state
+        .transcode
+        .test_hooks()
+        .local_direct_task_returning
+        .lock()
+        .expect("returning hook") = Some(Arc::new(returning));
+    match play.node.try_open().await {
+        Ok(opened) => drop(opened),
+        Err(error) => panic!("range refused: {error:?}"),
+    }
+    play.released("a range whose tasks return slowly".into())
+        .await;
     assert_eq!(
-        runtime.accounting().expect("ledger accounting").used,
-        ResourceVector::default(),
-        "every settled range leaves no charge behind"
+        returns.load(Ordering::SeqCst),
+        2,
+        "the original worker and its settle were each held once"
     );
+    play.finish().await;
 }

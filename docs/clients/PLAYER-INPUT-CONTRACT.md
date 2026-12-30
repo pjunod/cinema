@@ -52,7 +52,8 @@ The two edges that changed on 2026-09-02, and why:
 - **timeline → scrub → commit.** Previously Android's slider committed a
   1 %-of-film seek on every press and tvOS needed an invisible "engage"
   click before Left/Right meant anything (audit §1 M2). Now Left/Right on
-  the bar always *preview* (time label and fill move, nothing is fetched),
+  the bar always *preview* (time label and fill move; nothing about the
+  stream is fetched, only the picture for the bar when the server has one),
   Select commits, Back cancels. On transcode and remux a committed seek
   reopens the server session, so preview-then-commit is also the difference
   between one reopen per intention and one per keypress.
@@ -218,12 +219,12 @@ _Generated from [`tests/playback/player-input-contract.json`](../../tests/playba
 |---|---|
 | `reveal` | Show chrome; focus the last focused control (initially `play_pause`). No seek. |
 | `focus_row` | Move focus within the current row or to the adjacent row per `controls.rows` order; the platform focus engine does this, the reducer only names the target row. |
-| `focus_marker_or_ignore` | Focus `skip_marker` if present, else nothing. |
+| `focus_marker_or_ignore` | Focus `skip_marker` if present; else, where the client shows a pending-enhancement chip above the timeline as a button (Android TV), that chip; else nothing. |
 | `focus_transport` | Move focus to the transport row, restoring the last transport control (initially `play_pause`). |
 | `activate` | Press the focused control. |
 | `toggle_play` | Play/pause. Chrome reveals if hidden and the hide timer restarts. |
 | `skip` | Immediate relative seek of ±`steps.skip_seconds`. Chrome reveals if hidden. |
-| `preview` | Enter or continue `scrub`: move the pending position by the acceleration ladder; no seek, no network. |
+| `preview` | Enter or continue `scrub`: move the pending position by the acceleration ladder; no seek and no playback request. |
 | `commit` | Seek to the pending position; return to `timeline` with chrome visible. |
 | `cancel` | Discard the pending position; return to `timeline`. |
 | `cancel_then_focus_transport` | `cancel`, then `focus_transport`. |
@@ -643,6 +644,10 @@ Down, Home and End scroll the page and leave focus where it is. They are not
 contract inputs: like Home and End on the timeline, the web adapter answers
 them itself. The panel scrolls its own page because its header sits beside the
 scroller, where the browser's default would scroll the page behind the player.
+A paired phone or CEC remote reads the open panel with the same directions,
+wherever focus is, and Back closes it (TV-REMOTE-PROTOCOL.md §1). While a seek
+is pending or a failure prompt is up, those come first (§2.2) and the remote
+stays restricted.
 On televisions each group is one focus stop, every row stays reachable to
 VoiceOver and TalkBack, and pages never scroll (design §3). Phone rows stack; wider displays keep
 source and player measurements beside each other.
@@ -777,20 +782,20 @@ Session kinds: **D** Direct play: the file is sent as stored. **R** Direct strea
 | `HDR10+ metadata` | – | – | ✓ | ✓ | list | notes | web · apple · android | Picture | D R T C | Sub-rows: Delivered · For the display. Server-computed for a title the scan found HDR10+ (SMPTE ST 2094-40), or a Dolby Vision title whose re-encode carries HDR10+ plurx generated from its pictures, one sub-row each in this order: whether the delivered stream carries the dynamic metadata (copied from the file, carried into a re-encode, generated per Dolby Vision shot, or not carried with the reason in words), and what the display does with it (the client's display.hdr10plus capability: it reports HDR10+, it does not, or the player cannot ask; never claimed when nothing was delivered). Absent for every other title, and for a re-encode owned by another node. Clients render each sub-row's text. |
 | `F+ curves` | – | ✓ | ✓ | ✓ | text | notes | web · apple | Picture | R T C | Mapping curves carried by the served conversion: fitted gain is held-out squared code error against identity. Identity explains why these bytes carry no fitted mapping; a display may ignore mapping. |
 | `Stream audio track` | – | ✓ | ✓ | ✓ | list | notes | all | Audio and subtitles | all | Repeats on: overview. Selected stream audio track metadata; not a claim about speaker or HDMI output. |
-| `Frames` | – | ✓ | ✓ | ✓ | fraction | grid | web · android | Playback health | D R T C L | dropped / total. AVPlayer does not expose it. |
+| `Frames` | – | ✓ | ✓ | ✓ | fraction | grid | web · android | Playback health | D R T C L | dropped / total. AVPlayer reports only the dropped count, in its access log, so Apple draws no row. |
 | `Frame rate` | – | – | – | ✓ | text | grid | web | Picture | D R T C L |  |
 | `Player state` | ✓ | ✓ | ✓ | ✓ | text | grid | all | Overview | all | One vocabulary: Playing · Paused · Buffering · Ended · Failed. |
 | `Waiting reason` | – | – | – | ✓ | text | notes | apple | Diagnostics / Player | all |  |
 | `Caption placement` | – | – | ✓ | ✓ | text | notes | apple | Diagnostics / Player | D R T C | Where generated captions are placed: Detector (the luma bar detector alone), Level 5 confirmed (a Dolby Vision Level 5 active-area timeline the picture has confirmed moves them ahead of the detector) or Level 5 distrusted (the picture contradicted the timeline, dropped for the title), with the reason and the server's count of malformed Level 5 pictures as a note. No row while no generated captions show. docs/clients/DV-LEVEL5-CAPTION-HINT.md §6.5. |
 | `Decoder` | – | – | – | ✓ | text | grid | web · android | Diagnostics / Player | all | Android reports decoder identity; web reports nullable MediaCapabilities predictions with provenance. Browser predictions do not identify active hardware or software decoding. |
 | `Buffering interruptions` | – | ✓ | ✓ | ✓ | text | grid | all | Playback health | D R T C L | Repeats on: overview. Player-side count of buffering interruptions this session, intentional pauses excluded; the total is the reading. The web adds, as a note, how many were supply, decode or presentation waits ("1 supply · 1 decode"); Apple and Android draw the total only. For Live TV only Apple counts them; the web and Android Live TV players list them under Data availability. |
+| `Playback finding` | – | ✓ | ✓ | ✓ | text | grid | web · android | Playback health | D R T C | Repeats on: overview. One sentence when frames keep dropping, drawn above the first group with its own warning glyph, and a suggestion when a lower quality can be chosen. No sentence means only that nothing was found. Rule and wording: PLAYBACK-INFO-FINDING-AMENDMENT.md. |
 | `Subtitles` | – | ✓ | ✓ | ✓ | text | grid | all | Audio and subtitles | all | Repeats on: overview. Track name; the delivery clause (native · burned · overlay) is a note under the same label. |
 
 **BUFFERING / DELIVERY**
 
 | Row | mini | standard | details | debug | Format | Placement | Available on | Home | Session kinds | Note |
 |---|---|---|---|---|---|---|---|---|---|---|
-| `Source read` | – | – | – | ✓ | text | grid | all | Diagnostics / Data availability | R T C L | Reserved: no client or server measures source read activity today, so every client lists it under Data availability and draws no row. Configured input pacing is not a measurement. |
 | `Ready on server` | – | ✓ | ✓ | ✓ | seconds | grid | all | Playback health | R T C L | Contiguous complete media beginning at the latest accepted absolute playhead or seek anchor. Missing is 0.0 s; unobservable or evicted coverage is no reading, so no row. |
 | `Ready state` | – | – | – | ✓ | text | grid | all | Playback health | R T C L | Folds into `Ready on server`. The server's Ready · Missing · Unavailable, read with Ready on server so unknown is never drawn as zero. |
 | `Ready anchor` | – | – | – | ✓ | millis | grid | all | Diagnostics / Ready window | R T C L |  |
@@ -867,9 +872,10 @@ Session kinds: **D** Direct play: the file is sent as stored. **R** Direct strea
 - **Not a redesign of the chrome.** Same buttons, same icons, same themes.
   Only *where the bar sits*, *what a press does*, and *when the chrome
   hides* change.
-- **Not thumbnails, chapters or a time bubble on the bar.** The preview is
-  the time label and the fill. Add those later behind the same `preview`
-  outcome; the contract does not need to change.
+- **Not what the preview looks like.** The contract moves the pending
+  position; the picture and time over the bar are drawn from that position
+  by a separate loader ([SCRUB-PREVIEWS.md](../server/SCRUB-PREVIEWS.md)).
+  No outcome waits for a picture, and a missing one changes nothing here.
 - **Not the offline reader, the lightbox, or the connect dialog.** They
   have their own key maps; the audit lists their gaps (§3.3 items 9–10)
   and the plan's M5 picks them up after the players agree.

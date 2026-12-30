@@ -160,9 +160,9 @@ it; on the web it is never empty in practice, because Data availability
 always lists the audio route the browser does not report.
 
 **Data availability** lists each reading that should exist for this session
-and does not, with the reason: "Source read — no measurement exists",
-"Dropped frames — not exposed by this player", "Reception — this tuner
-reports no signal data".
+and does not, with the reason: "Dropped frames — not exposed by this player",
+"Reception — this tuner reports no signal data". What nothing can measure in
+any session is not listed.
 
 ### 2.7 Six states of a reading
 
@@ -184,7 +184,7 @@ A real zero is a measurement and is drawn. "Off" is a measurement. Neither is
 ever used to stand in for unknown.
 
 The full field map is in the contract fixture,
-`tests/playback/playback-info-fields.json`: all 87 contract fields carry one
+`tests/playback/playback-info-fields.json`: all 88 contract fields carry one
 `home` each, and `tests/playback/player-input-contract.test.js` fails when a
 field has none, has a group its page lacks, or names an unknown session kind.
 
@@ -287,7 +287,7 @@ map are as in revision 3. What changed is below; every rendering was redrawn.
 
 | Reference rule | Revision 3 | Revision 4 |
 |---|---|---|
-| §4 and Marquee §5: one playback-method badge, Direct Play · Direct Stream · Transcode, with a glyph, and Transcode names its reason | "Direct play", "Remux", "Transcode", "Downloaded" as bare text | The method line is that badge: same four words the clients' badge uses (Offline is the fourth), same glyph, same colour role (`ok`, `info`, `warn`, `ok`). The reason sentence is the badge's reason. Where a layout shows the badge beside the title, activating it opens Playback info |
+| §4 and Marquee §5: one playback-method badge, Direct Play · Direct Stream · Transcode, with a glyph, and Transcode names its reason | "Direct play", "Remux", "Transcode", "Downloaded" as bare text | The method line is that badge: same four words the clients' badge uses (Offline is the fourth), same glyph, same colour role (`ok`, `info`, `info`, `ok`). The reason sentence is the badge's reason. Where a layout shows the badge beside the title, activating it opens Playback info |
 | §2: status is colour plus icon plus label | A coloured dot for the state; amber text alone for a buffering warning | State, method, warnings and server state each carry a glyph and a word. Nothing is told by colour alone |
 | §5: one status vocabulary for jobs | Server state "Active" | Queued · Running · Paused · Completed · Stalled · Failed, with the suite's glyphs |
 | §1.1: at most three type levels and two weights per view | Five sizes, three weights, a second typeface for values | Three levels: title (the method, or the page title on televisions), body, secondary. Two weights: regular and semibold. Values are body size with tabular figures |
@@ -336,8 +336,7 @@ picture.** The pinned strip against the burn-in rule (above, under Stats
 strip). The Marquee television player's Media info tab, which describes the
 file: Playback info keeps the file's values only as the Source column of a
 comparison, so the two do not become the same list twice. And in Marquee the
-`warn` and `accent` colours are close (amber and gold), visible on the
-[Marquee web board](playback-info-design/renderings/WebOverviewMarquee.png); the glyph and word
+`warn` and `accent` colours are close (amber and gold); the glyph and word
 carry the meaning, and the closeness is a note for the Marquee trial, not a
 change here.
 
@@ -383,7 +382,7 @@ values from one title never appear under the next.
 | Add `applies_to` (D R T C L O) to every field | Clients stop drawing Live TV rows on library playback and the reverse |
 | Remove the per-field flag that kept a row on screen without a value (done 2026-12-13) | It forced empty rows. Player picture's startup rule replaces it |
 | Replace the single top-level rule for drawing an absent reading with the six states in §2.7 (done 2026-12-13) | "Unavailable" was one word for four different situations |
-| Keep `source_read`, home Data availability | The ID stays reserved; no empty metric is drawn |
+| Remove `source_read` (done 2026-12-27; first kept as a reserved ID) | Nothing measures it, so its line said so on every session |
 | Fold `presentation` into `player_state`, `ready_state` into `server_ready`, `held` and `hold_reason` into `status` | Each pair is one reading shown twice today |
 | `method` is drawn with the badge's words; `status` is drawn with the suite's job words (§3.1). Stored values do not change. A client that names local playback differently today maps it to Offline where it builds the row. A cached transcode stays Transcode; it is never shown as Offline | One vocabulary across the badge, the panel and the operator screens |
 | Add four Live TV fields: `live_edge`, `reception_strength`, `reception_quality`, `reception_symbol_quality` (listed apart as `planned_fields` until the Live TV page draws them) | They are client-only rows outside the contract today |

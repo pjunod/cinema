@@ -6,11 +6,15 @@
 #[cfg(all(test, target_os = "linux"))]
 mod gap_fill_tests;
 mod lease;
+pub mod packet_peers;
+pub(crate) mod packet_scan;
 #[cfg(unix)]
 pub(crate) mod packet_work;
 mod physical;
 #[cfg(test)]
 mod quarantine_tests;
+#[cfg(unix)]
+mod soundtrack_receipt;
 #[cfg(unix)]
 pub mod truehd_artifact;
 #[cfg(unix)]
@@ -113,8 +117,8 @@ impl CopyRecipe {
             plurx_core::transcode::Pacing::unpaced(),
             self.video,
             self.audio_delivery.as_ref(),
-            "pipe:6",
-            "pipe:7",
+            crate::copyrange::CANONICAL_URL,
+            crate::copyrange::CLOCK_URL,
             crate::copyrange::SOURCE_TAP_URL,
         )
     }
@@ -142,6 +146,8 @@ impl CopyRecipe {
 /// they carry no manifest, range identity or rendered milestone; the exact
 /// physical phase that read them is their authority.
 pub(crate) struct AnalysisCopyRows {
+    /// The muxer's init before promotion; see [`CopyObservationSet::raw_init`].
+    pub(crate) raw_init: Arc<Init>,
     pub(crate) init: Arc<Init>,
     pub(crate) source_origin: SourceTimestamp,
     pub(crate) canonical_title_start: u64,
@@ -150,6 +156,8 @@ pub(crate) struct AnalysisCopyRows {
     pub(crate) inspection: Option<RangeInspection>,
     pub(crate) row_inspections: Vec<CopyRowInspection>,
     pub(crate) promotion: PromotionInputs,
+    /// The generation's recipe kept its in-band HEVC parameter sets.
+    pub(crate) retains_parameter_sets: bool,
 }
 
 /// One batch of observed rows, whichever owner produced it.
@@ -339,6 +347,8 @@ pub(crate) struct CompletedCopyRange {
     pub(crate) authority: CopyObservationAuthority,
     pub(crate) range_id: uuid::Uuid,
     pub(crate) range_epoch: u64,
+    /// The muxer's init before promotion; see [`CopyObservationSet::raw_init`].
+    pub(crate) raw_init: Arc<Init>,
     pub(crate) init: Arc<Init>,
     pub(crate) checkpoint: Arc<CopyRangeCheckpoint>,
     pub(crate) recipe: CopyRecipe,
@@ -538,6 +548,14 @@ pub(crate) enum CopyObservationError {
     Hdr10,
 }
 
+/// One canonical copy output's init, named so the two are never swapped.
+struct ObservedInits<'a> {
+    /// As the muxer wrote it: what the seal promotes.
+    raw: &'a Arc<Init>,
+    /// After the head's promotion: what the copy served.
+    served: &'a Arc<Init>,
+}
+
 /// Metadata-only accumulation. Overlap equality and complete begin/EOF/gap-free
 /// coverage are enforced independently of media, reader and Source permissions.
 pub(crate) struct CopyObservationSet {
@@ -547,6 +565,10 @@ pub(crate) struct CopyObservationSet {
     /// The source every playback observation of this set is built with.
     observed_source: AnalysisCoordinationSource,
     catalog_namespace: String,
+    /// The canonical output's init as the muxer wrote it. The seal promotes
+    /// this one, as a generation planned from the index promotes its own
+    /// muxer's: `init` already carries the head's promotion.
+    raw_init: Arc<Init>,
     init: Arc<Init>,
     init_contract_sha256: String,
     source_origin: SourceTimestamp,
@@ -558,6 +580,9 @@ pub(crate) struct CopyObservationSet {
     /// discards the set when it arrives rather than after every gap read.
     hdr10: plurx_core::fmp4::Hdr10IndexMetadata,
     hevc: bool,
+    /// These rows are a copy that keeps its in-band HEVC parameter sets. The
+    /// source identity names the recipe, so every row of the set agrees.
+    retains_parameter_sets: bool,
 }
 impl CopyObservationSet {
     pub(crate) fn source(&self) -> &AnalysisCoordinationSource {
@@ -632,11 +657,15 @@ impl CopyObservationSet {
         let mut value = Self::empty(
             &message.catalog_namespace,
             &message.source,
-            &message.init,
+            ObservedInits {
+                raw: &message.raw_init,
+                served: &message.init,
+            },
             message.checkpoint.timescale,
             message.checkpoint.source_origin,
             message.checkpoint.canonical_title_start,
             &message.checkpoint.promotion,
+            message.recipe.video.retains_hevc_parameter_sets(),
         )?;
         value.observe(message)?;
         Ok(value)
@@ -644,16 +673,22 @@ impl CopyObservationSet {
 
     /// The set of one exact source before any rows: its binding is the source
     /// key, generation and the init contract its observations must share.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Every input is part of the set's binding, so a caller that omits one must not compile"
+    )]
     fn empty(
         catalog_namespace: &str,
         source: &AnalysisCoordinationSource,
-        init: &Arc<Init>,
+        inits: ObservedInits<'_>,
         timescale: u32,
         source_origin: SourceTimestamp,
         canonical_title_start: u64,
         promotion: &PromotionInputs,
+        retains_parameter_sets: bool,
     ) -> Result<Self, CopyObservationError> {
         use plurx_core::segplan::ranges::{RangeBinding, SparseIndexRows};
+        let init = inits.served;
         let init_contract_sha256 = plurx_core::fmp4::copy_video_init_contract_sha256(init)
             .map_err(|_| CopyObservationError::Init)?;
         let key = plurx_core::store::copy_index_v3_source_key(catalog_namespace, source)
@@ -676,6 +711,7 @@ impl CopyObservationSet {
             source: source.clone(),
             observed_source: source.clone(),
             catalog_namespace: catalog_namespace.to_owned(),
+            raw_init: Arc::clone(inits.raw),
             init: Arc::clone(init),
             init_contract_sha256,
             source_origin,
@@ -685,6 +721,7 @@ impl CopyObservationSet {
             inspections: Default::default(),
             hdr10: Default::default(),
             hevc,
+            retains_parameter_sets,
         })
     }
 
@@ -752,11 +789,15 @@ impl CopyObservationSet {
         let mut value = Self::empty(
             catalog_namespace,
             source,
-            &observed.init,
+            ObservedInits {
+                raw: &observed.raw_init,
+                served: &observed.init,
+            },
             timescale,
             observed.source_origin,
             observed.canonical_title_start,
             &observed.promotion,
+            observed.retains_parameter_sets,
         )?;
         if phase.source.requested_generation != source.requested_generation {
             value.adopt_generation(&phase.source.requested_generation);
@@ -878,6 +919,18 @@ impl CopyObservationSet {
         Ok(())
     }
 
+    /// The contract an index with this promotion promises: the init a
+    /// generation planned from it serves, which is its muxer's own init
+    /// promoted once. Not the head-frozen init the observing copies served,
+    /// and not that init promoted a second time.
+    fn sealed_init_contract(
+        &self,
+        promotion: &PromotionInputs,
+    ) -> Result<String, CopyObservationError> {
+        crate::copy_normalization::served_init_contract_sha256(&self.raw_init, promotion)
+            .map_err(|_| CopyObservationError::Hdr10)
+    }
+
     /// The typed receipt must have been loaded/recorded through the fenced
     /// full-source phase API and revalidated against this exact held witness.
     /// A seeked suffix, sampled digest or aggregate trace cannot seal an index.
@@ -919,7 +972,7 @@ impl CopyObservationSet {
                     .checked_add(inspection.slices)
                     .ok_or(CopyObservationError::Overflow)?;
             }
-            index.promotion.hevc_configuration = Some(plurx_core::hevc_configuration::Proof {
+            let proof = plurx_core::hevc_configuration::Proof {
                 revision: plurx_core::hevc_configuration::REVISION,
                 source_object_version: self.source.object_version.clone(),
                 source_node_id: self.source.origin_node_id.clone(),
@@ -928,6 +981,11 @@ impl CopyObservationSet {
                 slices,
                 refusal: None,
                 parser: 0,
+            };
+            index.promotion.hevc_configuration = Some(if self.retains_parameter_sets {
+                proof.of_changing_sets()
+            } else {
+                proof
             });
         }
         // The whole-title HDR10 maximum the legacy index pass computes, from
@@ -936,11 +994,7 @@ impl CopyObservationSet {
         index.promotion.hdr10_sei = self.hdr10.promotion_nals();
         index.promotion.indexed_hdr10_metadata = true;
         index.parameter_sets_constant = true;
-        // The contract this index promises is the init its own promotion
-        // serves, not the head-frozen init the observing copies served.
-        let init_contract_sha256 =
-            crate::copy_normalization::served_init_contract_sha256(&self.init, &index.promotion)
-                .map_err(|_| CopyObservationError::Hdr10)?;
+        let init_contract_sha256 = self.sealed_init_contract(&index.promotion)?;
         Ok(SealedCopyIndex {
             index,
             init_contract_sha256,

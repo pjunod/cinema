@@ -12,7 +12,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 
@@ -95,6 +95,11 @@ static FRAGMENT_INDEX_PEER_READS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// Soundtrack proofs have their own budget, so a burst of starts cannot turn
+/// away an index read.
+static SOUNDTRACK_PACKET_READS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+
 /// Subtitle-source responses have their own bounded read budget. A permit is
 /// held until the peer drains or drops the response, including after the
 /// handler has returned.
@@ -169,6 +174,44 @@ async fn advertised_snapshot(
 
 fn private_no_store_headers() -> [(HeaderName, &'static str); 1] {
     [(header::CACHE_CONTROL, "private, no-store")]
+}
+
+/// A finished soundtrack packet proof from this node's cache. A node without
+/// it says so before the request takes a read permit.
+pub(crate) async fn soundtrack_packets(
+    State(state): State<AppState>,
+    AxumPath(demand): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    use crate::copy_analysis::packet_peers;
+    let path = packet_peers::peer_path(&demand);
+    authorize(&state, &headers, "GET", &path, &[]).await?;
+    if packet_peers::peer_route_key(&path).is_none()
+        || !packet_peers::holds(&state.runtime_cache_dir, &demand).await
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let permit = std::sync::Arc::clone(&SOUNDTRACK_PACKET_READS)
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let body = packet_peers::answer(&state.runtime_cache_dir, &demand)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let length = body.len();
+    // The permit bounds the bodies held in memory, so it leaves with this one.
+    let body = futures_util::stream::iter([Bytes::from(body)]).map(move |bytes| {
+        let _held = &permit;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    Ok((
+        [
+            (header::CACHE_CONTROL, "private, no-store".to_owned()),
+            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (header::CONTENT_LENGTH, length.to_string()),
+        ],
+        Body::from_stream(body),
+    )
+        .into_response())
 }
 
 pub(crate) async fn fragment_index(
@@ -768,6 +811,29 @@ pub(crate) async fn authorize(
     }
 }
 
+/// [`authorize`] for one of many reads in a row, such as the objects of a
+/// rendition. The exact-request class verifies 64 proofs a second for the
+/// whole node, mutations included, so a copy of small objects both met that
+/// limit and spent everyone else's. Idempotent reads have their own budget.
+pub(crate) async fn authorize_read(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+) -> Result<String, StatusCode> {
+    let auth = exact_auth_from_headers(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if state
+        .cluster
+        .authentication()
+        .authorize_read_request(&auth, "GET", path, &[])
+        .await
+        .unwrap_or(false)
+    {
+        Ok(auth.node_id)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
 pub(crate) async fn directory(
     _admin: AdminUser,
     State(state): State<AppState>,
@@ -935,6 +1001,16 @@ mod tests {
             snapshot(State(state.clone()), headers.clone())
                 .await
                 .expect_err("household bearer must not authorize a media snapshot"),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            soundtrack_packets(
+                State(state.clone()),
+                AxumPath("a".repeat(64)),
+                headers.clone()
+            )
+            .await
+            .expect_err("household bearer must not read a soundtrack proof"),
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(

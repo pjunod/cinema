@@ -13,7 +13,12 @@ struct ServerInfo: Codable {
     var name: String?
     var version: String?
     var build: String?
+    /// The cluster id: every committed voter answers with the same one.
     var instanceId: String?
+    var nodeId: String?
+    /// The server's switch for showing individual nodes. Absent on older
+    /// servers, which reads as off.
+    var presentNodes: Bool?
     var playbackDisplayAwareAuto: Bool?
     var playbackAutoAbr: Bool?
     var displayAwareAutoProtocol: String?
@@ -34,10 +39,6 @@ func serverSettingsLabel(name: String?, hostname: String?) -> String? {
     guard let name, !name.isEmpty else { return hostname }
     guard let hostname, !hostname.isEmpty, hostname.caseInsensitiveCompare(name) != .orderedSame else { return name }
     return "\(name) · \(hostname)"
-}
-
-struct ClusterIngress: Codable {
-    var nodeUrls: [String]?
 }
 
 struct User: Codable {
@@ -141,6 +142,8 @@ struct Item: Codable, Identifiable, Hashable {
     var overview: String?
     var poster: String?
     var backdrop: String?
+    /// The title's own artwork logo, on a movie or show's detail response.
+    var logo: String? = nil
     var seasonNumber: Int?
     var episodeNumber: Int?
     var showTitle: String?
@@ -163,6 +166,18 @@ struct Item: Codable, Identifiable, Hashable {
     /// metadata and its watch history stay. For a show or season, true only
     /// when every leaf is (`rollup.offloaded` counts a partial offload).
     var offloaded: Bool? = nil
+    /// Set on a title from another server, and only by `SharedItems`. Not part
+    /// of the JSON: a decoded title is always a local one.
+    var shared: SharedItemLink? = nil
+
+    /// Every stored property but `shared`. Add a new field here, or it is
+    /// neither decoded nor encoded (`SharedItemsTests` fails if one is missing).
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case parentId, id, libraryId, kind, title, sortTitle, year, overview, poster, backdrop, logo
+        case seasonNumber, episodeNumber, showTitle, runtimeMs, airDate, recordedAt, tags, author, bookWorkId
+        case bookEditionId, bookMetadataSource, resolution, media, childCount, addedAt, updatedAt, watch
+        case rollup, offloaded
+    }
 
     var isOffloaded: Bool { offloaded == true }
     var hasOffloadedLeaves: Bool { isOffloaded || (rollup?.offloaded ?? 0) > 0 }
@@ -291,13 +306,18 @@ enum LibraryGrouping: String, CaseIterable, Identifiable {
 /// Native themes shared with the Android viewer. Web-only catalogue themes can
 /// be added here once their tokens and platform treatment have an Apple port.
 enum ViewerLayout: String, CaseIterable, Identifiable {
-    case standard, meridian, marquee
+    case standard, meridian, marquee, encore
     var id: String { rawValue }
+    /// Marquee and Encore share one shell, one set of colours on accent and one
+    /// television type floor. This is the only place that says so; ask for a
+    /// layout by name only where the two differ.
+    var isMarqueeFamily: Bool { self == .marquee || self == .encore }
     var label: String {
         switch self {
         case .standard: return "Standard"
         case .meridian: return "Meridian"
         case .marquee: return "Marquee"
+        case .encore: return "Encore"
         }
     }
 }
@@ -873,6 +893,22 @@ struct AudioTrack: Codable, Identifiable {
     var language: String?
     var title: String?
     var `default`: Bool
+    /// What object audio the server's probe found (`object_audio`); nil when
+    /// it does not know. A title is only what someone typed, never this fact.
+    var objectAudio: String? = nil
+    /// Sent by the shared-library detail; nil elsewhere.
+    var sampleRate: Int? = nil
+
+    /// "Dolby Atmos" or "DTS:X" for an `object_audio` value, else nil.
+    static func objectAudioName(_ value: String?) -> String? {
+        switch value {
+        case "truehd_atmos", "eac3_joc": return "Dolby Atmos"
+        case "dts_x": return "DTS:X"
+        default: return nil
+        }
+    }
+
+    var objectAudioName: String? { Self.objectAudioName(objectAudio) }
 }
 
 struct SubtitleTrack: Codable, Identifiable {
@@ -1627,16 +1663,19 @@ struct DeliveredAudio: Codable, Equatable {
     var codec: String?
     var channels: Int?
     var bitrateKbps: Int?
+    var layout: String?
     var reason: String?
 
     private enum Keys: String, CodingKey { case action, reason }
-    private enum ActionKeys: String, CodingKey { case kind, codec, channels, bitrateKbps }
+    private enum ActionKeys: String, CodingKey { case kind, codec, channels, bitrateKbps, layout }
 
-    init(kind: String?, codec: String? = nil, channels: Int? = nil, bitrateKbps: Int? = nil, reason: String? = nil) {
+    init(kind: String?, codec: String? = nil, channels: Int? = nil, bitrateKbps: Int? = nil,
+         layout: String? = nil, reason: String? = nil) {
         self.kind = kind
         self.codec = codec
         self.channels = channels
         self.bitrateKbps = bitrateKbps
+        self.layout = layout
         self.reason = reason
     }
 
@@ -1648,6 +1687,7 @@ struct DeliveredAudio: Codable, Equatable {
             codec = try? action.decodeIfPresent(String.self, forKey: .codec)
             channels = try? action.decodeIfPresent(Int.self, forKey: .channels)
             bitrateKbps = try? action.decodeIfPresent(Int.self, forKey: .bitrateKbps)
+            layout = try? action.decodeIfPresent(String.self, forKey: .layout)
         }
     }
 
@@ -1659,12 +1699,18 @@ struct DeliveredAudio: Codable, Equatable {
         try action.encodeIfPresent(codec, forKey: .codec)
         try action.encodeIfPresent(channels, forKey: .channels)
         try action.encodeIfPresent(bitrateKbps, forKey: .bitrateKbps)
+        try action.encodeIfPresent(layout, forKey: .layout)
     }
 
     /// The "Delivered audio" row value: `"Copy · EAC3 · 6 ch"`,
     /// `"Encode · AAC · 2 ch · 160 kb/s"`, `"None"`; nil when the action is
-    /// not one this client can spell.
+    /// not one this client can spell. The server's object render of TrueHD
+    /// Atmos is named for what it is, never "Dolby Atmos": the objects are
+    /// placed on 7.1.4 speakers by the server, not by a Dolby renderer.
     var displayValue: String? {
+        if kind == "encode", codec == "pcm_s24le", layout == "7.1.4" {
+            return "7.1.4 PCM (object render)"
+        }
         func body(_ verb: String) -> String? {
             guard let codec, !codec.isEmpty else { return nil }
             var parts = [verb, codec.uppercased()]
@@ -1784,15 +1830,19 @@ struct SentStream: Codable, Equatable {
         var channels: Value<Int>?
         var bitrateBps: Value<Int>?
         var language: Value<String>?
+        /// Object audio the sent track carries; nil when none or unreported.
+        var objectAudio: Value<String>?
 
         init(action: Value<String>? = nil, sourceIndex: Value<Int>? = nil, codec: Value<String>? = nil,
-             channels: Value<Int>? = nil, bitrateBps: Value<Int>? = nil, language: Value<String>? = nil) {
+             channels: Value<Int>? = nil, bitrateBps: Value<Int>? = nil, language: Value<String>? = nil,
+             objectAudio: Value<String>? = nil) {
             self.action = action; self.sourceIndex = sourceIndex; self.codec = codec
             self.channels = channels; self.bitrateBps = bitrateBps; self.language = language
+            self.objectAudio = objectAudio
         }
 
         private enum CodingKeys: String, CodingKey {
-            case action, sourceIndex, codec, channels, bitrateBps, language
+            case action, sourceIndex, codec, channels, bitrateBps, language, objectAudio
         }
 
         init(from decoder: Decoder) throws {
@@ -1803,6 +1853,7 @@ struct SentStream: Codable, Equatable {
             channels = try? c.decodeIfPresent(Value<Int>.self, forKey: .channels)
             bitrateBps = try? c.decodeIfPresent(Value<Int>.self, forKey: .bitrateBps)
             language = try? c.decodeIfPresent(Value<String>.self, forKey: .language)
+            objectAudio = try? c.decodeIfPresent(Value<String>.self, forKey: .objectAudio)
         }
     }
 
@@ -1926,6 +1977,69 @@ struct PlaybackSessionStatus: Codable {
     var idleSeconds: Int?
     /// What this session sends (§9.7). Matched to the attached session before use.
     var sentStream: SentStream?
+}
+
+// MARK: - Sign in with another device (docs/features/DEVICE-SIGN-IN.md)
+
+struct DeviceSignInStartRequest: Codable {
+    let device: String
+    /// Offers the request to signed-in devices on the same home network.
+    var nearby: Bool = true
+}
+
+struct DeviceSignInStart: Codable {
+    let id: String
+    let code: String
+    /// Stays on this device: it alone redeems the approval.
+    let secret: String
+    let expiresIn: Int
+    let interval: Int
+    /// Present only when the server can prompt nearby devices for this
+    /// request: the number a person picks there.
+    var match: Int?
+}
+
+struct DeviceSignInPollRequest: Codable {
+    let secret: String
+}
+
+struct DeviceSignInPoll: Codable {
+    /// `pending`, `scanned`, `approved`, `denied` or `expired`.
+    let status: String
+    var expiresIn: Int?
+    var token: String?
+    var user: User?
+}
+
+struct DeviceSignInClaimRequest: Codable {
+    let code: String
+}
+
+struct DeviceSignInClaim: Codable, Equatable, Identifiable {
+    let id: String
+    var device: String?
+    var address: String?
+    let sameNetwork: Bool
+    let expiresIn: Int
+}
+
+/// A waiting device this one may be asked about. It names no address.
+struct DeviceSignInNearbyRequest: Codable, Equatable {
+    let id: String
+    var device: String?
+    let expiresIn: Int
+    /// The new device's number and two decoys, ascending.
+    let choices: [Int]
+}
+
+struct DeviceSignInNearbyList: Codable, Equatable {
+    let requests: [DeviceSignInNearbyRequest]
+    /// Seconds until the next look; nil means this address is never prompted.
+    var pollAfter: Int?
+}
+
+struct DeviceSignInNumberRequest: Codable {
+    let number: Int
 }
 
 // MARK: - Request bodies

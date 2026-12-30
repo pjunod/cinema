@@ -98,6 +98,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def api_document(environment: Mapping[str, str], path: str) -> dict[str, object]:
     """Use the runner's repository token only against its configured API origin."""
+    from validation.python_unit_receipts import read_get
+
     root = environment.get("GITHUB_API_URL", "").rstrip("/")
     server = urllib.parse.urlsplit(environment.get("GITHUB_SERVER_URL", ""))
     parsed = urllib.parse.urlsplit(root)
@@ -107,11 +109,9 @@ def api_document(environment: Mapping[str, str], path: str) -> dict[str, object]
         raise QualificationError("qualification API origin must match the workflow server")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or not token:
         raise QualificationError("authenticated repository API context is missing")
-    request = urllib.request.Request(root + "/repos/" + repository + path,
-                                     headers={"Authorization": "token " + token})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    with opener.open(request, timeout=15) as response:
-        raw = response.read(1024 * 1024 + 1)
+    raw = read_get(opener, root + "/repos/" + repository + path,
+                   {"Authorization": "token " + token}, 1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
         raise QualificationError("qualification metadata exceeds the bounded response")
     result = json.loads(raw)
@@ -133,6 +133,26 @@ def is_ancestor(repository: Path, ancestor: str, descendant: str) -> bool:
     return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, descendant],
                           cwd=repository, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=15).returncode == 0
+
+
+def _require_live_main_contains(environment: Mapping[str, str], repository: Path,
+                                base: str, live_main: str) -> None:
+    """Refuse unless live `main` provably contains `base`.
+
+    `main` can move after the job's checkout, so its live tip may be no local
+    object, and git then fails for a contained base exactly as for a missing
+    one. Fetch that tip before judging it. A tip that cannot be had is refused.
+    """
+    if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, live_main)):
+        raise QualificationError("qualified base and live main must be immutable commit SHAs")
+    try:
+        _ensure_task_history_tips(environment, repository, (live_main,))
+        contained = is_ancestor(repository, base, live_main)
+    except (QualificationError, subprocess.TimeoutExpired) as exc:
+        raise QualificationError(
+            f"cannot prove that main {live_main} contains the qualified base {base}") from exc
+    if not contained:
+        raise QualificationError(f"main {live_main} does not contain the qualified base {base}")
 
 
 def _resolve_manual_binding_and_pull(
@@ -161,8 +181,7 @@ def _resolve_manual_binding_and_pull(
         base_tip = api_document(environment, "/branches/main")["commit"]["id"]
         expected_base = environment.get("PLURX_PROMOTION_BASE_SHA", "")
         if main_may_move and promotion_ref(head_ref) and base_tip != expected_base:
-            if not is_ancestor(repository, expected_base, base_tip):
-                raise QualificationError(f"main {base_tip} does not contain the qualified base {expected_base}")
+            _require_live_main_contains(environment, repository, expected_base, base_tip)
             if pr["base"]["sha"] not in (base_tip, expected_base):
                 raise QualificationError("promotion PR base differs from live main")
             pr = dict(pr, base=dict(pr["base"], sha=expected_base))
@@ -233,7 +252,7 @@ def _ensure_task_history_tips(environment: Mapping[str, str], repository: Path,
              "PLURX_HISTORY_FETCH_AUTH": "Authorization: Basic " + authorization},
     )
     if fetched.returncode:
-        raise QualificationError("authenticated effort history Git objects unavailable")
+        raise QualificationError("authenticated history Git objects unavailable")
 
 
 def _unique_merge_base(repository: Path, left: str, right: str) -> str:

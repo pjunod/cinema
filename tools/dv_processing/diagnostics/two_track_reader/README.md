@@ -6,9 +6,9 @@ the beginning or from a seek. It is the consumer the
 [two-track plan](../../../../docs/streaming/DV-TWO-TRACK-READER-PLAN.md)
 describes, for E-F50C4EBE88 AC-3 and backlog P57.
 
-Nothing ships it. The helper still reads one stream and splits it, and the
-scanner still reads the first video stream. This reader decodes and pairs; it
-does not compose.
+Nothing ships it. The render helper has its own packet-level join
+(`layer_join.h`), which `join_pairs.c` checks against a linear read. This
+reader decodes and pairs; it does not compose.
 
 ## Run it
 

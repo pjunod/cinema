@@ -8,13 +8,14 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use plurx_core::cluster::membership_types::{ClusterNodeRecord, NodeRole};
 use plurx_core::store::background_jobs::{
-    job_drain_key, job_group, job_pause_key, summarize_activity, BackgroundJob, BlockedFacts,
-    CancelJob, EnqueueOutcome, FrontOutcome, GroupState, JobKind, JobListQuery, JobListRow,
-    JobListState, JobPayload, JobState, RequestFailure, WaiterQuery, JOB_GROUPS,
-    JOB_PROCESSING_WINDOW_MS,
+    failure_is_file_verdict, job_drain_key, job_group, job_pause_key, summarize_activity,
+    BackgroundJob, BlockedFacts, CancelJob, EnqueueOutcome, FrontOutcome, GroupState, JobKind,
+    JobListQuery, JobListRow, JobListState, JobPayload, JobState, RequestFailure, WaiterQuery,
+    JOB_GROUPS, JOB_PROCESSING_WINDOW_MS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -70,9 +71,25 @@ fn valid_group(group: &str) -> Result<(), ApiError> {
     }
 }
 
-/// Kinds whose failed or cancelled jobs `retry` accepts.
+/// A failed job whose last error is a verdict about its file
+/// ([`failure_is_file_verdict`]): a settled outcome, not a failure to attend
+/// to, and nothing a retry could change.
+fn settled_verdict(job: &BackgroundJob) -> bool {
+    job.state == JobState::Failed
+        && failure_is_file_verdict(
+            job.payload
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            job.last_error_code.as_deref().unwrap_or(""),
+        )
+}
+
+/// Kinds whose failed or cancelled jobs `retry` accepts. A settled verdict
+/// about the file takes none.
 fn retry_supported(job: &BackgroundJob) -> bool {
     matches!(job.state, JobState::Failed | JobState::Cancelled)
+        && !settled_verdict(job)
         && matches!(
             job.supported_payload(),
             Ok(JobPayload::TranscodePrepare { .. }
@@ -99,6 +116,9 @@ pub(crate) fn summary(job: &BackgroundJob, now_ms: i64) -> Value {
         "fence": job.fence,
         "owner_node_id": job.token.as_ref().map(|token| &token.node_id),
         "target_node_id": job.supported_payload().ok().and_then(|payload| payload.target_node_id().map(str::to_owned)),
+        // The payload names the one node this job can run on (its own copy
+        // of the media), so no other node can take it (`placeable`).
+        "node_bound": job.supported_payload().is_ok_and(|payload| payload.target_node_id().is_some()),
         "lease_expires_ms": job.token.as_ref().map(|token| token.lease_expires_ms),
         "created_at_ms": job.created_at_ms, "updated_at_ms": job.updated_at_ms,
         "age_ms": now_ms.saturating_sub(job.created_at_ms).max(0),
@@ -108,6 +128,8 @@ pub(crate) fn summary(job: &BackgroundJob, now_ms: i64) -> Value {
         "payload_version": job.payload_version, "supported": job.supported_payload().is_ok(),
         "retry_deadline_ms": job.retry_deadline_ms,
         "retry_supported": retry_supported(job),
+        // A verdict about the file: shown as settled, never as a failure.
+        "settled": settled_verdict(job),
         "observation": "durable_state", "observed_at_ms": now_ms,
     })
 }
@@ -126,6 +148,9 @@ fn blocked_reason(facts: &BlockedFacts) -> String {
         "refused" => {
             format!("{node} turned it down twice ({detail}); it waits for another node to take it.")
         }
+        "holder_unreachable" => format!(
+            "It copies artwork that {node} holds, and {node} cannot be reached; it waits for that server."
+        ),
         _ => "It cannot start as things are.".to_owned(),
     }
 }
@@ -161,6 +186,10 @@ fn row_json(row: &JobListRow, now_ms: i64) -> Value {
     value["retry"] = json!(row.retry);
     value["blocked"] = json!(row.blocked.is_some());
     if let Some(facts) = &row.blocked {
+        // The server this row waits for, which the overview counts it under.
+        if facts.code == "holder_unreachable" {
+            value["waits_for_node"] = json!(facts.refused_by);
+        }
         value["reason"] = json!(blocked_reason(facts));
         value["refused_by"] = json!(facts.refused_by);
         value["suggested_node"] = json!(facts.suggested_node);
@@ -250,6 +279,12 @@ pub async fn list(
         &mut jobs,
         roster.as_ref().map(|roster| roster.nodes.as_slice()),
     );
+    explain_output_waits(
+        &state,
+        &mut jobs,
+        page.rows.iter().map(|row| &row.job).collect(),
+    )
+    .await;
     let active_jobs = running
         .rows
         .iter()
@@ -287,13 +322,17 @@ pub async fn list(
 ///   pace; `null` while the pace is zero or the group (or all work) is
 ///   paused.
 /// - causes: every retained failure no later run superseded, by group and
-///   last error code, with failed analysis requests that never had a job;
-///   `retry_count` is what `retry-cause` acts on now.
+///   last error code, with failed analysis requests that never had a job
+///   and that running again could help; `retry_count` is what `retry-cause` acts on now,
+///   and `retrying` counts the failures whose newest later run is queued or
+///   running (being retried, not failures nothing can retry).
 /// - state: each switch, `running`, `draining` (new work declined, queued
 ///   work continues) or `paused` (nothing new is claimed).
 /// - blocked: queued jobs that cannot start as things are (see
 ///   `BlockedFacts`).
-/// - finished: terminal attempts of the last 30 minutes, by kind.
+/// - finished: terminal attempts of the last 30 minutes, by kind; `scan` is
+///   what the library scans among them found, `null` when it is not known for
+///   all of them.
 pub async fn overview(
     _admin: AdminUser,
     State(state): State<AppState>,
@@ -310,8 +349,9 @@ pub async fn overview(
         now_ms,
         ..Default::default()
     };
+    let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
     let (observation, running, blocked, counts, settings) = tokio::try_join!(
-        state.store.job_overview(now_ms),
+        state.store.job_overview(now_ms, live.as_deref()),
         state
             .store
             .list_job_rows(listing(JobListState::Running, 50)),
@@ -365,7 +405,7 @@ pub async fn overview(
                 "count": finished.count, "succeeded": finished.succeeded,
                 "failed": finished.failed, "last_ms": finished.last_ms,
                 "node_id": finished.last.as_ref().map(|last| &last.node_id),
-                "nodes": finished.nodes});
+                "nodes": finished.nodes, "scan": finished.scan});
             if let (1, Some(last)) = (finished.count, &finished.last) {
                 value["title"] = json!(labels
                     .iter()
@@ -388,12 +428,14 @@ pub async fn overview(
         .map(|row| row_json(row, now_ms))
         .collect::<Vec<_>>();
     let mut stranded = Vec::new();
+    // Each node that is not serving, why, and whether it holds more queued
+    // rows than the sample read here.
+    let mut not_serving = Vec::new();
     if let Some(roster) = roster.as_ref() {
-        for node in roster
-            .nodes
-            .iter()
-            .filter(|node| node_takes_work(node, None).is_err())
-        {
+        for node in roster.nodes.iter() {
+            let Err(reason) = node_takes_work(node, None) else {
+                continue;
+            };
             let page = state
                 .store
                 .list_job_rows(JobListQuery {
@@ -404,6 +446,7 @@ pub async fn overview(
                     ..Default::default()
                 })
                 .await?;
+            not_serving.push((node.node_id.clone(), reason, page.next_offset.is_some()));
             stranded.extend(page.rows.iter().map(|row| row_json(row, now_ms)));
         }
     }
@@ -414,7 +457,16 @@ pub async fn overview(
     stranded
         .retain(|row| row["blocked"] == true && !blocked_rows.iter().any(|b| b["id"] == row["id"]));
     let stranded_total = i64::try_from(stranded.len()).unwrap_or(i64::MAX);
+    let blocked_cut = blocked.total > i64::try_from(blocked.rows.len()).unwrap_or(i64::MAX);
     blocked_rows.extend(stranded);
+    let waiting_on_nodes = waiting_on_nodes(
+        &blocked_rows,
+        &not_serving,
+        roster
+            .as_ref()
+            .map_or(&[], |roster| roster.nodes.as_slice()),
+        blocked_cut,
+    );
     let node_counts = observation
         .nodes
         .iter()
@@ -431,7 +483,7 @@ pub async fn overview(
         .map(|cause| {
             json!({"group": cause.group, "kind": cause.kind, "code": cause.code,
             "count": cause.count, "retry_count": cause.retry_count,
-            "request_only": cause.request_only, "nodes": cause.nodes,
+            "retrying": cause.retrying, "request_only": cause.request_only, "nodes": cause.nodes,
             "retryable": cause.retryable, "last_ms": cause.last_ms})
         })
         .collect::<Vec<_>>();
@@ -446,6 +498,9 @@ pub async fn overview(
         "running_total": running.total,
         "blocked": blocked_rows,
         "blocked_total": blocked.total + stranded_total,
+        // The node-bound rows among `blocked`, counted by the server they
+        // wait for: one thing to know per server, not one per job.
+        "waiting_on_nodes": waiting_on_nodes,
         // Per-node counts, not capped rows: running by owner, queued only
         // where the job is pinned or targeted to that node.
         "nodes": node_counts,
@@ -485,6 +540,7 @@ pub async fn detail(
     )?;
     let mut observed = summary(&job, crate::state::clock_ms());
     observed["retry"] = json!(retry);
+    explain_output_waits(&state, std::slice::from_mut(&mut observed), vec![&job]).await;
     // The bounded index diagnostic an analysis build recorded: selected
     // stream, timing provenance, coverage, output, budget, exit and stderr
     // tail. Never a path; `decode_bounded` refuses anything out of shape.
@@ -699,7 +755,7 @@ fn node_takes_work(
                 "{name} is a learner that is not serving, so it does not take background work."
             ));
         }
-        if kind.is_some_and(|kind| !kind.permits_artifact_execution()) {
+        if kind.is_some_and(|kind| !kind.permits_learner_execution()) {
             return Err(format!(
                 "{name} is a learner; it runs only media preparation and analysis, not this kind of job."
             ));
@@ -740,8 +796,12 @@ async fn with_pinned_node(state: &AppState, mut outcome: Value) -> Result<Value,
 
 /// Queued rows pinned to a node that has stopped taking work (maintenance,
 /// or a learner that is not serving) are blocked: shown with a reason, the
-/// node that holds them up and a node that could take them. A node that left
-/// is already blocked by the store (`target_removed`).
+/// node that holds them up and a node that could take them. A row whose
+/// payload names its node (`node_bound`) cannot run anywhere else, so no
+/// other node is suggested. When that node takes no work at all the row waits
+/// for it (`waits_for_node`); when the node only does not run that kind of
+/// job, the row says so and waits for nothing. A node that left is already
+/// blocked by the store (`target_removed`).
 fn mark_stranded_pins(rows: &mut [Value], roster: Option<&[ClusterNodeRecord]>) {
     let Some(nodes) = roster else {
         return;
@@ -760,21 +820,136 @@ fn mark_stranded_pins(rows: &mut [Value], roster: Option<&[ClusterNodeRecord]>) 
             continue;
         };
         if let Err(reason) = node_takes_work(node, kind) {
+            let bound = row["node_bound"] == true;
             let suggested = nodes
                 .iter()
                 .find(|other| {
-                    other.node_id != target
+                    !bound
+                        && other.node_id != target
                         && !other.removal_pending
                         && node_takes_work(other, kind).is_ok()
                 })
                 .map(|other| other.node_id.clone());
+            // Whether the node takes no work at all, or only not this kind.
+            let waits = bound && node_takes_work(node, None).is_err();
             row["blocked"] = json!(true);
-            row["reason"] = json!(format!(
-                "It is set to run on a node that is not taking work: {reason} Run it on another node."
-            ));
+            if waits {
+                row["waits_for_node"] = json!(target);
+            }
+            row["reason"] = json!(if waits {
+                format!("It can only run on that server, so it waits for it: {reason}")
+            } else if bound {
+                format!(
+                    "It can only run on that server, which does not run this kind of job: {reason}"
+                )
+            } else {
+                format!(
+                    "It is set to run on a node that is not taking work: {reason} Run it on another node."
+                )
+            });
             row["refused_by"] = json!(target);
             row["suggested_node"] = json!(suggested);
         }
+    }
+}
+
+/// The blocked rows that wait for a server (`waits_for_node`), counted by
+/// that server, so one server that is down or not serving is one thing to
+/// know. `count` is those rows: `bound` of them can only run there, and
+/// `unreachable` of them copy what it holds. `reason` says why they wait, and
+/// `more` that the server may hold more than the rows read (`not_serving`
+/// is each node not taking work, why, and whether its sample was cut short;
+/// `blocked_cut`, whether the store's blocked page was).
+fn waiting_on_nodes(
+    blocked: &[Value],
+    not_serving: &[(String, String, bool)],
+    nodes: &[ClusterNodeRecord],
+    blocked_cut: bool,
+) -> Vec<Value> {
+    let mut waits: Vec<(&str, usize, usize)> = Vec::new();
+    for row in blocked {
+        let Some(node_id) = row["waits_for_node"].as_str() else {
+            continue;
+        };
+        let at = match waits.iter().position(|(id, _, _)| *id == node_id) {
+            Some(at) => at,
+            None => {
+                waits.push((node_id, 0, 0));
+                waits.len() - 1
+            }
+        };
+        if row["node_bound"] == true {
+            waits[at].1 += 1;
+        } else {
+            waits[at].2 += 1;
+        }
+    }
+    waits
+        .into_iter()
+        .map(|(node_id, bound, unreachable)| {
+            let stopped = not_serving.iter().find(|(id, _, _)| id == node_id);
+            let name = nodes
+                .iter()
+                .find(|node| node.node_id == node_id && !node.hostname.is_empty())
+                .map_or(node_id, |node| node.hostname.as_str());
+            let reason = match stopped {
+                Some((_, reason, _)) => reason.clone(),
+                None => format!("{name} cannot be reached."),
+            };
+            json!({
+                "node_id": node_id,
+                "count": bound + unreachable,
+                "bound": bound,
+                "unreachable": unreachable,
+                "more": stopped.is_some_and(|(_, _, more)| *more) || (unreachable > 0 && blocked_cut),
+                "reason": reason,
+            })
+        })
+        .collect()
+}
+
+/// Say which queued output preparations their node has no room for. Read from
+/// the nodes at request time; nothing is stored, and a node that cannot say
+/// leaves its rows as they are.
+async fn explain_output_waits(state: &AppState, rows: &mut [Value], jobs: Vec<&BackgroundJob>) {
+    let nodes = jobs
+        .iter()
+        .filter(|job| job.state == JobState::Queued)
+        .filter_map(|job| {
+            let payload = job.supported_payload().ok()?;
+            let (node, _) = crate::background_jobs::output_reservation(&payload)?;
+            Some(node.to_owned())
+        })
+        .collect::<BTreeSet<_>>();
+    if nodes.is_empty() {
+        return;
+    }
+    let rooms = super::system::output_rooms(state, &nodes).await;
+    for (row, job) in rows.iter_mut().zip(jobs) {
+        mark_output_wait(row, job, &rooms);
+    }
+}
+
+/// `waiting_on: output_capacity:<node>` on a queued output preparation the
+/// claim's own rule skips for room. It is a wait, not a block: it ends by
+/// itself when the node's kept output shrinks. A row the list shows as blocked
+/// keeps that reason; a job's detail does not work out blocking, so it names
+/// the lack of room alone.
+fn mark_output_wait(row: &mut Value, job: &BackgroundJob, rooms: &HashMap<String, i64>) {
+    if job.state != JobState::Queued || row["blocked"] == true {
+        return;
+    }
+    let Ok(payload) = job.supported_payload() else {
+        return;
+    };
+    let Some((node, bytes)) = crate::background_jobs::output_reservation(&payload) else {
+        return;
+    };
+    if rooms
+        .get(node)
+        .is_some_and(|room| !crate::background_jobs::output_preparation_fits(bytes, *room))
+    {
+        row["waiting_on"] = json!(format!("output_capacity:{node}"));
     }
 }
 
@@ -948,22 +1123,7 @@ async fn fragment_identity_options_any_node(
     state: &AppState,
     file: &plurx_core::domain::MediaFile,
 ) -> Result<Vec<(plurx_core::transcode::CopyVideoOptions, String)>, ApiError> {
-    let mut all: Vec<(plurx_core::transcode::CopyVideoOptions, String)> = Vec::new();
-    for (have_dovi, convert) in [(false, false), (true, false), (false, true), (true, true)] {
-        for (video, fingerprint) in crate::state::fragment_index_video_identity_options(
-            state.store.as_ref(),
-            file,
-            have_dovi,
-            convert,
-        )
-        .await?
-        {
-            if !all.iter().any(|(_, known)| *known == fingerprint) {
-                all.push((video, fingerprint));
-            }
-        }
-    }
-    Ok(all)
+    Ok(crate::fragindex::video_identity_options_any_node(state.store.as_ref(), file).await?)
 }
 
 /// The identity among `options` whose pipeline under `engine` is `digest`.
@@ -1059,6 +1219,12 @@ async fn retry_job(
     if !matches!(job.state, JobState::Failed | JobState::Cancelled) {
         return Err(ApiError::Conflict(
             "only failed or cancelled work can be retried".into(),
+        ));
+    }
+    if settled_verdict(job) {
+        return Err(ApiError::Conflict(
+            "This file cannot be processed as it is, and running the job again would end the same way. A changed file is analysed again automatically."
+                .into(),
         ));
     }
     if let Some(node_id) = node_id {
@@ -1499,6 +1665,44 @@ pub async fn retry_cause(
         .map(Json)
 }
 
+/// What a cause retry says it did. A released copy index coordinator is not
+/// running again: it is rebuilt when its title is next played as a copy. A
+/// superseded request is not running again either: no node runs the
+/// indexing engine it names any more.
+fn retry_cause_note(retried: usize, released: usize, superseded: usize, skipped: usize) -> String {
+    let mut said = Vec::new();
+    if retried > 0 {
+        said.push(format!("Retried {retried} failed job{}", plural(retried)));
+    }
+    if released > 0 {
+        said.push(format!(
+            "{} {released} failed copy index request{}, rebuilt when the title is next played as a copy",
+            if retried > 0 { "released" } else { "Released" },
+            plural(released)
+        ));
+    }
+    if superseded > 0 {
+        said.push(format!(
+            "{} {superseded} request{} for a retired indexing engine as superseded",
+            if said.is_empty() {
+                "Settled"
+            } else {
+                "settled"
+            },
+            plural(superseded)
+        ));
+    }
+    match (said.is_empty(), skipped) {
+        (true, 0) => "No failed jobs match this cause any more.".to_owned(),
+        (true, skipped) => format!(
+            "None of the {skipped} failed job{} could be retried: their source changed, or they must run on their own node.",
+            plural(skipped)
+        ),
+        (false, 0) => format!("{}.", said.join("; ")),
+        (false, skipped) => format!("{}; {skipped} could not be retried.", said.join("; ")),
+    }
+}
+
 /// [`retry_cause`] acting on at most `limit` failures.
 pub(crate) async fn retry_cause_up_to(
     state: &AppState,
@@ -1515,6 +1719,11 @@ pub(crate) async fn retry_cause_up_to(
     refuse_while_draining(state, &body.group).await?;
     let now_ms = crate::state::clock_ms();
     let (mut retried, mut existing, mut skipped) = (0_usize, 0_usize, 0_usize);
+    // Copy index coordinators released rather than queued again; only the
+    // request failures of the analysis group hold any.
+    let mut released = 0_usize;
+    // Build requests whose engine is retired: settled, nothing queued.
+    let mut superseded = 0_usize;
     let acted = |retried: usize, existing: usize, skipped: usize| retried + existing + skipped;
     // Where the next call goes on, set only when a next row exists.
     let mut next: Option<CauseCursor> = None;
@@ -1582,29 +1791,22 @@ pub(crate) async fn retry_cause_up_to(
                 now_ms,
             )
             .await?;
-            retried += requests.0;
-            skipped += requests.1;
+            retried += requests.retried;
+            released += requests.released;
+            superseded += requests.superseded;
+            skipped += requests.skipped;
             next = request_next.map(CauseCursor::Requests);
         }
     }
-    let note = match (retried + existing, skipped) {
-        (0, 0) => "No failed jobs match this cause any more.".to_owned(),
-        (retried, 0) => format!("Retried {retried} failed job{}.", plural(retried)),
-        (0, skipped) => format!(
-            "None of the {skipped} failed job{} could be retried: their source changed, or they must run on their own node.",
-            plural(skipped)
-        ),
-        (retried, skipped) => format!(
-            "Retried {retried} failed job{}; {skipped} could not be retried.",
-            plural(retried)
-        ),
-    };
+    let note = retry_cause_note(retried + existing, released, superseded, skipped);
     let more = next.is_some();
     tracing::info!(
         user_id,
         group = body.group,
         code = body.code,
         retried,
+        released,
+        superseded,
         existing,
         skipped,
         more,
@@ -1612,6 +1814,8 @@ pub(crate) async fn retry_cause_up_to(
     );
     Ok(json!({
         "retried": retried,
+        "released": released,
+        "superseded": superseded,
         "existing": existing,
         "skipped": skipped,
         "more": more,
@@ -1622,11 +1826,13 @@ pub(crate) async fn retry_cause_up_to(
 
 /// Reopen up to `limit` failed analysis requests of `code` that never had a
 /// job (with `node_id`, only those for that target node), oldest first after
-/// `after`, as the bulk reopen does: each gets a forced successor, and the
+/// `after`, as the bulk reopen does: each gets a forced successor derived for
+/// its target under the engine that node reports now, and the
 /// calls stop short of the active-request headroom the reopen leaves to
-/// discovery, playback and single retries. Answers `(retried, skipped)` and,
-/// when a next failure exists that this call did not reach, the keyset to go
-/// on from (`None` inside means from the start).
+/// discovery, playback and single retries. A copy coordinator is released
+/// instead, which queues nothing and so is not held to that headroom.
+/// Answers what it did and, when a next failure exists that this call did
+/// not reach, the keyset to go on from (`None` inside means from the start).
 async fn retry_request_failures(
     state: &AppState,
     code: &str,
@@ -1634,8 +1840,9 @@ async fn retry_request_failures(
     mut after: Option<RequestFailure>,
     limit: usize,
     now_ms: i64,
-) -> Result<((usize, usize), Option<Option<RequestFailure>>), ApiError> {
-    let summary = state.store.analysis_status_summary().await?;
+) -> Result<(RequestRetries, Option<Option<RequestFailure>>), ApiError> {
+    let live = super::analysis::retry_inventory(state).await;
+    let summary = state.store.analysis_status_summary(live.as_deref()).await?;
     let headroom = usize::try_from(
         (plurx_core::store::MAX_ACTIVE_ANALYSIS_REQUESTS
             - super::analysis::ANALYSIS_REOPEN_HEADROOM
@@ -1643,27 +1850,62 @@ async fn retry_request_failures(
             .max(0),
     )
     .unwrap_or(0);
-    let (mut retried, mut skipped) = (0_usize, 0_usize);
+    let mut done = RequestRetries::default();
     let mut next = None;
     'pages: loop {
         let page = state
             .store
-            .analysis_request_failures(code, node_id, after.clone(), 100)
+            .analysis_request_failures(code, node_id, after.clone(), 100, live.as_deref())
             .await?;
         for failure in &page {
-            if retried + skipped >= limit || retried >= headroom {
+            if done.acted() >= limit {
+                next = Some(after);
+                break 'pages;
+            }
+            // Only what this call queues has to fit under the ceiling: a
+            // copy coordinator is released, which queues nothing.
+            if done.retried >= headroom
+                && !state
+                    .store
+                    .analysis_request(&failure.request_id)
+                    .await?
+                    .is_some_and(|request| super::analysis::is_copy_coordinator(&request))
+            {
                 next = Some(after);
                 break 'pages;
             }
             let successor_id = uuid::Uuid::new_v4().to_string();
             match state
                 .store
-                .retry_analysis_request_admin(&failure.request_id, &successor_id, now_ms)
+                .retry_analysis_request_admin(
+                    &failure.request_id,
+                    &successor_id,
+                    now_ms,
+                    live.as_deref(),
+                )
                 .await?
             {
-                Some(_) => retried += 1,
-                // The source moved, or a successor appeared since the read.
-                None => skipped += 1,
+                Some(retried)
+                    if super::analysis::settled_as_superseded(&retried, &failure.request_id) =>
+                {
+                    done.superseded += 1
+                }
+                Some(retried) if retried.request_id == failure.request_id => done.released += 1,
+                Some(_) => done.retried += 1,
+                // Released already, by this call's retry of another
+                // coordinator of its source.
+                None if super::analysis::released_with_a_sibling(
+                    state,
+                    &failure.request_id,
+                    now_ms,
+                )
+                .await? =>
+                {
+                    done.released += 1
+                }
+                // It stopped being runnable, or a successor appeared, since
+                // the read.
+                None => done.skipped += 1,
             }
             after = Some(failure.clone());
         }
@@ -1671,10 +1913,28 @@ async fn retry_request_failures(
             break;
         }
     }
-    if retried > 0 {
+    if done.retried > 0 {
         super::analysis::kick_analysis_queue(state);
     }
-    Ok(((retried, skipped), next))
+    Ok((done, next))
+}
+
+/// What [`retry_request_failures`] did: requests queued again, copy
+/// coordinators released (nothing is queued for them), build requests
+/// settled as superseded because their engine is retired (nothing is queued
+/// for them either), and requests it could do none of these for.
+#[derive(Default)]
+struct RequestRetries {
+    retried: usize,
+    released: usize,
+    superseded: usize,
+    skipped: usize,
+}
+
+impl RequestRetries {
+    fn acted(&self) -> usize {
+        self.retried + self.released + self.superseded + self.skipped
+    }
 }
 
 fn plural(count: usize) -> &'static str {
@@ -1746,6 +2006,25 @@ pub async fn replace_storage_domains(
         "pending": domains.pending, "waiting_on": domains.waiting_on,
         "waiting_total": domains.waiting_total}),
     ))
+}
+
+#[cfg(test)]
+mod retry_cause_note_tests {
+    use super::retry_cause_note;
+
+    /// A request settled as superseded is not said to have been retried.
+    #[test]
+    fn the_note_says_what_was_settled_instead_of_retried() {
+        assert_eq!(
+            retry_cause_note(0, 0, 2, 0),
+            "Settled 2 requests for a retired indexing engine as superseded."
+        );
+        assert_eq!(
+            retry_cause_note(3, 0, 1, 1),
+            "Retried 3 failed jobs; settled 1 request for a retired indexing engine as superseded; 1 could not be retried."
+        );
+        assert_eq!(retry_cause_note(1, 0, 0, 0), "Retried 1 failed job.");
+    }
 }
 
 #[cfg(test)]
@@ -1913,7 +2192,7 @@ mod fragment_origin_tests {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{mark_stranded_pins, node_takes_work};
+    use super::{mark_stranded_pins, node_takes_work, waiting_on_nodes};
     use plurx_core::cluster::membership_types::ClusterNodeRecord;
     use plurx_core::store::background_jobs::JobKind;
     use serde_json::json;
@@ -1953,6 +2232,14 @@ mod placement_tests {
         assert!(node_takes_work(&learner, Some(JobKind::LibraryScan))
             .is_err_and(|reason| reason.contains("not this kind")));
         assert!(node_takes_work(&learner, Some(JobKind::FragmentIndexBuild)).is_ok());
+        // AI subtitle work is voter work (owner, 2026-12-19); plain
+        // embedded-track extraction is not AI work and stays learner work.
+        assert!(
+            node_takes_work(&learner, Some(JobKind::SubtitleTranslationPrepare))
+                .is_err_and(|reason| reason.contains("not this kind"))
+        );
+        assert!(node_takes_work(&voter, Some(JobKind::SubtitleTranslationPrepare)).is_ok());
+        assert!(node_takes_work(&learner, Some(JobKind::SubtitleExtract)).is_ok());
     }
 
     /// A queued job pinned to a node that stopped taking work shows as
@@ -1975,5 +2262,90 @@ mod placement_tests {
             .as_str()
             .is_some_and(|r| r.contains("maintenance")));
         assert_eq!(rows[1]["blocked"], false, "a working node's pin is fine");
+    }
+
+    /// A job whose payload names its node cannot run elsewhere. While that
+    /// node takes no work it waits for it, with the reason, and is counted
+    /// once per server; when the node only does not run that kind of job the
+    /// row says that and is not counted as waiting. A job waiting for an
+    /// unreachable artwork holder is counted under the holder.
+    #[test]
+    fn jobs_that_wait_for_a_server_are_counted_by_it() {
+        let nodes = vec![
+            node("draining", "voter", true, true, true),
+            node("voter", "voter", true, true, false),
+            node("learner", "learner", false, true, false),
+        ];
+        let bound = |kind: &str, target: &str| {
+            json!({"state": "queued", "kind": kind, "blocked": false, "node_bound": true,
+                "target_node_id": target})
+        };
+        let mut rows = vec![
+            bound("artifact_hydrate", "draining"),
+            bound("artifact_verify", "draining"),
+            json!({"state": "queued", "kind": "library_scan", "blocked": false, "node_bound": false,
+                "target_node_id": "draining"}),
+            bound("library_scan", "learner"),
+        ];
+        mark_stranded_pins(&mut rows, Some(&nodes));
+        for row in &rows[..2] {
+            assert_eq!(row["blocked"], true);
+            assert_eq!(row["refused_by"], "draining");
+            assert_eq!(row["waits_for_node"], "draining");
+            assert_eq!(row["suggested_node"], serde_json::Value::Null, "{row}");
+            let reason = row["reason"].as_str().expect("reason");
+            assert!(
+                reason.contains("so it waits for it") && reason.contains("is in maintenance"),
+                "{reason}"
+            );
+            assert!(!reason.contains("another node"), "{reason}");
+        }
+        assert!(rows[2]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("Run it on another node.")));
+        assert_eq!(rows[2]["suggested_node"], "voter");
+        assert!(rows[2]["waits_for_node"].is_null());
+        // A serving learner never runs a library scan: nothing to wait for.
+        let reason = rows[3]["reason"].as_str().expect("reason");
+        assert!(
+            reason.contains("does not run this kind of job") && !reason.contains("waits"),
+            "{reason}"
+        );
+        assert!(rows[3]["waits_for_node"].is_null());
+        assert_eq!(rows[3]["suggested_node"], serde_json::Value::Null);
+
+        // The store's own blocked rows: one waiting for an unreachable holder,
+        // and a node-bound one blocked for another reason, which is neither
+        // counted nor hidden.
+        rows.push(
+            json!({"state": "queued", "kind": "artifact_hydrate", "blocked": true,
+            "node_bound": false, "refused_by": "voter", "waits_for_node": "voter"}),
+        );
+        rows.push(
+            json!({"state": "queued", "kind": "artifact_verify", "blocked": true,
+            "node_bound": true, "refused_by": "draining"}),
+        );
+        let not_serving = vec![
+            (
+                "draining".to_owned(),
+                "draining is in maintenance and is not taking new work.".to_owned(),
+                true,
+            ),
+            (
+                "idle".to_owned(),
+                "idle is a learner that is not serving.".to_owned(),
+                false,
+            ),
+        ];
+        assert_eq!(
+            waiting_on_nodes(&rows, &not_serving, &nodes, false),
+            vec![
+                json!({"node_id": "draining", "count": 2, "bound": 2, "unreachable": 0, "more": true,
+                    "reason": "draining is in maintenance and is not taking new work."}),
+                json!({"node_id": "voter", "count": 1, "bound": 0, "unreachable": 1, "more": false,
+                    "reason": "voter cannot be reached."}),
+            ],
+            "one entry per server, counting exactly the rows marked as waiting for it"
+        );
     }
 }

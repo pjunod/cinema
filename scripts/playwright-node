@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Run Playwright's Node with a browser that cannot watch the host's interfaces.
+
+Heavy CI jobs run in containers on the runner's own network namespace. Every
+Docker bridge container another job starts or stops there adds or removes an
+interface address, and Chromium answers any address change by aborting its open
+requests with net::ERR_NETWORK_CHANGED, requests to 127.0.0.1 included. A page
+that was loading then fails for something that happened to a different job.
+
+Chromium learns of address changes from a netlink socket. `deny_netlink`
+refuses that one socket family to the calling thread and to every process it
+starts afterwards; without it Chromium treats the network as unchanging, which
+for a loopback fixture it is. Nothing else changes: a missing asset, a refused
+connection or a script error still reaches the page and fails the check.
+
+It needs no privilege, unlike a private network namespace, which would mean
+giving the job container CAP_SYS_ADMIN. It cannot be undone, so call it after
+starting plurxd, which lists interfaces for itself.
+
+As a command this is a drop-in PLAYWRIGHT_NODE for the browser tests that
+Playwright's bundled Node runs. On anything but Linux it only runs Node.
+
+`playwright-node --exec PROGRAM [ARGUMENT...]` runs PROGRAM the same way. It is
+for a harness that starts Chromium itself, next to a plurxd it also started
+(scripts/playback-lab): only the browser gets the filter, not the harness.
+"""
+import ctypes
+import errno
+import os
+from pathlib import Path
+import platform
+import struct
+import sys
+
+AF_NETLINK = 16
+PR_SET_SECCOMP, PR_SET_NO_NEW_PRIVS, SECCOMP_MODE_FILTER = 22, 38, 2
+SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO = 0x7FFF0000, 0x00050000
+LOAD_WORD, JUMP_IF_EQUAL, RETURN = 0x20, 0x15, 0x06  # classic BPF opcodes
+# machine: (AUDIT_ARCH_*, the number of socket(2))
+SOCKET_CALL = {"x86_64": (0xC000003E, 41), "aarch64": (0xC00000B7, 198)}
+
+
+class SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+
+def deny_netlink():
+    """Make socket(AF_NETLINK) fail here and in children. True if installed."""
+    if sys.platform != "linux" or platform.machine() not in SOCKET_CALL:
+        return False
+    arch, socket_call = SOCKET_CALL[platform.machine()]
+    # struct seccomp_data: nr at 0, arch at 4, the first argument at 16.
+    # Each jump counts the instructions to skip when equal, then when not.
+    program = b"".join(struct.pack("HBBI", *instruction) for instruction in (
+        (LOAD_WORD, 0, 0, 4),
+        (JUMP_IF_EQUAL, 0, 4, arch),
+        (LOAD_WORD, 0, 0, 0),
+        (JUMP_IF_EQUAL, 0, 2, socket_call),
+        (LOAD_WORD, 0, 0, 16),
+        (JUMP_IF_EQUAL, 1, 0, AF_NETLINK),
+        (RETURN, 0, 0, SECCOMP_RET_ALLOW),
+        (RETURN, 0, 0, SECCOMP_RET_ERRNO | errno.EAFNOSUPPORT),
+    ))
+    code = ctypes.create_string_buffer(program, len(program))
+    fprog = SockFprog(len(program) // 8, ctypes.addressof(code))
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+    for arguments in ((PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
+                      (PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.addressof(fprog), 0, 0)):
+        if prctl(*arguments) != 0:
+            number = ctypes.get_errno()
+            raise OSError(number, "cannot deny netlink to the browser: " + os.strerror(number))
+    return True
+
+
+def main(argv):
+    if argv[:1] == ["--exec"]:
+        deny_netlink()
+        try:
+            os.execv(argv[1], argv[1:])
+        except OSError as error:
+            raise SystemExit(f"cannot run {argv[1]}: {error.strerror}")
+
+    import playwright
+
+    node = str(Path(playwright.__file__).parent / "driver/node")
+    deny_netlink()
+    os.execv(node, [node, *argv])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -399,6 +399,24 @@ pub(crate) fn gate_verdict(switch_on: bool, runtime_cache: &Path) -> Result<(), 
 /// The same rule is why two nodes never write one store.
 #[cfg(target_os = "linux")]
 pub fn local_filesystem(path: &Path) -> Result<String, String> {
+    classify_filesystem_magic(filesystem_magic(path)?)
+}
+
+/// Whether `path` is on NFS, where the inode number and timestamps a stat
+/// returns are the server's and so agree between clients. False when the
+/// question cannot be answered.
+#[cfg(target_os = "linux")]
+pub fn nfs_filesystem(path: &Path) -> bool {
+    filesystem_magic(path).is_ok_and(|magic| magic == NFS_SUPER_MAGIC)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn nfs_filesystem(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn filesystem_magic(path: &Path) -> Result<u32, String> {
     use std::os::unix::ffi::OsStrExt;
 
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
@@ -420,7 +438,7 @@ pub fn local_filesystem(path: &Path) -> Result<String, String> {
     // magic numbers are 32-bit.
     #[allow(clippy::unnecessary_cast)]
     let magic = (info.f_type as i64 as u64 & 0xFFFF_FFFF) as u32;
-    classify_filesystem_magic(magic)
+    Ok(magic)
 }
 
 /// Off the one platform the check is written for, the answer is "not
@@ -500,11 +518,14 @@ fn free_space_verdict(available: u64, total: u64) -> Result<String, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+const NFS_SUPER_MAGIC: u32 = 0x6969;
+
 /// Network and userspace filesystems, by `statfs` magic. The design names
 /// NFS, CIFS/SMB and FUSE; 9p, Ceph and AFS are here for the same reason.
 #[cfg(target_os = "linux")]
 const REMOTE_FILESYSTEMS: [(u32, &str); 8] = [
-    (0x6969, "NFS"),
+    (NFS_SUPER_MAGIC, "NFS"),
     (0x517B, "SMB"),
     (0xFF53_4D42, "CIFS"),
     (0xFE53_4D42, "SMB2"),

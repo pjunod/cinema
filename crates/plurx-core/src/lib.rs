@@ -31,9 +31,26 @@ pub(crate) fn test_tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir_in(test_temp_root())
 }
 
+/// Occupy one of the runtime's blocking threads until the guard is dropped.
+///
+/// This also holds a paused clock. That clock jumps to the next deadline
+/// whenever the runtime is idle, which includes waiting for a socket, but not
+/// while a blocking task runs. `tokio::time::advance` still moves it.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn occupy_blocking_thread() -> std::sync::mpsc::Sender<()> {
+    let (guard, dropped) = std::sync::mpsc::channel();
+    tokio::task::spawn_blocking(move || dropped.recv());
+    guard
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod pid_namespace_fixture;
+
 pub mod adaptive_resources;
 pub mod annotations;
 pub mod auth;
+pub mod branded_qr;
 pub mod cluster;
 pub mod config;
 pub mod content_analysis;
@@ -77,9 +94,11 @@ pub mod sharing;
 pub mod sharing_artwork;
 pub mod sharing_catalogue;
 pub mod sharing_catalogue_details;
+mod sharing_dial;
 pub mod sharing_dns;
 pub mod sharing_file_locators;
 pub mod sharing_ingress_custody;
+pub mod sharing_invitation_pack;
 pub mod sharing_receiver_delivery;
 pub mod sharing_receiver_progress;
 pub mod sharing_receiver_retirement;

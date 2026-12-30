@@ -1890,6 +1890,7 @@ printf '%s\n' '{}'
         source_tick,
         source_origin,
         native_bl: (64, 64),
+        enhancement_index: None,
         source_clock,
         source_mastering: Ok(None),
         source_mastering_minimum: Ok(None),
@@ -1913,6 +1914,7 @@ printf '%s\n' '{}'
         materialize_budget: Duration::from_secs(30),
         report_revision: AtomicU64::new(0),
         published_receipt: std::sync::Mutex::new(None),
+        title_pairing: plurx_core::transcode::dv_processing::DvTitlePairing::Unproven,
     });
     let mut resources = TranscodeResourceEstimate::of(&plan, &Workload::of(file, 64));
     resources.hardware_slot = true;

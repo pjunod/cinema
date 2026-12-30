@@ -1212,6 +1212,10 @@ fn job_projection(
         "phase":phase,"core_index":core,"owner_node_id":job.token.as_ref().map(|token|&token.node_id),"cancellable":true}),
     ))
 }
+/// Whether the operation's queued job is waiting to run on `node_id`.
+fn waits_on_this_node(active: &Value, row: &Value, node_id: &str) -> bool {
+    active["state"] == "queued" && row["target_node_id"].as_str() == Some(node_id)
+}
 async fn operation_projection(state: &AppState, row: &Value) -> Result<Value, ApiError> {
     let operation_id = field(row, "operation_id")?;
     id_check(operation_id)?;
@@ -1272,8 +1276,10 @@ async fn operation_projection(state: &AppState, row: &Value) -> Result<Value, Ap
     if !asset.is_null() && content.is_none() {
         return Err(observation_error());
     }
-    let capacity_wait =
-        active["state"] == "queued" && !state.transcode.speech_capacity_observation().await.2;
+    // This node's speech capacity explains a queued job only when this node
+    // is the one that will run it; another target's wait is its own.
+    let capacity_wait = waits_on_this_node(&active, row, &state.node_id)
+        && !state.transcode.speech_capacity_observation().await.2;
     let source_state = if content.is_some() {
         read = total.clone();
         "verified"
@@ -1492,6 +1498,9 @@ struct Coverage {
 
 /// One bounded cue read on the snapshot used by the existing progressive
 /// reader. Empty published cores still advance contiguous coverage.
+/// Published cues in the window, and the unbroken published range at `from`.
+/// `head` names a running operation whose provisional first captions fill the
+/// parts no published range covers yet; they never count as coverage.
 pub(crate) async fn ai_cue_window(
     state: &AppState,
     user_id: i64,
@@ -1499,6 +1508,7 @@ pub(crate) async fn ai_cue_window(
     core_ms: i64,
     from: i64,
     to: i64,
+    head: Option<&str>,
 ) -> Result<
     (
         Vec<plurx_core::store::subtitle_translation::TranslationCue>,
@@ -1552,6 +1562,19 @@ pub(crate) async fn ai_cue_window(
     }
     if lease.expires <= crate::clock::clock_ms() {
         return Err(expired());
+    }
+    if let Some(operation_id) = head {
+        let covered: Vec<_> = coverage
+            .iter()
+            .map(|range| (range.start_ms, range.end_ms))
+            .collect();
+        cues.extend(state.subtitle_models.translation.heads.uncovered(
+            operation_id,
+            &covered,
+            from,
+            end,
+        ));
+        cues.sort_by_key(|cue| cue.start_ms);
     }
     Ok((cues, covering))
 }
@@ -2056,6 +2079,22 @@ pub async fn segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another member's queued job is not explained by this node's capacity.
+    #[test]
+    fn only_a_job_queued_for_this_node_waits_on_its_capacity() {
+        let queued = json!({"state":"queued"});
+        let row = |target: &str| json!({"target_node_id":target});
+        assert!(waits_on_this_node(&queued, &row("here"), "here"));
+        assert!(!waits_on_this_node(&queued, &row("mac"), "here"));
+        assert!(!waits_on_this_node(
+            &json!({"state":"running"}),
+            &row("here"),
+            "here"
+        ));
+        assert!(!waits_on_this_node(&Value::Null, &row("here"), "here"));
+        assert!(!waits_on_this_node(&queued, &json!({}), "here"));
+    }
     use plurx_core::store::{background_jobs::BackgroundJobStore, SqliteStore};
 
     #[tokio::test]

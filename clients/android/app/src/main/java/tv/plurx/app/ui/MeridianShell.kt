@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import tv.plurx.app.data.Features
@@ -55,6 +56,7 @@ internal fun MeridianChrome(
     libraries: List<Library>,
     onSelect: (MeridianDestination) -> Unit,
     onLibrary: (Library) -> Unit,
+    focus: ShellFocus = remember { ShellFocus() },
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     val compact = formFactor == FormFactor.Compact
@@ -64,6 +66,7 @@ internal fun MeridianChrome(
     val scope = LocalRemoteScope.current
     LaunchedEffect(enabled, scope) { expanded = false }
     if (!enabled) return
+    DisposableEffect(focus) { onDispose { focus.focused = false } }
     Box(Modifier.fillMaxSize()) {
         Surface(Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().padding(start = if (compact) 0.dp else if (television) 88.dp else 208.dp), color = MaterialTheme.colorScheme.background) {
             Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -91,13 +94,13 @@ internal fun MeridianChrome(
                 }
             }
         } else {
-            Surface(Modifier.width(if (television) 88.dp else 208.dp).fillMaxHeight().statusBarsPadding(), color = MaterialTheme.colorScheme.surface) {
+            Surface(Modifier.width(if (television) 88.dp else 208.dp).fillMaxHeight().statusBarsPadding().onFocusChanged { focus.focused = it.hasFocus }, color = MaterialTheme.colorScheme.surface) {
                 Column(Modifier.padding(12.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = { expanded = true }, modifier = Modifier.focusRequester(opener).heightIn(min = 56.dp).testTag("meridian-menu")) { Icon(Icons.Filled.Menu, "Open navigation") }
                     if (television) destinations.forEach { destination ->
                         val active = selected == destination.id
                         Surface(color = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.extraLarge) {
-                            IconButton(onClick = { expanded = true }, modifier = Modifier.heightIn(min = 48.dp).tvFocusRing()) { Icon(meridianIcon(destination.id), destination.label, tint = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant) }
+                            IconButton(onClick = { expanded = true }, modifier = Modifier.then(if (active) Modifier.focusRequester(focus.selected) else Modifier).heightIn(min = 48.dp).tvFocusRing()) { Icon(meridianIcon(destination.id), destination.label, tint = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant) }
                         }
                     }
                     if (!television) {
@@ -147,18 +150,6 @@ private fun MeridianDestinationButton(destination: MeridianDestination, selected
         FilledTonalButton(onClick = select, modifier = modifier.fillMaxWidth().heightIn(min = 48.dp).tvFocusRing()) { Icon(meridianIcon(destination.id), null); Spacer(Modifier.width(12.dp)); Text(destination.label) }
     } else {
         TextButton(onClick = select, modifier = modifier.fillMaxWidth().heightIn(min = 48.dp).tvFocusRing()) { Icon(meridianIcon(destination.id), null); Spacer(Modifier.width(12.dp)); Text(destination.label) }
-    }
-}
-
-@Composable
-internal fun MeridianLibraries(libraries: List<Library>, notice: String?, onLibrary: (Library) -> Unit) {
-    Column(Modifier.fillMaxSize().statusBarsPadding().padding(24.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Libraries", style = MaterialTheme.typography.headlineMedium)
-        notice?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-        libraries.forEach { library ->
-            OutlinedButton(onClick = { onLibrary(library) }, modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp)) { Text(library.name) }
-        }
-        if (libraries.isEmpty()) Text("No libraries available for this account.")
     }
 }
 

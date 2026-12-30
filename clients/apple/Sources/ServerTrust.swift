@@ -1,5 +1,4 @@
 import AVFoundation
-import CryptoKit
 import Foundation
 import Security
 
@@ -38,10 +37,24 @@ final class ServerTrust: NSObject, URLSessionTaskDelegate, AVAssetResourceLoader
         selectedHosts.insert(host)
     }
 
+    /// Whether an unknown private certificate at this host would be enrolled.
+    func allowsFirstUse(origin: String) -> Bool {
+        guard let host = URL(string: origin)?.host?.lowercased() else { return false }
+        lock.lock(); defer { lock.unlock() }
+        return selectedHosts.contains(host)
+    }
+
     func changedOrigin(for origin: String) -> String? {
         guard let host = URL(string: origin)?.host?.lowercased() else { return nil }
         lock.lock(); defer { lock.unlock() }
         return changedIdentities.keys.sorted().first { URL(string: $0)?.host?.lowercased() == host }
+    }
+
+    /// The private identity remembered for this address, if it has one.
+    func rememberedIdentity(for origin: String) -> String? {
+        guard let url = URL(string: origin), url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else { return nil }
+        return vault("https://\(host.contains(":") ? "[\(host)]" : host):\(url.port ?? 443)").read()
     }
 
     func failureMessage(for origin: String) -> String? {
@@ -66,8 +79,18 @@ final class ServerTrust: NSObject, URLSessionTaskDelegate, AVAssetResourceLoader
     static var session: URLSession { defaultSession }
     private static let defaultSession = session(configuration: .default)
 
+    /// CFNetwork stores a cached response together with its whole request,
+    /// bearer header included, so these sessions must never cache to disk. They
+    /// share one memory cache, as they shared `URLCache.shared` before.
+    private static let memoryCache: URLCache = {
+        // An earlier build may have left such requests in the default cache.
+        URLCache.shared.removeAllCachedResponses()
+        return URLCache(memoryCapacity: URLCache.shared.memoryCapacity, diskCapacity: 0, directory: nil)
+    }()
+
     static func session(configuration: URLSessionConfiguration) -> URLSession {
-        URLSession(configuration: configuration, delegate: shared, delegateQueue: nil)
+        if let cache = configuration.urlCache, cache.diskCapacity > 0 { configuration.urlCache = memoryCache }
+        return URLSession(configuration: configuration, delegate: shared, delegateQueue: nil)
     }
 
     static func asset(url: URL) -> AVURLAsset {
@@ -131,11 +154,11 @@ final class ServerTrust: NSObject, URLSessionTaskDelegate, AVAssetResourceLoader
             return (.performDefaultHandling, nil)
         }
         guard space.protocol?.lowercased() == "https", let trust = space.serverTrust,
-              let certificates = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+              case let certificates = PrivateServerCertificate.chain(trust),
               let leaf = certificates.first else { return (.cancelAuthenticationChallenge, nil) }
         let host = space.host.lowercased()
         let origin = "https://\(host.contains(":") ? "[\(host)]" : host):\(space.port)"
-        let fingerprint = Data(SHA256.hash(data: SecCertificateCopyData(leaf) as Data)).base64EncodedString()
+        let fingerprint = PrivateServerCertificate.fingerprint(leaf)
 
         // Serialize enrollment with comparison and durable publication, so two
         // racing first connections cannot replace one another's identity.
@@ -149,24 +172,8 @@ final class ServerTrust: NSObject, URLSessionTaskDelegate, AVAssetResourceLoader
         if remembered == nil && SecTrustEvaluateWithError(trust, nil) {
             return (.performDefaultHandling, nil)
         }
-        guard remembered != nil || selectedHosts.contains(host), certificates.count == 1,
-              let issuer = SecCertificateCopyNormalizedIssuerSequence(leaf),
-              let subject = SecCertificateCopyNormalizedSubjectSequence(leaf), issuer == subject else {
-            return (.cancelAuthenticationChallenge, nil)
-        }
-
-        // A pinned private identity authenticates the endpoint independently of
-        // DNS names (including existing localhost-only generated certificates).
-        // Keep TLS server purpose, key-strength and validity checks. Build a new
-        // trust instead of changing the system evaluation's policies/anchors.
-        var privateTrust: SecTrust?
-        guard SecTrustCreateWithCertificates([leaf] as CFArray, SecPolicyCreateSSL(true, nil), &privateTrust) == errSecSuccess,
-              let privateTrust,
-              SecTrustSetAnchorCertificates(privateTrust, [leaf] as CFArray) == errSecSuccess,
-              SecTrustSetAnchorCertificatesOnly(privateTrust, true) == errSecSuccess,
-              SecTrustSetNetworkFetchAllowed(privateTrust, false) == errSecSuccess,
-              SecTrustSetVerifyDate(privateTrust, now() as CFDate) == errSecSuccess,
-              SecTrustEvaluateWithError(privateTrust, nil),
+        guard remembered != nil || selectedHosts.contains(host),
+              let privateTrust = PrivateServerCertificate.trust(certificates, at: now()),
               remembered != nil || storage.write(fingerprint) else {
             return (.cancelAuthenticationChallenge, nil)
         }

@@ -40,7 +40,11 @@ const PREPARATION_MS: u64 = 60_000;
 const UPGRADE_DRAIN: Duration = Duration::from_secs(30);
 const OUTAGE_RELEASE_WAIT: Duration = Duration::from_secs(2);
 const OUTAGE_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an explicit Stop or Restart waits for the native inventory.
 const NATIVE_OUTAGE_INVENTORY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long commitment does. It outlasts a write that spends SQLite's whole
+/// 5 s busy timeout, and stays well inside the controller's response timeout.
+const NATIVE_COMMIT_INVENTORY_TIMEOUT: Duration = Duration::from_secs(15);
 const UPGRADE_DRAIN_POLL: Duration = Duration::from_millis(200);
 
 pub struct DesktopControl {
@@ -58,6 +62,7 @@ impl ShutdownOwner {
         &self,
         state: &AppState,
         token: PlannedOutageFenceToken,
+        native_timeout: Duration,
     ) -> Result<(), ApiError> {
         let native = match self {
             Self::Native(native) => native,
@@ -85,14 +90,24 @@ impl ShutdownOwner {
         {
             return Err(expired());
         }
+        cluster_operations::close_ownerless_adaptive_attempts(state).await;
         let clear = tokio::time::timeout(
-            NATIVE_OUTAGE_INVENTORY_TIMEOUT,
+            native_timeout,
             native.adaptive_inventory_is_empty(&state.node_id),
         )
         .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or_else(|| {
+        .map_err(|_| {
+            tracing::warn!(
+                timeout = ?native_timeout,
+                "the native adaptive cleanup inventory timed out behind other database work"
+            );
+        })
+        .and_then(|read| {
+            read.map_err(|error| {
+                tracing::warn!(%error, "the native adaptive cleanup inventory could not be read");
+            })
+        })
+        .map_err(|()| {
             ApiError::typed(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "adaptive_outage_inventory_unavailable",
@@ -587,7 +602,19 @@ async fn wait_for_desktop_drain(
         .await
         .map_err(|_| unsafe_shutdown("Timed out reading which server work was still active."))?;
         let blocked = if drain.drained && active.total() == 0 && owned.is_empty() {
-            match owner.adaptive_inventory_is_clear(state, token).await {
+            // An upgrade spends what is left of its drain on writes that were
+            // already admitted, however slow the disk is.
+            let inventory_timeout = if upgrading {
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .max(NATIVE_OUTAGE_INVENTORY_TIMEOUT)
+            } else {
+                NATIVE_OUTAGE_INVENTORY_TIMEOUT
+            };
+            match owner
+                .adaptive_inventory_is_clear(state, token, inventory_timeout)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(error)
                     if upgrading && error.code() == Some("adaptive_outage_cleanup_pending") =>
@@ -833,7 +860,13 @@ async fn commit_owned(
     }
     // An earlier empty page cannot authorize final commitment.
     owner
-        .adaptive_inventory_is_clear(&state, prepared.token)
+        .adaptive_inventory_is_clear(
+            &state,
+            prepared.token,
+            NATIVE_COMMIT_INVENTORY_TIMEOUT.min(Duration::from_millis(
+                prepared.expires.saturating_sub(unix_ms()),
+            )),
+        )
         .await
         .map_err(|error| unsafe_shutdown(error.refusal_text()))?;
     let (active, owned, drain) =

@@ -8,7 +8,9 @@ use plurx_core::secrets::CredentialKey;
 use plurx_core::storage::{
     mode::{StorageManifest, StorageMode, TRANSITION_FILENAME},
     native::{legacy_retirement_in_progress, prepare_legacy_root_for_native},
-    open_native_store_locked, LocalIdentity, NativeDirectoryLock, NativeStoreHandle,
+    open_native_store_locked,
+    sqlite_temp::use_data_dir_for_sqlite_temp,
+    LocalIdentity, NativeDirectoryLock, NativeStoreHandle,
 };
 use plurx_core::store::{AppliedView, CatalogueReader, Store};
 
@@ -49,6 +51,9 @@ impl StartupStore {
     ) -> anyhow::Result<Self> {
         validate_runtime_config(config)?;
         let lock = NativeDirectoryLock::acquire(&config.storage.data_dir).await?;
+        // Before the first connection of either backend: a migration can need
+        // a temporary file, and the service sandbox leaves nowhere else for it.
+        use_data_dir_for_sqlite_temp(lock.data_dir());
         let transition = lock.data_dir().join(TRANSITION_FILENAME);
         match std::fs::symlink_metadata(&transition) {
             Ok(_) => anyhow::bail!("storage transition is incomplete"),
@@ -160,6 +165,17 @@ impl StartupStore {
         }
     }
 
+    /// Hold the installation lock until this process exits. The next daemon
+    /// takes the lock as proof that this one is gone, so dropping the store
+    /// must not release it.
+    pub(crate) fn retain_installation_lock_until_exit(&self) -> Result<(), StoreError> {
+        match self {
+            Self::Native(handle) => handle.directory_lock.retain_until_process_exit(),
+            #[cfg(feature = "cluster")]
+            Self::Clustered(selected) => selected.retain_daemon_lock_until_process_exit(),
+        }
+    }
+
     pub(crate) async fn shutdown(&self) -> Result<(), StoreError> {
         match self {
             Self::Native(handle) => handle.sqlite.close().await,
@@ -182,6 +198,47 @@ pub(crate) fn application_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The packaged unit makes `/tmp`, `/var/tmp` and the working directory
+    /// read-only, so a store opened before this fails its first migrations. An
+    /// unfinished transition stops startup just short of opening a store, which
+    /// proves the order. The setting is process-wide, hence the child process.
+    #[tokio::test]
+    async fn startup_places_sqlite_temporary_files_in_the_data_directory() {
+        const CHILD_ROOT: &str = "PLURX_SQLITE_TEMP_CHILD_ROOT";
+        let Some(root) = std::env::var_os(CHILD_ROOT).map(std::path::PathBuf::from) else {
+            let root = crate::test_tempdir().expect("native test root");
+            let thread = std::thread::current();
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", thread.name().expect("named test"), "--nocapture"])
+                .env(CHILD_ROOT, root.path())
+                .env_remove("SQLITE_TMPDIR")
+                .status()
+                .expect("test child");
+            assert!(status.success());
+            assert!(root.path().join("checked").is_file(), "the child ran");
+            return;
+        };
+        std::fs::write(root.join(TRANSITION_FILENAME), "{}").expect("unfinished transition");
+        let mut config = Config::default();
+        config.storage.data_dir = root.clone();
+        let observation = StartupObservationHttp::new(config.server.bind);
+        let error = StartupStore::open(&config, &observation)
+            .await
+            .err()
+            .expect("startup stops before opening a store");
+        assert!(error.to_string().contains("transition is incomplete"));
+        assert!(!root.join("plurx.db").exists());
+        let directory: String = rusqlite::Connection::open_in_memory()
+            .expect("probe connection")
+            .query_row("PRAGMA temp_store_directory", [], |row| row.get(0))
+            .expect("startup names a temporary directory");
+        assert_eq!(
+            std::path::PathBuf::from(directory),
+            root.canonicalize().expect("canonical data directory")
+        );
+        std::fs::write(root.join("checked"), "").expect("completion receipt");
+    }
 
     #[tokio::test]
     async fn native_startup_owns_sqlite_and_exposes_source_authority() {
@@ -221,6 +278,69 @@ mod tests {
         drop(prepared);
         drop(selected);
         assert!(NativeDirectoryLock::try_acquire(root.path()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn native_installation_lock_outlives_a_graceful_shutdown() {
+        let root = crate::test_tempdir().expect("native test root");
+        let mut config = Config::default();
+        config.storage.data_dir = root.path().to_owned();
+        let observation = StartupObservationHttp::new(config.server.bind);
+        let selected = StartupStore::open(&config, &observation)
+            .await
+            .expect("native open");
+        selected
+            .retain_installation_lock_until_exit()
+            .expect("retain the installation lock");
+        selected.shutdown().await.expect("close native SQLite");
+        drop(selected);
+        assert!(
+            NativeDirectoryLock::try_acquire(root.path()).is_err(),
+            "the lock is released only when the process exits"
+        );
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn clustered_installation_lock_outlives_a_graceful_shutdown() {
+        // The owned 8 MiB stack plurx-core's full-startup tests use: opening a
+        // real voter is deeper than a 2 MiB debug test thread.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(8 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .expect("clustered lock runtime")
+                    .block_on(Box::pin(clustered_lock_outlives_shutdown()));
+            })
+            .expect("spawn the clustered lock test")
+            .join()
+            .expect("clustered lock test");
+    }
+
+    #[cfg(feature = "cluster")]
+    async fn clustered_lock_outlives_shutdown() {
+        let root = crate::test_tempdir().expect("clustered test root");
+        let (mut config, listener) = crate::owned_loopback_config(root.path());
+        config.cluster.advertise_host = "127.0.0.1".to_owned();
+        crate::canonicalize_storage_roots(&mut config).expect("clustered storage preflight");
+        let observation = StartupObservationHttp::from_std_listener(listener).expect("owned HTTP");
+        let selected = StartupStore::open(&config, &observation)
+            .await
+            .expect("activate a real private voter");
+        assert!(matches!(selected, StartupStore::Clustered(_)));
+        selected
+            .retain_installation_lock_until_exit()
+            .expect("retain the installation lock");
+        selected.shutdown().await.expect("close the voter");
+        drop(selected);
+        assert!(
+            NativeDirectoryLock::try_acquire(root.path()).is_err(),
+            "the lock is released only when the process exits"
+        );
     }
 
     #[cfg(feature = "cluster")]

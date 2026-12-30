@@ -305,7 +305,7 @@ struct PlayerMetadataBadgeView: View {
                     Text(mark)
                 }
             }
-            .opacity(badge.dimmed ? PlayerMetadataBadgeMetrics.dimmedOpacity : 1)
+            .opacity(badge.dimmed ? Palette.textOpacity(PlayerMetadataBadgeMetrics.dimmedOpacity) : 1)
             if let renderedMark = badge.renderedMark {
                 Text("→ \(renderedMark)")
             }
@@ -945,6 +945,8 @@ struct PlayerView: View {
     #endif
     @State private var findingNext = false
     @State private var nextEpisodeTask: Task<Void, Never>?
+    /// The Up next card's episode, while the card is up.
+    @State private var upNext: UpNextTarget?
     @State private var isScrubbing = false
     @State private var scrubMs = 0.0
     @State private var pendingMs: Int?
@@ -968,9 +970,12 @@ struct PlayerView: View {
     @State private var repeatCount = 0
     @State private var lastMoveAt: TimeInterval = 0
     @State private var tvMenuOpen = false
-    @State private var tvMoreOpen = false
     @State private var menuOpener: PlayerControl = .playPause
     #endif
+    /// More is open: the television's sheet, or Encore's panel everywhere.
+    @State private var tvMoreOpen = false
+    /// What a choice in Encore's More opens once the panel has gone.
+    @State private var afterMore: (() -> Void)?
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -982,7 +987,7 @@ struct PlayerView: View {
                 surfaceChanged: { surface, attached in controller.attachPlaybackSurface(surface, attached: attached) },
                 pictureInPicture: pictureInPicture,
                 pgsOverlay: controller.pgsOverlayWindow,
-                captionWindow: controller.progressiveCaptions.window,
+                captionWindow: controller.deviceCaptions.window ?? controller.progressiveCaptions.window,
                 captionHint: controller.captionHintSource,
                 captionPlacementChanged: { controller.noteCaptionPlacement($0) },
                 allowsAutomaticPictureInPicture: !controller.progressiveCaptionOutputSelected,
@@ -1022,7 +1027,9 @@ struct PlayerView: View {
                 // had auto-hidden it sat in front of the retry buttons
                 // consuming every direction — `failed × up/down` is `ignore`,
                 // and only Menu got out.
-                if !controlsVisible && !controller.isPlaybackBlocked {
+                // Nor under the Up next card, whose buttons it would cover
+                // and whose focus it would take.
+                if !controlsVisible && !controller.isPlaybackBlocked && upNext == nil {
                     PlayerRevealSurface(state: inputState, apply: applyPlayerInputOutcome)
                 }
                 #endif
@@ -1066,15 +1073,7 @@ struct PlayerView: View {
                         // A bottom scrim so white chrome reads over a bright
                         // picture without boxing each label.
                         .background(alignment: .bottom) {
-                            LinearGradient(
-                                colors: [.clear, .black.opacity(0.55), .black.opacity(0.85)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            .frame(height: 560)
-                            .ignoresSafeArea()
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
+                            PlayerControlsScrim()
                         }
                         #endif
                         .transition(.opacity)
@@ -1116,23 +1115,48 @@ struct PlayerView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
+                if let upNext {
+                    UpNextCard(
+                        target: upNext, autoplay: model.autoplay, viewer: BingeViewer(id: model.userId),
+                        onPlay: { context in
+                            self.upNext = nil
+                            guard let onPlayNext else { finishPlayback(); return }
+                            finishPlayback(continuingPlayback: true) { onPlayNext(context) }
+                        },
+                        onClose: {
+                            self.upNext = nil
+                            finishPlayback()
+                        }
+                    )
+                    .id(upNext.item.id)
+                }
+
                 if let banner = playbackBannerSurface,
                    let message = Self.bannerMessage(for: banner) {
                     playbackBanner(banner, message: message)
                 }
             }
         }
+        .marqueeDarkGround()
         .diagnosticReportHost(owner: "player")
         .remoteScope(remoteScope)
         .background(RemoteOwnedPresentationProbe(navigation: remoteNavigation, token: remoteOwner, scope: remoteScope))
         .remoteRestricted(showStats)
-        .remoteChoicePresentation(isPresented: Binding(get: { remoteTrackMenu != nil }, set: { if !$0 { remoteTrackMenu = nil } }), scope: remoteScope + ":tracks", backdrop: .video, onDismiss: {
+        .remoteChoicePresentation(isPresented: remotePanelOpen, scope: remoteScope + (remoteTrackMenu == nil ? ":more" : ":tracks"), backdrop: .video, onDismiss: {
             if pendingCaptionTools { pendingCaptionTools = false; showingCaptionTools = true }
+            runAfterMore()
         }) {
             if let kind = remoteTrackMenu {
-                RemoteChoicePanel(scope: remoteScope + ":tracks", title: kind.rawValue.capitalized, choices: remoteChoices(kind))
+                RemoteChoicePanel(scope: remoteScope + ":tracks", title: kind.rawValue.capitalized, choices: panelChoices(kind))
+            }
+            if encoreMoreOpen {
+                RemoteChoicePanel(scope: remoteScope + ":more", title: "More", choices: encoreMoreChoices)
             }
         }
+        .modifier(EncoreCaptionPictureInPicture(encore: model.layout == .encore, confirming: $confirmingCaptionPiP) {
+            controller.selectSubtitle(nil)
+            pictureInPicture.toggle()
+        })
         #if os(tvOS)
         .playerRemoteAdapter(
             .root,
@@ -1198,7 +1222,8 @@ struct PlayerView: View {
         }
         .onAppear {
             attachRemotePlayback()
-            remoteNavigation.setOrder(scope: remoteScope, keys: ["player:timeline", "player:play", "player:audio", "player:subtitles", "player:quality"], columns: 1)
+            remoteNavigation.setOrder(scope: remoteScope, keys: ["player:timeline", "player:play", "player:audio", "player:subtitles", "player:quality"]
+                                            + (model.layout == .encore ? ["player:more"] : []), columns: 1)
             // The lock screen and the control centre reach the same player, so
             // they route through the same table: a skip while a scrub is
             // pending is `ignore`, and play/pause commits it first.
@@ -1301,7 +1326,6 @@ struct PlayerView: View {
                 )
                 : Self.naturalEndAction(
                     finished: finished,
-                    autoplay: model.autoplay,
                     offline: offlineItem != nil
                 )
             guard let action else { return }
@@ -1347,22 +1371,48 @@ struct PlayerView: View {
         action.perform(
             dismiss: { finishPlayback() },
             findNext: {
-                findingNext = true
                 nextEpisodeTask?.cancel()
-                nextEpisodeTask = Task {
-                    let next: PlayContext?
-                    if itemDurationMs != nil {
-                        next = await model.nextAudiobookPart(itemId: itemId, after: fileId)
-                    } else {
-                        next = await model.nextEpisode(after: itemId)
+                if itemDurationMs != nil {
+                    findingNext = true
+                    nextEpisodeTask = Task {
+                        let next = await model.nextAudiobookPart(itemId: itemId, after: fileId)
+                        guard !Task.isCancelled, !lifecycle.isTearingDown else { return }
+                        findingNext = false
+                        guard let next, let onPlayNext else {
+                            finishPlayback()
+                            return
+                        }
+                        finishPlayback(continuingPlayback: true) { onPlayNext(next) }
                     }
+                    return
+                }
+                // An episode raises the Up next card whatever the autoplay
+                // setting, which decides only whether its countdown runs. The
+                // lookup shows its spinner only to someone who asked for
+                // autoplay; anything with no next episode closes as before.
+                // In Picture in Picture the card cannot be seen, so with
+                // autoplay on and a playable next episode the player goes
+                // straight on, as it always did; otherwise the card waits
+                // over the ended player for the person's return.
+                findingNext = model.autoplay
+                nextEpisodeTask = Task {
+                    let next = onPlayNext == nil ? nil : await model.upNextTarget(after: itemId)
                     guard !Task.isCancelled, !lifecycle.isTearingDown else { return }
                     findingNext = false
-                    guard let next, let onPlayNext else {
+                    guard let next else {
                         finishPlayback()
                         return
                     }
-                    finishPlayback(continuingPlayback: true) { onPlayNext(next) }
+                    // Seeking back during the lookup made it play again.
+                    guard controller.finished else { return }
+                    if Self.upNextArrival(pictureInPicture: pictureInPicture.isActive, autoplay: model.autoplay,
+                                          playable: next.facts.playable) == .playNow,
+                       let context = next.context, let onPlayNext {
+                        finishPlayback(continuingPlayback: true) { onPlayNext(context) }
+                        return
+                    }
+                    hideControls()
+                    upNext = next
                 }
             }
         )
@@ -1439,6 +1489,8 @@ struct PlayerView: View {
             showingCaptionTools: $showingCaptionTools,
             enhancementStagesOpen: $enhancementStagesOpen,
             enhancementJob: $enhancementJob,
+            openRemoteTracks: openRemoteTracks,
+            openEncoreMore: openEncoreMore,
             closePlayer: closePlayer
         )
         #else
@@ -1467,8 +1519,104 @@ struct PlayerView: View {
             timelineHold: timelineHold,
             inputState: inputState,
             applyPlayerInputOutcome: { applyPlayerInputOutcome($0, input: $1) },
-            openRemoteTracks: openRemoteTracks
+            openRemoteTracks: openRemoteTracks,
+            openEncoreMore: openEncoreMore,
+            menuBeside: returnToChannel == nil && (remoteTrackMenu != nil || tvMoreOpen)
         )
+        #endif
+    }
+
+    private var encoreMoreOpen: Bool { model.layout == .encore && tvMoreOpen }
+
+    /// Opens what was chosen in More. On a television focus goes back to the
+    /// More button first: a panel that opens while the engine is still
+    /// returning focus never receives it, nor the Back that closes it.
+    private func runAfterMore() {
+        guard let next = afterMore else { return }
+        afterMore = nil
+        #if os(tvOS)
+        Task { @MainActor in
+            for _ in 0..<20 where focusedControl != .settings {
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+            next()
+        }
+        #else
+        next()
+        #endif
+    }
+
+    private func openEncoreMore() {
+        remoteNavigation.openModal(scope: remoteScope + ":more", opener: "player:more") { tvMoreOpen = false }
+        #if os(tvOS)
+        menuOpener = .settings
+        #endif
+        tvMoreOpen = true
+        revealControls()
+    }
+
+    /// The panel for a kind of track. A quality that did not arrive can be
+    /// asked for again from the touch panel, as from the other layouts' menu.
+    private func panelChoices(_ kind: CinemaRemoteTrackKind) -> [RemoteChoice] {
+        #if os(iOS)
+        guard kind == .quality, controller.qualityChangeRetained else { return remoteChoices(kind) }
+        return [RemoteChoice(id: "retry", label: "Retry requested quality", selected: false,
+                             detail: "The requested quality did not arrive. Current playback continues.") { controller.retryRetainedQuality() },
+                RemoteChoice(id: "restart", label: "Apply requested quality with restart", selected: false) { controller.applyRetainedQualityWithRestart() }]
+            + remoteChoices(kind)
+        #else
+        return remoteChoices(kind)
+        #endif
+    }
+
+    private var encoreMoreChoices: [RemoteChoice] {
+        let pip = pictureInPicture.isSupported && pictureInPicture.controlState.isButtonEnabled ? pictureInPicture.isActive : nil
+        var state = EncorePlayerMore.State(hasNext: onPlayNext != nil && subtitle != nil, autoplay: model.autoplay,
+                                           keepsCopy: controller.retainOutput, copyFailed: controller.retainOutputFailed,
+                                           pictureInPicture: pip)
+        #if os(iOS)
+        // The touch controls name Audio, Subtitles and Info; the rest is here.
+        if !controller.qualityRungs.isEmpty {
+            state.quality = controller.selectedQualityIsOriginal ? "Original" : controller.selectedHeight.map { "\($0)p" } ?? "Auto"
+        }
+        state.infoOutside = true
+        state.returnsToChannel = returnToChannel != nil
+        #endif
+        return EncorePlayerMore.choices(state) { action in
+            switch action {
+            case .autoplay(let on): if model.autoplay != on { model.setAutoplay(on) }
+            case .keepCopy(let on): controller.setRetainOutput(on)
+            // These present something of their own, so they wait for the
+            // panel to have gone.
+            case .pictureInPicture: afterMore = startPictureInPicture
+            case .quality: afterMore = { openRemoteTracks(.quality) }
+            case .returnToChannel: afterMore = returnToChannel
+            case .info: afterMore = { openPlaybackInfo() }
+            case .report: afterMore = reportPlaybackProblem
+            }
+        }
+    }
+
+    private func startPictureInPicture() {
+        if controller.progressiveCaptionOutputSelected && !pictureInPicture.isActive {
+            confirmingCaptionPiP = true
+            return
+        }
+        guard controller.allowsPictureInPictureCommand() else { return }
+        pictureInPicture.toggle()
+        revealControls()
+    }
+
+    private func reportPlaybackProblem() {
+        DiagnosticReportModel.shared.open(category: "playback", title: controller.diagnosticTitle, owner: "player")
+        #if os(tvOS)
+        let revision = remoteNavigation.physicalInputRevision
+        DiagnosticReportModel.shared.prepareFocusReturn = {
+            return {
+                guard remoteNavigation.physicalInputRevision == revision, controlsVisible else { return }
+                focusedControl = .settings
+            }
+        }
         #endif
     }
 
@@ -1476,7 +1624,7 @@ struct PlayerView: View {
     /// the same title, pills and the method label the controller already holds.
     private var marqueeChrome: Bool {
         #if os(tvOS)
-        model.layout == .marquee
+        model.layout.isMarqueeFamily
         #else
         false
         #endif
@@ -1496,6 +1644,7 @@ struct PlayerView: View {
                 || controller.isPlaybackBlocked
                 || controller.isChangingStream
                 || findingNext
+                || upNext != nil
                 // Every surface the presenter is drawing, not only the strip.
                 // `playbackBannerMessage` used to answer for the indicator too,
                 // by accident; now that it answers only for the banner, the
@@ -1549,13 +1698,26 @@ struct PlayerView: View {
             && !failed && !infoOpen && !previewPending && !tearingDown
     }
 
+    /// An online episode looks for what comes next and raises the Up next
+    /// card (whose countdown runs only with autoplay on); offline playback
+    /// has no next to fetch.
     static func naturalEndAction(
         finished: Bool,
-        autoplay: Bool,
         offline: Bool
     ) -> PlayerNaturalEndAction? {
         guard finished else { return nil }
-        return autoplay && !offline ? .findNext : .dismiss
+        return offline ? .dismiss : .findNext
+    }
+
+    enum UpNextArrival: Equatable { case playNow, showCard }
+
+    /// What an episode's end does once its next episode is found. In
+    /// Picture in Picture nobody can see the card, so autoplay with a
+    /// playable file plays it at once, as before the card existed. Every
+    /// other case raises the card: on screen, or waiting for the person's
+    /// return from PiP (autoplay off, or nothing playable yet).
+    static func upNextArrival(pictureInPicture: Bool, autoplay: Bool, playable: Bool) -> UpNextArrival {
+        pictureInPicture && autoplay && playable ? .playNow : .showCard
     }
 
     static func audiobookNaturalEndAction(
@@ -1596,6 +1758,7 @@ struct PlayerView: View {
         showStats = false
         stripPinned = false
         findingNext = false
+        upNext = nil
         isScrubbing = false
         pendingMs = nil
         #if os(iOS)
@@ -1616,7 +1779,7 @@ struct PlayerView: View {
     private var optionMenuOpen: Bool {
         if remoteTrackMenu != nil { return true }
         #if os(iOS)
-        return activeOptionMenu != nil
+        return activeOptionMenu != nil || tvMoreOpen
         #else
         return tvMenuOpen || tvMoreOpen
         #endif
@@ -1658,7 +1821,7 @@ struct PlayerView: View {
         focusedControl = nil
         Task { @MainActor in
             await Task.yield()
-            if !controlsVisible { focusedControl = .reveal }
+            if !controlsVisible && upNext == nil { focusedControl = .reveal }
         }
         #endif
     }
@@ -1820,7 +1983,8 @@ struct PlayerView: View {
         revealControls()
         Task { @MainActor in
             await Task.yield()
-            if controlsVisible { focusedControl = .stats }
+            // Encore opens Playback info from More, so it returns there.
+            if controlsVisible { focusedControl = model.layout == .encore ? .settings : .stats }
         }
         #else
         revealControls()
@@ -1845,6 +2009,10 @@ struct PlayerView: View {
         // which covers the picture but asks the viewer nothing
         // (PLAYBACK-SURFACE-CONTRACT.md §4).
         if controller.isPlaybackBlocked { return .failed }
+        // The Up next card owns the screen: the chrome stays hidden under it,
+        // so Back leaves the player (the card's Close) and nothing reveals
+        // the transport behind it.
+        if upNext != nil { return .hidden }
         if remoteTrackMenu != nil { return .menu }
         // Contract §2.2 orders the precedence scrub → menu → info. A pending
         // position is the most local thing on screen: on the phone the slider
@@ -1852,7 +2020,7 @@ struct PlayerView: View {
         // Debug open answered `close_info` where the contract says `cancel`.
         #if os(iOS)
         if isScrubbing { return .scrub }
-        if activeOptionMenu != nil { return .menu }
+        if activeOptionMenu != nil || tvMoreOpen { return .menu }
         #else
         if focusedControl == .progress && pendingMs != nil { return .scrub }
         if tvMenuOpen || tvMoreOpen { return .menu }
@@ -1882,6 +2050,12 @@ struct PlayerView: View {
             repeatCount = 0
         }
         #endif
+        // The Up next card owns the ended player: Back leaves it (as Close),
+        // and play/pause or a skip key never restarts the stream behind it.
+        if upNext != nil {
+            if outcome == .exit || outcome == .returnBrowser { finishPlayback() }
+            return true
+        }
         switch outcome {
         case .reveal:
             #if os(tvOS)
@@ -1963,10 +2137,11 @@ struct PlayerView: View {
             return true
         case .closeMenu:
             if remoteTrackMenu != nil { remoteNavigation.closeModal(); remoteTrackMenu = nil }
+            if encoreMoreOpen { remoteNavigation.closeModal() }
+            tvMoreOpen = false
             #if os(iOS)
             dismissOptionMenu()
             #else
-            tvMoreOpen = false
             tvMenuOpen = false
             focusedControl = menuOpener
             #endif
@@ -2138,7 +2313,7 @@ struct PlayerView: View {
         return VStack(spacing: 10) {
             Text(message)
                 .font(.system(.caption, design: .monospaced))
-                .foregroundColor(.white)
+                .foregroundColor(Palette.accentInk)
             if !actions.isEmpty {
                 HStack(spacing: 12) {
                     ForEach(actions, id: \.self) { action in
@@ -2247,14 +2422,14 @@ struct PlayerView: View {
             Button("Try Again") {
                 controller.retryAfterPlaybackFailure()
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.accentProminent)
             .tint(Palette.accent)
             #if os(tvOS)
             .focused($focusedControl, equals: .retry)
             #endif
         case .signIn:
             Button("Sign In") { signInAfterPlaybackFailure() }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.accentProminent)
                 .tint(Palette.accent)
                 #if os(tvOS)
                 .focused($focusedControl, equals: .signIn)
@@ -2713,10 +2888,9 @@ struct PlayerView: View {
     }
 
     static func soundLabel(_ track: AudioTrack) -> (mark: String, accessibilityLabel: String)? {
-        let title = track.title ?? ""
         let format: (mark: String, label: String)
-        if title.localizedCaseInsensitiveContains("atmos") {
-            format = ("ATMOS", "Dolby Atmos")
+        if let objects = track.objectAudioName {
+            format = (objects == "Dolby Atmos" ? "ATMOS" : objects, objects)
         } else {
             switch track.codec.lowercased() {
             case "eac3", "e-ac-3": format = ("DD+", "Dolby Digital Plus")
@@ -2795,6 +2969,38 @@ struct PlayerView: View {
         return choices
     }
 
+    /// "Caption on this device", for both subtitle menus.
+    fileprivate static func deviceCaptionChoices(_ controller: PlayerController) -> [RemoteChoice] {
+        guard controller.offersDeviceCaptions else { return [] }
+        let session = controller.deviceCaptions
+        var choices = [RemoteChoice(
+            id: "device-captions",
+            label: session.selected ? "Stop device captions" : "Caption on this device",
+            selected: session.selected,
+            detail: deviceCaptionDetail(session.support, language: session.language)
+        ) {
+            controller.selectDeviceCaptions()
+        }]
+        if session.choosingLanguage {
+            choices += session.languages.map { language in
+                RemoteChoice(id: "device-captions-\(language)",
+                             label: "Spoken language: \(languageName(language) ?? language)", selected: false) {
+                    controller.selectDeviceCaptions(language: language)
+                }
+            }
+        }
+        return choices
+    }
+
+    private static func deviceCaptionDetail(_ support: DeviceSpeechSupport?, language: String?) -> String {
+        switch support {
+        case .unavailable(let reason): return reason
+        case .downloadable: return "Downloads a language model from Apple first"
+        case .installed: return "Spoken language \u{00B7} this device"
+        case nil: return language == nil ? "Choose the spoken language" : "Spoken language \u{00B7} this device"
+        }
+    }
+
     private var aiSubtitleRemoteLanguageChoices: [RemoteChoice] {
         guard controller.progressiveCaptions.selected, controller.progressiveCaptions.aiRoute != "text" else { return [] }
         let change = RemoteChoice(id: "ai-language", label: "Wrong language?", selected: false) {
@@ -2824,12 +3030,18 @@ struct PlayerView: View {
                     controller.selectAISubtitles()
                 }
             ] : []) + Self.aiSubtitleRemoteOptions(controller) + aiSubtitleRemoteLanguageChoices
+                + Self.deviceCaptionChoices(controller)
         case .quality:
             return [RemoteChoice(id: "auto", label: "Auto", selected: controller.selectedHeight == nil && !controller.selectedQualityIsOriginal) { controller.selectQuality(nil) },
                     RemoteChoice(id: "original", label: "Original", selected: controller.selectedQualityIsOriginal) { controller.selectOriginalQuality() }] + controller.qualityRungs.map { rung in
                 RemoteChoice(id: String(rung.height), label: "\(rung.height)p", selected: controller.selectedHeight == rung.height) { controller.selectQuality(rung.height) }
             }
         }
+    }
+    /// The side panel is open: a kind of track, or Encore's More.
+    private var remotePanelOpen: Binding<Bool> {
+        Binding(get: { remoteTrackMenu != nil || encoreMoreOpen },
+                set: { if !$0 { remoteTrackMenu = nil; if encoreMoreOpen { tvMoreOpen = false } } })
     }
     private func openRemoteTracks(_ kind: CinemaRemoteTrackKind) {
         let opener = "player:" + kind.rawValue
@@ -2945,7 +3157,7 @@ struct PlayerView: View {
         return parts.joined(separator: "  ")
     }
 
-    fileprivate static func languageName(_ code: String?) -> String? {
+    static func languageName(_ code: String?) -> String? {
         guard let code else { return nil }
         let names = [
             "eng": "English", "en": "English", "jpn": "Japanese", "ja": "Japanese",
@@ -3026,6 +3238,8 @@ private struct PlayerChrome: View {
     @Binding var showingCaptionTools: Bool
     @Binding var enhancementStagesOpen: Bool
     @Binding var enhancementJob: EnhancementJobRef?
+    let openRemoteTracks: (CinemaRemoteTrackKind) -> Void
+    let openEncoreMore: () -> Void
     let closePlayer: () -> Void
     #endif
     #if os(tvOS)
@@ -3042,6 +3256,10 @@ private struct PlayerChrome: View {
     let inputState: () -> PlayerInputState
     let applyPlayerInputOutcome: (PlayerInputOutcome, PlayerContractInput) -> Bool
     let openRemoteTracks: (CinemaRemoteTrackKind) -> Void
+    /// Encore's More is the shared side panel, not a sheet of its own.
+    let openEncoreMore: () -> Void
+    /// A side panel is open, so the controls make room for it.
+    let menuBeside: Bool
     #endif
     #if os(iOS)
     private let passedByAddress = PassedByAddress()
@@ -3067,12 +3285,12 @@ private struct PlayerChrome: View {
                 .accessibilityHidden(true)
                 .overlay(alignment: .top) {
                     ViewThatFits(in: .vertical) {
-                        fullPlayerChrome
+                        touchPlayerChrome
                         compactPlayerChrome
                     }
                 }
         } else {
-            fullPlayerChrome
+            touchPlayerChrome
         }
         #else
         fullPlayerChrome
@@ -3092,6 +3310,8 @@ private struct PlayerChrome: View {
             Spacer()
             playbackControls
                 #if os(tvOS)
+                // Encore's controls end before an open panel, not under it.
+                .padding(.trailing, encore && menuBeside ? EncorePlayerMetrics.panelInset : 0)
                 // Playback info is a modal surface on the TV.
                 // Keep the remote inside its visible Done action
                 // instead of letting focus escape to dimmed
@@ -3099,10 +3319,66 @@ private struct PlayerChrome: View {
                 .disabled(showStats)
                 #endif
         }
-        .padding(20)
+        // Encore keeps to the page edge, which the safe area already is.
+        .padding(encoreEdge ? 0 : 20)
+    }
+
+    private var encoreEdge: Bool {
+        #if os(tvOS)
+        encore
+        #else
+        false
+        #endif
     }
 
     #if os(iOS)
+    private var encore: Bool { model.layout == .encore }
+
+    @ViewBuilder private var touchPlayerChrome: some View {
+        if encore { encoreTouchChrome } else { fullPlayerChrome }
+    }
+
+    private var encoreTouchChrome: some View {
+        let heading = EncorePlayerText.heading(title: title, subtitle: subtitle)
+        let position = Int(isScrubbing ? scrubMs : Double(controller.currentMs))
+        let duration = controller.knownDurationMs
+        return EncoreTouchChrome(
+            title: heading.title, line: heading.line, pills: EncorePlayerText.pills(playbackBadges),
+            method: .classify(controller.methodLabel), onMethod: toggleStats,
+            time: duration > 0 ? (formatTime(position), EncorePlayerText.remaining(positionMs: position, durationMs: duration)) : nil
+        ) {
+            Button(action: closePlayer) { Image(systemName: "xmark") }
+                .buttonStyle(EncoreTouchRoundStyle(size: 44))
+                .accessibilityLabel("Close")
+        } transport: {
+            skipBackButton.buttonStyle(EncoreTouchRoundStyle())
+            playPauseButton.buttonStyle(EncoreTouchRoundStyle(size: 72, primary: true))
+            skipForwardButton.buttonStyle(EncoreTouchRoundStyle())
+        } marker: {
+            if let marker = controller.offeredMarker { markerButton(marker) }
+        } timeline: {
+            if duration > 0 { touchProgressSlider }
+        } options: {
+            encoreTouchOptions.buttonStyle(EncoreTouchLabelStyle())
+        }
+    }
+
+    @ViewBuilder private var encoreTouchOptions: some View {
+        if controller.audioTracks.count > 1 {
+            Button { openRemoteTracks(.audio) } label: { Label("Audio", systemImage: "speaker.wave.2") }
+                .remoteControl("player:audio", label: "Audio") { openRemoteTracks(.audio) }
+        }
+        Button { openRemoteTracks(.subtitles) } label: { Label("Subtitles", systemImage: "captions.bubble") }
+            .accessibilityIdentifier("player-subtitles")
+            .remoteControl("player:subtitles", label: "Subtitles") { openRemoteTracks(.subtitles) }
+        Button(action: toggleStats) { Label("Info", systemImage: "info.circle") }
+            .accessibilityLabel("Playback info")
+            .accessibilityIdentifier("player-playback-info")
+        Button(action: openEncoreMore) { Label("More", systemImage: "ellipsis") }
+            .accessibilityIdentifier("player-more")
+            .modifier(EncoreMoreControl(encore: true, open: openEncoreMore))
+    }
+
     /// Close and Info, the core transport and the timeline: what fits the
     /// picture strip of a wide film. Like all chrome beside an open panel it
     /// stays while the sheet is open (input contract §7). The title and
@@ -3192,7 +3468,7 @@ private struct PlayerChrome: View {
         }
         #if os(tvOS)
         .font(.body)
-        .buttonStyle(TVPlayerControlButtonStyle())
+        .modifier(PlayerControlStyle())
         .focusEffectDisabled()
         .foregroundStyle(.white)
         .frame(maxWidth: .infinity)
@@ -3205,39 +3481,25 @@ private struct PlayerChrome: View {
     }
 
     private func playbackTimeLabel(_ milliseconds: Int, remaining: Bool = false) -> some View {
-        Text(remaining ? "-" + formatTime(milliseconds) : formatTime(milliseconds))
-            .fixedSize()
-            #if os(tvOS)
-            .font(.system(size: TVPlayerChromeMetrics.timeFontSize, weight: .semibold).monospacedDigit())
-            .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.6), radius: 6)
-            #endif
+        #if os(tvOS)
+        PlayerTVTime(milliseconds: milliseconds, remaining: remaining)
+        #else
+        Text(remaining ? "-" + formatTime(milliseconds) : formatTime(milliseconds)).fixedSize()
+        #endif
     }
 
     #if os(tvOS)
+    private var headingText: (title: String, line: String?) {
+        if encore { return EncorePlayerText.heading(title: title, subtitle: subtitle) }
+        let line = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (title, line.isEmpty ? nil : line)
+    }
+
     private var marqueePlaybackHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title)
-                .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
-                .foregroundColor(.white)
-                .lineLimit(1)
-            if let line = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
-                Text(line)
-                    .font(.system(size: MarqueeTVMetrics.body, weight: .medium))
-                    .foregroundStyle(.white.opacity(TVPlayerChromeMetrics.subtitleOpacity))
-                    .lineLimit(1)
-            }
-            HStack(alignment: .top, spacing: 12) {
-                playbackFacts
-                MarqueePlaybackMethodBadge(method: .classify(controller.methodLabel))
-            }
-            .padding(.top, 10)
+        MarqueePlayerHeader(title: headingText.title, line: headingText.line, bottom: $marqueeHeaderBottom) {
+            playbackFacts
+            MarqueePlaybackMethodBadge(method: .classify(controller.methodLabel))
         }
-        .frame(maxWidth: 1_400, alignment: .leading)
-        // The scrim's solid band ends just below this edge.
-        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { marqueeHeaderBottom = $0 }
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("marquee-player-header")
     }
 
     /// Ten-foot header: the title, the show / episode line, and the quality
@@ -3311,7 +3573,7 @@ private struct PlayerChrome: View {
             .filter { !$0.isEmpty }
     }
 
-    private var playbackFacts: some View {
+    private var playbackBadges: [PlayerMetadataBadge] {
         let audio = controller.audioTracks.first { $0.index == controller.selectedAudio }
             ?? controller.audioTracks.first { $0.default }
             ?? controller.audioTracks.first
@@ -3319,7 +3581,7 @@ private struct PlayerChrome: View {
         // launch: an Apple TV whose Dolby Vision output is turned off in
         // Settings changes this answer while the app is running.
         let status = controller.sessionStatus.flatMap { $0.id == controller.currentSessionId ? $0 : nil }
-        let badges = PlayerView.playbackBadges(
+        return PlayerView.playbackBadges(
             source: controller.decision?.source,
             audio: audio,
             delivered: controller.deliveredRange,
@@ -3333,15 +3595,32 @@ private struct PlayerChrome: View {
             toneMapPeakNits: status?.toneMapPeakNits,
             toneMapPeakSource: status?.toneMapPeakSource
         )
+    }
+
+    private var playbackFacts: some View {
+        let badges = playbackBadges
         let pending = PlayerView.pendingEnhancement(
             controller.enhancementStatus,
             effectiveProcessing: controller.effectiveProcessing,
             activeGeneration: controller.effectiveProcessingGeneration
         )
         return VStack(alignment: .leading, spacing: 8) {
+            #if os(tvOS)
+            if encore {
+                HStack(spacing: 12) {
+                    MarqueePillRow(pills: EncorePlayerText.pills(badges), onScrim: true)
+                    if let pending { pendingEnhancementChip(pending) }
+                }
+            } else {
+                PlayerMetadataBadgeRow(badges: badges) {
+                    if let pending { pendingEnhancementChip(pending) }
+                }
+            }
+            #else
             PlayerMetadataBadgeRow(badges: badges) {
                 if let pending { pendingEnhancementChip(pending) }
             }
+            #endif
             #if os(tvOS)
             // The tvOS remote's focus and input tables are closed, so the chip
             // is not a control there: the stages open with the Info panel
@@ -3373,6 +3652,7 @@ private struct PlayerChrome: View {
             })
                 .padding(16)
                 .frame(minWidth: 260, maxWidth: 340, alignment: .leading)
+                .ownGround()
                 .presentationCompactAdaptation(.popover)
         }
         #else
@@ -3405,7 +3685,7 @@ private struct PlayerChrome: View {
         .buttonStyle(TVReadableButtonStyle(prominent: true))
         .focused($focusedControl, equals: .marker)
         #else
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.accentProminent)
         .tint(Palette.accent)
         #endif
         .onAppear { controller.reportMarkerOffer(marker) }
@@ -3459,26 +3739,9 @@ private struct PlayerChrome: View {
     }
 
     private var touchProgressSlider: some View {
-        Slider(
-            value: Binding(
-                get: { isScrubbing ? scrubMs : Double(controller.currentMs) },
-                set: { scrubMs = $0 }
-            ),
-            in: 0...Double(controller.knownDurationMs),
-            onEditingChanged: { editing in
-                if editing {
-                    scrubMs = Double(controller.currentMs)
-                    isScrubbing = true
-                } else {
-                    // Seek first: it publishes the target into
-                    // `controller.currentMs` synchronously, so the binding's
-                    // fallback never flashes the pre-scrub position.
-                    controller.seek(toMs: Int(scrubMs))
-                    isScrubbing = false
-                }
-            }
-        )
-        .tint(Palette.accent)
+        PlayerTouchTimeline(positionMs: controller.currentMs, durationMs: controller.knownDurationMs,
+                            previews: controller.scrubPreviews, isScrubbing: $isScrubbing, scrubMs: $scrubMs,
+                            seek: controller.seek(toMs:))
     }
     #endif
 
@@ -3503,11 +3766,17 @@ private struct PlayerChrome: View {
         if !controller.qualityRungs.isEmpty { qualityMenu }
         settingsMenu
         if let returnToChannel { Button("Return to channel", action: returnToChannel) }
-        statsButton
         #if os(iOS)
+        statsButton
         DiagnosticReportButton(category: "playback", title: controller.diagnosticTitle, owner: "player")
-        #endif
         if pictureInPicture.isSupported { pictureInPictureButton }
+        #else
+        // Encore keeps these in More.
+        if !encore {
+            statsButton
+            if pictureInPicture.isSupported { pictureInPictureButton }
+        }
+        #endif
     }
 
     #if os(iOS)
@@ -3531,15 +3800,13 @@ private struct PlayerChrome: View {
     private var skipForward30Button: some View { transportButton(.forward30) }
 
     private func transportButton(_ action: PlayerTransportButton.Action) -> PlayerTransportButton {
+        let toggle = { controller.togglePlayPause(); revealControls() }
+        let skip = { (seconds: Double) in controller.skip(seconds: seconds); revealControls() }
         #if os(tvOS)
-        PlayerTransportButton(
-            action: action,
-            controller: controller,
-            revealControls: revealControls,
-            focus: $focusedControl
-        )
+        return PlayerTransportButton(action: action, isPlaying: controller.isPlaying, togglePlay: toggle, skip: skip,
+                                     focus: $focusedControl)
         #else
-        PlayerTransportButton(action: action, controller: controller, revealControls: revealControls)
+        return PlayerTransportButton(action: action, isPlaying: controller.isPlaying, togglePlay: toggle, skip: skip)
         #endif
     }
 
@@ -3562,6 +3829,10 @@ private struct PlayerChrome: View {
         #endif
     }
 
+    #if os(tvOS)
+    private var encore: Bool { model.layout == .encore }
+    #endif
+
     private var statsButton: some View {
         #if os(tvOS)
         PlayerStatsButton(showStats: showStats, toggle: toggleStats, focus: $focusedControl)
@@ -3575,17 +3846,19 @@ private struct PlayerChrome: View {
         optionMenu(.settings)
         #else
         Button {
+            if encore { openEncoreMore(); return }
             menuOpener = .settings
             tvMoreOpen = true
         } label: {
-            tvControlLabel("ellipsis", "More")
+            if encore { Text("More") } else { tvControlLabel("ellipsis", "More") }
         }
         .accessibilityLabel("More")
         .accessibilityIdentifier("player-more")
-        .buttonStyle(TVPlayerControlButtonStyle())
+        .modifier(PlayerControlStyle(active: tvMoreOpen))
         .focusEffectDisabled()
         .focused($focusedControl, equals: .settings)
-        .sheet(isPresented: $tvMoreOpen, onDismiss: {
+        .modifier(EncoreMoreControl(encore: encore, open: openEncoreMore))
+        .sheet(isPresented: Binding(get: { tvMoreOpen && !encore }, set: { tvMoreOpen = $0 }), onDismiss: {
             revealControls()
             focusedControl = nil
             Task { @MainActor in
@@ -3602,6 +3875,7 @@ private struct PlayerChrome: View {
             }
             .padding(48)
             .buttonStyle(TVReadableButtonStyle(prominent: false))
+            .ownGround()
             .diagnosticReportHost(owner: "player-more")
         }
         #endif
@@ -3631,7 +3905,8 @@ private struct PlayerChrome: View {
             // The name outranks the value: if the row is short of width, the
             // value truncates and the control keeps saying what it is.
             Text(name).layoutPriority(1)
-            Text(value).opacity(0.62)
+            // Encore names the control; its panel opens on the current choice.
+            if !encore { Text(value).opacity(Palette.textOpacity(0.62)) }
         }
     }
     #endif
@@ -3658,77 +3933,10 @@ private struct PlayerChrome: View {
         return controller.selectedHeight.map { "\($0)p" } ?? "Auto"
     }
 
-    /// SwiftUI's Slider is unavailable on tvOS. This focusable bar previews
-    /// Left/Right without seeking, commits with Select, and cancels with Menu.
-    /// Up reaches the marker row and Down restores the transport row. This uses
-    /// a native Button supplied by the remote adapter with a label-only style,
-    /// so Select activates reliably without a large pressed/focus surround.
     private var tvTimeline: some View {
-        GeometryReader { geometry in
-            let playedFraction = controller.knownDurationMs > 0
-                ? min(max(Double(controller.currentMs) / Double(controller.knownDurationMs), 0), 1)
-                : 0
-            let previewFraction = controller.knownDurationMs > 0
-                ? min(max(Double(pendingMs ?? controller.currentMs) / Double(controller.knownDurationMs), 0), 1)
-                : 0
-            let focused = focusedControl == .progress
-            let barHeight = focused
-                ? TVPlayerChromeMetrics.focusedTimelineHeight
-                : TVPlayerChromeMetrics.timelineHeight
-            let knobX = geometry.size.width * (pendingMs == nil ? playedFraction : previewFraction)
-            ZStack(alignment: .leading) {
-                Group {
-                    Capsule().fill(.white.opacity(0.3))
-                    if pendingMs != nil {
-                        Capsule()
-                            .fill(.white.opacity(0.55))
-                            .frame(width: geometry.size.width * previewFraction)
-                    }
-                    Capsule()
-                        .fill(.white)
-                        .frame(width: geometry.size.width * playedFraction)
-                }
-                .frame(height: barHeight)
-                .shadow(color: .white.opacity(focused ? 0.35 : 0), radius: 10)
-                if focused {
-                    ZStack {
-                        Circle()
-                            .fill(.white.opacity(0.28))
-                            .frame(
-                                width: TVPlayerChromeMetrics.knobHaloSize,
-                                height: TVPlayerChromeMetrics.knobHaloSize
-                            )
-                        Circle()
-                            .fill(.white)
-                            .frame(
-                                width: TVPlayerChromeMetrics.knobSize,
-                                height: TVPlayerChromeMetrics.knobSize
-                            )
-                            .shadow(color: .white.opacity(0.6), radius: 12)
-                    }
-                    .position(x: knobX, y: geometry.size.height / 2)
-                    .allowsHitTesting(false)
-                }
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
-            .animation(.easeOut(duration: 0.14), value: focused)
-        }
-        // Tall enough for the focused knob so focusing never moves the row.
-        .frame(height: TVPlayerChromeMetrics.knobHaloSize)
-        .contentShape(Rectangle())
-        .playerRemoteAdapter(
-            .timeline,
-            state: inputState,
-            apply: applyPlayerInputOutcome,
-            timelineHold: timelineHold
-        )
-        .focused($focusedControl, equals: .progress)
-        .remoteControl("player:timeline", label: "Playback position") {
-            _ = applyPlayerInputOutcome(PlayerInputRouting.route(surface: .tenFoot, state: inputState(), input: .select), .select)
-        }
-        .accessibilityLabel("Playback position")
-        .accessibilityValue(pendingMs == nil ? "Timeline" : "Previewing \(formatTime(pendingMs!))")
-        .accessibilityHint("Left or right previews. Select commits. Menu cancels.")
+        PlayerTVTimeline(positionMs: controller.currentMs, pendingMs: pendingMs, durationMs: controller.knownDurationMs,
+                         previews: controller.scrubPreviews, focusedControl: $focusedControl, timelineHold: timelineHold,
+                         inputState: inputState, applyPlayerInputOutcome: applyPlayerInputOutcome)
     }
     #endif
 
@@ -3740,7 +3948,7 @@ private struct PlayerChrome: View {
             tvValueLabel("Audio", value: tvAudioValue)
         }
         .accessibilityLabel("Audio track")
-        .buttonStyle(TVPlayerControlButtonStyle())
+        .modifier(PlayerControlStyle())
         .focusEffectDisabled()
         .focused($focusedControl, equals: .audio)
         .remoteControl("player:audio", label: "Audio") { openRemoteTracks(.audio) }
@@ -3755,7 +3963,7 @@ private struct PlayerChrome: View {
             tvValueLabel("Subtitles", value: tvSubtitleValue)
         }
         .accessibilityLabel("Subtitles")
-        .buttonStyle(TVPlayerControlButtonStyle())
+        .modifier(PlayerControlStyle())
         .focusEffectDisabled()
         .focused($focusedControl, equals: .subtitles)
         .remoteControl("player:subtitles", label: "Subtitles") { openRemoteTracks(.subtitles) }
@@ -3776,7 +3984,7 @@ private struct PlayerChrome: View {
             tvValueLabel("Quality", value: tvQualityValue)
         }
         .accessibilityLabel("Playback quality")
-        .buttonStyle(TVPlayerControlButtonStyle())
+        .modifier(PlayerControlStyle())
         .focusEffectDisabled()
         .focused($focusedControl, equals: .quality)
         .remoteControl("player:quality", label: "Quality") { openRemoteTracks(.quality) }
@@ -3812,18 +4020,217 @@ private struct PassedByAddress {
 }
 #endif
 
+#if os(tvOS)
+/// SwiftUI's Slider is unavailable on tvOS. This focusable bar previews
+/// Left/Right without seeking, commits with Select, and cancels with Menu.
+/// Up reaches the marker row and Down restores the transport row. This uses
+/// a native Button supplied by the remote adapter with a label-only style,
+/// so Select activates reliably without a large pressed/focus surround.
+struct PlayerTVTimeline: View {
+    let positionMs: Int
+    /// The previewed position, while one is pending.
+    let pendingMs: Int?
+    let durationMs: Int
+    let previews: ScrubPreviews
+    @FocusState.Binding var focusedControl: PlayerControl?
+    let timelineHold: PlayerTimelineHoldRepeater
+    let inputState: () -> PlayerInputState
+    let applyPlayerInputOutcome: (PlayerInputOutcome, PlayerContractInput) -> Bool
+    @Environment(\.encoreLayout) private var encore
+
+    var body: some View {
+        GeometryReader { geometry in
+            let playedFraction = durationMs > 0
+                ? min(max(Double(positionMs) / Double(durationMs), 0), 1)
+                : 0
+            let previewFraction = durationMs > 0
+                ? min(max(Double(pendingMs ?? positionMs) / Double(durationMs), 0), 1)
+                : 0
+            let focused = focusedControl == .progress
+            let barHeight = focused
+                ? TVPlayerChromeMetrics.focusedTimelineHeight
+                : TVPlayerChromeMetrics.timelineHeight
+            let knobX = geometry.size.width * (pendingMs == nil ? playedFraction : previewFraction)
+            ZStack(alignment: .leading) {
+                Group {
+                    Capsule().fill(.white.opacity(0.3))
+                    if pendingMs != nil {
+                        Capsule()
+                            .fill(.white.opacity(0.55))
+                            .frame(width: geometry.size.width * previewFraction)
+                    }
+                    Capsule()
+                        .fill(encore ? Palette.accent : .white)
+                        .frame(width: geometry.size.width * playedFraction)
+                }
+                .frame(height: barHeight)
+                .shadow(color: .white.opacity(focused ? 0.35 : 0), radius: 10)
+                if focused {
+                    ZStack {
+                        Circle()
+                            .fill(.white.opacity(0.28))
+                            .frame(
+                                width: TVPlayerChromeMetrics.knobHaloSize,
+                                height: TVPlayerChromeMetrics.knobHaloSize
+                            )
+                        Circle()
+                            .fill(.white)
+                            .frame(
+                                width: TVPlayerChromeMetrics.knobSize,
+                                height: TVPlayerChromeMetrics.knobSize
+                            )
+                            .shadow(color: .white.opacity(0.6), radius: 12)
+                    }
+                    .position(x: knobX, y: geometry.size.height / 2)
+                    .allowsHitTesting(false)
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
+            .animation(.easeOut(duration: 0.14), value: focused)
+        }
+        .overlay {
+            if let pendingMs {
+                ScrubPreviewTip(previews: previews, positionMs: pendingMs,
+                                durationMs: durationMs)
+            }
+        }
+        // Tall enough for the focused knob so focusing never moves the row.
+        .frame(height: TVPlayerChromeMetrics.knobHaloSize)
+        .contentShape(Rectangle())
+        .playerRemoteAdapter(
+            .timeline,
+            state: inputState,
+            apply: applyPlayerInputOutcome,
+            timelineHold: timelineHold
+        )
+        .focused($focusedControl, equals: .progress)
+        .remoteControl("player:timeline", label: "Playback position") {
+            _ = applyPlayerInputOutcome(PlayerInputRouting.route(surface: .tenFoot, state: inputState(), input: .select), .select)
+        }
+        .accessibilityLabel("Playback position")
+        .accessibilityValue(pendingMs == nil ? "Timeline" : "Previewing \(formatTime(pendingMs!))")
+        .accessibilityHint("Left or right previews. Select commits. Menu cancels.")
+    }
+}
+
+/// The title, its line and its pills, top-leading over the picture.
+struct MarqueePlayerHeader<Facts: View>: View {
+    let title: String
+    let line: String?
+    /// Where the scrim's solid band ends: just below this header.
+    @Binding var bottom: CGFloat
+    @ViewBuilder let facts: Facts
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+            if let line {
+                Text(line)
+                    .font(.system(size: MarqueeTVMetrics.body, weight: .medium))
+                    .foregroundStyle(.white.opacity(TVPlayerChromeMetrics.subtitleOpacity))
+                    .lineLimit(1)
+            }
+            HStack(alignment: .top, spacing: 12) { facts }
+                .padding(.top, 10)
+        }
+        .frame(maxWidth: 1_400, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { bottom = $0 }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("marquee-player-header")
+    }
+}
+
+/// Lets white chrome read over a bright picture without boxing each label.
+struct PlayerControlsScrim: View {
+    @Environment(\.encoreLayout) private var encoreLayout
+
+    var body: some View {
+        Group {
+            if encoreLayout {
+                // A fixed height stops at the safe area, which leaves a bright
+                // band under the controls. The shade is hung from the edge.
+                Color.clear.overlay(alignment: .bottom) { shade }
+            } else {
+                shade
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private var shade: some View {
+        LinearGradient(colors: [.clear, .black.opacity(0.55), .black.opacity(0.85)], startPoint: .top, endPoint: .bottom)
+            .frame(height: 560)
+    }
+}
+
+/// The time at either end of the bar.
+struct PlayerTVTime: View {
+    let milliseconds: Int
+    var remaining = false
+    var body: some View {
+        Text((remaining ? "-" : "") + formatTime(milliseconds))
+            .fixedSize()
+            .font(.system(size: TVPlayerChromeMetrics.timeFontSize, weight: .semibold).monospacedDigit())
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.6), radius: 6)
+    }
+}
+#else
+/// The system slider over a film's length. It seeks when the finger lifts.
+struct PlayerTouchTimeline: View {
+    let positionMs: Int
+    let durationMs: Int
+    let previews: ScrubPreviews
+    @Binding var isScrubbing: Bool
+    @Binding var scrubMs: Double
+    let seek: (Int) -> Void
+
+    var body: some View {
+        Slider(
+            value: Binding(get: { isScrubbing ? scrubMs : Double(positionMs) }, set: { scrubMs = $0 }),
+            in: 0...Double(durationMs),
+            onEditingChanged: { editing in
+                if editing {
+                    scrubMs = Double(positionMs)
+                    isScrubbing = true
+                } else {
+                    // Seek first: it publishes the target synchronously, so the
+                    // binding's fallback never flashes the pre-scrub position.
+                    seek(Int(scrubMs))
+                    isScrubbing = false
+                }
+            }
+        )
+        .tint(Palette.accent)
+        .overlay {
+            if isScrubbing {
+                // The system slider's thumb stops half its width from each end.
+                ScrubPreviewTip(previews: previews, positionMs: Int(scrubMs), durationMs: durationMs, knobInset: 14)
+            }
+        }
+    }
+}
+#endif
+
 /// The ±10 s, ±30 s and play/pause buttons of the player's transport.
-private struct PlayerTransportButton: View {
+struct PlayerTransportButton: View {
     enum Action {
         case back30, back10, playPause, forward10, forward30
     }
 
     let action: Action
-    @ObservedObject var controller: PlayerController
-    let revealControls: () -> Void
+    let isPlaying: Bool
+    let togglePlay: () -> Void
+    let skip: (Double) -> Void
     #if os(tvOS)
     let focus: FocusState<PlayerControl?>.Binding
     #endif
+    @Environment(\.encoreLayout) private var encore
 
     var body: some View {
         if action == .playPause {
@@ -3835,28 +4242,30 @@ private struct PlayerTransportButton: View {
 
     private var playPauseButton: some View {
         Button {
-            controller.togglePlayPause()
-            revealControls()
+            togglePlay()
         } label: {
             #if os(tvOS)
-            TVPlayerControlLabel(
-                systemImage: controller.isPlaying ? "pause.fill" : "play.fill",
-                text: controller.isPlaying ? "Pause" : "Play"
-            )
+            if encore {
+                Image(systemName: isPlaying ? "pause.fill" : "play.fill").frame(minWidth: 28)
+            } else {
+                TVPlayerControlLabel(
+                    systemImage: isPlaying ? "pause.fill" : "play.fill",
+                    text: isPlaying ? "Pause" : "Play"
+                )
+            }
             #else
-            Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                 .frame(minWidth: 20)
             #endif
         }
-        .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
+        .accessibilityLabel(isPlaying ? "Pause" : "Play")
         .accessibilityIdentifier("player-play-pause")
         #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
+        .modifier(PlayerControlStyle())
         .focusEffectDisabled()
         .focused(focus, equals: .playPause)
-        .remoteControl("player:play", label: controller.isPlaying ? "Pause" : "Play") {
-            controller.togglePlayPause()
-            revealControls()
+        .remoteControl("player:play", label: isPlaying ? "Pause" : "Play") {
+            togglePlay()
         }
         #endif
     }
@@ -3864,12 +4273,14 @@ private struct PlayerTransportButton: View {
     private var seekButton: some View {
         let seek = Self.seek(action)
         return Button {
-            controller.skip(seconds: seek.seconds)
-            revealControls()
+            skip(seek.seconds)
         } label: {
             #if os(tvOS)
             HStack(spacing: 8) {
-                if seek.seconds < 0 {
+                if encore {
+                    Image(systemName: seek.seconds < 0 ? "backward.fill" : "forward.fill").font(.system(size: 20))
+                    Text(seek.text)
+                } else if seek.seconds < 0 {
                     Self.seekArrows(count: seek.arrows, backward: true)
                     Text(seek.text)
                 } else {
@@ -3878,13 +4289,17 @@ private struct PlayerTransportButton: View {
                 }
             }
             #else
-            Self.seekArrows(count: seek.arrows, backward: seek.seconds < 0)
+            if encore {
+                Image(systemName: seek.seconds < 0 ? "gobackward.10" : "goforward.10")
+            } else {
+                Self.seekArrows(count: seek.arrows, backward: seek.seconds < 0)
+            }
             #endif
         }
         .accessibilityLabel(seek.label)
         .accessibilityIdentifier(seek.identifier)
         #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
+        .modifier(PlayerControlStyle())
         .focusEffectDisabled()
         .focused(focus, equals: seek.control)
         #endif
@@ -3952,6 +4367,36 @@ private struct TVPlayerControlLabel: View {
 }
 #endif
 
+/// The companion remote opens Encore's More, and Back in the panel returns
+/// focus to it through the same key.
+struct EncoreMoreControl: ViewModifier {
+    let encore: Bool
+    let open: () -> Void
+    @ViewBuilder func body(content: Content) -> some View {
+        if encore { content.remoteControl("player:more", label: "More", activate: open) } else { content }
+    }
+}
+
+/// Picture in Picture is a choice in Encore's More, so its question about
+/// captions belongs to the player instead of to a button.
+private struct EncoreCaptionPictureInPicture: ViewModifier {
+    let encore: Bool
+    @Binding var confirming: Bool
+    let start: () -> Void
+    @ViewBuilder func body(content: Content) -> some View {
+        if encore {
+            content.confirmationDialog("Progressive captions are displayed on this device.", isPresented: $confirming, titleVisibility: .visible) {
+                Button("Turn captions Off and start Picture in Picture", action: start)
+                Button("Keep captions on this device", role: .cancel) { }
+            } message: {
+                Text("Published captions stay available. You can also choose an original caption track before starting Picture in Picture.")
+            }
+        } else {
+            content
+        }
+    }
+}
+
 /// Opens and closes Playback info.
 private struct PlayerStatsButton: View {
     let showStats: Bool
@@ -3973,7 +4418,7 @@ private struct PlayerStatsButton: View {
         .accessibilityLabel("Playback info")
         .accessibilityIdentifier("player-playback-info")
         #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
+        .modifier(PlayerControlStyle())
         .focusEffectDisabled()
         .focused(focus, equals: .stats)
         #endif
@@ -4022,7 +4467,7 @@ private struct PlayerPictureInPictureButton: View {
                             ? "Stop Picture in Picture"
                             : "Start Picture in Picture")
         #if os(tvOS)
-        .buttonStyle(TVPlayerControlButtonStyle())
+        .modifier(PlayerControlStyle())
         .focusEffectDisabled()
         .focused(focus, equals: .pictureInPicture)
         #endif
@@ -4092,7 +4537,7 @@ private struct PlayerOptionMenuControl: View {
         }
         .accessibilityLabel(accessibilityLabel)
         .popover(isPresented: isPresented, arrowEdge: .bottom) {
-            panel
+            panel.ownGround()
         }
     }
 
@@ -4246,6 +4691,16 @@ private struct PlayerOptionMenuControl: View {
                 }
             }
         }
+        ForEach(PlayerView.deviceCaptionChoices(controller)) { choice in
+            Button(action: choice.choose) {
+                VStack(alignment: .leading) {
+                    Text(choice.label)
+                    if let detail = choice.detail {
+                        Text(detail).font(.caption)
+                    }
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -4356,19 +4811,22 @@ struct PlaybackWaitPresentation: Equatable {
 struct SharedPlayerView: View {
     let plan: SharedPlaybackPlan
     var requiresExplicitPlay = false
+    /// The other server's name, where the page that opens the player has it.
+    var serverName: String? = nil
     @State private var next: SharedPlaybackPlan?
     var body: some View {
         let current = next ?? plan
-        SharedPlayerSessionView(plan: current, requiresExplicitPlay: next == nil && requiresExplicitPlay) { following in next = following }
+        SharedPlayerSessionView(plan: current, requiresExplicitPlay: next == nil && requiresExplicitPlay, serverName: serverName) { following in next = following }
             .id(current.request.requestId ?? current.request.playbackId)
     }
 }
 
 struct SharedPlayerSessionView: View {
     let plan: SharedPlaybackPlan
-    var requiresExplicitPlay = false
+    let requiresExplicitPlay: Bool
+    let serverName: String?
     let playNext: (SharedPlaybackPlan) -> Void
-    @StateObject private var controller = SharedPlayerController()
+    @StateObject private var controller: SharedPlayerController
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @EnvironmentObject private var remotePlayback: RemotePlaybackAdapter
@@ -4386,6 +4844,21 @@ struct SharedPlayerSessionView: View {
     #endif
     @State private var ended = false
     @State private var findingNext = false
+    /// Encore's Try again: a fresh start of the same title at the kept place.
+    @State private var retry: Task<Void, Never>?
+    @State private var retryFailed = false
+    /// Closed, and on its way out.
+    @State private var leaving = false
+    /// A test hands in a controller it has already attached to a playback.
+    @MainActor init(plan: SharedPlaybackPlan, requiresExplicitPlay: Bool = false, serverName: String? = nil,
+         controller: SharedPlayerController? = nil,
+         playNext: @escaping (SharedPlaybackPlan) -> Void) {
+        self.plan = plan
+        self.requiresExplicitPlay = requiresExplicitPlay
+        self.serverName = serverName
+        self.playNext = playNext
+        _controller = StateObject(wrappedValue: controller ?? SharedPlayerController())
+    }
     private var remoteScope: String {
         guard let reference = plan.subject.context.reference else { return "restricted" }
         return "playback:shared:" + [reference.importId, reference.serverId, reference.catalogueEpoch, reference.libraryId, reference.itemId, remoteOwner.uuidString].joined(separator: "|")
@@ -4396,7 +4869,7 @@ struct SharedPlayerSessionView: View {
         if controller.remoteRetryRequiresPreparation {
             guard let reference = plan.subject.context.reference else { return .unavailable }
             do {
-                selected = try await model.prepareSharedPlayback(reference: reference, fileId: plan.subject.context.sourceFileId, current: permit)
+                selected = try await model.prepareSharedPlayback(reference: reference, fileId: plan.subject.context.sourceFileId, continuing: SharedPlaybackContinuation(retrying: plan), current: permit)
             } catch { return .unavailable }
             guard permit(), controller.remoteStartAvailable else { return .unavailable }
         } else { selected = plan }
@@ -4459,7 +4932,76 @@ struct SharedPlayerSessionView: View {
         return true
     }
 
+    private func startOnRequest() {
+        navigation.physicalInput()
+        let identity = navigation.epoch
+        Task { _ = await startOwnedShared(permit: { remotePlayback.owner?.token == remoteOwner && navigation.epoch == identity && navigation.activeScope == remoteScope }) }
+    }
+
+    /// The old session is ended and its place written before the new one is
+    /// asked for. When the other server still does not answer, the same choice
+    /// is offered again.
+    private func tryAgain(at positionMs: Int) {
+        guard retry == nil else { return }
+        if controller.remoteStartAvailable { startOnRequest(); return }
+        guard let reference = plan.subject.context.reference else { return }
+        let from = SharedPlaybackContinuation(after: controller.plan ?? plan, positionMs: positionMs)
+        retry = Task {
+            await controller.stop()
+            let fresh = try? await model.prepareSharedPlayback(reference: reference, fileId: from.fileId, continuing: from)
+            guard !Task.isCancelled else { return }
+            retry = nil
+            if let fresh { playNext(fresh) } else { retryFailed = true }
+        }
+    }
+
+    private func closeEncore() {
+        leaving = true
+        controller.beginStop()
+        dismiss()
+    }
+
+    private var encoreBody: some View {
+        EncoreSharedPlayerScreen(
+            controller: controller, captions: controller.captions, pictureInPicture: sharedPictureInPicture, opened: plan,
+            serverName: serverName, scope: remoteScope, waitsForPlay: requiresExplicitPlay, ended: ended || leaving, findingNext: findingNext,
+            retrying: retry != nil, retryFailed: retryFailed, start: startOnRequest, tryAgain: tryAgain(at:), close: closeEncore)
+    }
+
     var body: some View {
+        Group {
+            if model.layout == .encore { encoreBody } else { sharedBody }
+        }
+        .remoteScope(remoteScope)
+        .background(RemoteOwnedPresentationProbe(navigation: navigation, token: remoteOwner, scope: remoteScope))
+        .sheet(isPresented:$sharedCaptionsPresented) { SharedCaptionReadControls(controller:controller,session:controller.captions) }
+        .onAppear { attachRemoteOwner() }
+        .task {
+            controller.onNaturalEnd = { ended = true }
+            if !requiresExplicitPlay { await controller.start(plan) }
+        }
+        // Owned by this view: closing it cancels the lookup.
+        .task(id: ended) {
+            guard ended, let reference = plan.subject.context.reference else { return }
+            findingNext = true
+            let following = try? await model.prepareSharedNextEpisode(after: reference)
+            findingNext = false
+            guard !Task.isCancelled else { return }
+            if let following { playNext(following) }
+            // As an own title does: nothing follows, so the player goes away.
+            else if model.layout == .encore { dismiss() }
+        }
+        .onDisappear {
+            retry?.cancel()
+            controller.cancelNetworkControl()
+            remotePlayback.detach(remoteOwner); navigation.detachPresentation(remoteOwner)
+            // Its last place is saved by the time stop returns.
+            Task { await controller.stop(); await model.sharedPlaybackStopped(plan.subject.context.reference) }
+        }
+    }
+
+    /// The other layouts' shared player.
+    private var sharedBody: some View {
         ZStack(alignment: .bottom) {
             Color.black.ignoresSafeArea()
             PlayerSurface(player: controller.player, pictureInPicture: sharedPictureInPicture,
@@ -4528,28 +5070,6 @@ struct SharedPlayerSessionView: View {
             sharedChromeVisible = false
         }
         #endif
-        .remoteScope(remoteScope)
-        .background(RemoteOwnedPresentationProbe(navigation: navigation, token: remoteOwner, scope: remoteScope))
-        .sheet(isPresented:$sharedCaptionsPresented) { SharedCaptionReadControls(controller:controller,session:controller.captions) }
-        .onAppear { attachRemoteOwner() }
-        .task {
-            controller.onNaturalEnd = { ended = true }
-            if !requiresExplicitPlay { await controller.start(plan) }
-        }
-        // Owned by this view: closing it cancels the lookup.
-        .task(id: ended) {
-            guard ended, let reference = plan.subject.context.reference else { return }
-            findingNext = true
-            let following = try? await model.prepareSharedNextEpisode(after: reference)
-            findingNext = false
-            guard !Task.isCancelled, let following else { return }
-            playNext(following)
-        }
-        .onDisappear {
-            controller.cancelNetworkControl()
-            remotePlayback.detach(remoteOwner); navigation.detachPresentation(remoteOwner)
-            Task { await controller.stop() }
-        }
     }
 }
 

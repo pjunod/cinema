@@ -64,7 +64,7 @@ unit-core: # Run plurx-core with replicated-store tests and enforce the count fl
 .PHONY: unit-diagnostics
 unit-diagnostics: # Run focused diagnostics schema/archive and web wire tests
 	$(CARGO) test --locked -p plurx-core --features hiqlite-store --lib diagnostics::
-	node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js
+	node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js tests/web/diagnostics-requests.test.js
 
 .PHONY: unit-broker
 unit-broker: test-socket-permission-check # Run focused notification broker security and provider contracts
@@ -126,10 +126,12 @@ effort-rust-check: fmt-check spike-lock-check standalone-graph-check # Compile s
 # The fast lane's Rust gate. One all-target Clippy pass type-checks everything
 # `cargo check --all-targets` does (clippy-driver is rustc plus lints), so the
 # separate check pass the lane used to run first compiled the workspace twice.
+# The workspace pass turns on cluster-integration-tests, which includes cluster:
+# some Linux tests build only with it, and nothing else on a PR compiles them.
 .PHONY: fast-rust-gate
 fast-rust-gate: fmt-check spike-lock-check standalone-graph-check # Run Clippy for standalone, clustered workspace and vendored Hiqlite
 	$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings
-	$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster -- -D warnings
+	$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster-integration-tests -- -D warnings
 	$(MAKE) hiqlite-vendor-clippy
 
 .PHONY: bans-check license-check lint
@@ -147,8 +149,16 @@ lint: ## Clippy for standalone and the clustered workspace, warnings are errors
 # suites. Keep this target separate from `check` and `validate-staged` so adding
 # evidence to either gate cannot silently make the local hook slow again.
 .PHONY: precommit-check
-precommit-check: validation-lint fmt-check lint # Run only pre-commit lint and syntax checks
+precommit-check: validation-lint precommit-rust # Run only pre-commit lint and syntax checks
 	@scripts/js-check
+
+# Cargo's build directory is shared by every worktree on a machine, so a commit
+# that cannot change Clippy's verdict must not queue for it. "Cannot" is the fast
+# CI gate's own key: the staged tree has HEAD's (validation/rust_gate.py). Any
+# other answer, an error included, runs both.
+.PHONY: precommit-rust
+precommit-rust:
+	@python3 -m validation.rust_gate staged || $(MAKE) --no-print-directory fmt-check lint
 
 .PHONY: rust-check
 rust-check: fmt-check lint test # Rust format, lint, and workspace tests
@@ -179,6 +189,13 @@ bind-mount-check: # Privileged Linux: run the opt-in mount-namespace scratch tes
 	@test "$$(id -u)" -eq 0 || { echo >&2 "bind-mount-check requires root and CAP_SYS_ADMIN"; exit 1; }
 	PLURX_RUN_BIND_MOUNT_TEST=1 $(CARGO) test --locked -p plurx-core \
 	  fs_secure::tests:: -- --nocapture
+
+# The restart tests that kill a daemon in a PID and mount namespace of its own.
+# No CI job runs them: its containers refuse namespaces, and here that is a
+# failure, not a skip. BINARY names a prebuilt plurx-core test binary.
+.PHONY: container-restart-check
+container-restart-check: # Linux with namespaces: run the ignored container restart tests
+	CARGO="$(CARGO)" scripts/container-restart-check $(BINARY)
 
 .PHONY: storage-pressure-check
 storage-pressure-check: # Root Linux: prove a real ENOSPC cache/scratch device preserves authority
@@ -276,12 +293,43 @@ hiqlite-baseline: # Measure the manual M0 one-voter cost gate on a quiet host
 .PHONY: cluster-wal-check
 cluster-wal-check: override CARGO := scripts/require-test-count $(CARGO_RAW)
 cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_full_disk_holds_the_entry_until_it_applies \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_failure_every_node_shares_is_answered_and_passed \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_batch_whose_first_statement_fails_is_held \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_node_holding_an_entry_still_stops \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_cancelled_startup_releases_the_entry_it_holds \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_stop_that_cannot_record_the_index_forces_a_rebuild \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_half_applied_batch_stops_the_node_and_forces_a_rebuild \
+	  --lib -- --exact
 	PLURX_EXPECT_TEST_COUNT=3 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  store::state_machine::sqlite::state_machine::apply_diagnostics::tests:: --lib
 	PLURX_EXPECT_TEST_COUNT=2 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  store::state_machine::sqlite::state_machine::writer_plan_contracts:: --lib
+	PLURX_EXPECT_TEST_COUNT=2 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  stages_ --lib
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::frame_io::tests::raw_write_frame_stays_idle_after_transport_recovers_until_an_explicit_flush \
@@ -340,6 +388,19 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	  --lib -- --exact
 	PLURX_EXPECT_TEST_COUNT=14 $(CARGO) test --locked --manifest-path vendor/openraft/Cargo.toml \
 	  --features serde engine::tests::pre_vote_test:: --lib
+	PLURX_EXPECT_TEST_COUNT=6 $(CARGO) test --locked --manifest-path vendor/openraft/Cargo.toml \
+	  --features serde,storage-v2 core::sm:: --lib
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  proposal_gate::tests::a_closed_gate_admits_nothing_behind_a_proposal_that_never_ends \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  held_entry::tests::entries_refused_one_after_another_are_one_hold \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite-wal/Cargo.toml \
+	  reader::tests::a_byte_limit_ends_the_read_and_the_next_one_continues_behind_it \
+	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::frame_io::tests::real_tls_tail_backpressure_completes_for_every_payload_direction \
@@ -427,6 +488,34 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  client::stream::tests::leader_handoff_settles_decoded_response_before_failing_unresolved_requests \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  client::stream::tests::answers_owed_by_the_old_leader_survive_a_leader_handoff \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  client::stream::tests::an_old_leader_that_never_answers_fails_its_requests_at_the_bound \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  client::stream::tests::an_old_leader_that_dies_fails_its_requests_at_once \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  client::stream::tests::stopping_the_manager_settles_and_joins_its_retired_streams \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  client::stream::tests::answers_owed_by_a_refusing_proxy_survive_the_proxy_handoff \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  client::stream::tests::a_refusing_proxy_that_answers_after_its_own_recovery_is_heard \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  client::stream::tests::a_refusing_proxy_that_never_answers_fails_its_requests_at_the_bound \
 	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
@@ -1277,7 +1366,7 @@ cluster-harness-check: # Run replicated growth and topology harness contracts
 .PHONY: cluster-transport-recovery-contracts
 cluster-transport-recovery-contracts: # Run transport recovery schemas, validators, and focused regressions
 	test "$$(uname -s)" = Linux
-	PLURX_EXPECT_TEST_COUNT=85 \
+	PLURX_EXPECT_TEST_COUNT=86 \
 	  PLURX_EXPECT_TEST_NAMES='transport_recovery::tests::writer_exit_after_readiness_fails_the_recovery_promptly,transport_recovery::tests::two_early_acknowledgements_cannot_hide_a_long_recovery_gap,transport_recovery::tests::writer_must_cover_the_end_of_recovery,transport_recovery::tests::whole_recovery_duration_cannot_exceed_the_absolute_deadline,transport_recovery::tests::worst_transfer_duration_covers_the_complete_source_series,transport_recovery::tests::artifact_publication_replaces_stale_bytes_without_exposing_a_partial_result,transport_recovery::tests::owned_async_task_growth_has_no_resource_slack' \
 	  scripts/require-test-count $(CARGO) test --locked \
 	  -p plurx-cluster-check transport_recovery --lib
@@ -1389,11 +1478,13 @@ cluster-transport-recovery-check: cluster-transport-recovery-contracts # Run ful
 	  fi
 
 .PHONY: cluster-daemon-check
-cluster-daemon-check: # Run real-daemon activation and activity contracts
+cluster-daemon-check: # Run real-daemon activation, activity and two-node adaptive contracts
 	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
 	  --test cluster_activation -- --nocapture
 	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
 	  --test cluster_activity -- --nocapture --test-threads=1
+	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
+	  --test adaptive_two_node -- --nocapture --test-threads=1
 
 .PHONY: live-tv-hardware-check
 live-tv-hardware-check: # Accept Live TV against a real HDHomeRun (set DEVICE=<tuner ipv4>, optional TUNERS=n)
@@ -1577,7 +1668,7 @@ cinema-remote-browser-check: # Run Cinema browser contracts with provisioned Pla
 	@export PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}"; \
 		node="$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}"; \
 		if [ "$$(uname -s)" = Linux ]; then set -- xvfb-run -a "$$node"; else set -- "$$node"; fi; \
-		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs
+		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs tests/web/title-logo.browser.cjs
 
 .PHONY: library-rows-browser-check
 library-rows-browser-check: # Test grouped library rows with the provisioned Playwright browser
@@ -1683,7 +1774,7 @@ web-check: web-unit-check ## Test playback policy, embedded JS, and every shippe
 # does apart from the two real-browser scripts.
 web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/playback/frame-drop-recorder.test.js
-	@node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js
+	@node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js tests/web/diagnostics-requests.test.js
 	@node --test tests/web/cinema-remote-browser-support.test.js
 	@node --test tests/web/cinema-remote-client.test.js
 	@node --test tests/web/offload.test.js
@@ -1708,6 +1799,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	# resume point. One failed session used to erase it for good.
 	@node --test tests/web/progress-never-presented.test.js
 	@node --test tests/web/seek-telemetry.test.js
+	# The picture over the seek bar: tile mapping, one load at a time, no part in a seek.
+	@node --test tests/web/scrub-preview.test.js
 	# Continuous quality: protocol refusals, adapter reservations, fMP4 inspection.
 	@node --test tests/web/continuous-quality.test.js tests/web/continuous-adapter.test.js tests/web/continuous-media.test.js
 	@node tests/web/nav-keyboard.test.js
@@ -1718,7 +1811,9 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node tests/web/layout-containment.test.js
 	@node tests/web/calm-library.test.js
 	@node tests/web/page-read-budget.test.js
+	@node --test tests/web/curation-tags.test.js
 	@node --test tests/web/media-preparation.test.js
+	@node --test tests/web/binge-model.test.js tests/web/binge-strip.test.js tests/web/up-next.test.js
 	@node tests/web/theme-family.test.js
 	@node tests/web/meridian.test.js
 	@node tests/web/marquee.test.js
@@ -1729,6 +1824,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/activity-gaps.test.js
 	# Activity → Watching: viewer's node → via → worker, and who asked whom.
 	@node --test tests/web/activity-cluster-path.test.js
+	# Activity → Watching: what is served over a share, once, with its title and viewer.
+	@node tests/web/activity-shares.test.js
 	# Activity → Starts: one row per create, the nodes that did not answer, Index now.
 	@node tests/web/activity-starts.test.js
 	# Every child process is listed with its priority class and a stop (P-02 §3.2).
@@ -1749,6 +1846,9 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/hdr10plus-delivered.test.js
 	# Playback info's page model: applies_to, no placeholder rows, folds, Data availability, sent_stream binding.
 	@node --test tests/web/playback-info-panel.test.js
+	@node --test tests/web/object-audio-badges.test.js
+	# When Playback info says that frames keep dropping: the rule, the sampler and the drawing.
+	@node --test tests/web/frame-drop-finding.test.js
 	@node --test tests/web/hdr-display-peak.test.js
 	# The HDR display claim follows (dynamic-range: high) after boot (Linux Chrome, monitor moves).
 	@node --test tests/web/hdr-display-change.test.js
@@ -1759,6 +1859,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node tests/web/cluster-recovery-session.test.js
 	# An idle-expired sign-in lands on the login page saying why.
 	@node tests/web/session-expiry.test.js
+	@node tests/web/device-sign-in.test.js
+	@node --test tests/web/qr-code.test.js
 	# The Transcoding backend buttons send objects, not pre-serialized strings.
 	@node --test tests/web/transcoder-backend-requests.test.js tests/web/system-settings.test.js
 	@node tests/web/read-after.test.js
@@ -1785,6 +1887,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/grid-poster-derivatives.test.js
 	@node --test tests/web/hls-seek.test.js
 	@node --test tests/web/local-search.test.js
+	@node --test tests/web/title-logo.test.js
 	@node --test tests/web/ui-baseline-capture-clamp.test.js
 	# The split shell is sixty-five plain scripts in one scope: the order they
 	# are served in is a load order. One reads them, one runs them.
@@ -1904,11 +2007,11 @@ docker-startup-budget-check: # Prove the resolved Compose startup budget before 
 	  && period="$$(python3 ../scripts/validate-docker-startup-budget --emit-start-period)" \
 	  && PLURX_HEALTH_START_PERIOD="$$period" python3 ../scripts/validate-docker-startup-budget
 
-# The mutation below is character-for-character what somebody runs by hand in
-# `deploy/`, with only the build arg and the two values a checkout can work out
-# for itself added. That is the point: a convenience target that is not
-# equivalent to the command it replaces is a trap, and this one sprang on the
-# first real deploy.
+# The mutation below is `docker compose build`, then `docker compose up -d`
+# through `scripts/replace-server`. The build comes first and on its own: the
+# script asks the running server whether the cluster can spare it, and that
+# answer is good for two minutes, not for a compile. On 2026-12-25 one build
+# that could not start took down two of three voters because nothing asked.
 #
 # The derived period is computed once and reused for both the proof and the
 # mutation, rather than depending on `docker-startup-budget-check` and letting
@@ -1924,7 +2027,9 @@ docker-startup-budget-check: # Prove the resolved Compose startup budget before 
 # should build and then `shared-image push --expect <sha>` the result for the
 # next host. It prints nothing (plain source build, nothing pushed) when the
 # setting is absent, the checkout is dirty, or an overlay pins its own image
-# (the Pi runtime). Neither step can fail the deploy.
+# (the Pi runtime). `shared-image turn` first makes hosts started together go
+# one after another, so the later ones find that image, and `settle` holds a
+# cluster member's turn until it is healthy. No step can fail the deploy.
 .PHONY: docker-up
 docker-up: ## Build + (re)start Compose after its startup budget passes
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
@@ -1934,16 +2039,19 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
 	  && variant="$$(python3 ../scripts/plurxd-variant --compose)" \
 	  && export PLURXD_VARIANT="$$variant" \
+	  && python3 ../scripts/shared-image turn --pid "$$$$" \
 	  && shared="$$(python3 ../scripts/shared-image pull)" \
 	  && case "$$shared" in "use "*) export PLURX_IMAGE="$${shared#use }" ;; esac \
 	  && PLURX_HEALTH_START_PERIOD="$$period" python3 ../scripts/validate-docker-startup-budget \
 	  && case "$$shared" in \
 	     "use "*) \
-	       PLURX_HEALTH_START_PERIOD="$$period" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" docker compose up -d --no-build --pull never ;; \
+	       PLURX_HEALTH_START_PERIOD="$$period" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" python3 ../scripts/replace-server --no-build --pull never ;; \
 	     *) \
-	       PLURX_MEDIA_RUNTIME_REPOSITORY_DEFAULT="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" PLURX_HEALTH_START_PERIOD="$$period" PLURX_BUILD_REF="$(BUILD_REF)" PLURX_BUILD_SHA="$(BUILD_SHA)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" docker compose up -d --build \
+	       PLURX_MEDIA_RUNTIME_REPOSITORY_DEFAULT="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" PLURX_HEALTH_START_PERIOD="$$period" PLURX_BUILD_REF="$(BUILD_REF)" PLURX_BUILD_SHA="$(BUILD_SHA)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" docker compose build \
+	         && PLURX_HEALTH_START_PERIOD="$$period" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" python3 ../scripts/replace-server --no-build \
 	         && case "$$shared" in "share "*) python3 ../scripts/shared-image push --expect "$${shared#share }" ;; esac ;; \
-	     esac
+	     esac \
+	  && python3 ../scripts/shared-image settle
 	@echo "up: $(VERSION) ($(BUILD_REF))"
 
 # Fleet voters consume the already-qualified registry image. Pulling is safe
@@ -1990,7 +2098,7 @@ docker-image-up: ## Pull + (re)start the prebuilt image after its startup budget
 	     fi \
 	  && period="$$(PLURX_IMAGE="$$image_id" python3 ../scripts/validate-docker-startup-budget --emit-start-period)" \
 	  && PLURX_IMAGE="$$image_id" PLURX_HEALTH_START_PERIOD="$$period" python3 ../scripts/validate-docker-startup-budget \
-	  && PLURX_IMAGE="$$image_id" PLURX_HEALTH_START_PERIOD="$$period" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" docker compose up -d --no-build --pull never
+	  && PLURX_IMAGE="$$image_id" PLURX_HEALTH_START_PERIOD="$$period" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" python3 ../scripts/replace-server --no-build --pull never
 	@echo "image up: $(VERSION)"
 
 .PHONY: release-check
@@ -2320,10 +2428,16 @@ web-shared-artwork-browser-check: # Qualify actual Shared artwork decode and ret
 	@python3 tests/web/shared-artwork.browser.py
 
 .PHONY: web-shared-library-browser-check
-web-shared-library-browser-check: # Check Shared browse and enriched details at desktop and phone widths
+web-shared-library-browser-check: # Check Shared browse, enriched details and player sizes at desktop and phone widths
 	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
-		--test tests/web/shared-libraries.browser.cjs
+		--test tests/web/shared-libraries.browser.cjs tests/web/shared-watch-stage.browser.cjs
+
+.PHONY: web-binge-browser-check
+web-binge-browser-check: # Check binge strip, dialogs and Up next geometry and focus at desktop and phone widths
+	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
+		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
+		--test tests/web/binge.browser.cjs
 
 .PHONY: curator-login-browser-check
 curator-login-browser-check: # Check cold Curator consent and login in the shipped browser shell

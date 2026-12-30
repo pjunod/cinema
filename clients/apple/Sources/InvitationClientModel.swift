@@ -68,8 +68,9 @@ final class InvitationClientModel: ObservableObject {
              return RemoteSecretStorage(identity: key).grants.first { $0.receiverID == receiver }
          }, makeAPI: @escaping (InvitationNotificationIdentity) -> HomeInvitationAPI? = { owner in
              let current = Session.shared.playbackAuthorization
-             guard current.generation == owner.generation, let token = current.token else { return nil }
-             return HomeInvitationAPI(origin: owner.identity.origin, token: token, authorizationGeneration: owner.generation)
+             guard current.generation == owner.generation, let token = current.token,
+                   let origin = Session.canonicalOrigin(current.origin) else { return nil }
+             return HomeInvitationAPI(origin: origin, token: token, authorizationGeneration: owner.generation)
          }, broker: InvitationBrokerClaim = InvitationBrokerClaim(), monotonic: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.store = store ?? InvitationSecureState(); self.bridge = bridge ?? .shared
         self.authorization = authorization; self.permission = permission; self.requestPermission = requestPermission

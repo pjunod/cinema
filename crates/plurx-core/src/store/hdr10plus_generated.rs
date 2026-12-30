@@ -30,6 +30,7 @@ pub(crate) const CANDIDATES: &str =
     "SELECT f.id, f.path, f.size, f.mtime, COALESCE(f.probe_json, '') AS probe_json FROM files f \
      WHERE f.dv_profile IN (7, 8) AND f.dv_bl_compat_id IN (1, 6) \
        AND COALESCE(f.hdr_format, '') <> 'HDR10+' AND f.id > $1 \
+       AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0 \
        AND EXISTS (SELECT 1 FROM hdr10plus_authored_r1 a WHERE a.file_id = f.id \
            AND a.size = f.size AND a.mtime = f.mtime AND a.authored = 0) \
        AND NOT EXISTS (SELECT 1 FROM hdr10plus_generated_r1 g WHERE g.file_id = f.id \

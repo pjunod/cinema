@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Pause
@@ -76,6 +77,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
@@ -223,6 +225,7 @@ internal fun InfoGlyph.icon(): ImageVector = when (this) {
     InfoGlyph.Pause -> Icons.Filled.Pause
     InfoGlyph.Clock -> Icons.Filled.AccessTime
     InfoGlyph.Warning -> Icons.Filled.Warning
+    InfoGlyph.Info -> Icons.Filled.Info
     InfoGlyph.Check -> Icons.Filled.CheckCircle
     InfoGlyph.Swap -> Icons.Filled.SwapHoriz
     InfoGlyph.Download -> Icons.Filled.DownloadForOffline
@@ -237,6 +240,21 @@ private val FocusInkChanged = Color(0xFF17408A)
 
 /** What TalkBack says for a value: "3840 by 2160". */
 internal fun spoken(text: String): String = text.replace("×", " by ").replace(" → ", " to ")
+
+/**
+ * An Overview row as one phrase (amendment §4): "Playback health, 28.4 seconds
+ * buffered, 0 interruptions, warning, frames keep dropping during playback".
+ */
+internal fun topicPhrase(topic: InfoLine.Topic): String = buildList {
+    add(topic.title)
+    topic.status?.let { add(if (it.glyph == InfoGlyph.Warning) "warning, ${it.word.replaceFirstChar(Char::lowercase)}" else it.word) }
+    topic.reading?.let { add(spoken(it).replace(SpokenSeconds, "$1 seconds").replace(" · ", ", ")) }
+    if (topic.previous != null) add("changed from ${spoken(topic.previous)}")
+    else topic.second?.let { add(spoken(it)) }
+    topic.finding?.let { add("warning, ${it.replaceFirstChar(Char::lowercase)}") }
+}.joinToString(", ")
+
+private val SpokenSeconds = Regex("""(\d) s\b""")
 
 // ---------------------------------------------------------------------------
 // The host.
@@ -533,13 +551,7 @@ private fun TopicRow(
 ) {
     val type = infoType(tv)
     var focused by remember { mutableStateOf(false) }
-    val phrase = buildList {
-        add(topic.title)
-        topic.status?.let { add(it.word) }
-        topic.reading?.let { add(spoken(it)) }
-        if (topic.previous != null) add("changed from ${spoken(topic.previous)}")
-        else topic.second?.let { add(spoken(it)) }
-    }.joinToString(", ")
+    val phrase = topicPhrase(topic)
     val ink = if (focused) FocusInk else colors.text
     val inkSecondary = if (focused) FocusInkSecondary else colors.muted
     // Raised here, among its sibling rows, so the next hairline stays under the ring.
@@ -584,6 +596,18 @@ private fun TopicRow(
                 }
                 topic.second?.let {
                     Text(it, style = type.secondary, color = if (focused) FocusInkChanged else colors.info)
+                }
+                // A television always lays the line out, so a row that gains or
+                // loses its finding never moves the rows and pages below it.
+                (topic.finding ?: topic.findingSpace.takeIf { tv })?.let {
+                    val ink = if (focused) FocusInk else colors.warning
+                    Row(
+                        if (topic.finding == null) Modifier.alpha(0f) else Modifier,
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(InfoGlyph.Warning.icon(), null, tint = ink, modifier = Modifier.size(14.dp))
+                        Text(it, style = type.secondary, color = ink)
+                    }
                 }
             }
             if (onOpen != null) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = inkSecondary, modifier = Modifier.size(20.dp))
@@ -646,10 +670,11 @@ private fun HorizontalHairline(color: Color) {
 // Groups and rows.
 
 @Composable
-private fun InfoGroupBlock(group: InfoGroup, tv: Boolean, lines: List<InfoLine> = group.lines, title: String? = group.title, showFoot: Boolean = true) {
+private fun InfoGroupBlock(group: InfoGroup, tv: Boolean, lines: List<InfoLine> = group.lines, title: String? = group.title, showFoot: Boolean = true, lead: InfoLine.Statement? = group.lead) {
     val colors = VideoChrome
     val type = infoType(tv)
     Column(Modifier.fillMaxWidth()) {
+        lead?.let { Box(Modifier.padding(bottom = 8.dp)) { StatementRow(it, tv, colors) } }
         title?.let {
             Text(
                 it.uppercase(), style = type.secondary, fontWeight = FontWeight.SemiBold, color = colors.muted,
@@ -759,7 +784,10 @@ private fun StatementRow(line: InfoLine.Statement, tv: Boolean, colors: ViewerCo
         verticalAlignment = Alignment.CenterVertically,
     ) {
         line.status?.let { Icon(it.glyph.icon(), contentDescription = it.word, tint = it.tone.color(colors), modifier = Modifier.size(16.dp)) }
-        Text(line.text, style = type.body, color = line.status?.tone?.color(colors) ?: colors.text)
+        Column {
+            Text(line.text, style = type.body, color = line.status?.tone?.color(colors) ?: colors.text)
+            line.note?.let { Text(it, style = type.secondary, color = colors.muted) }
+        }
     }
 }
 
@@ -1004,10 +1032,10 @@ private fun TvPagedGroups(
                 .maxOfOrNull { it.measure(loose).height } ?: 0
             // A row's height is its block's height less the block's own frame
             // (a comparison group's column headings), so headings count once.
-            val frameHeight = subcompose("frame-$g") { InfoGroupBlock(group, tv = true, lines = emptyList(), title = null, showFoot = false) }
+            val frameHeight = subcompose("frame-$g") { InfoGroupBlock(group, tv = true, lines = emptyList(), title = null, showFoot = false, lead = null) }
                 .maxOfOrNull { it.measure(loose).height } ?: 0
             val rowHeights = group.lines.mapIndexed { r, line ->
-                (subcompose("row-$g-$r") { InfoGroupBlock(group, tv = true, lines = listOf(line), title = null, showFoot = false) }
+                (subcompose("row-$g-$r") { InfoGroupBlock(group, tv = true, lines = listOf(line), title = null, showFoot = false, lead = null) }
                     .maxOfOrNull { it.measure(loose).height } ?: 0) - frameHeight
             }
             // TvGroupFocus pads 8 dp above and below.
@@ -1311,7 +1339,8 @@ private fun TvGroupFocus(chunk: TvChunk, item: TvItemFocus) {
             )
             .padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
-        InfoGroupBlock(chunk.group, tv = true, lines = chunk.lines, title = chunk.group.title?.let { if (chunk.parts > 1) "$it · ${chunk.part} of ${chunk.parts}" else it })
+        InfoGroupBlock(chunk.group, tv = true, lines = chunk.lines, title = chunk.group.title?.let { if (chunk.parts > 1) "$it · ${chunk.part} of ${chunk.parts}" else it },
+            lead = chunk.group.lead.takeIf { chunk.part == 1 })
     }
 }
 

@@ -18,6 +18,28 @@ extension ViewerTheme {
     }
 }
 
+/// The selected theme, handed down the view tree and into UIKit. A palette
+/// colour is one object that follows the theme, so without a change here a
+/// shape or symbol already drawn has no reason to be drawn again. Nil outside
+/// the app's own tree, where the stored theme is used.
+struct ViewerThemeTrait: UITraitDefinition {
+    static let defaultValue: ViewerTheme? = nil
+    static let affectsColorAppearance = true
+}
+
+private struct ViewerThemeKey: EnvironmentKey, UITraitBridgedEnvironmentKey {
+    static let defaultValue: ViewerTheme? = nil
+    static func read(from traits: UITraitCollection) -> ViewerTheme? { traits[ViewerThemeTrait.self] }
+    static func write(to traits: inout UIMutableTraits, value: ViewerTheme?) { traits[ViewerThemeTrait.self] = value }
+}
+
+extension EnvironmentValues {
+    var viewerTheme: ViewerTheme? {
+        get { self[ViewerThemeKey.self] }
+        set { self[ViewerThemeKey.self] = newValue }
+    }
+}
+
 private struct PaletteValues {
     let bg: UInt32
     let surface: UInt32
@@ -60,6 +82,10 @@ enum Palette {
     static var surface: Color { adaptive(\.surface) }
     static var surfaceHi: Color { adaptive(\.surfaceHi) }
     static var accent: Color { adaptive(\.accent) }
+    /// `accent`, fixed to the theme it was read under, for a container's tint.
+    /// UIKit compares the old tint with the new one; `accent` follows the stored
+    /// theme, so both read the same and the control keeps its old colour.
+    static var tint: Color { adaptive(\.accent, ownTheme: true) }
     static var buttonInk: Color { adaptive(\.buttonInk) }
     static var onBg: Color { adaptive(\.onBg) }
     static var muted: Color { adaptive(\.muted) }
@@ -68,6 +94,25 @@ enum Palette {
     /// every palette except Marquee, whose light accent is too pale to be text.
     static var accentFill: Color { adaptive(\.resolvedAccentFill) }
     static var onAccent: Color { adaptive(\.resolvedOnAccent) }
+
+    // Marquee holds every text pair at 4.5:1 (design contract §2). The shared
+    // screens were drawn before it, with fades and washes that fall below that
+    // on its colours. The helpers below strengthen them under Marquee only;
+    // every other palette gets exactly the value the call site asks for.
+    static var isMarquee: Bool { storedTheme == .marquee }
+    /// The weakest fade Marquee allows on text.
+    static let marqueeTextOpacity = 0.85
+    /// Opacity for text that inherits its ink, such as a button's value.
+    static func textOpacity(_ requested: Double) -> Double {
+        isMarquee ? max(requested, marqueeTextOpacity) : requested
+    }
+    /// Quiet text drawn as faded `onBg`; Marquee has a colour for that role.
+    static func quietText(_ opacity: Double) -> Color { isMarquee ? muted : onBg.opacity(opacity) }
+    /// Opacity for a whole row that is present but cannot be used. The row says
+    /// why in words and with a lock, so Marquee does not fade it.
+    static func rowOpacity(available: Bool, faded: Double) -> Double { available || isMarquee ? 1 : faded }
+    /// Ink on a solid `accent` fill: white, except on Marquee's bright gold.
+    static var accentInk: Color { isMarquee ? buttonInk : .white }
 
     /// Playback stays true black in every theme and appearance. These surfaces
     /// sit over the movie, not the app's room chrome.
@@ -81,6 +126,7 @@ enum Palette {
     private struct ColorKey: Hashable {
         let theme: ViewerTheme
         let role: KeyPath<PaletteValues, UInt32>
+        var ownTheme = false
     }
     private static let colors = OSAllocatedUnfairLock<[ColorKey: Color]>(uncheckedState: [:])
 
@@ -88,12 +134,15 @@ enum Palette {
         ViewerTheme(rawValue: UserDefaults.standard.string(forKey: "plurx.theme") ?? "") ?? .noirr
     }
 
-    private static func adaptive(_ role: KeyPath<PaletteValues, UInt32>) -> Color {
-        let key = ColorKey(theme: storedTheme, role: role)
+    /// An ordinary colour resolves the theme in its surroundings, so a view
+    /// SwiftUI does not evaluate again still follows a new one. `ownTheme` is
+    /// for `tint` alone.
+    private static func adaptive(_ role: KeyPath<PaletteValues, UInt32>, ownTheme: Bool = false) -> Color {
+        let key = ColorKey(theme: storedTheme, role: role, ownTheme: ownTheme)
         return colors.withLockUnchecked { colors in
             if let color = colors[key] { return color }
             let color = Color(uiColor: UIColor { traits in
-                UIColor(rgb: values(theme: storedTheme, dark: traits.userInterfaceStyle != .light)[keyPath: role])
+                UIColor(rgb: values(theme: ownTheme ? key.theme : traits[ViewerThemeTrait.self] ?? storedTheme, dark: traits.userInterfaceStyle != .light)[keyPath: role])
             })
             colors[key] = color
             return color
@@ -199,6 +248,87 @@ enum StatusPalette {
         case (.info, false): return 0x1D5FBF
         }
     }
+}
+
+/// Chrome over video or a darkened picture is white in every appearance, so
+/// under Marquee the palette colours beside it are the dark ones too; its light
+/// accent and muted text are too dark to read there.
+struct MarqueeDarkGround: ViewModifier {
+    var active = true
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.schemeBehindChrome) private var behind
+    func body(content: Content) -> some View {
+        content
+            .environment(\.schemeBehindChrome, behind ?? scheme)
+            .environment(\.colorScheme, active && Palette.isMarquee ? .dark : scheme)
+    }
+}
+
+/// A popover or sheet opened from that chrome has its own system background,
+/// so its contents go back to the appearance the app is in.
+struct OwnGround: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.schemeBehindChrome) private var behind
+    func body(content: Content) -> some View {
+        content.environment(\.colorScheme, behind ?? scheme)
+    }
+}
+
+private struct SchemeBehindChromeKey: EnvironmentKey { static let defaultValue: ColorScheme? = nil }
+
+extension EnvironmentValues {
+    /// The colour scheme in force outside the nearest `marqueeDarkGround()`.
+    var schemeBehindChrome: ColorScheme? {
+        get { self[SchemeBehindChromeKey.self] }
+        set { self[SchemeBehindChromeKey.self] = newValue }
+    }
+}
+
+extension View {
+    func marqueeDarkGround(_ active: Bool = true) -> some View { modifier(MarqueeDarkGround(active: active)) }
+    func ownGround() -> some View { modifier(OwnGround()) }
+}
+
+/// `.borderedProminent`, whose label is always white. Marquee's dark accent is
+/// a bright gold, so there the label takes the palette's own ink. A disabled or
+/// focused button has the system's fill, and keeps the system's ink.
+struct AccentProminentButtonStyle: PrimitiveButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button(role: configuration.role, action: configuration.trigger) {
+            AccentProminentLabel(label: configuration.label)
+        }
+        .buttonStyle(.borderedProminent)
+        // The app already tints with the accent; said here too because an untinted
+        // button on a television draws a grey fill, where this ink is lost.
+        .tint(Palette.tint)
+    }
+}
+
+private struct AccentProminentLabel<Label: View>: View {
+    let label: Label
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
+
+    var body: some View {
+        if Palette.isMarquee && isEnabled && !hasSystemFocusFill {
+            label.foregroundStyle(Palette.buttonInk)
+        } else {
+            label
+        }
+    }
+
+    /// Only a television's focus replaces the accent fill.
+    private var hasSystemFocusFill: Bool {
+        #if os(tvOS)
+        return isFocused
+        #else
+        return false
+        #endif
+    }
+}
+
+extension PrimitiveButtonStyle where Self == AccentProminentButtonStyle {
+    static var accentProminent: AccentProminentButtonStyle { AccentProminentButtonStyle() }
 }
 
 #if os(tvOS)
@@ -444,15 +574,25 @@ struct TVMediaCardButtonStyle: ButtonStyle {
         let configuration: ButtonStyle.Configuration
         @Environment(\.isFocused) private var isFocused
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.encoreLayout) private var encoreLayout
 
-        var body: some View {
+        @ViewBuilder var body: some View {
+            // Encore rings the artwork, as Marquee's Home does, and never the copy.
+            if encoreLayout {
+                configuration.label
+                    .environment(\.marqueeCardFocused, isFocused)
+                    .remoteNativeFocus(isFocused)
+            } else { ringed }
+        }
+
+        private var ringed: some View {
             let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
             // A stroke is centred on its path, so the path sits half a ring
             // width further out than the clearance.
             let ringShape = shape.inset(
                 by: -(TVMediaCardButtonStyle.contentClearance + TVMediaCardButtonStyle.ringWidth / 2)
             )
-            configuration.label
+            return configuration.label
                 .background(Palette.bg.opacity(isFocused ? 0.96 : 0), in: shape)
                 .overlay {
                     ringShape
@@ -507,7 +647,7 @@ struct IOSFullWidthActionButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(prominent ? Color.white : Palette.onBg.opacity(0.7))
+            .foregroundStyle(prominent ? Palette.accentInk : Palette.onBg.opacity(0.7))
             .frame(maxWidth: .infinity, minHeight: 24)
             .padding(.vertical, 12)
             .background(

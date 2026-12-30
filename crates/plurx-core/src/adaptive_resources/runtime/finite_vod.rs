@@ -56,6 +56,12 @@ impl FiniteVodError {
             _ => None,
         }
     }
+    /// The custody journal's definite refusal of this reservation for another
+    /// unsettled producer. Nothing native was entered and cleanup returns the
+    /// charge, so a later request can outlive it like a ledger refusal.
+    pub fn journal_refusal(&self) -> Option<crate::adaptive_resources::AdmissionRefusal> {
+        self.0.journal_refusal()
+    }
     /// Exact preparation provenance only. This is not a refund, native Close,
     /// or permission to replay the request. Generic Admission and Draining
     /// remain uncertain because they may arise after a reservation exists.
@@ -2294,7 +2300,10 @@ impl NodeResourceRuntime {
             }
             #[cfg(target_os = "linux")]
             {
-                if request.native_plan.is_none() {
+                let contained = request.native_plan.is_some();
+                #[cfg(all(test, feature = "fixtures"))]
+                let contained = contained || UNCONTAINED_INDEXED.try_with(|()| ()).is_ok();
+                if !contained {
                     return Err(invalid());
                 }
                 self.require_no_recovered_output_conflict(&request.rendition_id)
@@ -2863,6 +2872,13 @@ impl NodeResourceRuntime {
             application,
         ))
     }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "fixtures"))]
+tokio::task_local! {
+    /// Admits an indexed copy without a cgroup of its own, which the hosts of
+    /// the ordinary lane cannot give it. Everything else is the real copy.
+    static UNCONTAINED_INDEXED: ();
 }
 
 #[cfg(all(test, target_os = "linux"))]

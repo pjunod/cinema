@@ -247,7 +247,7 @@ function busyCluster({unanswered=false,arrive={}}={}){
       nodes:Object.fromEntries(Object.values(ID).map(id=>[id,{running:running.filter(j=>j.owner_node_id===id).length,queued_pinned:0}])),
       blocked:all.filter(j=>j.blocked).map(j=>({...j,reason:"birch can’t read /mnt/media/movies-4k. atlas or cedar can still run it when a slot frees up."})),
       finished:[
-        {group:"library",kind:"library_scan",count:1,succeeded:1,failed:0,last_ms:now-14*MIN,node_id:ID.atlas,nodes:1,title:"Movies scan",took_ms:4*MIN},
+        {group:"library",kind:"library_scan",count:1,succeeded:1,failed:0,last_ms:now-14*MIN,node_id:ID.atlas,nodes:1,title:"Movies scan",took_ms:4*MIN,scan:{jobs:1,added:3,updated:1,unchanged:2114,removed:0}},
         {group:"analysis",kind:"fragment_index_build",count:118+tick*2,succeeded:118+tick*2,failed:0,last_ms:now-20000,node_id:null,nodes:3},
       ],
       oldest_queued_ms:{all:now-31*MIN,analysis:now-29*MIN,dv:now-31*MIN},
@@ -366,7 +366,7 @@ function standaloneIdle(){
     return {observed_at_ms:now,fixture_tick:server.tick,...allState(server),running_total:0,
       groups:[g("library",{last_finished_ms:now-14*MIN}),g("analysis",{last_finished_ms:now-9*MIN}),g("dv"),g("prep"),g("subtitles"),g("housekeeping",{last_finished_ms:now-3*60*MIN})],
       churn:{window_ms:300000,retries:0,yields:0,lost_leases:0},causes:[],running:[],blocked:[],
-      finished:[{group:"library",kind:"library_scan",count:1,succeeded:1,failed:0,last_ms:now-14*MIN,node_id:null,nodes:1,title:"Movies scan",took_ms:4*MIN},
+      finished:[{group:"library",kind:"library_scan",count:1,succeeded:1,failed:0,last_ms:now-14*MIN,node_id:null,nodes:1,title:"Movies scan",took_ms:4*MIN,scan:{jobs:1,added:3,updated:1,unchanged:2114,removed:0}},
         {group:"analysis",kind:"fragment_index_build",count:3,succeeded:3,failed:0,last_ms:now-9*MIN,node_id:null,nodes:1}],
       oldest_queued_ms:{},overdue_manual:0,next_check_ms:now+38*MIN};
   }
@@ -416,6 +416,7 @@ function route(server,url,method,body,h){
   if(p==="/me")return ok(admin());
   if(p==="/libraries")return ok([{id:1,name:"Movies",kind:"movies",scan_interval_mins:60,last_scan_at:Math.floor(Date.now()/1000)-22*60},{id:2,name:"TV Shows",kind:"shows",scan_interval_mins:0,last_scan_at:null}]);
   if(p==="/dvr/reminders/due")return ok([]);
+  if(p==="/auth/device-sign-ins/nearby")return ok({requests:[],poll_after:null});
   if(p==="/features")return ok({});
   if(p==="/activity")return ok([]);
   if(p==="/activity/detail")return ok(h.detail());

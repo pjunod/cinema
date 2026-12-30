@@ -100,14 +100,16 @@ internal fun MarqueeDetailHeader(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (detail.ancestors.isNotEmpty()) AncestorBreadcrumb(detail.ancestors, onOpenItem)
-                Text(
-                    item.title,
-                    color = OnBg,
-                    style = if (television) MaterialTheme.typography.headlineMedium.copy(fontSize = MaterialTheme.typography.headlineMedium.fontSize * 1.4f) else MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                DetailTitle(item, titleLogoSize(formFactor)) {
+                    Text(
+                        item.title,
+                        color = OnBg,
+                        style = if (television) MaterialTheme.typography.headlineMedium.copy(fontSize = MaterialTheme.typography.headlineMedium.fontSize * 1.4f) else MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(metaLine(item, best?.duration_ms ?: durationMs), color = Muted, style = MaterialTheme.typography.bodyMedium)
                 best?.let { file ->
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {

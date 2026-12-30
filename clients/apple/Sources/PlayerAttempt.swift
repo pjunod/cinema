@@ -159,9 +159,17 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case stallRecovery = "stall_recovery"
     /// `handleItemFailure`: the failure ladder after its control ask.
     case itemFailureLadder = "item_failure_ladder"
+    /// `handleItemFailure`: the rest of the ladder after no other node took
+    /// the item, which may have awaited a node's identity.
+    case itemFailureAfterNodeRetry = "item_failure_after_node_retry"
+    /// `retryMediaOnNextNode`: attaching the next node after asking which
+    /// cluster it belongs to. `stop()` and every open move the open attempt.
+    /// A Pause, seek or track change does not end the retry: it reads the
+    /// transport intent and position afterwards, and a pending seek is issued
+    /// on the replacement.
+    case mediaNodeRetryVerified = "media_node_retry_verified"
     case startupSurfaceFrame = "startup_surface_frame"
     case displaySwitchObservation = "display_switch_observation"
-    case displaySwitchRetry = "display_switch_retry"
     case displaySwitchFallback = "display_switch_fallback"
     case blackFrameDecoderAcknowledgement = "black_frame_decoder_acknowledgement"
     case itemDecoderAcknowledgement = "item_decoder_acknowledgement"
@@ -191,12 +199,17 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case recoveryEvidenceAfterStagedPoll = "recovery_evidence_after_staged_poll"
     /// A mounted display may arrive while the initial decision is waiting.
     case autoInitialLayout = "auto_initial_layout"
+    /// Only the newest initial decision may mark the title's first open settled.
+    case firstOpenSettled = "first_open_settled"
     /// A catalog refresh belongs to this title and viewer's recipe choice.
     case autoCatalogRefresh = "auto_catalog_refresh"
     /// Missing-cost refresh retains the same title and viewer-recipe scopes.
     case autoMissingCostCatalogRefresh = "auto_missing_cost_catalog_refresh"
     /// An asynchronous Auto offer cannot alter a newer title or viewer intent.
     case autoQualityOffer = "auto_quality_offer"
+    /// The reopen that replaces a refused step-down belongs to the same title
+    /// and viewer action the step-down was asked for.
+    case autoStepDownReopen = "auto_step_down_reopen"
     /// `commitPreparedSuccessor`: failed exposure may restore only the
     /// incumbent belonging to this title and attachment. Preserve newer
     /// transport intent; the caller separately fences the recipe.
@@ -224,12 +237,6 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case progressiveCaptionAfterControl = "progressive_caption_after_control"
     /// Caption generation after awaited subtitle removal.
     case progressiveCaptionAfterSubtitleRemoval = "progressive_caption_after_subtitle_removal"
-    /// Only the current cached-caption selection may clear its owned task.
-    case progressiveAssetCleanup = "progressive_asset_cleanup"
-    /// Cached-caption selection after the control report.
-    case progressiveAssetAfterControl = "progressive_asset_after_control"
-    /// Cached-caption reading after awaited subtitle removal.
-    case progressiveAssetAfterSubtitleRemoval = "progressive_asset_after_subtitle_removal"
     /// A refreshed translated-caption index belongs to the requesting viewer action.
     case translatedCaptionDecision = "translated_caption_decision"
     /// A refresh failure may be shown only to the requesting viewer action.
@@ -239,6 +246,8 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case directAudioDecision = "direct_audio_decision"
     case directAudioRefusal = "direct_audio_refusal"
     case directAudioCreate = "direct_audio_create"
+    /// The decision asked for because the display gained HDR.
+    case displayHDRDecision = "display_hdr_decision"
 
     /// The epochs this fence depends on — exactly the fields its old
     /// conjunction compared.
@@ -250,9 +259,10 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .blackFrameDecodeFailure: return [.lifecycle, .viewerAction]
         case .stallRecovery: return [.open, .viewerAction]
         case .itemFailureLadder: return [.open, .viewerAction]
+        case .itemFailureAfterNodeRetry: return [.open, .viewerAction]
+        case .mediaNodeRetryVerified: return [.open]
         case .startupSurfaceFrame: return [.open, .viewerAction]
         case .displaySwitchObservation: return [.open, .viewerAction]
-        case .displaySwitchRetry: return [.open, .viewerAction]
         case .displaySwitchFallback: return [.open, .viewerAction]
         case .blackFrameDecoderAcknowledgement: return [.lifecycle, .viewerAction]
         case .itemDecoderAcknowledgement: return [.open, .viewerAction]
@@ -269,9 +279,11 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .recoveryEvidencePoll: return [.open]
         case .recoveryEvidenceAfterStagedPoll: return [.open]
         case .autoInitialLayout: return [.initialDecision]
+        case .firstOpenSettled: return [.initialDecision]
         case .autoCatalogRefresh: return [.lifecycle, .viewerAction]
         case .autoMissingCostCatalogRefresh: return [.lifecycle, .viewerAction]
         case .autoQualityOffer: return [.lifecycle, .viewerAction]
+        case .autoStepDownReopen: return [.lifecycle, .viewerAction]
         case .preparedPipelineRollback: return [.lifecycle, .open, .seek]
         case .preparedCommit: return [.viewerAction]
         case .retainedQualityRestart: return [.viewerAction]
@@ -282,14 +294,12 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .progressiveCaptionCleanup: return [.viewerAction]
         case .progressiveCaptionAfterControl: return [.viewerAction]
         case .progressiveCaptionAfterSubtitleRemoval: return [.viewerAction]
-        case .progressiveAssetCleanup: return [.viewerAction]
-        case .progressiveAssetAfterControl: return [.viewerAction]
-        case .progressiveAssetAfterSubtitleRemoval: return [.viewerAction]
         case .translatedCaptionDecision: return [.viewerAction]
         case .translatedCaptionFailure: return [.viewerAction]
         case .directAudioDecision: return [.open, .viewerAction]
         case .directAudioRefusal: return [.viewerAction]
         case .directAudioCreate: return [.viewerAction]
+        case .displayHDRDecision: return [.open]
         }
     }
 

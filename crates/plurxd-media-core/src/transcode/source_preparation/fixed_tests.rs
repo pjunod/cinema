@@ -12,8 +12,8 @@ pub(in crate::transcode) async fn source_fixed_planning_fixture(
     assignment: &SourceDispatchAssignment,
 ) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    runtime
-        .refresh_admission_capacity(deadline)
+    let (_, sample) = runtime
+        .refresh_admission_capacity_held(deadline)
         .await
         .expect("actual Linux admission observation");
     let snapshot = Arc::new(
@@ -42,6 +42,7 @@ pub(in crate::transcode) async fn source_fixed_planning_fixture(
     let operation =
         start_source_fixed_probe(&runtime, request, snapshot, assignment.clone(), deadline)
             .expect("synchronously register the original Source P/M");
+    drop(sample);
     let before = runtime
         .accounting()
         .expect("original admission accounting")
@@ -60,10 +61,13 @@ pub(in crate::transcode) async fn source_fixed_planning_fixture(
             .metadata_owners,
         1
     );
-    tokio::time::timeout_at(deadline.into(), operation.prepare_fixed_inputs(deadline))
-        .await
-        .expect("FAILURE watchdog: original source acquisition hung")
-        .expect("open actual original Source inputs under P");
+    tokio::time::timeout_at(
+        deadline.into(),
+        operation.prepare_fixed_inputs(assignment, deadline),
+    )
+    .await
+    .expect("FAILURE watchdog: original source acquisition hung")
+    .expect("open actual original Source inputs under P");
 
     // Deterministic cancellation of a borrowed daemon waiter after actual
     // source acquisition, before entering the original native collector. The
@@ -73,7 +77,7 @@ pub(in crate::transcode) async fn source_fixed_planning_fixture(
     };
     let original = state.work.lock().await;
     let owner_address = std::ptr::from_ref(&original.owner) as usize;
-    let mut waiting = Box::pin(operation.fixed_report(deadline));
+    let mut waiting = Box::pin(operation.fixed_report(assignment, deadline));
     std::future::poll_fn(|cx| {
         assert!(
             waiting.as_mut().poll(cx).is_pending(),
@@ -97,13 +101,16 @@ pub(in crate::transcode) async fn source_fixed_planning_fixture(
     );
     drop(original);
 
-    let report = tokio::time::timeout_at(deadline.into(), operation.fixed_report(deadline))
-        .await
-        .expect("FAILURE watchdog: same native collector hung")
-        .expect("run and join actual original FFprobe/FFmpeg tasks");
+    let report = tokio::time::timeout_at(
+        deadline.into(),
+        operation.fixed_report(assignment, deadline),
+    )
+    .await
+    .expect("FAILURE watchdog: same native collector hung")
+    .expect("run and join actual original FFprobe/FFmpeg tasks");
     assert!(report.document().contains("streams"));
     let replay = operation
-        .fixed_report(deadline)
+        .fixed_report(assignment, deadline)
         .await
         .expect("cached same-M replay");
     assert!(
@@ -232,8 +239,8 @@ pub(in crate::transcode) async fn source_native_cancelled_collector_cleanup_fixt
     assignment: &SourceDispatchAssignment,
 ) {
     let deadline = Instant::now() + Duration::from_secs(90);
-    runtime
-        .refresh_admission_capacity(deadline)
+    let (_, sample) = runtime
+        .refresh_admission_capacity_held(deadline)
         .await
         .expect("actual admission observation");
     let snapshot = Arc::new(
@@ -264,8 +271,9 @@ pub(in crate::transcode) async fn source_native_cancelled_collector_cleanup_fixt
     let operation =
         start_source_fixed_probe(&runtime, request, snapshot, assignment.clone(), deadline)
             .expect("original P registered");
+    drop(sample);
     operation
-        .prepare_fixed_inputs(deadline)
+        .prepare_fixed_inputs(assignment, deadline)
         .await
         .expect("actual original source opened");
     let SourceProbeState::Fixed(state) = &operation.state else {
@@ -281,7 +289,7 @@ pub(in crate::transcode) async fn source_native_cancelled_collector_cleanup_fixt
         .fixture_native_gate(false)
         .await
         .expect("gate only this original engine task");
-    let mut collecting = Box::pin(operation.fixed_report(deadline));
+    let mut collecting = Box::pin(operation.fixed_report(assignment, deadline));
     let started = tokio::time::timeout_at(deadline.into(), async {
         tokio::select! {
             started = gate.started() => started,
@@ -359,10 +367,11 @@ async fn original_source_request(
 ) -> (
     Arc<plurx_core::store::PlaybackPlanningSnapshot>,
     plurx_core::adaptive_resources::runtime::planning_probe::FixedPlanningProbeRequest,
+    plurx_core::adaptive_resources::HeldCapacitySample,
 ) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    runtime
-        .refresh_admission_capacity(deadline)
+    let (_, sample) = runtime
+        .refresh_admission_capacity_held(deadline)
         .await
         .expect("actual capacity observation");
     let snapshot = Arc::new(
@@ -388,7 +397,7 @@ async fn original_source_request(
         bytes,
     )
     .expect("actual original P request");
-    (snapshot, request)
+    (snapshot, request, sample)
 }
 
 /// Expiry and an actually aged original membership observation refuse before
@@ -414,7 +423,9 @@ pub(in crate::transcode) async fn source_before_reservation_refusal_fixture(
     assignment
         .validate_observation_freshness(fresh_now_ms)
         .expect("original assignment observation starts genuinely fresh");
-    let (snapshot, request) = original_source_request(&runtime, manager, prepared).await;
+    SourceProbeOperation::check_current_planning(assignment, assignment)
+        .expect("a fresh proof of the same dispatch may plan");
+    let (snapshot, request, sample) = original_source_request(&runtime, manager, prepared).await;
     let before = runtime.accounting().expect("baseline").used;
     let failure = start_source_fixed_probe(
         &runtime,
@@ -425,6 +436,7 @@ pub(in crate::transcode) async fn source_before_reservation_refusal_fixture(
     )
     .err()
     .expect("actual expired constructor");
+    drop(sample);
     assert!(
         failure.into_parts().1.is_none(),
         "exact pre-P tag returns no held operation"
@@ -444,6 +456,11 @@ pub(in crate::transcode) async fn source_before_reservation_refusal_fixture(
     assert!(
         assignment.validate_observation_freshness(now_ms).is_err(),
         "original observation must actually be stale"
+    );
+    assert_eq!(
+        SourceProbeOperation::check_current_planning(assignment, assignment),
+        Err("Source original planning observation expired".into()),
+        "a proof as old as the operation cannot stand in for a current one"
     );
     let file = prepared.file();
     let media_file_id = assignment.binding().file_id().as_str().to_owned();
@@ -504,7 +521,8 @@ pub(in crate::transcode) async fn source_application_lease_refusal_cleanup_fixtu
     assignment: &SourceDispatchAssignment,
 ) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    let (snapshot, mut request) = original_source_request(&runtime, manager, prepared).await;
+    let (snapshot, mut request, sample) =
+        original_source_request(&runtime, manager, prepared).await;
     let recipe_binding = request.recipe_source_binding.clone();
     request.application_metadata_bytes = request
         .application_metadata_bytes
@@ -519,6 +537,7 @@ pub(in crate::transcode) async fn source_application_lease_refusal_cleanup_fixtu
     let owner = runtime
         .prepare_fixed_planning_probe(request, deadline)
         .expect("ONE original P/M");
+    drop(sample);
     let charged = runtime.accounting().expect("original P/M charge").used;
     let application = owner
         .take_application_lease(requested)

@@ -1,4 +1,4 @@
-//! Held-source, cancellable CPU execution for the reviewed translation profile.
+//! Held-source, cancellable execution for the reviewed translation profile.
 //!
 //! This module does not claim jobs, schedule demands, publish coverage, or make
 //! a model ready. The manager owns those transactions and passes one admitted,
@@ -6,6 +6,8 @@
 //! the caller's admission can retire.
 
 use super::artifacts;
+use crate::subtitle_models::artifacts::{RecognizerDevice, RECOGNIZER_CAPTION_BYTES};
+use crate::subtitle_models::recognizer_child;
 use crate::{
     background_jobs::JobFence,
     fragment_admission::FragmentAdmission,
@@ -17,15 +19,13 @@ use plurx_core::{
     error::StoreError,
     fs_secure::FileIdentity,
     store::subtitle_translation::{
-        RangeRecipe, SegmentDraft, SourceProofKind, SourceRevision, SpeechTask,
+        RangeRecipe, SegmentDraft, SourceProofKind, SourceRevision, SpeechTask, TranslationCue,
     },
 };
 #[cfg(unix)]
 use plurx_core::{
     fs_secure::local_file_identity,
-    store::subtitle_translation::{
-        cue_id, ExecutionProvenance, TranslationCue, MAX_TRANSLATION_CUES,
-    },
+    store::subtitle_translation::{cue_id, ExecutionProvenance, MAX_TRANSLATION_CUES},
 };
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
@@ -46,7 +46,7 @@ pub struct Execution<'a> {
     pub(super) translation: &'a super::Runtime,
     /// This node and boot: the attester of every source the attempt holds.
     pub(super) boot: super::WorkerBoot<'a>,
-    pub(super) worker: &'a dyn crate::fragment_admission::FragmentWorker,
+    pub(super) worker: &'a dyn crate::fragment_admission::SubtitleCapacity,
     #[cfg(unix)]
     pub(super) model_root: &'a Path,
     #[cfg(unix)]
@@ -57,12 +57,9 @@ pub struct Execution<'a> {
 const RATE: i64 = 16_000;
 #[cfg(unix)]
 const MAX_PCM_BYTES: u64 = 4 * 1024 * 1024;
-// Retain both source and resampled clock records for a 40 s window plus
-// 2 s preroll. DTS at 48 kHz emits a frame every 512 samples and already
-// exceeds 1 MiB. Budget up to 96 kHz at that cadence: 42 s × 188 frames/s
-// × 2 filters × about 256 bytes per record fits in 4 MiB.
+/// The decoder writes nothing to stdout; its log is read line by line.
 #[cfg(unix)]
-const MAX_DECODE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DECODE_STDOUT_BYTES: usize = 64 * 1024;
 
 /// The whole private attempt stays reserved until TempDir has removed it.
 /// Catalog coverage is durable; only these disposable execution files evict.
@@ -175,8 +172,7 @@ fn log_integer(line: &str, key: &str) -> Option<i64> {
 
 /// FFmpeg logs frame records and side-data continuations under the same
 /// ashowinfo instance. Only records beginning with `n:` carry clock evidence.
-/// Select them before the byte cap so metadata cannot displace the window's
-/// final timestamps. Malformed frame records remain selected and fail parsing.
+/// Malformed frame records remain selected and fail parsing.
 #[cfg(unix)]
 fn clock_frame_record(line: &[u8]) -> bool {
     let instance = [
@@ -192,106 +188,134 @@ fn clock_frame_record(line: &[u8]) -> bool {
             .is_some_and(|end| line[end + 2..].starts_with(b"n:"))
 }
 
+/// The clock of one decoded window, read from the decoder's log one line at a
+/// time. A codec with short frames logs far more than is worth keeping
+/// (TrueHD's 40-sample frames make 1,200 records per second of audio at each
+/// filter), and the clock only needs the running totals.
 #[cfg(unix)]
-#[cfg(test)]
-fn observe_clock(log: &[u8], begin: i64, end: i64) -> Result<ClockObservation, StoreError> {
-    observe_source_clock(log, begin, end, 0, 1)
-}
-#[cfg(unix)]
-fn observe_source_clock(
-    log: &[u8],
+struct ClockObserver {
     begin: i64,
     end: i64,
-    audio_start: i64,
     input_tolerance_samples: i64,
-) -> Result<ClockObservation, StoreError> {
-    let log = std::str::from_utf8(log).map_err(|_| failure("decode_failed"))?;
-    let mut raw_first = None;
-    let mut raw_previous: Option<(i64, i64, i64)> = None;
-    let mut raw_samples = 0_i128;
-    let mut anchor = None;
-    let mut next = None;
-    let mut samples = 0_i64;
-    for line in log
-        .lines()
-        .filter(|line| clock_frame_record(line.as_bytes()))
-    {
+    raw_first: Option<i64>,
+    raw_previous: Option<(i64, i64, i64)>,
+    raw_samples: i128,
+    anchor: Option<i64>,
+    next: Option<i64>,
+    samples: i64,
+    /// The first line that refused the window; later lines change nothing.
+    refused: Option<&'static str>,
+}
+
+#[cfg(unix)]
+impl ClockObserver {
+    fn new(begin: i64, end: i64, input_tolerance_samples: i64) -> Self {
+        Self {
+            begin,
+            end,
+            input_tolerance_samples,
+            raw_first: None,
+            raw_previous: None,
+            raw_samples: 0,
+            anchor: None,
+            next: None,
+            samples: 0,
+            refused: None,
+        }
+    }
+
+    fn line(&mut self, line: &[u8]) {
+        if self.refused.is_none() && clock_frame_record(line) {
+            self.refused = self.record(line).err();
+        }
+    }
+
+    fn record(&mut self, line: &[u8]) -> Result<(), &'static str> {
+        const UNSUPPORTED: &str = "source_clock_unsupported";
+        let line = std::str::from_utf8(line).map_err(|_| "decode_failed")?;
         // asettb is explicitly1/16000 before either observed filter. Raw
         // source rate may differ; its pts already uses this declared timebase.
         if line.contains("Parsed_ashowinfo_1 ") {
-            let pts =
-                log_integer(line, " pts:").ok_or_else(|| failure("source_clock_unsupported"))?;
+            let pts = log_integer(line, " pts:").ok_or(UNSUPPORTED)?;
             let count = log_integer(line, " nb_samples:")
                 .filter(|n| (1..=1_000_000).contains(n))
-                .ok_or_else(|| failure("source_clock_unsupported"))?;
+                .ok_or(UNSUPPORTED)?;
             let rate = log_integer(line, " rate:")
                 .filter(|n| (8_000..=384_000).contains(n))
-                .ok_or_else(|| failure("source_clock_unsupported"))?;
+                .ok_or(UNSUPPORTED)?;
             if !(-14_400_000 * 16..=14_400_000 * 16).contains(&pts) {
-                return Err(failure("source_clock_unsupported"));
+                return Err(UNSUPPORTED);
             }
-            let first = *raw_first.get_or_insert(pts);
-            if let Some((previous, previous_count, previous_rate)) = raw_previous {
+            let first = *self.raw_first.get_or_insert(pts);
+            if let Some((previous, previous_count, previous_rate)) = self.raw_previous {
                 let rate_scale = i128::from(rate);
-                let tolerance = i128::from(input_tolerance_samples) * rate_scale;
+                let tolerance = i128::from(self.input_tolerance_samples) * rate_scale;
                 let step = i128::from(pts - previous) * rate_scale;
                 let expected_step = i128::from(previous_count) * i128::from(RATE);
                 let elapsed = i128::from(pts - first) * rate_scale;
-                let expected_elapsed = raw_samples * i128::from(RATE);
+                let expected_elapsed = self.raw_samples * i128::from(RATE);
                 // A coarse container clock can alternate between neighboring
                 // ticks. Bound both the jump and its cumulative error so a run
                 // of individually small gaps cannot drift away from the audio.
                 if rate != previous_rate
                     || step < 0
                     || (step - expected_step).abs() > tolerance
-                    || (input_tolerance_samples > 1
+                    || (self.input_tolerance_samples > 1
                         && (elapsed - expected_elapsed).abs() > tolerance)
                 {
-                    return Err(failure("source_clock_unsupported"));
+                    return Err(UNSUPPORTED);
                 }
             }
-            raw_samples += i128::from(count);
-            raw_previous = Some((pts, count, rate));
+            self.raw_samples += i128::from(count);
+            self.raw_previous = Some((pts, count, rate));
         }
         if !line.contains("Parsed_ashowinfo_4 ") {
-            continue;
+            return Ok(());
         }
-        let pts = log_integer(line, " pts:").ok_or_else(|| failure("source_clock_unsupported"))?;
+        let pts = log_integer(line, " pts:").ok_or(UNSUPPORTED)?;
         let count = log_integer(line, " nb_samples:")
             .filter(|n| *n > 0)
-            .ok_or_else(|| failure("source_clock_unsupported"))?;
+            .ok_or(UNSUPPORTED)?;
         if log_integer(line, " rate:") != Some(RATE)
-            || pts < begin
-            || pts >= end
-            || next.is_some_and(|expected| pts != expected)
+            || pts < self.begin
+            || pts >= self.end
+            || self.next.is_some_and(|expected| pts != expected)
+        {
+            return Err(UNSUPPORTED);
+        }
+        self.anchor.get_or_insert(pts);
+        self.samples = self.samples.checked_add(count).ok_or("decode_failed")?;
+        self.next = Some(pts.checked_add(count).ok_or("decode_failed")?);
+        Ok(())
+    }
+
+    fn finish(&self, audio_start: i64) -> Result<ClockObservation, StoreError> {
+        if let Some(reason) = self.refused {
+            return Err(failure(reason));
+        }
+        let (begin, end) = (self.begin, self.end);
+        let raw_first = self
+            .raw_first
+            .ok_or_else(|| failure("source_clock_unsupported"))?;
+        let anchor = self.anchor.ok_or_else(|| failure("decode_failed"))?;
+        // Never manufacture missing speech by padding an input seek that started
+        // after the requested window. Only the selected stream's verified leading
+        // delay can justify padding; its rational source anchor stays authoritative.
+        // Padding is legitimate only before the selected stream's measured start.
+        // A later input seek overshoot is still refused, as are gaps/overlaps above.
+        let delayed_start = begin < audio_start && (raw_first - audio_start).abs() <= 1;
+        if (raw_first > begin && !delayed_start)
+            || anchor != begin
+            || self.next.is_none_or(|n| n > end)
         {
             return Err(failure("source_clock_unsupported"));
         }
-        anchor.get_or_insert(pts);
-        samples = samples
-            .checked_add(count)
-            .ok_or_else(|| failure("decode_failed"))?;
-        next = Some(
-            pts.checked_add(count)
-                .ok_or_else(|| failure("decode_failed"))?,
-        );
+        Ok(ClockObservation {
+            raw_first_sample: raw_first,
+            anchor_sample: anchor,
+            samples: self.samples,
+        })
     }
-    let raw_first = raw_first.ok_or_else(|| failure("source_clock_unsupported"))?;
-    let anchor = anchor.ok_or_else(|| failure("decode_failed"))?;
-    // Never manufacture missing speech by padding an input seek that started
-    // after the requested window. Only the selected stream's verified leading
-    // delay can justify padding; its rational source anchor stays authoritative.
-    // Padding is legitimate only before the selected stream's measured start.
-    // A later input seek overshoot is still refused, as are gaps/overlaps above.
-    let delayed_start = begin < audio_start && (raw_first - audio_start).abs() <= 1;
-    if (raw_first > begin && !delayed_start) || anchor != begin || next.is_none_or(|n| n > end) {
-        return Err(failure("source_clock_unsupported"));
-    }
-    Ok(ClockObservation {
-        raw_first_sample: raw_first,
-        anchor_sample: anchor,
-        samples,
-    })
 }
 
 #[cfg(unix)]
@@ -414,6 +438,12 @@ async fn phase(
     }
 }
 
+/// What every child [`child_output_on`] launches is, and so what a sealed GPU
+/// child registers before its confinement.
+#[cfg(unix)]
+const CHILD_WORK: plurx_core::process::ChildWork =
+    plurx_core::process::ChildWork::background("progressive subtitle translation");
+
 #[cfg(unix)]
 async fn child_output(
     command: &mut tokio::process::Command,
@@ -421,11 +451,27 @@ async fn child_output(
     limit: usize,
     inference: bool,
 ) -> Result<plurx_core::process::bounded::Output, StoreError> {
-    let output = plurx_core::process::bounded::output_command_clean_env(
+    child_output_on(command, RecognizerDevice::Cpu, None, wall, limit, inference).await
+}
+
+/// [`child_output`] for a recognizer run, adding what its device needs to the
+/// otherwise empty environment.
+#[cfg(unix)]
+async fn child_output_on(
+    command: &mut tokio::process::Command,
+    device: RecognizerDevice,
+    shader_cache: Option<&Path>,
+    wall: Duration,
+    limit: usize,
+    inference: bool,
+) -> Result<plurx_core::process::bounded::Output, StoreError> {
+    let spawned = std::time::Instant::now();
+    let output = plurx_core::process::bounded::output_command_bundle_env(
         command,
         wall,
         limit,
-        plurx_core::process::ChildWork::background("progressive subtitle translation"),
+        CHILD_WORK,
+        &device.environment(shader_cache),
     )
     .await
     .map_err(|error| {
@@ -436,6 +482,9 @@ async fn child_output(
             _ => "decode_failed",
         })
     })?;
+    if inference {
+        crate::subtitle_models::selection::record_recognizer_run(spawned.elapsed(), &output.stderr);
+    }
     if output.status.success() {
         Ok(output)
     } else {
@@ -882,8 +931,38 @@ fn signal_core_cues(owned: OwnedCues, vad_empty: bool) -> Result<Vec<Translation
     Ok(owned.cues)
 }
 
-/// Intersect time domains only. Complete cue text is retained literally; this
-/// never promises word alignment or silently deduplicates repeated speech.
+/// Whether a cue holds no speech, only the recognizer's name for a sound:
+/// `*music*`, `[Music]`, `(laughing)`, or bare note signs. Speech detection
+/// lets some music and noise through, and the recognizer labels it, often for
+/// a whole core. Sung words between note signs are speech.
+#[cfg(unix)]
+fn sound_label(text: &str) -> bool {
+    let mut rest = text;
+    loop {
+        rest = rest
+            .trim_start_matches(|c: char| c.is_whitespace() || "♪♫♬♩🎵🎶-–—.,;:!?…\"'".contains(c));
+        let Some(open) = rest.chars().next() else {
+            return true;
+        };
+        let close = match open {
+            '[' => ']',
+            '(' => ')',
+            '*' => '*',
+            '（' => '）',
+            '【' => '】',
+            _ => return false,
+        };
+        let inside = &rest[open.len_utf8()..];
+        let Some(end) = inside.find(close) else {
+            return false;
+        };
+        rest = &inside[end + close.len_utf8()..];
+    }
+}
+
+/// Intersect time domains only. Complete cue text is retained literally, and a
+/// cue that only names a sound is left out; this never promises word alignment
+/// or silently deduplicates repeated speech.
 #[cfg(unix)]
 fn owned_cues(
     vtt: &str,
@@ -955,6 +1034,10 @@ fn owned_cues(
         // A cue past the decoded audio is not speech any core can own.
         if absolute(from)? < decoded_end {
             recognized += 1;
+        }
+        // Counted above, because the recognizer did answer; shown to nobody.
+        if sound_label(&text) {
+            continue;
         }
         let start = absolute(from)?.max(begin);
         let stop = absolute(to)?.min(end).min(decoded_end);
@@ -1114,32 +1197,36 @@ struct Window {
 
 /// The advertised end of a title's audio is a millisecond probe estimate,
 /// often the container duration, and video commonly outlasts audio. At that
-/// end a clean decoder EOF is the audio's real end: the final core counts up
-/// to the decoded end, and the rest is silence. Only a shortfall within this
-/// bound is accepted; a larger one, or one before the title end, still fails.
+/// end a clean decoder EOF is the audio's real end: a core counts up to the
+/// decoded end, and the rest is silence. Only audio that stops within this
+/// bound of the title's end is accepted; any earlier stop still fails.
 #[cfg(unix)]
 const TITLE_END_SHORTFALL_SAMPLES: i64 = 2 * 16_000;
 
 /// The core end `inspect_pcm` must see decoded: the window's own core end,
-/// or at the title end the decoded end when the audio stops within the bound.
+/// or the decoded end when the audio stops within the bound of the title end.
+///
+/// The bound is measured from the title end, not the core end, because the
+/// audio can stop on either side of the last core boundary. The core before a
+/// short final one then ends early too, and the final one holds no audio at
+/// all: its left context proves where the audio stopped, and it is silent.
 #[cfg(unix)]
 fn title_end_core(window: Window, clock: &ClockObservation) -> i64 {
     let core_end = window.core_end_ms * 16;
     let decoded_end = clock.anchor_sample + clock.samples;
-    // The core, not the window: the core before a short final one can have
-    // a right context that reaches the end without its own core doing so.
-    if window.source_end_ms == Some(window.core_end_ms)
-        && decoded_end < core_end
-        && core_end - decoded_end <= TITLE_END_SHORTFALL_SAMPLES
-        && decoded_end > window.core_begin_ms * 16
-    {
-        tracing::info!(
-            shortfall_samples = core_end - decoded_end,
-            "subtitle window audio ends before the advertised title end"
-        );
-        decoded_end
-    } else {
-        core_end
+    // A window that stops before the title end says nothing about EOF.
+    let shortfall = (window.source_end_ms == Some(window.end_ms))
+        .then_some(window.end_ms * 16 - decoded_end)
+        .filter(|short| *short <= TITLE_END_SHORTFALL_SAMPLES);
+    match shortfall {
+        Some(shortfall_samples) if clock.samples > 0 && decoded_end < core_end => {
+            tracing::info!(
+                shortfall_samples,
+                "subtitle window audio ends before the advertised title end"
+            );
+            decoded_end
+        }
+        _ => core_end,
     }
 }
 
@@ -1233,32 +1320,41 @@ async fn decode_window(
     let filter = format!(
         "asettb=1/16000,ashowinfo,aresample=16000:async=1:first_pts={begin_sample}:min_comp=0:min_hard_comp=0:max_soft_comp=0,atrim=start_pts={begin_sample}:end_pts={end_sample},ashowinfo,asetpts=PTS-STARTPTS"
     );
-    decode
-        .args([
-            "-nostdin",
-            // Progress uses carriage returns and can prefix the next clock
-            // record on the same stderr line. Keep observed frames separate.
-            "-nostats",
-            "-v",
-            "info",
-            "-xerror",
-            "-err_detect",
-            "explode",
-            "-y",
-            "-copyts",
-            "-start_at_zero",
-            "-protocol_whitelist",
-            if source_input.is_some() {
-                "file,pipe,http,tcp"
-            } else {
-                "file,pipe"
-            },
-            "-threads",
-            "1",
-            "-filter_threads",
-            "1",
+    decode.args([
+        "-nostdin",
+        // Progress uses carriage returns and can prefix the next clock
+        // record on the same stderr line. Keep observed frames separate.
+        "-nostats",
+        "-v",
+        "info",
+        "-xerror",
+        "-err_detect",
+        "explode",
+        "-y",
+        "-copyts",
+        "-start_at_zero",
+        "-protocol_whitelist",
+        if source_input.is_some() {
+            "file,pipe,http,tcp"
+        } else {
+            "file,pipe"
+        },
+        "-threads",
+        "1",
+        "-filter_threads",
+        "1",
+    ]);
+    // An input seek to zero is not a no-op. Matroska resumes after an audio
+    // priming packet that sits before zero, and the decoder then loses the
+    // first real frame. A window that starts at zero reads from the start.
+    if preroll > 0 {
+        decode.args([
             "-ss",
             &format!("{}.{:03}", preroll / 1_000, preroll % 1_000),
+        ]);
+    }
+    decode
+        .args([
             "-i",
             source_input
                 .as_ref()
@@ -1294,12 +1390,23 @@ async fn decode_window(
         Purpose::Range => Duration::from_secs(120),
         Purpose::TranslationSelfTest => Duration::from_secs(30),
     };
-    let decoding = plurx_core::process::bounded::output_command_clean_env_selected_stderr(
+    let clock = Arc::new(std::sync::Mutex::new(ClockObserver::new(
+        begin_sample,
+        end_sample,
+        window.input_tolerance_samples,
+    )));
+    let observed = Arc::clone(&clock);
+    let decoding = plurx_core::process::bounded::output_command_clean_env_folding_stderr_lines(
         &mut decode,
         wall,
-        MAX_DECODE_OUTPUT_BYTES,
+        MAX_DECODE_STDOUT_BYTES,
         plurx_core::process::ChildWork::background("progressive subtitle translation"),
-        clock_frame_record,
+        Box::new(move |line| {
+            observed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .line(line);
+        }),
     );
     tokio::pin!(decoding);
     let source_budget = if matches!(window.purpose, Purpose::Range) {
@@ -1331,13 +1438,10 @@ async fn decode_window(
             decoded.status
         )));
     }
-    let clock = observe_source_clock(
-        &decoded.stderr,
-        begin_sample,
-        end_sample,
-        window.audio_start_samples,
-        window.input_tolerance_samples,
-    )?;
+    let clock = clock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .finish(window.audio_start_samples)?;
     let pcm = plurx_core::fs_secure::open_read_nofollow(&wav)
         .await
         .map_err(|_| failure("decode_failed"))?
@@ -1392,11 +1496,21 @@ fn detected_language(output: &[u8]) -> Option<(&str, f32)> {
     })
 }
 
-pub(crate) struct LanguageProbe {
+pub(crate) struct LanguageProbe<'a> {
     pub audio_index: i64,
-    pub threads: usize,
+    /// Its threads, and the hardware session a GPU probe takes.
+    pub admission: &'a FragmentAdmission,
     pub use_vad: bool,
     pub playhead_ms: Option<i64>,
+    pub task: SpeechTask,
+}
+
+/// What the preparation's recognizer pass found out.
+pub(crate) struct SpokenLanguage {
+    pub language: String,
+    /// Captions at the playhead in `language`'s output, when the pass that
+    /// settled the language also produced them.
+    pub head: Vec<TranslationCue>,
 }
 
 #[cfg(unix)]
@@ -1441,6 +1555,148 @@ fn language_probe_windows(
         .collect()
 }
 
+/// The owned span of the provisional head around the playhead: long enough
+/// to last until the first real range is expected, short enough to keep the
+/// pass inside one acoustic block. A little context is decoded either side.
+#[cfg(unix)]
+fn head_window(audio_start_ms: i64, duration_ms: i64, playhead_ms: i64) -> Option<(i64, i64)> {
+    const LEAD_MS: i64 = 2_000;
+    const AHEAD_MS: i64 = 15_000;
+    let begin = (playhead_ms - LEAD_MS).max(audio_start_ms).max(0);
+    let end = (playhead_ms + AHEAD_MS).min(duration_ms);
+    (end - begin >= 5_000).then_some((begin, end))
+}
+
+/// Whether a failed provisional head condemns the GPU engine that ran it: only
+/// a crash does. The head's limit is a quarter of a range's, so a healthy but
+/// slow GPU can miss it, and a recorded timeout would keep that GPU out of use
+/// until the server restarts. Detection still judges a timeout, or unusable
+/// output, on its own evidence.
+#[cfg(unix)]
+fn head_failure_is_the_accelerators(device: RecognizerDevice, error: &StoreError) -> bool {
+    device != RecognizerDevice::Cpu
+        && matches!(error, StoreError::Task(reason) if reason == "inference_failed")
+}
+
+/// Detect the language of the speech at the playhead and caption it in the
+/// same recognizer run. `None` when the run did not settle both, which leaves
+/// the answer to the detection windows.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn caption_head(
+    source: &VerifiedSource,
+    clock: &super::SourceClock,
+    span: (i64, i64),
+    audio_index: i64,
+    task: SpeechTask,
+    threads: usize,
+    engine: &Engine,
+    model: &ManagedModel,
+    vad: Option<&ManagedModel>,
+    invocation: &crate::subtitle_transcription::EngineInvocation,
+    shader_cache: Option<&Path>,
+    scratch: &Path,
+    fence: &JobFence,
+    cancel: &CancellationToken,
+) -> Result<Option<(String, Vec<TranslationCue>)>, StoreError> {
+    use plurx_core::store::background_jobs_transcription::SubtitlePhase;
+    const CONTEXT_MS: i64 = 2_000;
+    phase(fence, SubtitlePhase::Decoding, cancel).await?;
+    let window = Window {
+        purpose: Purpose::Range,
+        core_begin_ms: span.0,
+        core_end_ms: span.1,
+        begin_ms: (span.0 - CONTEXT_MS).max(0),
+        end_ms: (span.1 + CONTEXT_MS).min(clock.duration_ms),
+        audio_index,
+        audio_start_samples: clock.audio_start_samples,
+        input_tolerance_samples: clock.input_tolerance_samples,
+        source_end_ms: Some(clock.duration_ms),
+    };
+    let decoded = decode_window(
+        &source.fence.handle,
+        window,
+        scratch,
+        &crate::ffmpeg::ffmpeg_bin(),
+        cancel,
+    )
+    .await?;
+    if !decoded.has_signal {
+        return Ok(None);
+    }
+    phase(fence, SubtitlePhase::Transcribing, cancel).await?;
+    crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
+    rewind(&decoded.file)?;
+    rewind(&model.handle)?;
+    let output_base = scratch.join("head");
+    let mut whisper = tokio::process::Command::new(&invocation.program);
+    // Greedy and without retries: the real range words these captions with
+    // the profile's own settings a few seconds later.
+    whisper
+        .args([
+            "--threads",
+            &threads.to_string(),
+            "--processors",
+            "1",
+            "--language",
+            "auto",
+            "--beam-size",
+            "1",
+            "--best-of",
+            "1",
+            "--no-fallback",
+            "--output-vtt",
+            "--model",
+            "/dev/fd/5",
+            "--file",
+            "/dev/fd/3",
+            "--output-file",
+        ])
+        .arg(recognizer_child::output_file(engine.device, &output_base));
+    whisper.args(engine.device.arguments());
+    if task.is_translation() {
+        whisper.arg("--translate");
+    }
+    limit_caption_file(&mut whisper, engine)?;
+    configure_recognizer(&mut whisper, &decoded, model, engine, vad)?;
+    let (output, vtt) = recognize_captions(
+        &mut whisper,
+        engine,
+        invocation,
+        shader_cache,
+        &output_base,
+        vad,
+        Duration::from_secs(30),
+    )
+    .await?;
+    crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
+    if local_file_identity(&decoded.file).ok() != Some(decoded.identity) {
+        return Err(failure("artifact_changed"));
+    }
+    let Some((language, probability)) =
+        detected_language(&output.stderr).or_else(|| detected_language(&output.stdout))
+    else {
+        return Ok(None);
+    };
+    if probability < CONFIDENT_LANGUAGE {
+        return Ok(None);
+    }
+    let owned = owned_cues(
+        &vtt,
+        source.local_key(),
+        0,
+        decoded.clock.anchor_sample,
+        decoded.clock.samples,
+        span.0,
+        span.1,
+    )?;
+    Ok(Some((language.to_owned(), owned.cues)))
+}
+
+/// How sure the recognizer must be of a window's language to stop there.
+#[cfg(unix)]
+const CONFIDENT_LANGUAGE: f32 = 0.7;
+
 // A detector deadline leaves no confident answer. Only a supported tag
 // from the selected soundtrack can substitute for that missing evidence.
 #[cfg(unix)]
@@ -1466,18 +1722,20 @@ pub(crate) async fn detect_spoken_language(
     execution: Execution<'_>,
     file: &MediaFile,
     source: &VerifiedSource,
-    probe: LanguageProbe,
+    probe: LanguageProbe<'_>,
     spec: &artifacts::CatalogModel,
     fence: &JobFence,
     cancel: &CancellationToken,
-) -> Result<String, StoreError> {
+) -> Result<SpokenLanguage, StoreError> {
     use plurx_core::store::background_jobs_transcription::{whisper_language, SubtitlePhase};
     let LanguageProbe {
         audio_index,
-        threads,
+        admission,
         use_vad,
         playhead_ms,
+        task,
     } = probe;
+    let threads = admission.cpu_threads();
     let hint = file
         .audio_streams
         .iter()
@@ -1485,12 +1743,26 @@ pub(crate) async fn detect_spoken_language(
         .and_then(|audio| audio.language.as_deref())
         .map(crate::subtitle_transcription::normalized_language)
         .filter(|language| whisper_language(language));
-    let engine = artifacts::inspect_engine()
+    let engines = artifacts::inspect_engines()
         .await
         .map_err(StoreError::Task)?;
     let model = artifacts::open_model_cancellable(execution.model_root, spec, cancel)
         .await
         .map_err(StoreError::Task)?;
+    let proofs =
+        crate::subtitle_models::selection::Proofs::load(execution.store, execution.boot.node_id)
+            .await?;
+    let chosen = proofs.choose(
+        execution.translation,
+        execution.boot,
+        spec,
+        &engines,
+        model.identity,
+        crate::subtitle_models::selection::Work::Window,
+    );
+    let engine =
+        crate::subtitle_models::selection::admitted(execution.worker, admission, &engines, chosen)
+            .await;
     let vad = if use_vad {
         Some(
             artifacts::open_model_cancellable(
@@ -1512,8 +1784,13 @@ pub(crate) async fn detect_spoken_language(
         cancel,
     )
     .await?;
+    let job_id = fence
+        .snapshot()
+        .await
+        .map(|token| token.job_id)
+        .unwrap_or_default();
     let root = execution.cache_root.join("subtitle-translation");
-    let _reservation = crate::playback_cache::reserve(&root, scratch_allowance(&engine, 0))
+    let _reservation = crate::playback_cache::reserve(&root, scratch_allowance(engine, 0))
         .await
         .map_err(|_| failure("output_invalid"))?;
     tokio::fs::create_dir_all(&root)
@@ -1522,7 +1799,52 @@ pub(crate) async fn detect_spoken_language(
     let scratch = crate::subtitle_transcription::private_attempt(&root)
         .map_err(|_| failure("output_invalid"))?;
     let invocation =
-        crate::subtitle_transcription::engine_invocation(&engine, scratch.path(), cancel).await?;
+        crate::subtitle_transcription::engine_invocation(engine, scratch.path(), cancel).await?;
+    let shader_cache = recognizer_child::shader_cache(execution.cache_root, engine).await;
+    if let Some(span) = playhead_ms.and_then(|playhead| {
+        head_window(clock.audio_start_samples / 16, clock.duration_ms, playhead)
+    }) {
+        source.recheck(execution.store, file, cancel).await?;
+        let head = caption_head(
+            source,
+            &clock,
+            span,
+            audio_index,
+            task,
+            threads,
+            engine,
+            &model,
+            vad.as_ref(),
+            &invocation,
+            shader_cache.as_deref(),
+            scratch.path(),
+            fence,
+            cancel,
+        )
+        .await;
+        interrupted(cancel)?;
+        if !invocation.unchanged() {
+            return Err(failure("artifact_changed"));
+        }
+        source.recheck(execution.store, file, cancel).await?;
+        match head {
+            Ok(Some((language, head))) => return Ok(SpokenLanguage { language, head }),
+            Ok(None) => {}
+            // A GPU engine that crashed here would do so again in detection.
+            // Mark it now, so the retry starts on the CPU.
+            Err(error) if head_failure_is_the_accelerators(engine.device, &error) => {
+                return Err(execution.translation.attempt_error(
+                    engine,
+                    &spec.id,
+                    &job_id,
+                    super::recognizer_stage_error(engine.device, error),
+                ));
+            }
+            // The head is a shortcut. Detection below decides on its own
+            // evidence whether this source can be captioned at all.
+            Err(error) => tracing::info!(%error, "no provisional captions at the playhead"),
+        }
+    }
     let mut best = None;
     for (begin, end) in language_probe_windows(
         clock.audio_start_samples / 16,
@@ -1553,7 +1875,7 @@ pub(crate) async fn detect_spoken_language(
             continue;
         }
         phase(fence, SubtitlePhase::Transcribing, cancel).await?;
-        crate::subtitle_transcription::managed_artifacts_unchanged(&engine, &model)?;
+        crate::subtitle_transcription::managed_artifacts_unchanged(engine, &model)?;
         rewind(&decoded.file)?;
         rewind(&model.handle)?;
         let mut command = tokio::process::Command::new(&invocation.program);
@@ -1563,25 +1885,68 @@ pub(crate) async fn detect_spoken_language(
             "auto",
             "--threads",
             &threads.to_string(),
-            "--no-gpu",
             "--model",
             "/dev/fd/5",
             "--file",
             "/dev/fd/3",
         ]);
-        configure_recognizer(&mut command, &decoded, &model, &engine, vad.as_ref())?;
+        command.args(engine.device.arguments());
+        configure_recognizer(&mut command, &decoded, &model, engine, vad.as_ref())?;
+        if engine.device.captions_on_stdout() {
+            recognizer_child::seal_gpu_child(
+                &mut command,
+                engine.device,
+                CHILD_WORK.class,
+                shader_cache.as_deref(),
+            )
+            .map_err(|_| {
+                execution.translation.attempt_error(
+                    engine,
+                    &spec.id,
+                    &job_id,
+                    super::recognizer_stage_error(engine.device, failure("inference_failed")),
+                )
+            })?;
+        }
         let output = language_probe_result(
-            child_output(&mut command, Duration::from_secs(45), 64 * 1024, true).await,
+            child_output_on(
+                &mut command,
+                engine.device,
+                shader_cache.as_deref(),
+                Duration::from_secs(45),
+                64 * 1024,
+                true,
+            )
+            .await,
             hint.as_deref(),
-        )?;
+        )
+        .map_err(|error| {
+            execution.translation.attempt_error(
+                engine,
+                &spec.id,
+                &job_id,
+                super::recognizer_stage_error(engine.device, error),
+            )
+        })?;
         interrupted(cancel)?;
         check_vad(vad.as_ref())?;
+        if output
+            .as_ref()
+            .is_some_and(|output| !engine.device.initialized(&output.stderr))
+        {
+            return Err(execution.translation.attempt_error(
+                engine,
+                &spec.id,
+                &job_id,
+                super::recognizer_stage_error(engine.device, failure("inference_failed")),
+            ));
+        }
         if !invocation.unchanged()
             || local_file_identity(&decoded.file).ok() != Some(decoded.identity)
         {
             return Err(failure("artifact_changed"));
         }
-        crate::subtitle_transcription::managed_artifacts_unchanged(&engine, &model)?;
+        crate::subtitle_transcription::managed_artifacts_unchanged(engine, &model)?;
         source.recheck(execution.store, file, cancel).await?;
         let Some(output) = output else {
             interrupted(cancel)?;
@@ -1593,8 +1958,11 @@ pub(crate) async fn detect_spoken_language(
         if let Some((language, probability)) =
             detected_language(&output.stderr).or_else(|| detected_language(&output.stdout))
         {
-            if probability >= 0.7 {
-                return Ok(language.to_owned());
+            if probability >= CONFIDENT_LANGUAGE {
+                return Ok(SpokenLanguage {
+                    language: language.to_owned(),
+                    head: Vec::new(),
+                });
             }
             if best
                 .as_ref()
@@ -1606,6 +1974,10 @@ pub(crate) async fn detect_spoken_language(
     }
     source.recheck(execution.store, file, cancel).await?;
     hint.or_else(|| best.map(|(language, _)| language))
+        .map(|language| SpokenLanguage {
+            language,
+            head: Vec::new(),
+        })
         .ok_or_else(|| failure("spoken_language_unknown"))
 }
 
@@ -1614,11 +1986,11 @@ pub(crate) async fn detect_spoken_language(
     _execution: Execution<'_>,
     _file: &MediaFile,
     _source: &VerifiedSource,
-    _probe: LanguageProbe,
+    _probe: LanguageProbe<'_>,
     _spec: &artifacts::CatalogModel,
     _fence: &JobFence,
     _cancel: &CancellationToken,
-) -> Result<String, StoreError> {
+) -> Result<SpokenLanguage, StoreError> {
     Err(failure("engine_unavailable"))
 }
 
@@ -1655,6 +2027,77 @@ fn check_vad(vad: Option<&ManagedModel>) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Bound the caption file of a recognizer that writes one.
+#[cfg(unix)]
+fn limit_caption_file(
+    whisper: &mut tokio::process::Command,
+    engine: &Engine,
+) -> Result<(), StoreError> {
+    if engine.device.captions_on_stdout() {
+        return Ok(());
+    }
+    // One past the bound, with `SIGXFSZ` ignored, so an oversize window is
+    // seen as one rather than as a crashed engine.
+    crate::subtitle_ride_along::configure_stage_file_limit(
+        whisper,
+        RECOGNIZER_CAPTION_BYTES as u64 + 1,
+    )
+    .map_err(|_| failure("output_invalid"))
+}
+
+/// Run a configured captioning recognizer on its engine's device and read the
+/// WebVTT it leaves behind.
+#[cfg(unix)]
+async fn recognize_captions(
+    whisper: &mut tokio::process::Command,
+    engine: &Engine,
+    invocation: &crate::subtitle_transcription::EngineInvocation,
+    shader_cache: Option<&Path>,
+    output_base: &Path,
+    vad: Option<&ManagedModel>,
+    budget: Duration,
+) -> Result<(plurx_core::process::bounded::Output, String), StoreError> {
+    if engine.device.captions_on_stdout() {
+        recognizer_child::seal_gpu_child(whisper, engine.device, CHILD_WORK.class, shader_cache)
+            .map_err(|_| failure("inference_failed"))?;
+    }
+    let output = child_output_on(
+        whisper,
+        engine.device,
+        shader_cache,
+        budget,
+        // One past the bound: the pipe drops the rest without saying so.
+        RECOGNIZER_CAPTION_BYTES + 1,
+        true,
+    )
+    .await?;
+    check_vad(vad)?;
+    if !engine.device.initialized(&output.stderr) {
+        return Err(failure("inference_failed"));
+    }
+    if !invocation.unchanged() {
+        return Err(failure("packaged_engine_changed"));
+    }
+    let written;
+    let bytes = if engine.device.captions_on_stdout() {
+        &output.stdout
+    } else {
+        written = read_bounded(
+            &output_base.with_extension("vtt"),
+            RECOGNIZER_CAPTION_BYTES + 1,
+        )
+        .await?;
+        &written
+    };
+    if bytes.len() > RECOGNIZER_CAPTION_BYTES {
+        return Err(failure("output_too_large"));
+    }
+    let vtt = std::str::from_utf8(bytes)
+        .map_err(|_| failure("output_invalid"))?
+        .replace("\r\n", "\n");
+    Ok((output, vtt))
+}
+
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn infer_window(
@@ -1670,6 +2113,7 @@ async fn infer_window(
     vad: Option<&ManagedModel>,
     fast_decode: bool,
     scratch: &Path,
+    cache_root: &Path,
     fence: &JobFence,
     cancel: &CancellationToken,
 ) -> Result<Vec<TranslationCue>, StoreError> {
@@ -1691,7 +2135,6 @@ async fn infer_window(
                 &threads.to_string(),
                 "--processors",
                 "1",
-                "--no-gpu",
                 "--language",
                 language,
                 "--output-vtt",
@@ -1701,9 +2144,12 @@ async fn infer_window(
                 "/dev/fd/3",
                 "--output-file",
             ])
-            .arg(&output_base);
+            .arg(recognizer_child::output_file(engine.device, &output_base));
+        whisper.args(engine.device.arguments());
         if vad.is_none() {
-            whisper.arg("--no-prints");
+            whisper.args(crate::subtitle_models::selection::quiet_arguments(
+                engine.device,
+            ));
         }
         if fast_decode {
             whisper.args(["--beam-size", "2", "--best-of", "2"]);
@@ -1711,30 +2157,40 @@ async fn infer_window(
         if task.is_translation() {
             whisper.arg("--translate");
         }
-        constrain_child_file(&mut whisper, 256 * 1024);
+        let shader_cache = recognizer_child::shader_cache(cache_root, engine).await;
+        limit_caption_file(&mut whisper, engine)?;
         configure_recognizer(&mut whisper, decoded, model, engine, vad)?;
-        let output =
-            child_output(&mut whisper, inference_budget(window)?, 256 * 1024, true).await?;
-        check_vad(vad)?;
-        if !invocation.unchanged() {
-            return Err(failure("packaged_engine_changed"));
-        }
-        let bytes = read_bounded(&output_base.with_extension("vtt"), 256 * 1024).await?;
-        let vtt = std::str::from_utf8(&bytes)
-            .map_err(|_| failure("output_invalid"))?
-            .replace("\r\n", "\n");
-        cues = signal_core_cues(
-            owned_cues(
-                &vtt,
-                asset_id,
-                core_index,
-                decoded.clock.anchor_sample,
-                decoded.clock.samples,
-                window.core_begin_ms,
-                window.core_end_ms,
-            )?,
-            vad.is_some() && vad_reports_no_speech(&output.stderr),
-        )?;
+        let budget = inference_budget(window)?;
+        // The recognizer stage: the child and the captions it leaves behind.
+        // Whatever goes wrong in here on a GPU engine is that engine's
+        // failure.
+        let recognized = async {
+            let (output, vtt) = recognize_captions(
+                &mut whisper,
+                engine,
+                &invocation,
+                shader_cache.as_deref(),
+                &output_base,
+                vad,
+                budget,
+            )
+            .await?;
+            signal_core_cues(
+                owned_cues(
+                    &vtt,
+                    asset_id,
+                    core_index,
+                    decoded.clock.anchor_sample,
+                    decoded.clock.samples,
+                    window.core_begin_ms,
+                    window.core_end_ms,
+                )?,
+                vad.is_some() && vad_reports_no_speech(&output.stderr),
+            )
+        };
+        cues = recognized
+            .await
+            .map_err(|error| super::recognizer_stage_error(engine.device, error))?;
     }
     crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
     if local_file_identity(&decoded.file).ok() != Some(decoded.identity) {
@@ -1868,6 +2324,7 @@ pub(crate) async fn translate_range(
             vad.as_ref(),
             super::profile::fast_decode(&recipe.profile),
             scratch.path(),
+            execution.cache_root,
             fence,
             &cancel,
         )
@@ -2070,6 +2527,7 @@ pub(crate) async fn self_test_translation(
             vad.as_ref(),
             false,
             scratch.path(),
+            execution.cache_root,
             fence,
             &cancel,
         )
@@ -2118,6 +2576,20 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[test]
+    fn only_a_crash_on_the_provisional_head_takes_a_gpu_out_of_use() {
+        let condemned = |device, reason| head_failure_is_the_accelerators(device, &failure(reason));
+        for device in [RecognizerDevice::Vulkan, RecognizerDevice::Metal] {
+            assert!(condemned(device, "inference_failed"));
+            // A slow GPU misses the head's short limit and is still healthy.
+            for reason in ["inference_timeout", "output_invalid", "output_too_large"] {
+                assert!(!condemned(device, reason), "{reason}");
+            }
+        }
+        // The CPU engine has nothing to fall back to.
+        assert!(!condemned(RecognizerDevice::Cpu, "inference_failed"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_a_supported_language_hint_can_survive_a_detector_timeout() {
@@ -2157,6 +2629,23 @@ mod tests {
             language_probe_windows(0, 600_000, Some(599_999))[0],
             (570_000, 600_000)
         );
+    }
+
+    #[test]
+    fn the_provisional_head_surrounds_the_playhead_and_needs_enough_audio() {
+        assert_eq!(head_window(0, 600_000, 240_000), Some((238_000, 255_000)));
+        assert_eq!(head_window(0, 600_000, 0), Some((0, 15_000)));
+        assert_eq!(head_window(10_000, 600_000, 0), Some((10_000, 15_000)));
+        assert_eq!(head_window(20_000, 600_000, 0), None, "audio starts later");
+        assert_eq!(head_window(0, 600_000, 599_000), None, "at the end");
+    }
+
+    #[test]
+    fn a_captioning_run_names_the_language_it_detected() {
+        let log = b"whisper_full_with_state: auto-detected language: ja (p = 0.974113)\n";
+        let (language, probability) = detected_language(log).expect("language line");
+        assert_eq!(language, "ja");
+        assert!(probability >= CONFIDENT_LANGUAGE);
     }
 
     #[test]
@@ -2200,6 +2689,24 @@ mod tests {
         let mut invalid_core = window(30_000);
         invalid_core.core_end_ms = 30_001;
         assert!(inference_budget(invalid_core).is_err());
+    }
+
+    fn observe_clock(log: &[u8], begin: i64, end: i64) -> Result<ClockObservation, StoreError> {
+        observe_source_clock(log, begin, end, 0, 1)
+    }
+
+    fn observe_source_clock(
+        log: &[u8],
+        begin: i64,
+        end: i64,
+        audio_start: i64,
+        tolerance: i64,
+    ) -> Result<ClockObservation, StoreError> {
+        let mut clock = ClockObserver::new(begin, end, tolerance);
+        for line in log.split_inclusive(|byte| *byte == b'\n') {
+            clock.line(line);
+        }
+        clock.finish(audio_start)
     }
 
     fn frame(filter: u8, pts: i64, samples: i64) -> String {
@@ -2373,6 +2880,34 @@ mod tests {
     }
 
     #[test]
+    fn a_core_of_sound_labels_is_empty_rather_than_captioned_or_failed() {
+        let asset = "a".repeat(64);
+        let labels = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n *music*\n\n00:00:02.000 --> 00:00:03.000\n[Music] (audience laughing)\n\n00:00:03.000 --> 00:00:04.000\n♪♪\n\n";
+        let owned = owned_cues(labels, &asset, 0, 0, 4 * RATE, 0, 4_000).expect("labels");
+        assert_eq!((owned.recognized, owned.cues.len()), (3, 0));
+        assert!(signal_core_cues(owned, false)
+            .expect("the recognizer answered; nothing was said")
+            .is_empty());
+
+        let mixed = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n*Song*\n\n00:00:01.000 --> 00:00:02.000\n(laughs) No!\n\n00:00:02.000 --> 00:00:04.000\n♪ The sky is blue ♪\n\n";
+        let cues = owned_cues(mixed, &asset, 0, 0, 4 * RATE, 0, 4_000)
+            .expect("mixed")
+            .cues;
+        assert_eq!(
+            cues.iter().map(|cue| cue.text.as_str()).collect::<Vec<_>>(),
+            ["(laughs) No!", "♪ The sky is blue ♪"]
+        );
+        // The store recomputes each ID from its place among the kept cues.
+        for (index, cue) in cues.iter().enumerate() {
+            assert_eq!(
+                cue.cue_id,
+                cue_id(&asset, 0, index, cue.start_ms, cue.end_ms, &cue.text).expect("id")
+            );
+        }
+        assert!(!sound_label("*unclosed"));
+    }
+
+    #[test]
     fn context_attributed_speech_leaves_core_empty_but_silent_recognizer_still_fails() {
         let asset = "ab".repeat(32);
         // The last short core of a 61.14 s source: decoded window 55.0-61.14 s,
@@ -2444,6 +2979,66 @@ mod tests {
         assert!(inspect_pcm(&mut malformed, &clock, 0, 2, &CancellationToken::new()).is_err());
     }
 
+    /// A 60.031 s title whose audio decodes to 3 samples short of 60 s. The
+    /// 30-60 s core ends early and the 31 ms final core has no audio, so both
+    /// used to fail and the title never finished.
+    #[test]
+    fn audio_that_ends_before_the_last_core_boundary_finishes_both_cores() {
+        const TITLE_END_MS: i64 = 60_031;
+        let audio_end = 60_000 * 16 - 3;
+        let window = |core_begin_ms: i64, core_end_ms: i64| Window {
+            purpose: Purpose::Range,
+            core_begin_ms,
+            core_end_ms,
+            begin_ms: core_begin_ms - 5_000,
+            end_ms: (core_end_ms + 5_000).min(TITLE_END_MS),
+            audio_index: 0,
+            audio_start_samples: 0,
+            input_tolerance_samples: 33,
+            source_end_ms: Some(TITLE_END_MS),
+        };
+        let cancel = CancellationToken::new();
+        for (window, heard) in [
+            (window(30_000, 60_000), true),
+            (window(60_000, TITLE_END_MS), false),
+        ] {
+            let anchor = window.begin_ms * 16;
+            let clock = ClockObservation {
+                raw_first_sample: anchor,
+                anchor_sample: anchor,
+                samples: audio_end - anchor,
+            };
+            let core_end = title_end_core(window, &clock);
+            assert_eq!(core_end, audio_end);
+            let samples = usize::try_from(clock.samples).expect("fixture samples");
+            let mut pcm = wav(&vec![3; samples]);
+            let core_begin = window.core_begin_ms * 16;
+            assert_eq!(
+                inspect_pcm(&mut pcm, &clock, core_begin, core_end, &cancel).expect("clean end"),
+                heard
+            );
+        }
+        // The bound counts from the title end, not from the core's own end: a
+        // 61 s title can stop at exactly 59 s, and one sample earlier is a cut.
+        let penultimate = Window {
+            end_ms: 61_000,
+            source_end_ms: Some(61_000),
+            ..window(30_000, 60_000)
+        };
+        let anchor = penultimate.begin_ms * 16;
+        let stopped = |end: i64| ClockObservation {
+            raw_first_sample: anchor,
+            anchor_sample: anchor,
+            samples: end - anchor,
+        };
+        let bound = 61_000 * 16 - TITLE_END_SHORTFALL_SAMPLES;
+        assert_eq!(title_end_core(penultimate, &stopped(bound)), bound);
+        assert_eq!(
+            title_end_core(penultimate, &stopped(bound - 1)),
+            penultimate.core_end_ms * 16
+        );
+    }
+
     /// File 7065: the final window ends at the advertised 3608.131 s, but the
     /// DTS track's last packet ends 590 samples earlier. A clean decode there
     /// covers the final core up to the decoded end; the same shortfall before
@@ -2490,8 +3085,8 @@ mod tests {
             title_end_core(window(title_end, None), &decoded(short)),
             core_end
         );
-        // A shortfall past the bound, or audio that never reaches the core,
-        // is not the title's natural end.
+        // A shortfall past the bound, or a window with no audio at all, is
+        // not the title's natural end.
         let far = (title_end - 3_600_000) * 16 - TITLE_END_SHORTFALL_SAMPLES - 1;
         assert_eq!(
             title_end_core(window(title_end, Some(title_end)), &decoded(far)),
@@ -2508,8 +3103,8 @@ mod tests {
             title_end_core(window(title_end, Some(title_end)), &decoded(bound)),
             3_600_000 * 16 + bound
         );
-        // The core before a short final one: its right context reaches the
-        // title end, but its own core does not, so it must be fully decoded.
+        // The core before a short final one, whose audio outlasts its own core
+        // end: it keeps that end, whatever the shortfall at the title end.
         let penultimate = Window {
             end_ms: title_end,
             ..window(title_end - 5_000, Some(title_end))
@@ -2717,17 +3312,30 @@ mod tests {
 
     #[tokio::test]
     async fn actual_multichannel_decoder_keeps_clock_frames_past_side_data_log_budget() {
-        decode_surround_window("eac3", "5.1", "640k").await;
+        decode_surround_window("eac3", "5.1", "640k", 1).await;
     }
 
     #[tokio::test]
     async fn full_dts_surround_window_retains_every_clock_frame() {
         // 512 samples per frame at 48 kHz produce three times as many
         // clock records as E-AC-3, even with all side data filtered out.
-        decode_surround_window("dca", "5.1(side)", "768k").await;
+        decode_surround_window("dca", "5.1(side)", "768k", 1).await;
     }
 
-    async fn decode_surround_window(codec: &str, layout: &str, bitrate: &str) {
+    #[tokio::test]
+    async fn full_truehd_window_reads_a_clock_log_too_long_to_keep() {
+        // 40 samples per frame at 48 kHz: over 100,000 clock records for one
+        // window, more than 10 MiB of log. Matroska's 1 ms clock rounds the
+        // 0.83 ms frames, hence the measured container allowance.
+        decode_surround_window("truehd", "5.1(side)", "0", 33).await;
+    }
+
+    async fn decode_surround_window(
+        codec: &str,
+        layout: &str,
+        bitrate: &str,
+        input_tolerance_samples: i64,
+    ) {
         let root = tempfile::tempdir().expect("owned surround fixture");
         let root = root.path().canonicalize().expect("canonical fixture root");
         let source_path = root.join("surround.mkv");
@@ -2779,7 +3387,7 @@ mod tests {
                 core_end_ms: 37_000,
                 audio_index: 0,
                 audio_start_samples: 0,
-                input_tolerance_samples: 1,
+                input_tolerance_samples,
                 source_end_ms: None,
             },
             &scratch,
@@ -2791,6 +3399,70 @@ mod tests {
         assert_eq!(decoded.clock.anchor_sample, 32_000);
         assert_eq!(decoded.clock.samples, 640_000);
         assert!(decoded.has_signal);
+    }
+
+    #[tokio::test]
+    async fn opening_window_keeps_the_first_frame_after_matroska_audio_priming() {
+        let root = tempfile::tempdir().expect("owned priming fixture");
+        let root = root.path().canonicalize().expect("canonical fixture root");
+        let source_path = root.join("primed.mkv");
+        let decoder = test_decoder();
+        let mut generate = tokio::process::Command::new(&decoder);
+        // The AAC priming packet lands at -21 ms and real audio starts at zero.
+        generate
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=8",
+                "-c:a",
+                "aac",
+                "-avoid_negative_ts",
+                "disabled",
+                "-f",
+                "matroska",
+            ])
+            .arg(&source_path);
+        child_output(&mut generate, Duration::from_secs(20), 8192, false)
+            .await
+            .expect("actual primed fixture encoder");
+        let source = plurx_core::fs_secure::open_read_nofollow(&source_path)
+            .await
+            .expect("held primed fixture")
+            .into_std()
+            .await;
+        // 33 samples is the measured allowance for a 1 ms container clock.
+        for (index, (begin_ms, end_ms)) in [(0, 4_000), (3_000, 7_000)].into_iter().enumerate() {
+            let scratch = root.join(format!("decode-{index}"));
+            std::fs::create_dir(&scratch).expect("owned decode directory");
+            let decoded = decode_window(
+                &source,
+                Window {
+                    purpose: Purpose::Range,
+                    begin_ms,
+                    end_ms,
+                    core_begin_ms: begin_ms,
+                    core_end_ms: end_ms,
+                    audio_index: 0,
+                    audio_start_samples: 0,
+                    input_tolerance_samples: 33,
+                    source_end_ms: None,
+                },
+                &scratch,
+                &decoder,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("primed Matroska audio keeps a verified source clock");
+            assert!(decoded.clock.raw_first_sample <= begin_ms * 16);
+            assert_eq!(decoded.clock.anchor_sample, begin_ms * 16);
+            assert_eq!(decoded.clock.samples, 64_000);
+            assert!(decoded.has_signal);
+        }
     }
 
     #[tokio::test]

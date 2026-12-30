@@ -19,6 +19,15 @@ the time follows the content. The target directory keeps a manifest of
     back. Any other file gets one new time, later than everything the target
     holds, and is recorded with it. The manifest is left *open*.
 
+    Directories follow the same rule by what they hold on disk, entry names
+    and kinds: a build script that watches a directory
+    (`cargo:rerun-if-changed=src/probe`) makes Cargo read the directory's own
+    time too, and a checkout makes every directory new. Before this,
+    `plurxd-media-core` and every crate above it were rebuilt in each job for
+    that reason alone (run 19300). A directory that gains, loses or renames
+    an entry, tracked or not, gets the new time; when only the directory is
+    watched, that is the one sign Cargo has of a deleted file.
+
 ``seal``  (the job's cache finalizer, which runs after failures too)
     Drops every entry whose file is no longer exactly as ``restore`` left it,
     then records what the target's Cargo fingerprints look like and marks the
@@ -61,8 +70,10 @@ import time
 from pathlib import Path
 
 MANIFEST_NAME = ".plurx-source-times.json"
-FORMAT = 2
+FORMAT = 3
 SECOND_NS = 1_000_000_000
+# How many crates the restore report names; a build log line stays readable.
+MOVED_SHOWN = 12
 # Files a tool finds by their presence rather than by a path Cargo records.
 PRESENCE_CONFIG = {"clippy.toml", ".clippy.toml"}
 
@@ -105,10 +116,35 @@ class Tree:
             if stage != "0" or name in dirty or name not in vouched:
                 continue
             if mode.startswith("100"):
-                self.blobs[name] = blob
+                # The mode too: a build script may read the executable bit.
+                self.blobs[name] = f"{mode} {blob}"
             elif mode == "120000":
                 self.links[name] = blob
+        # Every directory that holds something tracked, whatever its state.
+        # The checkout root is left out: it keeps its checkout time.
+        self.dirs: set[str] = set()
+        for name in [*self.blobs, *self.links, *dirty, *vouched]:
+            while "/" in name:
+                name = name.rpartition("/")[0]
+                if name in self.dirs:
+                    break
+                self.dirs.add(name)
         self.presence = sorted(name for name in self.blobs if name.rsplit("/", 1)[-1] in PRESENCE_CONFIG)
+
+
+def listing(path: Path) -> str:
+    """What a directory holds on disk: every entry's name and kind.
+
+    From the disk, not the index: a step before `restore` may have removed a
+    tracked file or left an untracked one, and a directory's time must not
+    hide either.
+    """
+    with os.scandir(path) as entries:
+        held = sorted(
+            f"{entry.name}/{'l' if entry.is_symlink() else 'd' if entry.is_dir(follow_symlinks=False) else 'f'}"
+            for entry in entries
+        )
+    return hashlib.sha256("\0".join(held).encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def environment() -> str:
@@ -174,6 +210,18 @@ def load(target: Path) -> dict | None:
             or not isinstance(entry[2], int)
         ):
             return None
+    dirs = data.get("dirs")
+    if not isinstance(dirs, dict):
+        return None
+    for entry in dirs.values():
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 3
+            or not isinstance(entry[0], str)
+            or not isinstance(entry[1], int)
+            or not isinstance(entry[2], int)
+        ):
+            return None
     return data
 
 
@@ -226,6 +274,16 @@ def distrust(previous: dict | None, root: Path, tree: Tree, tools: str, built: l
     return None
 
 
+def owning_crate(name: str) -> str:
+    """The crate a tracked path belongs to, for the restore report."""
+    parts = name.split("/")
+    if len(parts) > 2 and parts[0] == "crates":
+        return parts[1]
+    if len(parts) > 2 and parts[0] == "vendor":
+        return f"vendor/{parts[1]}"
+    return "outside crates"
+
+
 def restore(root: Path, target: Path) -> None:
     previous = load(target)
     tree = Tree(root)
@@ -233,28 +291,37 @@ def restore(root: Path, target: Path) -> None:
     built = fingerprints(target)
     reason = distrust(previous, root, tree, tools, built)
     known = {} if reason else previous["files"]
+    known_dirs = {} if reason else previous["dirs"]
     floor = max(built[1], 0 if previous is None else previous["clock_floor_ns"])
     for _, recorded, _ in known.values():
         floor = max(floor, recorded)
+    for _, recorded, _ in known_dirs.values():
+        floor = max(floor, recorded)
     new_time = max(filesystem_now_ns(target), floor + SECOND_NS)
+    # For the report only: which commit this target is built from now.
+    commit = git(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False).strip() or None
 
     # Open before any time changes: a job that dies from here on leaves a
     # manifest the next job discards.
     files: dict[str, list] = {}
+    dirs: dict[str, list] = {}
     data = {
         "format": FORMAT,
         "root": str(root),
         "sealed": False,
         "job": job_identity(),
+        "commit": commit,
         "clock_floor_ns": new_time,
         "environment": tools,
         "presence": tree.presence,
         "links": tree.links,
         "files": files,
+        "dirs": dirs,
     }
     store(target, data)
 
     kept = 0
+    moved: dict[str, int] = {}
     for name, blob in tree.blobs.items():
         entry = known.get(name)
         when = entry[1] if entry is not None and entry[0] == blob else new_time
@@ -267,12 +334,43 @@ def restore(root: Path, target: Path) -> None:
         except OSError:
             continue
         files[name] = [blob, when, changed]
-        kept += when != new_time
+        if when != new_time:
+            kept += 1
+        else:
+            owner = owning_crate(name)
+            moved[owner] = moved.get(owner, 0) + 1
+    # After the files: nothing above moves a directory's time, and nothing
+    # below may create or remove an entry.
+    for name in tree.dirs:
+        path = root / name
+        try:
+            if path.is_symlink() or not path.is_dir():
+                continue
+            held = listing(path)
+            entry = known_dirs.get(name)
+            when = entry[1] if entry is not None and entry[0] == held else new_time
+            os.utime(path, ns=(when, when), follow_symlinks=False)
+            changed = path.stat(follow_symlinks=False).st_ctime_ns
+        except OSError:
+            continue
+        dirs[name] = [held, when, changed]
     store(target, data)
     if reason:
         say(f"every source is new to this target ({reason}); {len(files)} files recorded")
     else:
         say(f"{kept} of {len(files)} source files keep the time this target last saw")
+        if moved:
+            # One new time in a crate is enough for Cargo to rebuild it and
+            # every crate that depends on it, so name where they fell.
+            ranked = sorted(moved.items(), key=lambda item: (-item[1], item[0]))
+            shown = ", ".join(f"{owner} {count}" for owner, count in ranked[:MOVED_SHOWN])
+            rest = len(ranked) - MOVED_SHOWN
+            more = f", and {rest} more" if rest > 0 else ""
+            say(f"files with a new time, by crate: {shown}{more}")
+            last = previous.get("commit")
+            if isinstance(last, str) and commit:
+                # Tells a main that moved on from two branches taking turns.
+                say(f"the target last saw commit {last[:10]}; this is {commit[:10]}")
 
 
 def seal(root: Path, target: Path) -> None:
@@ -299,6 +397,25 @@ def seal(root: Path, target: Path) -> None:
         if not same:
             del files[name]
             dropped += 1
+    dirs = data["dirs"]
+    for name in list(dirs):
+        held, when, changed = dirs[name]
+        path = root / name
+        try:
+            # The change time moves when the directory is renamed away and
+            # back, which leaves its modification time alone.
+            status = path.stat(follow_symlinks=False)
+            same = (
+                name in tree.dirs
+                and not path.is_symlink()
+                and listing(path) == held
+                and status.st_mtime_ns == when
+                and status.st_ctime_ns == changed
+            )
+        except OSError:
+            same = False
+        if not same:
+            del dirs[name]
     data["sealed"] = True
     data["presence"] = tree.presence
     data["links"] = tree.links

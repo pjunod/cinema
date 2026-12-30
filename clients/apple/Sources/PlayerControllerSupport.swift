@@ -832,6 +832,125 @@ func autoStallRecoveryVerdict(current: QualityCandidate, candidates: [QualityCan
     return AutoStallRecoveryVerdict(severe: severe, mild: mild, producer: producerPressure, next: next)
 }
 
+/// A step-down Auto needed and the prepared path could not deliver: the server
+/// refused the stage, no offer came, or the staged successor failed. The
+/// incumbent still costs more than the link or the producer carries, so the
+/// need outlives the attempt. It belongs to the exact stream that asked, and
+/// outlives a pause or a seek inside it: neither changes what the link must
+/// carry, and the refused rung stays blocked for prepared asks through both.
+struct AutoRefusedStepDown: Equatable {
+    let session: String
+    let attachment: ObjectIdentifier
+    let incumbentCandidate: String
+    let candidate: QualityCandidate
+    /// `.link` or `.encode`: which evidence can say the need is over.
+    let cause: AutoRecoveryCause
+    let severe: Bool
+    let askedAtMs: Int
+    /// The viewer action it was asked under. Not identity: it only says
+    /// whether low runway since then is the link's doing or a seek's.
+    let viewerEpoch: Int
+
+    /// As long as the refused candidate stays blocked from another ask.
+    static let validityMs = 300_000
+
+    /// Evidence, not a fence: no continuation is admitted or refused on it.
+    func viewerActed(since current: Int) -> Bool { viewerEpoch != current }
+
+    func isCurrent(session: String?, attachment: ObjectIdentifier?, candidate: String?, nowMs: Int) -> Bool {
+        self.session == session && self.attachment == attachment && incumbentCandidate == candidate &&
+            nowMs >= askedAtMs && nowMs - askedAtMs <= Self.validityMs
+    }
+}
+
+/// The step-down in flight and the one that could not be prepared. Only a
+/// forced step-down enters, and only the attempt it belongs to may keep it, so
+/// a voluntary upgrade that fails can never reopen on an older attempt's need.
+struct AutoStepDownLedger {
+    private(set) var ask: AutoRefusedStepDown?
+    private(set) var refused: AutoRefusedStepDown?
+
+    /// Every prepared Auto ask replaces the last; `nil` for a voluntary one.
+    mutating func began(_ ask: AutoRefusedStepDown?) { self.ask = ask }
+
+    /// The attempt ended for a reason that is not a refusal.
+    mutating func withdrew(_ ended: AutoRefusedStepDown?) {
+        if ask == ended { ask = nil }
+    }
+
+    /// The attempt ended without a successor. A successor that already reached
+    /// the screen is not kept: its own fallback reopens, and a rung that failed
+    /// on screen is not one to reopen into. The first refusal named the rung
+    /// the link carries; later asks go lower only because that one is blocked,
+    /// so they do not replace it while it is still current.
+    mutating func failed(voluntary: Bool, exposed: Bool,
+                         isCurrent: (AutoRefusedStepDown) -> Bool) -> AutoRefusedStepDown? {
+        let ended = ask
+        ask = nil
+        if refused.map(isCurrent) != true { refused = nil }
+        guard let ended, !voluntary, !exposed, isCurrent(ended) else { return nil }
+        if refused == nil { refused = ended }
+        return ended
+    }
+
+    mutating func settled() { refused = nil }
+
+    /// The viewer chose a quality: whatever Auto owed before is void.
+    mutating func reset() { ask = nil; refused = nil }
+}
+
+/// What makes a forced step-down worth an interruption: a link below the
+/// incumbent's own cost, or a producer that cannot keep up. The headroom
+/// margin above that cost is reason to ask for a prepared switch, but the
+/// buffer still fills there, so it is no reason to stop the picture.
+func autoStepDownFallbackCause(_ verdict: AutoLinkPressureVerdict, producerPressure: Bool) -> AutoRecoveryCause? {
+    guard verdict.pressure else { return nil }
+    if let link = verdict.link, let cost = verdict.downsideCost, link < cost { return .link }
+    return producerPressure ? .encode : nil
+}
+
+enum AutoRefusedStepDownAction: Equatable {
+    /// The need stands, but the buffer still leaves room for a prepared switch
+    /// or for the link to recover.
+    case keepPlaying
+    /// Newer evidence says the incumbent fits after all.
+    case recovered
+    case reopen(QualityCandidate)
+}
+
+/// What Auto does about a step-down it could not prepare. A reopen interrupts
+/// the picture whenever it runs, so it waits until the buffer is below the ten
+/// seconds every Auto handoff needs; past that point the alternative is the
+/// stall itself, followed by a reopen of the delivery that caused it. Silence
+/// is not recovery: link evidence expires while a large body is still
+/// arriving, so only a fresh body that fits the incumbent's cost ends the need.
+/// After a viewer action the buffer is low because it was emptied, not because
+/// the link drained it, and a full buffer before it hid any recovery: then only
+/// a fresh deficit, or a stall, is worth the interruption.
+func autoRefusedStepDownAction(_ refused: AutoRefusedStepDown, current: QualityCandidate,
+                               candidates: [QualityCandidate], verdict: AutoLinkPressureVerdict?,
+                               producerPressure: Bool, runwaySeconds: Double?, playbackRate: Double,
+                               rejected: Set<String>, switchBudgetOpen: Bool,
+                               needsFreshLink: Bool = false) -> AutoRefusedStepDownAction {
+    let link = refused.cause == .link ? verdict?.link : nil
+    if let link, let cost = verdict?.downsideCost, link >= cost { return .recovered }
+    guard refused.cause == .link || producerPressure else { return .keepPlaying }
+    if refused.cause == .link, needsFreshLink, link == nil { return .keepPlaying }
+    guard refused.severe || verdict?.severe == true || switchBudgetOpen else { return .keepPlaying }
+    guard let runwaySeconds, runwaySeconds.isFinite, playbackRate.isFinite,
+          runwaySeconds < 10 * max(1, playbackRate) else { return .keepPlaying }
+    // A fresh measurement picks the rung again; the block a refusal left only
+    // stops another prepared ask, never this.
+    if let link, let next = autoRecoveryCandidate(candidates, current: current, rejected: rejected,
+                                                  linkCeiling: link, currentCost: verdict?.downsideCost) {
+        return .reopen(next)
+    }
+    guard !rejected.contains(refused.candidate.id),
+          let standing = candidates.first(where: { $0.id == refused.candidate.id && $0.hasValidIdentity })
+    else { return .keepPlaying }
+    return .reopen(standing)
+}
+
 /// A fragment cadence proof is valid only inside the inspected interval.
 /// Cap the loaded planner there before freezing a target; never move a frozen
 /// anchor or borrow timing from a different media fragment.
@@ -1832,6 +1951,41 @@ enum PlayerOpenIntent: Equatable {
         if case .routeReopen = self { return true }
         return false
     }
+}
+
+/// One title's chance to move from SDR to HDR after its display gains HDR.
+struct DisplayHDRUpgradeState: Equatable {
+    struct Request: Equatable {
+        let selection: PrePlaySelection
+        let quality: PlaybackQuality
+    }
+    struct Answer: Equatable {
+        let request: Request
+        let claim: DisplayHDRSource.Claim
+    }
+    /// Bounds a display or a server that never settles on one answer.
+    static let askLimit = 6
+    /// A replacement was started. There is one per title, whatever became of it.
+    var attempted = false
+    var asks = 0
+    /// What the server last answered with SDR. The same choices are worth
+    /// asking again once the display claims more, such as Dolby Vision.
+    var answered: Answer?
+
+    func mayAsk(_ request: Request, claim: DisplayHDRSource.Claim) -> Bool {
+        asks < Self.askLimit && answered != Answer(request: request, claim: claim)
+    }
+}
+
+/// Where the player reads the display's HDR answer, so a test can change it.
+struct DisplayHDRSource {
+    struct Claim: Equatable {
+        let hdr: Bool
+        let dolbyVision: Bool
+    }
+    var claim: @MainActor () -> Claim = { Caps.displayHDRClaim }
+    var enabled = Caps.isTVOS
+    var quiet: Duration = .milliseconds(AudioRouteReopenState.quietMs)
 }
 
 /// The bound half of a same-session stall reopen: the exact predecessor the

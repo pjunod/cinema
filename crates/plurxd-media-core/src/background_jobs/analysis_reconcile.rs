@@ -1,6 +1,7 @@
-//! Reconciliation of pre-worker analysis requests whose engine, source or
-//! target changed. The admin page previews and applies it; the fragment-index
-//! worker applies the retired-engine half of it on every pass
+//! Reconciliation of pre-worker analysis requests whose engine, source,
+//! target or copy recipe changed. The admin page previews and applies the
+//! first three; the fragment-index worker applies the retired-engine and
+//! retired-recipe parts on every pass
 //! (`AppState::reconcile_retired_analysis_requests`).
 
 use std::collections::BTreeMap;
@@ -24,13 +25,22 @@ pub struct ReconcileContext<'a> {
     pub node_id: &'a str,
     pub jobs: Option<&'a plurxd_cluster::cluster::Jobs>,
     pub peers: Option<&'a dyn PeerEngines>,
+    /// This binary's build label, compared with what every peer reports
+    /// before a recipe is called retired ([`every_member_runs_this_build`]).
+    pub build: &'a str,
 }
 
 /// Only the activity transport interprets peer replies. An unavailable
 /// inventory must still refuse reconciliation, even if local facts exist.
 #[async_trait::async_trait]
 pub trait PeerEngines: Send + Sync {
-    async fn extend_engines(&self, engines: &mut BTreeMap<String, String>) -> Result<(), ApiError>;
+    /// Add each fresh peer's engine digest and, where it reports one, its
+    /// binary's build label.
+    async fn extend_engines(
+        &self,
+        engines: &mut BTreeMap<String, String>,
+        builds: &mut BTreeMap<String, String>,
+    ) -> Result<(), ApiError>;
 }
 
 /// The candidate reasons the background reconciler acts on, one per
@@ -40,6 +50,9 @@ pub trait PeerEngines: Send + Sync {
 /// changes stay with the operator's page.
 pub(crate) const RETIRED_ENGINE_REASON: &str = "engine_changed";
 pub(crate) const ABSENT_TARGET_REASON: &str = "target_changed";
+/// The engine still runs, but no live worker's copy recipe yields the queued
+/// build's pipeline digest any more ([`recipe_candidate_in`]).
+pub(crate) const RETIRED_RECIPE_REASON: &str = "recipe_changed";
 
 #[derive(Serialize)]
 pub struct Candidate {
@@ -67,8 +80,9 @@ const LIVE_ENGINES_TTL: std::time::Duration = std::time::Duration::from_secs(90)
 /// The engines live workers ran at the last inventory read, or `None` when
 /// there has been none recently. Feeds the enqueue caps
 /// (`enqueue_analysis_request_with`, `enqueue_or_promote_subtitle_source_with`),
-/// which treat `None` as "count every active row". Carries no membership:
-/// the caps' stranded rule needs only the digests.
+/// which treat `None` as "count every active row", and the rule for which
+/// failures can run again, which compares a request with what its own target
+/// reports. Carries no membership, so a node missing here is unknown, not gone.
 pub fn live_engines_snapshot() -> Option<std::sync::Arc<LiveAnalysisEngines>> {
     let guard = LIVE_ENGINES.read().ok()?;
     let (at, live) = guard.as_ref()?;
@@ -88,11 +102,40 @@ fn publish_live_engines(engines: &BTreeMap<String, String>) {
 /// Every live worker's fragment-index engine digest by node: this node's,
 /// when its engine is current, and each voter peer whose activity snapshot
 /// reported one inside the last 30 seconds. A node absent here retires
-/// nothing: an unreported or stale worker is not evidence of a new engine.
+/// nothing, neither its failures nor its queued requests: an unreported or
+/// stale worker is not evidence of a new engine.
 pub async fn engines_in(ctx: ReconcileContext<'_>) -> Result<BTreeMap<String, String>, ApiError> {
-    let engines = read_engines(ctx).await?;
+    Ok(inventory_in(ctx).await?.0)
+}
+
+/// [`engines_in`], with the build label each of those workers reported.
+async fn inventory_in(
+    ctx: ReconcileContext<'_>,
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), ApiError> {
+    let (engines, builds) = read_engines(ctx).await?;
     publish_live_engines(&engines);
-    Ok(engines)
+    Ok((engines, builds))
+}
+
+/// Whether every committed member reports, fresh, an engine and this very
+/// build. A copy recipe is code, not only an engine: a member on another
+/// build may still yield a digest this one no longer does, and a silent one
+/// may be on any build. Until all agree, no recipe is known to be retired.
+/// A build that cannot name its commit agrees with nobody but itself.
+fn every_member_runs_this_build(
+    ctx: ReconcileContext<'_>,
+    live: &LiveAnalysisEngines,
+    builds: &BTreeMap<String, String>,
+) -> bool {
+    live.every_member_reports()
+        && live.members.as_ref().is_some_and(|members| {
+            members.iter().all(|member| {
+                member == ctx.node_id
+                    || (ctx.build != "unknown"
+                        && !ctx.build.ends_with("-dirty")
+                        && builds.get(member).is_some_and(|build| build == ctx.build))
+            })
+        })
 }
 
 /// The committed members, this node included, for the absent-target remedy:
@@ -102,8 +145,11 @@ async fn read_members(ctx: ReconcileContext<'_>) -> Option<std::collections::BTr
     ctx.jobs?.reconciliation_members(ctx.node_id).await.ok()
 }
 
-async fn read_engines(ctx: ReconcileContext<'_>) -> Result<BTreeMap<String, String>, ApiError> {
+async fn read_engines(
+    ctx: ReconcileContext<'_>,
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), ApiError> {
     let mut engines = BTreeMap::new();
+    let mut builds = BTreeMap::from([(ctx.node_id.to_owned(), ctx.build.to_owned())]);
     if crate::ffmpeg::fragment_index_engine_is_current().await {
         engines.insert(
             ctx.node_id.to_owned(),
@@ -112,11 +158,11 @@ async fn read_engines(ctx: ReconcileContext<'_>) -> Result<BTreeMap<String, Stri
     }
     if let (Some(jobs), Some(peers)) = (ctx.jobs, ctx.peers) {
         if !jobs.clustered() {
-            return Ok(engines);
+            return Ok((engines, builds));
         }
-        peers.extend_engines(&mut engines).await?;
+        peers.extend_engines(&mut engines, &mut builds).await?;
     }
-    Ok(engines)
+    Ok((engines, builds))
 }
 
 /// Whether `old` should be replaced, and by what — the same decision for an
@@ -138,7 +184,11 @@ pub async fn candidate_in(
         eligible: false,
         replacement: None,
     };
-    if old.state != "queued" || !old.result_cache_key.is_empty() || old.cancel_requested {
+    // A submitted request is decided below: only a retired engine frees it.
+    let submitted = old.state == "submitted" && old.component == "fragment_index";
+    if !(submitted || (old.state == "queued" && old.result_cache_key.is_empty()))
+        || old.cancel_requested
+    {
         row.reason = "worker_owned";
         return Ok(row);
     }
@@ -187,6 +237,20 @@ pub async fn candidate_in(
         row.reason = "worker_unknown";
         return Ok(row);
     };
+    // Its build is a worker's to run while some engine still yields it.
+    // The write checks the build again; this keeps a preview from offering a
+    // row it would refuse.
+    if submitted
+        && (engines.values().any(|live| live == &old.pipeline_version)
+            || ctx
+                .store
+                .cluster_fragment_index_job(&old.result_cache_key, &old.target_node_id)
+                .await?
+                .is_none_or(|build| build.state != "queued"))
+    {
+        row.reason = "worker_owned";
+        return Ok(row);
+    }
     // The forced-successor uniqueness key deliberately spans target nodes.
     // A same-engine rebuild cannot be replaced while its old slot is active.
     if old.force_rebuild
@@ -266,6 +330,141 @@ pub async fn candidate_in(
     Ok(row)
 }
 
+/// Requests whose queued build some worker was found able to make, and when.
+/// A backlog waits for days, and each check reads the file's facts from the
+/// Store. This binary's recipes cannot change while it runs, so only a changed
+/// file fact or engine can end the answer; one is noticed a TTL later, and an
+/// engine nobody runs any more is the retired-engine half's to find.
+static LIVE_RECIPES: std::sync::Mutex<BTreeMap<String, std::time::Instant>> =
+    std::sync::Mutex::new(BTreeMap::new());
+const LIVE_RECIPE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// Past this many a new answer is not kept, only checked again.
+const LIVE_RECIPES_MAX: usize = 8_192;
+
+fn recipe_recently_live(request_id: &str) -> bool {
+    LIVE_RECIPES.lock().is_ok_and(|seen| {
+        seen.get(request_id)
+            .is_some_and(|at| at.elapsed() < LIVE_RECIPE_TTL)
+    })
+}
+
+fn remember_live_recipe(request_id: &str) {
+    let Ok(mut seen) = LIVE_RECIPES.lock() else {
+        return;
+    };
+    if seen.len() >= LIVE_RECIPES_MAX {
+        seen.retain(|_, at| at.elapsed() < LIVE_RECIPE_TTL);
+    }
+    if seen.len() < LIVE_RECIPES_MAX {
+        seen.insert(request_id.to_owned(), std::time::Instant::now());
+    }
+}
+
+/// The replacement for a submitted request whose queued build no live worker
+/// can make although its engine still runs, or `None` when some worker can.
+///
+/// A build's pipeline digest covers more than the engine: the copy argv and
+/// the revisions of the parsers and transforms compiled into the binary. A
+/// release that moves one of them leaves every queued build of the old recipe
+/// unmakeable, and nothing else retires it, because its engine is live.
+///
+/// The answer is computed for this row from the file's current facts: every
+/// identity any node may build, whatever its Dolby Vision capability, under
+/// every live engine. The caller has established that every member runs this
+/// build, so this node's recipe code speaks for all of them. The successor
+/// keeps the engine, target and video identity; the worker that resolves it
+/// derives the current digest, and settles an identity nothing emits any more
+/// as `pipeline_superseded`.
+///
+/// Its generation names the predecessor. The ordinary generation covers the
+/// engine but not the recipe, so it is the one the old request already holds.
+///
+/// A forced rebuild is left alone: its uniqueness slot spans the engine and
+/// identity, so the Store refuses a same-engine successor while it is active.
+async fn recipe_candidate_in(
+    ctx: ReconcileContext<'_>,
+    old: &AnalysisRequest,
+    live: &LiveAnalysisEngines,
+) -> Result<Option<NewAnalysisRequest>, ApiError> {
+    if old.state != "submitted"
+        || old.component != "fragment_index"
+        || old.cancel_requested
+        || old.force_rebuild
+        || old.requested_generation.starts_with("predict:")
+        || old
+            .pipeline_version
+            .starts_with(plurx_core::store::analysis_coordination::PIPELINE_PREFIX)
+    {
+        return Ok(None);
+    }
+    if recipe_recently_live(&old.request_id) {
+        return Ok(None);
+    }
+    let Some(build) = ctx
+        .store
+        .cluster_fragment_index_job(&old.result_cache_key, &old.target_node_id)
+        .await?
+        .filter(|build| build.state == "queued")
+    else {
+        return Ok(None);
+    };
+    let Some(file) = ctx
+        .store
+        .get_file(old.file_id)
+        .await?
+        .filter(|file| file.size == old.source_size && file.mtime == old.source_mtime)
+    else {
+        return Ok(None);
+    };
+    let videos = match crate::fragindex::video_identity_options_any_node(ctx.store, &file).await {
+        Ok(videos) => videos,
+        // Without the file's transform facts nothing is known to be retired.
+        Err(error) => {
+            tracing::debug!(%error, file_id = file.id, "reading a queued build's recipe facts");
+            return Ok(None);
+        }
+    };
+    let engines = live.digests();
+    if videos.is_empty() {
+        return Ok(None);
+    }
+    if videos.iter().any(|(video, _)| {
+        engines.iter().any(|engine| {
+            crate::fragment_index_cluster::pipeline_digest(&file, engine, *video)
+                == build.pipeline_sha256
+        })
+    }) {
+        remember_live_recipe(&old.request_id);
+        return Ok(None);
+    }
+    let generation = plurx_core::segplan::argv_fingerprint(&[
+        "analysis-recipe-successor".to_owned(),
+        old.request_id.clone(),
+    ]);
+    // Derived from the row alone, so two voters racing on it, each holding
+    // the same snapshot, write one successor.
+    let request_id = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(RETIRED_RECIPE_REASON, old))
+            .map_err(|error| ApiError::Internal(error.to_string()))?,
+    ));
+    Ok(Some(NewAnalysisRequest {
+        request_id,
+        file_id: old.file_id,
+        source_size: old.source_size,
+        source_mtime: old.source_mtime,
+        component: old.component.clone(),
+        pipeline_version: old.pipeline_version.clone(),
+        video_identity: old.video_identity.clone(),
+        requested_generation: generation,
+        priority: old.priority.clone(),
+        trigger: old.trigger.clone(),
+        force_rebuild: false,
+        target_node_id: old.target_node_id.clone(),
+        not_before_ms: 0,
+        created_at_ms: 0,
+    }))
+}
+
 const RECONCILE_PAGE: i64 = 100;
 
 /// Requests the background reconciler replaced, by candidate reason.
@@ -273,21 +472,25 @@ static RECONCILED_ENGINE_CHANGED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static RECONCILED_TARGET_CHANGED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static RECONCILED_RECIPE_CHANGED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// Stranded subtitle-source requests the background reconciler retired.
 static RETIRED_SUBTITLE_SOURCES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 pub fn prometheus() -> String {
     format!(
-        "# HELP plurx_analysis_reconciled_total Pre-worker analysis requests the fragment-index worker replaced onto a live engine, by reason.\n\
+        "# HELP plurx_analysis_reconciled_total Queued or unclaimed fragment-index requests replaced onto a live engine, by reason.\n\
          # TYPE plurx_analysis_reconciled_total counter\n\
          plurx_analysis_reconciled_total{{reason=\"{RETIRED_ENGINE_REASON}\"}} {}\n\
          plurx_analysis_reconciled_total{{reason=\"{ABSENT_TARGET_REASON}\"}} {}\n\
+         plurx_analysis_reconciled_total{{reason=\"{RETIRED_RECIPE_REASON}\"}} {}\n\
          # HELP plurx_analysis_subtitle_sources_retired_total Queued subtitle-source requests retired because no live worker runs their engine.\n\
          # TYPE plurx_analysis_subtitle_sources_retired_total counter\n\
          plurx_analysis_subtitle_sources_retired_total {}\n",
         RECONCILED_ENGINE_CHANGED.load(std::sync::atomic::Ordering::Relaxed),
         RECONCILED_TARGET_CHANGED.load(std::sync::atomic::Ordering::Relaxed),
+        RECONCILED_RECIPE_CHANGED.load(std::sync::atomic::Ordering::Relaxed),
         RETIRED_SUBTITLE_SOURCES.load(std::sync::atomic::Ordering::Relaxed)
     )
 }
@@ -308,6 +511,9 @@ pub struct ReconcileReport {
     /// Of `retired`, the rows whose target is absent from committed
     /// membership (re-homed through the reassign path).
     pub absent_target: usize,
+    /// Of `retired`, the rows whose engine still runs but whose queued build
+    /// is of a recipe no live worker makes.
+    pub retired_recipe: usize,
     /// Stranded rows whose target is a member with no fresh engine report:
     /// nothing is retired on the absence of evidence.
     pub skipped_unfresh: usize,
@@ -327,8 +533,9 @@ pub struct ReconcileReport {
 /// attempt sweep never retires it, and it counts against the active cap.
 ///
 /// Which rows: exactly the ones [`LiveAnalysisEngines`] calls stranded, the
-/// rule the queue health's `incompatible` and the enqueue caps also use, so
-/// the pass and the metric agree. A row some live worker can still claim
+/// rule the queue health's `incompatible` and the enqueue caps also use. The
+/// health counts only pre-worker rows; the pass and the caps also cover a
+/// submitted row whose build is unclaimed. A row some live worker can still claim
 /// (its own target, or another idle member through the claim's cross-node
 /// arm) is left alone. Of the stranded rows: a target that reports, fresh, a
 /// different engine gets the row replaced onto that engine; a target absent
@@ -345,6 +552,10 @@ pub struct ReconcileReport {
 /// discovery, so leaving it stops that file's coverage for good. See
 /// [`retire_stranded_subtitles`].
 ///
+/// A build can be as unclaimable while its engine runs, when a release moved
+/// the recipe around that engine. Those rows are replaced only while every
+/// member runs this build: see [`recipe_candidate_in`].
+///
 /// `cursor` persists across passes so a large table is walked, not re-read
 /// from its first page; `own_targets_only` keeps a learner to the rows that
 /// name it.
@@ -354,17 +565,19 @@ pub async fn reconcile_retired(
     limit: usize,
     own_targets_only: bool,
 ) -> Result<ReconcileReport, ApiError> {
+    let (engines, builds) = inventory_in(ctx).await?;
     let live = LiveAnalysisEngines {
-        engines: engines_in(ctx).await?,
+        engines,
         members: read_members(ctx).await,
     };
-    reconcile_retired_against(ctx, &live, cursor, limit, own_targets_only).await
+    reconcile_retired_against(ctx, &live, &builds, cursor, limit, own_targets_only).await
 }
 
 /// [`reconcile_retired`] against an inventory already read.
 pub async fn reconcile_retired_against(
     ctx: ReconcileContext<'_>,
     live: &LiveAnalysisEngines,
+    builds: &BTreeMap<String, String>,
     cursor: &mut String,
     limit: usize,
     own_targets_only: bool,
@@ -373,6 +586,7 @@ pub async fn reconcile_retired_against(
     if live.engines.is_empty() {
         return Ok(report);
     }
+    let one_build = every_member_runs_this_build(ctx, live, builds);
     while report.scanned < limit {
         let page = ctx
             .store
@@ -392,19 +606,38 @@ pub async fn reconcile_retired_against(
                 subtitles.push(old);
                 continue;
             }
-            // Cheap filters first: only queued, unowned fragment-index rows
-            // can be candidates, and a row some live worker can claim is not
-            // stranded. Neither needs a Store read.
+            // Cheap filters first: a row some live worker can claim is not
+            // stranded (`remedy`), and that needs no Store read. Whether a
+            // submitted row's build is still unclaimed is the write's check.
             if (own_targets_only && old.target_node_id != ctx.node_id)
-                || old.state != "queued"
                 || old.component != "fragment_index"
-                || !old.result_cache_key.is_empty()
                 || old.cancel_requested
             {
                 continue;
             }
             let (reassign, reason, counter) = match live.remedy(old) {
-                None => continue,
+                None => {
+                    if one_build {
+                        if let Some(replacement) = recipe_candidate_in(ctx, old, live).await? {
+                            report.retired += 1;
+                            report.retired_recipe += 1;
+                            if ctx
+                                .store
+                                .reconcile_analysis_request(
+                                    old,
+                                    &replacement,
+                                    crate::clock::clock_ms(),
+                                )
+                                .await?
+                            {
+                                report.replaced += 1;
+                                RECONCILED_RECIPE_CHANGED
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 // Collected above; a subtitle source never gets this far.
                 Some(StrandedRemedy::SubtitleSource) => continue,
                 Some(StrandedRemedy::TargetSilent) => {

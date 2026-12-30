@@ -150,6 +150,20 @@ class SharedArtworkTest {
         assertEquals(before, SharedArtworkBudget.compressed.retainedBytes())
     }
 
+    @Test fun aPictureTakesABufferNearItsOwnSizeNotTheWholeLimit() {
+        val picture = ByteArray(200_000) { it.toByte() }
+        for (declared in listOf(picture.size.toLong(), -1L)) {
+            val (bytes, length) = readSharedArtwork(okio.Buffer().write(picture), declared)
+            assertEquals(picture.size, length)
+            assertArrayEquals(picture, bytes.copyOf(length))
+            assertTrue("$declared took ${bytes.size}", bytes.size <= 2 * picture.size)
+        }
+        // Exactly the limit is a picture; one byte more is refused, whatever length was declared.
+        assertEquals(1000, readSharedArtwork(okio.Buffer().write(ByteArray(1000)), -1, 1000).second)
+        for (declared in listOf(-1L, 10L)) assertThrows(IllegalArgumentException::class.java) { readSharedArtwork(okio.Buffer().write(ByteArray(1001)), declared, 1000) }
+        assertThrows(IllegalArgumentException::class.java) { readSharedArtwork(okio.Buffer(), -1) }
+    }
+
     @Test fun arbitraryPackageLocalPlanCannotBypassAuthenticatedFactory(): Unit = runBlocking {
         var attempted = false
         val rejected = runCatching {

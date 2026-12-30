@@ -8,7 +8,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(guideChannelCount: 77)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openLibrary(origin: origin)
+        let app = openLibrary(origin: origin, liveTvView: "list")
         defer { app.terminate() }
         remote.press(.menu)
         let tab = app.viewerTab("Live TV")
@@ -65,7 +65,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(guideChannelCount: 77)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openLibrary(origin: origin)
+        let app = openLibrary(origin: origin, liveTvView: "list")
         defer { app.terminate() }
         remote.press(.menu)
         let tab = app.viewerTab("Live TV")
@@ -107,11 +107,66 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
 
     }
 
+    /// Small, Medium and Large resize the picture where it is, on the page;
+    /// Full is the same press as selecting the picture. One tuner session
+    /// carries through all of it.
+    func testPictureSizesResizeInPlaceAndFullOpensFullScreen() throws {
+        let server = try TVNavigationServer()
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openSignIn(origin: origin, liveTvView: "list")
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        let tab = app.viewerTab("Live TV")
+        reachForSetup(tab, in: app, limit: 8)
+        remote.press(.select)
+        let channel = app.buttons["live-tv-channel-12.1"]
+        reachForSetup(channel, in: app, limit: 8)
+        remote.press(.select)
+        let reveal = app.buttons["live-player-reveal"]
+        XCTAssertTrue(reveal.waitForExistence(timeout: 15), app.debugDescription)
+        remote.press(.menu)
+        assertFocus(channel, in: app, context: "Full screen Back returns to the page with the picture playing")
+        let picture = app.buttons["live-picture"]
+        XCTAssertTrue(picture.waitForExistence(timeout: 5), app.debugDescription)
+
+        var widths: [CGFloat] = []
+        for size in ["small", "medium", "large"] {
+            let control = app.buttons["live-picture-" + size]
+            reachForSetup(control, in: app, limit: 16)
+            remote.press(.select)
+            let chosen = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in control.isSelected }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [chosen], timeout: 3), .completed, app.debugDescription)
+            assertFocus(control, in: app, context: "Picture \(size) keeps focus after resizing")
+            widths.append(picture.frame.width)
+            XCTAssertFalse(reveal.exists, "A size is a size of the page's picture, not full screen")
+        }
+        XCTAssertLessThan(widths[0], widths[1], "Medium is larger than Small")
+        XCTAssertLessThan(widths[1], widths[2], "Large is larger than Medium")
+
+        let guide = app.buttons["Guide"]
+        reachForSetup(guide, in: app, limit: 16)
+        remote.press(.select)
+        XCTAssertTrue(app.scrollViews["live-guide-grid"].waitForExistence(timeout: 5), app.debugDescription)
+        let medium = app.buttons["live-picture-medium"]
+        XCTAssertTrue(medium.isSelected, "Guide keeps its own size; On now was left at Large")
+        reachForSetup(medium, in: app, limit: 16)
+        assertFocus(medium, in: app, context: "Guide with the picture above the grid")
+
+        let full = app.buttons["live-picture-full"]
+        reachForSetup(full, in: app, limit: 6)
+        assertFocus(full, in: app, context: "Picture Full")
+        remote.press(.select)
+        XCTAssertTrue(reveal.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(server.requestCount("POST /api/v1/live-tv/channels/news/sessions"), 1,
+                       "Resizing and going full screen never retune")
+    }
+
     func testLiveFullscreenRevealMoreReportAndBackRetainSession() throws {
         let server = try TVNavigationServer(activeDvrRecording: true)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openSignIn(origin: origin)
+        let app = openSignIn(origin: origin, liveTvView: "list")
         defer { app.terminate() }
         signInToFixture(in: app)
         let tab = app.viewerTab("Live TV")
@@ -209,6 +264,66 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         remote.press(.menu)
         assertFocus(channel, in: app, context: "Live fullscreen Back restores channel")
         XCTAssertEqual(server.requestCount("POST /api/v1/live-tv/channels/news/sessions"), 1)
+    }
+
+    /// Marquee hides the system tab bar. Back on a tab's first page used to
+    /// hand focus to that hidden bar, and nothing on screen was focused.
+    func testMarqueeBackReachesItsTopBarThenHome() throws {
+        let server = try TVNavigationServer(homeTitles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openSignIn(origin: origin, layout: .marquee, liveTvView: "list")
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        let tab = app.viewerTab("Live TV")
+        XCTAssertTrue(tab.waitForExistence(timeout: 45), app.debugDescription)
+        reachForSetup(tab, in: app, limit: 8)
+        remote.press(.select)
+        let row = app.buttons["live-tv-channel-12.1"]
+        XCTAssertTrue(row.waitForExistence(timeout: 15), app.debugDescription)
+        reachForSetup(row, in: app, limit: 8)
+        remote.press(.menu)
+        let bar = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'viewer-tab-' AND hasFocus == true")).firstMatch
+        XCTAssertTrue(bar.waitForExistence(timeout: 5), "Back must land on the top bar: \(app.debugDescription)")
+        remote.press(.menu)
+        waitUntil("Back from the top bar opens Home", app: app, timeout: 5) { app.viewerTab("Home").isSelected && bar.exists }
+    }
+
+    /// Recordings used to be the only view television remembered, in every
+    /// layout. Only the first launch chooses a starting view.
+    func testOnNowOpensNextTimeAfterReturningFromRecordings() throws {
+        let server = try TVNavigationServer()
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openSignIn(origin: origin, liveTvView: "list")
+        // Drop the view argument and its value so the restart reads the saved view.
+        app.launchArguments.removeLast(2)
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        let page = app.otherElements["root-screen-Live TV"]
+        let onNow = page.buttons["On now"], recordings = page.buttons["Recordings"]
+        let channel = app.buttons["live-tv-channel-12.1"], rules = app.buttons["chip:rules"]
+        func enterLiveTv() {
+            let tab = app.viewerTab("Live TV")
+            XCTAssertTrue(tab.waitForExistence(timeout: 45), app.debugDescription)
+            reachForSetup(tab, in: app, limit: 8)
+            remote.press(.select)
+            XCTAssertTrue(onNow.waitForExistence(timeout: 15), app.debugDescription)
+        }
+        enterLiveTv()
+        assertFocus(channel, in: app, context: "Live TV starts on a channel", timeout: 15)
+        reachForSetup(recordings, in: app, limit: 16)
+        assertFocus(recordings, in: app, context: "Recordings opener")
+        remote.press(.select)
+        waitUntil("Recordings opens", app: app, timeout: 10) { rules.exists && !channel.exists }
+        reachForSetup(onNow, in: app, limit: 8)
+        remote.press(.select)
+        waitUntil("On now opens", app: app, timeout: 10) { channel.exists && !rules.exists }
+        app.terminate()
+        app.launch()
+        enterLiveTv()
+        waitUntil("Live TV opens on On now after a restart", app: app, timeout: 10) { channel.exists }
+        XCTAssertFalse(rules.exists)
     }
 }
 #endif

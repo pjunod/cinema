@@ -785,6 +785,7 @@ async fn a_voter_that_fails_during_startup_is_reported_not_awaited() {
         emulate_p3a_watermark_handler: false,
         role: Default::default(),
         emulate_pre_learner_heartbeat: false,
+        hold_apply_at_start_ms: 0,
         instrument_store_operations: false,
     };
 
@@ -1127,8 +1128,12 @@ fn the_request_and_response_encoding_is_stable() {
         r#""ShutdownHandoff""#
     );
     assert_eq!(
-        serde_json::to_string(&Request::StartWriteLoad { writer: 2 }).expect("encode"),
-        r#"{"StartWriteLoad":{"writer":2}}"#
+        serde_json::to_string(&Request::StartWriteLoad {
+            writer: 2,
+            lanes: 16
+        })
+        .expect("encode"),
+        r#"{"StartWriteLoad":{"writer":2,"lanes":16}}"#
     );
     assert_eq!(
         serde_json::to_string(&Response::ShutdownHandoff {
@@ -1174,6 +1179,14 @@ async fn every_argument_rejection_names_what_was_wrong() {
         (
             vec!["harness", "leader-shutdown-load", "extra"],
             "leader-shutdown-load accepts no arguments",
+        ),
+        (
+            vec!["harness", "leader-shutdown-concurrent-load", "extra"],
+            "leader-shutdown-concurrent-load accepts no arguments",
+        ),
+        (
+            vec!["harness", "held-leader", "bogus"],
+            "unknown held-leader case bogus",
         ),
         (
             vec!["harness", "node"],
@@ -1262,6 +1275,7 @@ async fn startup_error_with_an_occupied_port(occupied: Occupied) -> String {
         emulate_p3a_watermark_handler: false,
         role: Default::default(),
         emulate_pre_learner_heartbeat: false,
+        hold_apply_at_start_ms: 0,
         instrument_store_operations: false,
     };
     let mut voter = NodeProcess::spawn(&harness_binary(), &launch).expect("spawn the voter");
@@ -1443,6 +1457,7 @@ fn a_voter_config_lands_in_its_own_data_directory() {
         emulate_p3a_watermark_handler: false,
         role: Default::default(),
         emulate_pre_learner_heartbeat: false,
+        hold_apply_at_start_ms: 0,
         instrument_store_operations: false,
     };
 
@@ -1518,6 +1533,7 @@ async fn a_malformed_request_is_answered_and_the_voter_keeps_serving() {
         emulate_p3a_watermark_handler: false,
         role: Default::default(),
         emulate_pre_learner_heartbeat: false,
+        hold_apply_at_start_ms: 0,
         instrument_store_operations: false,
     };
     // Driven as a raw child rather than through `NodeProcess`, which can only

@@ -538,6 +538,10 @@ pub struct JobManager {
     /// Content jobs this node cannot currently read. These exclusions remain
     /// node-local so another voter can claim the row immediately.
     fragment_index_refusals: Mutex<HashMap<String, i64>>,
+    /// Where the searches for a build and for a subtitle job to ask for a
+    /// reader with stand on each full disk.
+    fragment_reader_search: crate::background_jobs::ReaderSearch,
+    pub(crate) subtitle_reader_search: crate::background_jobs::ReaderSearch,
     /// Copy-video identities this executor found it cannot emit for another
     /// node's fragment-index request, with when it found that. The claim
     /// leaves other nodes' rows naming one of them alone, so an idle node
@@ -580,6 +584,8 @@ pub struct JobManager {
     /// cannot block scans or disk cleanup; this flag is the corresponding
     /// single-flight guarantee when a slow provider outlives its interval.
     retrying_artwork: std::sync::atomic::AtomicBool,
+    /// One title logo pass at a time, for the same reason.
+    fetching_title_logos: std::sync::atomic::AtomicBool,
     /// Maintenance jobs this process is running now. A run record from this
     /// node that is not here was left by a process that stopped.
     maintenance_running: Arc<std::sync::Mutex<std::collections::HashSet<MaintenanceJob>>>,
@@ -1106,6 +1112,15 @@ impl Drop for ArtworkRetryGuard {
     }
 }
 
+/// Clears [`JobManager::fetching_title_logos`] however the pass ends.
+struct TitleLogoGuard(Arc<JobManager>);
+
+impl Drop for TitleLogoGuard {
+    fn drop(&mut self) {
+        self.0.fetching_title_logos.store(false, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 struct ArtworkSweepResult {
     repaired: usize,
@@ -1532,8 +1547,15 @@ impl AnalysisRetryPolicy {
 
 /// A census request has no copy recipe yet. Its versioned identity gives it
 /// a stable generation independent of both provisional and canonical recipes.
-/// Advance this when a new census regime must reopen historical requests.
-const HEVC_CENSUS_ANALYSIS_IDENTITY: &str = "hevc-census/v1";
+/// A finished request blocks another of the same generation for good, so the
+/// identity advances with the census reader: a reader that tries inconclusive
+/// films again has to be able to ask for them. Reader 1 asked as `v2`.
+fn hevc_census_analysis_identity() -> String {
+    format!(
+        "hevc-census/v{}",
+        plurx_core::transcode::hevc_census::READER + 1
+    )
+}
 
 /// Why a cluster-job attestation did not produce a usable source.
 ///
@@ -1560,7 +1582,7 @@ fn attestation_failure_code(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AnalysisResolutionError {
     /// Ownership already moved. A stale resolver deliberately writes nothing.
     ClaimLost,
@@ -1571,6 +1593,24 @@ enum AnalysisResolutionError {
         charge_attempt: bool,
     },
     Terminal(&'static str),
+    /// The build this request resolves to has already ended. The request
+    /// ends with that build's own code ([`ended_build_code`]).
+    BuildEnded(String),
+}
+
+/// The code a request ends with when the `(cache_key, target)` build it
+/// would hand off to is already failed or cancelled. It is the build's own
+/// last code: the request is the same piece of work reaching the same end,
+/// so a verdict about the file settles the request as it settled the build,
+/// and any other failure is counted under the cause it belongs to, once.
+/// `job_terminal` only stands in for a build that recorded no code.
+fn ended_build_code(build_code: &str) -> String {
+    let usable = !build_code.is_empty()
+        && build_code.len() <= 64
+        && build_code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    if usable { build_code } else { "job_terminal" }.to_owned()
 }
 
 /// Remember contention throughout a source read, even if playback ends before
@@ -1703,6 +1743,10 @@ const LANE_WAIT_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 /// Maximum posterless rows one artwork-retry pass may claim. The durable
 /// per-item attempt stamp drains a larger backlog over successive passes.
 const ARTWORK_RETRY_BATCH: i64 = 200;
+
+/// Maximum titles one pass asks TMDB for a logo. Newest titles go first, and a
+/// library that predates logos fills in over successive passes.
+const TITLE_LOGO_BATCH: i64 = 200;
 
 /// Artwork slots maintained by the automatic retry path. Seasons and
 /// episodes have one card image; movies and shows also own a hero backdrop.
@@ -2225,6 +2269,8 @@ async fn fragment_index_video_identities(
     ))
 }
 
+pub use crate::fragindex::fragment_index_video_identity_options;
+
 /// The one pipeline a caller that can only carry one should work on.
 ///
 /// The durable analysis request (`POST /files/{id}/analysis`) is admin-issued,
@@ -2240,37 +2286,7 @@ async fn fragment_index_video_identities(
 /// Dolby Vision title it would re-derive the pipeline that already exists.
 /// The file would sit at `partial` through every click of a button that ran a
 /// whole-file hash to change nothing.
-/// Every copy-video identity this node would build for a file, paired with the
-/// argv fingerprint that names it.
-pub async fn fragment_index_video_identity_options(
-    store: &dyn Store,
-    file: &MediaFile,
-    have_dovi: bool,
-    convert: bool,
-) -> Result<Vec<(plurx_core::transcode::CopyVideoOptions, String)>, StoreError> {
-    let probe_json = store.get_file_probe_json(file.id).await?;
-    let refit = crate::dv_refit_serving::index_digest(store, file, convert)
-        .await
-        .map_err(StoreError::Task)?;
-    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
-        .await
-        .map_err(StoreError::Task)?;
-    Ok(crate::fragindex::video_identities_with_transforms(
-        file,
-        probe_json.as_deref(),
-        have_dovi,
-        convert,
-        refit,
-        hdr10plus,
-    )
-    .into_iter()
-    .map(|video| {
-        let fingerprint = crate::fragindex::identity_for(file, video).argv_fingerprint;
-        (video, fingerprint)
-    })
-    .collect())
-}
-
+///
 /// Which identity a request is asking for.
 ///
 /// A request that names one gets exactly that: three requests with distinct
@@ -2373,6 +2389,14 @@ impl JobManager {
     /// Revalidate one bounded node-local page every interval. This deliberately
     /// does not take cluster job authority: both SQLite and hiqlite route the
     /// index rows through this process's local database, never through Raft.
+    ///
+    /// Ends once no row is left. Finding that out reads the whole table,
+    /// packed indexes included, so repeating it for the life of the process
+    /// is not free. `put` marks each new index as it stores it. One whose
+    /// stored form does not read back identically stays unmarked, and so
+    /// shows as unverified, until the next start; playback never reads the
+    /// marker. Another revision ships in another build, which starts the pass
+    /// again.
     pub async fn fragment_index_validation_loop(self: Arc<Self>, shutdown: CancellationToken) {
         let mut ticker = tokio::time::interval(FRAGMENT_INDEX_VALIDATION_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2398,6 +2422,9 @@ impl JobManager {
                             remaining = report.remaining,
                             "validated a node-local fragment-index page"
                         );
+                    }
+                    if report.remaining == 0 {
+                        break;
                     }
                 }
                 Err(error) => {
@@ -2505,6 +2532,8 @@ impl JobManager {
             producing_title: std::sync::Mutex::new(None),
             pretranscode_refusals: Mutex::new(HashMap::new()),
             fragment_index_refusals: Mutex::new(HashMap::new()),
+            fragment_reader_search: Default::default(),
+            subtitle_reader_search: Default::default(),
             analysis_executor_refusals: std::sync::Mutex::new(HashMap::new()),
             shared_pass_marks: Mutex::new(HashMap::new()),
             last_pretranscode_cache_sweep_ms: AtomicI64::new(0),
@@ -2516,6 +2545,7 @@ impl JobManager {
             subtitle_backfill_enqueued_process: AtomicU64::new(0),
             backfilling_genres: std::sync::atomic::AtomicBool::new(false),
             retrying_artwork: std::sync::atomic::AtomicBool::new(false),
+            fetching_title_logos: std::sync::atomic::AtomicBool::new(false),
             maintenance_running: Arc::default(),
             book_cover_workers: metadata::book::CoverMaterializationWorkers::default(),
             last_genre_backfill: Mutex::new(None),
@@ -2572,6 +2602,7 @@ impl JobManager {
             node_id: self.coordinator.node_id(),
             jobs: self.reconciliation.as_ref(),
             peers: self.peer_activity.as_deref(),
+            build: plurxd_version::version::BUILD,
         };
         let report = match crate::background_jobs::analysis_reconcile::reconcile_retired(
             ctx,
@@ -2599,6 +2630,7 @@ impl JobManager {
             tracing::info!(
                 scanned = report.scanned,
                 retired = report.retired,
+                retired_recipe = report.retired_recipe,
                 absent_target = report.absent_target,
                 replaced = report.replaced,
                 skipped_unfresh = report.skipped_unfresh,
@@ -3407,7 +3439,11 @@ impl JobManager {
         match stats.el_kind {
             TitleConstant::Consistent(TitleElKind::Mel) => Ok(None),
             TitleConstant::Consistent(TitleElKind::Fel) => {
-                let table = self.store.dv_refit_curves(file_id).await?;
+                // A quick fit's table says nothing about discarding the EL.
+                let table = self.store.dv_refit_curves(file_id).await?.filter(|table| {
+                    table.title.fit_version
+                        != plurx_core::transcode::dv_refit_quick::QUICK_FIT_VERSION
+                });
                 if table
                     .as_ref()
                     .is_some_and(|table| refit_keeps_el(&table.title))
@@ -5685,9 +5721,7 @@ impl JobManager {
                 ];
                 let before = crate::background_jobs::accepted_claims(&kinds);
                 #[cfg(unix)]
-                if transcode.fragment_worker_may_start()
-                    && !self.split_truehd_working.swap(true, Ordering::AcqRel)
-                {
+                if !self.split_truehd_working.swap(true, Ordering::AcqRel) {
                     let jobs = Arc::clone(&self);
                     let transcode = Arc::clone(&transcode);
                     tokio::spawn(async move {
@@ -5723,6 +5757,7 @@ impl JobManager {
                             lease_ms: policy.lease_ms,
                             renew_every: policy.renew_every(),
                             retry_ms: policy.backoff_base_ms,
+                            retry_max_ms: policy.backoff_max_ms,
                             metrics: jobs.analysis_metrics.clone(),
                             copy_memory: transcode.admissions().copy_memory(),
                         };
@@ -6019,6 +6054,10 @@ impl JobManager {
         }
         {
             let state = Arc::clone(self);
+            tokio::spawn(async move { state.backfill_audio_sample_entries().await });
+        }
+        {
+            let state = Arc::clone(self);
             tokio::spawn(async move { state.backfill_luminance_facts().await });
         }
         {
@@ -6059,6 +6098,72 @@ impl JobManager {
             Ok(None) => {}
             Err(error) => tracing::warn!(error = %error, "artwork retry lease failed"),
         }
+    }
+
+    /// One bounded pass over the titles whose logo is not known yet, run after
+    /// each artwork retry by the node that did it. Its own lease: a pass can
+    /// take minutes, and the artwork one would keep Fix Match and Refresh
+    /// artwork out for all of them. Neither needs keeping out, since a logo is
+    /// recorded only while the title still has the TMDB id it was asked for.
+    pub(super) async fn title_logo_pass(self: Arc<Self>) {
+        if self.fetching_title_logos.swap(true, Ordering::Relaxed) {
+            tracing::debug!("a title logo pass is already running; skipping this one");
+            return;
+        }
+        let _guard = TitleLogoGuard(Arc::clone(&self));
+        let lease = match self.acquire_job("provider:title-logos".to_owned()).await {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "title logo lease failed");
+                return;
+            }
+        };
+        let lost = lease.loss_token();
+        let publisher = lease.publisher(self.store.as_ref());
+        let result = tokio::select! {
+            result = self.sweep_title_logos(&publisher) => result,
+            () = lost.cancelled() => Err(StoreError::Task(
+                "cluster title logo lease was lost".to_owned(),
+            )),
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, "title logo pass failed");
+        }
+        drop(publisher);
+        let _ = lease.release().await;
+    }
+
+    /// Ask TMDB for the logo of titles it has not been asked about: a library
+    /// enriched before logos existed, a new match by any node, and answers old
+    /// enough to check again.
+    async fn sweep_title_logos(&self, publisher: &PublicationStore<'_>) -> Result<(), StoreError> {
+        let Some(key) = self
+            .store
+            .get_setting(keys::TMDB_API_KEY)
+            .await?
+            .filter(|key| !key.is_empty())
+        else {
+            return Ok(());
+        };
+        let titles = self
+            .store
+            .title_logo_candidates(now(), TITLE_LOGO_BATCH)
+            .await?;
+        if titles.is_empty() {
+            return Ok(());
+        }
+        tokio::fs::create_dir_all(&self.artwork_dir)
+            .await
+            .map_err(|error| StoreError::Task(format!("artwork directory: {error}")))?;
+        let tmdb = self
+            .tmdb_client(key)
+            .with_budget(publisher.provider_budget(Arc::clone(&self.store)));
+        let stored =
+            metadata::title_logo::fetch_title_logos(publisher, &tmdb, &self.artwork_dir, &titles)
+                .await;
+        tracing::info!(asked = titles.len(), stored, "title logo sweep finished");
+        Ok(())
     }
 
     /// Delete a bounded amount of expired telemetry. Ten small batches keep a
@@ -6794,6 +6899,90 @@ impl JobManager {
             fenced = page.fenced,
             cursor = page.cursor,
             "field-order backfill: considered stored probe rows"
+        );
+    }
+
+    /// Give each probed row's audio streams the ISO-BMFF sample-entry label
+    /// its stored probe document carries.
+    ///
+    /// The scanner writes the label for new and changed files. The playback
+    /// decision reads it to keep a file whose audio entry misnames its
+    /// essence off direct play, and an unchanged file is never rescanned, so
+    /// without this walk such a title would keep its broken direct play. It
+    /// never opens media or launches ffprobe; the page and its fenced write
+    /// are `plurx_core::store::audio_sample_entry_backfill_page`.
+    async fn backfill_audio_sample_entries(self: Arc<Self>) {
+        const BACKFILL_PER_TICK: i64 = 256;
+
+        match self
+            .store
+            .get_setting(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE)
+            .await
+        {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "reading the audio sample-entry backfill stamp");
+                return;
+            }
+        }
+        let lease = match self
+            .acquire_job("catalogue:audio-sample-entry".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "audio sample-entry backfill lease failed");
+                return;
+            }
+        };
+        let _lease = lease;
+        let cursor_key = self.local_job_key(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_CURSOR);
+        let cursor = self
+            .store
+            .get_setting(&cursor_key)
+            .await
+            .ok()
+            .flatten()
+            .map(|value| plurx_core::store::AudioSampleEntryBackfillCursor::parse(&value))
+            .unwrap_or_default();
+        let page = match plurx_core::store::audio_sample_entry_backfill_page(
+            self.store.as_ref(),
+            cursor,
+            BACKFILL_PER_TICK,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(%error, "audio sample-entry backfill page failed");
+                return;
+            }
+        };
+        if page.complete {
+            tracing::info!("audio sample-entry backfill: complete");
+            return;
+        }
+        if let Some((file_id, error)) = &page.write_error {
+            tracing::warn!(file_id, %error, "writing backfilled audio sample entries");
+        }
+        // The cursor also moves back: a pass that met work starts over.
+        if page.cursor != cursor {
+            if let Err(error) = self
+                .store
+                .put_setting(&cursor_key, &page.cursor.to_string())
+                .await
+            {
+                tracing::warn!(%error, "moving the audio sample-entry backfill cursor");
+            }
+        }
+        tracing::info!(
+            updated = page.updated,
+            unchanged = page.unchanged,
+            fenced = page.fenced,
+            cursor = %page.cursor,
+            "audio sample-entry backfill: considered stored probe rows"
         );
     }
 
@@ -8771,7 +8960,7 @@ impl JobManager {
                         false,
                         "fragment_index",
                         "background",
-                        HEVC_CENSUS_ANALYSIS_IDENTITY,
+                        &hevc_census_analysis_identity(),
                     )
                     .await
                 {
@@ -9036,6 +9225,7 @@ impl JobManager {
             let cross_node = transcode.pretranscode_worker_idle();
             let now = clock_ms();
             let excluded = self.analysis_executor_exclusions(now);
+            let viewers_only = transcode.admissions().live_is_waiting();
             let request = match self
                 .store
                 .claim_analysis_request_for_capacity_in_mode(
@@ -9043,7 +9233,7 @@ impl JobManager {
                     engine.as_deref(),
                     now,
                     now.saturating_add(retry_policy.lease_ms),
-                    transcode.admissions().live_is_waiting(),
+                    viewers_only,
                     targeted_only,
                     cross_node,
                     &excluded,
@@ -9052,7 +9242,23 @@ impl JobManager {
                 .await
             {
                 Ok(Some(request)) => request,
-                Ok(None) => break,
+                // The claim took no background work, so ask for none.
+                Ok(None) if viewers_only => break,
+                Ok(None) => {
+                    let claimant = plurx_core::store::reader_turns::AnalysisClaimant {
+                        node_id: node_id.clone(),
+                        pipeline_version: engine.clone(),
+                        targeted_only,
+                        cross_node,
+                        excluded_video_identities: excluded,
+                        mode,
+                        now_ms: now,
+                    };
+                    if let Err(error) = self.store.want_reader_for_analysis(claimant).await {
+                        tracing::debug!(%error, "analysis reader want not recorded");
+                    }
+                    break;
+                }
                 Err(error) => {
                     tracing::warn!(%error, "claiming an analysis request");
                     break;
@@ -9231,7 +9437,13 @@ impl JobManager {
                         ),
                     }
                 }
-                AnalysisResolutionError::Terminal(code) => {
+                terminal @ (AnalysisResolutionError::Terminal(_)
+                | AnalysisResolutionError::BuildEnded(_)) => {
+                    let code = match &terminal {
+                        AnalysisResolutionError::BuildEnded(code) => code.as_str(),
+                        AnalysisResolutionError::Terminal(code) => code,
+                        _ => unreachable!("the arm matches only terminal ends"),
+                    };
                     match self
                         .store
                         .fail_analysis_request(
@@ -9530,8 +9742,10 @@ impl JobManager {
             plan.tracks(),
             None,
             crate::subtitles::SparseTimeline::Raw,
+            crate::subtitles::SparseAttachments::Leave,
             Some(attested.observation.object_version.as_str()),
             crate::process_control::ChildWork::background("subtitle source extraction"),
+            &stage,
         )
         .await
         .map_err(|error| match error {
@@ -10072,7 +10286,7 @@ impl JobManager {
                 });
             }
         }
-        if request.video_identity == HEVC_CENSUS_ANALYSIS_IDENTITY
+        if request.video_identity == hevc_census_analysis_identity()
             && request.target_node_id != node_id
         {
             // The verdict is shared. Discovery on the target can now derive
@@ -10159,14 +10373,20 @@ impl JobManager {
                 code: "source_unavailable",
                 charge_attempt: true,
             })?;
-        let memo = self
-            .store
-            .fragment_index_source(node_id, file.id, &object_version)
-            .await
-            .map_err(|_| AnalysisResolutionError::Retry {
-                code: "source_catalog_read_failed",
-                charge_attempt: true,
-            })?;
+        // A peer that read the same object in full has already answered this;
+        // without its record, or this node's own, the read below is the file.
+        let memo = crate::peer_attestation::copy_source_memo(
+            self.store.as_ref(),
+            node_id,
+            &file,
+            &object_version,
+            None,
+        )
+        .await
+        .map_err(|_| AnalysisResolutionError::Retry {
+            code: "source_catalog_read_failed",
+            charge_attempt: true,
+        })?;
         // The claim admitted this read; ask the same rule again before the
         // first source byte, now that the request holds its reservation.
         self.admit_background_source(request, lost).await?;
@@ -10225,9 +10445,20 @@ impl JobManager {
         tokio::pin!(hashing);
         let attested = tokio::select! {
             result = &mut hashing => {
-                result.map_err(|_| AnalysisResolutionError::Retry {
-                    code: "source_attestation_failed",
-                    charge_attempt: true,
+                result.map_err(|reason| {
+                    // The queue row keeps only the code; this is the one
+                    // place that says which read, check or checkpoint failed.
+                    tracing::warn!(
+                        request_id = %request.request_id,
+                        file_id = file.id,
+                        claim_lost = lost.is_cancelled(),
+                        %reason,
+                        "analysis source attestation failed"
+                    );
+                    AnalysisResolutionError::Retry {
+                        code: "source_attestation_failed",
+                        charge_attempt: true,
+                    }
                 })?
             }
             () = self.wait_for_cluster_fragment_index_stop(transcode, Some(request), lost, &attestation_budget) => {
@@ -10354,15 +10585,19 @@ impl JobManager {
             // refusal is the permanent one. A `(cache_key, target)` job that
             // is already terminal will still be terminal on the next tick and
             // on every tick after it: the request cannot make progress and
-            // saying so is the only way it stops. The bulk reopen is how an
-            // operator revisits that decision.
+            // saying so is the only way it stops. It ends as that job ended
+            // (`ended_build_code`), not under a code of its own, which would
+            // count one failure under two causes and lose a verdict about
+            // the file. The bulk reopen is how an operator revisits it.
             if let Ok(Some(existing)) = self
                 .store
                 .cluster_fragment_index_job(&job.cache_key, &job.target_node_id)
                 .await
             {
                 if matches!(existing.state.as_str(), "failed" | "cancelled") {
-                    return Err(AnalysisResolutionError::Terminal("job_terminal"));
+                    return Err(AnalysisResolutionError::BuildEnded(ended_build_code(
+                        &existing.last_error_code,
+                    )));
                 }
             }
             return Err(AnalysisResolutionError::Retry {
@@ -10565,6 +10800,7 @@ impl JobManager {
                 &node_id,
                 &excluded,
                 &worker.pipeline(),
+                &self.fragment_reader_search,
             )
             .await
             {
@@ -11098,12 +11334,18 @@ impl JobManager {
                 return false;
             }
         };
-        let memo = self
-            .store
-            .fragment_index_source(&node_id, file.id, &object_version)
-            .await
-            .ok()
-            .flatten();
+        // The hasher and the builder are often different nodes. A peer's
+        // digest is reused only when it is the one this job was queued for.
+        let memo = crate::peer_attestation::copy_source_memo(
+            self.store.as_ref(),
+            &node_id,
+            &file,
+            &object_version,
+            Some(&job.source_sha256),
+        )
+        .await
+        .ok()
+        .flatten();
         // See the analysis path: the verify stage is denominated in the
         // sample it reads, and the build below restores the file's own size.
         self.set_analysis_progress_totals(
@@ -13495,6 +13737,10 @@ mod tests;
 #[cfg(test)]
 #[path = "state/backfill_tests.rs"]
 mod backfill_tests;
+
+#[cfg(test)]
+#[path = "state/fragment_index_validation_tests.rs"]
+mod fragment_index_validation_tests;
 
 #[cfg(test)]
 #[path = "state/output_preparation_drain_tests.rs"]

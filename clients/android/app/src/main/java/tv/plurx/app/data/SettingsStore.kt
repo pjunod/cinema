@@ -2,6 +2,7 @@ package tv.plurx.app.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -10,8 +11,16 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "plurx")
+
+/** How many searches a profile keeps. */
+private const val RECENT_SEARCHES = 8
+private const val RECENT_SEARCHES_KEY = "recent_searches:"
+
+/** Whose recent searches they are; null until both the server and the viewer are known, when there is nobody to keep them for. */
+internal fun searchProfile(instance: String?, viewer: Long?): String? = if (instance == null || viewer == null) null else "$instance:$viewer"
 
 /**
  * Small persisted state: the last server + token (so the app reconnects
@@ -31,7 +40,12 @@ class SettingsStore(private val context: Context) {
         val audioLang: String = "eng",
         val subLang: String = "eng",
         val preferences: ViewerPreferences = ViewerPreferences(),
-    )
+        val cluster: SavedCluster = SavedCluster(),
+    ) {
+        /** The address first signed in to, which keys per-account storage. It
+         *  stays when another node of the same cluster becomes [origin]. */
+        val identityOrigin: String get() = cluster.identityOrigin ?: origin
+    }
 
     private object Keys {
         val ORIGIN = stringPreferencesKey("origin")
@@ -70,6 +84,8 @@ class SettingsStore(private val context: Context) {
         val PREPARED_REPLACEMENT = booleanPreferencesKey("prepared_replacement")
         val CLOSE_BEHAVIOUR = stringPreferencesKey("close_behaviour")
         val BEDSIDE_ON_TENT = booleanPreferencesKey("bedside_on_tent")
+        val NEARBY_SIGN_IN = booleanPreferencesKey("nearby_sign_in")
+        val NEARBY_SIGN_IN_MUTED_UNTIL = longPreferencesKey("nearby_sign_in_muted_until")
     }
 
     val flow: Flow<Saved> = context.dataStore.data.map { p ->
@@ -81,6 +97,7 @@ class SettingsStore(private val context: Context) {
             userId = p[Keys.USER_ID],
             audioLang = p[Keys.AUDIO_LANG] ?: "eng",
             subLang = p[Keys.SUB_LANG] ?: "eng",
+            cluster = SavedCluster.read(p),
             preferences = ViewerPreferences(
                 theme = ThemeId.fromStorage(p[Keys.THEME]),
                 layout = ViewerLayout.fromStorage(p[Keys.VIEWER_LAYOUT]),
@@ -102,6 +119,7 @@ class SettingsStore(private val context: Context) {
                 preparedReplacement = p[Keys.PREPARED_REPLACEMENT] ?: true,
                 closeBehaviour = CloseBehaviour.fromStorage(p[Keys.CLOSE_BEHAVIOUR]),
                 bedsideOnTent = p[Keys.BEDSIDE_ON_TENT] ?: false,
+                nearbySignIn = p[Keys.NEARBY_SIGN_IN] ?: true,
             ),
         )
     }
@@ -113,9 +131,16 @@ class SettingsStore(private val context: Context) {
      * the same write. Without that, killing the app between connecting to B
      * and logging in sends server A's bearer to server B in clear text — and
      * A's still-valid session dies when B answers 401.
+     *
+     * Another node of the same cluster keeps the node list and the identity
+     * origin. Any other server starts without them. Choosing a server also
+     * chooses its pin, so [pinned] replaces the stored one either way.
      */
-    suspend fun saveOrigin(origin: String, instanceId: String?) {
+    suspend fun saveOrigin(origin: String, instanceId: String?, presentNodes: Boolean = false, pinned: ClusterNode? = null) {
         context.dataStore.edit { p ->
+            SavedCluster.point(p, sameCluster = sameCluster(p[Keys.INSTANCE_ID], instanceId), origin = origin,
+                previousOrigin = p[Keys.ORIGIN])
+            SavedCluster.present(p, presentNodes, pinned)
             val sameOrigin = p[Keys.ORIGIN] == origin
             val kept = credentialsForNewOrigin(
                 stored = StoredCredentials(p[Keys.ORIGIN], p[Keys.TOKEN], p[Keys.USERNAME]),
@@ -137,14 +162,44 @@ class SettingsStore(private val context: Context) {
     suspend fun saveServerIdentity(origin: String, instanceId: String?, expectedOrigin: String? = null) {
         context.dataStore.edit { p ->
             if (expectedOrigin != null && p[Keys.ORIGIN] != expectedOrigin) return@edit
+            SavedCluster.moved(p, p[Keys.ORIGIN])
             p[Keys.ORIGIN] = origin
             if (instanceId == null) p.remove(Keys.INSTANCE_ID) else p[Keys.INSTANCE_ID] = instanceId
+        }
+    }
+
+    /** The session moved to another verified node of the same cluster. */
+    suspend fun recordWorkingOrigin(origin: String) {
+        context.dataStore.edit { p ->
+            SavedCluster.moved(p, p[Keys.ORIGIN])
+            p[Keys.ORIGIN] = origin
+        }
+    }
+
+    /** The nodes the cluster last listed, for a launch when `origin` is down. */
+    suspend fun saveClusterNodes(nodes: List<ClusterNode>) {
+        context.dataStore.edit { SavedCluster.nodes(it, nodes) }
+    }
+
+    /** What the server says about `present_nodes`. A stored pin is kept either
+     *  way; the one returned is in force. */
+    suspend fun savePresentNodes(presentNodes: Boolean): ClusterNode? =
+        SavedCluster.read(context.dataStore.edit { SavedCluster.present(it, presentNodes, SavedCluster.read(it).pinnedNode) })
+            .pinInForce
+
+    /** The cluster's own label for the pinned node replaces a discovered one. */
+    suspend fun relabelPin(label: String) {
+        context.dataStore.edit { p ->
+            val saved = SavedCluster.read(p)
+            saved.pinnedNode?.let { SavedCluster.present(p, saved.presentNodes, it.copy(label = label)) }
         }
     }
 
     /** Forget the server entirely — origin, identity, and credentials in one write. */
     suspend fun clearServer() {
         context.dataStore.edit { p ->
+            p.forgetSearches(p[Keys.INSTANCE_ID], viewer = null)
+            SavedCluster.clear(p)
             p.remove(Keys.ORIGIN)
             p.remove(Keys.INSTANCE_ID)
             p.remove(Keys.TOKEN)
@@ -155,6 +210,7 @@ class SettingsStore(private val context: Context) {
 
     suspend fun saveSession(origin: String, token: String, username: String, userId: Long) {
         context.dataStore.edit { p ->
+            SavedCluster.moved(p, p[Keys.ORIGIN])
             p[Keys.ORIGIN] = origin
             p[Keys.TOKEN] = token
             p[Keys.USERNAME] = username
@@ -163,8 +219,19 @@ class SettingsStore(private val context: Context) {
     }
 
     /** Drop the token (sign out) but keep the origin so the login screen is pre-filled. */
+    /** Signs out: the session goes, and with it what this viewer searched for. */
     suspend fun clearToken() {
-        context.dataStore.edit { it.remove(Keys.TOKEN) }
+        context.dataStore.edit { p ->
+            p.forgetSearches(p[Keys.INSTANCE_ID], p[Keys.USER_ID])
+            p.remove(Keys.TOKEN)
+        }
+    }
+
+    /** What is not known widens it: every viewer of the server, or everything. */
+    private fun MutablePreferences.forgetSearches(instance: String?, viewer: Long?) {
+        val own = searchProfile(instance, viewer)?.let { RECENT_SEARCHES_KEY + it }
+        val server = if (instance == null) RECENT_SEARCHES_KEY else "$RECENT_SEARCHES_KEY$instance:"
+        asMap().keys.filter { if (own != null) it.name == own else it.name.startsWith(server) }.forEach { remove(it) }
     }
 
     suspend fun saveLangs(audio: String, sub: String) {
@@ -188,10 +255,30 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.LIVE_TV_LAYOUT] = storage }
     }
 
+    /** What [profile] searched for and found on this device, the latest first. A query is one line. */
+    fun recentSearches(profile: String): Flow<List<String>> =
+        context.dataStore.data.map { p -> p[stringPreferencesKey(RECENT_SEARCHES_KEY + profile)].orEmpty().lines().filter { it.isNotBlank() } }
+
+    /** Puts [query] first; null forgets them all. */
+    suspend fun rememberSearch(profile: String, query: String?) {
+        val key = stringPreferencesKey(RECENT_SEARCHES_KEY + profile)
+        context.dataStore.edit { p ->
+            if (query == null) p.remove(key)
+            else p[key] = (listOf(query) + p[key].orEmpty().lines().filter { it.isNotBlank() && !it.equals(query, ignoreCase = true) }).take(RECENT_SEARCHES).joinToString("\n")
+        }
+    }
+
     val liveTvMobileGuide: Flow<String?> = context.dataStore.data.map { it[Keys.LIVE_TV_MOBILE_GUIDE] }
 
     suspend fun saveLiveTvMobileGuide(storage: String) {
         context.dataStore.edit { it[Keys.LIVE_TV_MOBILE_GUIDE] = storage }
+    }
+
+    /** When "Not me" on the nearby sign-in card stops hiding it. */
+    val nearbySignInMutedUntil: Flow<Long> = context.dataStore.data.map { it[Keys.NEARBY_SIGN_IN_MUTED_UNTIL] ?: 0L }
+
+    suspend fun saveNearbySignInMutedUntil(epochMs: Long) {
+        context.dataStore.edit { it[Keys.NEARBY_SIGN_IN_MUTED_UNTIL] = epochMs }
     }
 
     suspend fun saveViewerPreferences(value: ViewerPreferences) {
@@ -216,9 +303,79 @@ class SettingsStore(private val context: Context) {
             p[Keys.PREPARED_REPLACEMENT] = value.preparedReplacement
             p[Keys.CLOSE_BEHAVIOUR] = value.closeBehaviour.storageValue
             p[Keys.BEDSIDE_ON_TENT] = value.bedsideOnTent
+            p[Keys.NEARBY_SIGN_IN] = value.nearbySignIn
         }
     }
 }
+
+/**
+ * What is saved about the cluster behind a server. The saved server is the
+ * cluster (`instance_id`); `origin` is the node that last served it. Everything
+ * here is optional: a server saved by an earlier build has none of it and loads
+ * unchanged.
+ */
+data class SavedCluster(
+    val identityOrigin: String? = null,
+    val nodes: List<ClusterNode> = emptyList(),
+    /** The one node this server was pinned to. Stored while the server hides
+     *  its nodes, but in force only while it presents them. */
+    val pinnedNode: ClusterNode? = null,
+    val presentNodes: Boolean = false,
+) {
+    val pinInForce: ClusterNode? get() = pinnedNode?.takeIf { presentNodes }
+
+    internal companion object {
+        private val IDENTITY_ORIGIN = stringPreferencesKey("identity_origin")
+        private val NODES = stringPreferencesKey("cluster_nodes")
+        private val PINNED_NODE = stringPreferencesKey("pinned_node")
+        private val PRESENT_NODES = booleanPreferencesKey("present_nodes")
+
+        fun read(p: Preferences): SavedCluster = SavedCluster(
+            identityOrigin = p[IDENTITY_ORIGIN],
+            nodes = p[NODES]?.let { stored ->
+                runCatching { ClusterNode.canonical(Net.json.decodeFromString<List<ClusterNode>>(stored)) }.getOrNull()
+            }.orEmpty(),
+            pinnedNode = p[PINNED_NODE]?.let { stored ->
+                // It becomes the launch origin, so it is held to the same form.
+                runCatching { ClusterNode.canonical(listOf(Net.json.decodeFromString<ClusterNode>(stored))).firstOrNull() }
+                    .getOrNull()
+            },
+            presentNodes = p[PRESENT_NODES] ?: false,
+        )
+
+        fun nodes(p: MutablePreferences, nodes: List<ClusterNode>) {
+            val kept = ClusterNode.canonical(nodes)
+            if (kept.isEmpty()) p.remove(NODES) else p[NODES] = Net.json.encodeToString(kept)
+        }
+
+        fun present(p: MutablePreferences, presentNodes: Boolean, pinned: ClusterNode?) {
+            p[PRESENT_NODES] = presentNodes
+            if (pinned == null) p.remove(PINNED_NODE) else p[PINNED_NODE] = Net.json.encodeToString(pinned)
+        }
+
+        /** The same sign-in at another address: remember the first one. */
+        fun moved(p: MutablePreferences, previousOrigin: String?) {
+            if (p[IDENTITY_ORIGIN] == null && !previousOrigin.isNullOrBlank()) p[IDENTITY_ORIGIN] = previousOrigin
+        }
+
+        fun point(p: MutablePreferences, sameCluster: Boolean, origin: String, previousOrigin: String?) {
+            if (sameCluster) return moved(p, previousOrigin)
+            clear(p)
+            p[IDENTITY_ORIGIN] = origin
+        }
+
+        fun clear(p: MutablePreferences) {
+            p.remove(IDENTITY_ORIGIN)
+            p.remove(NODES)
+            p.remove(PINNED_NODE)
+            p.remove(PRESENT_NODES)
+        }
+    }
+}
+
+/** Two answers name one cluster only when both name it. */
+internal fun sameCluster(saved: String?, answered: String?): Boolean =
+    !saved.isNullOrEmpty() && saved.equals(answered, ignoreCase = true)
 
 /** The credential half of a persisted server record. */
 internal data class StoredCredentials(

@@ -13,7 +13,6 @@ mod settlement_tests;
 mod fixed_native;
 
 use super::*;
-use crate::http::hls::PreparedSourcePlaybackResponse as _;
 use crate::http::shared_source_playback::source_voter_fixture;
 #[cfg(target_os = "linux")]
 use plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED;
@@ -27,54 +26,44 @@ use plurx_core::transcode::{EncoderCaps, Pipeline};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// One complete planning inventory read beside a live Source owner task.
+///
+/// The production read never waits: it answers `None` while the owner task
+/// holds the book or a bundle, which says nothing about the counts. Only that
+/// is retried; the first complete inventory goes to the caller's assertions.
+#[cfg(target_os = "linux")]
+async fn planning_inventory(
+    runtime: &plurx_core::adaptive_resources::runtime::NodeResourceRuntime,
+    deadline: Instant,
+    what: &str,
+) -> plurx_core::adaptive_resources::runtime::PlanningOwnershipDiagnostics {
+    loop {
+        if let Some(counts) = runtime.planning_ownership_diagnostics() {
+            return counts;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "FAILURE watchdog: planning inventory stayed busy: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// This fixture boots the production one-voter selector. Candidate installation
 /// and explicit capability seeding are test setup, not rolling-upgrade proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_preadmission_owns_real_capacity_before_activation_and_queue() {
-    Box::pin(source_copy_preadmission_fixture(0)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_attachment_registers_current_producer_and_reaps_owned_permit() {
-    Box::pin(source_copy_preadmission_fixture(1)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_actor_survives_waiter_cancellation_and_holds_capacity_through_body_retirement()
-{
+async fn source_actor_survives_waiter_cancellation_and_holds_capacity_through_body_retirement() {
     Box::pin(source_copy_preadmission_fixture(2)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_actor_failed_physical_admission_releases_only_owned_no_spawn_assignment() {
-    Box::pin(source_copy_preadmission_fixture(3)).await;
+async fn source_actor_failed_physical_admission_releases_only_owned_no_spawn_assignment() {
+    Box::pin(source_copy_preadmission_fixture(SOURCE_FIXTURE_COPY_DENIED)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_actor_stops_owned_renewal_after_actual_viewer_idle_reap() {
+async fn source_actor_stops_owned_renewal_after_actual_viewer_idle_reap() {
     Box::pin(source_copy_preadmission_fixture(4)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_actor_builds_cold_index_under_actual_owned_admission() {
-    Box::pin(source_copy_preadmission_fixture(5)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_index_owned_child_survives_cancelled_waiter_and_revoke() {
-    Box::pin(source_copy_preadmission_fixture(6)).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_index_refuses_sharing_off_before_actual_child() {
-    Box::pin(source_copy_preadmission_fixture(7)).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_index_retains_actual_permit_after_injected_wait_failure() {
-    Box::pin(source_copy_preadmission_fixture(8)).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_index_refuses_expired_original_observation_before_child() {
-    Box::pin(source_copy_preadmission_fixture(9)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -237,18 +226,9 @@ async fn source_copy_preadmission_fixture_with_restart(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_actor_builds_cold_hdr10_hevc_index_and_serves_hdr10_bytes() {
+async fn source_copy_actor_serves_a_cold_hdr10_hevc_title_as_hdr10_bytes() {
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
-        5,
-        SourceFixtureVideo::Hdr10,
-    ))
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_hdr10_index_survives_cancelled_waiter_and_settles_on_revoke() {
-    Box::pin(source_copy_preadmission_fixture_with_hdr10(
-        6,
+        SOURCE_FIXTURE_COPY,
         SourceFixtureVideo::Hdr10,
     ))
     .await;
@@ -276,6 +256,11 @@ enum SourceFixtureVideo {
     DolbyVisionProfile5,
 }
 
+/// The modes that copy their video, as a bounded presentation: one plays, one
+/// has too little CPU budget for a copy. Every other mode's recipe is an
+/// encode: a Source copy never becomes a VOD rendition.
+const SOURCE_FIXTURE_COPY: u8 = 5;
+const SOURCE_FIXTURE_COPY_DENIED: u8 = 3;
 /// The actor mode that pauses a Source's own Profile 5 pixel-proof child.
 const SOURCE_FIXTURE_PROFILE5_PROOF: u8 = 66;
 const SOURCE_FIXTURE_PROCESSED_SETTLEMENT: u8 = 67;
@@ -283,6 +268,19 @@ const SOURCE_FIXTURE_PROCESSED_DEADLINE: u8 = 68;
 const SOURCE_FIXTURE_PROCESSED_ADMIN_STOP: u8 = 69;
 /// The non-growing owner's start budget read fails (VOD presentation off).
 const SOURCE_FIXTURE_REFUSED_START_BUDGET: u8 = 70;
+/// Encoded planning held past the retained observation's age, with the
+/// purpose capability gone when it resumes.
+#[cfg(target_os = "linux")]
+const SOURCE_FIXTURE_AGED_PLANNING_LOST_FLOOR: u8 = 71;
+
+/// Modes whose encoded planning runs under the fixed P/M owner on Linux.
+fn source_fixture_fixed_planning(mode: u8) -> bool {
+    #[cfg(target_os = "linux")]
+    if mode == SOURCE_FIXTURE_AGED_PLANNING_LOST_FLOOR {
+        return true;
+    }
+    (12..=20).contains(&mode)
+}
 
 /// Activity is visible under the admitted Source owner before any processed
 /// Start publishes, and its admin Stop waits for the owned child and reader.
@@ -321,6 +319,7 @@ async fn source_processed_trial_past_its_deadline_releases_the_preparation_slot(
 /// Modes whose Source owns native subtitles.
 fn source_fixture_native(mode: u8) -> bool {
     mode >= 21
+        && !source_fixture_fixed_planning(mode)
         && !matches!(
             mode,
             SOURCE_FIXTURE_PROFILE5_PROOF
@@ -330,9 +329,44 @@ fn source_fixture_native(mode: u8) -> bool {
         )
 }
 
+/// Empty an MP4's HEVC configuration record in place, leaving the 23-byte
+/// `hvcC` some web downloads carry: their parameter sets are only in band.
+fn empty_hevc_configuration(path: &std::path::Path) {
+    let mut bytes = std::fs::read(path).expect("fixture media");
+    let at = bytes
+        .windows(4)
+        .position(|kind| kind == b"hvcC")
+        .expect("HEVC configuration record")
+        - 4;
+    let size = u32::from_be_bytes(bytes[at..at + 4].try_into().expect("box size")) as usize;
+    let rest = size - 31;
+    assert!(rest >= 8, "the removed sets leave room for a free box");
+    bytes[at..at + 4].copy_from_slice(&31u32.to_be_bytes());
+    // The record's last fixed byte is its parameter-set array count.
+    bytes[at + 30] = 0;
+    bytes[at + 31..at + 35].copy_from_slice(&(rest as u32).to_be_bytes());
+    bytes[at + 35..at + 39].copy_from_slice(b"free");
+    bytes[at + 39..at + size].fill(0);
+    std::fs::write(path, bytes).expect("emptied configuration record");
+}
+
 /// Modes whose prepared recipe is an encode.
 fn source_fixture_encoded(mode: u8) -> bool {
-    (12..=20).contains(&mode) || matches!(mode, 29 | 31 | 58 | SOURCE_FIXTURE_PROFILE5_PROOF)
+    !matches!(
+        mode,
+        SOURCE_FIXTURE_COPY | SOURCE_FIXTURE_COPY_DENIED | SOURCE_FIXTURE_PROCESSED_ADMIN_STOP
+    )
+}
+
+/// The presentation this mode's receiver asks for.
+fn source_fixture_presentation(
+    mode: u8,
+) -> crate::transcode::source_playback::SourceCopyPresentation {
+    if matches!(mode, SOURCE_FIXTURE_COPY | SOURCE_FIXTURE_COPY_DENIED) {
+        crate::transcode::source_playback::SourceCopyPresentation::BoundedRange
+    } else {
+        crate::transcode::source_playback::SourceCopyPresentation::FullVod
+    }
 }
 
 /// The Source runs a Profile 5 encode's pixel proof as its own child, under
@@ -351,47 +385,44 @@ async fn source_profile5_proof_runs_under_source_custody_and_settles_on_revoke()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_actor_builds_cold_dolby_vision_strip_index_and_serves_hdr10_bytes() {
+async fn source_copy_actor_strips_a_cold_dolby_vision_title_and_serves_hdr10_bytes() {
     if !crate::ffmpeg::has_dovi_rpu().await {
         eprintln!("SKIP: this ffmpeg has no dovi_rpu bitstream filter to strip with");
         return;
     }
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
-        5,
+        SOURCE_FIXTURE_COPY,
         SourceFixtureVideo::DolbyVisionStrip,
     ))
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_hdr10_index_matches_probe_selected_promotion_recipe() {
+async fn source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_promotion_recipe() {
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
-        5,
+        SOURCE_FIXTURE_COPY,
         SourceFixtureVideo::Hdr10Promotion,
     ))
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_hdr10_index_matches_probe_selected_retention_recipe() {
+async fn source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_retention_recipe() {
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
-        5,
+        SOURCE_FIXTURE_COPY,
         SourceFixtureVideo::Hdr10Retention,
     ))
     .await;
 }
 
 /// A Source-first copy of a title that redefines its parameter sets measures
-/// the census under the Source's own owner and keeps them. Before, the Source
-/// read the stored probe as it stood, so with no census its copy deleted the
-/// in-band VPS/SPS/PPS: the cold index refused the configuration change and
-/// the title could not be copied from the Source at all until some local play
-/// or index pass measured it. Recording the census here also leaves the
-/// grant's witnessed revision standing, which the later activation checks.
+/// the census under the Source's own owner and records it without moving the
+/// grant's witnessed revision. The copy keeps the changing parameter sets
+/// in band and serves its first segment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_first_copy_of_an_uncensused_varying_hevc_title_keeps_its_parameter_sets() {
+async fn source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_played() {
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
-        5,
+        SOURCE_FIXTURE_COPY,
         SourceFixtureVideo::Hdr10UncensusedVarying,
     ))
     .await;
@@ -477,9 +508,13 @@ async fn source_copy_preadmission_fixture_with_video(
     eprintln!("Source fixture: Source schema prepared");
     #[cfg(target_os = "linux")]
     let fixed_runtime = if fixed_case.is_some()
-        || (12..=20).contains(&mode)
+        || source_fixture_fixed_planning(mode)
         || (80..=83).contains(&mode)
-    {
+        // Plain software encodes, which a Linux node plans in this runtime.
+        || matches!(
+            mode,
+            2 | 4 | SOURCE_FIXTURE_PROCESSED_SETTLEMENT | SOURCE_FIXTURE_PROCESSED_DEADLINE
+        ) {
         Some(
             crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
                 .await
@@ -506,6 +541,10 @@ async fn source_copy_preadmission_fixture_with_video(
     let mut state = source_fixture_state();
     let state_mut = Arc::get_mut(&mut state).expect("sole fixture state");
     eprintln!("Source fixture: state constructed without Router");
+    // A growing copy records its range under the node's data directory, as
+    // `AppState::new_configured` does for a daemon.
+    state_mut.copy_observation_dir =
+        Some(directory.path().join("copy-ranges").join("observations"));
     let dolby_vision = matches!(video, SourceFixtureVideo::DolbyVisionStrip);
     if dolby_vision {
         state_mut.system = Arc::new(crate::system_info::SystemInfo {
@@ -642,7 +681,10 @@ async fn source_copy_preadmission_fixture_with_video(
         std::fs::write(&list, "file 'first.mp4'\nfile 'second.mp4'\n").expect("concat list");
         let joined = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin())
             .args(["-v", "error", "-f", "concat", "-safe", "0", "-i"])
-            .arg(&list)
+            // The concat demuxer resolves relative names as URLs. Feed it
+            // the basename so a Windows verbatim path cannot eat the parent.
+            .current_dir(directory.path())
+            .arg("concat.txt")
             .args(["-c", "copy", "-y"])
             .arg(&file)
             .output()
@@ -684,6 +726,9 @@ async fn source_copy_preadmission_fixture_with_video(
         );
         std::fs::rename(muxed, &file).expect("actual captioned source");
     }
+    if matches!(video, SourceFixtureVideo::Hdr10Promotion) {
+        empty_hevc_configuration(&file);
+    }
     let metadata = std::fs::metadata(&file).expect("actual Source facts");
     let mtime = metadata
         .modified()
@@ -707,8 +752,9 @@ async fn source_copy_preadmission_fixture_with_video(
         assert_eq!(video["color_primaries"], "bt2020");
         assert_eq!(video["color_transfer"], "smpte2084");
     }
-    // Exercise stored recipe selection independently of the tiny constant-
-    // configuration media. Both Source indexing and VOD must use these same
+    // Retention is exercised through its stored verdict, independently of the
+    // tiny constant-configuration media; promotion through media whose own
+    // record is empty. Both Source indexing and VOD must use these same
     // persisted promotion/retention facts, not a plain-copy index identity.
     if matches!(
         video,
@@ -716,7 +762,10 @@ async fn source_copy_preadmission_fixture_with_video(
     ) {
         let mut document: serde_json::Value = serde_json::from_str(&probe).expect("scan document");
         if matches!(video, SourceFixtureVideo::Hdr10Promotion) {
-            document["streams"][0]["extradata_size"] = serde_json::json!(23);
+            assert_eq!(
+                document["streams"][0]["extradata_size"], 23,
+                "the media itself has an empty configuration record"
+            );
         } else {
             document[plurx_core::transcode::hevc_census::PROBE_KEY] = serde_json::json!({
                 "revision":plurx_core::transcode::hevc_census::REVISION,
@@ -729,6 +778,14 @@ async fn source_copy_preadmission_fixture_with_video(
     if hdr10 {
         client.execute("UPDATE files SET video_codec='hevc',bit_depth=10,hdr='hdr10',audio_streams='[{\"index\":0,\"codec\":\"eac3\",\"channels\":6,\"default\":true}]' WHERE id=1", hiqlite::params!()).await.expect("actual HDR10 scan facts");
     }
+    // The copy head is held to the profile the scan recorded.
+    client
+        .execute(
+            "UPDATE files SET video_profile=$1 WHERE id=1",
+            hiqlite::params!(if hdr10 { "Main 10" } else { "High" }),
+        )
+        .await
+        .expect("actual scanned profile");
     if matches!(video, SourceFixtureVideo::DolbyVisionProfile5) {
         client.execute("UPDATE files SET hdr='dolby_vision',hdr_format='Dolby Vision · Profile 5',dv_profile=5,dv_bl_compat_id=0,dv_rpu_present=1 WHERE id=1", hiqlite::params!()).await.expect("Dolby Vision Profile 5 scan facts");
     }
@@ -883,7 +940,11 @@ async fn source_copy_preadmission_fixture_with_video(
     }
     if source_fixture_encoded(mode) {
         body.copy = Some(false);
-        body.height = Some(if mode == 31 { 144 } else { 36 });
+        body.height = Some(if matches!(mode, 31..=35 | 46 | 47) {
+            144
+        } else {
+            36
+        });
     }
     if source_fixture_native(mode) {
         body.native_subtitles = Some(true);
@@ -1015,10 +1076,7 @@ async fn source_copy_preadmission_fixture_with_video(
     };
     if mode != 49 {
         prepared
-            .bind_source_invocation(
-                &binding,
-                crate::transcode::source_playback::SourceCopyPresentation::FullVod,
-            )
+            .bind_source_invocation(&binding, source_fixture_presentation(mode))
             .expect("bind actual fresh fixture invocation before factory admission");
     }
     let assignment = store
@@ -1069,10 +1127,13 @@ async fn source_copy_preadmission_fixture_with_video(
                 .await;
             assert!(original_encoding());
             assert_eq!(
-                runtime
-                    .planning_ownership_diagnostics()
-                    .expect("actual original M inventory before cache eviction")
-                    .metadata_owners,
+                planning_inventory(
+                    &runtime,
+                    Instant::now() + Duration::from_secs(30),
+                    "actual original M inventory before cache eviction",
+                )
+                .await
+                .metadata_owners,
                 1,
                 "logical media retirement must not refund the cached recipe's M"
             );
@@ -1134,35 +1195,6 @@ async fn source_copy_preadmission_fixture_with_video(
             .expect("actual voter shutdown after original P cleanup");
         return;
     }
-    let media = store.get_file(1).await.expect("file read").expect("file");
-    if mode < 5 {
-        let crate::fragindex::IndexOutcome::Built(index) = Box::pin(crate::fragindex::build(
-            &media,
-            plurx_core::transcode::CopyVideoOptions::new(false, false),
-            directory.path(),
-            Duration::from_secs(30),
-        ))
-        .await
-        else {
-            panic!("actual scan index")
-        };
-        store
-            .put_fragment_index(1, &index)
-            .await
-            .expect("actual scan index retained");
-    } else {
-        assert!(store
-            .fragment_index(
-                1,
-                &crate::fragindex::identity_for(
-                    &media,
-                    plurx_core::transcode::CopyVideoOptions::new(false, false)
-                )
-            )
-            .await
-            .expect("actual cold index read")
-            .is_none());
-    }
     let manager = TranscodeManager::new(
         Arc::clone(store),
         directory.path().join("workers"),
@@ -1205,6 +1237,22 @@ async fn source_copy_preadmission_fixture_with_video(
     } else {
         manager
     };
+    // A growing copy reads its source under the node's own registered request
+    // and holds its payload against the node's playback cache.
+    let manager = if source_fixture_encoded(mode) {
+        manager
+    } else {
+        manager
+            .with_cache(
+                directory.path().join("cache"),
+                "fixture".into(),
+                state.node_id.clone(),
+            )
+            .with_source_identity(
+                state.node_id.clone(),
+                state.sharing.accepted_drivers.boot_id(),
+            )
+    };
     let manager = Arc::new(manager);
     // The global playback budget the daemon's state registers over the
     // configured regenerable namespaces, with this manager as an owner;
@@ -1226,43 +1274,10 @@ async fn source_copy_preadmission_fixture_with_video(
         budget
     });
     if matches!(video, SourceFixtureVideo::Hdr10Promotion) {
+        let media = store.get_file(1).await.expect("file read").expect("file");
         let options =
             manager.source_copy_options_for_test(&media, planning_probe.as_deref(), false, false);
         assert!(options.promotes_parameter_sets());
-        let mut stale = plurx_core::segplan::FragmentIndex::new(
-            24,
-            vec![plurx_core::segplan::IndexRow {
-                dts: 0,
-                first_cto: None,
-                duration: 12,
-                bytes: 100,
-                video_bytes: 80,
-                class: plurx_core::fmp4::CutClass::CleanIdr,
-            }],
-            "a".repeat(64),
-            crate::fragindex::identity_for(&media, options),
-        );
-        stale.promotion.hevc_configuration = Some(plurx_core::hevc_configuration::Proof {
-            revision: plurx_core::hevc_configuration::REVISION,
-            source_node_id: state.node_id.clone(),
-            source_object_version: crate::fragment_index_cluster::inspect_source(&media)
-                .await
-                .expect("actual source identity"),
-            source_sha256: None,
-            stream_index: 0,
-            slices: 0,
-            refusal: Some("source extradata lacks a complete decoder configuration".into()),
-            parser: 0,
-        });
-        store
-            .put_fragment_index(media.id, &stale)
-            .await
-            .expect("old refusal stored under the current copy recipe");
-        assert!(store
-            .fragment_index(media.id, &stale.source)
-            .await
-            .expect("read stale fixture")
-            .is_some());
     }
     if let Some(mut second_prepared) = second_prepared {
         let now = crate::fragment_index_cluster::unix_ms();
@@ -1302,10 +1317,7 @@ async fn source_copy_preadmission_fixture_with_video(
             panic!("second claim");
         };
         second_prepared
-            .bind_source_invocation(
-                &second_binding,
-                crate::transcode::source_playback::SourceCopyPresentation::FullVod,
-            )
+            .bind_source_invocation(&second_binding, source_fixture_presentation(mode))
             .expect("bind actual second invocation");
         let second_assignment = store
             .assign_source_dispatch(&second_binding, &master, &fresh_members)
@@ -1336,258 +1348,17 @@ async fn source_copy_preadmission_fixture_with_video(
         selected.shutdown().await.expect("actual voter shutdown");
         return;
     }
-    if mode >= 5 {
-        source_actual_actor_boxed(
-            state,
-            manager,
-            prepared,
-            assignment,
-            mode,
-            (video, restart_case),
-            client.clone(),
-        )
-        .await;
-        selected.shutdown().await.expect("actual voter shutdown");
-        return;
-    }
-    let settings = manager
-        .source_vod_settings_for_test(prepared.request())
-        .await
-        .expect("settings")
-        .expect("enabled VOD");
-    let admissions = manager.admissions();
-    let admission = Box::pin(manager.source_vod_for_test().prepare_admitted_source_copy(
-        &prepared,
-        &assignment,
-        &settings,
-        &admissions,
-        store.as_ref(),
-        Instant::now() + Duration::from_secs(10),
-        manager.dv_strippable(),
-    ));
-    let bytes = std::mem::size_of_val(admission.as_ref().get_ref());
-    eprintln!("Source copy admission future: {bytes} bytes");
-    assert!(
-        bytes <= 32 * 1024,
-        "owned Source preadmission future must stay bounded"
-    );
-    let admitted = admission.await.expect("actual preadmission");
-    admitted.assert_no_demand_or_child().await;
-    assert_eq!(manager.admissions().software_in_use(), 4);
-    assert!(manager.source_vod_for_test().session_ids().await.is_empty());
-    assert!(store
-        .media_session_route_by_incarnation(&binding.incarnation_id().to_string())
-        .await
-        .expect("route read")
-        .is_none());
-    if mode == 1 {
-        source_actual_copy_attachment_boxed(&state, &manager, admitted, &prepared, &assignment)
-            .await;
-        selected.shutdown().await.expect("actual voter shutdown");
-        return;
-    }
-    drop(admitted);
-    assert_eq!(manager.admissions().software_in_use(), 0);
-    if (2..=4).contains(&mode) {
-        source_actual_actor_boxed(
-            state,
-            manager,
-            prepared,
-            assignment,
-            mode,
-            (video, restart_case),
-            client.clone(),
-        )
-        .await;
-        selected.shutdown().await.expect("actual voter shutdown");
-        return;
-    }
-    let seal = store
-        .seal_source_ingress_custody(&assignment)
-        .await
-        .expect("exact empty fixture custody seal");
-    assert!(matches!(
-        seal,
-        plurx_core::store::sharing_source_ingress_custody::SourceCustodyWrite::Applied
-            | plurx_core::store::sharing_source_ingress_custody::SourceCustodyWrite::ExactReplay
-    ));
-    assert_eq!(
-        store
-            .settle_source_assigned_without_activation(&assignment)
-            .await
-            .expect("owned actual no-activation fixture cleanup"),
-        SourceReleaseOutcome::Released
-    );
-    selected.shutdown().await.expect("actual voter shutdown");
-}
-
-fn source_actual_copy_attachment_boxed<'a>(
-    state: &'a crate::state::AppState,
-    manager: &'a TranscodeManager,
-    admitted: AdmittedSourceVodRendition,
-    prepared: &'a crate::transcode::source_playback::PreparedSourcePlayback,
-    assignment: &'a plurx_core::sharing_source_sessions::SourceDispatchAssignment,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-    let future = source_actual_copy_attachment(state, manager, admitted, prepared, assignment);
-    eprintln!(
-        "Source attachment future bytes: {}",
-        std::mem::size_of_val(&future)
-    );
-    Box::pin(future)
-}
-
-async fn source_actual_copy_attachment(
-    state: &crate::state::AppState,
-    manager: &TranscodeManager,
-    admitted: AdmittedSourceVodRendition,
-    prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
-    assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
-) {
-    let store = &state.store;
-    let membership = &state.cluster.test_membership();
-    let master = &state.sharing.key;
-    let binding = assignment.binding();
-    use plurx_core::{
-        domain::{MediaSessionActivation, MediaSessionEnd, MEDIA_SESSION_PUBLICATION_BLOCKED},
-        sharing_source_sessions::{
-            SourcePublicationAuthorityRead, SourceReleaseOutcome, SourceWriteAuthorityRead,
-        },
-    };
-    let mut reserved = manager
-        .source_vod_for_test()
-        .reserve_source_vod(admitted)
-        .expect("owned preactivation association");
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let facts = reserved
-        .start_info(&session_id)
-        .expect("actual admitted facts");
-    let info = facts.start_info();
-    assert_eq!(info.target_height, 72);
-    assert_eq!(info.media_origin_seconds, 0.0);
-    assert_eq!(info.encoder, "vod");
-    let members = membership
-        .observe_source_authority()
-        .await
-        .expect("fresh first observation")
-        .expect("current floor");
-    let SourceWriteAuthorityRead::Ready(authority) = store
-        .prepare_source_activation_authority(assignment, master, &members)
-        .await
-        .expect("fresh activation")
-    else {
-        panic!("activation authority")
-    };
-    let response =
-        Box::pin(prepared.start_response(state, info, &binding.incarnation_id().to_string(), 1))
-            .await
-            .expect("complete actual Source start response");
-    let now = crate::fragment_index_cluster::unix_ms();
-    let activation = MediaSessionActivation {
-        incarnation_id: binding.incarnation_id().to_string(),
-        session_id: session_id.clone(),
-        principal: binding.principal().clone(),
-        playback_id: prepared.request().playback_id.clone(),
-        recovery_epoch: String::new(),
-        expected_predecessor_incarnation_id: None,
-        fence_predecessor: true,
-        request_id: Some(binding.request_id().into()),
-        request_fingerprint: prepared.fingerprint().into(),
-        owner_node_id: assignment.owner_node_id().into(),
-        recipe_json: serde_json::to_string(prepared.request()).expect("actual recipe"),
-        response_json: serde_json::to_string(&response).expect("complete Source response"),
-        publication_ready_at_ms: MEDIA_SESSION_PUBLICATION_BLOCKED,
-        media_origin_ms: 0,
-        now_ms: now,
-        lease_expires_at_ms: now + 60000,
-        expected_desired_revision: None,
-    };
-    let outcome = store
-        .activate_source_media_session(&authority, &activation)
-        .await
-        .expect("blocked activation")
-        .expect("actual active route");
-    assert_eq!(
-        outcome.route.publication_ready_at_ms,
-        MEDIA_SESSION_PUBLICATION_BLOCKED
-    );
-    assert!(manager.source_vod_for_test().session_ids().await.is_empty());
-    let ingress_fixture = Box::pin(SourceFactoryIngressFixture::new(
-        Arc::new(state.clone()),
+    source_actual_actor_boxed(
+        state,
+        manager,
+        prepared,
         assignment,
-    ))
+        mode,
+        (video, restart_case),
+        client.clone(),
+    )
     .await;
-    let gate = FixtureSourceProducerAuthority::new(
-        Arc::clone(store),
-        state.cluster.source_members(),
-        Arc::clone(master),
-        state.sharing.accepted_drivers.boot_id(),
-        ingress_fixture.permission().await,
-        authority.preparation_scope(),
-    );
-    authority
-        .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-        .expect("original postcommit clock");
-    let start = Box::pin(gate.commit(
-        manager.source_vod_for_test(),
-        &mut reserved,
-        &session_id,
-        &manager.admissions(),
-    ))
-    .await
-    .expect("actual admitted attachment");
-    assert_eq!(start.session_id, session_id);
-    let physical = Box::pin(reserved.wait_ready(
-        manager.source_vod_for_test(),
-        Instant::now() + Duration::from_secs(10),
-    ))
-    .await
-    .expect("actual registered init readiness");
-    assert!(physical.matches(assignment));
-    let members = membership
-        .observe_source_authority()
-        .await
-        .expect("fresh publication observation")
-        .expect("current publication floor");
-    let SourcePublicationAuthorityRead::Ready(publication) = store
-        .prepare_source_publication_authority(assignment, master, &members)
-        .await
-        .expect("current publication")
-    else {
-        panic!("publication authority")
-    };
-    let ready = store
-        .complete_source_media_session_publication(&publication)
-        .await
-        .expect("coupled readiness")
-        .expect("published Source route");
-    assert_eq!(ready.publication_ready_at_ms, 0);
-    let ended = store
-        .end_media_session_if_owner(&MediaSessionEnd {
-            incarnation_id: ready.incarnation_id.clone(),
-            session_id: ready.session_id.clone(),
-            expected_owner_node_id: ready.owner_node_id.clone(),
-            expected_owner_epoch: ready.owner_epoch,
-            expected_lease_expires_at_ms: ready.lease_expires_at_ms,
-            terminal_reason: "deleted".into(),
-            now_ms: crate::fragment_index_cluster::unix_ms(),
-        })
-        .await
-        .expect("exact terminal Store")
-        .expect("ended Source route");
-    ingress_fixture.close().await;
-    let settled =
-        Box::pin(reserved.retire_for_assignment_test(manager.source_vod_for_test(), assignment))
-            .await
-            .expect("actual producer and writers barrier");
-    assert!(settled);
-    assert_eq!(manager.admissions().software_in_use(), 0);
-    assert_eq!(
-        store
-            .settle_source_terminal_worker(assignment, &ended)
-            .await
-            .expect("postreap SQL permission"),
-        SourceReleaseOutcome::Released
-    );
+    selected.shutdown().await.expect("actual voter shutdown");
 }
 
 #[tokio::test]
@@ -1690,6 +1461,14 @@ fn source_actual_actor_boxed(
         state, manager, prepared, assignment, mode, scenario, client,
     ))
 }
+/// One scenario of the actual actor fixture, chosen by `mode`.
+///
+/// Each scenario's own steps run as a separate boxed `async` block. An
+/// unoptimized build gives every temporary of an `async fn` its own slot in
+/// the one frame that polls it, so with all scenarios inline this function's
+/// frame was 1.4 MB and the store calls beneath `SourceViewerActor::control`
+/// overflowed the default 2 MiB test thread stack. A boxed block is polled in
+/// a frame of its own, so a scenario pays for its steps and not for the others'.
 async fn source_actual_actor(
     state: Arc<crate::state::AppState>,
     manager: Arc<TranscodeManager>,
@@ -1712,7 +1491,7 @@ async fn source_actual_actor(
         manager.source_probe_hooks_for_test().arm_fixed_cpu_denial();
     }
     // Mode 28 drops its budget only after publication (main's ab1c67f63).
-    if mode == 3 || (mode == 19 && !cfg!(target_os = "linux")) {
+    if mode == SOURCE_FIXTURE_COPY_DENIED || (mode == 19 && !cfg!(target_os = "linux")) {
         state
             .store
             .put_setting(keys::SW_POOL_THREADS, "3")
@@ -1735,31 +1514,34 @@ async fn source_actual_actor(
         panic!("activation hint")
     };
     if mode == 51 {
-        assert!(state
-            .store
-            .prepare_source_ingress_admission(
-                &assignment,
-                state.sharing.accepted_drivers.boot_id(),
-                &members
-            )
-            .await
-            .expect("guarded empty ledger read")
-            .is_none());
-        state
-            .store
-            .seal_source_ingress_custody(&assignment)
-            .await
-            .expect("empty exact custody seal");
-        assert_eq!(
+        Box::pin(async {
+            assert!(state
+                .store
+                .prepare_source_ingress_admission(
+                    &assignment,
+                    state.sharing.accepted_drivers.boot_id(),
+                    &members
+                )
+                .await
+                .expect("guarded empty ledger read")
+                .is_none());
             state
                 .store
-                .settle_source_assigned_without_activation(&assignment)
+                .seal_source_ingress_custody(&assignment)
                 .await
-                .expect("sealed empty assignment cleanup"),
-            SourceReleaseOutcome::Released
-        );
-        assert!(manager.source_lookup_for_test(&assignment).is_none());
-        assert_eq!(manager.admissions().software_in_use(), 0);
+                .expect("empty exact custody seal");
+            assert_eq!(
+                state
+                    .store
+                    .settle_source_assigned_without_activation(&assignment)
+                    .await
+                    .expect("sealed empty assignment cleanup"),
+                SourceReleaseOutcome::Released
+            );
+            assert!(manager.source_lookup_for_test(&assignment).is_none());
+            assert_eq!(manager.admissions().software_in_use(), 0);
+        })
+        .await;
         return;
     }
     let ingress_fixture = Box::pin(SourceFactoryIngressFixture::new(
@@ -1769,44 +1551,47 @@ async fn source_actual_actor(
     .await;
     let ingress_permission = ingress_fixture.permission().await;
     if mode == 64 {
-        let gate = FixtureSourceProducerAuthority::new(
-            Arc::clone(&state.store),
-            state.cluster.source_members(),
-            Arc::clone(&state.sharing.key),
-            state.sharing.accepted_drivers.boot_id(),
-            ingress_permission.clone(),
-            activation.preparation_scope(),
-        );
-        // Let the retained observation age out, as it does while a loaded
-        // host probes and censuses the first range.
-        let aged = tokio::time::timeout(Duration::from_secs(30), async {
-            while ingress_permission
-                .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-                .is_ok()
-            {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+        Box::pin(async {
+            let gate = FixtureSourceProducerAuthority::new(
+                Arc::clone(&state.store),
+                state.cluster.source_members(),
+                Arc::clone(&state.sharing.key),
+                state.sharing.accepted_drivers.boot_id(),
+                ingress_permission.clone(),
+                activation.preparation_scope(),
+            );
+            // Let the retained observation age out, as it does while a loaded
+            // host probes and censuses the first range.
+            let aged = tokio::time::timeout(Duration::from_secs(30), async {
+                while ingress_permission
+                    .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
+                    .is_ok()
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await;
+            assert!(aged.is_ok(), "the retained observation ages out");
+            let retained = gate
+                .retained_ingress(&assignment)
+                .expect("the actual retained ingress");
+            gate.validate_preparing_generation(&[retained])
+                .await
+                .expect("a current preparing owner spawns past its retained observation")
+                .expect("the spawn checks a current observation");
+            ingress_fixture.close().await;
+            assert_eq!(
+                state
+                    .store
+                    .settle_source_assigned_without_activation(&assignment)
+                    .await
+                    .expect("actual closure and sealed assignment cleanup"),
+                SourceReleaseOutcome::Released
+            );
+            assert_eq!(manager.admissions().software_in_use(), 0);
+            assert!(manager.source_lookup_for_test(&assignment).is_none());
         })
         .await;
-        assert!(aged.is_ok(), "the retained observation ages out");
-        let retained = gate
-            .retained_ingress(&assignment)
-            .expect("the actual retained ingress");
-        gate.validate_preparing_generation(&[retained])
-            .await
-            .expect("a current preparing owner spawns past its retained observation")
-            .expect("the spawn checks a current observation");
-        ingress_fixture.close().await;
-        assert_eq!(
-            state
-                .store
-                .settle_source_assigned_without_activation(&assignment)
-                .await
-                .expect("actual closure and sealed assignment cleanup"),
-            SourceReleaseOutcome::Released
-        );
-        assert_eq!(manager.admissions().software_in_use(), 0);
-        assert!(manager.source_lookup_for_test(&assignment).is_none());
         return;
     }
     if mode == 52 {
@@ -1834,57 +1619,60 @@ async fn source_actual_actor(
         return;
     }
     if matches!(mode, 48..=50) {
-        // A real factory validation refusal, with a genuine acquired/assigned
-        // Source claim and activation authority. No registry flag or SQL
-        // absence is used to manufacture its no-admission receipt.
-        let other = if mode == 49 {
-            Arc::clone(&state)
-        } else if mode == 50 {
-            let mut other = source_fixture_state();
-            let owned = Arc::get_mut(&mut other).expect("sole replacement registry fixture");
-            owned.store = Arc::clone(&state.store);
-            owned.replace_membership(state.cluster.test_membership().clone());
-            owned.node_id = state.node_id.clone();
-            assert_ne!(
-                owned.sharing.accepted_drivers.boot_id(),
-                ingress_permission.registry_boot_id()
-            );
-            assert!(prepared.source_matches_assignment_for_test(&assignment));
-            other
-        } else {
-            source_fixture_state()
-        };
-        if mode == 48 {
-            assert!(!Arc::ptr_eq(&state.store, &other.store));
-        }
-        let refusal = manager
-            .start_source_worker(
-                crate::http::transcode_deps::shared(&other),
-                assignment.clone(),
-                *activation,
-                ingress_permission,
-                prepared,
-                Instant::now() + Duration::from_secs(15),
-            )
-            .await
-            .err()
-            .expect("actual factory refusal");
-        assert_eq!(
-            refusal.reason(),
-            crate::transcode::source_actor::SourceWorkerError::Conflict
-        );
-        assert!(refusal.assignment().same_identity(&assignment));
-        ingress_fixture.close().await;
-        assert_eq!(
-            state
-                .store
-                .settle_source_assigned_without_activation(refusal.assignment())
+        Box::pin(async {
+            // A real factory validation refusal, with a genuine acquired/assigned
+            // Source claim and activation authority. No registry flag or SQL
+            // absence is used to manufacture its no-admission receipt.
+            let other = if mode == 49 {
+                Arc::clone(&state)
+            } else if mode == 50 {
+                let mut other = source_fixture_state();
+                let owned = Arc::get_mut(&mut other).expect("sole replacement registry fixture");
+                owned.store = Arc::clone(&state.store);
+                owned.replace_membership(state.cluster.test_membership().clone());
+                owned.node_id = state.node_id.clone();
+                assert_ne!(
+                    owned.sharing.accepted_drivers.boot_id(),
+                    ingress_permission.registry_boot_id()
+                );
+                assert!(prepared.source_matches_assignment_for_test(&assignment));
+                other
+            } else {
+                source_fixture_state()
+            };
+            if mode == 48 {
+                assert!(!Arc::ptr_eq(&state.store, &other.store));
+            }
+            let refusal = manager
+                .start_source_worker(
+                    crate::http::transcode_deps::shared(&other),
+                    assignment.clone(),
+                    *activation,
+                    ingress_permission,
+                    prepared,
+                    Instant::now() + Duration::from_secs(15),
+                )
                 .await
-                .expect("exact g1 accounting cleanup after real factory receipt"),
-            SourceReleaseOutcome::Released
-        );
-        assert!(manager.source_lookup_for_test(&assignment).is_none());
-        assert_eq!(manager.admissions().software_in_use(), 0);
+                .err()
+                .expect("actual factory refusal");
+            assert_eq!(
+                refusal.reason(),
+                crate::transcode::source_actor::SourceWorkerError::Conflict
+            );
+            assert!(refusal.assignment().same_identity(&assignment));
+            ingress_fixture.close().await;
+            assert_eq!(
+                state
+                    .store
+                    .settle_source_assigned_without_activation(refusal.assignment())
+                    .await
+                    .expect("exact g1 accounting cleanup after real factory receipt"),
+                SourceReleaseOutcome::Released
+            );
+            assert!(manager.source_lookup_for_test(&assignment).is_none());
+            assert_eq!(manager.admissions().software_in_use(), 0);
+        })
+        .await;
         return;
     }
     #[cfg(target_os = "linux")]
@@ -1901,14 +1689,7 @@ async fn source_actual_actor(
         .await;
         return;
     }
-    let mut index_pause = match mode {
-        6 => Some(manager.source_index_hooks_for_test().pause_after_spawn()),
-        7 | 9 | 10 | 11 => Some(manager.source_index_hooks_for_test().pause_before_spawn()),
-        8 => Some(
-            manager
-                .source_index_hooks_for_test()
-                .pause_after_wait_failure(),
-        ),
+    let mut stage_pause = match mode {
         13 => {
             #[cfg(target_os = "linux")]
             {
@@ -1951,6 +1732,10 @@ async fn source_actual_actor(
                         .pause_after_wait_failure(),
                 )
             }
+        }
+        #[cfg(target_os = "linux")]
+        SOURCE_FIXTURE_AGED_PLANNING_LOST_FLOOR => {
+            Some(manager.source_probe_hooks_for_test().pause_before_spawn())
         }
         20 => Some(manager.source_probe_hooks_for_test().pause_after_evidence()),
         SOURCE_FIXTURE_PROFILE5_PROOF => Some(
@@ -2065,7 +1850,9 @@ async fn source_actual_actor(
         *activation,
         ingress_permission,
         prepared,
-        Instant::now() + Duration::from_secs(15),
+        // Mode 16 spends five seconds of this start ageing its observation,
+        // then plans, probes and publishes for real.
+        Instant::now() + Duration::from_secs(if mode == 16 { 60 } else { 15 }),
     ))
     .await;
     #[cfg(target_os = "linux")]
@@ -2095,6 +1882,7 @@ async fn source_actual_actor(
         return;
     }
     if mode == 54 {
+        Box::pin(async {
         actor
             .wait_ready(Instant::now() + Duration::from_secs(15))
             .await
@@ -2150,6 +1938,8 @@ async fn source_actual_actor(
             .expect("actual reconnect retirement budget")
             .expect("actual reconnect retirement");
         monitor.join().await;
+        })
+        .await;
         return;
     }
     let ingress_monitor = ingress_fixture.monitor_actor(actor.clone());
@@ -2182,384 +1972,418 @@ async fn source_actual_actor(
     }
     #[cfg(target_os = "linux")]
     if let Some((spawned, reader_closed, reader_release)) = processed_stop {
-        tokio::time::timeout(Duration::from_secs(5), spawned)
-            .await
-            .expect("processed child spawn deadline")
-            .expect("actual processed child spawned");
-        let activities = manager.source_processed_activities();
-        let [activity] = activities.as_slice() else {
-            panic!("one admitted Source processed Activity before publication");
-        };
-        let stop_id = activity.stop_id.clone();
-        assert_eq!(activity.title, "source.mp4");
-        assert_eq!(activity.viewer, "c".repeat(64));
-        let plurx_core::playback_principal::PlaybackPrincipal::Sharing { grant_id, .. } =
-            assignment.binding().principal()
-        else {
-            panic!("actual shared Source principal");
-        };
-        assert_eq!(activity.grant, grant_id.to_string());
-        assert!(activity.session_id.is_none());
-        assert!(state
-            .store
-            .media_session_route_by_incarnation(&assignment.binding().incarnation_id().to_string())
-            .await
-            .expect("unpublished processed route")
-            .is_none());
-        let stop_manager = Arc::clone(&manager);
-        let mut stop =
-            tokio::spawn(async move { stop_manager.stop_source_processed_session(&stop_id).await });
-        tokio::time::timeout(Duration::from_secs(5), reader_closed)
-            .await
-            .expect("processed reader EOF deadline")
-            .expect("reader closed after actual child reap");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut stop)
+        Box::pin(async {
+            tokio::time::timeout(Duration::from_secs(5), spawned)
                 .await
-                .is_err(),
-            "admin Stop waits for the retained reader after child reap"
-        );
-        assert_eq!(manager.source_processed_activities().len(), 1);
-        reader_release.send(()).expect("release retained reader");
-        assert!(tokio::time::timeout(Duration::from_secs(10), stop)
-            .await
-            .expect("admin Stop settlement deadline")
-            .expect("admin Stop task")
-            .expect("actual Source retirement"));
-        assert!(manager.source_processed_activities().is_empty());
-        assert!(manager.source_lookup_for_test(&assignment).is_none());
-        assert!(actor.wait_ready(Instant::now()).await.is_err());
-        assert!(state
-            .store
-            .media_session_route_by_incarnation(&assignment.binding().incarnation_id().to_string())
-            .await
-            .expect("no processed publication after Stop")
-            .is_none());
-        ingress_monitor.join().await;
+                .expect("processed child spawn deadline")
+                .expect("actual processed child spawned");
+            let activities = manager.source_processed_activities();
+            let [activity] = activities.as_slice() else {
+                panic!("one admitted Source processed Activity before publication");
+            };
+            let stop_id = activity.stop_id.clone();
+            assert_eq!(activity.title, "source.mp4");
+            assert_eq!(activity.viewer, "c".repeat(64));
+            let plurx_core::playback_principal::PlaybackPrincipal::Sharing { grant_id, .. } =
+                assignment.binding().principal()
+            else {
+                panic!("actual shared Source principal");
+            };
+            assert_eq!(activity.grant, grant_id.to_string());
+            assert!(activity.session_id.is_none());
+            assert!(state
+                .store
+                .media_session_route_by_incarnation(
+                    &assignment.binding().incarnation_id().to_string()
+                )
+                .await
+                .expect("unpublished processed route")
+                .is_none());
+            let stop_manager = Arc::clone(&manager);
+            let mut stop =
+                tokio::spawn(async move { stop_manager.stop_source_session(&stop_id).await });
+            tokio::time::timeout(Duration::from_secs(5), reader_closed)
+                .await
+                .expect("processed reader EOF deadline")
+                .expect("reader closed after actual child reap");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut stop)
+                    .await
+                    .is_err(),
+                "admin Stop waits for the retained reader after child reap"
+            );
+            assert_eq!(manager.source_processed_activities().len(), 1);
+            reader_release.send(()).expect("release retained reader");
+            assert!(tokio::time::timeout(Duration::from_secs(10), stop)
+                .await
+                .expect("admin Stop settlement deadline")
+                .expect("admin Stop task")
+                .expect("actual Source retirement"));
+            assert!(manager.source_processed_activities().is_empty());
+            assert!(manager.source_lookup_for_test(&assignment).is_none());
+            assert!(actor.wait_ready(Instant::now()).await.is_err());
+            assert!(state
+                .store
+                .media_session_route_by_incarnation(
+                    &assignment.binding().incarnation_id().to_string()
+                )
+                .await
+                .expect("no processed publication after Stop")
+                .is_none());
+            ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
     if matches!(mode, 22..=27 | 57 | 58 | 84) {
-        // The hook is armed before Start. Publication must happen without
-        // reaching a native child, for both copy and encoded recipes.
-        actor
-            .wait_ready(Instant::now() + Duration::from_secs(15))
-            .await
-            .expect("native subtitle work cannot gate publication");
-        assert_eq!(manager.source_native_hooks_for_test().spawned_pid(), 0);
-        let pause = index_pause.take().expect("native operation hook");
-        let owned = actor.clone();
-        let call = tokio::spawn(Box::pin(async move {
-            owned
-                .open_resource(
-                    &SharingHlsResource::parse("subs/0/seg00000.vtt").expect("native segment"),
-                    Instant::now() + Duration::from_secs(15),
-                )
+        Box::pin(async {
+            // The hook is armed before Start. Publication must happen without
+            // reaching a native child, for both copy and encoded recipes.
+            actor
+                .wait_ready(Instant::now() + Duration::from_secs(15))
                 .await
-        }));
-        let held = pause.reached().await;
-        // The window rides on its session: it charges no copy slot.
-        assert_eq!(
-            manager.admissions().software_in_use(),
-            0,
-            "a caption window takes no copy slot of its own"
-        );
-        let route = state
-            .store
-            .media_session_route_by_incarnation(&assignment.binding().incarnation_id().to_string())
-            .await
-            .expect("published route")
-            .expect("window work is post-publication");
-        assert_eq!(route.publication_ready_at_ms, 0);
-        assert!(actor.source_body_count_for_test() > 0);
-        if mode == 23 {
-            state
-                .store
-                .put_setting(keys::SHARING_ENABLED, "false")
-                .await
-                .expect("disable sharing before window spawn");
-        }
-        if mode == 26 {
-            let file = state.store.get_file(1).await.expect("file").expect("file");
-            std::fs::write(&file.path, b"changed native physical source").expect("physical drift");
-        }
-        if matches!(mode, 25 | 84) {
-            tokio::time::sleep(Duration::from_millis(5100)).await;
-        }
-        if matches!(mode, 27 | 84) {
-            client
-                .execute(
-                    "DELETE FROM cluster_node_capabilities WHERE capability=$1",
-                    hiqlite::params!(
-                        plurx_core::cluster::membership::SHARING_PURPOSE_KEYS_CAPABILITY
-                    ),
-                )
-                .await
-                .expect("lost purpose floor");
-        }
-        if matches!(mode, 22 | 24) {
-            call.abort();
-            assert!(matches!(call.await, Err(error) if error.is_cancelled()));
-            actor.request_source_retirement_for_test();
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            // What holds retirement here is the window's custody of the held
-            // source and its child until the reap, not a copy slot: it has
-            // none.
-            assert!(
-                actor.settlement_status().is_none(),
-                "actual child/readers retain Source retirement"
+                .expect("native subtitle work cannot gate publication");
+            assert_eq!(manager.source_native_hooks_for_test().spawned_pid(), 0);
+            let pause = stage_pause.take().expect("native operation hook");
+            let owned = actor.clone();
+            let call = tokio::spawn(Box::pin(async move {
+                owned
+                    .open_resource(
+                        &SharingHlsResource::parse("subs/0/seg00000.vtt").expect("native segment"),
+                        Instant::now() + Duration::from_secs(15),
+                    )
+                    .await
+            }));
+            let held = pause.reached().await;
+            // The window rides on its session: it charges no copy slot.
+            assert_eq!(
+                manager.admissions().software_in_use(),
+                0,
+                "a caption window takes no copy slot of its own"
             );
-            assert_eq!(manager.admissions().software_in_use(), 0);
-            drop(held);
-        } else {
-            drop(held);
-            let outcome = call.await.expect("native window waiter");
-            if matches!(mode, 25 | 57 | 58) {
-                let (payload, guard) = outcome.expect("fresh owned window authority").into_parts();
-                let SourceResourcePayload::SubtitleText(bytes) = payload else {
-                    panic!("actual caption bytes")
-                };
-                assert!(String::from_utf8_lossy(&bytes).contains("Actual Source caption"));
-                drop(guard);
+            let route = state
+                .store
+                .media_session_route_by_incarnation(
+                    &assignment.binding().incarnation_id().to_string(),
+                )
+                .await
+                .expect("published route")
+                .expect("window work is post-publication");
+            assert_eq!(route.publication_ready_at_ms, 0);
+            assert!(actor.source_body_count_for_test() > 0);
+            if mode == 23 {
+                state
+                    .store
+                    .put_setting(keys::SHARING_ENABLED, "false")
+                    .await
+                    .expect("disable sharing before window spawn");
+            }
+            if mode == 26 {
+                let file = state.store.get_file(1).await.expect("file").expect("file");
+                std::fs::write(&file.path, b"changed native physical source")
+                    .expect("physical drift");
+            }
+            if matches!(mode, 25 | 84) {
+                tokio::time::sleep(Duration::from_millis(5100)).await;
+            }
+            if matches!(mode, 27 | 84) {
+                client
+                    .execute(
+                        "DELETE FROM cluster_node_capabilities WHERE capability=$1",
+                        hiqlite::params!(
+                            plurx_core::cluster::membership::SHARING_PURPOSE_KEYS_CAPABILITY
+                        ),
+                    )
+                    .await
+                    .expect("lost purpose floor");
+            }
+            if matches!(mode, 22 | 24) {
+                call.abort();
+                assert!(matches!(call.await, Err(error) if error.is_cancelled()));
+                actor.request_source_retirement_for_test();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // What holds retirement here is the window's custody of the held
+                // source and its child until the reap, not a copy slot: it has
+                // none.
+                assert!(
+                    actor.settlement_status().is_none(),
+                    "actual child/readers retain Source retirement"
+                );
+                assert_eq!(manager.admissions().software_in_use(), 0);
+                drop(held);
             } else {
-                assert!(outcome.is_err());
-                if mode == 84 {
-                    assert_eq!(
-                        manager.source_native_hooks_for_test().spawned_pid(),
-                        0,
-                        "expired original observation cannot launch without a fresh proof"
-                    );
+                drop(held);
+                let outcome = call.await.expect("native window waiter");
+                if matches!(mode, 25 | 57 | 58) {
+                    let (payload, guard) =
+                        outcome.expect("fresh owned window authority").into_parts();
+                    let SourceResourcePayload::SubtitleText(bytes) = payload else {
+                        panic!("actual caption bytes")
+                    };
+                    assert!(String::from_utf8_lossy(&bytes).contains("Actual Source caption"));
+                    drop(guard);
+                } else {
+                    assert!(outcome.is_err());
+                    if mode == 84 {
+                        assert_eq!(
+                            manager.source_native_hooks_for_test().spawned_pid(),
+                            0,
+                            "expired original observation cannot launch without a fresh proof"
+                        );
+                    }
                 }
             }
-        }
-        tokio::time::timeout(Duration::from_secs(10), actor.retire_for_test())
-            .await
-            .expect("window physical settlement budget")
-            .expect("actual window settlement");
-        assert_eq!(manager.admissions().software_in_use(), 0);
-        assert!(manager.source_lookup_for_test(&assignment).is_none());
-        ingress_monitor.join().await;
+            tokio::time::timeout(Duration::from_secs(10), actor.retire_for_test())
+                .await
+                .expect("window physical settlement budget")
+                .expect("actual window settlement");
+            assert_eq!(manager.admissions().software_in_use(), 0);
+            assert!(manager.source_lookup_for_test(&assignment).is_none());
+            ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
-    if let Some(pause) = index_pause {
-        let held = tokio::time::timeout(Duration::from_secs(30), pause.reached())
-            .await
-            .expect("FAILURE watchdog: original Source stage was not reached");
-        let fixed = cfg!(target_os = "linux") && (12..=20).contains(&mode);
-        assert_eq!(
-            manager.admissions().software_in_use(),
-            if fixed || mode == 20 { 0 } else { 4 }
-        );
-        #[cfg(target_os = "linux")]
-        if fixed {
-            let counts = manager
-                .source_runtime_for_test()
-                .expect("real Source runtime")
-                .planning_ownership_diagnostics()
-                .expect("complete P/M stage inventory");
-            assert_eq!(counts.metadata_owners, 1);
-            assert_eq!(counts.native_roles_held, usize::from(mode != 20));
+    if let Some(pause) = stage_pause {
+        Box::pin(async {
+            let held = tokio::time::timeout(Duration::from_secs(30), pause.reached())
+                .await
+                .expect("FAILURE watchdog: original Source stage was not reached");
+            let fixed = cfg!(target_os = "linux") && source_fixture_fixed_planning(mode);
             assert_eq!(
-                counts.original_tasks_pending, 0,
-                "the pre-collector/after-close fixture stage is not native entry proof"
+                manager.admissions().software_in_use(),
+                if fixed || mode == 20 { 0 } else { 4 }
             );
-        }
-        assert!(manager.source_vod_for_test().session_ids().await.is_empty());
-        assert!(state
-            .store
-            .media_session_route_by_incarnation(&assignment.binding().incarnation_id().to_string())
-            .await
-            .expect("no preactivation media route")
-            .is_none());
-        let pid = if source_fixture_native(mode) {
-            manager.source_native_hooks_for_test().spawned_pid()
-        } else if source_fixture_encoded(mode) {
-            manager.source_probe_hooks_for_test().spawned_pid()
-        } else {
-            manager.source_index_hooks_for_test().spawned_pid()
-        };
-        if !fixed {
-            if matches!(
-                mode,
-                6 | 8 | 13 | 15 | 20 | 22 | 24 | SOURCE_FIXTURE_PROFILE5_PROOF
-            ) {
-                assert!(pid > 0, "actual legacy Source child started");
-            } else {
-                assert_eq!(pid, 0, "legacy refusal point precedes its child");
-            }
-        }
-        // Fixed mode20 already joined its actual native tasks; its legacy
-        // PID slot is unused and cannot stand in for native absence proof.
-        assert!(matches!(
-            actor.wait_ready(Instant::now()).await,
-            Err(SourceWorkerError::Deadline)
-        ));
-        drop(joined); // A disconnected waiter cannot abandon the scan owner.
-        if mode == SOURCE_FIXTURE_PROFILE5_PROOF {
-            // Activity attributes the child to the shared start, with a Stop.
-            let row = plurx_core::process::priority::running()
-                .into_iter()
-                .find(|row| row.pid == pid)
-                .expect("the Source proof child is listed in Activity");
-            assert_eq!(row.purpose, source_dovi_pixel_proof_purpose_for_test());
-            assert_eq!(row.class, crate::process_control::ChildClass::Realtime);
             #[cfg(target_os = "linux")]
-            assert!(row.stoppable, "Activity can stop the proof child");
-        }
-        if matches!(
-            mode,
-            6 | 7 | 13 | 14 | 22 | 23 | SOURCE_FIXTURE_PROFILE5_PROOF
-        ) {
-            state
+            if fixed {
+                let counts = planning_inventory(
+                    manager
+                        .source_runtime_for_test()
+                        .expect("real Source runtime"),
+                    Instant::now() + Duration::from_secs(30),
+                    "complete P/M stage inventory",
+                )
+                .await;
+                assert_eq!(counts.metadata_owners, 1);
+                assert_eq!(counts.native_roles_held, usize::from(mode != 20));
+                assert_eq!(
+                    counts.original_tasks_pending, 0,
+                    "the pre-collector/after-close fixture stage is not native entry proof"
+                );
+            }
+            assert!(manager.source_vod_for_test().session_ids().await.is_empty());
+            assert!(state
                 .store
-                .put_setting(keys::SHARING_ENABLED, "false")
-                .await
-                .expect("actual saved sharing off");
-        }
-        if mode == 20 {
-            state
-                .store
-                .put_setting(keys::SW_POOL_THREADS, "0")
-                .await
-                .expect("actual encoder capacity removed after confirmed probe settlement");
-        }
-        if matches!(mode, 10 | 17 | 26) {
-            let file = state
-                .store
-                .get_file(1)
-                .await
-                .expect("file")
-                .expect("actual file");
-            std::fs::write(&file.path, b"changed physical Source before scan")
-                .expect("actual held Source object drift");
-        }
-        if matches!(mode, 11 | 18 | 27) {
-            client
-                .execute(
-                    "DELETE FROM cluster_node_capabilities WHERE capability=$1",
-                    hiqlite::params!(
-                        plurx_core::cluster::membership::SHARING_PURPOSE_KEYS_CAPABILITY
-                    ),
+                .media_session_route_by_incarnation(
+                    &assignment.binding().incarnation_id().to_string()
                 )
                 .await
-                .expect("actual purpose capability disappearance after observation");
-        }
-        if matches!(mode, 9 | 16 | 25) {
-            tokio::time::sleep(Duration::from_millis(5100)).await;
-        }
-        assert_eq!(
-            manager.admissions().software_in_use(),
-            if fixed || mode == 20 { 0 } else { 4 },
-            "actual P/M custody or legacy permit matches its own stage"
-        );
-        assert_eq!(actor.settlement_status(), None);
-        drop(held);
-        assert!(actor
-            .wait_ready(Instant::now() + Duration::from_secs(10))
-            .await
-            .is_err());
-        tokio::time::timeout(Duration::from_secs(10), actor.retire_for_test())
-            .await
-            .expect("actual index retirement budget")
-            .expect("confirmed scan/no-media-producer cleanup");
-        assert_eq!(manager.admissions().software_in_use(), 0);
-        if mode == SOURCE_FIXTURE_PROFILE5_PROOF {
-            assert!(
-                !plurx_core::process::priority::running()
-                    .iter()
-                    .any(|row| row.pid == pid),
-                "retirement settles only after the proof child is reaped"
-            );
-            let file = state.store.get_file(1).await.expect("file").expect("file");
+                .expect("no preactivation media route")
+                .is_none());
+            let pid = if source_fixture_native(mode) {
+                manager.source_native_hooks_for_test().spawned_pid()
+            } else {
+                manager.source_probe_hooks_for_test().spawned_pid()
+            };
+            if !fixed {
+                if matches!(mode, 13 | 15 | 20 | 22 | 24 | SOURCE_FIXTURE_PROFILE5_PROOF) {
+                    assert!(pid > 0, "actual legacy Source child started");
+                } else {
+                    assert_eq!(pid, 0, "legacy refusal point precedes its child");
+                }
+            }
+            // Fixed mode20 already joined its actual native tasks; its legacy
+            // PID slot is unused and cannot stand in for native absence proof.
+            assert!(matches!(
+                actor.wait_ready(Instant::now()).await,
+                Err(SourceWorkerError::Deadline)
+            ));
+            drop(joined); // A disconnected waiter cannot abandon the scan owner.
+            if mode == SOURCE_FIXTURE_PROFILE5_PROOF {
+                // Activity attributes the child to the shared start, with a Stop.
+                let row = plurx_core::process::priority::running()
+                    .into_iter()
+                    .find(|row| row.pid == pid)
+                    .expect("the Source proof child is listed in Activity");
+                assert_eq!(row.purpose, source_dovi_pixel_proof_purpose_for_test());
+                assert_eq!(row.class, crate::process_control::ChildClass::Realtime);
+                #[cfg(target_os = "linux")]
+                assert!(row.stoppable, "Activity can stop the proof child");
+            }
+            if matches!(mode, 13 | 14 | 22 | 23 | SOURCE_FIXTURE_PROFILE5_PROOF) {
+                state
+                    .store
+                    .put_setting(keys::SHARING_ENABLED, "false")
+                    .await
+                    .expect("actual saved sharing off");
+            }
+            if mode == 20 {
+                state
+                    .store
+                    .put_setting(keys::SW_POOL_THREADS, "0")
+                    .await
+                    .expect("actual encoder capacity removed after confirmed probe settlement");
+            }
+            if matches!(mode, 17 | 26) {
+                let file = state
+                    .store
+                    .get_file(1)
+                    .await
+                    .expect("file")
+                    .expect("actual file");
+                std::fs::write(&file.path, b"changed physical Source before scan")
+                    .expect("actual held Source object drift");
+            }
+            let lost_floor = matches!(mode, 18 | 27);
+            #[cfg(target_os = "linux")]
+            let lost_floor = lost_floor || mode == SOURCE_FIXTURE_AGED_PLANNING_LOST_FLOOR;
+            if lost_floor {
+                client
+                    .execute(
+                        "DELETE FROM cluster_node_capabilities WHERE capability=$1",
+                        hiqlite::params!(
+                            plurx_core::cluster::membership::SHARING_PURPOSE_KEYS_CAPABILITY
+                        ),
+                    )
+                    .await
+                    .expect("actual purpose capability disappearance after observation");
+            }
+            let aged = matches!(mode, 16 | 25);
+            #[cfg(target_os = "linux")]
+            let aged = aged || mode == SOURCE_FIXTURE_AGED_PLANNING_LOST_FLOOR;
+            if aged {
+                tokio::time::sleep(Duration::from_millis(5100)).await;
+            }
             assert_eq!(
-                manager.source_dovi_verdict_for_test(&file),
-                None,
-                "an interrupted proof is not a verdict"
+                manager.admissions().software_in_use(),
+                if fixed || mode == 20 { 0 } else { 4 },
+                "actual P/M custody or legacy permit matches its own stage"
             );
-        }
-        assert!(manager.source_lookup_for_test(&assignment).is_none());
-        let file = state
-            .store
-            .get_file(1)
-            .await
-            .expect("retained file")
-            .expect("actual file");
-        assert!(state
-            .store
-            .fragment_index(
-                1,
-                &crate::fragindex::identity_for(
-                    &file,
-                    plurx_core::transcode::CopyVideoOptions::new(false, false)
-                )
-            )
-            .await
-            .expect("refused index publication")
-            .is_none());
-        assert_eq!(
-            state
-                .store
-                .settle_source_assigned_without_activation(&assignment)
+            assert_eq!(actor.settlement_status(), None);
+            drop(held);
+            if fixed && mode == 16 {
+                // Real native planning and a first publication follow; only a
+                // hang reaches this bound.
+                actor
+                    .wait_ready(Instant::now() + Duration::from_secs(90))
+                    .await
+                    .expect(
+                        "planning runs on the current proof, not the retained observation's age",
+                    );
+            } else {
+                assert!(actor
+                    .wait_ready(Instant::now() + Duration::from_secs(10))
+                    .await
+                    .is_err());
+            }
+            tokio::time::timeout(Duration::from_secs(10), actor.retire_for_test())
                 .await
-                .expect("already physically settled exact replay"),
-            SourceReleaseOutcome::ExactReplay
-        );
-        ingress_monitor.join().await;
+                .expect("actual stage retirement budget")
+                .expect("confirmed scan/no-media-producer cleanup");
+            assert_eq!(manager.admissions().software_in_use(), 0);
+            if fixed && mode == 16 {
+                // This start was activated, so none of the refusal checks apply.
+                assert!(manager.source_lookup_for_test(&assignment).is_none());
+                ingress_monitor.join().await;
+                return;
+            }
+            if mode == SOURCE_FIXTURE_PROFILE5_PROOF {
+                assert!(
+                    !plurx_core::process::priority::running()
+                        .iter()
+                        .any(|row| row.pid == pid),
+                    "retirement settles only after the proof child is reaped"
+                );
+                let file = state.store.get_file(1).await.expect("file").expect("file");
+                assert_eq!(
+                    manager.source_dovi_verdict_for_test(&file),
+                    None,
+                    "an interrupted proof is not a verdict"
+                );
+            }
+            assert!(manager.source_lookup_for_test(&assignment).is_none());
+            assert_eq!(
+                state
+                    .store
+                    .settle_source_assigned_without_activation(&assignment)
+                    .await
+                    .expect("already physically settled exact replay"),
+                SourceReleaseOutcome::ExactReplay
+            );
+            ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
-    if matches!(mode, 3 | 19) {
-        assert!(actor
-            .wait_ready(Instant::now() + Duration::from_secs(10))
-            .await
-            .is_err());
-        tokio::time::timeout(Duration::from_secs(10), actor.retire_for_test())
-            .await
-            .expect("owned no-spawn cleanup budget")
-            .expect("actual admission failed without a child");
-        assert_eq!(manager.admissions().software_in_use(), 0);
-        #[cfg(target_os = "linux")]
-        if mode == 19 {
-            manager
-                .source_probe_hooks_for_test()
-                .assert_fixed_cpu_refusal();
-            let runtime = manager
-                .source_runtime_for_test()
-                .expect("exclusive fresh19runtime");
-            let accounting = runtime
-                .accounting()
-                .expect("actual negative admission accounting");
-            assert!(matches!(
-                accounting.capacity.cpu_ns_per_second,
-                plurx_core::process::observation::Metric::Known(0)
-            ));
-            assert_eq!(
-                accounting.used,
-                plurx_core::adaptive_resources::ResourceVector::default()
-            );
-            let counts = runtime
-                .planning_ownership_diagnostics()
-                .expect("complete postrefusal inventory");
-            assert_eq!(counts.native_roles_held, 0);
-            assert_eq!(counts.metadata_owners, 0);
-            assert_eq!(counts.original_tasks_pending, 0);
-        }
-
-        assert!(state
-            .store
-            .media_session_route_by_incarnation(&assignment.binding().incarnation_id().to_string())
-            .await
-            .expect("no provisional route")
-            .is_none());
-        assert!(manager.source_vod_for_test().session_ids().await.is_empty());
-        assert!(manager.source_lookup_for_test(&assignment).is_none());
-        assert_eq!(
-            state
-                .store
-                .settle_source_assigned_without_activation(&assignment)
+    if matches!(mode, SOURCE_FIXTURE_COPY_DENIED | 19) {
+        Box::pin(async {
+            assert!(actor
+                .wait_ready(Instant::now() + Duration::from_secs(10))
                 .await
-                .expect("already settled exact SQL replay"),
-            SourceReleaseOutcome::ExactReplay
-        );
-        ingress_monitor.join().await;
+                .is_err());
+            if mode == SOURCE_FIXTURE_COPY_DENIED {
+                assert_eq!(
+                    actor.startup_failure_stage(),
+                    Some("growing.copy_admission"),
+                    "the copy's own CPU admission refused it"
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(10), actor.retire_for_test())
+                .await
+                .expect("owned no-spawn cleanup budget")
+                .expect("actual admission failed without a child");
+            assert_eq!(manager.admissions().software_in_use(), 0);
+            #[cfg(target_os = "linux")]
+            if mode == 19 {
+                manager
+                    .source_probe_hooks_for_test()
+                    .assert_fixed_cpu_refusal();
+                let runtime = manager
+                    .source_runtime_for_test()
+                    .expect("exclusive fresh19runtime");
+                let accounting = runtime
+                    .accounting()
+                    .expect("actual negative admission accounting");
+                assert!(matches!(
+                    accounting.capacity.cpu_ns_per_second,
+                    plurx_core::process::observation::Metric::Known(0)
+                ));
+                assert_eq!(
+                    accounting.used,
+                    plurx_core::adaptive_resources::ResourceVector::default()
+                );
+                let counts = planning_inventory(
+                    runtime,
+                    Instant::now() + Duration::from_secs(30),
+                    "complete postrefusal inventory",
+                )
+                .await;
+                assert_eq!(counts.native_roles_held, 0);
+                assert_eq!(counts.metadata_owners, 0);
+                assert_eq!(counts.original_tasks_pending, 0);
+            }
+
+            assert!(state
+                .store
+                .media_session_route_by_incarnation(
+                    &assignment.binding().incarnation_id().to_string()
+                )
+                .await
+                .expect("no provisional route")
+                .is_none());
+            assert!(manager.source_vod_for_test().session_ids().await.is_empty());
+            assert!(manager.source_lookup_for_test(&assignment).is_none());
+            assert_eq!(
+                state
+                    .store
+                    .settle_source_assigned_without_activation(&assignment)
+                    .await
+                    .expect("already settled exact SQL replay"),
+                SourceReleaseOutcome::ExactReplay
+            );
+            ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
     // A cancelled response wait leaves the independently owned start intact.
@@ -2567,12 +2391,70 @@ async fn source_actual_actor(
         actor.wait_ready(Instant::now()).await,
         Err(SourceWorkerError::Deadline)
     ));
+    if matches!(video, SourceFixtureVideo::Hdr10UncensusedVarying) {
+        // The start's own census makes the copy keep every in-band set, and
+        // such a copy may redefine its PPS.
+        actor
+            .wait_ready(Instant::now() + Duration::from_secs(15))
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "a copy that keeps its changing PPS: {error:?} at {:?}: {:?}",
+                    actor.startup_failure_stage(),
+                    actor.startup_failure_reason()
+                )
+            });
+        let segment = actor
+            .open_resource(
+                &SharingHlsResource::parse("seg00000.m4s").expect("typed copied segment"),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .expect("actual copied segment");
+        let (payload, guard) = segment.into_parts();
+        let SourceResourcePayload::File(served) = payload else {
+            panic!("copied media file")
+        };
+        assert!(served.len > 0);
+        drop(served);
+        drop(guard);
+        let file = state
+            .store
+            .get_file(1)
+            .await
+            .expect("actual file")
+            .expect("retained file");
+        let probe = state
+            .store
+            .get_file_probe_json(1)
+            .await
+            .expect("retained recipe facts");
+        assert_eq!(
+            plurx_core::transcode::hevc_census::stored(&file, probe.as_deref())
+                .expect("census recorded by the Source start")
+                .verdict,
+            plurx_core::transcode::hevc_census::Verdict::Varying
+        );
+        actor
+            .retire_for_test()
+            .await
+            .expect("actual kept copy settlement");
+        ingress_monitor.join().await;
+        return;
+    }
     let response = actor
         .wait_ready(Instant::now() + Duration::from_secs(15))
         .await
-        .expect("actual published actor");
+        .unwrap_or_else(|error| {
+            panic!(
+                "actual published actor: {error:?} at {:?}: {:?}",
+                actor.startup_failure_stage(),
+                actor.startup_failure_reason()
+            )
+        });
     assert!(response.control.is_some());
     if mode == 28 {
+        Box::pin(async {
         // A node with no copy slot left at all (three threads, a copy needs
         // four): the playing session's caption window is still served,
         // because it rides on that session rather than taking a slot.
@@ -2608,6 +2490,8 @@ async fn source_actual_actor(
             .await
             .expect("no-child native retirement");
         ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
 
@@ -2635,38 +2519,35 @@ async fn source_actual_actor(
     }
 
     #[cfg(unix)]
-    match mode {
-        5 => manager
-            .source_index_hooks_for_test()
-            .assert_closed_parent_settlements(),
-        12 => {
-            #[cfg(target_os = "linux")]
-            if let Some(runtime) = manager.source_runtime_for_test() {
-                let counts = runtime
-                    .planning_ownership_diagnostics()
-                    .expect("actual selected P/M inventory");
-                assert_eq!(
-                    counts.native_roles_held, 0,
-                    "the actor finished the original P native closer"
-                );
-                assert_eq!(
-                    counts.metadata_owners, 1,
-                    "actual serving Encoding aliases retain M"
-                );
-            } else {
-                manager
-                    .source_probe_hooks_for_test()
-                    .assert_closed_parent_settlements();
-            }
-            #[cfg(not(target_os = "linux"))]
+    if mode == 12 {
+        #[cfg(target_os = "linux")]
+        if let Some(runtime) = manager.source_runtime_for_test() {
+            let counts = planning_inventory(
+                runtime,
+                Instant::now() + Duration::from_secs(30),
+                "actual selected P/M inventory",
+            )
+            .await;
+            assert_eq!(
+                counts.native_roles_held, 0,
+                "the actor finished the original P native closer"
+            );
+            assert_eq!(
+                counts.metadata_owners, 1,
+                "actual serving Encoding aliases retain M"
+            );
+        } else {
             manager
                 .source_probe_hooks_for_test()
                 .assert_closed_parent_settlements();
         }
-        _ => {}
+        #[cfg(not(target_os = "linux"))]
+        manager
+            .source_probe_hooks_for_test()
+            .assert_closed_parent_settlements();
     }
 
-    if mode == 5 {
+    if mode == SOURCE_FIXTURE_COPY {
         let file = state
             .store
             .get_file(1)
@@ -2687,44 +2568,15 @@ async fn source_actual_actor(
                 copy_video_pipeline_for_test(&file, probe.as_deref(), true, false, false)
             );
         }
-        let index = state
-            .store
-            .fragment_index(1, &crate::fragindex::identity_for(&file, options))
-            .await
-            .expect("actual Source scan result")
-            .expect("complete cold index retained");
-        assert!(!index.rows.is_empty());
-        if hdr10 {
-            let object = crate::fragment_index_cluster::inspect_source(&file)
+        assert!(
+            state
+                .store
+                .fragment_index(1, &crate::fragindex::identity_for(&file, options))
                 .await
-                .expect("actual source identity");
-            let proof = index
-                .promotion
-                .hevc_configuration
-                .as_ref()
-                .expect("original HEVC header proof");
-            if matches!(video, SourceFixtureVideo::Hdr10UncensusedVarying) {
-                // The Source measured the census itself, found the
-                // redefinition, and cut the retaining copy: its index is the
-                // retaining identity, and the header proof records the
-                // change a deleting copy could not have delivered.
-                let census = plurx_core::transcode::hevc_census::stored(&file, probe.as_deref())
-                    .expect("census recorded by the Source start");
-                assert_eq!(
-                    census.verdict,
-                    plurx_core::transcode::hevc_census::Verdict::Varying
-                );
-                assert!(options.retains_hevc_parameter_sets());
-                assert!(proof.current_on_node(&object, &state.node_id));
-                assert!(proof.refusal.is_some(), "{proof:?}");
-            } else {
-                assert!(proof.permits_on_node(&object, &state.node_id));
-                assert!(!proof.permits_on_node(&object, "another-node"));
-                assert!(!proof.permits_on_node("another-object", &state.node_id));
-            }
-            assert!(index.promotion.indexed_hdr10_metadata);
-            assert!(!index.promotion.hdr10_sei.is_empty());
-        }
+                .expect("whole-film index read")
+                .is_none(),
+            "a Source copy starts without reading the whole film"
+        );
     }
     let incarnation = assignment.binding().incarnation_id().to_string();
     let route = state
@@ -2741,244 +2593,257 @@ async fn source_actual_actor(
         serde_json::to_value(&response).expect("actual complete DTO")
     );
     if mode == 62 || mode == 65 {
-        std::fs::create_dir_all(&state.subs_dir).expect("managed subtitle root");
-        let budget = crate::playback_cache::authority_budget_fixture(
-            Arc::clone(&state.store),
-            vec![state.subs_dir.clone()],
-        );
-        budget.configure_for_test(0);
-        if mode == 65 {
-            let (_, guard) = actor
-                .open_start_response(Instant::now() + Duration::from_secs(5))
-                .await
-                .expect("actual Source custody");
-            let guard = Arc::new(guard);
-            let custody = actor.source_resource_custody_for_test(Arc::clone(&guard));
-            let native = actor.source_native_tracks_for_test().expect("native group");
-            assert!(
-                matches!(
-                    native
-                        .stage_sparse_input(
-                            vec![0; 4096],
-                            &custody,
-                            Instant::now() + Duration::from_secs(5)
-                        )
-                        .await,
-                    Err(SourceWorkerError::Capacity)
-                ),
-                "zero disk ceiling refuses before the sparse write"
+        Box::pin(async {
+            std::fs::create_dir_all(&state.subs_dir).expect("managed subtitle root");
+            let budget = crate::playback_cache::authority_budget_fixture(
+                Arc::clone(&state.store),
+                vec![state.subs_dir.clone()],
             );
-            assert_eq!(
-                std::fs::read_dir(&state.subs_dir)
-                    .expect("subtitle root")
-                    .count(),
-                0
-            );
-            budget.configure_for_test(1024 * 1024);
-            let directory_baseline = budget
-                .used_bytes()
-                .await
-                .expect("empty root allocation is part of managed usage");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                assert_eq!(
-                    directory_baseline,
-                    std::fs::metadata(&state.subs_dir)
-                        .expect("empty sidecar root")
-                        .blocks()
-                        * 512
+            budget.configure_for_test(0);
+            if mode == 65 {
+                let (_, guard) = actor
+                    .open_start_response(Instant::now() + Duration::from_secs(5))
+                    .await
+                    .expect("actual Source custody");
+                let guard = Arc::new(guard);
+                let custody = actor.source_resource_custody_for_test(Arc::clone(&guard));
+                let native = actor.source_native_tracks_for_test().expect("native group");
+                assert!(
+                    matches!(
+                        native
+                            .stage_sparse_input(
+                                vec![0; 4096],
+                                &custody,
+                                Instant::now() + Duration::from_secs(5)
+                            )
+                            .await,
+                        Err(SourceWorkerError::Capacity)
+                    ),
+                    "zero disk ceiling refuses before the sparse write"
                 );
-            }
-            let input = native
-                .stage_sparse_input(
-                    vec![0; 4096],
-                    &custody,
-                    Instant::now() + Duration::from_secs(5),
-                )
-                .await
-                .expect("admitted sparse input");
-            assert_eq!(
-                budget.used_bytes().await.expect("held reservation"),
-                directory_baseline + 4096,
-                "the exact sparse input reservation is charged above directory allocation"
-            );
-            drop(input);
-            assert_eq!(
-                budget
+                assert_eq!(
+                    std::fs::read_dir(&state.subs_dir)
+                        .expect("subtitle root")
+                        .count(),
+                    0
+                );
+                budget.configure_for_test(1024 * 1024);
+                let directory_baseline = budget
                     .used_bytes()
                     .await
-                    .expect("closed input releases exact reservation"),
-                directory_baseline
-            );
-            assert_eq!(
-                std::fs::read_dir(&state.subs_dir)
-                    .expect("closed sparse staging root")
-                    .count(),
-                0,
-                "input closure leaves no named staging artifact"
-            );
-            drop(custody);
-            drop(guard);
-        } else {
-            let caption = SharingHlsResource::parse("subs/0/seg00000.vtt").expect("caption demand");
-            assert!(
-                matches!(
+                    .expect("empty root allocation is part of managed usage");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    assert_eq!(
+                        directory_baseline,
+                        std::fs::metadata(&state.subs_dir)
+                            .expect("empty sidecar root")
+                            .blocks()
+                            * 512
+                    );
+                }
+                let input = native
+                    .stage_sparse_input(
+                        vec![0; 4096],
+                        &custody,
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+                    .expect("admitted sparse input");
+                assert_eq!(
+                    budget.used_bytes().await.expect("held reservation"),
+                    directory_baseline + 4096,
+                    "the exact sparse input reservation is charged above directory allocation"
+                );
+                drop(input);
+                assert_eq!(
+                    budget
+                        .used_bytes()
+                        .await
+                        .expect("closed input releases exact reservation"),
+                    directory_baseline
+                );
+                assert_eq!(
+                    std::fs::read_dir(&state.subs_dir)
+                        .expect("closed sparse staging root")
+                        .count(),
+                    0,
+                    "input closure leaves no named staging artifact"
+                );
+                drop(custody);
+                drop(guard);
+            } else {
+                let caption =
+                    SharingHlsResource::parse("subs/0/seg00000.vtt").expect("caption demand");
+                assert!(
+                    matches!(
+                        actor
+                            .open_resource(&caption, Instant::now() + Duration::from_secs(5))
+                            .await,
+                        Err(crate::transcode::source_actor::LiveRefusal {
+                            error: SourceWorkerError::Capacity,
+                            ..
+                        })
+                    ),
+                    "managed zero cache ceiling is caption capacity"
+                );
+                let movie = actor
+                    .open_resource(
+                        &SharingHlsResource::parse("index.m3u8").expect("movie playlist"),
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+                    .expect("same movie stays live");
+                drop(movie.into_parts());
+                budget.configure_for_test(64 * 1024 * 1024);
+                let opened = actor
+                    .open_resource(&caption, Instant::now() + Duration::from_secs(5))
+                    .await
+                    .expect("same owner retries after cache pressure");
+                drop(opened.into_parts());
+                let native = actor.source_native_tracks_for_test().expect("native group");
+                let revision = native.take_held_revision_for_test();
+                let path = state.subs_dir.join(&revision);
+                let eviction = crate::playback_cache::begin_eviction(&path)
+                    .expect("real managed eviction collision")
+                    .expect("managed eviction owner");
+                let resource = SharingHlsResource::parse(&format!("subs/0/cached-{revision}"))
+                    .expect("versioned source window");
+                assert!(matches!(
                     actor
-                        .open_resource(&caption, Instant::now() + Duration::from_secs(5))
+                        .open_resource(&resource, Instant::now() + Duration::from_secs(5))
                         .await,
                     Err(crate::transcode::source_actor::LiveRefusal {
                         error: SourceWorkerError::Capacity,
                         ..
                     })
-                ),
-                "managed zero cache ceiling is caption capacity"
-            );
-            let movie = actor
-                .open_resource(
-                    &SharingHlsResource::parse("index.m3u8").expect("movie playlist"),
-                    Instant::now() + Duration::from_secs(5),
-                )
+                ));
+                drop(eviction);
+            }
+            actor
+                .retire_for_test()
                 .await
-                .expect("same movie stays live");
-            drop(movie.into_parts());
-            budget.configure_for_test(64 * 1024 * 1024);
-            let opened = actor
-                .open_resource(&caption, Instant::now() + Duration::from_secs(5))
-                .await
-                .expect("same owner retries after cache pressure");
-            drop(opened.into_parts());
-            let native = actor.source_native_tracks_for_test().expect("native group");
-            let revision = native.take_held_revision_for_test();
-            let path = state.subs_dir.join(&revision);
-            let eviction = crate::playback_cache::begin_eviction(&path)
-                .expect("real managed eviction collision")
-                .expect("managed eviction owner");
-            let resource = SharingHlsResource::parse(&format!("subs/0/cached-{revision}"))
-                .expect("versioned source window");
-            assert!(matches!(
-                actor
-                    .open_resource(&resource, Instant::now() + Duration::from_secs(5))
-                    .await,
-                Err(crate::transcode::source_actor::LiveRefusal {
-                    error: SourceWorkerError::Capacity,
-                    ..
-                })
-            ));
-            drop(eviction);
-        }
-        actor
-            .retire_for_test()
-            .await
-            .expect("managed caption pressure retirement");
-        ingress_monitor.join().await;
+                .expect("managed caption pressure retirement");
+            ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
     if mode == 63 {
-        let pause = manager.source_native_hooks_for_test().pause_before_spawn();
-        let request = source_native_control_request(&response, 1);
-        let started = Instant::now();
-        let opened = actor
-            .control(request.clone(), Instant::now() + Duration::from_secs(4))
-            .await
-            .expect("control result has its own response budget");
-        let (answer, guard) = opened.into_response(&request);
-        assert_eq!(
-            answer
-                .expect("accepted control")
-                .delivery
-                .subtitle_readiness
-                .as_deref(),
-            Some("warming")
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "parked caption work cannot consume the control budget"
-        );
-        let held = pause.reached().await;
-        assert_eq!(
-            actor.source_body_count_for_test(),
-            1,
-            "response and real work share one counted guard"
-        );
-        drop(guard);
-        actor.request_source_retirement_for_test();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            actor.settlement_status().is_none(),
-            "work retains the real control guard after its response"
-        );
-        drop(held);
-        actor
-            .retire_for_test()
-            .await
-            .expect("caption work really joins before Source settlement");
-        ingress_monitor.join().await;
+        Box::pin(async {
+            let pause = manager.source_native_hooks_for_test().pause_before_spawn();
+            let request = source_native_control_request(&response, 1);
+            let started = Instant::now();
+            let opened = actor
+                .control_boxed(request.clone(), Instant::now() + Duration::from_secs(4))
+                .await
+                .expect("control result has its own response budget");
+            let (answer, guard) = opened.into_response(&request);
+            assert_eq!(
+                answer
+                    .expect("accepted control")
+                    .delivery
+                    .subtitle_readiness
+                    .as_deref(),
+                Some("warming")
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "parked caption work cannot consume the control budget"
+            );
+            let held = pause.reached().await;
+            assert_eq!(
+                actor.source_body_count_for_test(),
+                1,
+                "response and real work share one counted guard"
+            );
+            drop(guard);
+            actor.request_source_retirement_for_test();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                actor.settlement_status().is_none(),
+                "work retains the real control guard after its response"
+            );
+            drop(held);
+            actor
+                .retire_for_test()
+                .await
+                .expect("caption work really joins before Source settlement");
+            ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
     if mode == 61 {
-        let opened = actor
-            .open_resource(
-                &SharingHlsResource::parse("subs/0/seg00000.vtt").expect("current native window"),
-                Instant::now() + Duration::from_secs(5),
-            )
-            .await
-            .expect("derive actual Source window");
-        let (_, guard) = opened.into_parts();
-        drop(guard);
-        let native = actor.source_native_tracks_for_test().expect("native group");
-        let revision = native.take_held_revision_for_test();
-        let path = state.subs_dir.join(&revision);
-        let resource = SharingHlsResource::parse(&format!("subs/0/cached-{revision}"))
-            .expect("current Source revision");
-        for invalid in [vec![b'x'; 2 * 1024 * 1024 + 1], vec![0xff, 0xfe, 0xfd]] {
-            std::fs::write(&path, invalid).expect("deterministically invalid cached caption bytes");
-            assert!(
-                matches!(
-                    actor
-                        .open_resource(&resource, Instant::now() + Duration::from_secs(5))
-                        .await,
-                    Err(crate::transcode::source_actor::LiveRefusal {
-                        error: SourceWorkerError::Unsupported,
-                        ..
-                    })
-                ),
-                "caption data bounds are not transient capacity"
-            );
-        }
-        let stop = Instant::now() + Duration::from_secs(3);
-        let mut request = source_native_control_request(&response, 1);
-        loop {
-            let (answer, guard) = actor
-                .control(request.clone(), Instant::now() + Duration::from_secs(4))
+        Box::pin(async {
+            let opened = actor
+                .open_resource(
+                    &SharingHlsResource::parse("subs/0/seg00000.vtt")
+                        .expect("current native window"),
+                    Instant::now() + Duration::from_secs(5),
+                )
                 .await
-                .expect("invalid caption does not hide accepted movie control")
-                .into_response(&request);
-            let unavailable = answer
-                .expect("accepted control")
-                .delivery
-                .subtitle_readiness
-                .as_deref()
-                == Some("unavailable");
+                .expect("derive actual Source window");
+            let (_, guard) = opened.into_parts();
             drop(guard);
-            if unavailable {
-                break;
+            let native = actor.source_native_tracks_for_test().expect("native group");
+            let revision = native.take_held_revision_for_test();
+            let path = state.subs_dir.join(&revision);
+            let resource = SharingHlsResource::parse(&format!("subs/0/cached-{revision}"))
+                .expect("current Source revision");
+            for invalid in [vec![b'x'; 2 * 1024 * 1024 + 1], vec![0xff, 0xfe, 0xfd]] {
+                std::fs::write(&path, invalid)
+                    .expect("deterministically invalid cached caption bytes");
+                assert!(
+                    matches!(
+                        actor
+                            .open_resource(&resource, Instant::now() + Duration::from_secs(5))
+                            .await,
+                        Err(crate::transcode::source_actor::LiveRefusal {
+                            error: SourceWorkerError::Unsupported,
+                            ..
+                        })
+                    ),
+                    "caption data bounds are not transient capacity"
+                );
             }
-            assert!(
-                Instant::now() < stop,
-                "unsupported caption cannot remain warming forever"
-            );
-            request.sequence += 1;
-            tokio::task::yield_now().await;
-        }
-        actor
-            .retire_for_test()
-            .await
-            .expect("invalid caption cache retirement");
-        ingress_monitor.join().await;
+            let stop = Instant::now() + Duration::from_secs(3);
+            let mut request = source_native_control_request(&response, 1);
+            loop {
+                let (answer, guard) = actor
+                    .control_boxed(request.clone(), Instant::now() + Duration::from_secs(4))
+                    .await
+                    .expect("invalid caption does not hide accepted movie control")
+                    .into_response(&request);
+                let unavailable = answer
+                    .expect("accepted control")
+                    .delivery
+                    .subtitle_readiness
+                    .as_deref()
+                    == Some("unavailable");
+                drop(guard);
+                if unavailable {
+                    break;
+                }
+                assert!(
+                    Instant::now() < stop,
+                    "unsupported caption cannot remain warming forever"
+                );
+                request.sequence += 1;
+                tokio::task::yield_now().await;
+            }
+            actor
+                .retire_for_test()
+                .await
+                .expect("invalid caption cache retirement");
+            ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
     if mode == 60 {
+        Box::pin(async {
         let opened = actor
             .open_resource(
                 &SharingHlsResource::parse("subs/0/seg00000.vtt").expect("native current window"),
@@ -3089,126 +2954,133 @@ async fn source_actual_actor(
             .await
             .expect("physical object cache retirement");
         ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
     if matches!(mode, 42..=44 | 59) {
-        let native_cache_resource = if mode == 59 {
-            let opened = actor
-                .open_resource(
-                    &SharingHlsResource::parse("subs/0/seg00000.vtt")
-                        .expect("Source-derived window"),
-                    Instant::now() + Duration::from_secs(5),
-                )
-                .await
-                .expect("derive from current held Source");
-            let (payload, guard) = opened.into_parts();
-            assert!(matches!(payload, SourceResourcePayload::SubtitleText(_)));
-            drop(guard);
-            let native = actor.source_native_tracks_for_test().expect("native group");
-            let revision = native.take_held_revision_for_test();
-            Some(format!("subs/0/cached-{revision}"))
-        } else {
-            None
-        };
-        let resource =
-            SharingHlsResource::parse(native_cache_resource.as_deref().unwrap_or(if mode != 43 {
-                "init.mp4"
-            } else {
-                "seg00000.m4s"
-            }))
-            .expect("actual closed Source media resource");
-        let activity = manager
-            .source_vod_for_test()
-            .source_control_observation_for_test(&response.session_id)
-            .await
-            .expect("actual resource activity");
-        let pause = actor.pause_source_resource_for_test();
-        let deadline = Instant::now() + Duration::from_secs(if mode == 44 { 2 } else { 20 });
-        let owned = actor.clone();
-        let call = tokio::spawn(Box::pin(async move {
-            owned.open_resource(&resource, deadline).await
-        }));
-        let paused = pause.reached().await;
-        // This exact actual cache descriptor is owned by the parked filesystem
-        // job, not a simulated producer/closed flag.
-        assert_descriptor(pause, true, "parked job owns its descriptor");
-        if mode == 44 {
-            let called = call.await.expect("actual timed resource waiter");
-            assert!(matches!(
-                called,
-                Err(crate::transcode::source_actor::LiveRefusal {
-                    error: SourceWorkerError::Deadline,
-                    ..
-                })
-            ));
-            assert!(
-                actor.source_body_count_for_test() > 0,
-                "timed waiter cannot release actual unfinished filesystem job"
-            );
-            assert_descriptor(pause, true, "timed waiter leaves the job its descriptor");
-            drop(paused);
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let changed = actor.source_changed_for_test().notified();
-                    tokio::pin!(changed);
-                    changed.as_mut().enable();
-                    if actor.source_body_count_for_test() == 0 {
-                        break;
-                    }
-                    changed.await;
-                }
-            })
-            .await
-            .expect("actual timed read job joins");
-            assert_eq!(
-                manager
-                    .source_vod_for_test()
-                    .source_control_observation_for_test(&response.session_id)
+        Box::pin(async {
+            let native_cache_resource = if mode == 59 {
+                let opened = actor
+                    .open_resource(
+                        &SharingHlsResource::parse("subs/0/seg00000.vtt")
+                            .expect("Source-derived window"),
+                        Instant::now() + Duration::from_secs(5),
+                    )
                     .await
-                    .expect("actual postdeadline resource activity"),
-                activity,
-                "late observation cannot touch viewer inactivity/demand"
+                    .expect("derive from current held Source");
+                let (payload, guard) = opened.into_parts();
+                assert!(matches!(payload, SourceResourcePayload::SubtitleText(_)));
+                drop(guard);
+                let native = actor.source_native_tracks_for_test().expect("native group");
+                let revision = native.take_held_revision_for_test();
+                Some(format!("subs/0/cached-{revision}"))
+            } else {
+                None
+            };
+            let resource = SharingHlsResource::parse(native_cache_resource.as_deref().unwrap_or(
+                if mode != 43 {
+                    "init.mp4"
+                } else {
+                    "seg00000.m4s"
+                },
+            ))
+            .expect("actual closed Source media resource");
+            let activity = manager
+                .source_vod_for_test()
+                .source_control_observation_for_test(&response.session_id)
+                .await
+                .expect("actual resource activity");
+            let pause = actor.pause_source_resource_for_test();
+            let deadline = Instant::now() + Duration::from_secs(if mode == 44 { 2 } else { 20 });
+            let owned = actor.clone();
+            let call = tokio::spawn(Box::pin(async move {
+                owned.open_resource(&resource, deadline).await
+            }));
+            let paused = pause.reached().await;
+            // This exact actual cache descriptor is owned by the parked filesystem
+            // job, not a simulated producer/closed flag.
+            assert_descriptor(pause, true, "parked job owns its descriptor");
+            if mode == 44 {
+                let called = call.await.expect("actual timed resource waiter");
+                assert!(matches!(
+                    called,
+                    Err(crate::transcode::source_actor::LiveRefusal {
+                        error: SourceWorkerError::Deadline,
+                        ..
+                    })
+                ));
+                assert!(
+                    actor.source_body_count_for_test() > 0,
+                    "timed waiter cannot release actual unfinished filesystem job"
+                );
+                assert_descriptor(pause, true, "timed waiter leaves the job its descriptor");
+                drop(paused);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let changed = actor.source_changed_for_test().notified();
+                        tokio::pin!(changed);
+                        changed.as_mut().enable();
+                        if actor.source_body_count_for_test() == 0 {
+                            break;
+                        }
+                        changed.await;
+                    }
+                })
+                .await
+                .expect("actual timed read job joins");
+                assert_eq!(
+                    manager
+                        .source_vod_for_test()
+                        .source_control_observation_for_test(&response.session_id)
+                        .await
+                        .expect("actual postdeadline resource activity"),
+                    activity,
+                    "late observation cannot touch viewer inactivity/demand"
+                );
+                assert_descriptor(
+                    pause,
+                    false,
+                    "timed actual read job descriptor closed before final guard drop",
+                );
+                actor
+                    .retire_for_test()
+                    .await
+                    .expect("actual timed read retirement");
+                ingress_monitor.join().await;
+                return;
+            }
+            call.abort();
+            assert!(matches!(call.await, Err(error) if error.is_cancelled()));
+            actor.request_source_retirement_for_test();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                actor.settlement_status().is_none(),
+                "actual opened Source job retains retirement through cancelled waiter"
             );
             assert_descriptor(
                 pause,
-                false,
-                "timed actual read job descriptor closed before final guard drop",
+                true,
+                "cancelled waiter leaves the job its descriptor",
             );
-            actor
-                .retire_for_test()
+            drop(paused);
+            tokio::time::timeout(Duration::from_secs(10), actor.retire_for_test())
                 .await
-                .expect("actual timed read retirement");
+                .expect("actual read job settlement deadline")
+                .expect("actual joined read job and physical retirement");
+            assert_eq!(actor.settlement_status(), Some(Ok(())));
+            assert_descriptor(
+                pause,
+                false,
+                "actual read descriptor closes before settled actor is visible",
+            );
             ingress_monitor.join().await;
-            return;
-        }
-        call.abort();
-        assert!(matches!(call.await, Err(error) if error.is_cancelled()));
-        actor.request_source_retirement_for_test();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            actor.settlement_status().is_none(),
-            "actual opened Source job retains retirement through cancelled waiter"
-        );
-        assert_descriptor(
-            pause,
-            true,
-            "cancelled waiter leaves the job its descriptor",
-        );
-        drop(paused);
-        tokio::time::timeout(Duration::from_secs(10), actor.retire_for_test())
-            .await
-            .expect("actual read job settlement deadline")
-            .expect("actual joined read job and physical retirement");
-        assert_eq!(actor.settlement_status(), Some(Ok(())));
-        assert_descriptor(
-            pause,
-            false,
-            "actual read descriptor closes before settled actor is visible",
-        );
-        ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
     if (36..=41).contains(&mode) || mode == 45 {
+        Box::pin(async {
         let baseline = manager
             .source_vod_for_test()
             .source_control_observation_for_test(&response.session_id)
@@ -3311,6 +3183,13 @@ async fn source_actual_actor(
                 .into_parts();
             assert_eq!(status.playlist_shape_for_test(), "vod");
             drop(guard);
+            if mode == 45 {
+                // Its own second write would only defeat the next renewal.
+                assert!(
+                    actor.adopted_renewals_for_test() >= 1,
+                    "the loser uses the lease its own session just extended"
+                );
+            }
         } else {
             assert!(matches!(outcome, Err(SourceWorkerError::Unavailable)));
         }
@@ -3327,19 +3206,18 @@ async fn source_actual_actor(
             .await
             .expect("actual raced status retirement");
         ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
-    if (30..=35).contains(&mode) || matches!(mode, 46 | 47) {
+    if (31..=35).contains(&mode) || matches!(mode, 46 | 47) {
+        Box::pin(async {
         use crate::playback_control::*;
         let bootstrap = response
             .control
             .as_ref()
             .expect("actual Source control tuple");
-        let quality = if mode == 31 {
-            serde_json::json!({"mode":"manual","height":144})
-        } else {
-            serde_json::json!({"mode":"original"})
-        };
+        let quality = serde_json::json!({"mode":"manual","height":144});
         let request:ControlRequestV1 = serde_json::from_value(serde_json::json!({
             "protocol":PROTOCOL_V1,"generation":bootstrap.generation,"control_epoch":bootstrap.control_epoch,
             "client_instance_id":uuid::Uuid::new_v4().to_string(),"sequence":1,"demand":"active",
@@ -3361,7 +3239,7 @@ async fn source_actual_actor(
             let called = request.clone();
             let call = tokio::spawn(Box::pin(async move {
                 owned
-                    .control(called, Instant::now() + Duration::from_secs(12))
+                    .control_boxed(called, Instant::now() + Duration::from_secs(12))
                     .await
             }));
             let held_pause = pause.reached().await;
@@ -3422,8 +3300,21 @@ async fn source_actual_actor(
             ingress_monitor.join().await;
             return;
         }
+        let lease_revision = || async {
+            client
+                .query_consistent(
+                    "SELECT revision FROM job_leases WHERE resource='session:'||$1",
+                    hiqlite::params!(bootstrap.generation.clone()),
+                )
+                .await
+                .expect("actual session lease")
+                .first_mut()
+                .expect("one session lease")
+                .get::<i64>("revision")
+        };
+        let (renewals_began, revision_before) = (Instant::now(), lease_revision().await);
         let (accepted, held) = actor
-            .control(request.clone(), control_deadline())
+            .control_boxed(request.clone(), control_deadline())
             .await
             .expect("owned Source seek")
             .into_parts();
@@ -3432,7 +3323,7 @@ async fn source_actual_actor(
         assert_eq!(accepted.accepted_sequence, 1);
         assert!(accepted.preparation_directive.is_none());
         let (replay, replay_guard) = actor
-            .control(request.clone(), control_deadline())
+            .control_boxed(request.clone(), control_deadline())
             .await
             .expect("exact Source replay")
             .into_parts();
@@ -3441,16 +3332,26 @@ async fn source_actual_actor(
             ControlDisposition::Replay
         );
         drop(replay_guard);
+        // One exchange renews the lease twice: once opening the live response
+        // and once under the lifecycle gate before acceptance. A third renewal
+        // spends the exchange's four-second budget proving nothing new. The
+        // owner's ten-second heartbeat may add its own renewals.
+        let renewals = lease_revision().await - revision_before;
+        let heartbeats = 1 + i64::try_from(renewals_began.elapsed().as_secs() / 10).expect("ticks");
+        assert!(
+            (4..=4 + heartbeats).contains(&renewals),
+            "two exchanges renewed {renewals} times with at most {heartbeats} heartbeats"
+        );
         let mut wrong = request.clone();
         wrong.control_epoch += 1;
         assert!(matches!(
-            actor.control(wrong, control_deadline()).await,
+            actor.control_boxed(wrong, control_deadline()).await,
             Err(SourceWorkerError::Conflict)
         ));
         let mut wrong = request.clone();
         wrong.generation = uuid::Uuid::new_v4().to_string();
         assert!(matches!(
-            actor.control(wrong, control_deadline()).await,
+            actor.control_boxed(wrong, control_deadline()).await,
             Err(SourceWorkerError::Conflict)
         ));
         // A changed ask cannot reuse an accepted sequence: that is a stale
@@ -3458,7 +3359,7 @@ async fn source_actual_actor(
         let mut directed = request.clone();
         directed.selection.audio_track = Some(0);
         let (result, stale_guard) = actor
-            .control(directed, control_deadline())
+            .control_boxed(directed, control_deadline())
             .await
             .expect("owned stale directed exchange")
             .into_parts();
@@ -3472,11 +3373,11 @@ async fn source_actual_actor(
             directed.sequence = 2;
             directed.render_state = RenderState::Rendering;
             directed.seek_target_ms = None;
-            directed.selection.quality = QualitySelection::Manual { height: 144 };
+            directed.selection.quality = QualitySelection::Manual { height: 240 };
             directed.supported_actions = Some(vec![PREPARE_REPLACEMENT_ACTION.to_owned()]);
             let (answer, guard) = loop {
                 let (answer, guard) = actor
-                    .control(directed.clone(), control_deadline())
+                    .control_boxed(directed.clone(), control_deadline())
                     .await
                     .expect("owned Source directed change")
                     .into_response(&directed);
@@ -3493,7 +3394,7 @@ async fn source_actual_actor(
             assert_eq!(answer.delivery.preparation.as_deref(), Some("none"));
             assert_eq!(answer.action, ControlAction::None);
             assert_ne!(
-                answer.effective_selection.height, 144,
+                answer.effective_selection.height, 240,
                 "the current rendition is not replaced in place"
             );
             drop(guard);
@@ -3535,7 +3436,7 @@ async fn source_actual_actor(
                 first_frame_unix_ms: None,
             });
             assert!(matches!(
-                actor.control(acknowledged, control_deadline()).await,
+                actor.control_boxed(acknowledged, control_deadline()).await,
                 Err(SourceWorkerError::Unsupported)
             ));
             assert_eq!(
@@ -3561,7 +3462,7 @@ async fn source_actual_actor(
         pause.render_state = RenderState::Rendering;
         pause.seek_target_ms = None;
         let (result, pause_guard) = actor
-            .control(pause.clone(), control_deadline())
+            .control_boxed(pause.clone(), control_deadline())
             .await
             .expect("owned Source pause")
             .into_parts();
@@ -3569,7 +3470,7 @@ async fn source_actual_actor(
             drop(pause_guard);
             tokio::time::sleep(Duration::from_millis(u64::from(ms) + 1)).await;
             actor
-                .control(pause, control_deadline())
+                .control_boxed(pause, control_deadline())
                 .await
                 .expect("actual rate-limited Source retry")
                 .into_parts()
@@ -3590,44 +3491,49 @@ async fn source_actual_actor(
             .await
             .expect("retire after held actual control body");
         ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
     if mode == 4 {
-        manager
-            .source_vod_for_test()
-            .expire_source_viewer_for_actor_test(&response.session_id, &assignment)
-            .await;
-        assert!(manager
-            .source_vod_for_test()
-            .recovered_start(&response.session_id)
-            .await
-            .is_none());
-        // No End, actor.retire, body touch or private control is sent. The
-        // actual owner supervisor must notice its real VOD reader disappeared.
-        tokio::time::timeout(Duration::from_secs(12), async {
-            loop {
-                let notification = actor.source_changed_for_test().notified();
-                tokio::pin!(notification);
-                notification.as_mut().enable();
-                if let Some(result) = actor.settlement_status() {
-                    result.expect("actual post-idle settlement");
-                    break;
+        Box::pin(async {
+            manager
+                .source_vod_for_test()
+                .expire_source_viewer_for_actor_test(&response.session_id, &assignment)
+                .await;
+            assert!(manager
+                .source_vod_for_test()
+                .recovered_start(&response.session_id)
+                .await
+                .is_none());
+            // No End, actor.retire, body touch or private control is sent. The
+            // actual owner supervisor must notice its real VOD reader disappeared.
+            tokio::time::timeout(Duration::from_secs(12), async {
+                loop {
+                    let notification = actor.source_changed_for_test().notified();
+                    tokio::pin!(notification);
+                    notification.as_mut().enable();
+                    if let Some(result) = actor.settlement_status() {
+                        result.expect("actual post-idle settlement");
+                        break;
+                    }
+                    notification.await;
                 }
-                notification.await;
-            }
-        })
-        .await
-        .expect("automatic actual inactivity cleanup");
-        assert_eq!(manager.admissions().software_in_use(), 0);
-        assert!(manager.source_lookup_for_test(&assignment).is_none());
-        let ended = state
-            .store
-            .media_session_route_by_incarnation(&incarnation)
+            })
             .await
-            .expect("retained exact route")
-            .expect("ended route");
-        assert_eq!(ended.state, "ended");
-        ingress_monitor.join().await;
+            .expect("automatic actual inactivity cleanup");
+            assert_eq!(manager.admissions().software_in_use(), 0);
+            assert!(manager.source_lookup_for_test(&assignment).is_none());
+            let ended = state
+                .store
+                .media_session_route_by_incarnation(&incarnation)
+                .await
+                .expect("retained exact route")
+                .expect("ended route");
+            assert_eq!(ended.state, "ended");
+            ingress_monitor.join().await;
+        })
+        .await;
         return;
     }
     if mode == 56 {
@@ -3651,7 +3557,7 @@ async fn source_actual_actor(
             .expect("derive requested Source window");
         drop(warmed.into_parts());
         let opened = actor
-            .control(request.clone(), Instant::now() + Duration::from_secs(10))
+            .control_boxed(request.clone(), Instant::now() + Duration::from_secs(10))
             .await
             .expect("cached caption fixture");
         let (control, guard) = opened.into_response(&request);
@@ -4000,16 +3906,6 @@ async fn source_actual_actor(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_index_refuses_changed_actual_file_before_child() {
-    source_copy_preadmission_fixture(10).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_index_refuses_purpose_floor_loss_before_child() {
-    source_copy_preadmission_fixture(11).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_encoded_actor_real_probe_recipe_media_and_body_retirement() {
     Box::pin(source_copy_preadmission_fixture(12)).await;
 }
@@ -4029,9 +3925,30 @@ async fn source_encoded_probe_retains_actual_permit_after_injected_wait_failure(
     Box::pin(source_copy_preadmission_fixture(15)).await;
 }
 
+/// The legacy probe checks the proof it carries to the child, so holding it
+/// past that proof's age refuses.
+#[cfg(not(target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_encoded_probe_refuses_expired_original_observation() {
     Box::pin(source_copy_preadmission_fixture(16)).await;
+}
+
+/// Fixed planning takes a current proof before it collects. The retained
+/// observation's age is then not a reason to refuse a viewer on a slow host.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_encoded_planning_refreshes_past_the_retained_observation_age() {
+    Box::pin(source_copy_preadmission_fixture(16)).await;
+}
+
+/// The same aged planning still refuses when the current proof cannot be made.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_encoded_planning_past_the_retained_age_refuses_lost_purpose_floor() {
+    Box::pin(source_copy_preadmission_fixture(
+        SOURCE_FIXTURE_AGED_PLANNING_LOST_FLOOR,
+    ))
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4111,10 +4028,6 @@ async fn source_preparation_closes_actual_parent_descriptors_before_settlement()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_control_legacy_copy_seek_replay_pause_and_counted_body() {
-    Box::pin(source_copy_preadmission_fixture(30)).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_control_legacy_encoded_seek_replay_pause_and_counted_body() {
     Box::pin(source_copy_preadmission_fixture(31)).await;
 }
@@ -4123,9 +4036,30 @@ async fn source_control_legacy_encoded_seek_replay_pause_and_counted_body() {
 async fn source_control_changed_selection_declines_preparation() {
     Box::pin(source_copy_preadmission_fixture(46)).await;
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_control_ack_refused_without_slot() {
-    Box::pin(source_copy_preadmission_fixture(47)).await;
+/// The deepest scenario of the fixture, on threads whose stack is set here.
+///
+/// The harness sizes a test thread from `RUST_MIN_STACK`, which the lanes
+/// raise, so a fixture that outgrew the 2 MiB default passed there and aborted
+/// the whole test process everywhere else. This run does not read that
+/// variable.
+#[test]
+fn source_control_ack_refused_without_slot() {
+    const DEFAULT_THREAD_STACK: usize = 2 * 1024 * 1024;
+    let scenario = std::thread::Builder::new()
+        .stack_size(DEFAULT_THREAD_STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(DEFAULT_THREAD_STACK)
+                .enable_all()
+                .build()
+                .expect("Source fixture runtime")
+                .block_on(Box::pin(source_copy_preadmission_fixture(47)));
+        })
+        .expect("Source fixture thread");
+    if let Err(panic) = scenario.join() {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4841,7 +4775,7 @@ async fn source_assigned_owner_cached_caption_revision_reads_retained_bytes_and_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_native_copy_start_does_not_wait_for_requested_caption_work() {
+async fn source_native_start_does_not_wait_for_requested_caption_work() {
     Box::pin(source_copy_preadmission_fixture(57)).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

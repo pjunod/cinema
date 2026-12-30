@@ -188,6 +188,9 @@ enum SourceChunk {
 }
 
 enum SourceRequest {
+    UserIdentityMark {
+        reply: oneshot::Sender<Result<Option<i64>, StoreError>>,
+    },
     ItemIdentityWatermark {
         reply: oneshot::Sender<Result<Option<i64>, StoreError>>,
     },
@@ -259,6 +262,9 @@ impl SourceReader {
 
             while let Some(request) = receiver.blocking_recv() {
                 match request {
+                    SourceRequest::UserIdentityMark { reply } => {
+                        let _ = reply.send(super::user_identity::source_mark(&source));
+                    }
                     SourceRequest::ItemIdentityWatermark { reply } => {
                         let _ = reply.send(source_item_identity_watermark(&source));
                     }
@@ -312,6 +318,12 @@ impl SourceReader {
             import_error("SQLite source worker stopped before reporting initialization")
         })??;
         Ok((Self { requests }, metadata))
+    }
+
+    async fn user_identity_mark(&self) -> Result<Option<i64>, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.send(SourceRequest::UserIdentityMark { reply }).await?;
+        receive_source(response).await
     }
 
     async fn item_identity_watermark(&self) -> Result<Option<i64>, StoreError> {
@@ -754,6 +766,41 @@ const TABLES: &[TablePlan] = &[
         sealed_columns: &[],
         parent_first: false,
     },
+    // Device sign-in requests; the tokens they became are rows in `tokens`.
+    TablePlan {
+        name: "device_sign_ins",
+        columns: &[
+            "id",
+            "secret_hash",
+            "code_hash",
+            "device",
+            "address",
+            "address_key",
+            "address_proxied",
+            "created_at",
+            "expires_at",
+            "claimed_user_id",
+            "claimed_token_hash",
+            "claimed_at",
+            "approved_at",
+            "denied_at",
+            "redeemed_at",
+        ],
+        order_by: "id",
+        minimum_schema: 176,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "device_sign_in_nearby",
+        columns: &["sign_in_id", "closed_at"],
+        order_by: "sign_in_id",
+        minimum_schema: 177,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
     TablePlan {
         name: "jellyfin_plays",
         columns: &[
@@ -1114,6 +1161,9 @@ const TABLES: &[TablePlan] = &[
             "updated_at",
             "manual_revision",
             "manual_origin",
+            "signal_phase",
+            "signal_watched",
+            "signal_source",
         ],
         order_by: "user_id, item_id",
         minimum_schema: 2,
@@ -1170,9 +1220,106 @@ const TABLES: &[TablePlan] = &[
             "created_at",
             "updated_at",
             "claim_until",
+            "event",
+            "user_ref",
+            "show_ref",
+            "seq",
+            "plan_show",
+            "plan_ref",
+            "consent",
+            "anon_user",
         ],
         order_by: "id",
         minimum_schema: 10,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "watched_seq",
+        columns: &["user_id", "show_id", "seq"],
+        order_by: "user_id, show_id",
+        minimum_schema: super::watch_signal::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    // Binge plans (phase 2): who joined or asked to join which plan, who was
+    // invited, what a member chose to skip, and the starts this server sent
+    // are people's choices and are imported. A start travels with its queued
+    // `binge_start` (the outbox is imported), and a withdrawn one still owes
+    // Curator its leave. The plan-show mirror and the holder refs and sends
+    // are rebuilt by the plan-show poller, so they are not.
+    TablePlan {
+        name: "binge_member",
+        columns: &[
+            "plan_id",
+            "user_id",
+            "from_season",
+            "from_episode",
+            "joined_at",
+            "state",
+        ],
+        order_by: "plan_id, user_id",
+        minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_invitation",
+        columns: &[
+            "id",
+            "show_tmdb",
+            "show_imdb",
+            "show_item",
+            "inviter",
+            "invitee",
+            "plan_id",
+            "created_at",
+            "state",
+        ],
+        order_by: "id",
+        minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_join_queued",
+        columns: &["plan_id", "user_id"],
+        order_by: "plan_id, user_id",
+        minimum_schema: super::binge::SQLITE_V2_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_skip",
+        columns: &["user_id", "item_id", "at"],
+        order_by: "user_id, item_id",
+        minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_start_intent",
+        columns: &[
+            "start_id",
+            "user_id",
+            "wire_id",
+            "show_item",
+            "show_tmdb",
+            "show_imdb",
+            "from_season",
+            "from_episode",
+            "at",
+            "settled",
+            "left_plan",
+        ],
+        order_by: "start_id",
+        minimum_schema: super::binge::SQLITE_V3_SCHEMA,
         import_filter: None,
         sealed_columns: &[],
         parent_first: false,
@@ -3243,6 +3390,21 @@ impl HiqliteAuthStore {
             self.client().execute("import_sqlite_backup_inner", "INSERT INTO sharing_catalogue_revisions(library_id,order_revision) SELECT id,1 FROM libraries WHERE true ON CONFLICT(library_id) DO NOTHING",params!()).await?;
             self.client().execute("import_sqlite_backup_inner", "UPDATE item_identity_watermark SET importing=0 WHERE singleton=1 AND importing=1",params!()).await?;
         }
+        // Deleted accounts stay deleted: carry the source's highest deleted
+        // user ID, or derive it from the imported history of an older source.
+        let retired_users = source.user_identity_mark().await?.unwrap_or(0);
+        self.client()
+            .txn(
+                "import_sqlite_backup_inner",
+                [
+                    (super::user_identity::IMPORT, params!(retired_users)),
+                    (super::user_identity::RETIRE_REMEMBERED, params!()),
+                ],
+            )
+            .await?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
         Ok(SqliteImportReport {
             source_schema_version: metadata.schema_version,
             backup_sha256: metadata.backup_sha256,
@@ -4207,7 +4369,18 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
         .columns
         .iter()
         .map(|column| {
-            if table.name == "watch_state" && *column == "manual_origin" {
+            if let Some(projection) = super::watch_signal::import_projection(
+                table.name,
+                column,
+                schema_version,
+                qualify,
+            ) {
+                projection.to_owned()
+            } else if let Some(projection) =
+                super::binge::import_projection(table.name, column, schema_version)
+            {
+                projection.to_owned()
+            } else if table.name == "watch_state" && *column == "manual_origin" {
                 // Origin is mutation context, never restored authority. Replaying
                 // it could advance an otherwise fenced binding during import.
                 "NULL".to_owned()

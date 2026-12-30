@@ -257,7 +257,35 @@ pub async fn create(
         .store
         .create_user(username, &hash, req.is_admin)
         .await?;
+    // A binge holder ref for every open plan now, so the watch triggers find
+    // one the first time this person starts an episode of a planned show.
+    // The poll repeats it if this fails.
+    if let Err(error) = plurxd_app::binge::refresh_holder_refs(state.store.as_ref()).await {
+        tracing::warn!(target: "plurxd::integrate", %error, "binge holder refs for a new user");
+    }
     Ok(Json(user.into()))
+}
+
+/// Why the store has just refused to delete this account. Explains a decision
+/// already made; the last-admin rule itself lives in the store's write.
+async fn deletion_refusal(state: &AppState, id: i64) -> Result<ApiError, ApiError> {
+    let Some(target) = state.store.get_user(id).await? else {
+        return Ok(ApiError::NotFound("user"));
+    };
+    if target.is_admin && state.store.count_admins().await? <= 1 {
+        return Ok(ApiError::Conflict("cannot delete the last admin".into()));
+    }
+    if state.store.user_has_open_adaptive_playback(id).await? {
+        // It ends once the server that played it has released it.
+        return Ok(ApiError::Conflict(
+            "this account still has playback in progress; stop it and try again in a few minutes; \
+             a server that played it must be running to finish"
+                .into(),
+        ));
+    }
+    Ok(ApiError::ServiceUnavailable(
+        "the deletion lost its cache-revocation exclusion; retry the request".into(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -396,10 +424,7 @@ pub async fn delete(
         .await?
     {
         proof_revocation.finish(&state).await?;
-        if state.store.get_user(id).await?.is_none() {
-            return Err(ApiError::NotFound("user"));
-        }
-        return Err(ApiError::Conflict("cannot delete the last admin".into()));
+        return Err(deletion_refusal(&state, id).await?);
     }
     proof_revocation.finish(&state).await?;
     Ok(Json(serde_json::json!({ "ok": true })))

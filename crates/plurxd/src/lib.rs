@@ -68,7 +68,7 @@ use tracing_subscriber::EnvFilter;
 
 #[cfg(any(feature = "cluster", test))]
 use crate::job_lease::acquire_cluster_job;
-use plurxd_media_core::system_info::SystemInfo;
+use plurxd_media_core::system_info::{DecodeProbeBinding, SystemInfo};
 
 #[cfg(test)]
 #[path = "../../../tests/support/plurxd_test_tempdir.rs"]
@@ -460,6 +460,16 @@ enum ClusterCommand {
         #[arg(long)]
         node_id: Option<String>,
     },
+    /// Ask the server running on this host whether a deploy may replace it
+    /// now, and reserve the restart. Exit 0: go ahead. 1: refused, with the
+    /// reasons. 4: no server is there to answer. Needs no token; it must run
+    /// as the server's own user (`make docker-up` runs it in the container).
+    #[cfg(unix)]
+    AdmitReplacement {
+        /// Give back a reservation whose deploy changed nothing.
+        #[arg(long)]
+        release: bool,
+    },
     /// Cancel an unexpired process-local restart preparation.
     CancelRestart {
         #[arg(long, default_value = "http://127.0.0.1:32400")]
@@ -469,6 +479,19 @@ enum ClusterCommand {
         /// Must name the backend at --server. Omit to use its local node id.
         #[arg(long)]
         node_id: Option<String>,
+    },
+    /// Clear the web app's public address through any running node, when it
+    /// sends browsers somewhere that does not work.
+    ClearPublicUrl {
+        #[arg(long, default_value = "http://127.0.0.1:32400")]
+        server: String,
+        /// Owner-only file containing the admin bearer token.
+        #[arg(long, env = "PLURX_ADMIN_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
+        /// Also turn on "Show individual nodes", so page loads stay on each
+        /// node even if a public address is saved again.
+        #[arg(long)]
+        show_nodes: bool,
     },
 }
 
@@ -722,7 +745,7 @@ async fn dispatch(
             reset_password(&config, &username, password).await
         }
         Command::RefreshMetadata { library } => refresh_metadata(&mut config, library).await,
-        Command::Cluster { command } => cluster_command(command).await,
+        Command::Cluster { command } => cluster_command(command, &config.storage.data_dir).await,
         Command::Restore {
             archive,
             data_dir,
@@ -862,7 +885,10 @@ fn parse_restore_remaps(values: &[String]) -> anyhow::Result<Vec<(PathBuf, PathB
         .collect()
 }
 
-async fn cluster_command(command: ClusterCommand) -> anyhow::Result<()> {
+async fn cluster_command(
+    command: ClusterCommand,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<()> {
     match command {
         ClusterCommand::Backup {
             server,
@@ -887,6 +913,10 @@ async fn cluster_command(command: ClusterCommand) -> anyhow::Result<()> {
             cluster_prepare_restart_command(&server, token_file.as_deref(), node_id.as_deref())
                 .await
         }
+        #[cfg(unix)]
+        ClusterCommand::AdmitReplacement { release } => {
+            admit_replacement_command(data_dir, release).await
+        }
         ClusterCommand::CancelRestart {
             server,
             token_file,
@@ -894,6 +924,11 @@ async fn cluster_command(command: ClusterCommand) -> anyhow::Result<()> {
         } => {
             cluster_cancel_restart_command(&server, token_file.as_deref(), node_id.as_deref()).await
         }
+        ClusterCommand::ClearPublicUrl {
+            server,
+            token_file,
+            show_nodes,
+        } => clear_public_url_command(&server, token_file.as_deref(), data_dir, show_nodes).await,
     }
 }
 
@@ -921,6 +956,133 @@ async fn cluster_backup_command(
             .map_err(|_| cli_exit(3, "cluster backup response could not be encoded"))?
     );
     Ok(())
+}
+
+/// The settings API is never redirected to the public address, so this works
+/// on any node whatever that address says.
+async fn clear_public_url_command(
+    server: &str,
+    token_file: Option<&std::path::Path>,
+    data_dir: &std::path::Path,
+    show_nodes: bool,
+) -> anyhow::Result<()> {
+    let mut change = serde_json::json!({ "cluster_public_url": "" });
+    if show_nodes {
+        change["cluster_present_nodes"] = true.into();
+    }
+    let token = read_owner_only_token(token_file)?;
+    let url = cluster_api_url(server, "/api/v1/settings")?;
+    let mut response = put_settings(&url, &token, data_dir, &change).await?;
+    // A node with built-in HTTPS moves plain HTTP to its own https address.
+    if response.status() == reqwest::StatusCode::TEMPORARY_REDIRECT {
+        let secure = own_https_url(
+            &url,
+            response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|location| location.to_str().ok()),
+        )
+        .ok_or_else(|| {
+            cli_exit(
+                2,
+                format!("{server} redirects this request; pass the https:// address it serves as --server"),
+            )
+        })?;
+        response = put_settings(&secure, &token, data_dir, &change).await?;
+    }
+    let status = response.status();
+    if !status.is_success() {
+        return Err(match status.as_u16() {
+            401 | 403 => cli_exit(
+                2,
+                "the public address was not cleared: the server refused the token; it must belong to a signed-in admin",
+            ),
+            _ => cli_exit(
+                3,
+                format!("the public address was not cleared: the server answered HTTP {status}"),
+            ),
+        });
+    }
+    println!("public address cleared; every node serves the web app at its own address");
+    if show_nodes {
+        println!("individual nodes are shown");
+    }
+    Ok(())
+}
+
+/// The https address a node's own redirect names, when following it keeps the
+/// request on this machine. Anywhere else the admin token is not sent on.
+fn own_https_url(asked: &reqwest::Url, location: Option<&str>) -> Option<reqwest::Url> {
+    let next = reqwest::Url::parse(location?).ok()?;
+    (is_loopback(asked)
+        && asked.scheme() == "http"
+        && next.scheme() == "https"
+        && next.host_str() == asked.host_str()
+        && next.path() == asked.path()
+        && next.query().is_none()
+        && next.username().is_empty()
+        && next.password().is_none())
+    .then_some(next)
+}
+
+fn is_loopback(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    })
+}
+
+/// One settings write. This machine's own https address may answer with the
+/// certificate the node generated, so there, and only there, that certificate
+/// is trusted besides the usual ones.
+async fn put_settings(
+    url: &reqwest::Url,
+    token: &str,
+    data_dir: &std::path::Path,
+    change: &serde_json::Value,
+) -> anyhow::Result<reqwest::Response> {
+    let own_https = url.scheme() == "https" && is_loopback(url);
+    let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let mut untrusted = String::new();
+    if own_https {
+        match plurxd_http::managed_certificate_pem(data_dir)
+            .and_then(|pem| Ok(reqwest::Certificate::from_pem(&pem)?))
+        {
+            Ok(certificate) => client = client.add_root_certificate(certificate),
+            Err(error) => {
+                untrusted = format!(
+                    "; the node's own certificate could not be read from {}: {error:#}",
+                    data_dir.display()
+                );
+            }
+        }
+    }
+    let client = client
+        .build()
+        .map_err(|_| cli_exit(2, "could not initialize the HTTP client"))?;
+    client
+        .put(url.clone())
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(change.to_string())
+        .send()
+        .await
+        .map_err(|_| {
+            let origin = url.origin().ascii_serialization();
+            cli_exit(
+                3,
+                if own_https {
+                    format!(
+                        "the public address was not cleared: {origin} did not answer, or its certificate is not trusted here{untrusted}. Run it as the server's user with the server's --config, or pass --server https://<a name on the certificate you supplied>"
+                    )
+                } else {
+                    format!("the public address was not cleared: {origin} could not be reached")
+                },
+            )
+        })
 }
 
 async fn cluster_status_command(
@@ -1162,6 +1324,32 @@ async fn cluster_prepare_restart_command(
     }
 }
 
+#[cfg(unix)]
+async fn admit_replacement_command(
+    data_dir: &std::path::Path,
+    release: bool,
+) -> anyhow::Result<()> {
+    use crate::http::cluster_operations::replacement::socket::{ask, Request};
+    let request = if release {
+        Request::Release
+    } else {
+        Request::Admit
+    };
+    let Some(answer) = ask(data_dir, request)
+        .await
+        .map_err(|error| cli_exit(1, format!("{error:#}")))?
+    else {
+        return Err(cli_exit(4, "no server is running here to answer"));
+    };
+    if !answer.admitted {
+        return Err(cli_exit(1, answer.reasons.join("\n")));
+    }
+    for reason in answer.reasons {
+        println!("{reason}");
+    }
+    Ok(())
+}
+
 async fn cluster_cancel_restart_command(
     server: &str,
     token_file: Option<&std::path::Path>,
@@ -1223,24 +1411,12 @@ async fn cluster_api_request_method(
     body: Option<Vec<u8>>,
 ) -> anyhow::Result<reqwest::Response> {
     let token = read_owner_only_token(token_file)?;
-    let mut base = reqwest::Url::parse(server)
-        .map_err(|_| cli_exit(2, "--server must be an absolute http(s) origin"))?;
-    if !matches!(base.scheme(), "http" | "https")
-        || base.host_str().is_none()
-        || !base.username().is_empty()
-        || base.password().is_some()
-        || base.query().is_some()
-        || base.fragment().is_some()
-        || !matches!(base.path(), "" | "/")
-    {
-        return Err(cli_exit(2, "--server must be an absolute http(s) origin"));
-    }
-    base.set_path(path);
+    let url = cluster_api_url(server, path)?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| cli_exit(2, "could not initialize the cluster HTTP client"))?;
-    let mut request = client.request(method, base).bearer_auth(token);
+    let mut request = client.request(method, url).bearer_auth(token);
     if let Some(body) = body {
         request = request
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -1264,6 +1440,23 @@ async fn cluster_api_request_method(
         },
         format!("cluster API refused the request with HTTP {status}"),
     ))
+}
+
+fn cluster_api_url(server: &str, path: &str) -> anyhow::Result<reqwest::Url> {
+    let mut base = reqwest::Url::parse(server)
+        .map_err(|_| cli_exit(2, "--server must be an absolute http(s) origin"))?;
+    if !matches!(base.scheme(), "http" | "https")
+        || base.host_str().is_none()
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+        || !matches!(base.path(), "" | "/")
+    {
+        return Err(cli_exit(2, "--server must be an absolute http(s) origin"));
+    }
+    base.set_path(path);
+    Ok(base)
 }
 
 fn read_owner_only_token(token_file: Option<&std::path::Path>) -> anyhow::Result<String> {
@@ -1544,6 +1737,13 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
             });
         }
     };
+    if let Err(error) = selected.retain_installation_lock_until_exit() {
+        observation.stop_and_drain().await;
+        if let Err(close) = selected.shutdown().await {
+            tracing::warn!(error = %format!("{close:#}"), "store close failed after the installation lock could not be held");
+        }
+        return Err(error).context("holding the installation lock until exit");
+    }
     selected.log_backend();
     trigger_shutdown_registration_failpoint("after-store-activation");
 
@@ -1839,6 +2039,34 @@ fn create_dirs(data_dir: &std::path::Path) -> anyhow::Result<crate::dirs::Dirs> 
     })
 }
 
+async fn start_decode_probe_discovery(
+    discovery: impl std::future::Future<
+            Output = Result<
+                crate::decode_facts::DecodeProbeIdentity,
+                crate::decode_facts::DecodeFactError,
+            >,
+        > + Send
+        + 'static,
+) -> DecodeProbeBinding {
+    let (binding, discoverer) = DecodeProbeBinding::discovering();
+    let discover = async move {
+        let result = discovery.await.map_err(|error| {
+            tracing::warn!(%error, "FFprobe identity is unavailable");
+            error.fallback_reason()
+        });
+        discoverer.complete(result);
+    };
+    // macOS must compile the packaged parser. Allow the same discovery to
+    // finish after startup while the other platforms keep boot-time binding.
+    // Playback planning waits for it to settle; startup and health do not.
+    if cfg!(target_os = "macos") {
+        tokio::spawn(discover);
+    } else {
+        discover.await;
+    }
+    binding
+}
+
 /// Measure this node's encoders and tone-map graph, and record what was found.
 ///
 /// The subprocess shell of startup: everything here that decides something —
@@ -1854,17 +2082,11 @@ async fn probe_system(
     let ffmpeg = crate::ffmpeg::ffmpeg_bin();
     let configured_ffprobe = crate::ffmpeg::ffprobe_bin();
     let configured_bound_ffprobe = crate::ffmpeg::bound_ffprobe_bin();
-    let decode_probe_identity = match crate::decode_facts::DecodeProbeIdentity::discover(
-        &configured_bound_ffprobe,
-    )
-    .await
-    {
-        Ok(identity) => Some(identity),
-        Err(error) => {
-            tracing::warn!(%error, "FFprobe identity is unavailable; explicit decoder facts remain unavailable");
-            None
-        }
-    };
+    let decode_probe_identity = start_decode_probe_discovery(async move {
+        crate::decode_facts::DecodeProbeIdentity::discover_at_startup(&configured_bound_ffprobe)
+            .await
+    })
+    .await;
     let ffprobe = configured_ffprobe;
     // Detect available hardware encoders once at startup.
     let encoder_caps = plurx_core::transcode::detect_encoders(&ffmpeg).await;
@@ -1944,9 +2166,6 @@ async fn probe_system(
     install_decoder_diagnostic_policy(&ffmpeg).await;
     let measured = Measured {
         ffmpeg_version: ffmpeg_version(&ffmpeg).await,
-        ffprobe_build_digest: decode_probe_identity
-            .as_ref()
-            .map(|identity| identity.build_digest().to_owned()),
         decode_probe_identity,
         pacing: crate::ffmpeg::pacing_caps().await,
         dovi_rpu: crate::ffmpeg::has_dovi_rpu().await,
@@ -2002,8 +2221,7 @@ async fn probe_system(
 /// What the boot probes learned about this machine's ffmpeg.
 struct Measured {
     ffmpeg_version: Option<String>,
-    ffprobe_build_digest: Option<String>,
-    decode_probe_identity: Option<crate::decode_facts::DecodeProbeIdentity>,
+    decode_probe_identity: DecodeProbeBinding,
     pacing: crate::ffmpeg::PacingCaps,
     dovi_rpu: bool,
     dovi_reshape: bool,
@@ -2037,7 +2255,6 @@ fn system_info(
     SystemInfo {
         data_dir: config.storage.data_dir.display().to_string(),
         ffmpeg_version: measured.ffmpeg_version,
-        ffprobe_build_digest: measured.ffprobe_build_digest,
         decode_probe_identity: measured.decode_probe_identity,
         ffmpeg,
         ffprobe,
@@ -2103,7 +2320,7 @@ fn dv_convert_enabled(value: Option<&str>) -> bool {
 /// fleet.** These settings are replicated; the variables were per-node. So a
 /// three-node cluster where one node still carries `PLURX_DV_CONVERT=0` will
 /// take that node's answer for every node, if it is the first to upgrade —
-/// which is why the write is `put_setting_if_absent` rather than a read
+/// which is why the write is `get_or_init_setting` rather than a read
 /// followed by a put. The atomic form is what makes "first" mean the first
 /// durable commit rather than the first node to *look*: an operator changing
 /// the switch on node B while node A restarts would otherwise have their
@@ -2114,7 +2331,7 @@ async fn seed_switch_settings(store: &Arc<dyn plurx_core::store::Store>) -> anyh
     if let Ok(value) = std::env::var("PLURX_PGS_OVERLAY") {
         let on = plurx_core::store::stored_switch(Some(value.as_str()), false);
         store
-            .put_setting_if_absent(keys::PGS_OVERLAY, if on { "1" } else { "0" })
+            .get_or_init_setting(keys::PGS_OVERLAY, if on { "1" } else { "0" })
             .await?;
     }
     // Only an explicit off is worth recording. This switch defaults on, so a
@@ -2124,7 +2341,7 @@ async fn seed_switch_settings(store: &Arc<dyn plurx_core::store::Store>) -> anyh
     // node that was never configured claim the key first.
     if let Ok(value) = std::env::var("PLURX_DV_CONVERT") {
         if !plurx_core::store::stored_switch(Some(value.as_str()), true) {
-            store.put_setting_if_absent(keys::DV_CONVERT, "0").await?;
+            store.get_or_init_setting(keys::DV_CONVERT, "0").await?;
         }
     }
     Ok(())

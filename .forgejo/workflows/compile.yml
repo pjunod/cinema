@@ -78,7 +78,7 @@ jobs:
     runs-on: [ci-fleet-plurx-compile-v1]
     # The same private CI image and bounds as rust-units.yml's build archive.
     container:
-      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
       options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
@@ -126,8 +126,11 @@ jobs:
       # left three CPUs idle (run 19260: a workspace build took 1371 s). `check`
       # gives the split workspace's measured four jobs only where the container
       # has the machine to itself, as in a leased VM, and one job anywhere else.
-      # Four jobs were measured on test builds; a `command` that builds an
-      # optimised or release profile can pass its own `-j`.
+      # Four jobs fit a check, Clippy or the tests of crates above plurx-core;
+      # the units build below sizes itself again when plurx-core's own tests
+      # are in it. A `command` that builds the whole workspace's tests should
+      # pass `-j 2`, as the unit archive does (scripts/ci-cargo-jobs), and one
+      # that builds an optimised or release profile can pass its own `-j`.
       # The script is the submitted snapshot's, and one from before the `check`
       # profile refuses the argument without printing a value: it then sizes
       # itself the way it always has.
@@ -200,14 +203,19 @@ jobs:
           # spare, and its pruner counts and removes the directory.
           [[ "$CACHE_GB" =~ ^[1-9][0-9]*$ ]]
           socket="$RUNNER_TEMP/plurx-sccache.sock"
+          # The server would otherwise exit after ten idle minutes, which a
+          # test run after the build easily exceeds, and its hit counts for
+          # the job would go with it.
           env -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN \
             SCCACHE_DIR="$CACHE_DIR" SCCACHE_CACHE_SIZE="${CACHE_GB}G" SCCACHE_SERVER_UDS="$socket" \
+            SCCACHE_IDLE_TIMEOUT=0 \
             "$dir/sccache" --start-server
           {
             echo "SCCACHE_DIR=$CACHE_DIR"
             echo "SCCACHE_SERVER_UDS=$socket"
             echo "SCCACHE_CACHE_SIZE=${CACHE_GB}G"
             echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1"
+            echo "SCCACHE_IDLE_TIMEOUT=0"
             echo "RUSTC_WRAPPER=$dir/sccache"
           } >> "$GITHUB_ENV"
           echo "tool=$dir/sccache" >> "$GITHUB_OUTPUT"
@@ -292,9 +300,17 @@ jobs:
             # The lane archive's own selector and features (rust-units.yml; a test keeps them equal).
             workspace) packages=(--workspace --exclude plurx-cluster-check --features plurxd/cluster) ;;
           esac
-          echo "archive build scope: $UNITS_SCOPE (${packages[*]})"
+          # plurx-core's test build is the largest compiler (9.8 GiB). With four
+          # jobs it can run beside both plurxd-media-core targets and fill the
+          # container, so a build that includes it takes the unit archive's job
+          # count (scripts/ci-cargo-jobs). Other crates' tests keep the job's.
+          case " $UNITS_SCOPE $UNITS " in
+            *" workspace "*|*" plurx-core "*)
+              sized="$(python3 scripts/ci-cargo-jobs --profile archive)" && export "$sized" ;;
+          esac
+          echo "archive build scope: $UNITS_SCOPE (${packages[*]}), CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-unset}"
           echo "archive filterset: $filter"
-          RUST_MIN_STACK=16777216 cargo nextest archive --locked "${packages[@]}" \
+          RUST_MIN_STACK=33554432 cargo nextest archive --locked "${packages[@]}" \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           list() {
             cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \
@@ -366,6 +382,15 @@ jobs:
         with:
           name: rust-units-plurx-notification-broker-${{ steps.units.outputs.key_plurx_notification_broker }}
           path: target/rust-units/receipts/plurx-notification-broker/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Publish the plurx-object-render receipt
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_object_render != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurx-object-render-${{ steps.units.outputs.key_plurx_object_render }}
+          path: target/rust-units/receipts/plurx-object-render/receipt.json
           if-no-files-found: error
           overwrite: true
           retention-days: 14

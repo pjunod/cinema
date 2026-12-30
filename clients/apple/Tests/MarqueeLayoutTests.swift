@@ -58,6 +58,7 @@ final class MarqueeLayoutTests: XCTestCase {
         window.windowLevel = .alert + 1
         let controller = UIHostingController(rootView: AnyView(view
             .environmentObject(RemoteNavigationCoordinator())
+            .environmentObject(AppModel())
             .preferredColorScheme(.dark)))
         controller.overrideUserInterfaceStyle = .dark
         window.rootViewController = controller
@@ -116,6 +117,14 @@ final class MarqueeLayoutTests: XCTestCase {
     }
 
     func testDetailFirstScreenHoldsEveryPrimaryControl() throws {
+        // The room kept for a logo must not push anything off the screen.
+        for logo in [nil, "/api/v1/images/never-arrives.png"] {
+            try assertDetailFirstScreen(logo: logo)
+        }
+    }
+
+    private func assertDetailFirstScreen(logo: String?) throws {
+        frames.values = [:]
         let episodes = items("landscape", count: 8, progress: true)
         let view = FocusHarness { focus in
             AnyView(
@@ -123,6 +132,7 @@ final class MarqueeLayoutTests: XCTestCase {
                     MarqueeTVDetailLayout(
                         eyebrow: "Harbor Lights",
                         title: "The Crossing of the Long Night Ferry",
+                        logo: logo,
                         metadata: "Season 2, Episode 4 · 2024 · 52m",
                         pills: ["4K", "Dolby Vision", "Dolby Atmos 7.1"],
                         synopsis: String(repeating: "A harbour pilot returns to the port town she left twenty years ago and finds the night ferry still running. ", count: 4),
@@ -173,12 +183,13 @@ final class MarqueeLayoutTests: XCTestCase {
 
     /// The Marquee detail composition inside `DetailViewportFrame`, the scroll
     /// container the real page uses, with the shell's Marquee environment.
-    private func detailPage(probe: MarqueeFrameProbe) -> some View {
+    private func detailPage(probe: MarqueeFrameProbe, ancestors: [Item] = []) -> some View {
         let episodes = items("landscape", count: 8, progress: true)
         return FocusHarness { focus in
             AnyView(
                 DetailViewportFrame {
                     MarqueeTVDetailLayout(
+                        ancestors: ancestors,
                         eyebrow: "Harbor Lights",
                         title: "The Crossing of the Long Night Ferry",
                         metadata: "Season 2, Episode 4 · 2024 · 52m",
@@ -187,8 +198,13 @@ final class MarqueeLayoutTests: XCTestCase {
                         progress: MarqueeProgress(fraction: 0.55, label: "24m left"),
                         background: { MarqueeTVDetailBackdrop(path: nil).background(Color.orange) },
                         actions: {
-                            PrimaryButton(title: "▶  Resume · 27:14") {}
+                            // A series' Play has a caption under it, as here.
+                            VStack(alignment: .leading, spacing: 8) {
+                                PrimaryButton(title: "▶  Resume · 27:14") {}.marqueeProbe("detail:play")
+                                Text("S2 E4").font(.system(size: MarqueeTVMetrics.secondary))
+                            }
                             Button("Start over") {}.buttonStyle(TVReadableButtonStyle(prominent: false))
+                                .marqueeProbe("detail:second-action")
                             Button("More") {}.buttonStyle(TVReadableButtonStyle(prominent: false))
                         },
                         selection: {
@@ -205,6 +221,9 @@ final class MarqueeLayoutTests: XCTestCase {
                         rows: {
                             MarqueeTVShelf(title: "Season 2", shelf: "detail:children", items: episodes,
                                            landscape: true, focus: focus, remembered: nil)
+                                .marqueeProbe("detail:row")
+                                // The shared rows this page draws inset themselves.
+                                .padding(.horizontal, screenHPad)
                         },
                         info: {
                             MarqueeTVInfoSection {
@@ -239,13 +258,14 @@ final class MarqueeLayoutTests: XCTestCase {
         return image
     }
 
-    private func detailWindow(dark: Bool, probe: MarqueeFrameProbe) throws -> UIWindow {
+    private func detailWindow(dark: Bool, probe: MarqueeFrameProbe, ancestors: [Item] = []) throws -> UIWindow {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
         window.windowLevel = .alert + 1
-        let controller = UIHostingController(rootView: AnyView(detailPage(probe: probe)
+        let controller = UIHostingController(rootView: AnyView(detailPage(probe: probe, ancestors: ancestors)
             .environmentObject(RemoteNavigationCoordinator())
+            .environmentObject(AppModel())
             .preferredColorScheme(dark ? .dark : .light)))
         controller.overrideUserInterfaceStyle = dark ? .dark : .light
         window.rootViewController = controller
@@ -274,6 +294,38 @@ final class MarqueeLayoutTests: XCTestCase {
             XCTAssertGreaterThan(notice.height, 0, "The cost notice is drawn")
             XCTAssertLessThanOrEqual(notice.maxY, Self.safe.maxY, "The cost notice is on the first screen")
         }
+    }
+
+    /// Finding: a season or episode page had no way to its show. The links take
+    /// the eyebrow's place, and what a viewer needs before Play still fits.
+    func testDetailBreadcrumbIsDrawnAndKeepsTheFirstScreen() throws {
+        let probe = MarqueeFrameProbe()
+        let window = try detailWindow(dark: true, probe: probe, ancestors: items("landscape", count: 2, progress: false))
+        defer { window.isHidden = true }
+        _ = capture(window, name: "marquee-tv-detail-breadcrumb-dark")
+        let frames = probe.frames()
+        let breadcrumb = try XCTUnwrap(frames["detail:breadcrumb"], "The show and season links are drawn")
+        let selection = try XCTUnwrap(frames["detail:selection"])
+        let notice = try XCTUnwrap(frames["detail:notice"])
+        XCTAssertGreaterThan(breadcrumb.height, 0)
+        XCTAssertGreaterThanOrEqual(breadcrumb.minY, Self.safe.minY - 0.5, "Links keep to the safe area")
+        XCTAssertLessThan(breadcrumb.maxY, selection.minY, "Links sit above the actions")
+        XCTAssertLessThanOrEqual(notice.maxY, Self.safe.maxY, "The cost notice is still on the first screen")
+    }
+
+    /// Finding: the rows started 64 pt right of the title, and Play sat higher
+    /// than the buttons beside it when it had a caption.
+    func testDetailRowsAndActionsLineUp() throws {
+        let probe = MarqueeFrameProbe()
+        let window = try detailWindow(dark: true, probe: probe)
+        defer { window.isHidden = true }
+        let frames = probe.frames()
+        let selection = try XCTUnwrap(frames["detail:selection"])
+        let row = try XCTUnwrap(frames["detail:row"])
+        XCTAssertEqual(row.minX, selection.minX, accuracy: 0.5, "Rows share the header's left edge")
+        let play = try XCTUnwrap(frames["detail:play"])
+        let second = try XCTUnwrap(frames["detail:second-action"])
+        XCTAssertEqual(play.midY, second.midY, accuracy: 2, "Buttons line up")
     }
 
     /// Finding: Info sat below the fold with nothing focusable. It is one

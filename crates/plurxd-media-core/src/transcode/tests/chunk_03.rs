@@ -1705,17 +1705,15 @@
         let directory = crate::test_tempdir().expect("publication capacity");
         let session = test_session(directory.path().to_path_buf());
         let started = Instant::now();
-        let generation = session.progress.begin_attempt();
-        apply_progress_line(&session.progress, generation, "out_time_us=0");
-        session.progress.sample_wall_ms.store(-1_000, Relaxed);
-        session.progress.sample_out_ms.store(0, Relaxed);
-        apply_progress_line(&session.progress, generation, "out_time_us=1200000");
+        session.progress.begin_attempt();
+        // Explicit clock readings: the exact 1.2 below must not depend on how
+        // long this machine takes to reach each line.
+        let resumed_ms = 0;
+        let held_ms = resumed_ms - RECENT_SAMPLE_MAX_GAP_MS * 2;
+        session.progress.note_out_time_at(held_ms - 1_000, 0);
+        session.progress.note_out_time_at(held_ms, 1_200);
         assert_eq!(session.progress.recent_speed(), Some(1.2));
-        session
-            .progress
-            .sample_wall_ms
-            .store(-RECENT_SAMPLE_MAX_GAP_MS * 2, Relaxed);
-        apply_progress_line(&session.progress, generation, "out_time_us=2400000");
+        session.progress.note_out_time_at(resumed_ms, 2_400);
         assert_eq!(
             session.progress.recent_speed(),
             Some(1.2),
@@ -2855,7 +2853,7 @@
     #[test]
     fn rolling_publication_budget_renderer_keeps_only_the_selected_variable_duration_prefix() {
         let raw = rolling_playlist(&[16.0, 5.0, 11.0, 6.0, 9.0], false);
-        let served = served_live_playlist(raw.into_bytes(), Some(1), Some(3), None)
+        let served = served_live_playlist(raw.into_bytes(), Some(1), Some(3), None, 0)
             .expect("bounded variable-duration prefix");
         let served = String::from_utf8(served).expect("UTF-8 playlist");
         assert!(!served.contains("seg00000.ts"), "{served}");
@@ -3441,13 +3439,32 @@
 
         for raw in [early.as_slice(), later.as_slice()] {
             let served = String::from_utf8(
-                served_live_playlist(raw.to_vec(), Some(0), None, None).expect("served playlist"),
+                served_live_playlist(raw.to_vec(), Some(0), None, None, 0).expect("served playlist"),
             )
             .expect("UTF-8");
             assert_eq!(served.matches("#EXT-X-TARGETDURATION:16\n").count(), 1);
             assert!(!served.contains("#EXT-X-TARGETDURATION:2\n"));
             assert!(!served.contains("#EXT-X-TARGETDURATION:9\n"));
         }
+    }
+
+    #[test]
+    fn a_served_playlist_names_the_picture_lead_as_a_comment() {
+        let raw = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg00000.m4s\n";
+        let served = |lead| {
+            String::from_utf8(
+                served_live_playlist(raw.to_vec(), Some(0), None, None, lead)
+                    .expect("served playlist"),
+            )
+            .expect("UTF-8")
+        };
+        let marked = served(185);
+        // Not an `#EXT` tag, so every other player skips it, and ahead of the
+        // first segment, so it belongs to the playlist.
+        let at = marked.find("\n#PLURX-PICTURE-LEAD-MS:185\n").expect("lead");
+        assert!(at < marked.find("#EXTINF").expect("segment"));
+        assert_eq!(marked.replace("#PLURX-PICTURE-LEAD-MS:185\n", ""), served(0));
+        assert!(!served(0).contains("PLURX"));
     }
 
     #[test]
@@ -3481,7 +3498,7 @@
                    #EXT-X-ENDLIST\n";
 
         let first = String::from_utf8(
-            served_live_playlist(raw.as_bytes().to_vec(), Some(0), None, None)
+            served_live_playlist(raw.as_bytes().to_vec(), Some(0), None, None, 0)
                 .expect("valid rolling snapshot"),
         )
         .expect("initial playlist");
@@ -3490,7 +3507,7 @@
         assert!(first.contains("#EXT-X-TARGETDURATION:16"), "{first}");
 
         let served = String::from_utf8(
-            served_live_playlist(raw.as_bytes().to_vec(), Some(2), None, None)
+            served_live_playlist(raw.as_bytes().to_vec(), Some(2), None, None, 0)
                 .expect("valid rolling snapshot"),
         )
         .expect("playlist utf8");
@@ -3565,12 +3582,12 @@
                    #EXTINF:4.000,\n\
                    seg00002.m4s\n";
         let before = String::from_utf8(
-            served_live_playlist(raw.as_bytes().to_vec(), Some(0), None, None)
+            served_live_playlist(raw.as_bytes().to_vec(), Some(0), None, None, 0)
                 .expect("valid rolling snapshot"),
         )
         .expect("before utf8");
         let after = String::from_utf8(
-            served_live_playlist(raw.as_bytes().to_vec(), Some(2), None, None)
+            served_live_playlist(raw.as_bytes().to_vec(), Some(2), None, None, 0)
                 .expect("valid rolling snapshot"),
         )
         .expect("after utf8");
@@ -3605,7 +3622,7 @@
     fn rolling_playlist_refuses_an_inconsistent_writer_snapshot() {
         let raw = b"#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:4.0,\nseg00000.ts\n";
         assert!(
-            served_live_playlist(raw.to_vec(), Some(1), None, None).is_none(),
+            served_live_playlist(raw.to_vec(), Some(1), None, None, 0).is_none(),
             "a missing retained boundary must not expose the raw EVENT history"
         );
         assert!(
@@ -3613,8 +3630,7 @@
                 b"#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n".to_vec(),
                 Some(0),
                 None,
-                None
-            )
+                None, 0)
             .is_none(),
             "no playable segment is not a presentation"
         );
@@ -3643,7 +3659,7 @@
             predecessor_node_id: None,
         };
         let first = String::from_utf8(
-            served_live_playlist(raw.as_bytes().to_vec(), Some(4), None, Some(&takeover))
+            served_live_playlist(raw.as_bytes().to_vec(), Some(4), None, Some(&takeover), 0)
                 .expect("valid rolling snapshot"),
         )
         .expect("takeover playlist");
@@ -3653,7 +3669,7 @@
         assert!(first.contains("#EXT-X-MAP:URI=\"init-e2.mp4\""));
 
         let slid = String::from_utf8(
-            served_live_playlist(raw.as_bytes().to_vec(), Some(5), None, Some(&takeover))
+            served_live_playlist(raw.as_bytes().to_vec(), Some(5), None, Some(&takeover), 0)
                 .expect("valid rolling snapshot"),
         )
         .expect("slid takeover playlist");
@@ -3688,7 +3704,7 @@
             predecessor_node_id: None,
         };
         let served = String::from_utf8(
-            served_live_playlist(raw.as_bytes().to_vec(), None, None, Some(&takeover))
+            served_live_playlist(raw.as_bytes().to_vec(), None, None, Some(&takeover), 0)
                 .expect("valid rolling snapshot"),
         )
         .expect("takeover playlist");

@@ -25,15 +25,20 @@ internal fun libraryGroups(items: List<Item>, sort: String, now: Instant = Insta
     return buckets.values.sortedBy { it.order }.map { it.copy(items = members.getValue(it.key)) }
 }
 
+/** The letter a title is filed under: "The Long Tide" under L, and # for whatever does not start with A to Z. */
+internal fun libraryLetter(item: Item): String {
+    val lower = item.title.lowercase(Locale.ROOT)
+    val key = item.sort_title ?: listOf("the ", "an ", "a ")
+        .firstOrNull { lower.startsWith(it) && lower.length > it.length }?.let { lower.removePrefix(it) } ?: lower
+    val first = key.firstOrNull()
+    return if (first in 'a'..'z' || first in 'A'..'Z') first!!.uppercaseChar().toString() else "#"
+}
+
 private fun libraryGroup(item: Item, sort: String, now: Instant, zone: ZoneId, monthLabel: (ZonedDateTime) -> String): LibraryGroup {
     fun group(key: String, label: String, order: Int) = LibraryGroup(key, label, order)
     return when (sort) {
         "title" -> {
-            val lower = item.title.lowercase(Locale.ROOT)
-            val key = item.sort_title ?: listOf("the ", "an ", "a ")
-                .firstOrNull { lower.startsWith(it) && lower.length > it.length }?.let { lower.removePrefix(it) } ?: lower
-            val first = key.firstOrNull()
-            val letter = if (first in 'a'..'z' || first in 'A'..'Z') first!!.uppercaseChar().toString() else "#"
+            val letter = libraryLetter(item)
             group(letter, letter, if (letter == "#") 0 else letter[0].code)
         }
         "year", "recorded" -> {

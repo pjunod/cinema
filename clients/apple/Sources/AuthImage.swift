@@ -21,29 +21,12 @@ struct AuthImage: View {
     @State private var image: UIImage?
 
     var body: some View {
-        ZStack {
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: contentMode)
-            } else {
-                Palette.surfaceHi
-                if let placeholderTitle {
-                    VStack(spacing: 12) {
-                        Image(systemName: "film")
-                            .font(.title2)
-                        Text(placeholderTitle)
-                            .font(.callout.weight(.semibold))
-                            .multilineTextAlignment(.center)
-                            .lineLimit(4)
-                    }
-                    .foregroundStyle(Palette.muted)
-                    .padding(16)
-                    .accessibilityHidden(true)
-                }
-            }
+        if let path, SharedItems.isArtwork(path) {
+            SharedAuthImage(artwork: SharedItems.shared.artwork(path), placeholderTitle: placeholderTitle, contentMode: contentMode)
+        } else {
+            AuthImagePicture(image: image, placeholderTitle: placeholderTitle, contentMode: contentMode)
+                .task(id: path) { await load() }
         }
-        .task(id: path) { await load() }
     }
 
     /// The longest edge to decode, in pixels.
@@ -65,7 +48,7 @@ struct AuthImage: View {
             return
         }
         #endif
-        let key = AuthImageCache.key(origin: Session.shared.credentials.origin, path: path,
+        let key = AuthImageCache.key(origin: Session.shared.identityOrigin, path: path,
                                      maxPixelSize: maxPixelSize)
         // Read memory and disk before touching the network. An expired disk
         // entry is still painted first, then refreshed in place below: launch
@@ -92,6 +75,56 @@ struct AuthImage: View {
         // A transient refresh failure leaves the stale-but-useful disk image
         // visible. A later view will try the refresh again.
         if let refreshed { image = refreshed }
+    }
+}
+
+/// The picture, or what stands in for it.
+private struct AuthImagePicture: View {
+    let image: UIImage?
+    let placeholderTitle: String?
+    let contentMode: ContentMode
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else {
+                Palette.surfaceHi
+                if let placeholderTitle {
+                    VStack(spacing: 12) {
+                        Image(systemName: "film")
+                            .font(.title2)
+                        Text(placeholderTitle)
+                            .font(.callout.weight(.semibold))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(4)
+                    }
+                    .foregroundStyle(Palette.muted)
+                    .padding(16)
+                    .accessibilityHidden(true)
+                }
+            }
+        }
+    }
+}
+
+/// A shared title's picture: the same drawing, read through its own fenced and
+/// budgeted path and never kept on disk. Nil once the sign-in has changed.
+private struct SharedAuthImage: View {
+    let artwork: (subject: SharedArtworkSubject, backdrop: Bool)?
+    let placeholderTitle: String?
+    let contentMode: ContentMode
+    @StateObject private var state = SharedArtworkImageState()
+
+    var body: some View {
+        let backdrop = artwork?.backdrop == true
+        AuthImagePicture(image: state.image, placeholderTitle: placeholderTitle, contentMode: contentMode)
+            .task(id: SharedArtworkImage.identity(artwork?.subject, backdrop: backdrop)) {
+                await state.load(artwork?.subject, backdrop: backdrop)
+            }
+            .onDisappear { state.stop() }
     }
 }
 
@@ -225,7 +258,7 @@ final class AuthImageCache: @unchecked Sendable {
     /// be decoded appropriately for both a grid card and a full-screen hero.
     func localImage(path: String, maxPixelSize: CGFloat, key: String) async -> AuthImageCacheHit? {
         if let hit = memoryHit(key) { return hit }
-        let source = Self.sourceKey(origin: Session.shared.credentials.origin, path: path)
+        let source = Self.sourceKey(origin: Session.shared.identityOrigin, path: path)
         guard let entry = await diskCache.entry(for: source) else { return nil }
         guard let decoded = Self.downsample(entry.data, maxPixelSize: maxPixelSize) else {
             await diskCache.remove(source)
@@ -256,16 +289,18 @@ final class AuthImageCache: @unchecked Sendable {
     /// poster stayed a placeholder for the life of the process — `.task(id:)`
     /// only re-runs when the path changes, and the path never does.
     func refreshImage(path: String, maxPixelSize: CGFloat, key: String) async -> UIImage? {
-        guard let url = Session.shared.url(path) else { return nil }
-        var authorizedRequest = URLRequest(url: url)
-        Session.shared.authorize(&authorizedRequest)
-        let request = authorizedRequest
-        let source = Self.sourceKey(origin: Session.shared.credentials.origin, path: path)
+        guard Session.shared.url(path) != nil else { return nil }
+        let source = Self.sourceKey(origin: Session.shared.identityOrigin, path: path)
         let diskGeneration = await diskCache.currentGeneration()
         let session = session
         let downloaded = await downloads.download(source) {
             for _ in 0..<2 {
                 if Task.isCancelled { return .transientFailure }
+                // Built per attempt: the session may have moved to another
+                // node since the first one failed.
+                guard let url = Session.shared.url(path) else { return .transientFailure }
+                var request = URLRequest(url: url)
+                Session.shared.authorize(&request)
                 let result: (Data, URLResponse)
                 do {
                     result = try await session.data(for: request)
@@ -721,7 +756,7 @@ actor AuthImageDiskCache {
 #if DEBUG
 /// Original, deterministic artwork for simulator evidence; never fetched from
 /// a third-party catalogue and never compiled into Release image loading.
-private enum MeridianFixtureArtwork {
+enum MeridianFixtureArtwork {
     @MainActor static func image(path: String) -> UIImage {
         let poster = path.contains("poster")
         let size = poster ? CGSize(width: 600, height: 900) : CGSize(width: 1600, height: 900)

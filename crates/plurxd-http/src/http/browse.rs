@@ -8,6 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use plurx_core::domain::{Item, ItemKind, ItemPresence, ItemSort, WatchState};
 use plurx_core::mediafacts::MediaFacts;
+use plurxd_catalog_http::artwork::image_url;
 use plurxd_catalog_http::audiobooks::natural_path_cmp;
 use plurxd_catalog_http::browse::{clamp_limit, HubsQuery, ListOptions, ListQuery, SearchQuery};
 use serde::Serialize;
@@ -753,7 +754,23 @@ pub async fn item_detail(
     } else {
         Vec::new()
     };
+    // Decoration only: the page has a text title without it, so a read that
+    // fails (a learner whose voters have not installed the table yet) is not
+    // the page's failure.
+    let logo = if matches!(item.kind, ItemKind::Movie | ItemKind::Show) {
+        state
+            .catalogue
+            .title_logo(id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(item_id = id, %error, "title logo read failed");
+                None
+            })
+    } else {
+        None
+    };
     let item_dto = ItemDto::from(item)
+        .with_logo(logo)
         .with_watch(watch.get(&id).copied())
         .with_rollup(rollup)
         .with_offloaded_leaves(offloaded_leaves.get(&id).copied());
@@ -981,16 +998,35 @@ pub async fn hubs(
         .filter(|d| d.kind.carries_resolution())
         .map(|d| d.id)
         .collect();
-    if !badged.is_empty() {
-        let heights = state.catalogue.item_max_heights(&badged).await?;
-        for d in continue_watching
-            .iter_mut()
-            .chain(next_up.iter_mut())
-            .chain(recently_added.iter_mut())
-        {
-            if d.kind.carries_resolution() {
-                d.resolution = heights.get(&d.id).copied();
-            }
+    // A layout may front the page with any of these titles, drawn as its own
+    // page draws it. Decoration only, as there: a failed read leaves the names.
+    let titled: Vec<i64> = continue_watching
+        .iter()
+        .chain(recently_added.iter())
+        .filter(|d| matches!(d.kind, ItemKind::Movie | ItemKind::Show))
+        .map(|d| d.id)
+        .collect();
+    let (heights, logos) = tokio::join!(state.catalogue.item_max_heights(&badged), async {
+        state
+            .catalogue
+            .title_logos(&titled)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "title logos for Home failed");
+                HashMap::new()
+            })
+    });
+    let heights = heights?;
+    for d in continue_watching
+        .iter_mut()
+        .chain(next_up.iter_mut())
+        .chain(recently_added.iter_mut())
+    {
+        if d.kind.carries_resolution() {
+            d.resolution = heights.get(&d.id).copied();
+        }
+        if let Some(filename) = logos.get(&d.id) {
+            d.logo = image_url(&Some(filename.clone()), d.updated_at);
         }
     }
 
@@ -1702,6 +1738,18 @@ mod tests {
                 .expect("fixture scanner mtime");
         }
         page.state.detail_availability = crate::availability::AvailabilityCache::new();
+        // The page waits 250 ms for its stats and reads `unknown` for the
+        // rest, so on a busy host the clock would decide this half. Wait for
+        // the cache to hold every part's stat; the page then reads those.
+        let paths: Vec<_> = page.files.iter().map(|file| file.path.clone()).collect();
+        let stated = page
+            .state
+            .detail_availability
+            .observe_many_within(&paths, std::time::Duration::from_secs(60))
+            .await;
+        assert!(stated
+            .iter()
+            .all(|part| part.state == crate::availability::Availability::Available));
         let counts = HttpStoreOperationCounts::default();
         let body = scope_http_store_operations(counts.clone(), detail(&page)).await;
         let files = body["files"].as_array().expect("parts");

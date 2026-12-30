@@ -19,7 +19,7 @@ final class MarqueeTests: XCTestCase {
         XCTAssertEqual(ViewerLayout.marquee.label, "Marquee")
         XCTAssertEqual(ViewerTheme.marquee.label, "Marquee")
         // Existing entries keep their ids, labels and order ahead of Marquee.
-        XCTAssertEqual(ViewerLayout.allCases.map(\.rawValue), ["standard", "meridian", "marquee"])
+        XCTAssertEqual(ViewerLayout.allCases.map(\.rawValue), ["standard", "meridian", "marquee", "encore"])
         XCTAssertEqual(ViewerTheme.allCases.prefix(4).map(\.rawValue), ["classic", "terminal", "noirr", "meridian"])
     }
 
@@ -40,6 +40,109 @@ final class MarqueeTests: XCTestCase {
         let back = SettingsStore(defaults: defaults)
         XCTAssertEqual(back.layout, .standard, "Switching back restores Standard")
         XCTAssertEqual(back.theme, .noirr)
+    }
+
+    /// Marquee's Home has no hero, so the title a hero would hold stays on the
+    /// shelf. It was dropped, and the latest thing watched was nowhere on Home.
+    func testMarqueeHomeKeepsTheLatestTitleInContinueWatching() {
+        let items = [1, 2, 3].map { Item(id: $0, kind: "movie", title: "Film \($0)") }
+        XCTAssertEqual(HomeLayoutPolicy.continueWatchingShelfItems(items, layout: .marquee).map(\.id), [1, 2, 3])
+        let besideAHero = HomeLayoutPolicy.usesFeaturedHero ? [2, 3] : [1, 2, 3]
+        XCTAssertEqual(HomeLayoutPolicy.continueWatchingShelfItems(items, layout: .standard).map(\.id), besideAHero)
+        XCTAssertEqual(HomeLayoutPolicy.continueWatchingShelfItems(items, layout: .meridian).map(\.id), besideAHero)
+    }
+
+    #if os(tvOS)
+    /// Finding: a focused settings row's help and value were pale grey on white.
+    /// The row is the same white in every layout, so the ink takes no layout.
+    func testAFocusedSettingsRowUsesDarkInkInEveryLayout() {
+        let quiet = Color.gray
+        XCTAssertEqual(TVSettingsSecondaryText.color(quiet, focused: true), MarqueeTVFocus.ink)
+        XCTAssertEqual(TVSettingsSecondaryText.color(quiet, focused: false), quiet)
+    }
+    #endif
+
+    /// A control compares its old tint with the new one. A tint that followed
+    /// the stored theme made the two equal, and the old accent stayed on screen.
+    func testATintTakenBeforeAThemeChangeKeepsItsOwnTheme() {
+        let dark = UITraitCollection(userInterfaceStyle: .dark)
+        func resolved(_ color: Color) -> UIColor { UIColor(color).resolvedColor(with: dark) }
+        let before = withTheme(.noirr) { Palette.tint }
+        let noirr = withTheme(.noirr) { resolved(before) }
+        withTheme(.marquee) {
+            XCTAssertEqual(resolved(before), noirr, "The old tint must still read as the old theme")
+            XCTAssertNotEqual(resolved(Palette.tint), resolved(before), "The new tint must differ from the old one")
+            XCTAssertEqual(resolved(Palette.tint), resolved(Palette.accent), "A tint is the accent")
+        }
+    }
+
+    /// Home's cards are not evaluated again for a new theme, so the colours they
+    /// already hold must follow it.
+    func testAColourAlreadyOnScreenFollowsANewTheme() {
+        let dark = UITraitCollection(userInterfaceStyle: .dark)
+        func resolved(_ color: Color) -> UIColor { UIColor(color).resolvedColor(with: dark) }
+        let held = withTheme(.noirr) { (Palette.accent, Palette.muted) }
+        withTheme(.marquee) {
+            XCTAssertEqual(resolved(held.0), resolved(Palette.accent))
+            XCTAssertEqual(resolved(held.1), resolved(Palette.muted))
+        }
+    }
+
+    private final class ShownTheme: ObservableObject { @Published var theme = ViewerTheme.classic }
+
+    /// Without inputs, like a progress bar: nothing but its
+    /// colour can cause it to be drawn again.
+    private struct HeldBar: View {
+        var body: some View { Rectangle().fill(Palette.accent).ignoresSafeArea() }
+    }
+
+    private struct ThemedRoot: View {
+        @ObservedObject var shown: ShownTheme
+        var body: some View { HeldBar().environment(\.viewerTheme, shown.theme) }
+    }
+
+    private func barAfterThemeChange() throws -> (before: [UInt8], after: [UInt8]) {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 200, height: 200)
+        window.windowLevel = .alert + 1
+        let shown = ShownTheme()
+        let controller = UIHostingController(rootView: ThemedRoot(shown: shown))
+        controller.overrideUserInterfaceStyle = .dark
+        window.rootViewController = controller
+        defer { window.isHidden = true }
+        func centre() throws -> [UInt8] {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let source = try XCTUnwrap(image.cgImage)
+            var pixel = [UInt8](repeating: 0, count: 4)
+            try pixel.withUnsafeMutableBytes { bytes in
+                let context = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                context.draw(source, in: CGRect(x: -source.width / 2, y: -source.height / 2, width: source.width, height: source.height))
+            }
+            return pixel
+        }
+        let before = try withTheme(.classic) {
+            window.makeKeyAndVisible()
+            return try centre()
+        }
+        let after = try withTheme(.terminal) {
+            shown.theme = .terminal
+            return try centre()
+        }
+        return (before, after)
+    }
+
+    /// Finding: after a theme change, Home's progress bars and the Search glass
+    /// kept the old colours until something else redrew them.
+    func testAShapeAlreadyDrawnIsDrawnAgainForANewTheme() throws {
+        let bar = try barAfterThemeChange()
+        XCTAssertGreaterThan(bar.before[2], 200, "Classic's accent is blue")
+        XCTAssertGreaterThan(bar.after[1], 200, "Terminal's accent is green")
+        XCTAssertLessThan(bar.after[2], 150, "The bar kept Classic's blue")
     }
 
     func testUnknownStoredIdsFallBack() throws {
@@ -231,6 +334,159 @@ final class MarqueeTests: XCTestCase {
         }
     }
 
+    /// `top` at `opacity` over an opaque ground, as the screen composites it.
+    private func over(_ top: Color, _ opacity: Double, _ ground: Color, dark: Bool) -> Color {
+        let a = rgb(top, dark: dark), b = rgb(ground, dark: dark)
+        func mix(_ shift: UInt32) -> Double {
+            (Double(a >> shift & 0xFF) * opacity + Double(b >> shift & 0xFF) * (1 - opacity)) / 255
+        }
+        return Color(red: mix(16), green: mix(8), blue: mix(0))
+    }
+
+    @discardableResult
+    private func withTheme<T>(_ theme: ViewerTheme, _ body: () throws -> T) rethrows -> T {
+        let key = "plurx.theme"
+        let previous = UserDefaults.standard.string(forKey: key)
+        UserDefaults.standard.set(theme.rawValue, forKey: key)
+        defer {
+            if let previous { UserDefaults.standard.set(previous, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        return try body()
+    }
+
+    /// The palette passing on its own is not enough: shared screens also fade
+    /// text and draw it on accent fills. Each is measured as composited.
+    func testMarqueeFadedAndFilledTextMeetsContrast() {
+        withTheme(.marquee) {
+            for dark in [true, false] {
+                let mode = dark ? "dark" : "light"
+                for (name, ground) in [("bg", Palette.bg), ("surface", Palette.surface), ("raised", Palette.surfaceHi)] {
+                    for asked in [0.5, 0.62, 0.68] {
+                        XCTAssertGreaterThanOrEqual(ratio(Palette.quietText(asked), ground, dark: dark), 4.5, "\(mode) quiet text \(asked) on \(name)")
+                    }
+                    // A button's value, at rest: faded ink on the 12 % and 20 % fills.
+                    for fill in [0.12, 0.2] {
+                        let button = over(Palette.onBg, fill, ground, dark: dark)
+                        let value = over(Palette.onBg, Palette.textOpacity(0.62), button, dark: dark)
+                        XCTAssertGreaterThanOrEqual(ratio(value, button, dark: dark), 4.5, "\(mode) button value on \(name), fill \(fill)")
+                    }
+                    XCTAssertGreaterThanOrEqual(ratio(EnhancementPalette.goldText, ground, dark: dark), 4.5, "\(mode) Dolby Vision fact on \(name)")
+                }
+                let focused = over(MarqueeTVFocus.ink, Palette.textOpacity(0.62), MarqueeTVFocus.fill, dark: dark)
+                XCTAssertGreaterThanOrEqual(ratio(focused, MarqueeTVFocus.fill, dark: dark), 4.5, "\(mode) focused button value")
+                XCTAssertGreaterThanOrEqual(ratio(Palette.accentInk, Palette.accent, dark: dark), 4.5, "\(mode) label on an accent fill")
+            }
+            XCTAssertEqual(Palette.rowOpacity(available: false, faded: 0.55), 1)
+        }
+    }
+
+    /// The strongest ink in the middle of a drawn control against its most
+    /// common colour, read from the screen. Drawn, because the system chooses
+    /// some of these colours and a palette sum cannot see that.
+    private func drawnContrast<V: View>(dark: Bool, _ view: V) throws -> CGFloat {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.overrideUserInterfaceStyle = dark ? .dark : .light
+        let host = UIHostingController(rootView: view.frame(maxWidth: .infinity, maxHeight: .infinity).background(Palette.bg).ignoresSafeArea())
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let size = window.bounds.size
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let source = try XCTUnwrap(image.cgImage)
+        let box = CGRect(x: size.width / 2 - 40, y: size.height / 2 - 10, width: 80, height: 20)
+        var pixels = [UInt8](repeating: 0, count: 80 * 20 * 4)
+        let context = try XCTUnwrap(CGContext(data: &pixels, width: 80, height: 20, bitsPerComponent: 8, bytesPerRow: 320,
+                                              space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(try XCTUnwrap(source.cropping(to: box)), in: CGRect(x: 0, y: 0, width: 80, height: 20))
+        var counts: [Int: Int] = [:]
+        for i in stride(from: 0, to: pixels.count, by: 4) { counts[Int(pixels[i]) << 16 | Int(pixels[i + 1]) << 8 | Int(pixels[i + 2]), default: 0] += 1 }
+        func color(_ rgb: Int) -> Color {
+            Color(.sRGB, red: Double(rgb >> 16) / 255, green: Double(rgb >> 8 & 255) / 255, blue: Double(rgb & 255) / 255)
+        }
+        let ground = color(try XCTUnwrap(counts.max { $0.value < $1.value }).key)
+        return counts.keys.map { ratio(color($0), ground, dark: dark) }.max() ?? 1
+    }
+
+    /// Controls whose label sits on the gold, or used to be drawn in a
+    /// viewer-chosen colour, as the app draws them.
+    func testMarqueeControlsReadAsDrawn() throws {
+        let key = "plurx.theme"
+        let previous = UserDefaults.standard.string(forKey: key)
+        defer {
+            if let previous { UserDefaults.standard.set(previous, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        UserDefaults.standard.set(ViewerTheme.marquee.rawValue, forKey: key)
+        for dark in [true, false] {
+            var measured: [(String, CGFloat)] = []
+            // Two buttons: a television focuses the first, so the second, in
+            // the middle of the screen, is at rest.
+            measured.append(("prominent", try drawnContrast(dark: dark, ZStack {
+                VStack { Button("First") {}.buttonStyle(.accentProminent); Spacer() }
+                Button("MMMMMMMM") {}.buttonStyle(.accentProminent)
+            })))
+            for tint in ["amber", "green"] {
+                measured.append(("tag \(tint)", try drawnContrast(dark: dark, TagChip(tag: PlurxTag(id: 1, name: "MMMMMMMMMM", color: tint)))))
+            }
+            #if os(iOS)
+            measured.append(("detail", try drawnContrast(dark: dark, Button("MMMMMMMM") {}.buttonStyle(IOSDetailPrimaryActionButtonStyle()))))
+            #endif
+            for (name, value) in measured {
+                XCTAssertGreaterThanOrEqual(value, 4.5, "\(name), dark=\(dark)")
+            }
+        }
+    }
+
+    /// A menu opened from the player sits on the system's own background, so
+    /// it must not keep the dark appearance its button was given.
+    func testChromeMenusReturnToTheAppsAppearance() throws {
+        final class Seen { var chrome: ColorScheme?; var menu: ColorScheme? }
+        struct Probe: View {
+            @Environment(\.colorScheme) private var scheme
+            let report: (ColorScheme) -> Void
+            var body: some View { report(scheme); return Color.clear }
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        for (theme, expected) in [(ViewerTheme.marquee, ColorScheme.dark), (.noirr, .light)] {
+            let seen = Seen()
+            withTheme(theme) {
+                let window = UIWindow(windowScene: scene)
+                window.rootViewController = UIHostingController(rootView: ZStack {
+                    Probe { seen.chrome = $0 }
+                    Probe { seen.menu = $0 }.ownGround()
+                }.marqueeDarkGround().environment(\.colorScheme, .light))
+                window.isHidden = false
+                window.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+                window.isHidden = true
+            }
+            XCTAssertEqual(seen.chrome, expected, theme.rawValue)
+            XCTAssertEqual(seen.menu, .light, theme.rawValue)
+        }
+    }
+
+    /// The helpers change nothing outside Marquee.
+    func testOtherThemesKeepTheirFades() {
+        for theme in ViewerTheme.allCases where theme != .marquee {
+            withTheme(theme) {
+                XCTAssertEqual(Palette.textOpacity(0.62), 0.62, theme.rawValue)
+                XCTAssertEqual(Palette.rowOpacity(available: false, faded: 0.55), 0.55, theme.rawValue)
+                XCTAssertEqual(Palette.rowOpacity(available: true, faded: 0.55), 1, theme.rawValue)
+                XCTAssertEqual(Palette.accentInk, .white, theme.rawValue)
+                XCTAssertEqual(EnhancementPalette.goldText, EnhancementPalette.gold, theme.rawValue)
+                XCTAssertEqual(Palette.quietText(0.5), Palette.onBg.opacity(0.5), theme.rawValue)
+            }
+        }
+    }
+
     func testOtherThemesKeepAccentAsFill() {
         let key = "plurx.theme"
         let previous = UserDefaults.standard.string(forKey: key)
@@ -257,7 +513,9 @@ final class MarqueeTests: XCTestCase {
         let burn = MarqueePlaybackMethod.classify("Transcode · subtitle burn-in")
         XCTAssertEqual(burn.kind, .transcode)
         XCTAssertEqual(burn.label, "Transcode · subtitle burn-in", "Transcode names its reason")
-        XCTAssertEqual(burn.role, .warn)
+        XCTAssertEqual(burn.role, .info, "a transcode is delivery information, not a fault")
+        XCTAssertEqual(burn.symbol, "info.circle.fill")
+        XCTAssertEqual(burn.tone, .info, "Playback info draws the badge's tone")
         XCTAssertEqual(MarqueePlaybackMethod.classify("Transcode").label, "Transcode")
         XCTAssertEqual(MarqueePlaybackMethod.classify("Direct play").role, .ok)
         XCTAssertEqual(MarqueePlaybackMethod.classify("Remux · HLS").role, .info)

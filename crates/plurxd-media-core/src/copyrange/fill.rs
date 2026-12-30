@@ -46,6 +46,9 @@ pub(crate) struct CopyGapFill<'a> {
     /// boundary and returns them, as a fill that reached an observed row
     /// does, so the rows stand and the remaining gap is filled later.
     pub(crate) yield_turn: Option<&'a CancellationToken>,
+    /// Read to the gap's end once reading starts, whoever asks. The wait for
+    /// copy memory still gives way: nothing has been read then.
+    pub(crate) read_through: bool,
     /// The node's copy memory pool; a gap fill is a copy, and counts.
     pub(crate) copy_memory: &'a Arc<crate::admission::CopyMemoryPool>,
 }
@@ -62,6 +65,29 @@ pub(crate) enum CopyGapFillError {
     /// This gap can never be filled by repeating the same generation: the
     /// answer is a property of the file, not of this attempt.
     Refused(String),
+    /// This title holds a segment no copy index can hold. Every read of this
+    /// revision that reaches it stops there.
+    Unindexable(&'static str),
+    /// The container cannot be entered where this gap starts: the seek landed
+    /// too far from it. Repeating the seek changes nothing, but a read from
+    /// the title's start needs none.
+    Unseekable(String),
+}
+
+/// A segment longer than a copy playlist's ceiling
+/// ([`super::observed::SEGMENT_STRICT_MAX_SECONDS`]).
+const TARGET_EXCEEDED: &str = "copy_target_exceeded";
+
+/// What the reason a generation stopped says about its gap. The first segment
+/// after a seek may owe its span to the landing, so an over-long one there is
+/// an attempt that failed. It is the file's own when the generation began at
+/// the title's start, or had already cut a segment past the gap's start.
+fn generation_failure(gap: RangeGap, past_start: bool, reason: String) -> CopyGapFillError {
+    if (gap.start.is_none() || past_start) && reason == TARGET_EXCEEDED {
+        CopyGapFillError::Unindexable(TARGET_EXCEEDED)
+    } else {
+        failure(reason)
+    }
 }
 
 /// Causes that recur on every repeat of the same generation, so a retry only
@@ -69,16 +95,19 @@ pub(crate) enum CopyGapFillError {
 /// cancelled phase) is this attempt's and is retried.
 fn failure(reason: String) -> CopyGapFillError {
     match reason.as_str() {
+        // The seek landed beyond the bootstrap allowance (sparse cues), or
+        // landed after the gap's first missing row.
+        "copy_sync_unverified" | "copy_fill_landed_late" => {
+            CopyGapFillError::Unseekable(reason)
+        }
         // More rows than one index blob can hold.
         "copy_range_row_limit"
         // The container exposes no format start to place a seek against.
         | "copy_clock_unknown"
-        // The seek landed beyond the bootstrap allowance (sparse cues), or
-        // landed after the gap's first missing row.
-        | "copy_sync_unverified"
-        | "copy_fill_landed_late"
         // The muxer wrote a second init: the decoder contract changed.
         | "copy_init_contract_changed"
+        // The head needs more of the file than the census may read.
+        | "copy_head_source_ceiling"
         // The source's fragments outgrow the copy's in-memory pairing hold.
         | "copy_range_input_limit"
         // The child's output pipes fell out of step: its protocol, not this
@@ -115,6 +144,7 @@ struct FillBatch<'a> {
     seek_bootstrap: &'a SourceSeekBootstrap,
     wanted_ms: i64,
     max_rows: usize,
+    raw_init: Option<Arc<Init>>,
     init: Option<Arc<Init>>,
     rows: Vec<IndexRow>,
     row_inspections: Vec<CopyRowInspection>,
@@ -123,7 +153,12 @@ impl FillBatch<'_> {
     fn apply(&mut self, events: Vec<CopyMuxEvent>) -> Result<(), String> {
         for event in events {
             match event {
-                CopyMuxEvent::Init { canonical, .. } => {
+                CopyMuxEvent::Init {
+                    raw_canonical,
+                    canonical,
+                    ..
+                } => {
+                    self.raw_init = Some(raw_canonical);
                     if self.init.replace(canonical).is_some() {
                         return Err("copy_init_contract_changed".into());
                     }
@@ -299,6 +334,7 @@ where
         seek_bootstrap: &seek_bootstrap,
         wanted_ms,
         max_rows: fill.max_rows,
+        raw_init: None,
         init: None,
         rows: Vec::new(),
         row_inspections: Vec::new(),
@@ -315,7 +351,8 @@ where
             let event = tokio::select! {biased;
                 ()=fill.stop.cancelled()=>return Err("copy_range_cancelled".to_owned()),
                 ()=turn_requested(fill.yield_turn),
-                    if progressed(fill.gap, fill.canonical_title_start, &batch.rows) => {
+                    if !fill.read_through
+                        && progressed(fill.gap, fill.canonical_title_start, &batch.rows) => {
                     return Ok(FillEnd::Yielded);
                 }
                 event=pipes.next()=>event.ok_or("copy_output_readers_lost")?,
@@ -362,7 +399,8 @@ where
     let settled = running
         .settle(matches!(observed, Ok(FillEnd::Eof(_))))
         .await;
-    let end = observed.map_err(failed)?;
+    let past_start = progressed(fill.gap, fill.canonical_title_start, &batch.rows);
+    let end = observed.map_err(|reason| generation_failure(fill.gap, past_start, reason))?;
     let receipt = settled.map_err(Failed)?;
     let (eof, inspection) = match end {
         FillEnd::Eof(inspection) => {
@@ -374,11 +412,13 @@ where
         FillEnd::NextObservedRow | FillEnd::Yielded => (false, None),
     };
     let FillBatch {
+        raw_init,
         init,
         rows,
         row_inspections,
         ..
     } = batch;
+    let raw_init = raw_init.ok_or_else(|| Failed("copy_init_missing".into()))?;
     let init = init.ok_or_else(|| Failed("copy_init_missing".into()))?;
     let first = rows
         .first()
@@ -391,6 +431,7 @@ where
     }
     let begins_title = first == fill.canonical_title_start;
     Ok(AnalysisCopyRows {
+        raw_init,
         init,
         source_origin: census.first_dts,
         canonical_title_start: fill.canonical_title_start,
@@ -399,6 +440,7 @@ where
         inspection,
         row_inspections,
         promotion: contract.promotion().clone(),
+        retains_parameter_sets: video.retains_hevc_parameter_sets(),
     })
 }
 
@@ -452,6 +494,29 @@ mod failure_tests {
         ));
         assert!(matches!(
             super::failure("copy_output_readers_lost".into()),
+            super::CopyGapFillError::Failed(_)
+        ));
+    }
+
+    /// Keyframes too far apart end the title's index, except in the first
+    /// segment after a seek: its span may be the landing's.
+    #[test]
+    fn an_over_long_segment_is_the_files_own_unless_a_seek_landed_in_it() {
+        let from = |start| RangeGap { start, end: None };
+        assert!(matches!(
+            super::generation_failure(from(None), false, "copy_target_exceeded".into()),
+            super::CopyGapFillError::Unindexable("copy_target_exceeded")
+        ));
+        assert!(matches!(
+            super::generation_failure(from(Some(1000)), true, "copy_target_exceeded".into()),
+            super::CopyGapFillError::Unindexable("copy_target_exceeded")
+        ));
+        assert!(matches!(
+            super::generation_failure(from(Some(1000)), false, "copy_target_exceeded".into()),
+            super::CopyGapFillError::Failed(_)
+        ));
+        assert!(matches!(
+            super::generation_failure(from(None), true, "copy_output_readers_lost".into()),
             super::CopyGapFillError::Failed(_)
         ));
     }

@@ -9,7 +9,7 @@
 * `worker_control`: whether the PR's `base...head` diff touches an input of the
   production worker controller proof (validation/worker_control_scope.py;
   `true` whenever that cannot be known). The proof job runs only when it is
-  `true`, so an unaffected PR never queues on the heavy pool, and the
+  `true`, so an unaffected PR never queues for a heavy-class VM, and the
   promotion gate then requires that job to have been skipped, not passed;
   when it is `true` the gate requires the proof to succeed;
 * `lane_requested`: `true` only on a pull request label event of a ready PR

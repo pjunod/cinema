@@ -61,6 +61,11 @@
 > publishes a matching complete artifact to the existing Forgejo badge branch.
 > See [the repair ledger](ci/UNIT-COVERAGE-REPAIR.md) for the test scope.
 >
+> **Coverage amendment, 2026-12-29:** Coverage no longer needs a
+> [sharing-restart-native.yml](../.forgejo/workflows/sharing-restart-native.yml)
+> run. That test adds no coverage data; dispatch it on `main` on its own when
+> sharing changes.
+>
 > When a full official Forgejo run on `main` is already planned, set
 > `measure_coverage=true` and `coverage_main_sha` to its exact commit.
 > This uses the complete instrumented Rust report as the release evidence
@@ -68,7 +73,6 @@
 > After it succeeds, dispatch [coverage.yml](../.forgejo/workflows/coverage.yml)
 > on `main` with that run's Forgejo API ID as `main_run_id`. This publishes
 > the landed commit's coverage with a `main` label and its short commit ID.
-> Eligible PR coverage takes precedence for the same commit.
 
 
 **Status:** accepted and implemented · **Decider:** Paul · **Written:**
@@ -416,9 +420,10 @@ configure `Main promotion gate` on `main` and `Effort development gate` on the
 behind those two aggregates.
 
 The freeze is still an operator convention: do not merge another task into the
-effort or merge a different pull request into `main` while qualification is
-running. The workflow refuses stale evidence; it cannot reserve either branch
-or implement a merge queue.
+effort while qualification is running. Other pull requests may still land on
+`main`. The workflow refuses a moved effort head and a `main` that no longer
+contains the dispatched base; it cannot reserve either branch or implement a
+merge queue.
 
 ## 6. A failed qualification returns to development
 

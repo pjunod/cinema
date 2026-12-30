@@ -6,7 +6,7 @@ objects, the same way CI does; nothing here mocks a key or a boolean.
 
 from __future__ import annotations
 
-from contextlib import chdir
+from contextlib import chdir, redirect_stdout
 import hashlib
 import io
 import json
@@ -66,7 +66,9 @@ def main_promotion_gate(**outputs):
                   WORKER_CONTROL_RESULT="success", WORKER_CONTROL_REQUIRED="true",
                   RUST_UNITS_REQUIRED="true", RUST_UNITS_RESULT="success",
                   RUST_REQUIRED="false", RUST_REUSE_RESULT="skipped", RUST_REUSED="",
-                  RUST_RESULT="skipped", WEB_RESULT="skipped", APPLE_RESULT="skipped", ANDROID_RESULT="skipped")
+                  RUST_RESULT="skipped", WEB_RESULT="skipped", ANDROID_RESULT="skipped",
+                  APPLE_REQUIRED="false", DESKTOP_MACOS_REQUIRED="false", APPLE_RESULT="skipped",
+                  APPLE_RECEIPTS_RESULT="skipped", APPLE_ALL_ADOPTED="")
     values.update(outputs)
     environment = os.environ.copy()
     for name, value in values.items():
@@ -418,9 +420,9 @@ class ReceiptAuthenticationTests(unittest.TestCase):
         return (f"2026-11-12T10:00:00.0Z Runner 1f (version:v13.2.0) received task 77 of job {job}, "
                 f"triggered by event: {event}\n")
 
-    def adopted(self, forge):
+    def adopted(self, forge, head=None):
         authenticator = ru.Authenticator(forge, current_run=99, config=self.config,
-                                         repository=str(self.repo.root))
+                                         repository=str(self.repo.root), head=head)
         return ru.history(forge, authenticator, "app", self.key)["passed"]
 
     def test_an_authenticated_receipt_is_adopted(self):
@@ -618,6 +620,32 @@ reason = "reads member manifests"
     def test_dispatch_cannot_impersonate_the_main_lane_stage(self):
         self.assertEqual(self.adopted(self.forge(workflow="main-fast-lane.yml")), set())
 
+    def test_receipts_from_a_ci_yml_caller_of_the_stage_are_adopted(self):
+        # ci.yml is dispatched, but the jobs of a workflow it calls log the call.
+        self.assertIn("ci.yml", ru.RECEIPT_WORKFLOWS)
+        self.repo.write(ru.CI_PATH, "name: ci\n")
+        self.commit = self.repo.commit("ci")
+        self.key = ru.Keys(ru.Tree(self.commit, self.repo.root), self.config).key("app")
+        self.assertEqual(self.adopted(self.forge(workflow="ci.yml", event="workflow_call"), head=self.commit),
+                         set(self.passes))
+        # A job of ci.yml itself, only named like the stage's.
+        self.assertEqual(self.adopted(self.forge(workflow="ci.yml"), head=self.commit), set())
+
+    def test_a_ci_yml_run_counts_only_if_it_ran_the_heads_ci_yml(self):
+        # Any branch may dispatch ci.yml, and ci.yml is not a key input.
+        self.repo.write(ru.CI_PATH, "name: ci\n")
+        self.commit = self.repo.commit("ci")
+        self.key = ru.Keys(ru.Tree(self.commit, self.repo.root), self.config).key("app")
+        self.repo.write(ru.CI_PATH, "name: ci\n# fake verdict and shard jobs\n")
+        head = self.repo.commit("another ci.yml")
+        called = {"workflow": "ci.yml", "event": "workflow_call"}
+        self.assertEqual(self.adopted(self.forge(**called), head=head), set())
+        self.assertEqual(self.adopted(self.forge(**called)), set())
+
+    def test_ci_yml_is_not_a_key_input(self):
+        harness = ru.Config.load((ROOT / ru.CONFIG).read_text()).harness
+        self.assertNotIn(".forgejo/workflows/ci.yml", harness)
+
     def test_malformed_artifact_lookup_json_runs_tests_instead_of_adopting(self):
         forge = ru.Forge("https://forge.invalid/api/v1", "owner/repo", "fixture-token")
         authenticator = mock.Mock()
@@ -759,6 +787,377 @@ reason = "reads member manifests"
         produced = dict(call.args for call in emitted.call_args_list)
         self.assertEqual(produced["build"], "false")
         self.assertEqual(produced["crates"], [])
+
+
+class WorkspaceScopeTests(unittest.TestCase):
+    """scope=workspace selects every unit crate, whole; adopt=false adopts nothing."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.repo = workspace_repo(self.temporary.name)
+        self.base = self.repo.commit("base")
+        self.repo.write("crates/app/src/lib.rs", "pub fn app() { /* new */ }\n")
+        self.head = self.repo.commit()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_workspace_scope_makes_every_unit_crate_due_and_keeps_the_diagnosis(self):
+        selected = ru.selection(self.head, self.base, repository=self.repo.root)
+        self.assertNotIn("scope", selected)
+        self.assertEqual(sorted(n for n, e in selected["crates"].items() if e["due"]), ["app"])
+        doc = ru.selection(self.head, self.base, repository=self.repo.root, scope="workspace")
+        self.assertEqual(doc["scope"], "workspace")
+        self.assertEqual(sorted(n for n, e in doc["crates"].items() if e["due"]), ["app", "core", "devonly", "leaf"])
+        self.assertTrue(all(entry["only"] is None for entry in doc["crates"].values()))
+        self.assertEqual(doc["crates"]["app"]["reason"], selected["crates"]["app"]["reason"])
+        self.assertEqual(doc["crates"]["core"]["key"], doc["crates"]["core"]["base_key"])
+        self.assertIn("unchanged since the merge-base", doc["crates"]["core"]["reason"][0])
+        with self.assertRaises(ru.UnitsError):
+            ru.selection(self.head, self.base, repository=self.repo.root, scope="everything")
+
+    def test_workspace_scope_ignores_a_dynamic_only_subset(self):
+        declared = CONFIG + ('\n[[dynamic]]\ncrate = "leaf"\nfile = "crates/leaf/src/walk.rs"\n'
+                             'function = "walk"\nreads = ["manual/**"]\ntests = ["walk::reads_the_manual"]\n'
+                             'reason = "walks the manual"\n')
+        self.repo.write("validation/rust-unit-inputs.toml", declared)
+        base = self.repo.commit()
+        self.repo.write("manual/guide.md", "read by leaf\n")
+        head = self.repo.commit()
+        config = ru.Config.load(declared)
+        self.assertEqual(ru.selection(head, base, self.repo.root, config)["crates"]["leaf"]["only"],
+                         ["walk::reads_the_manual"])
+        self.assertIsNone(ru.selection(head, base, self.repo.root, config, scope="workspace")["crates"]["leaf"]["only"])
+
+    def adopt(self, doc, adopt, history):
+        real_tree = ru.Tree
+        with mock.patch.object(ru, "read_json", return_value=doc), \
+                mock.patch.object(ru, "Tree", side_effect=lambda ref: real_tree(ref, self.repo.root)), \
+                mock.patch.object(ru, "write_json") as written, mock.patch.object(ru, "emit"), \
+                mock.patch.object(ru, "forge_from_environment", return_value=mock.Mock()), \
+                mock.patch.object(ru, "history", side_effect=history) as looked_up, \
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "fixture-token", "GITHUB_RUN_ID": "60"}):
+            self.assertEqual(ru.command_adopt(SimpleNamespace(selection="s", output="p", adopt=adopt)), 0)
+        return written.call_args.args[1], looked_up
+
+    def test_adopt_false_looks_nothing_up_and_runs_every_due_test(self):
+        doc = ru.selection(self.head, self.base, repository=self.repo.root, scope="workspace")
+        pending, looked_up = self.adopt(doc, "false", history=AssertionError("history read"))
+        looked_up.assert_not_called()
+        self.assertEqual(sorted(pending["crates"]), ["app", "core", "devonly", "leaf"])
+        self.assertEqual(pending["adopted"], {})
+        self.assertEqual((pending["scope"], pending["adopt"]), ("workspace", False))
+        self.assertTrue(all(entry["passed"] == [] and entry["sources"] == {} for entry in pending["crates"].values()))
+
+    def test_workspace_adoption_records_each_pass_and_listing_source(self):
+        doc = ru.selection(self.head, self.base, repository=self.repo.root, scope="workspace")
+        tests = ["core t::a", "core t::b"]
+        listed = {"count": 2, "sha256": ru.digest_lines(tests)}
+
+        def history(forge, authenticator, crate, key):
+            if crate != "core":
+                return {"passed": {f"{crate} t::a"}, "failed": set(), "listings": [], "runs": [41],
+                        "sources": {f"{crate} t::a": 41}, "listed": []}
+            return {"passed": set(tests), "failed": set(), "listings": [listed], "runs": [43, 41],
+                    "sources": {"core t::a": 43, "core t::b": 41}, "listed": [(43, listed)]}
+
+        pending, _ = self.adopt(doc, "true", history)
+        self.assertEqual(pending["adopted"]["core"]["listing_run"], 43)
+        self.assertEqual(pending["adopted"]["core"]["sources"], {"core t::a": 43, "core t::b": 41})
+        self.assertEqual(pending["crates"]["app"]["sources"], {"app t::a": 41})
+        # The receipt's view of the fully adopted crate (app's tests would run).
+        receipt = ru.workspace_receipt(pending | {"crates": {}, "units": ["core"]}, 60)
+        self.assertEqual(receipt["crates"]["core"]["adopted"],
+                         [{"run": 41, "passed": ["core t::b"]}, {"run": 43, "passed": ["core t::a"]}])
+        self.assertEqual(receipt["crates"]["core"]["listing_run"], 43)
+
+    def test_workspace_scope_never_reuses_a_pass_from_an_earlier_key(self):
+        # An earlier commit's pass has another key, which no workspace receipt can prove.
+        found = lambda *a: {"passed": set(), "failed": set(), "listings": [], "runs": [], "sources": {},
+                            "listed": [], "complete": True}
+        for scope, reused in (("workspace", []), ("selected", ["app t::old"])):
+            doc = ru.selection(self.head, self.base, repository=self.repo.root, scope=scope)
+            with mock.patch.object(ru, "previous_passes", return_value=({"app t::old"}, [40])) as earlier:
+                pending, _ = self.adopt(doc, "true", found)
+            self.assertEqual(earlier.called, scope == "selected", scope)
+            self.assertEqual(pending["crates"]["app"]["passed"], reused, scope)
+
+    def test_selected_scope_pending_is_unchanged(self):
+        doc = ru.selection(self.head, self.base, repository=self.repo.root)
+        pending, _ = self.adopt(doc, "true", history=lambda *a: {
+            "passed": set(), "failed": set(), "listings": [], "runs": [], "sources": {}, "listed": [],
+            "complete": False})
+        self.assertEqual(set(pending), {"schema", "head", "base", "crates", "adopted"})
+        self.assertEqual(pending["crates"]["app"], {"key": doc["crates"]["app"]["key"], "passed": [], "only": None})
+
+
+class WorkspaceReceiptTests(unittest.TestCase):
+    """verify-workspace: a workspace receipt proves every unit crate at one head, or is refused."""
+
+    forge = ReceiptAuthenticationTests.forge
+    task = staticmethod(ReceiptAuthenticationTests.task)
+    RUN = 60
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.repo = workspace_repo(self.temporary.name)
+        self.commit = self.repo.commit("base")
+        self.config = ru.Config.load(CONFIG)
+        self.keys = ru.Keys(ru.Tree(self.commit, self.repo.root), self.config)
+        self.key = self.keys.key("app")
+        self.passes = ["app aa::first", "app aa::second"]
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def receipt(self):
+        """A run that executed every unit crate's two tests, built the way the verdict builds it."""
+        tests = {crate: [f"{crate} aa::first", f"{crate} aa::second"] for crate in self.keys.units}
+        pending = {"scope": "workspace", "adopt": False, "units": self.keys.units, "adopted": {},
+                   "crates": {crate: {"key": self.keys.key(crate), "passed": [], "only": None, "sources": {}}
+                              for crate in self.keys.units}}
+        current = listing(**{crate: [(name.split(" ", 1)[1], False) for name in names]
+                             for crate, names in tests.items()})
+        plan = ru.make_plan({"head": self.commit, "base": self.commit}, pending, current, self.config, self.RUN)
+        outcome = {test: "passed" for names in tests.values() for test in names}
+        return ru.workspace_receipt(plan, self.RUN, outcome)
+
+    def run_forge(self, receipt, history=None, shard_log=None, publisher=ru.JOB_VERDICT, upload=True,
+                  commit=None, workflow="rust-units.yml", stated=None, attempts=(1, 1), event=None):
+        """The forge's record of run 60, which published `receipt`; other paths go to `history`."""
+        ran = {test: "PASS" for entry in receipt["crates"].values() for test in entry["passed"]}
+        job_id = "verdict" if publisher == ru.JOB_VERDICT else "gate"
+        event = event or ("workflow_call" if workflow == "ci.yml" else "workflow_dispatch")
+        uploaded = (f"Artifact {ru.ARTIFACT_WORKSPACE.format(run=self.RUN)} has been successfully uploaded!\n"
+                    if upload else "")
+        uploaded = f"2026-11-12T10:00:00.1Z {ru.workspace_statement(stated or receipt)}\n" + uploaded
+        responses = {
+            f"/actions/runs/{self.RUN}": {"id": self.RUN, "commit_sha": commit or self.commit, "workflow_id": workflow},
+            f"/actions/runs/{self.RUN}/jobs": [
+                {"id": 601, "name": publisher, "status": "success", "attempt": attempts[0]},
+                {"id": 602, "name": ru.JOB_SHARD.format(index=1) + " (1)", "status": "success",
+                 "attempt": attempts[1]},
+                {"id": 603, "name": ru.JOB_SHARD.format(index=2) + " (2)", "status": "cancelled"}],
+            "/actions/jobs/601/logs": (self.task(job_id, event) + uploaded).encode(),
+            "/actions/jobs/602/logs": (self.task("shard", event) + (shard_log if shard_log is not None
+                                                             else evidence_log(ran, 0))).encode(),
+        }
+
+        class Forge:
+            budget = 100
+
+            def bytes(self, path, query=None, limit=0):
+                if path in responses:
+                    value = responses[path]
+                    return value if isinstance(value, bytes) else json.dumps(value).encode()
+                return history.bytes(path, query, limit)
+
+            def get(self, path, query=None):
+                return json.loads(self.bytes(path, query))
+
+        return Forge()
+
+    def verify(self, receipt, run=None, **options):
+        options.setdefault("forge", self.run_forge(receipt))
+        return ru.verify_workspace(receipt, self.commit, self.RUN if run is None else run,
+                                   repository=str(self.repo.root), **options)
+
+    def refused(self, receipt, message, **options):
+        with self.assertRaisesRegex(ru.UnitsError, message):
+            self.verify(receipt, **options)
+
+    def test_a_complete_run_is_accepted_even_without_adoption(self):
+        receipt = self.receipt()
+        self.assertEqual(receipt["commit"], self.commit)
+        self.assertEqual(set(receipt["crates"]), set(self.keys.units))
+        self.assertEqual(self.verify(receipt, require_no_adoption=True), dict.fromkeys(self.keys.units, 2))
+        self.refused(receipt, "needs the CI API", forge=None)
+
+    def test_this_runs_own_passes_are_authenticated_against_its_shard_logs(self):
+        receipt = self.receipt()
+        logged = {t: "PASS" for e in receipt["crates"].values() for t in e["passed"] if t != "app aa::first"}
+        self.refused(receipt, "shard logs do not prove 1 of its passes",
+                     forge=self.run_forge(receipt, shard_log=evidence_log(logged, 0)))
+        self.refused(receipt, "does not show this upload", forge=self.run_forge(receipt, upload=False))
+        self.refused(receipt, "does not record run 60", forge=self.run_forge(receipt, commit="f" * 40))
+        self.refused(receipt, "not of the stage's workflows", forge=self.run_forge(receipt, workflow="other.yml"))
+        # A gate-published receipt is of a run that executed nothing: it proves no pass.
+        gate = dict(receipt, publisher=ru.JOB_GATE)
+        self.refused(gate, "adopted nothing has no verdict", forge=self.run_forge(gate, publisher=ru.JOB_GATE))
+        gate["adopt"] = True
+        self.refused(gate, "shard logs do not prove",
+                     forge=self.run_forge(gate, publisher=ru.JOB_GATE, shard_log=evidence_log({}, 4)))
+        # A ci.yml run's own ci.yml is the head's only if the head has one.
+        self.refused(receipt, "ci.yml is absent", forge=self.run_forge(receipt, workflow="ci.yml"))
+
+    def test_a_ci_yml_run_that_called_the_stage_is_accepted(self):
+        self.repo.write(ru.CI_PATH, "name: ci\n")
+        self.commit = self.repo.commit("ci")
+        self.keys = ru.Keys(ru.Tree(self.commit, self.repo.root), self.config)
+        receipt = self.receipt()
+        self.assertEqual(self.verify(receipt, forge=self.run_forge(receipt, workflow="ci.yml")),
+                         dict.fromkeys(self.keys.units, 2))
+        self.refused(receipt, "was not the stage's verdict job",
+                     forge=self.run_forge(receipt, workflow="ci.yml", event="workflow_dispatch"))
+
+    def test_a_receipt_changed_after_its_job_wrote_it_is_refused(self):
+        written, receipt = self.receipt(), self.receipt()
+        # Drop one test and shorten the listing to match: consistent, but not what the run stated.
+        entry = receipt["crates"]["app"]
+        entry["passed"].remove("app aa::first")
+        entry["listing"] = {"count": 1, "sha256": ru.digest_lines(entry["passed"])}
+        self.refused(receipt, "does not state this receipt's digest",
+                     forge=self.run_forge(receipt, stated=written))
+
+    def test_the_publisher_states_the_digest_of_the_file_it_writes(self):
+        path = Path(self.temporary.name) / "workspace" / "receipt.json"
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": ""}), redirect_stdout(output):
+            ru.publish_workspace_receipt(path, self.receipt())
+        written = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIn(ru.workspace_statement(written), output.getvalue().splitlines())
+        self.assertEqual(self.verify(written), dict.fromkeys(self.keys.units, 2))
+
+    def test_a_test_the_shard_logs_report_cannot_be_left_out(self):
+        receipt = self.receipt()
+        logged = {t: "PASS" for e in receipt["crates"].values() for t in e["passed"]}
+        entry = receipt["crates"]["app"]
+        entry["passed"].remove("app aa::first")
+        entry["listing"] = {"count": 1, "sha256": ru.digest_lines(entry["passed"])}
+        self.refused(receipt, "omits 1 tests", forge=self.run_forge(receipt, shard_log=evidence_log(logged, 0)))
+        logged["app aa::first"] = "FAIL"
+        self.refused(receipt, "report 1 tests that did not pass",
+                     forge=self.run_forge(receipt, shard_log=evidence_log(logged, 100)))
+        # Nor can a gate-published receipt say nothing ran when a shard did.
+        for crate in receipt["crates"].values():
+            crate.update(passed=[], listing={"count": 0, "sha256": ru.digest_lines([])})
+        receipt.update(publisher=ru.JOB_GATE, adopt=True)
+        self.refused(receipt, "report 1 tests that did not pass",
+                     forge=self.run_forge(receipt, publisher=ru.JOB_GATE, shard_log=evidence_log(logged, 100)))
+
+    def test_a_rerun_job_is_refused_only_without_adoption(self):
+        receipt = self.receipt()
+        for attempts in ((1, 2), (2, 1), (1, None)):
+            with self.subTest(attempts=attempts):
+                forge = self.run_forge(receipt, attempts=attempts)
+                self.refused(receipt, "ran more than once", forge=forge, require_no_adoption=True)
+                self.refused(receipt, "ran more than once", forge=forge)  # adopt is false
+                adopting = dict(receipt, adopt=True)
+                self.verify(adopting, forge=self.run_forge(adopting, attempts=attempts))
+
+    def test_workspace_scope_never_plans_the_aws_fan_out(self):
+        many = [(f"aa::case_{index:04}", False) for index in range(2 * ru.TESTS_PER_SHARD)]
+        pending = {"crates": {"app": {"key": self.key, "passed": [], "only": None}}, "adopted": {}}
+        head = {"head": self.commit, "base": self.commit}
+        plan = ru.make_plan(head, pending, listing(app=many), self.config, self.RUN, fanout=True)
+        self.assertEqual(plan["executor"], "fanout")
+        pending.update(scope="workspace", adopt=False, units=["app"])
+        plan = ru.make_plan(head, pending, listing(app=many), self.config, self.RUN, fanout=True)
+        self.assertEqual(plan["executor"], "shards")
+        self.assertGreater(plan["shards"], 1)
+
+    def test_a_missing_crate_is_refused(self):
+        receipt = self.receipt()
+        del receipt["crates"]["leaf"]
+        self.refused(receipt, "missing \\['leaf'\\]")
+
+    def test_a_wrong_key_is_refused(self):
+        receipt = self.receipt()
+        receipt["crates"]["core"]["key"] = "0" * 64
+        self.refused(receipt, "core: the key differs")
+
+    def test_another_runs_receipt_or_commit_is_refused(self):
+        self.refused(self.receipt(), "not run 61's", run=61)
+        receipt = self.receipt()
+        receipt["commit"] = "f" * 40
+        self.refused(receipt, "the receipt is for")
+
+    def test_an_unresolved_failure_is_refused(self):
+        receipt = self.receipt()
+        receipt["crates"]["app"]["failed"] = [receipt["crates"]["app"]["passed"].pop()]
+        self.refused(receipt, "app: 1 tests failed")
+
+    def test_a_listing_mismatch_is_refused(self):
+        for change in ({"count": 3}, {"sha256": "0" * 64}):
+            with self.subTest(change=change):
+                receipt = self.receipt()
+                receipt["crates"]["core"]["listing"].update(change)
+                self.refused(receipt, "core: the passes")
+        receipt = self.receipt()
+        receipt["crates"]["core"]["passed"].pop()
+        self.refused(receipt, "core: the passes")
+
+    def adopted_app(self, receipt):
+        """app's two passes adopted from run 41's authenticated receipt instead of run here."""
+        receipt["adopt"] = True
+        receipt["crates"]["app"]["passed"] = []
+        receipt["crates"]["app"]["adopted"] = [{"run": 41, "passed": list(self.passes)}]
+        receipt["crates"]["app"]["listing"] = {"count": 2, "sha256": ru.digest_lines(self.passes)}
+        return receipt
+
+    def test_an_adopted_pass_is_refused_when_no_adoption_is_required(self):
+        self.refused(self.adopted_app(self.receipt()), "app: 2 passes or its listing were adopted",
+                     require_no_adoption=True)
+        # A run that did not adopt cannot carry adopted passes, whatever the caller asks.
+        receipt = self.adopted_app(self.receipt())
+        receipt["adopt"] = False
+        self.refused(receipt, "app: 2 passes or its listing were adopted")
+        del receipt["adopt"]
+        self.refused(receipt, "whether its run adopted")
+
+    def test_adopted_passes_are_reauthenticated(self):
+        receipt = self.adopted_app(self.receipt())
+        self.assertEqual(self.verify(receipt, forge=self.run_forge(receipt, self.forge()))["app"], 0)
+        forged = evidence_log({self.passes[0]: "PASS"}, 0)
+        self.refused(receipt, "run 41 does not prove 1 adopted passes",
+                     forge=self.run_forge(receipt, self.forge(shard_log=forged)))
+        receipt["crates"]["app"]["adopted"][0]["run"] = 42
+        self.refused(receipt, "no receipt of run", forge=self.run_forge(receipt, self.forge()))
+
+    def test_an_unusable_copy_of_an_adopted_receipt_does_not_hide_the_good_one(self):
+        receipt = self.adopted_app(self.receipt())
+        for copy in ({"id": 9999, "expired": True}, {"id": 9998}):
+            with self.subTest(copy=copy):
+                self.check_unusable_copy(receipt, copy)
+
+    def check_unusable_copy(self, receipt, copy):
+        forge = self.run_forge(receipt, self.forge())
+        get, read = forge.get, forge.bytes
+
+        def corrupt(path, query=None, limit=0):
+            return b"not a zip" if "/9998" in path else read(path, query, limit)
+        forge.bytes = corrupt
+
+        def with_expired_copy(path, query=None):
+            found = get(path, query)
+            if path == "/actions/artifacts":
+                listed = found["artifacts"] if isinstance(found, dict) else found
+                return [dict(listed[0], **copy), *listed]
+            return found
+        forge.get = with_expired_copy
+        self.assertEqual(self.verify(receipt, forge=forge)["app"], 0)
+
+    def test_an_adopted_listing_must_be_the_source_receipts(self):
+        receipt = self.adopted_app(self.receipt())
+        receipt["crates"]["app"]["listing_run"] = 41
+        # The fixture receipt's listing is not these two passes.
+        self.refused(receipt, "run 41's receipt does not hold the listing",
+                     forge=self.run_forge(receipt, self.forge()))
+        self.refused(receipt, "listing were adopted", require_no_adoption=True)
+
+    def test_a_run_that_executed_nothing_writes_its_receipt_from_the_pending_selection(self):
+        listed = {"count": 2, "sha256": ru.digest_lines(self.passes)}
+        pending = {"head": self.commit, "scope": "workspace", "adopt": True, "units": ["app"], "crates": {},
+                   "adopted": {"app": {"key": self.key, "runs": [41], "passed": 2, "listing": listed,
+                                       "listing_run": 41, "sources": dict.fromkeys(self.passes, 41)}}}
+        receipt = ru.workspace_receipt(pending, self.RUN, publisher=ru.JOB_GATE)
+        self.assertEqual(receipt["publisher"], ru.JOB_GATE)
+        self.assertEqual(receipt["crates"]["app"]["adopted"], [{"run": 41, "passed": self.passes}])
+        self.assertEqual(receipt["crates"]["app"]["passed"], [])
+        with self.assertRaisesRegex(ru.UnitsError, "no plan was made"):
+            ru.workspace_receipt(pending | {"crates": {"app": {}}}, self.RUN)
+        with self.assertRaisesRegex(ru.UnitsError, "workspace-scope"):
+            ru.workspace_receipt({k: v for k, v in pending.items() if k != "scope"}, self.RUN)
 
 
 def evidence_log(outcomes, returncode):
@@ -1090,7 +1489,7 @@ class CompileWorkflowContractTests(unittest.TestCase):
         build = self.compile.split("      - name: Build the named crates' tests into one nextest archive", 1)[1]
         build = build.split("      - name:", 1)[0]
         self.assertIn('packages+=(--package "$crate")', build)
-        self.assertIn('RUST_MIN_STACK=16777216 cargo nextest archive --locked "${packages[@]}"', build)
+        self.assertIn('RUST_MIN_STACK=33554432 cargo nextest archive --locked "${packages[@]}"', build)
         self.assertIn("-E \"$filter\"", build)
 
     def test_workspace_checks_build_the_archive_the_lane_builds(self):
@@ -1532,6 +1931,36 @@ class VerdictTests(unittest.TestCase):
         self.assertIn("complete=false", log)
         self.assertIn("1 of the passed tests ran in shards that left no receipt", log)
 
+    def test_a_workspace_scope_verdict_proves_only_what_its_shards_reported(self):
+        self.plan = {**self.plan, "scope": "workspace", "adopt": True, "units": ["app"], "adopted_crates": {}}
+        written, original = [], ru.workspace_receipt
+
+        def record(*arguments):
+            written.append(original(*arguments))
+            return written[-1]
+
+        forge = self.shard_forge({2: self.checkpoints("app t::b")})
+        with mock.patch.object(ru, "workspace_receipt", side_effect=record):
+            receipt, log = self.verdict([self.receipt(1, ["app t::a"])], forge)
+        # The killed shard's checkpoint is published for later runs, not counted here.
+        self.assertEqual(receipt["passed"], ["app t::a", "app t::b"])
+        self.assertEqual(written[0]["crates"]["app"]["passed"], ["app t::a"])
+        self.assertEqual(written[0]["run"], self.plan["run"])
+        self.assertIn("workspace_receipt=rust-units-workspace-%d" % self.plan["run"], log)
+        # A run with a failed test writes none: its failures take the upload step.
+        written.clear()
+        with mock.patch.object(ru, "workspace_receipt", side_effect=record):
+            _receipt, log = self.verdict([self.receipt(1, ["app t::a"]), self.receipt(2, [], ["app t::b"])])
+        self.assertEqual(written, [])
+        self.assertIn("failures=true", log)
+        self.assertNotIn("workspace_receipt=", log)
+        # A selected-scope plan writes none.
+        self.plan = {k: v for k, v in self.plan.items() if k not in ("scope", "adopt", "units", "adopted_crates")}
+        with mock.patch.object(ru, "workspace_receipt", side_effect=record):
+            _receipt, log = self.verdict([self.receipt(1, ["app t::a"])])
+        self.assertEqual(written, [])
+        self.assertNotIn("workspace_receipt=", log)
+
     def test_the_verdict_names_only_the_shards_whose_logs_hold_evidence(self):
         # Shard 2 was never picked up: naming it would void shard 1's passes at adoption.
         receipt, log = self.verdict([self.receipt(1, ["app t::a"])], self.shard_forge({}))
@@ -1729,6 +2158,247 @@ class VerdictTests(unittest.TestCase):
             self.assertEqual(result["new"], {"plurxd-base": ["plurxd-base e::f"]})
             self.assertIn("- NEW failure (`plurxd-base`, new at head: its test binary is absent at the merge-base):"
                           " `plurxd-base e::f`", summary.call_args.args[0])
+
+    def classify_beside_the_head(self, failing, base_log, head_log):
+        """`classify` over `failing`, as the merge-base job calls it: (exit, classification, summary lines)."""
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {"app": failing}}))
+            base, head = Path(directory, "base.log"), Path(directory, "head.log")
+            base.write_text(base_log)
+            if head_log is not None:
+                head.write_text(head_log)
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                with mock.patch.object(ru, "summarize") as summary:
+                    status = ru.main(["classify", "--failures", str(failures), "--log", str(base),
+                                      "--head-log", str(head)])
+                result = json.loads(Path("target/rust-units/classification.json").read_text())
+            finally:
+                os.chdir(previous)
+            return status, result, summary.call_args.args[0]
+
+    def test_a_failure_both_commits_pass_on_one_machine_is_environment_sensitive_and_stays_red(self):
+        # Lane run 17411 (#2691): a Source control test answered 503 after 106 s
+        # on a 2-CPU shard and passed in 42 s at the merge-base on 4 CPUs.
+        status, result, lines = self.classify_beside_the_head(
+            ["app t::starved"], "        PASS [  42.112s] app t::starved\n",
+            "        PASS [  43.000s] (1/1) app t::starved\n")
+        self.assertEqual(status, 1)
+        self.assertEqual(result, {"pre_existing": {}, "environment_sensitive": {"app": ["app t::starved"]}, "new": {}})
+        text = "\n".join(lines)
+        self.assertIn("- ENVIRONMENT-SENSITIVE failure (`app`, failed on its shard, passes on this machine at both the "
+                      "head and the merge-base; 43.000 s at the head): `app t::starved`", text)
+        self.assertIn("not a pass", text)
+        self.assertIn("the change may have made the test slower or racier", text)
+        # ci-fleet reads this phrase as "the change broke it".
+        self.assertNotIn("NEW failure (", text)
+
+    def test_only_a_pass_at_both_commits_is_not_called_new(self):
+        ran = "        {} [   0.010s] app t::x\n"
+        for base, head, kind, note in (
+                ("PASS", "FAIL", "new", "passes at the merge-base; the head fails again on this machine"),
+                ("PASS", "TIMEOUT", "new", "passes at the merge-base; the head fails again on this machine"),
+                ("PASS", "", "new", "passes at the merge-base; the head was not rerun on this machine"),
+                ("PASS", None, "new", "passes at the merge-base; the head was not rerun on this machine"),
+                # A test the merge-base does not have is this change's own.
+                ("", "PASS", "new", "or it did not build); the head passes on this machine"),
+                ("FAIL", "FAIL", "pre_existing", "pre-existing on main"),
+                ("FAIL", "PASS", "pre_existing", "pre-existing on main")):
+            with self.subTest(base=base, head=head):
+                status, result, lines = self.classify_beside_the_head(
+                    ["app t::x"], ran.format(base) if base else "",
+                    head if head is None else ran.format(head) if head else "")
+                self.assertEqual({k: v for k, v in result.items() if v}, {kind: {"app": ["app t::x"]}})
+                self.assertEqual(status, 1 if kind == "new" else 0)
+                self.assertIn(note, "\n".join(lines))
+
+    def test_a_new_failure_is_not_hidden_by_an_environment_sensitive_one(self):
+        status, result, lines = self.classify_beside_the_head(
+            ["app t::broken", "app t::starved"],
+            "        PASS [   0.010s] app t::broken\n        PASS [   0.010s] app t::starved\n",
+            "        FAIL [   0.010s] app t::broken\n        PASS [   0.010s] app t::starved\n")
+        self.assertEqual(status, 1)
+        self.assertEqual(result["new"], {"app": ["app t::broken"]})
+        self.assertEqual(result["environment_sensitive"], {"app": ["app t::starved"]})
+        self.assertEqual(sum("NEW failure (" in line for line in lines), 1)
+
+    def recheck(self, failing, log):
+        """`recheck` over `failing`: (exit, step outputs, summary text)."""
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {"app": failing}}))
+            head = Path(directory, "head.log")
+            if log is not None:
+                head.write_text(log)
+            with mock.patch.object(ru, "summarize") as summary, mock.patch.object(ru, "emit") as emit:
+                status = ru.main(["recheck", "--failures", str(failures), "--log", str(head)])
+            return status, dict(call.args for call in emit.call_args_list), "\n".join(summary.call_args.args[0])
+
+    def test_only_a_second_run_that_passes_every_failure_skips_the_merge_base(self):
+        passed, failed = ("        {} [   0.010s] (1/2) app t::{}\n".format(status, "{}") for status in ("PASS", "FAIL"))
+        for log, reproduced in ((passed.format("a") + passed.format("b"), "false"),
+                                (passed.format("a") + failed.format("b"), "true"),
+                                (passed.format("a"), "true"),  # the rerun was stopped before t::b
+                                ("", "true"), (None, "true")):
+            with self.subTest(log=log):
+                status, outputs, text = self.recheck(["app t::a", "app t::b"], log)
+                # Never a pass, and never the phrase ci-fleet reads as "the change broke it".
+                self.assertEqual((status, outputs), (1, {"reproduced": reproduced}))
+                self.assertNotIn("NEW failure (", text)
+                self.assertEqual("the merge-base was not built" in text, reproduced == "false")
+        status, _outputs, text = self.recheck(["app t::a", "app t::b"], passed.format("a") + failed.format("b"))
+        self.assertIn("- ENVIRONMENT-SENSITIVE failure (`app`, failed on its shard, passes when run again at the head; "
+                      "0.010 s): `app t::a`", text)
+        self.assertIn("- `app`, fails again at the head; the merge-base check classifies it: `app t::b`", text)
+
+    def test_the_merge_base_check_waits_for_the_second_run_and_only_its_answer_skips_it(self):
+        workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
+        recheck, rest = workflow.split("\n  rust_units_recheck:\n", 1)[1].split("\n  rust_units_baseline:\n", 1)
+        baseline, gate = rest.split("\n  gate:\n", 1)
+        # CI Fleet's shards policies admit only the shard job by name; there it would wait for ever.
+        self.assertIn("    runs-on: [ci-fleet-plurx-light-v1]\n", recheck)
+        self.assertIn("      reproduced: ${{ steps.recheck.outputs.reproduced }}\n", recheck)
+        self.assertIn("needs.verdict.outputs.failures == 'true'", recheck.split("    steps:\n", 1)[0])
+        header = baseline.split("    runs-on:", 1)[0]
+        self.assertIn("needs: [verdict, rust_units_recheck]", header)
+        # A missing answer (the job failed early or never ran) still builds the merge-base.
+        self.assertIn("always() && needs.verdict.outputs.failures == 'true' && "
+                      "needs.rust_units_recheck.outputs.reproduced != 'false'", header)
+        rerun, say = (recheck.split(f"- name: {name}\n", 1)[1].split("\n      - name:", 1)[0] for name in
+                      ("Run the failing tests again at the head", "Say which failures a second run reproduces"))
+        self.assertIn("continue-on-error: true", rerun)
+        self.assertNotIn("continue-on-error", say)
+        # The gate names the second run in its log and decides nothing by it.
+        self.assertEqual([line.strip() for line in gate.splitlines() if "RECHECK" in line],
+                         ["RECHECK: ${{ needs.rust_units_recheck.result }}",
+                          next(line.strip() for line in gate.splitlines() if "echo \"select=" in line)])
+
+    def test_the_merge_base_builds_only_packages_that_can_hold_the_failures(self):
+        members = ("plurx-core", "plurxd", "plurxd-http", "plurx-cluster-check")
+        crates = {name: ru.Crate(name, "crates/" + name) for name in members}
+        for tests, expected in (
+                (["plurx-core a::b", "plurx-core::it c"], ["plurx-core"]),
+                # The merge-base may still hold an HTTP test in the daemon.
+                (["plurxd-http a::b"], ["plurxd", "plurxd-http"]),
+                (["plurxd a::b"], ["plurxd"]),
+                # A crate new at head is no member there: cargo would refuse it.
+                (["plurxd-new a::b", "plurx-core a::b"], ["plurx-core"]),
+                (["plurxd-new a::b"], []),
+                (["plurx-cluster-check a::b"], [])):
+            with self.subTest(tests=tests):
+                self.assertEqual(ru.baseline_packages(tests, crates, ("plurx-cluster-check",)), expected)
+
+    def test_the_merge_base_arguments_come_from_the_tree_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            for failing, packages in ({"plurxd-media-core": ["plurxd-media-core a::b"]}, ["plurxd-media-core"]), \
+                                     ({"gone": ["gone a::b"]}, []):
+                failures.write_text(json.dumps({"failures": failing}))
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                    self.assertEqual(ru.main(["baseline-packages", "--failures", str(failures),
+                                              "--tree", str(ROOT)]), 0)
+                lines = out.getvalue().splitlines()
+                pairs = list(zip(lines[::2], lines[1::2]))
+                self.assertEqual([value for option, value in pairs if option == "--package"], packages)
+                self.assertEqual({option for option, _value in pairs}, {"--package", "--features"} if packages else set())
+                if packages:
+                    self.assertIn(("--features", "plurxd-media-core/cluster"), pairs)
+
+    def head_rerun(self, script, *, tamper=False, seconds=60):
+        """`head-rerun` with `script` as cargo-nextest: (exit, log, stdout, arguments, stderr)."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "bin").mkdir()
+            tool = root / "bin" / "cargo-nextest"
+            tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGUMENTS"\nprintf "%s" "$TMPDIR" > "$ARGUMENTS.tmp"\n'
+                            # nextest extracts only into a directory that exists.
+                            'while [ "$1" != --extract-to ]; do shift; done\n[ -d "$2" ] || exit 96\n'
+                            + script)
+            tool.chmod(0o755)
+            archive = root / "archive.tar.zst"
+            archive.write_bytes(b"what the shards ran")
+            (root / "plan.json").write_text(json.dumps({"archive": ru.archive_identity(archive)}))
+            if tamper:
+                archive.write_bytes(b"what the shards RAN")
+            (root / "failures.json").write_text(json.dumps({"failures": {"app": ["app t::b", "app t::a"]}}))
+            arguments, previous = root / "arguments", os.getcwd()
+            environment = {"PATH": f"{root / 'bin'}:{os.environ['PATH']}", "ARGUMENTS": str(arguments)}
+            os.chdir(root)
+            try:
+                with mock.patch.dict(os.environ, environment), \
+                        mock.patch.object(ru, "HEAD_RERUN_SECONDS", seconds), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    status = ru.main(["head-rerun", "--failures", "failures.json", "--plan", "plan.json",
+                                      "--archive", str(archive), "--log", "head.log"])
+            finally:
+                os.chdir(previous)
+                tempfile.tempdir = None
+            log = (root / "head.log").read_text() if (root / "head.log").exists() else None
+            ran = arguments.read_text().splitlines() if arguments.exists() else None
+            if ran is not None:
+                scratch = Path((root / "arguments.tmp").read_text())
+                self.assertTrue(scratch.is_relative_to(root / "target/rust-units"))
+                self.assertFalse(scratch.parent.exists())
+            return status, log, out.getvalue(), ran, err.getvalue()
+
+    def test_the_head_rerun_runs_exactly_the_failures_from_the_shards_archive(self):
+        passes = "echo '        PASS [   0.010s] (1/2) app t::a'\n"
+        for code, expected in ((0, 0), (100, 0), (94, 1)):
+            with self.subTest(code=code):
+                status, log, out, ran, _err = self.head_rerun(passes + f"exit {code}\n")
+                self.assertEqual(status, expected)
+                self.assertEqual(ru.baseline_outcomes(log), {"app t::a": "PASS"})
+                self.assertIn(f"head rerun nextest exited {code}", out)
+                self.assertIn("--archive-file", ran)
+                self.assertEqual([ran[i + 1] for i, a in enumerate(ran) if a == "-E"],
+                                 ["binary_id(=app) & (test(=t::a) | test(=t::b))"])
+                # The merge-base run's threads and ignored rule, and no retry.
+                self.assertEqual(ran[ran.index("--test-threads") + 1], "2")
+                self.assertEqual(ran[ran.index("--run-ignored") + 1], "all")
+                self.assertEqual(ran[ran.index("--retries") + 1], "0")
+
+    def test_the_head_rerun_refuses_an_archive_the_plan_does_not_state(self):
+        status, log, _out, ran, err = self.head_rerun("exit 0\n", tamper=True)
+        self.assertEqual((status, log, ran), (1, None, None))
+        self.assertIn("SHA-256", err)
+
+    def test_a_stopped_head_rerun_keeps_only_the_outcomes_it_reached(self):
+        status, log, out, _ran, _err = self.head_rerun(
+            # nextest stops its tests on SIGTERM; a SIGKILL would orphan them.
+            "echo '        PASS [   0.010s] (1/2) app t::a'\ntrap 'echo stopped its tests; exit 1' TERM\n"
+            "while :; do sleep 0.1; done\n", seconds=1)
+        self.assertEqual(status, 1)
+        self.assertIn("stopped its tests", log)
+        self.assertIn("head rerun stopped after 1s", out)
+        self.assertEqual(ru.baseline_outcomes(log), {"app t::a": "PASS"})
+
+    def test_the_merge_base_job_compares_both_commits_and_cannot_clear_the_gate(self):
+        workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
+        baseline, gate = workflow.split("\n  rust_units_baseline:\n", 1)[1].split("\n  gate:\n", 1)
+        order = [baseline.index(marker) for marker in (
+            "- name: Keep the head's tools outside the tree", "- name: Install the pinned cargo-nextest",
+            "- name: Fetch the archive the shards ran", "- name: Run the failing tests again at the head",
+            "- name: Check out the merge-base", "- name: Run the failing tests at the merge-base and classify them")]
+        self.assertEqual(order, sorted(order))
+        # The tree is the head's until the rerun is over.
+        self.assertGreater(baseline.index("git checkout --quiet --force --detach"), order[3])
+        fetch, rerun = baseline[order[2]:order[3]], baseline[order[3]:order[4]]
+        self.assertIn("continue-on-error: true", fetch)
+        self.assertIn("continue-on-error: true", rerun)
+        self.assertIn("if: steps.head-archive.outcome == 'success'", rerun)
+        self.assertIn('--log "$RUST_UNITS_TOOLS/head-nextest.log"', rerun)
+        self.assertIn('--head-log "$RUST_UNITS_TOOLS/head-nextest.log"', baseline[order[5]:])
+        self.assertIn("--test-threads 2 ", baseline[order[5]:])
+        # Neither the check's own steps nor the gate let a classification stand in for a pass.
+        self.assertNotIn("continue-on-error", baseline[order[5]:].split("\n      - name:", 1)[0])
+        self.assertIn('[ "$FAILURES" = false ] || {', gate)
+        self.assertNotIn("environment", gate.lower())
+        # The verdict keeps the archive whenever a test failed.
+        drop = workflow.split("- name: Drop this run's archive\n", 1)[1].split("run:", 1)[0]
+        self.assertIn("steps.verdict.outputs.failures != 'true'", drop)
 
     def test_classification_refuses_a_test_logged_under_both_binary_ids(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2049,6 +2719,41 @@ class RepositoryContractTests(unittest.TestCase):
             self.assertIn(f'name: "{name}"', self.workflow)
         self.assertIn('name: "' + ru.JOB_SHARD.format(index="${{ matrix.shard }}") + '"', self.workflow)
 
+    def test_scope_and_adopt_inputs_default_to_the_selected_adopting_stage(self):
+        triggers = self.workflow.split("\non:\n", 1)[1].split("\nenv:\n", 1)[0]
+        for trigger in ("workflow_call", "workflow_dispatch"):
+            inputs = triggers.split(f"  {trigger}:\n", 1)[1].split("\n  workflow_", 1)[0]
+            with self.subTest(trigger=trigger):
+                self.assertIn("      scope:\n", inputs)
+                self.assertIn("        default: selected\n", inputs)
+                self.assertIn("      adopt:\n", inputs)
+                self.assertIn("        default: true\n        type: boolean", inputs)
+        self.assertIn('select --base "$BASE" --scope "${SCOPE:-selected}"', self.workflow)
+        self.assertIn('adopt --adopt "${ADOPT:-true}"', self.workflow)
+        # The main lane passes neither, so it keeps the defaults.
+        lane = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
+        call = lane.split("uses: ./.forgejo/workflows/rust-units.yml\n", 1)[1].split("secrets:", 1)[0]
+        self.assertNotIn("scope:", call)
+        self.assertNotIn("adopt:", call)
+
+    def test_a_workspace_scope_run_publishes_its_workspace_receipt_once(self):
+        verdict = self.workflow.split("\n  verdict:\n", 1)[1].split("\n  rust_units_recheck:\n", 1)[0]
+        gate = self.workflow.split("\n  gate:\n", 1)[1]
+        # One step carries the receipt or the failures: the runner has no room for a 24th upload step.
+        self.assertIn("name: ${{ steps.verdict.outputs.workspace_receipt || "
+                      "format('rust-units-failures-{0}', github.run_id) }}", verdict)
+        self.assertIn("outputs.workspace_receipt != '' && 'workspace/receipt.json' || 'failures.json' }}", verdict)
+        self.assertIn("name: rust-units-failures-${{ github.run_id }}", self.workflow.split("\n  rust_units_baseline:\n", 1)[1])
+        self.assertIn("name: ${{ steps.workspace.outputs.workspace_receipt }}", gate)
+        self.assertIn("python3 -m validation.rust_units workspace-receipt", gate)
+        # The gate writes it only when no verdict ran, so a run publishes one.
+        self.assertEqual(gate.count("if: inputs.scope == 'workspace' && needs.verdict.result == 'skipped'"), 4)
+        self.assertEqual(ru.ARTIFACT_WORKSPACE.format(run=7), "rust-units-workspace-7")
+        guide = (ROOT / "docs/ci/RUST-UNIT-FANOUT.md").read_text()
+        self.assertIn("## 4b. Workspace scope and the workspace receipt", guide)
+        self.assertIn("(RUST-UNIT-WORKSPACE-RECEIPT.md)", guide)
+        self.assertIn("verify-workspace", (ROOT / "docs/ci/RUST-UNIT-WORKSPACE-RECEIPT.md").read_text())
+
     def test_the_main_lane_invokes_units_and_requires_their_result(self):
         lane = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
         self.assertIn("uses: ./.forgejo/workflows/rust-units.yml", lane)
@@ -2065,8 +2770,8 @@ class RepositoryContractTests(unittest.TestCase):
         archive = self.workflow.split("      - name: Build the due crates' tests into one nextest archive\n", 1)[1]
         archive = archive.split("      - name:", 1)[0]
         self.assertIn('  RUST_MIN_STACK: "8388608"', self.workflow)
-        self.assertIn("RUST_MIN_STACK=16777216 cargo nextest archive", archive)
-        self.assertEqual(self.workflow.count("RUST_MIN_STACK=16777216"), 1)
+        self.assertIn("RUST_MIN_STACK=33554432 cargo nextest archive", archive)
+        self.assertEqual(self.workflow.count("RUST_MIN_STACK=33554432"), 1)
 
     def test_unit_selection_is_independent_of_the_compile_surface_scope(self):
         lane = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
@@ -2287,7 +2992,7 @@ class TestDiskTests(unittest.TestCase):
 
     def test_the_verdict_job_can_read_shard_logs(self):
         workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
-        verdict = workflow.split("\n  verdict:\n", 1)[1].split("\n  rust_units_baseline:\n", 1)[0]
+        verdict = workflow.split("\n  verdict:\n", 1)[1].split("\n  rust_units_recheck:\n", 1)[0]
         step = verdict.split("        id: verdict\n", 1)[1].split("      - name:", 1)[0]
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", step)
 
@@ -2304,6 +3009,72 @@ class TestDiskTests(unittest.TestCase):
         self.assertLess(alias, step.index("export TMPDIR"))
         self.assertLess(step.index("export TMPDIR"), step.index("cargo nextest run"))
         self.assertIn('rm -rf -- "$(dirname -- "$TMPDIR")"', step)
+
+    @staticmethod
+    def merge_base_step():
+        workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
+        baseline = workflow.split("\n  rust_units_baseline:\n", 1)[1].split("\n  gate:\n", 1)[0]
+        step = baseline.split("Run the failing tests at the merge-base and classify them", 1)[1]
+        return step.split("      - name:", 1)[0]
+
+    def test_the_merge_base_listing_selects_the_features_its_run_does(self):
+        # Ported from #2691 (effort E-0EB3856BCA). A listing built without the
+        # run's features does not compile plurxd-media-core's tests, so the
+        # step could not classify a failure (lane run 17120).
+        step = self.merge_base_step()
+        self.assertEqual(step.count('whole=(--workspace --exclude plurx-cluster-check "${features[@]}")'), 1)
+        self.assertEqual(step.count('cargo nextest list --locked "${build[@]}" '), 1)
+        self.assertEqual(step.count('cargo nextest run --locked "${build[@]}" '), 1)
+        self.assertEqual(step.count("--features plurxd/cluster"), 1)
+        self.assertLess(step.index("features=()"), step.index("cargo nextest list"))
+        self.assertEqual(ru.LANE_FEATURES, ("plurxd/cluster",))
+
+    def test_the_merge_base_features_follow_the_merge_base_tree(self):
+        # Read from the merge-base's own plurxd manifest: one with no cluster
+        # feature (before the split) gets no --features argument at all.
+        step = self.merge_base_step()
+        start = step.index("          features=()\n")
+        end = step.index("          fi\n", start) + len("          fi\n")
+        snippet = textwrap.dedent(step[start:end])
+        for manifest, expected in (("[features]\ncluster = [\"plurx-core/hiqlite-store\"]\n",
+                                    ["--features", "plurxd/cluster"]),
+                                   ("[features]\ndefault = []\n", [])):
+            with tempfile.TemporaryDirectory() as tree:
+                (Path(tree) / "crates/plurxd").mkdir(parents=True)
+                (Path(tree) / "crates/plurxd/Cargo.toml").write_text(manifest)
+                out = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c",
+                                      snippet + 'printf "%s\\n" "${#features[@]}" "${features[@]}"'],
+                                     cwd=tree, stdout=subprocess.PIPE, text=True, check=True).stdout
+                count, *args = out.splitlines()
+                self.assertEqual((int(count), args), (len(expected), expected), manifest)
+
+    def test_the_merge_base_falls_back_to_the_whole_workspace(self):
+        # The step's own shell up to the listing, with `cargo` and the helper replaced.
+        step = self.merge_base_step()
+        start = step.index("          features=()\n")
+        snippet = textwrap.dedent(step[start:step.index("          base=()\n", start)])
+        whole = "--workspace --exclude plurx-cluster-check"
+        for helper, narrow_fails, expected in (("echo --package; echo app", False, ["--package app"]),
+                                               ("echo --package; echo app", True, ["--package app", whole]),
+                                               ("exit 1", False, [whole]), ("true", False, [whole])):
+            with self.subTest(helper=helper, narrow_fails=narrow_fails), tempfile.TemporaryDirectory() as tree:
+                (Path(tree) / "crates/plurxd").mkdir(parents=True)
+                (Path(tree) / "crates/plurxd/Cargo.toml").write_text("[features]\n")
+                (Path(tree) / "bin").mkdir()
+                for name, body in (("python3", f'case "$*" in *baseline-packages*) {helper} ;; esac'),
+                                   ("cargo", 'echo "$*" >> calls; case "$*" in *--package*) '
+                                             f'exit {int(narrow_fails)} ;; esac')):
+                    (Path(tree) / "bin" / name).write_text("#!/bin/sh\n" + body + "\n")
+                    (Path(tree) / "bin" / name).chmod(0o755)
+                result = subprocess.run(
+                    ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", snippet + 'echo "listed=$listed"'],
+                    cwd=tree, stdout=subprocess.PIPE, text=True, check=True,
+                    env={"PATH": f"{tree}/bin:{os.environ['PATH']}", "RUST_UNITS_TOOLS": tree,
+                         "GITHUB_WORKSPACE": tree, "listing": f"{tree}/listing"})
+                calls = [line.removeprefix("nextest list --locked ").split(" --config-file", 1)[0]
+                         for line in (Path(tree) / "calls").read_text().splitlines()]
+                self.assertEqual(calls, expected)
+                self.assertIn("listed=0", result.stdout)
 
     def test_test_scratch_is_named_through_a_symlink_on_the_same_disk(self):
         # Darwin reaches its temporary directory through /var -> /private/var

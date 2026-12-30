@@ -69,7 +69,8 @@ make apple-test android-test  # client suites on a host that has the toolchains
 
 `make check` is the mandatory baseline inside every standard validation run.
 `make hooks` wires `make precommit-check` into pre-commit. It runs catalog and
-Rust lint plus embedded JavaScript syntax, but no tests; run
+Rust lint plus embedded JavaScript syntax, but no tests (Cargo is skipped when
+the staged change touches no Rust input); run
 `make validate-staged` explicitly for affected behavior evidence. Bypass one
 hook run with `git commit --no-verify`. The pre-push hook runs `scripts/paperwork`
 (see [PAPERWORK.md](ci/PAPERWORK.md)); the fast lane runs the same script first. [VALIDATION.md](VALIDATION.md) explains

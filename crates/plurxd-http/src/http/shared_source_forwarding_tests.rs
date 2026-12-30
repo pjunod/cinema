@@ -57,12 +57,117 @@ impl Drop for FixtureServer {
         self.task.abort();
     }
 }
+/// What each accepted connection of the owner has carried from a peer.
+#[derive(Clone, Default)]
+struct OwnerConnections(Arc<std::sync::Mutex<Vec<OwnerConnection>>>);
+struct OwnerConnection {
+    key: std::sync::Weak<dyn Send + Sync>,
+    calls: std::collections::BTreeSet<PeerCall>,
+}
+/// `assignment`: the playback assignment this call registers its connection
+/// with, if any.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PeerCall {
+    path: String,
+    assignment: Option<String>,
+}
+impl PeerCall {
+    fn read(path: &str, body: &[u8]) -> Self {
+        let relayed = [
+            super::forwarding::CONTROL_PATH,
+            super::forwarding::FORWARD_PATH,
+        ];
+        let assignment = relayed.contains(&path).then(|| {
+            let wire: Value = serde_json::from_slice(body).expect("forwarded envelope");
+            // Absent for an End and a cleanup Status, which register nothing.
+            wire["ingress"]["registration_sequence"].as_u64()?;
+            let incarnation = wire["authority"]["incarnation_id"].as_str();
+            Some(incarnation.expect("forwarded assignment").to_owned())
+        });
+        Self {
+            path: path.to_owned(),
+            assignment: assignment.flatten(),
+        }
+    }
+}
+impl OwnerConnections {
+    fn observe(&self, router: axum::Router) -> axum::Router {
+        let served = self.clone();
+        router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let served = served.clone();
+                async move {
+                    if !request.uri().path().starts_with("/internal/") {
+                        return next.run(request).await;
+                    }
+                    let (parts, body) = request.into_parts();
+                    let body = axum::body::to_bytes(body, 2 * 1024 * 1024)
+                        .await
+                        .expect("bounded peer request");
+                    let key = parts
+                        .extensions
+                        .get::<crate::SharingConnectionCancellation>()
+                        .expect("accepted connection")
+                        .ownership_key();
+                    served.record(key, PeerCall::read(parts.uri.path(), &body));
+                    next.run(axum::extract::Request::from_parts(parts, body.into()))
+                        .await
+                }
+            },
+        ))
+    }
+    fn record(&self, key: std::sync::Weak<dyn Send + Sync>, call: PeerCall) {
+        let mut connections = self.0.lock().expect("owner connections");
+        // A held Weak keeps its allocation, so a key is never reused.
+        if let Some(connection) = connections
+            .iter_mut()
+            .find(|connection| std::sync::Weak::ptr_eq(&connection.key, &key))
+        {
+            connection.calls.insert(call);
+        } else {
+            connections.push(OwnerConnection {
+                key,
+                calls: [call].into(),
+            });
+        }
+    }
+    /// The owner closes every connection registered with an assignment when
+    /// that assignment retires, and any other request sharing the connection
+    /// can be lost to that close. Returns the calls that registered one.
+    fn assert_registered_ones_are_separate(&self) -> std::collections::BTreeSet<PeerCall> {
+        let connections = self.0.lock().expect("owner connections");
+        let mut registering = std::collections::BTreeSet::new();
+        for connection in connections.iter() {
+            let assignments: std::collections::BTreeSet<_> = connection
+                .calls
+                .iter()
+                .map(|call| &call.assignment)
+                .collect();
+            if assignments.iter().all(|assignment| assignment.is_none()) {
+                continue;
+            }
+            assert_eq!(
+                assignments.len(),
+                1,
+                "a connection the owner closes also carried other calls: {:?}",
+                connection.calls
+            );
+            registering.extend(connection.calls.iter().cloned());
+        }
+        registering
+    }
+}
 struct ClientDriver(tokio::task::JoinHandle<Result<(), hyper::Error>>);
 impl Drop for ClientDriver {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
+
+/// How long the ingress's join token and its non-serving fence last: longer
+/// than the 20 minutes `.config/nextest.toml` allows any test in CI, so neither
+/// ends under a slow one. A test bounds each wait, not its whole run.
+const FIXTURE_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ForwardingScenario {
@@ -77,69 +182,65 @@ enum ForwardingScenario {
     /// The owner's activation commits but its answer is lost, as a leader
     /// stall past the per-attempt Store bound delivers it.
     ActivationAnswerLost,
+    /// The owner's preparation outlasts the peer liveness window.
+    SlowPreparation,
 }
 
+/// Longer than a peer stays live on one heartbeat.
+const PAST_PEER_LIVENESS: Duration = Duration::from_millis(
+    plurx_core::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS as u64 + 2_000,
+);
+
+/// The production shape across the Source cluster: a web player's range
+/// caps through a receiver that affirms bounded ranges, Dolby Vision relay
+/// and processed upgrades, arriving at an ingress that is not the owner. The
+/// owner runs its growing copy; the receiver's Status after Start, the
+/// playlist and the End all answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_nonowner_http_cold_probe_and_same_driver_end_require_actual_closure() {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::Ordinary,
-            SourceFixtureMode::Copy,
-        ),
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::Ordinary,
+        SourceFixtureMode::RangeCopy,
     ))
-    .await
-    .expect("finite real-member forwarding fixture");
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_nonowner_end_and_cleanup_status_survive_owner_restart() {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::OwnerRestart,
-            SourceFixtureMode::Copy,
-        ),
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::OwnerRestart,
+        SourceFixtureMode::RangeCopy,
     ))
-    .await
-    .expect("finite real-member restart fixture");
+    .await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_nonowner_direct_end_drains_live_ingress_after_owner_restart() {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::OwnerRestart,
-            SourceFixtureMode::Direct,
-        ),
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::OwnerRestart,
+        SourceFixtureMode::Direct,
     ))
-    .await
-    .expect("finite real-member direct restart fixture");
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_nonowner_direct_ack_finishes_after_owner_restart() {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::OwnerRestartNaturalAck,
-            SourceFixtureMode::Direct,
-        ),
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::OwnerRestartNaturalAck,
+        SourceFixtureMode::Direct,
     ))
-    .await
-    .expect("finite real-member direct ACK fixture");
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -147,16 +248,12 @@ async fn sharing_source_nonowner_direct_end_on_registered_driver_retries_without
 ) {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::OwnerRestartSameDriverEnd,
-            SourceFixtureMode::Direct,
-        ),
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::OwnerRestartSameDriverEnd,
+        SourceFixtureMode::Direct,
     ))
-    .await
-    .expect("finite real-member same-driver restart fixture");
+    .await;
 }
 
 /// A leader stall loses the answer of the owner's committed activation (the
@@ -167,16 +264,12 @@ async fn sharing_source_nonowner_direct_end_on_registered_driver_retries_without
 async fn sharing_source_nonowner_start_resolves_a_lost_activation_answer() {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::ActivationAnswerLost,
-            SourceFixtureMode::Copy,
-        ),
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::ActivationAnswerLost,
+        SourceFixtureMode::Encoded,
     ))
-    .await
-    .expect("finite real-member lost-answer fixture");
+    .await;
 }
 
 /// The same through the growing range copy's own activation.
@@ -184,16 +277,27 @@ async fn sharing_source_nonowner_start_resolves_a_lost_activation_answer() {
 async fn sharing_source_nonowner_range_start_resolves_a_lost_activation_answer() {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::ActivationAnswerLost,
-            SourceFixtureMode::RangeCopy,
-        ),
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::ActivationAnswerLost,
+        SourceFixtureMode::RangeCopy,
     ))
-    .await
-    .expect("finite real-member range lost-answer fixture");
+    .await;
+}
+
+/// A Start may take longer than a member stays live on one heartbeat. The
+/// ingress authenticates the owner's reply against the owner's liveness when
+/// it arrives, so the owner must keep heartbeating through the Start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_start_outlasts_the_peer_liveness_window() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::SlowPreparation,
+        SourceFixtureMode::RangeCopy,
+    ))
+    .await;
 }
 
 /// S6/S7 across the Source cluster (ingress is not the owner, the incident
@@ -204,53 +308,25 @@ async fn sharing_source_nonowner_range_start_resolves_a_lost_activation_answer()
 async fn sharing_source_nonowner_clocked_start_answers_not_yet_and_rejoins_the_owner_entry() {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::Clocked,
-            SourceFixtureMode::Copy,
-        ),
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::Clocked,
+        SourceFixtureMode::RangeCopy,
     ))
-    .await
-    .expect("finite real-member forwarding fixture");
+    .await;
 }
-/// The production shape across the Source cluster: a web player's range
-/// caps through a receiver that affirms bounded ranges, Dolby Vision relay
-/// and processed upgrades, arriving at an ingress that is not the owner. The
-/// owner runs its growing copy; the receiver's Status after Start, the
-/// playlist and the End all answer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sharing_source_nonowner_range_copy_start_status_playlist_and_end() {
-    let fixture_body_budget =
-        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::Ordinary,
-            SourceFixtureMode::RangeCopy,
-        ),
-    ))
-    .await
-    .expect("finite real-member range forwarding fixture");
-}
-/// The same with a title that carries text subtitles, started with native
+/// The ordinary forwarded Start with a title that carries text subtitles, started with native
 /// subtitles and a selected track, as the web player starts every such title.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_nonowner_range_native_copy_start_status_playlist_and_end() {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::Ordinary,
-            SourceFixtureMode::RangeNativeCopy,
-        ),
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::Ordinary,
+        SourceFixtureMode::RangeNativeCopy,
     ))
-    .await
-    .expect("finite real-member native range forwarding fixture");
+    .await;
 }
 /// A Dolby Vision title started by an affirming receiver through an ingress
 /// that is not the owner. The owner's task starts from the fresh preparation,
@@ -260,16 +336,12 @@ async fn sharing_source_nonowner_range_native_copy_start_status_playlist_and_end
 async fn sharing_source_nonowner_dolby_vision_start_is_preserved_and_not_marked_withheld() {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::Ordinary,
-            SourceFixtureMode::DolbyVisionPreserved,
-        ),
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::Ordinary,
+        SourceFixtureMode::DolbyVisionPreserved,
     ))
-    .await
-    .expect("finite real-member Dolby Vision forwarding fixture");
+    .await;
 }
 /// AC-7 in the production shape: the ingress is not the owner. An affirmed
 /// Start that the owner refuses is answered with the owner's stage while the
@@ -280,16 +352,28 @@ async fn sharing_source_nonowner_dolby_vision_start_is_preserved_and_not_marked_
 async fn a_forwarded_refusal_names_its_stage_only_through_a_capable_owner() {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::RefusedStage,
-            SourceFixtureMode::Copy,
-        ),
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::RefusedStage,
+        SourceFixtureMode::RangeCopy,
     ))
-    .await
-    .expect("finite real-member forwarded refusal fixture");
+    .await;
+}
+async fn viewer_connection(
+    ingress: std::net::SocketAddr,
+) -> (
+    hyper::client::conn::http2::SendRequest<axum::body::Body>,
+    ClientDriver,
+) {
+    let socket = tokio::net::TcpStream::connect(ingress)
+        .await
+        .expect("actual outer H2 socket");
+    let (sender, driver) =
+        hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .handshake::<_, axum::body::Body>(hyper_util::rt::TokioIo::new(socket))
+            .await
+            .expect("actual H2 handshake");
+    (sender, ClientDriver(tokio::spawn(driver)))
 }
 /// `fresh`: a new Start (its own request id), rather than the fixture's.
 async fn affirmed_forwarded_start(
@@ -358,10 +442,7 @@ async fn actual_nonowner_forwarding(
 ) {
     let clocked = scenario == ForwardingScenario::Clocked;
     let refused_stage = scenario == ForwardingScenario::RefusedStage;
-    let range = matches!(
-        mode,
-        SourceFixtureMode::RangeCopy | SourceFixtureMode::RangeNativeCopy
-    );
+    let range = mode.copies();
     use plurx_core::{
         cluster::{membership::ClusterRole, migration::select_daemon_store_observing},
         config::Config,
@@ -378,6 +459,8 @@ async fn actual_nonowner_forwarding(
     let worker_router = super::super::router((*worker.state).clone())
         .reset_fallback()
         .merge(super::super::sharing::peer_router((*worker.state).clone()));
+    let owner_connections = OwnerConnections::default();
+    let worker_router = owner_connections.observe(worker_router);
     let mut worker_server = FixtureServer::spawn(
         Arc::clone(
             worker
@@ -396,7 +479,7 @@ async fn actual_nonowner_forwarding(
         .state
         .cluster
         .test_membership()
-        .issue_token_for_role(Duration::from_secs(120), ClusterRole::Voter)
+        .issue_token_for_role(FIXTURE_LIFETIME, ClusterRole::Voter)
         .await
         .expect("actual coordinator-issued admission token");
     let mut config = Config::default();
@@ -462,19 +545,17 @@ async fn actual_nonowner_forwarding(
         .publish_ingress_custody_boot()
         .await
         .expect("actual ingress registry boot");
-    worker
-        .state
-        .cluster
-        .test_membership()
-        .heartbeat()
-        .await
-        .expect("worker current membership");
+    let owner_member = worker.keep_placed().await;
     ingress
         .cluster
         .test_membership()
         .heartbeat()
         .await
         .expect("ingress current membership");
+    // Both members keep their rosters current for as long as the test runs, as
+    // two daemons do: one gone silent is refused by the sharing floor.
+    let mut ingress_heartbeat =
+        super::SourceFixtureMembershipOwner::start(ingress.cluster.test_membership().clone());
     // Follow actual Raft progress changes while the production sampler and
     // heartbeat publish bounded readiness. Never manufacture a progress row.
     let mut progress = selected
@@ -505,7 +586,6 @@ async fn actual_nonowner_forwarding(
     })
     .await
     .expect("Source worker production passive/quorum placement readiness");
-    worker.keep_fixture_membership_stable().await;
     assert_ne!(worker.state.node_id, ingress.node_id);
     assert_ne!(
         worker.state.sharing.accepted_drivers.boot_id(),
@@ -517,7 +597,8 @@ async fn actual_nonowner_forwarding(
         .cluster
         .test_fence()
         .begin_restart_preparation_until(
-            u64::try_from(crate::state::clock_ms()).expect("positive clock") + 120_000,
+            u64::try_from(crate::state::clock_ms()).expect("positive clock")
+                + FIXTURE_LIFETIME.as_millis() as u64,
         )
         .await
         .expect("actual non-serving ingress fence");
@@ -547,23 +628,12 @@ async fn actual_nonowner_forwarding(
                     .with_state(ingress.clone()),
             ),
     );
-    let socket = tokio::net::TcpStream::connect(ingress_address)
-        .await
-        .expect("actual outer H2 socket");
-    let (mut sender, driver) =
-        hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .handshake::<_, axum::body::Body>(hyper_util::rt::TokioIo::new(socket))
-            .await
-            .expect("actual H2 handshake");
-    let mut driver = ClientDriver(tokio::spawn(driver));
+    let (mut sender, mut driver) = viewer_connection(ingress_address).await;
     let path = format!(
         "http://{ingress_address}/sharing/v1/items/{}/files/{}/sessions",
         worker.reference.item_id.as_str(),
         worker.reference.file_id.as_str()
     );
-    // Both real voters and the worker's placement are established above.
-    // Keep the worker roster stable through the cold Start and rejoin.
-    worker.keep_fixture_membership_stable().await;
     if refused_stage {
         // The owner's start is refused: VOD presentation is off.
         worker
@@ -573,7 +643,7 @@ async fn actual_nonowner_forwarding(
             .await
             .expect("VOD presentation off");
         let owner = worker.state.node_id.clone();
-        // Its single stabilised heartbeat stamped the capability.
+        // Its heartbeats stamp the capability.
         ingress_sees_owner_capability(&ingress, &owner, true).await;
         let (status, named) = affirmed_forwarded_start(&mut sender, &path, &worker, false).await;
         assert!(!status.is_success(), "{named}");
@@ -581,31 +651,47 @@ async fn actual_nonowner_forwarding(
             panic!("a capable owner names the stage: {named}");
         });
         assert!(super::SOURCE_START_STAGES.contains(&stage), "{named}");
-        // The owner rolls back to an older build: its capability row no
-        // longer carries its current heartbeat.
-        selected
+        // The owner rolls back to an older build: its heartbeats go on, but
+        // they no longer stamp the capability.
+        let client = selected
             .local_client()
-            .expect("actual ingress local client")
+            .expect("actual ingress local client");
+        client
             .execute(
-                "UPDATE cluster_node_capabilities SET last_seen_at=last_seen_at-1 \
-                 WHERE node_id=$1 AND capability=$2",
-                hiqlite::params!(
-                    owner.as_str(),
+                format!(
+                    "CREATE TRIGGER fixture_older_owner_build \
+                     BEFORE INSERT ON cluster_node_capabilities \
+                     WHEN NEW.node_id='{owner}' AND NEW.capability='{}' \
+                     BEGIN SELECT RAISE(IGNORE); END",
                     plurx_core::store::sharing_source_sessions::SOURCE_START_REFUSAL_STAGE_CAPABILITY
                 ),
+                hiqlite::params!(),
             )
             .await
-            .expect("stale capability row");
+            .expect("older owner build");
+        owner_member.beat().await;
         ingress_sees_owner_capability(&ingress, &owner, false).await;
+        // Settling the refused Start closes every connection registered with
+        // it, the viewer's own included. That is the custody contract, so the
+        // viewer sends its next Start on a new connection.
+        tokio::time::timeout(Duration::from_secs(30), &mut driver.0)
+            .await
+            .expect("the refused Start's viewer connection closes")
+            .expect("viewer connection task")
+            .expect("a graceful close");
+        let (mut sender, driver) = viewer_connection(ingress_address).await;
         // A new Start, refused the same way, so only the capability differs.
         let (again, unnamed) = affirmed_forwarded_start(&mut sender, &path, &worker, true).await;
         assert_eq!(again, status, "{unnamed}");
         assert_eq!(unnamed["code"], named["code"], "{unnamed}");
         assert!(unnamed.get("stage").is_none(), "{unnamed}");
+        let starts = owner_connections.assert_registered_ones_are_separate();
+        assert_eq!(starts.len(), 2, "both Starts registered: {starts:?}");
         drop(sender);
         drop(driver);
         ingress_server.finish().await;
         worker_server.finish().await;
+        ingress_heartbeat.finish().await;
         selected
             .shutdown()
             .await
@@ -674,10 +760,34 @@ async fn actual_nonowner_forwarding(
         .expect("Start request");
     let mut request = request;
     *request.headers_mut() = worker.headers.clone();
-    let response = sender
-        .send_request(request)
-        .await
-        .expect("actual forwarded Start");
+    let slow = (scenario == ForwardingScenario::SlowPreparation).then(|| {
+        worker
+            .state
+            .source_http_starts
+            .preparation_finished_pause
+            .arm_for("slow_owner_preparation", PAST_PEER_LIVENESS * 2)
+    });
+    // A Start answered before the hold failed early; its own answer says why.
+    let mut held_past_liveness = false;
+    let response = {
+        let mut start = std::pin::pin!(sender.send_request(request));
+        let mut early = None;
+        if let Some(preparation) = &slow {
+            tokio::select! {
+                answer = &mut start => early = Some(answer),
+                held = preparation.reached() => {
+                    tokio::time::sleep(PAST_PEER_LIVENESS).await;
+                    held.release();
+                    held_past_liveness = true;
+                }
+            }
+        }
+        match early {
+            Some(answer) => answer,
+            None => start.await,
+        }
+    }
+    .expect("actual forwarded Start");
     let start_status = response.status();
     let bytes = axum::body::to_bytes(axum::body::Body::new(response.into_body()), 4 * 1024 * 1024)
         .await
@@ -687,6 +797,11 @@ async fn actual_nonowner_forwarding(
         StatusCode::OK,
         "actual forwarded Source Start response: {}",
         String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        held_past_liveness,
+        slow.is_some(),
+        "a slow Start is answered only after its hold"
     );
     if let Some(request_id) = &lost_answer {
         assert!(
@@ -1071,6 +1186,7 @@ async fn actual_nonowner_forwarding(
         drop(sender);
         ingress_server.finish().await;
         worker_server.finish().await;
+        ingress_heartbeat.finish().await;
         selected.shutdown().await.expect("second voter shutdown");
         worker.shutdown().await;
         return;
@@ -1108,11 +1224,11 @@ async fn actual_nonowner_forwarding(
     end.wait(Instant::now() + Duration::from_secs(15))
         .await
         .expect("actual owner closure and durable ACK");
-    // This fixture pauses periodic owner heartbeats. Publish once more after
-    // settlement so the new connection can reach the same eligible owner.
+    // Publish the settled owner now, not at its next periodic heartbeat, so
+    // the new connection can reach the same eligible owner.
     tokio::time::timeout(Duration::from_secs(30), async {
         let membership = worker.state.cluster.test_membership();
-        membership.heartbeat().await.expect("publish settled owner");
+        owner_member.beat().await;
         let owner_applied = membership
             .local_db_raft_metrics()
             .expect("actual owner applied progress")
@@ -1155,8 +1271,19 @@ async fn actual_nonowner_forwarding(
     assert_eq!(receipt["incarnation_id"], json!(incarnation));
     assert_eq!(receipt["reference"], json!(worker.reference));
     assert_eq!(receipt["settled"], json!(true));
+    let registering = owner_connections.assert_registered_ones_are_separate();
+    for path in [
+        super::forwarding::CONTROL_PATH,
+        super::forwarding::FORWARD_PATH,
+    ] {
+        assert!(
+            registering.iter().any(|call| call.path == path),
+            "{path} registered no connection: {registering:?}"
+        );
+    }
     ingress_server.finish().await;
     worker_server.finish().await;
+    ingress_heartbeat.finish().await;
     selected
         .shutdown()
         .await

@@ -26,21 +26,22 @@ pub use super::background_jobs_library::{
 use super::background_jobs_maintenance::{CANCEL_WAITER_SQL, MAINTENANCE_NEEDED, MAINTENANCE_SQL};
 pub use super::background_jobs_migration::JobMigrationStatus;
 pub use super::background_jobs_observation::{
-    analysis_lane_draining_sql, job_drain_key, job_group, job_pause_key, kind_supports_retry,
-    summarize_activity, ActivitySummary, BlockedFacts, CauseActivity, FailureCause,
-    FinishedActivity, FinishedAttempt, GroupActivity, GroupState, JobChurn, JobListCursor,
-    JobListPage, JobListQuery, JobListRow, JobListState, JobOverviewObservation, JobRetry,
-    KindAttemptWindow, KindQueueObservation, NodeJobCount, RequestFailure, JOB_CAUSE_WINDOW_MS,
-    JOB_CHURN_WINDOW_MS, JOB_FINISHED_WINDOW_MS, JOB_GROUPS, JOB_PACE_WINDOW_MS,
+    analysis_lane_draining_sql, failure_is_file_verdict, job_drain_key, job_group, job_pause_key,
+    kind_supports_retry, summarize_activity, ActivitySummary, BlockedFacts, CauseActivity,
+    FailureCause, FinishedActivity, FinishedAttempt, GroupActivity, GroupState, JobChurn,
+    JobListCursor, JobListPage, JobListQuery, JobListRow, JobListState, JobOverviewObservation,
+    JobRetry, KindAttemptWindow, KindQueueObservation, NodeJobCount, RequestFailure, ScanTotals,
+    JOB_CAUSE_WINDOW_MS, JOB_CHURN_WINDOW_MS, JOB_FINISHED_WINDOW_MS, JOB_GROUPS,
+    JOB_PACE_WINDOW_MS,
 };
 use super::background_jobs_observation::{
     causes_sql, job_list_sql, job_paused_sql, kind_queue_sql, latest_run_sql, request_causes_sql,
     request_failures_page_sql, ATTEMPTS_SQL, ATTEMPT_WINDOW_SQL, COUNTS_SQL, LABELS_SQL,
-    NODE_COMPLETIONS_SQL,
+    NODE_COMPLETIONS_SQL, SCAN_TOTALS_JOBS, SCAN_TOTALS_SQL,
 };
 pub use super::background_jobs_observation::{
     BackgroundJobMetrics, JobAttemptObservation, JobCount, JobLabel, NodeJobCompletions,
-    SourceIoHolder, JOB_METRIC_KINDS, JOB_METRIC_SLOTS, JOB_METRIC_STATES,
+    SourceIoHolder, ARTWORK_NOT_HELD, JOB_METRIC_KINDS, JOB_METRIC_SLOTS, JOB_METRIC_STATES,
     JOB_PROCESSING_WINDOW_MS, SOURCE_LEASE_KINDS,
 };
 pub use super::background_jobs_offline::JoinOfflineJob;
@@ -113,6 +114,9 @@ pub(crate) const ENCODED_OUTPUT_SQLITE_SCHEMA: i64 = 97;
 // Scheduled full-library ticks reuse an equivalent pending request inside this
 // same admission statement. Reads on individual schedulers cannot deduplicate
 // competing voters, and terminal receipts must not suppress the next scan.
+// A library offer (`library_offer_interval_ms`), which every node repeats until
+// its result is visible, also reuses a finished request made within that
+// interval: the cluster runs it once per interval, not once per node.
 // Both backends execute the same admission statement and schema trigger.
 // The returned snapshot is the verdict that authorized the mutation, not a
 // follow-up read which might observe a different concurrent request.
@@ -564,6 +568,19 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
      AND waiter.request_digest = json_extract(body, '$.request.request_digest')
      AND waiter.state = 'pending' AND job.state IN ('queued','running')
    ORDER BY waiter.created_at_ms, waiter.request_id LIMIT 1), json_extract(body, '$.request.request_id')))
+ WHEN json_type(body, '$.library_offer_interval_ms') IS NOT NULL
+ THEN json_set(body, '$.request.request_id', COALESCE((
+   SELECT waiter.request_id FROM background_library_requests intent
+   JOIN background_job_waiters waiter ON waiter.request_scope = 'library' AND waiter.request_id = intent.request_id
+   LEFT JOIN background_jobs job ON job.id = intent.job_id
+   WHERE intent.library_id = json_extract(body, '$.payload.library_id')
+     AND waiter.request_digest = json_extract(body, '$.request.request_digest')
+     AND ((waiter.state = 'pending' AND job.state IN ('queued','running'))
+       OR (waiter.state IN ('succeeded','failed')
+         -- Bounded both ways: a receipt dated ahead by a fast clock cannot
+         -- hold every later offer until the other nodes catch up.
+         AND abs(json_extract(body, '$.now_ms') - waiter.created_at_ms) < json_extract(body, '$.library_offer_interval_ms')))
+   ORDER BY waiter.created_at_ms DESC, waiter.request_id LIMIT 1), json_extract(body, '$.request.request_id')))
  ELSE body END AS body FROM input
 ), snapshot AS MATERIALIZED (
   SELECT body,
@@ -663,7 +680,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
           )
           AND (
             (d.terminal=1 AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan'
-              AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=d.file_id))
+              AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=+d.file_id))
             -- A viewer joins the sweep's still-queued reopen of this title,
             -- which then serves the viewer's node first (DEMAND_ROWS).
             OR (d.terminal=0 AND json_extract(body,'$.request.consumer_kind')='native_fel_head'
@@ -788,8 +805,10 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
         "active_job"
     ),
     r#">=2 THEN 'user_quota'
-    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND active_job IS NULL
-      AND (SELECT COUNT(*) FROM background_jobs WHERE kind IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind') = 'subtitle_text_model_operation' AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind='subtitle_text_model_operation' AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='subtitle_transcribe_managed' AND NOT ("#,
     subtitle_managed_admission!(),
     r#") THEN 'producer_fenced'
@@ -1162,15 +1181,19 @@ macro_rules! claim_foreground_admission {
 }
 
 /// Per-root and explicit-domain holder caps, plus the unchanged provider
-/// slots. A claimant excludes only its own job's prior fences; other jobs
+/// slots. A claimant excludes its own job's prior fences; other jobs
 /// still count those leases through expiry plus grace, so a reader that may
 /// still be running stays charged while its successor starts (a05011f26).
+/// A job a viewer waits for also excludes seek-bar picture reads: nobody waits
+/// for those, they leave at their next look once such a job waits, and counted
+/// here they would hold the one slot kept for it. Other claims count them.
 macro_rules! claim_holder_admission {
     ($job:literal) => { concat!(
         "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key LIKE 'source_io%' AND ",
         claim_source_holders!("required.resource_key", "json_extract($1,'$.node_id')", "json_extract($1,'$.now_ms')",
-            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ")")),
+            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ") AND NOT (held.owner_kind='lease' AND held.work_id LIKE 'scrub-read:%' AND ",
+                live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")")),
         ") AND NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key NOT LIKE 'source_io%' AND (SELECT COUNT(*) FROM background_job_reservations held WHERE held.resource_key=required.resource_key AND held.expires_at_ms>json_extract($1,'$.now_ms') AND held.job_id!=background_jobs.id)>=2)") };
 }
@@ -1184,6 +1207,21 @@ macro_rules! claim_maintenance_admission {
         " AND ",
         claim_maintenance_reader!("required.resource_key", "json_extract($1,'$.node_id')", "json_extract($1,'$.now_ms')", current,
             concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ")")), ")") };
+}
+
+/// Kinds of background work take turns at a full root or domain
+/// (`reader_turns`), and output preparation gives way to a read a viewer's
+/// start waits for. Work with live demand ignores both.
+macro_rules! claim_turn_admission {
+    ($job:literal) => { concat!(
+        "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
+        " AND (",
+        super::reader_turns::claim_reader_turn!("required.resource_key",
+            super::reader_turns::reader_turn_group!("background_jobs.kind"), "json_extract($1,'$.now_ms')"),
+        " OR ",
+        super::reader_turns::output_waits_for_start!("background_jobs.kind", "required.resource_key", "json_extract($1,'$.now_ms')"),
+        ") AND NOT ",
+        live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")") };
 }
 
 pub(super) const CLAIM_SQL: &str = concat!(
@@ -1221,6 +1259,8 @@ WHERE "#,
   -- durable consumer ownership, never the job's caller-supplied priority.
   AND "#,
     claim_maintenance_admission!("json_extract($1, '$.job_id')"),
+    "\n  AND ",
+    claim_turn_admission!("json_extract($1, '$.job_id')"),
     "\n"
 );
 
@@ -1353,15 +1393,20 @@ pub enum ClaimBlock {
     SourceHolders,
     /// The last node/domain reader is reserved for live demand.
     MaintenanceReader,
+    /// Another group of background work wants the reader and had less of it,
+    /// or this is output preparation and a read a viewer's start asked for
+    /// wants the reader.
+    Turn,
 }
 
 impl ClaimBlock {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::State,
         Self::KindDemand,
         Self::ForegroundWindow,
         Self::SourceHolders,
         Self::MaintenanceReader,
+        Self::Turn,
     ];
 
     #[must_use]
@@ -1372,6 +1417,7 @@ impl ClaimBlock {
             Self::ForegroundWindow => "foreground_window",
             Self::SourceHolders => "source_holders",
             Self::MaintenanceReader => "maintenance_reader",
+            Self::Turn => "turn",
         }
     }
 }
@@ -1414,7 +1460,10 @@ const CLAIM_VERDICT_SQL: &str = concat!(
     r#"), 0) AS holders_ok,
   COALESCE(("#,
     claim_maintenance_admission!("json_extract($1, '$.job_id')"),
-    r#"), 0) AS reader_ok
+    r#"), 0) AS reader_ok,
+  COALESCE(("#,
+    claim_turn_admission!("json_extract($1, '$.job_id')"),
+    r#"), 0) AS turn_ok
 FROM background_jobs
 WHERE id = json_extract($1, '$.job_id')
   AND kind = json_extract($1, '$.kind') AND payload_version = json_extract($1, '$.payload_version')
@@ -1424,7 +1473,7 @@ WHERE id = json_extract($1, '$.job_id')
   AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'internal.cluster_job_owner_removed.' || json_extract($1, '$.node_id')))
 SELECT json_object('block', CASE WHEN NOT state_ok THEN 'state' WHEN NOT kind_ok THEN 'kind_demand'
     WHEN NOT foreground_ok THEN 'foreground_window' WHEN NOT holders_ok THEN 'source_holders'
-    WHEN NOT reader_ok THEN 'maintenance_reader' END,
+    WHEN NOT reader_ok THEN 'maintenance_reader' WHEN NOT turn_ok THEN 'turn' END,
   'kind_demand', json(CASE WHEN kind_ok THEN 'true' ELSE 'false' END)) AS result_json
 FROM groups"#
 );
@@ -1449,8 +1498,96 @@ const CANDIDATE_ADMISSION_SQL: &str = concat!(
     claim_holder_admission!("background_jobs.id"),
     "\n  AND ",
     claim_maintenance_admission!("background_jobs.id"),
+    "\n  AND ",
+    claim_turn_admission!("background_jobs.id"),
     ")"
 );
+
+/// The keys on which the asked jobs (`$1.jobs`) wait for a reader, with
+/// their group, for [`BackgroundJobStore::want_reader_for_jobs`]: due work
+/// this node could claim but for taken readers or another group's turn.
+/// Keys whose want is fresh are left out.
+fn wanted_job_keys_sql() -> String {
+    let now = "json_extract($1,'$.now_ms')";
+    let group = super::reader_turns::reader_want_group!("background_jobs.kind");
+    let key = "required.resource_key";
+    format!(
+        "SELECT DISTINCT json_object('key',{key},'grp',{group},'joins',{joins}) AS result_json
+        FROM background_jobs JOIN background_job_required_resources required ON required.job_id=background_jobs.id
+        WHERE background_jobs.id IN (SELECT value FROM json_each($1,'$.jobs')) AND {group} IS NOT NULL
+          AND {blocked} AND {stale} AND NOT ({group}={soundtracks} AND {checking})
+          AND NOT {live} AND {admissible}",
+        joins = super::reader_turns::starts_uncharged_wait(key, group, now),
+        soundtracks = super::reader_turns::SOUNDTRACK_GROUP,
+        checking = super::reader_turns::start_read_holds(key, now),
+        blocked = super::reader_turns::blocked_key(key, group, "json_extract($1,'$.node_id')", now),
+        stale = super::reader_turns::want_is_stale(key, group, now),
+        live = live_job_interest!("background_jobs.id", "0", "json_extract($1,'$.now_ms')", current),
+        admissible = concat!(
+            claim_kind_demand!(),
+            "\n  AND ",
+            claim_state!(),
+            "\n  AND ",
+            claim_foreground_admission!("background_jobs.id")
+        ),
+    )
+}
+
+/// At most [`WAITING_JOBS_PER_KEY`] queued jobs of `$1.kind` for each key that
+/// kind has to wait on, for [`BackgroundJobStore::jobs_waiting_for_reader`]:
+/// oldest first from the key's cursor in `$1.after`, then round to the ones
+/// before it.
+fn waiting_jobs_sql() -> String {
+    let now = "json_extract($1,'$.now_ms')";
+    format!(
+        "WITH {wanted}
+        SELECT json_object('key',wanted_key,'job',{JOB_JSON}) AS result_json FROM (
+          SELECT background_jobs.*,wanted.resource_key AS wanted_key,
+            ROW_NUMBER() OVER (PARTITION BY wanted.resource_key ORDER BY
+              EXISTS(SELECT 1 FROM json_each($1,'$.after') cursor WHERE cursor.key=wanted.resource_key
+                AND (background_jobs.created_at_ms,background_jobs.id)
+                  <(json_extract(cursor.value,'$.created_at_ms'),json_extract(cursor.value,'$.id'))),
+              created_at_ms,id) AS nth
+          FROM wanted CROSS JOIN background_jobs
+          WHERE kind=json_extract($1,'$.kind') AND payload_version=1 AND state='queued'
+            AND EXISTS (SELECT 1 FROM background_job_required_resources required
+              WHERE required.job_id=background_jobs.id AND required.resource_key=wanted.resource_key)
+            AND NOT {live} AND {admissible})
+        WHERE nth<={WAITING_JOBS_PER_KEY} ORDER BY wanted_key,nth",
+        wanted = super::reader_turns::wanted_keys_cte(
+            super::reader_turns::reader_want_group!("json_extract($1,'$.kind')"),
+            "json_extract($1,'$.node_id')",
+            now
+        ),
+        live = live_job_interest!("background_jobs.id", "0", "json_extract($1,'$.now_ms')", current),
+        admissible = concat!(
+            claim_kind_demand!(),
+            "\n  AND ",
+            claim_state!(),
+            "\n  AND ",
+            claim_foreground_admission!("background_jobs.id")
+        ),
+    )
+}
+
+/// Jobs one key offers to [`BackgroundJobStore::jobs_waiting_for_reader`] in
+/// one call. The caller checks each against its node, so this bounds a pass.
+pub const WAITING_JOBS_PER_KEY: usize = 128;
+
+/// Where a key's next [`BackgroundJobStore::jobs_waiting_for_reader`] starts:
+/// at this job, or the first one after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReaderWaitCursor {
+    pub created_at_ms: i64,
+    pub id: String,
+}
+
+/// A queued job and a key with no reader for it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReaderWait {
+    pub key: String,
+    pub job: BackgroundJob,
+}
 
 /// What every listing requires of a job, on either backend and whether or
 /// not the caller asked for an admissible listing: the subtitle-extraction
@@ -1871,8 +2008,10 @@ pub enum JobKind {
 }
 
 impl JobKind {
-    /// Learners may compute immutable results, but never own catalogue scans
-    /// or provider passes. Every publication still uses its typed transaction.
+    /// Immutable-result kinds: the artifact-only claim interface accepts
+    /// them, and they never own catalogue scans or provider passes. Every
+    /// publication still uses its typed transaction. Which of them a learner
+    /// may run is [`Self::permits_learner_execution`].
     pub const fn permits_artifact_execution(self) -> bool {
         match self {
             Self::TranscodePrepare
@@ -1905,6 +2044,67 @@ impl JobKind {
             // A catalogue graft, like the levels pass.
             Self::AudioEquivalenceScan => false,
         }
+    }
+
+    /// AI subtitle work: speech recognition, translation, and the model
+    /// installs and self-tests behind them. Embedded-track extraction
+    /// (`SubtitleExtract`) demuxes text the file already carries and is not
+    /// AI work.
+    pub const fn is_ai_subtitle(self) -> bool {
+        matches!(
+            self,
+            Self::SubtitleTranscribe
+                | Self::SubtitleTranscribeManaged
+                | Self::SubtitleModelOperation
+                | Self::SubtitleTranslationPrepare
+                | Self::SubtitleTranslationRange
+                | Self::SubtitleTextTranslate
+                | Self::SubtitleTextTranslateArtifact
+                | Self::SubtitleTextModelOperation
+        )
+    }
+
+    /// Whether a committed, ready learner may run this kind: an immutable
+    /// result that is not AI subtitle work. The owner ruled on 2026-12-19
+    /// that the learner, the cluster's slowest and most loaded node, does no
+    /// AI subtitle work; voters own it.
+    pub const fn permits_learner_execution(self) -> bool {
+        self.permits_artifact_execution() && !self.is_ai_subtitle()
+    }
+}
+
+/// A learner never runs AI subtitle work, but every AI subtitle kind stays
+/// claimable through the artifact-only interface on a voter, and the
+/// learner keeps its other immutable work, plain extraction included.
+#[cfg(test)]
+#[test]
+fn learner_execution_excludes_ai_subtitle_kinds_only() {
+    for kind in [
+        JobKind::SubtitleTranscribe,
+        JobKind::SubtitleTranscribeManaged,
+        JobKind::SubtitleModelOperation,
+        JobKind::SubtitleTranslationPrepare,
+        JobKind::SubtitleTranslationRange,
+        JobKind::SubtitleTextTranslate,
+        JobKind::SubtitleTextTranslateArtifact,
+        JobKind::SubtitleTextModelOperation,
+    ] {
+        assert!(kind.is_ai_subtitle(), "{kind:?}");
+        assert!(!kind.permits_learner_execution(), "{kind:?}");
+        assert!(kind.permits_artifact_execution(), "{kind:?}");
+    }
+    for kind in [
+        JobKind::SubtitleExtract,
+        JobKind::FragmentIndexBuild,
+        JobKind::TranscodePrepare,
+        JobKind::ArtifactHydrate,
+        JobKind::MediaProbe,
+    ] {
+        assert!(!kind.is_ai_subtitle(), "{kind:?}");
+        assert!(kind.permits_learner_execution(), "{kind:?}");
+    }
+    for kind in [JobKind::LibraryScan, JobKind::MetadataRefresh] {
+        assert!(!kind.permits_learner_execution(), "{kind:?}");
     }
 }
 
@@ -3484,6 +3684,9 @@ pub struct ArtifactViewerInterest {
 pub struct AnalysisPreparationObservation {
     pub has_live_viewer: bool,
     pub shared_io_eligible: bool,
+    /// Another node is reading this film in full and this queued request
+    /// will reuse its digest. Not meaningful once the request runs.
+    pub film_being_read: bool,
     pub artifact_job_id: Option<String>,
     pub artifact_state: Option<String>,
     pub hydration_job_id: Option<String>,
@@ -3814,6 +4017,20 @@ pub trait BackgroundJobStore: Send + Sync {
         claim: &super::analysis_coordination::AnalysisCoordinationClaim,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    /// Renew a coordination claim and the lease of its open phase. False when
+    /// the claim is no longer this one.
+    async fn renew_analysis_coordination(
+        &self,
+        claim: &super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+        lease_expires_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Whether an open phase has used up its turn at a contended reader.
+    async fn analysis_phase_turn_is_over(
+        &self,
+        phase: &super::analysis_coordination::AnalysisPhysicalPhase,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
     /// The code a head was quarantined with at this exact epoch and blob.
     async fn copy_index_v3_quarantine_code(
         &self,
@@ -3918,6 +4135,10 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         node_id: &str,
     ) -> Result<Vec<super::background_jobs_transcription::SubtitleModelReceipt>, StoreError>;
+    async fn subtitle_engine_receipts(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<super::background_jobs_transcription::SubtitleEngineReceipt>, StoreError>;
     async fn publish_transcription_job(
         &self,
         request: super::background_jobs_transcription::PublishTranscription,
@@ -4185,13 +4406,13 @@ pub trait BackgroundJobStore: Send + Sync {
         output: super::dv_title_jobs::AnalysisTitleOutput,
     ) -> Result<super::dv_title_jobs::AnalysisTitleOutcome, StoreError>;
     /// Profile 7 FEL titles whose F+ fit is missing or stale for `helper`
-    /// and `fit_version`, after `after_file_id`.
+    /// and `fit_version`, one page in `walk`'s order.
     async fn dv_refit_demands(
         &self,
         helper: &str,
         fit_version: &str,
         include_all: bool,
-        after_file_id: i64,
+        walk: super::dv_refit_jobs::RefitWalk,
         limit: u32,
     ) -> Result<Vec<super::dv_refit_jobs::RefitDemand>, StoreError>;
     /// Publish a running F+ attempt's whole curve table in one replicated
@@ -4205,6 +4426,12 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         file_id: i64,
     ) -> Result<Option<super::dv_refit_jobs::RefitCurveTable>, StoreError>;
+    /// The title row of the file's current F+ table, without its scenes: a
+    /// non-authoritative read, from this node's replica where it has one.
+    async fn dv_refit_title(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<super::dv_refit_jobs::RefitTitle>, StoreError>;
     /// One of the file's F+ curve tables by digest: the current one, or one
     /// superseded within the last seven days.
     async fn dv_refit_curves_by_digest(
@@ -4343,6 +4570,15 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         request: NewLibraryWork,
     ) -> Result<EnqueueOutcome, StoreError>;
+    /// Admit targeted library work that every node offers again and again
+    /// until its result is visible. An equivalent offer that is still pending,
+    /// or that was made less than `interval_ms` ago and has finished, answers
+    /// for this one ([`EnqueueOutcome::Existing`]).
+    async fn offer_library_work(
+        &self,
+        request: NewLibraryWork,
+        interval_ms: i64,
+    ) -> Result<EnqueueOutcome, StoreError>;
     async fn library_work_requests(
         &self,
         query: LibraryWorkQuery,
@@ -4434,14 +4670,22 @@ pub trait BackgroundJobStore: Send + Sync {
         now_ms: i64,
     ) -> Result<bool, StoreError>;
     /// The Activity overview's bounded history reads.
-    async fn job_overview(&self, now_ms: i64) -> Result<JobOverviewObservation, StoreError>;
+    /// The failed analysis requests among them are only those a retry could
+    /// help, judged against `live_engines` (`None`: the inventory is unknown,
+    /// so no engine counts as retired).
+    async fn job_overview(
+        &self,
+        now_ms: i64,
+        live_engines: Option<&super::LiveAnalysisEngines>,
+    ) -> Result<JobOverviewObservation, StoreError>;
     /// One page of the Activity list.
     async fn list_job_rows(&self, query: JobListQuery) -> Result<JobListPage, StoreError>;
     /// The newest later run of a failed or cancelled job (its retry by any
     /// path); `None` for any other job or when there is none.
     async fn latest_job_run(&self, job_id: &str) -> Result<Option<JobRetry>, StoreError>;
     /// Failed analysis requests that never had a job, last error `code`, with
-    /// no live or superseding later request: what a cause retry acts on.
+    /// no live or superseding later request, that a retry could help (as in
+    /// [`Self::job_overview`]): what a cause retry acts on.
     /// With `node_id`, only requests for that target node. Oldest first,
     /// strictly after `after`, at most `limit`.
     async fn analysis_request_failures(
@@ -4450,6 +4694,7 @@ pub trait BackgroundJobStore: Send + Sync {
         node_id: Option<&str>,
         after: Option<RequestFailure>,
         limit: usize,
+        live_engines: Option<&super::LiveAnalysisEngines>,
     ) -> Result<Vec<RequestFailure>, StoreError>;
     /// None while a replicated store is waiting for the additive schema.
     async fn enhancement_job_priority(&self, id: &str) -> Result<Option<bool>, StoreError>;
@@ -4521,6 +4766,43 @@ pub trait BackgroundJobStore: Send + Sync {
         node_id: &str,
         now_ms: i64,
     ) -> Result<Option<ClaimVerdict>, StoreError>;
+    /// Record that this node could run the asked jobs but for taken readers,
+    /// so their group gets its turn (`reader_turns`). Ask only for jobs this
+    /// node can execute: a want holds a free reader for up to a minute.
+    /// Whether anything was recorded.
+    async fn want_reader_for_jobs(
+        &self,
+        jobs: &[String],
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Queued jobs of `kind` that wait for a reader and whose group has no
+    /// fresh want, a page for each key: the caller picks one this node can
+    /// execute and passes it to [`Self::want_reader_for_jobs`]. This
+    /// process's own rows, and none while nothing is contended. `after` names
+    /// the job each key's page starts at; a page goes round past the newest.
+    async fn jobs_waiting_for_reader(
+        &self,
+        kind: JobKind,
+        node_id: &str,
+        now_ms: i64,
+        after: &std::collections::BTreeMap<String, ReaderWaitCursor>,
+    ) -> Result<Vec<ReaderWait>, StoreError>;
+    /// [`Self::want_reader_for_jobs`] for the analysis requests this node's
+    /// claim would take. Asked after a claim that found none.
+    async fn want_reader_for_analysis(
+        &self,
+        claimant: super::reader_turns::AnalysisClaimant,
+    ) -> Result<bool, StoreError>;
+    /// [`Self::want_reader_for_jobs`] for a claimed copy coordinator whose
+    /// physical phase was refused: a viewer's start asked for its index.
+    async fn want_reader_for_analysis_coordination(
+        &self,
+        claim: super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Whether a running job has used up its turn at a contended reader.
+    async fn reader_turn_is_over(&self, job_id: &str, now_ms: i64) -> Result<bool, StoreError>;
     /// Read the durable claim predicates for one operator-requested job and node.
     async fn explain_job_claim(
         &self,
@@ -5295,6 +5577,21 @@ impl<T: QueueSql> BackgroundJobStore for T {
     ) -> Result<bool, StoreError> {
         super::analysis_coordination::retire_claim(self, claim, now_ms).await
     }
+    async fn renew_analysis_coordination(
+        &self,
+        claim: &super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+        lease_expires_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::analysis_coordination::renew_claim(self, claim, now_ms, lease_expires_ms).await
+    }
+    async fn analysis_phase_turn_is_over(
+        &self,
+        phase: &super::analysis_coordination::AnalysisPhysicalPhase,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::reader_turns::play_slice_over(self, &phase.custody.custody_id, now_ms).await
+    }
     async fn copy_index_v3_quarantine_code(
         &self,
         source_key: &str,
@@ -5458,11 +5755,15 @@ impl<T: QueueSql> BackgroundJobStore for T {
         let viewer = super::fragment_index_cluster::analysis_live_viewer_clause(
             "json_extract($1, '$.now_ms')",
         );
+        let film_being_read = super::fragment_index_cluster::analysis_film_being_read_sql(
+            "json_extract($1, '$.now_ms')",
+        );
         let statement = format!(
             r#"
 SELECT json_object(
   'has_live_viewer', CASE WHEN {viewer} THEN json('true') ELSE json('false') END,
   'shared_io_eligible', CASE WHEN {capacity} THEN json('true') ELSE json('false') END,
+  'film_being_read', CASE WHEN {film_being_read} THEN json('true') ELSE json('false') END,
   'artifact_job_id', (SELECT waiter.job_id FROM background_job_waiters waiter
       WHERE waiter.request_scope = 'analysis' AND waiter.request_id = analysis_requests.request_id),
   'artifact_state', (SELECT job.state FROM background_jobs job JOIN background_job_waiters waiter
@@ -5533,6 +5834,12 @@ LIMIT 1
         node_id: &str,
     ) -> Result<Vec<super::background_jobs_transcription::SubtitleModelReceipt>, StoreError> {
         super::background_jobs_transcription::model_receipts(self, node_id).await
+    }
+    async fn subtitle_engine_receipts(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<super::background_jobs_transcription::SubtitleEngineReceipt>, StoreError> {
+        super::background_jobs_transcription::engine_receipts(self, node_id).await
     }
     async fn publish_transcription_job(
         &self,
@@ -5877,11 +6184,10 @@ LIMIT 1
         helper: &str,
         fit_version: &str,
         include_all: bool,
-        after_file_id: i64,
+        walk: super::dv_refit_jobs::RefitWalk,
         limit: u32,
     ) -> Result<Vec<super::dv_refit_jobs::RefitDemand>, StoreError> {
-        super::dv_refit_jobs::demands(self, helper, fit_version, include_all, after_file_id, limit)
-            .await
+        super::dv_refit_jobs::demands(self, helper, fit_version, include_all, walk, limit).await
     }
     async fn publish_dv_refit_job(
         &self,
@@ -5894,6 +6200,12 @@ LIMIT 1
         file_id: i64,
     ) -> Result<Option<super::dv_refit_jobs::RefitCurveTable>, StoreError> {
         super::dv_refit_jobs::curves(self, file_id).await
+    }
+    async fn dv_refit_title(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<super::dv_refit_jobs::RefitTitle>, StoreError> {
+        super::dv_refit_jobs::title(self, file_id).await
     }
     async fn dv_refit_curves_by_digest(
         &self,
@@ -6088,6 +6400,13 @@ LIMIT 1
     ) -> Result<EnqueueOutcome, StoreError> {
         super::background_jobs_library::enqueue(self, request).await
     }
+    async fn offer_library_work(
+        &self,
+        request: NewLibraryWork,
+        interval_ms: i64,
+    ) -> Result<EnqueueOutcome, StoreError> {
+        super::background_jobs_library::offer(self, request, interval_ms).await
+    }
     async fn library_work_requests(
         &self,
         query: LibraryWorkQuery,
@@ -6105,7 +6424,7 @@ LIMIT 1
         request: NewLibraryWork,
         seed: super::scan_request_v2::ScanRequestV2Seed,
     ) -> Result<EnqueueOutcome, StoreError> {
-        super::background_jobs_library::enqueue_with(self, request, Some(seed)).await
+        super::background_jobs_library::enqueue_with(self, request, Some(seed), None).await
     }
     async fn scan_request_v2(
         &self,
@@ -6394,7 +6713,11 @@ LIMIT 1
             .is_empty())
     }
 
-    async fn job_overview(&self, now_ms: i64) -> Result<JobOverviewObservation, StoreError> {
+    async fn job_overview(
+        &self,
+        now_ms: i64,
+        live_engines: Option<&super::LiveAnalysisEngines>,
+    ) -> Result<JobOverviewObservation, StoreError> {
         if now_ms < 0 {
             return Err(invalid("invalid queue observation time"));
         }
@@ -6406,6 +6729,8 @@ LIMIT 1
             "churn_after_ms": now_ms - JOB_CHURN_WINDOW_MS,
             "node_limit": 128,
             "cause_limit": 128,
+            "live_engines": live_engines.map(|live| &live.engines),
+            "scan_jobs": SCAN_TOTALS_JOBS,
         }))?;
         let kinds = self
             .queue_sql(kind_queue_sql(), body.clone(), false, false)
@@ -6413,6 +6738,21 @@ LIMIT 1
         let attempts = self
             .queue_sql(ATTEMPT_WINDOW_SQL.into(), body.clone(), false, false)
             .await?;
+        let mut attempts = attempts
+            .iter()
+            .map(|row| decode::<KindAttemptWindow>(row))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(scans) = attempts
+            .iter_mut()
+            .find(|row| row.kind == "library_scan" && row.succeeded > 0)
+        {
+            scans.scan = self
+                .queue_sql(SCAN_TOTALS_SQL.into(), body.clone(), false, false)
+                .await?
+                .first()
+                .map(|row| decode(row))
+                .transpose()?;
+        }
         let mut causes = self
             .queue_sql(causes_sql(), body.clone(), false, false)
             .await?;
@@ -6432,10 +6772,7 @@ LIMIT 1
                 .iter()
                 .map(|row| decode(row))
                 .collect::<Result<_, _>>()?,
-            attempts: attempts
-                .iter()
-                .map(|row| decode(row))
-                .collect::<Result<_, _>>()?,
+            attempts,
             causes: causes
                 .iter()
                 .map(|row| decode(row))
@@ -6519,6 +6856,7 @@ LIMIT 1
         node_id: Option<&str>,
         after: Option<RequestFailure>,
         limit: usize,
+        live_engines: Option<&super::LiveAnalysisEngines>,
     ) -> Result<Vec<RequestFailure>, StoreError> {
         if code.is_empty()
             || code.len() > 64
@@ -6530,7 +6868,10 @@ LIMIT 1
         }
         self.queue_sql(
             request_failures_page_sql(),
-            encode(&serde_json::json!({"code": code, "node_id": node_id, "after": after, "limit": limit}))?,
+            encode(&serde_json::json!({
+                "code": code, "node_id": node_id, "after": after, "limit": limit,
+                "live_engines": live_engines.map(|live| &live.engines),
+            }))?,
             false,
             false,
         )
@@ -6902,9 +7243,8 @@ LIMIT 1
         if now_ms < 0 {
             return Err(invalid("invalid background maintenance time"));
         }
-        let request = encode(
-            &serde_json::json!({"now_ms": now_ms, "command_id": uuid::Uuid::new_v4().to_string()}),
-        )?;
+        let command_id = uuid::Uuid::new_v4().to_string();
+        let request = encode(&serde_json::json!({"now_ms": now_ms, "command_id": command_id}))?;
         let reconciled = super::background_jobs_subtitle::reconcile(self, &request).await?;
         // A removed node's stale-verdict sweep reopens hold their titles for
         // nobody; cancelling them settles each title again.
@@ -6936,7 +7276,28 @@ LIMIT 1
         {
             return Ok(reconciled || refreshed);
         }
-        self.queue_sql(MAINTENANCE_SQL.to_owned(), request, true, true)
+        let due = self
+            .queue_sql(
+                super::background_queue_upkeep::CANDIDATES_SQL.to_owned(),
+                encode(&super::background_queue_upkeep::candidates_request(
+                    &command_id,
+                    now_ms,
+                ))?,
+                false,
+                false,
+            )
+            .await?;
+        let (command, request) = match due.into_iter().next() {
+            Some(request) => (super::background_queue_upkeep::UPKEEP_SQL, request),
+            None => {
+                // Expected only until this replica has applied the install.
+                tracing::warn!(
+                    "queue maintenance command is not installed as committed; using the slower one"
+                );
+                (MAINTENANCE_SQL, request)
+            }
+        };
+        self.queue_sql(command.to_owned(), request, true, true)
             .await?;
         Ok(true)
     }
@@ -7613,6 +7974,74 @@ LIMIT 1
         Ok(local_claim_verdict(self, &encode(&request)?).await)
     }
 
+    async fn want_reader_for_jobs(
+        &self,
+        jobs: &[String],
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if jobs.is_empty() {
+            return Ok(false);
+        }
+        if jobs.len() > MAX_PAGE_SIZE
+            || jobs.iter().any(|job| uuid::Uuid::parse_str(job).is_err())
+            || !identifier(node_id)
+            || now_ms < 0
+        {
+            return Err(invalid("invalid reader want"));
+        }
+        super::reader_turns::record(
+            self,
+            wanted_job_keys_sql(),
+            &serde_json::json!({"jobs": jobs, "node_id": node_id, "now_ms": now_ms}),
+            now_ms,
+        )
+        .await
+    }
+
+    async fn jobs_waiting_for_reader(
+        &self,
+        kind: JobKind,
+        node_id: &str,
+        now_ms: i64,
+        after: &std::collections::BTreeMap<String, ReaderWaitCursor>,
+    ) -> Result<Vec<ReaderWait>, StoreError> {
+        if !identifier(node_id) || now_ms < 0 {
+            return Err(invalid("invalid reader wait query"));
+        }
+        self.queue_sql(
+            waiting_jobs_sql(),
+            encode(&serde_json::json!({
+                "kind": kind, "node_id": node_id, "now_ms": now_ms, "after": after,
+            }))?,
+            false,
+            false,
+        )
+        .await?
+        .iter()
+        .map(|row| decode(row))
+        .collect()
+    }
+
+    async fn want_reader_for_analysis(
+        &self,
+        claimant: super::reader_turns::AnalysisClaimant,
+    ) -> Result<bool, StoreError> {
+        super::reader_turns::want_for_analysis(self, claimant).await
+    }
+
+    async fn want_reader_for_analysis_coordination(
+        &self,
+        claim: super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::reader_turns::want_for_coordination(self, claim, now_ms).await
+    }
+
+    async fn reader_turn_is_over(&self, job_id: &str, now_ms: i64) -> Result<bool, StoreError> {
+        super::reader_turns::slice_over(self, job_id, now_ms).await
+    }
+
     async fn explain_job_claim(
         &self,
         request: ClaimJob,
@@ -8112,9 +8541,9 @@ SELECT json_object(
  'versions', json((SELECT json_group_array(json_object(
    'state', j.state, 'updated_at_ms', j.updated_at_ms))
    FROM (SELECT state, updated_at_ms FROM background_jobs WHERE kind = 'transcode_prepare'
-     AND json_extract(payload_json, '$.file_id') = f.id
-     AND json_extract(payload_json, '$.source_size') = f.size
-     AND json_extract(payload_json, '$.source_mtime') = f.mtime
+     AND json_extract(payload_json, '$.file_id') = +f.id
+     AND json_extract(payload_json, '$.source_size') = +f.size
+     AND json_extract(payload_json, '$.source_mtime') = +f.mtime
      ORDER BY updated_at_ms DESC LIMIT 128) j))
 ) AS result_json FROM files f JOIN items i ON i.id = f.item_id
 JOIN libraries l ON l.id = i.library_id

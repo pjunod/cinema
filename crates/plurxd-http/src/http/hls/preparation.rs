@@ -1468,7 +1468,19 @@ pub(super) fn preserve_prepared_audio(
         .as_ref()
         .and_then(plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec)
         .is_some();
-    if same_track_and_route && !full_encode && (!predecessor_muxed_copy || keeps_muxed_copy) {
+    // A lossless encode is qualified per player (its sink's declared
+    // `lossless_encode_layouts`), so it is re-resolved under today's rules
+    // rather than inherited: a predecessor planned before the declaration
+    // existed would otherwise carry FLAC to a player that never tested it.
+    let predecessor_lossless_encode = predecessor
+        .audio_delivery
+        .as_ref()
+        .is_some_and(|audio| audio.transcodes() && !audio.is_lossy_encode());
+    if same_track_and_route
+        && !full_encode
+        && !predecessor_lossless_encode
+        && (!predecessor_muxed_copy || keeps_muxed_copy)
+    {
         candidate.audio_delivery = predecessor.audio_delivery.clone();
     } else if let Some(claim) = &candidate.audio_claim {
         let selected = candidate
@@ -2969,7 +2981,7 @@ pub(super) enum PreparationStageRefusal {
     ReservationSettlementDeadline,
     PrimeFailed,
     PrimeNotReady,
-    AndroidFelRunwayUnavailable,
+    FelRunwayUnavailable,
     ActivationRefused,
     ActivationError,
     ActivationTaskClosed,
@@ -3982,12 +3994,16 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                 PreparationStageRefusal::PrimeNotReady,
             );
         }
-        if successor_owner == state.node_id
-            && single_variant
-            && processing.is_some_and(|delivery| delivery.may_wait_for_private_runway)
-        {
+        let private_runway_head_start = super::processed_upgrade::fel_offer_head_start_ms(platform)
+            .filter(|_| {
+                successor_owner == state.node_id
+                    && staged_request.presentation == crate::transcode::Presentation::Vod
+                    && candidate.continuous_media.is_none()
+                    && processing.is_some_and(|delivery| delivery.may_wait_for_private_runway)
+            });
+        if let Some(head_start_ms) = private_runway_head_start {
             use super::processed_upgrade::{
-                android_fel_minimum_runway, android_fel_offer_interval, SUCCESSOR_MAX_HEAD_START_MS,
+                fel_minimum_runway, fel_offer_interval, SUCCESSOR_MAX_HEAD_START_MS,
             };
 
             let runway = tokio::select! {
@@ -4000,9 +4016,12 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                 ) => runway.ok().flatten(),
             };
             let Some(runway) = runway else {
+                tracing::info!(target: "plurxd::http::hls",
+                    session = %crate::transcode::session_log_id(session_id),
+                    cause = "no_attachment", "FEL successor runway not ready");
                 return PreparationStageOutcome::refused(
                     session_id,
-                    PreparationStageRefusal::AndroidFelRunwayUnavailable,
+                    PreparationStageRefusal::FelRunwayUnavailable,
                 );
             };
             let fill = async {
@@ -4014,13 +4033,14 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     if viewer.is_some_and(|ms| {
                         ms > resume_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS)
                     }) {
-                        return false;
+                        return Err("viewer_passed_switch");
                     }
-                    let offer = viewer.and_then(|ms| android_fel_offer_interval(ms, resume_ms));
+                    let offer =
+                        viewer.and_then(|ms| fel_offer_interval(ms, resume_ms, head_start_ms));
                     let in_offer_window = offer.is_some();
-                    let interval = offer.unwrap_or_else(|| android_fel_minimum_runway(resume_ms));
+                    let interval = offer.unwrap_or_else(|| fel_minimum_runway(resume_ms));
                     if runway.prepare(interval).await && in_offer_window {
-                        return true;
+                        return Ok(());
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
@@ -4028,7 +4048,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             let ready = tokio::select! {
                 biased;
                 () = active.cancelled.cancelled() => None,
-                ready = tokio::time::timeout_at(prime_deadline.into(), fill) => Some(ready.unwrap_or(false)),
+                ready = tokio::time::timeout_at(prime_deadline.into(), fill) => Some(ready.unwrap_or(Err("deadline"))),
             };
             // Readiness retires the frontier. On failure or cancellation the
             // reservation guard shuts down this exact owner. Keep that cleanup
@@ -4039,10 +4059,15 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     PreparationStageCancellation::PrimeReadiness,
                 );
             };
-            if !ready {
+            if let Err(cause) = ready {
+                let layout = runway.layout_name().await;
+                tracing::info!(target: "plurxd::http::hls",
+                    session = %crate::transcode::session_log_id(session_id),
+                    cause, layout,
+                    "FEL successor runway not ready");
                 return PreparationStageOutcome::refused(
                     session_id,
-                    PreparationStageRefusal::AndroidFelRunwayUnavailable,
+                    PreparationStageRefusal::FelRunwayUnavailable,
                 );
             }
         }
@@ -4247,6 +4272,15 @@ fn arm_preparation_deadline(active: ActivePreparedSuccessor) {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(deadline_ms.max(0) as u64)).await;
         if let Some(active) = take_active_preparation(&staged_incarnation_id) {
+            // The one place a reap is visible in the log: correlate it with a
+            // client that withdrew on its own `expires_in_ms` deadline.
+            tracing::info!(
+                target: "plurxd::http::hls",
+                session = %crate::transcode::session_log_id(&active.preparation.session_id),
+                playback = %active.preparation.playback_id,
+                staged_ms = unix_ms().saturating_sub(active.preparation.now_ms),
+                "prepared successor reached its deadline uncommitted; reaping it"
+            );
             settle_cancelled_preparation(active, "prepared successor expired").await;
         }
     });

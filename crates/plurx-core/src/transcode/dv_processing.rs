@@ -1146,6 +1146,46 @@ pub fn el_pairing_refusal_message(reason: &str) -> Option<&str> {
         .filter(|message| !message.is_empty())
 }
 
+/// What the catalogue's whole-title pass over this exact source proved about
+/// its layer pairing, recorded in an enhancement-layer receipt.
+///
+/// The F+ pass (`segment_decode_render --refit-stats`) applies the renderer's
+/// own strict rule to every picture of the title, so its record is that rule's
+/// answer, not a prediction of it. It never decides whether a window composes:
+/// the rule each window runs under does, and a window can refuse in a proven
+/// title (a start the layers do not share) or pair in a refused one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DvTitlePairing {
+    /// No complete whole-title pass for this source, stream and helper.
+    Unproven,
+    /// Every picture of the title paired. `identity` names that pass.
+    Proven { identity: DvDigest },
+    /// The pass refused the title because its layers do not pair.
+    Refused { reason: String },
+}
+
+/// The identity of one complete whole-title pairing pass.
+pub(crate) fn dv_title_pairing_identity(
+    source_size: i64,
+    source_mtime: i64,
+    video_index: i64,
+    helper_identity: &str,
+    frames: i64,
+    curve_digest: &str,
+) -> DvDigest {
+    let mut digest = Sha256::new();
+    digest.update(b"plurx.dv.title-pairing.v1\0");
+    for value in [source_size, source_mtime, video_index, frames] {
+        digest.update(value.to_be_bytes());
+    }
+    for text in [helper_identity, curve_digest] {
+        digest.update((text.len() as u64).to_be_bytes());
+        digest.update(text.as_bytes());
+    }
+    DvDigest(hex::encode(digest.finalize()))
+}
+
 impl DvFallbackReason {
     /// The fallback a classified refusal code names, if it names one.
     pub fn from_refusal_code(code: &str) -> Option<Self> {
@@ -1739,7 +1779,35 @@ fn completed_window_trailer(init: &crate::fmp4::Init) -> Vec<u8> {
     trailer
 }
 
-fn completed_target_policy(export: DvExportPolicy) -> Result<DvTargetPolicy, DvContractError> {
+/// Helper identities of a composed FEL picture: base and enhancement layers
+/// composed in integers as ETSI GS CCM 001 specifies, `vdr_in_max` clamp
+/// included (`tools/dv_processing/fel_compose.h`).
+pub const FEL_RGB48_EXPORT: &str = "pq-ccm001-rgb48-v1";
+pub const FEL_YUV420P10_EXPORT: &str = "pq-ccm001-yuv420p10-v1";
+/// Helper identities of a base-layer-plus-RPU picture, which composes
+/// nothing: the helper refuses the composed identities for it.
+pub const BASE_RGB48_EXPORT: &str = "pq-bilinear-rgb48-v1";
+pub const BASE_YUV420P10_EXPORT: &str = "pq-bilinear-yuv420p10-v1";
+/// The composition every composed frame's receipt names (`FEL_COMPOSE_METHOD`).
+pub const FEL_COMPOSITION: &str = "ccm001-integer-v1";
+
+/// `composed` marks an FEL picture. Its composition decides the output bytes,
+/// so it is part of the parameters digest; base-layer output keeps its own.
+fn completed_target_policy(
+    export: DvExportPolicy,
+    composed: bool,
+) -> Result<DvTargetPolicy, DvContractError> {
+    let parameters = if composed {
+        let bytes = serde_json::to_vec(&(
+            "fel-composition-export-v1",
+            FEL_COMPOSITION,
+            export.target_parameters(),
+        ))
+        .expect("bounded composed export policy serializes");
+        DvDigest(hex::encode(Sha256::digest(bytes)))
+    } else {
+        export.target_parameters()
+    };
     if let Some(display) = export.display_target() {
         // Refuse an unresolved proposal before it can become a completed plan.
         if display.is_sdr() {
@@ -1748,16 +1816,11 @@ fn completed_target_policy(export: DvExportPolicy) -> Result<DvTargetPolicy, DvC
             display.output_metadata()?;
         }
         let floor = display.mastering().min_1e4_nits;
-        let mut target = DvTargetPolicy::new(
-            2,
-            display.nits() * 1000,
-            floor / 10,
-            export.target_parameters(),
-        )?;
+        let mut target = DvTargetPolicy::new(2, display.nits() * 1000, floor / 10, parameters)?;
         target.black_1e4_nits = Some(floor);
         Ok(target)
     } else {
-        DvTargetPolicy::new(1, 10_000_000, 5, export.target_parameters())
+        DvTargetPolicy::new(1, 10_000_000, 5, parameters)
     }
 }
 
@@ -2121,7 +2184,7 @@ pub fn dv_plan_completed_window(
             },
         );
     }
-    let target = completed_target_policy(input.export_policy)?;
+    let target = completed_target_policy(input.export_policy, full_fel)?;
     if input.destination == DvDestination::Sdr {
         if !input
             .export_policy
@@ -2315,6 +2378,26 @@ pub fn processed_destination(inputs: &ProcessedDestinationInputs<'_>) -> Process
         }
         Ok(Some(_)) | Err(_) => ProcessedDestination::None,
     }
+}
+
+/// Whether a copy of this source's HDR10 base layer has a processed upgrade to
+/// move to ([`processed_destination`]). Every destination of such a copy needs
+/// the one HDR processing choice, so nothing else about the display matters.
+pub fn base_copy_upgrade_admitted(hdr_processing: bool, catalog: &DolbyVisionFacts) -> bool {
+    matches!(
+        processed_destination(&ProcessedDestinationInputs {
+            preferences: DvPreferences {
+                hdr_processing,
+                ..DvPreferences::default()
+            },
+            display_target_enabled: false,
+            sdr_display: false,
+            copy_preserves_dv: false,
+            copy_converts_dv: false,
+            catalog,
+        }),
+        ProcessedDestination::Admitted(_)
+    )
 }
 
 pub fn resolve_dv_processing(input: &DvResolutionInput) -> Result<DvSelection, DvContractError> {
@@ -2675,6 +2758,8 @@ impl DvFelMetadata {
             }
         }
         let nlq = mapping.nlq.as_ref().ok_or_else(invalid)?;
+        // The field bounds of `nlq_clip_is_bounded` (nlq_clipping.h). The
+        // composer applies the vdr_in_max clamp, so a limit that binds is fine.
         for comp in 0..3 {
             let offset = u64::from(nlq.nlq_offset[comp]);
             let slope = nlq.linear_deadzone_slope[comp];
@@ -2689,12 +2774,6 @@ impl DvFelMetadata {
                 || maximum_integer > 1
                 || maximum_fraction >= 8_388_608
             {
-                return Err(invalid());
-            }
-            let worst = (2 * offset.max(1023 - offset) - 1) * slope + 2 * threshold;
-            let maximum = maximum_integer * 8_388_608 + maximum_fraction;
-            // Same all-code bound and binary32 rounding reserve as C NLQ.
-            if worst > 2 * 8_388_608 || worst != 0 && worst + 256 > 2 * maximum {
                 return Err(invalid());
             }
         }
@@ -3089,8 +3168,23 @@ pub struct DvProcessingReceipt {
     observation_complete: bool,
     terminal_failure: Option<DvFallbackReason>,
     scope: DvEvidenceScope,
+    /// The title's scan-time pairing record; `None` when this window used no
+    /// enhancement layer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title_pairing: Option<DvTitlePairing>,
 }
 impl DvProcessingReceipt {
+    /// Record what the whole-title pass proved. A receipt that composed no
+    /// enhancement layer has no pairing to cite and keeps none.
+    pub fn with_title_pairing(mut self, pairing: DvTitlePairing) -> Self {
+        if self.title_pairing.is_some() {
+            self.title_pairing = Some(pairing);
+        }
+        self
+    }
+    pub fn title_pairing(&self) -> Option<&DvTitlePairing> {
+        self.title_pairing.as_ref()
+    }
     /// Bind completed private-window evidence to the publication that actually
     /// consumed it. This is called only after the existing sink commits bytes.
     pub fn bind_publication(
@@ -3363,6 +3457,7 @@ pub fn dv_receipt_completed_window(
         observation_complete: true,
         terminal_failure: None,
         scope: DvEvidenceScope::ProductionRoute,
+        title_pairing: requires_el.then_some(DvTitlePairing::Unproven),
     })
 }
 
@@ -3775,6 +3870,8 @@ impl DvIntervalObserver {
             observation_complete,
             terminal_failure: self.terminal_failure,
             scope: self.plan.capability.scope,
+            title_pairing: (self.plan.graph.strategy != DvStrategy::BaseRpuToHdr10)
+                .then_some(DvTitlePairing::Unproven),
         })
     }
 }

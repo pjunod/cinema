@@ -433,9 +433,10 @@ mod background_pass_tests {
         );
         let ctx = state.reconcile_context();
         let mut cursor = String::new();
-        let report = reconcile_retired_against(ctx, &engines, &mut cursor, 400, false)
-            .await
-            .expect("pass");
+        let report =
+            reconcile_retired_against(ctx, &engines, &BTreeMap::new(), &mut cursor, 400, false)
+                .await
+                .expect("pass");
         assert_eq!(
             (
                 report.retired,
@@ -477,10 +478,104 @@ mod background_pass_tests {
 
         // A second pass finds nothing left to retire; a learner's pass
         // ignores rows that name another node.
-        let again = reconcile_retired_against(ctx, &engines, &mut cursor, 400, true)
-            .await
-            .expect("pass");
+        let again =
+            reconcile_retired_against(ctx, &engines, &BTreeMap::new(), &mut cursor, 400, true)
+                .await
+                .expect("pass");
         assert_eq!((again.retired, again.replaced), (0, 0));
+    }
+
+    /// A retry made while the inventory was unknown names the engine its
+    /// failure named. Once its target reports another, that forced, still
+    /// queued retry is replaced like any other request nothing claims: it
+    /// ends, and the rebuild it asked for is queued under the live engine.
+    #[tokio::test]
+    async fn the_background_pass_replaces_a_stranded_admin_retry() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let (live, old) = ("a".repeat(64), "b".repeat(64));
+        let local = state.node_id.clone();
+        let original = queued(&state, "stranded-retry", &old, &local).await;
+        let claimed = state
+            .store
+            .claim_analysis_request(&local, 10, 1_010)
+            .await
+            .expect("claim")
+            .expect("claimed");
+        assert_eq!(claimed.request_id, original.request_id);
+        assert!(state
+            .store
+            .fail_analysis_request(
+                &original.request_id,
+                &local,
+                claimed.fence,
+                "index_source_io",
+                11
+            )
+            .await
+            .expect("fail"));
+        let retry = state
+            .store
+            .retry_analysis_request_admin(&original.request_id, "stranded-retry-forced", 20, None)
+            .await
+            .expect("retry")
+            .expect("a successor");
+        assert_eq!(
+            (retry.pipeline_version.as_str(), retry.force_rebuild),
+            (old.as_str(), true),
+            "an unknown inventory judges nothing"
+        );
+
+        let engines = inventory(&[(local.as_str(), live.as_str())], Some(&[local.as_str()]));
+        let mut cursor = String::new();
+        let report = reconcile_retired_against(
+            state.reconcile_context(),
+            &engines,
+            &BTreeMap::new(),
+            &mut cursor,
+            400,
+            false,
+        )
+        .await
+        .expect("pass");
+        assert_eq!((report.retired, report.replaced), (1, 1));
+        let stranded = state
+            .store
+            .analysis_request(&retry.request_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            (stranded.state.as_str(), stranded.last_error_code.as_str()),
+            ("cancelled", "request_reconciled")
+        );
+        let page = state
+            .store
+            .analysis_reconciliation_page("", 100)
+            .await
+            .expect("page");
+        let successor = page
+            .iter()
+            .find(|row| row.file_id == original.file_id && row.state == "queued")
+            .expect("the rebuild is queued under the live engine");
+        assert_eq!(
+            (
+                successor.pipeline_version.as_str(),
+                successor.target_node_id.as_str(),
+                successor.force_rebuild
+            ),
+            (live.as_str(), local.as_str(), true)
+        );
+        // The failure it retried names a retired engine: it is no cause.
+        let live_engines = plurx_core::store::LiveAnalysisEngines {
+            engines: [(local.clone(), live.clone())].into(),
+            members: None,
+        };
+        let overview = state
+            .store
+            .job_overview(1_000, Some(&live_engines))
+            .await
+            .expect("overview");
+        assert!(overview.causes.is_empty(), "{:?}", overview.causes);
     }
 
     /// The subtitle half of the pass. Backfill rows are retired and left for
@@ -516,23 +611,26 @@ mod background_pass_tests {
         let engines = inventory(&[(local.as_str(), live.as_str())], Some(&[local.as_str()]));
         let ctx = state.reconcile_context();
         let mut cursor = String::new();
-        let learner = reconcile_retired_against(ctx, &engines, &mut cursor, 400, true)
-            .await
-            .expect("learner pass");
+        let learner =
+            reconcile_retired_against(ctx, &engines, &BTreeMap::new(), &mut cursor, 400, true)
+                .await
+                .expect("learner pass");
         assert_eq!(learner.retired_subtitles, 0, "voters retire these");
         let partial = inventory(
             &[(local.as_str(), live.as_str())],
             Some(&[local.as_str(), "silent-member"]),
         );
         let mut cursor = String::new();
-        let silent = reconcile_retired_against(ctx, &partial, &mut cursor, 400, false)
-            .await
-            .expect("partial pass");
+        let silent =
+            reconcile_retired_against(ctx, &partial, &BTreeMap::new(), &mut cursor, 400, false)
+                .await
+                .expect("partial pass");
         assert_eq!(silent.retired_subtitles, 0, "a member has not reported");
         let mut cursor = String::new();
-        let report = reconcile_retired_against(ctx, &engines, &mut cursor, 400, false)
-            .await
-            .expect("pass");
+        let report =
+            reconcile_retired_against(ctx, &engines, &BTreeMap::new(), &mut cursor, 400, false)
+                .await
+                .expect("pass");
         assert_eq!((report.retired_subtitles, report.replaced), (2, 0));
 
         let page = state
@@ -560,9 +658,10 @@ mod background_pass_tests {
         assert_eq!(left, expected);
 
         let mut cursor = String::new();
-        let again = reconcile_retired_against(ctx, &engines, &mut cursor, 400, false)
-            .await
-            .expect("pass");
+        let again =
+            reconcile_retired_against(ctx, &engines, &BTreeMap::new(), &mut cursor, 400, false)
+                .await
+                .expect("pass");
         assert_eq!(again.retired_subtitles, 0);
     }
 
@@ -600,10 +699,16 @@ mod background_pass_tests {
         }
         let engines = inventory(&[(local.as_str(), live.as_str())], Some(&[local.as_str()]));
         let mut cursor = String::new();
-        let report =
-            reconcile_retired_against(state.reconcile_context(), &engines, &mut cursor, 400, false)
-                .await
-                .expect("pass");
+        let report = reconcile_retired_against(
+            state.reconcile_context(),
+            &engines,
+            &BTreeMap::new(),
+            &mut cursor,
+            400,
+            false,
+        )
+        .await
+        .expect("pass");
         assert_eq!(report.retired_subtitles, 0);
         for (row, expected) in rows.iter().zip(["cancelled", "queued"]) {
             let after = state
@@ -616,6 +721,380 @@ mod background_pass_tests {
         }
     }
 
+    /// A submitted request is as stranded as a queued one while its build
+    /// names a retired engine: no worker takes that build. One whose engine
+    /// still runs is the worker's.
+    #[tokio::test]
+    async fn a_submitted_request_of_a_retired_engine_is_replaced() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let (live, old) = ("a".repeat(64), "b".repeat(64));
+        let local = state.node_id.clone();
+        let mut rows = Vec::new();
+        for (name, engine) in [("built-current", &live), ("built-retired", &old)] {
+            let row = queued(&state, name, engine, &local).await;
+            let claimed = state
+                .store
+                .claim_analysis_request(&local, row.not_before_ms.max(10), i64::MAX / 2)
+                .await
+                .expect("claim")
+                .expect("claimable");
+            assert_eq!(claimed.request_id, row.request_id);
+            // The current row's build is one this binary makes; the other's
+            // recipe does not matter, since its engine is gone.
+            let file = state
+                .store
+                .get_file(claimed.file_id)
+                .await
+                .expect("read file")
+                .expect("file");
+            let (video, _) =
+                crate::fragindex::video_identity_options_any_node(state.store.as_ref(), &file)
+                    .await
+                    .expect("identities")[0]
+                    .clone();
+            let source = "c".repeat(64);
+            let pipeline = crate::fragment_index_cluster::pipeline_digest(&file, engine, video);
+            let job = plurx_core::store::NewClusterFragmentIndexJob {
+                cache_key: plurx_core::store::cluster_fragment_index_key(
+                    claimed.file_id,
+                    claimed.source_size,
+                    claimed.source_mtime,
+                    &source,
+                    &pipeline,
+                )
+                .expect("cache key"),
+                file_id: claimed.file_id,
+                source_size: claimed.source_size,
+                source_mtime: claimed.source_mtime,
+                source_sha256: source,
+                pipeline_sha256: pipeline,
+                priority: claimed.priority.clone(),
+                trigger: claimed.trigger.clone(),
+                target_node_id: claimed.target_node_id.clone(),
+                not_before_ms: 11,
+                created_at_ms: 11,
+            };
+            assert!(state
+                .store
+                .submit_fragment_index_analysis(&claimed, &job, 11)
+                .await
+                .expect("submit"));
+            rows.push(row.request_id);
+        }
+        let engines = inventory(&[(local.as_str(), live.as_str())], Some(&[local.as_str()]));
+        let mut cursor = String::new();
+        let report = reconcile_retired_against(
+            state.reconcile_context(),
+            &engines,
+            &BTreeMap::new(),
+            &mut cursor,
+            400,
+            false,
+        )
+        .await
+        .expect("pass");
+        assert_eq!((report.retired, report.replaced), (1, 1));
+        for (id, expected) in rows.iter().zip(["submitted", "cancelled"]) {
+            let after = state
+                .store
+                .analysis_request(id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(after.state, expected);
+        }
+        let current = state
+            .store
+            .analysis_request(&rows[0])
+            .await
+            .expect("read")
+            .expect("row");
+        let preview = candidate_in(state.reconcile_context(), &current, &engines.engines, false)
+            .await
+            .expect("preview");
+        assert_eq!((preview.reason, preview.eligible), ("worker_owned", false));
+        let mut cursor = String::new();
+        let again = reconcile_retired_against(
+            state.reconcile_context(),
+            &engines,
+            &BTreeMap::new(),
+            &mut cursor,
+            400,
+            false,
+        )
+        .await
+        .expect("pass");
+        assert_eq!((again.retired, again.replaced), (0, 0));
+    }
+
+    /// A request whose build is queued under `pipeline`, as the analysis
+    /// worker leaves it.
+    async fn submitted(
+        state: &AppState,
+        file: &plurx_core::domain::MediaFile,
+        name: &str,
+        engine: &str,
+        identity: &str,
+        pipeline: String,
+    ) -> AnalysisRequest {
+        let row = state
+            .store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                request_id: format!("recipe-{name}"),
+                file_id: file.id,
+                source_size: file.size,
+                source_mtime: file.mtime,
+                component: "fragment_index".into(),
+                pipeline_version: engine.into(),
+                video_identity: identity.into(),
+                requested_generation: format!("{name}-generation"),
+                priority: "normal".into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: state.node_id.clone(),
+                not_before_ms: 1,
+                created_at_ms: 1,
+            })
+            .await
+            .expect("enqueue");
+        let claimed = state
+            .store
+            .claim_analysis_request(&state.node_id, 10, i64::MAX / 2)
+            .await
+            .expect("claim")
+            .expect("claimable");
+        assert_eq!(claimed.request_id, row.request_id);
+        let source = "c".repeat(64);
+        let job = plurx_core::store::NewClusterFragmentIndexJob {
+            cache_key: plurx_core::store::cluster_fragment_index_key(
+                file.id, file.size, file.mtime, &source, &pipeline,
+            )
+            .expect("cache key"),
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            source_sha256: source,
+            pipeline_sha256: pipeline,
+            priority: claimed.priority.clone(),
+            trigger: claimed.trigger.clone(),
+            target_node_id: claimed.target_node_id.clone(),
+            not_before_ms: 11,
+            created_at_ms: 11,
+        };
+        assert!(state
+            .store
+            .submit_fragment_index_analysis(&claimed, &job, 11)
+            .await
+            .expect("submit"));
+        state
+            .store
+            .analysis_request(&row.request_id)
+            .await
+            .expect("read")
+            .expect("row")
+    }
+
+    /// A release that changes the copy recipe strands the builds queued under
+    /// the old one although the engine still runs. Each is replaced once, and
+    /// only when every member is known to run this build; every recipe some
+    /// node still makes, whatever its Dolby Vision capability, is left alone.
+    #[tokio::test]
+    async fn a_build_of_a_retired_recipe_is_replaced_only_when_every_member_agrees() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let local = state.node_id.clone();
+        let (engine, peers_engine) = ("a".repeat(64), "b".repeat(64));
+        let library = state
+            .store
+            .create_library(&NewLibrary {
+                name: "Recipes".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/missing-recipes".into()],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item = state
+            .store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Recipes".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let file_id = state
+            .store
+            .upsert_file(
+                item,
+                "/missing-recipes/movie.mkv",
+                100,
+                1,
+                &ProbeResult {
+                    video_codec: Some("hevc".into()),
+                    hdr: Some("dolby_vision".into()),
+                    ..ProbeResult::default()
+                },
+            )
+            .await
+            .expect("file");
+        let file = state
+            .store
+            .get_file(file_id)
+            .await
+            .expect("read file")
+            .expect("file");
+        let videos = crate::fragindex::video_identity_options_any_node(state.store.as_ref(), &file)
+            .await
+            .expect("identities");
+        assert!(videos.len() > 1, "the fixture has more than one recipe");
+        let mut kept = Vec::new();
+        for (index, (video, identity)) in videos.iter().enumerate() {
+            // Alternate the engines: a recipe the peer's engine yields is as
+            // live as one of this node's.
+            let made_by = [&engine, &peers_engine][index % 2];
+            let digest = crate::fragment_index_cluster::pipeline_digest(&file, made_by, *video);
+            kept.push(
+                submitted(
+                    &state,
+                    &file,
+                    &format!("kept-{index}"),
+                    &engine,
+                    identity,
+                    digest,
+                )
+                .await,
+            );
+        }
+        let stranded = submitted(
+            &state,
+            &file,
+            "stranded",
+            &engine,
+            "an identity of the old recipe",
+            "d".repeat(64),
+        )
+        .await;
+        let live = inventory(
+            &[
+                (local.as_str(), engine.as_str()),
+                ("peer", peers_engine.as_str()),
+            ],
+            Some(&[local.as_str(), "peer"]),
+        );
+        let ctx =
+            |build: &'static str| crate::background_jobs::analysis_reconcile::ReconcileContext {
+                build,
+                ..state.reconcile_context()
+            };
+        let builds = |peer: Option<&str>| {
+            peer.map(|build| ("peer".to_owned(), build.to_owned()))
+                .into_iter()
+                .collect::<BTreeMap<_, _>>()
+        };
+        let silent = inventory(
+            &[(local.as_str(), engine.as_str())],
+            Some(&[local.as_str(), "peer"]),
+        );
+        let unread = inventory(
+            &[
+                (local.as_str(), engine.as_str()),
+                ("peer", peers_engine.as_str()),
+            ],
+            None,
+        );
+        for (why, inventory, build, peer) in [
+            ("a peer on another build", &live, "v1", Some("v0")),
+            ("a peer too old to say", &live, "v1", None),
+            ("a silent member", &silent, "v1", Some("v1")),
+            ("unread membership", &unread, "v1", Some("v1")),
+            ("a build with no name", &live, "unknown", Some("unknown")),
+            ("a changed checkout", &live, "v1-dirty", Some("v1-dirty")),
+        ] {
+            let report = reconcile_retired_against(
+                ctx(build),
+                inventory,
+                &builds(peer),
+                &mut String::new(),
+                400,
+                false,
+            )
+            .await
+            .expect("pass");
+            assert_eq!((report.retired, report.replaced), (0, 0), "{why}");
+        }
+
+        let agreed = builds(Some("v1"));
+        let mut cursor = String::new();
+        let report = reconcile_retired_against(ctx("v1"), &live, &agreed, &mut cursor, 400, false)
+            .await
+            .expect("pass");
+        assert_eq!(
+            (report.retired, report.retired_recipe, report.replaced),
+            (1, 1, 1)
+        );
+        for row in &kept {
+            let after = state
+                .store
+                .analysis_request(&row.request_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(after.state, "submitted", "{}", row.request_id);
+        }
+        let old = state
+            .store
+            .analysis_request(&stranded.request_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            (old.state.as_str(), old.last_error_code.as_str()),
+            ("cancelled", "request_reconciled")
+        );
+        let build = state
+            .store
+            .cluster_fragment_index_job(&stranded.result_cache_key, &local)
+            .await
+            .expect("read build");
+        assert!(
+            build.is_none_or(|build| build.state != "queued"),
+            "the build nobody can make leaves the queue with its request"
+        );
+        let page = state
+            .store
+            .analysis_reconciliation_page("", 100)
+            .await
+            .expect("page");
+        let successors = page
+            .iter()
+            .filter(|row| row.state == "queued")
+            .collect::<Vec<_>>();
+        assert_eq!(successors.len(), 1);
+        assert_eq!(
+            (
+                successors[0].pipeline_version.as_str(),
+                successors[0].target_node_id.as_str(),
+                successors[0].video_identity.as_str(),
+            ),
+            (
+                engine.as_str(),
+                local.as_str(),
+                stranded.video_identity.as_str()
+            )
+        );
+        // A second pass, and a second voter holding the old snapshot, add
+        // nothing.
+        let mut cursor = String::new();
+        let again = reconcile_retired_against(ctx("v1"), &live, &agreed, &mut cursor, 400, false)
+            .await
+            .expect("pass");
+        assert_eq!((again.retired, again.replaced), (0, 0));
+    }
+
     /// No inventory, no retirement: an empty map is unknown, not "every
     /// engine retired".
     #[tokio::test]
@@ -626,6 +1105,7 @@ mod background_pass_tests {
         let report = reconcile_retired_against(
             state.reconcile_context(),
             &LiveAnalysisEngines::default(),
+            &BTreeMap::new(),
             &mut cursor,
             400,
             false,
@@ -664,10 +1144,16 @@ mod background_pass_tests {
             Some(&[local.as_str(), "idle-peer"]),
         );
         let mut cursor = String::new();
-        let report =
-            reconcile_retired_against(state.reconcile_context(), &engines, &mut cursor, 400, false)
-                .await
-                .expect("pass");
+        let report = reconcile_retired_against(
+            state.reconcile_context(),
+            &engines,
+            &BTreeMap::new(),
+            &mut cursor,
+            400,
+            false,
+        )
+        .await
+        .expect("pass");
         assert_eq!((report.retired, report.replaced), (0, 0));
         let after = state
             .store
@@ -704,6 +1190,7 @@ mod background_pass_tests {
         let unknown_report = reconcile_retired_against(
             state.reconcile_context(),
             &unknown,
+            &BTreeMap::new(),
             &mut unknown_cursor,
             400,
             false,
@@ -735,10 +1222,16 @@ mod background_pass_tests {
             Some(&[local.as_str(), "silent-member"]),
         );
         let mut cursor = String::new();
-        let report =
-            reconcile_retired_against(state.reconcile_context(), &engines, &mut cursor, 400, false)
-                .await
-                .expect("pass");
+        let report = reconcile_retired_against(
+            state.reconcile_context(),
+            &engines,
+            &BTreeMap::new(),
+            &mut cursor,
+            400,
+            false,
+        )
+        .await
+        .expect("pass");
         assert_eq!(
             (
                 report.retired,

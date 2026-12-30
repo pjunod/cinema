@@ -164,6 +164,11 @@ WEB_LAYOUT_PATHS = (
     "scripts/contrast-*",
     "scripts/control-reporter-browser-check",
     "scripts/js-check",
+    # `vod_web` runs on this same selection. The lab is its check, and loads
+    # the frame clock on every start.
+    "scripts/playback-frame-clock.js",
+    "scripts/playback-lab",
+    "scripts/playwright-node",
     "scripts/themes-proposed.json",
     "scripts/web-jsconfig",
     "scripts/web-types",
@@ -239,6 +244,8 @@ HELPER_TREES = (
 )
 
 RUST_GATE_ONLY_TOOLING = (
+    # The gate's macOS type-check step.
+    "scripts/check-macos-cross",
     # `make standalone-graph-check`, a prerequisite of fast-rust-gate.
     "scripts/check-standalone-graph",
     # Wraps cargo in unit-core and cluster-wal-check (`override CARGO := ...`).
@@ -297,8 +304,14 @@ RELEASE_BUILD_PATHS = (
     ".forgejo/workflows/rust-toolchain-image.yml",
     # Copied into the runtime-assets stage that package-smoke builds.
     "scripts/build-static-ffprobe",
+    # The image compares its runtime's speech engines with these inputs.
+    "scripts/build-subtitle-engine",
+    "scripts/subtitle-engine-inputs.sh",
+    "scripts/subtitle-engine-manifest.json",
+    "crates/plurxd-media-core/src/subtitle_models/self-test.wav",
+    "licenses/whisper.cpp.LICENSE.txt",
+    "licenses/whisper-models.LICENSE.txt",
     "scripts/ci-buildkit-prune",
-    "scripts/ci-execution-mode",
     "scripts/release-package-candidate",
     "tests/operations/test_release_publication.py",
     "validation/release_artifact.py",

@@ -216,7 +216,7 @@ impl TranscodeManager {
     /// The fMP4 init object this session actually publishes.
     ///
     /// Anything that opens the init by name — the exact-codec probe, the
-    /// Apple High-tier rewrite — must ask, because a fenced successor names
+    /// Dolby Vision record check — must ask, because a fenced successor names
     /// its init after its ownership epoch. `None` for an unknown session.
     pub async fn session_init_object(&self, session_id: &str) -> Option<String> {
         if self.vod.session_file_id(session_id).await.is_some() {
@@ -1403,6 +1403,23 @@ impl TranscodeManager {
             .map(|session| session.control.clone());
         if let Some(control) = control {
             control.record_desired_persisted(digest).await;
+        }
+    }
+
+    /// Leave this ask to a later exchange, on whichever engine owns the
+    /// session ([`crate::playback_control::ControlState::defer_preparation_ask`]).
+    pub async fn defer_preparation_ask(&self, session_id: &str, digest: &str) {
+        if self.vod.defer_preparation_ask(session_id, digest).await {
+            return;
+        }
+        let control = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .map(|session| session.control.clone());
+        if let Some(control) = control {
+            control.defer_preparation_ask(digest).await;
         }
     }
 

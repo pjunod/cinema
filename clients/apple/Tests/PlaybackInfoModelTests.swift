@@ -141,9 +141,13 @@ final class PlaybackInfoModelTests: XCTestCase {
 
         // Fields this client cannot measure, whose home is a reading page.
         let unsupported = applePlaybackInfoFields.filter { !$0.measuredHere && $0.home.isTopic && $0.appliesTo.contains(.transcode) }
-        for field in unsupported {
+        for field in unsupported where field.id != "finding" {
             XCTAssertTrue(transcode.availability.contains { $0.id == field.id }, field.id)
         }
+        // The finding is a sentence: without one, nothing is missing.
+        XCTAssertFalse(transcode.availability.contains { $0.id == "finding" })
+        // What nothing can ever measure is not a missing reading of this session.
+        XCTAssertFalse((transcode.availability + live.availability).contains { $0.id == "source_read" || $0.reason == "no measurement exists" })
 
         // A pending reading is not listed.
         let pending = PlaybackInfoModel.build(snapshot(.transcode, readings: [], absences: ["stalls": .pending]))
@@ -534,6 +538,29 @@ final class PlaybackInfoModelTests: XCTestCase {
         let document = PlaybackInfoModel.build(snapshot(.transcode, sent: accepted))
         assertSourceOnly(document.groups(.audio).compactMap(\.comparison).first, "another soundtrack")
         XCTAssertNotEqual(document.groups(.picture).compactMap(\.comparison).first?.provenance, .sourceOnly)
+    }
+
+    func testACopiedSiblingIsWhatIsSentWithItsObjectAudio() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let source = PlaybackSourceFacts(audioCodec: "truehd", audioChannels: 8, audioBitrateBps: 4_000_000,
+                                         audioLanguage: "eng", audioObjects: "truehd_atmos")
+        func table(_ audio: String) throws -> PlaybackComparison {
+            let wire = #"{"session":{"kind":"hls","id":"s"},"audio":\#(audio)}"#
+            let sent = try decoder.decode(SentStream.self, from: Data(wire.utf8))
+            let accepted = SentStreamKey(kind: "hls", id: "s", audioSourceIndex: 0).accept(sent)
+            return try XCTUnwrap(PlaybackComparison.audio(kind: .directStream, source: source, sent: accepted))
+        }
+        // The film's own Atmos E-AC-3, sent in place of the selected TrueHD.
+        let sibling = try table(#"{"action":{"value":"copy","basis":"planned"},"source_index":{"value":0,"basis":"planned"},"codec":{"value":"eac3","basis":"planned"},"channels":{"value":6,"basis":"planned"},"object_audio":{"value":"eac3_joc","basis":"planned"}}"#)
+        XCTAssertFalse(sibling.originalTrack)
+        XCTAssertEqual(sibling.row("Codec")?.changed, true)
+        XCTAssertEqual(sibling.row("Channels")?.sent, "5.1")
+        XCTAssertNil(sibling.row("Bitrate")?.sent, "the TrueHD's bitrate is not the sibling's")
+        XCTAssertEqual(sibling.row("Object audio")?.sent, "Dolby Atmos")
+        let encode = try table(#"{"action":{"value":"encode","basis":"planned"},"codec":{"value":"eac3","basis":"planned"}}"#)
+        XCTAssertEqual(encode.row("Object audio")?.sent, "Not carried")
+        XCTAssertTrue(try table(#"{"action":{"value":"copy","basis":"planned"}}"#).originalTrack)
     }
 
     func testAFailedPollWithNoSampleLeavesTheAdapterWithoutADescription() {

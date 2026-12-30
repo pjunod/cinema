@@ -1,5 +1,6 @@
 //! Delay delivery of a real native result held by its original worker.
 //! No native call, outcome, File, owner, receipt or operation is fabricated.
+use crate::resource_custody::codec_v2::scratch::OutputKey;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -11,6 +12,8 @@ pub(super) enum Kind {
     BootstrapRoot,
     BootstrapTraversal,
     BootstrapChild,
+    /// Its temporary file exists and has no byte yet.
+    PublicationAcquired,
     Publication,
     Sync,
     ReaderRead,
@@ -24,6 +27,7 @@ pub(super) enum Kind {
 enum Selector {
     Operation(Uuid),
     NextMember(Uuid),
+    Output(Uuid, OutputKey),
 }
 type Key = (Kind, Selector);
 #[derive(Default)]
@@ -67,6 +71,10 @@ impl Gate {
     /// The operation is bound before the original entry sender is consumed.
     pub(super) fn install_next(kind: Kind, member: Uuid) -> Self {
         Self::install_selector(kind, Selector::NextMember(member))
+    }
+    /// Select the publication of this output, whoever queues it.
+    pub(super) fn install_output(member: Uuid, output: OutputKey) -> Self {
+        Self::install_selector(Kind::Publication, Selector::Output(member, output))
     }
     pub(super) async fn reached(&self) -> tokio::task::Id {
         self.delay.reached.notified().await;
@@ -129,8 +137,16 @@ pub(super) fn bind_job(kind: Kind, operation: Uuid, job: tokio::task::Id) {
 /// Bind a member selector to the already registered job and its actual IO.
 /// This creates only a fixture lookup alias, never an operation or native owner.
 pub(super) fn bind_next(kind: Kind, member: Uuid, operation: Uuid, job: tokio::task::Id) {
+    bind_selected((kind, Selector::NextMember(member)), operation, job);
+}
+/// The same for a selector of one output of the member.
+pub(super) fn bind_output(member: Uuid, output: OutputKey, operation: Uuid, job: tokio::task::Id) {
+    let selector = Selector::Output(member, output);
+    bind_selected((Kind::Publication, selector), operation, job);
+}
+fn bind_selected((kind, selector): Key, operation: Uuid, job: tokio::task::Id) {
     let mut entries = registry().lock().expect("native result fixture registry");
-    if let Some(delay) = entries.get(&(kind, Selector::NextMember(member))).cloned() {
+    if let Some(delay) = entries.get(&(kind, selector)).cloned() {
         bind(&delay, operation, job);
         assert!(entries
             .insert((kind, Selector::Operation(operation)), delay)

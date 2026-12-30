@@ -1,5 +1,9 @@
 package tv.plurx.app.data
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import okhttp3.OkHttpClient
@@ -86,6 +90,21 @@ class SharedCatalogueActionsTest {
             }
             else -> 404 to buildJsonObject { put("code", "sharing_not_found"); put("message", "Not found") }
         }
+    }
+
+    /** Each step of a scrolled grid replaces the last one's request, which is not a failure to show. */
+    @Test fun aRequestItsCallerLeftIsCancelledNotFailed() = runBlocking {
+        val sent = CompletableDeferred<Unit>()
+        val client = SharedLibraryClient.forTest(OkHttpClient.Builder().addInterceptor { chain ->
+            sent.complete(Unit)
+            while (!chain.call().isCanceled()) Thread.sleep(5)
+            throw java.io.IOException("Canceled")
+        }.build())
+        var thrown: Throwable? = null
+        val asking = launch { try { client.page(library) } catch (error: Throwable) { thrown = error } }
+        sent.await()
+        asking.cancelAndJoin()
+        assertTrue("$thrown", thrown is CancellationException)
     }
 
     @Test fun manualWatchedPostsOnlyToTheBPrivateSharedRoute(): Unit = runBlocking {

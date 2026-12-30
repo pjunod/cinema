@@ -34,6 +34,7 @@ fn source_probe_work_pairs_each_class_with_its_budget() {
         super::SourceProbeWork {
             class: crate::process_control::ChildClass::Realtime,
             budget: Duration::from_secs(2),
+            cache_admission: true,
         }
     );
     assert_eq!(
@@ -41,6 +42,7 @@ fn source_probe_work_pairs_each_class_with_its_budget() {
         super::SourceProbeWork {
             class: crate::process_control::ChildClass::Background,
             budget: super::READINESS_PROBE_TIME,
+            cache_admission: false,
         }
     );
 }
@@ -312,6 +314,115 @@ async fn live_tv_running_work_ends_when_the_fence_closes_during_a_loss() {
     assert!(!authority.running(admitted));
 }
 
+/// A held request waits for what is left of the outage's grace, not a grace of
+/// its own, and one that arrives after the outage expired is refused at once
+/// for as long as authority stays lost.
+#[tokio::test(start_paused = true)]
+async fn a_live_tv_hold_ends_with_the_outage_and_not_a_grace_after_arrival() {
+    let grace = crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+    let second = Duration::from_secs(1);
+    let (fence, authority, _task) = live_tv_authority_under_test();
+    authority.hold_for_outage_resolution().await;
+    let admitted = authority.admit().expect("authority at start");
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    fence.validation_set_ready(false).await;
+    tokio::time::sleep(grace - second).await;
+    let arrived = tokio::time::Instant::now();
+    authority.hold_for_outage_resolution().await;
+    assert!(
+        arrived.elapsed() <= second + Duration::from_millis(5),
+        "held {:?}, past the outage's own expiry",
+        arrived.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(!authority.running(admitted), "the grace has run out");
+
+    for _ in 0..2 {
+        let arrived = tokio::time::Instant::now();
+        authority.hold_for_outage_resolution().await;
+        assert_eq!(
+            arrived.elapsed(),
+            Duration::ZERO,
+            "an expired outage has nothing left to wait for"
+        );
+        tokio::time::sleep(grace + second).await;
+    }
+
+    // Authority back, then a new loss: that one has a grace of its own.
+    fence.validation_set_ready(true).await;
+    tokio::time::sleep(grace + second).await;
+    fence.validation_set_ready(false).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let hold = authority.hold_for_outage_resolution();
+    tokio::pin!(hold);
+    assert!(
+        tokio::time::timeout(second, hold.as_mut()).await.is_err(),
+        "a new outage holds again"
+    );
+    fence.validation_set_ready(true).await;
+    hold.await;
+    assert!(authority.is_ready(), "released by the recovery");
+}
+
+/// A node that starts without quorum is in an outage like any other: a held
+/// request goes as soon as authority arrives, and once the grace has passed
+/// later ones are refused at once.
+#[tokio::test(start_paused = true)]
+async fn a_live_tv_hold_resolves_on_a_node_that_starts_without_authority() {
+    let grace = crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+    let early = Duration::from_millis(800);
+    for arrives in [true, false] {
+        let fence = crate::serving_fence::ServingFence::starting_without_authority_for_test();
+        let authority = LiveTvAuthority::new(fence.authority());
+        let _task = tokio::spawn(authority.clone().serving_fence_loop(fence.subscribe()));
+        let started = tokio::time::Instant::now();
+        let hold = tokio::spawn({
+            let authority = authority.clone();
+            async move { authority.hold_for_outage_resolution().await }
+        });
+        if arrives {
+            tokio::time::sleep(early).await;
+            fence.validation_set_ready(true).await;
+            hold.await.expect("hold");
+            assert!(started.elapsed() < early + Duration::from_millis(5));
+            assert!(authority.is_ready());
+        } else {
+            hold.await.expect("hold");
+            assert!(started.elapsed() >= grace);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let late = tokio::time::Instant::now();
+            authority.hold_for_outage_resolution().await;
+            assert_eq!(late.elapsed(), Duration::ZERO, "already expired");
+        }
+    }
+}
+
+/// After an expired outage, a recovery and a new loss that reach the loop as
+/// one notification are a new outage: the old `Expired` does not answer for
+/// it, and its recovery releases the hold.
+#[tokio::test(start_paused = true)]
+async fn an_expired_live_tv_outage_does_not_answer_for_the_next_one() {
+    let grace = crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+    let (fence, authority, _task) = live_tv_authority_under_test();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    fence.validation_set_ready(false).await;
+    tokio::time::sleep(grace + Duration::from_millis(5)).await;
+    fence.validation_set_ready(true).await;
+    fence.validation_set_ready(false).await;
+    let hold = authority.hold_for_outage_resolution();
+    tokio::pin!(hold);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), hold.as_mut())
+            .await
+            .is_err(),
+        "the new outage is not over"
+    );
+    fence.validation_set_ready(true).await;
+    hold.await;
+    assert!(authority.is_ready());
+}
+
 /// The running session's own fence, through a loss inside the grace and
 /// one that outlasts it: kept and answered retryably first, ended after.
 #[tokio::test]
@@ -409,91 +520,7 @@ fn test_encode_delivery(height: u16) -> LiveDeliveryPlan {
 }
 
 fn test_session(directory: PathBuf, generation: i64) -> Arc<LiveTvSession> {
-    let now = tokio::time::Instant::now();
-    Arc::new(LiveTvSession {
-        capability: format!(
-            "ltv1.{}.{}",
-            base64url_encode(b"node-a"),
-            uuid::Uuid::new_v4()
-        ),
-        activation_token: uuid::Uuid::new_v4().to_string(),
-        request: LiveTvStartRequest {
-            expected_owner_node_id: "node-a".into(),
-            source_node_id: "node-a".into(),
-            user_id: 1,
-            user_name: "viewer".into(),
-            // `.simple()`, because that is the only spelling on the wire:
-            // 32 lower-case hex, whether a client minted it or the ingress
-            // did. A fixture carrying a hyphenated UUID is a fixture that
-            // cannot reproduce a real start, and that is how the owner's
-            // version-4 rule survived being wrong.
-            request_id: uuid::Uuid::new_v4().simple().to_string(),
-            channel_id: "7.1".into(),
-            config_generation: generation,
-            source_serving_generation: 0,
-            playback: None,
-            split_ingress: true,
-            client: None,
-        },
-        channel: LiveTvChannel {
-            id: "7.1".into(),
-            guide_number: "7.1".into(),
-            guide_name: "Test".into(),
-            favorite: false,
-            drm: false,
-            support: LiveTvChannelSupport::Ready,
-            hd: None,
-            video_codec: None,
-            audio_codec: None,
-            source_format: None,
-        },
-        device_id: "fixture-device".into(),
-        output: StdMutex::new(LiveTvOutput {
-            container: "hls".into(),
-            video: "h264".into(),
-            audio: "aac".into(),
-            height: 720,
-        }),
-        delivery: StdMutex::new(None),
-        device_ipv4: None,
-        owner_serving_generation: 0,
-        started: now,
-        directory,
-        cancel: CancellationToken::new(),
-        changed: tokio::sync::Notify::new(),
-        startup_waiters: AtomicUsize::new(0),
-        worker: StdMutex::new(None),
-        split_projection: tokio::sync::Mutex::new(split::Projection::default()),
-        resource_admission: Arc::new(tokio::sync::Semaphore::new(LOCAL_RESOURCE_CONCURRENCY)),
-        process: tokio::sync::Mutex::new(None),
-        decoder_unavailable: Arc::new(AtomicBool::new(false)),
-        source_format_changed: Arc::new(AtomicBool::new(false)),
-        encoder_diagnostic: Arc::new(StdMutex::new(None)),
-        source_format: Arc::new(StdMutex::new(None)),
-        source_format_expires_at: Arc::new(AtomicI64::new(0)),
-        tuner_bytes: Arc::new(AtomicU64::new(0)),
-        codec_qualification_counted: AtomicBool::new(false),
-        state: StdMutex::new(LiveTvSessionState {
-            phase: LiveTvSessionPhase::Active,
-            startup: None,
-            activated: true,
-            provisional_at: Some(now),
-            last_touch: now,
-            last_progress: now,
-            newest_listed: None,
-            media_sequence: 0,
-            publication: None,
-            output_progress: LiveTvOutputProgress::default(),
-            encoder: "software".into(),
-            error: None,
-            terminal_error: None,
-            cleanup: None,
-        }),
-        signal_cache: tokio::sync::Mutex::new(None),
-        transport: StdMutex::new(None),
-        seat_reserved: AtomicBool::new(false),
-        consumer: StdMutex::new(None),
-    })
+    fixture::session("node-a", directory, generation)
 }
 
 /// Put a session in the registry under a public identity, and give it the
@@ -574,6 +601,7 @@ async fn register_test_session_at(
         signal_cache: tokio::sync::Mutex::new(None),
         transport: StdMutex::new(None),
         seat_reserved: AtomicBool::new(false),
+        start_counted: AtomicBool::new(false),
         consumer: StdMutex::new(None),
     });
     {
@@ -2423,6 +2451,215 @@ async fn watch_once_cold(manager: &Arc<LiveTvManager>) -> LiveTvProvisional {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     provisional
+}
+
+#[test]
+fn live_tv_start_errors_count_only_the_workers_own_failures() {
+    use crate::cluster_features::Reason;
+    use LiveTvError as E;
+    let m = String::new;
+    for error in [
+        E::ChannelNotFound(m()),
+        E::DrmUnsupported(m()),
+        E::Disabled(m()),
+        E::Conflict(m()),
+        E::CapabilityExpired(m()),
+        E::InvalidConfig(m()),
+        E::OwnerUnavailable(m()),
+        E::SettingsUnavailable(m()),
+        E::delivery_unresolved("client_route_unsupported: no route".into()),
+    ] {
+        assert_eq!(error.worker_outcome(), None, "{error:?} is the caller's");
+    }
+    for error in [
+        E::Capacity(m()),
+        E::EncoderCapacity(m()),
+        E::TunerUnavailable(m()),
+    ] {
+        assert_eq!(error.worker_outcome(), Some(Reason::Refused), "{error:?}");
+    }
+    for error in [
+        E::CodecUnsupported(m()),
+        E::delivery_unresolved("video_conversion_unavailable: no encoder".into()),
+        E::DeviceUnavailable(m()),
+        E::InvalidResponse(m()),
+        E::StartupTimeout(m()),
+        E::SourceFormatChanged(m()),
+        E::StreamFailed(m()),
+    ] {
+        assert_eq!(error.worker_outcome(), Some(Reason::Failed), "{error:?}");
+    }
+}
+
+/// The cluster Features page counts a start once, on the worker that took
+/// it: not the device reads it made on the way, not a replay of it, and not
+/// a start that was never this worker's (misaddressed, malformed).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_is_counted_once_on_its_worker() {
+    use crate::cluster_features::{Feature, Recorder};
+    let root = crate::test_tempdir().expect("root");
+    let (manager, mut tuner) =
+        start_path_fixture(root.path(), &publishing_ffmpeg(root.path(), false), 1).await;
+    std::fs::write(root.path().join("probe.json"), PROBED_480).expect("probe answer");
+    let recorder: &'static Recorder = Box::leak(Box::default());
+    assert!(manager.feature_recorder.set(recorder).is_ok());
+    let counted = || {
+        let now = i64::try_from(unix_nanos() / 1_000_000_000).expect("unix seconds");
+        let cell = recorder.cell(now, Feature::LivetvWorkers);
+        (
+            cell.outcomes["started"],
+            cell.outcomes["refused"],
+            cell.outcomes["failed"],
+        )
+    };
+
+    let mut elsewhere = fixture_request(1);
+    elsewhere.expected_owner_node_id = "node-b".into();
+    assert!(manager.start_local(elsewhere).await.is_err());
+    let mut malformed = fixture_request(1);
+    malformed.request_id = "NOT A REQUEST ID".into();
+    assert!(manager.start_local(malformed).await.is_err());
+    assert_eq!(counted(), (0, 0, 0), "neither start was this worker's");
+
+    let start = |request: LiveTvStartRequest| {
+        let manager = Arc::clone(&manager);
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), manager.start_local(request))
+                .await
+                .expect("start deadline")
+        }
+    };
+    let request = fixture_request(1);
+    let created = start(request.clone()).await.expect("cold start");
+    assert_eq!(created.outcome, LiveTvStartOutcome::Created);
+    assert_eq!(counted(), (1, 0, 0), "one start, counted once");
+    assert_eq!(manager.held_tuner_streams(), 1, "the start holds a tuner");
+    let replayed = start(request).await.expect("replayed start");
+    assert_eq!(replayed.outcome, LiveTvStartOutcome::Recovered);
+    assert_eq!(counted(), (1, 0, 0), "a replay is the same start");
+    manager
+        .stop_local(&created.capability)
+        .await
+        .expect("stop the start");
+
+    // The device goes away: the failed start reads it, and counts once.
+    tuner.server.abort();
+    let _ = (&mut tuner.server).await;
+    assert!(
+        start(fixture_request(2)).await.is_err(),
+        "no device answers"
+    );
+    assert_eq!(counted(), (1, 0, 1), "one failed start, counted once");
+}
+
+/// A viewer who leaves an unpublished start is not this worker failing; a
+/// start that had run out of time when it was abandoned is.
+#[test]
+fn an_abandoned_start_counts_only_once_it_is_out_of_time() {
+    use crate::cluster_features::Reason;
+    let started = tokio::time::Instant::now();
+    let stopped = |millis: u64, tuner_bytes: u64, awaited: bool| {
+        let ended = started + Duration::from_millis(millis);
+        abandoned_start(started, ended, tuner_bytes, 0, awaited).worker_outcome()
+    };
+    let outcome = |millis, tuner_bytes| stopped(millis, tuner_bytes, false);
+    assert_eq!(outcome(14_900, 0), None);
+    assert_eq!(outcome(15_000, 0), Some(Reason::Failed), "a silent tuner");
+    assert_eq!(
+        outcome(18_100, 4_000_000),
+        None,
+        "a slow channel that works"
+    );
+    assert_eq!(
+        outcome(19_900, 4_000_000),
+        Some(Reason::Failed),
+        "a relayed start its ingress gave up on"
+    );
+    assert_eq!(
+        stopped(19_900, 4_000_000, true),
+        None,
+        "the cluster took the attempt away while its viewer still waited"
+    );
+}
+
+/// The settings store failing is not the worker failing, wherever a start
+/// reads it, and clients see the code they always have.
+#[tokio::test]
+async fn an_unreadable_settings_store_is_not_a_worker_failure() {
+    let root = crate::test_tempdir().expect("root");
+    let manager = test_manager_with_system(root.path(), SystemInfo::default());
+    manager.test_fail_settings_reads(true);
+    for site in [SettingsReadSite::Request, SettingsReadSite::Fence] {
+        let error = manager.config_read_at(site).await.expect_err("no settings");
+        assert_eq!(error.worker_outcome(), None);
+        assert_eq!(error.code(), "device_unavailable");
+    }
+}
+
+/// The last viewer leaves a start that has not published: the session ends
+/// and nothing is counted.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_viewer_leaving_a_start_early_is_not_counted() {
+    use crate::cluster_features::{Feature, Recorder};
+    let root = crate::test_tempdir().expect("root");
+    // An FFmpeg that takes its input and never publishes.
+    let (manager, _tuner) = start_path_fixture(root.path(), "exec /bin/cat > /dev/null", 1).await;
+    std::fs::write(root.path().join("probe.json"), PROBED_480).expect("probe answer");
+    let recorder: &'static Recorder = Box::leak(Box::default());
+    assert!(manager.feature_recorder.set(recorder).is_ok());
+    let start = spawn_start(&manager, fixture_request(1));
+    admitted_transports(&manager, 1).await;
+    let session = manager
+        .registry
+        .lock()
+        .expect("registry")
+        .sessions
+        .values()
+        .next()
+        .cloned()
+        .expect("the start's session");
+    start.abort();
+    assert!(start.await.is_err(), "the viewer left");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    // `cleanup` is set after the session has settled its count.
+    while session.state.lock().expect("state").cleanup.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "the session ends");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let now = i64::try_from(unix_nanos() / 1_000_000_000).expect("unix seconds");
+    let cell = recorder.cell(now, Feature::LivetvWorkers);
+    for outcome in ["started", "refused", "failed"] {
+        assert_eq!(cell.outcomes[outcome], 0, "{outcome}");
+    }
+}
+
+/// A session's failure counts once however many requests wait on it or
+/// replay it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_session_is_counted_once_across_replays() {
+    use crate::cluster_features::{Feature, Recorder};
+    let root = crate::test_tempdir().expect("root");
+    // No probe.json: the source probe fails after the session exists.
+    let (manager, _tuner) =
+        start_path_fixture(root.path(), &publishing_ffmpeg(root.path(), false), 1).await;
+    let recorder: &'static Recorder = Box::leak(Box::default());
+    assert!(manager.feature_recorder.set(recorder).is_ok());
+    let request = fixture_request(1);
+    for attempt in ["the start", "its replay"] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            manager.start_local(request.clone()),
+        )
+        .await
+        .expect("start deadline");
+        assert!(result.is_err(), "{attempt} fails");
+    }
+    let now = i64::try_from(unix_nanos() / 1_000_000_000).expect("unix seconds");
+    let cell = recorder.cell(now, Feature::LivetvWorkers);
+    assert_eq!((cell.outcomes["started"], cell.outcomes["failed"]), (0, 1));
 }
 
 /// The one session registered, once its inventory is publishable.
@@ -5332,6 +5569,58 @@ async fn live_hevc_copy_preserves_leading_picture_timestamps() {
     }
 }
 
+/// The status names the profile the running FFmpeg command pins: the last
+/// `-profile:v` wins, and no `-profile:v` means no reported value.
+#[tokio::test]
+async fn live_status_reports_the_video_profile_its_command_pins() {
+    let system = SystemInfo {
+        ffmpeg: "/fixture/ffmpeg".to_owned(),
+        ..SystemInfo::default()
+    };
+    for (encoder, constrained_baseline, pinned, reported) in [
+        (Encoder::Software, false, Some("high"), Some("high")),
+        (
+            Encoder::Software,
+            true,
+            Some("baseline"),
+            Some("constrainedbaseline"),
+        ),
+        (Encoder::Nvenc, false, None, None),
+    ] {
+        let mut delivery = test_encode_delivery(720);
+        delivery.constrained_baseline = constrained_baseline;
+        let plan = LiveTvTranscodePlan::new(&system, delivery.clone(), Some(encoder), None)
+            .expect("prepare live-TV plan");
+        let command = live_ffmpeg_command(&system, &plan, Path::new("/fixture/live"))
+            .expect("build live-TV command");
+        let arguments = command
+            .as_std()
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let last = arguments
+            .windows(2)
+            .rev()
+            .find(|pair| pair[0] == "-profile:v")
+            .map(|pair| pair[1].as_str());
+        assert_eq!(last, pinned, "{encoder:?}");
+
+        let session = test_session(PathBuf::from("/fixture/live"), 1);
+        session.state.lock().expect("state").encoder = encoder.label().to_owned();
+        session.set_delivery(delivery);
+        let video = session
+            .status("node-a")
+            .sent_stream
+            .and_then(|sent| sent.video)
+            .expect("sent video");
+        assert_eq!(
+            video.profile.map(|profile| profile.value).as_deref(),
+            reported,
+            "{encoder:?}"
+        );
+    }
+}
+
 /// A copied broadcast sets its own rate. Once the split is published, a second
 /// above the peak its master declared keeps playing; a pair whose clocks
 /// disagree still ends it.
@@ -7645,13 +7934,22 @@ async fn a_persisted_guide_survives_a_restart_at_its_real_age() {
         GuideFreshness::Stale,
         "an hour-old copy is served, and says so"
     );
-    assert_eq!(served.age_seconds, age.as_secs(), "the real age, not zero");
+    // The age is measured on the wall clock, which the paused runtime does not
+    // hold still: it may pass a second between the rewrite and the adoption.
+    let oldest = (unix_seconds() - fetched_at).unsigned_abs();
+    assert!(
+        (age.as_secs()..=oldest).contains(&served.age_seconds),
+        "the real age, not zero: {} is outside {}..={oldest}",
+        served.age_seconds,
+        age.as_secs()
+    );
     assert_eq!(served.fetched_at, Some(fetched_at));
     assert_eq!(served.channels.len(), 2);
 
     // It expires at the stale window measured from the fetch, not from the
     // adoption: five more hours, not six.
-    tokio::time::advance(guide::GUIDE_STALE_TTL - age - Duration::from_secs(1)).await;
+    let adopted_age = Duration::from_secs(served.age_seconds);
+    tokio::time::advance(guide::GUIDE_STALE_TTL - adopted_age - Duration::from_secs(1)).await;
     assert_eq!(
         restarted.read(&config, whole_window()).await.freshness,
         GuideFreshness::Stale,
@@ -8819,7 +9117,7 @@ async fn idle_live_tv_loops_look_through_the_applied_view() {
             .is_none(),
         "an idle tick takes no Store configuration read"
     );
-    assert!(!super::dvr::recordings_library_viewed_ours(&applied, "node-a").await);
+    assert!(!super::dvr::recordings_library_viewed_on(&applied).await);
 
     let (viewed, _) = crate::live_tv::viewed_configs(&applied, "node-a")
         .await
@@ -8878,4 +9176,87 @@ async fn a_lagging_view_does_not_close_a_held_transport() {
     );
     dvr.abort();
     let _ = dvr.await;
+}
+
+/// The shipped unit makes the system temporary directory read-only. The boot
+/// caption probe used it, so on every such install its task panicked and no
+/// Live TV session advertised closed captions. It now proves its graphs under
+/// the Live TV scratch root, whatever that path contains (macOS keeps the data
+/// directory under `Application Support`), and leaves nothing there.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_caption_probe_proves_its_graphs_without_a_system_temp_directory() {
+    plurx_core::testfixtures::require_ffmpeg();
+    let Some(root) = crate::without_system_temp(
+        "live_tv::tests::the_caption_probe_proves_its_graphs_without_a_system_temp_directory",
+    ) else {
+        return;
+    };
+    let data = root.join("Application Support, [it's] a:b");
+    let system = SystemInfo {
+        ffmpeg: plurx_core::testfixtures::ffmpeg(),
+        ffprobe: plurx_core::testfixtures::ffprobe(),
+        ..SystemInfo::default()
+    };
+    let manager = test_manager_with_system(&data, system);
+    // Field and frame deinterlacing at 720 and 1080 lines, and the 720p graph
+    // without a deinterlacer, in each of the two packagings.
+    let graphs = caption_probe::available_graphs(&manager.system);
+    assert_eq!(graphs.len(), 10, "{graphs:?}");
+    // One graph per fixture and packaging: where the probe writes does not
+    // depend on the other eight, and all ten are minutes on a busy runner.
+    let graphs: Vec<_> = graphs
+        .into_iter()
+        .filter(|graph| {
+            matches!(
+                (graph.packaging, graph.deinterlace, graph.output_height),
+                (
+                    LivePackaging::Mpegts,
+                    Some(LiveDeinterlaceOutput::Frame),
+                    720
+                ) | (LivePackaging::Fmp4, None, 720)
+            )
+        })
+        .collect();
+    assert_eq!(graphs.len(), 2, "{graphs:?}");
+    // At boot the playback cache may refuse every byte: it has no ceiling or
+    // inventory yet. The probe never retries, so it must not depend on one.
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let budget = crate::playback_cache::authority_budget_fixture(store, vec![data.clone()]);
+    budget.configure_for_test(0);
+    assert!(
+        crate::playback_cache::reserve(&manager.scratch_root.join("probe"), 1)
+            .await
+            .is_err(),
+        "the fixture cache refuses the scratch root"
+    );
+    let proofs = manager
+        .probe_caption_graphs(graphs)
+        .await
+        .expect("caption graph probe");
+    assert_eq!(proofs.len(), 2, "{proofs:?}");
+    assert_eq!(
+        std::fs::read_dir(&manager.scratch_root)
+            .expect("live TV scratch root")
+            .count(),
+        0,
+        "the probe leaves no scratch behind"
+    );
+}
+
+/// Scratch the probe cannot create is an error its caller logs, not a panic.
+#[tokio::test]
+async fn the_caption_probe_reports_scratch_it_cannot_create() {
+    let root = crate::test_tempdir().expect("temp root");
+    let manager = test_manager(root.path());
+    std::fs::write(&manager.scratch_root, b"not a directory").expect("blocked scratch root");
+    let error = manager
+        .probe_caption_graphs(caption_probe::available_graphs(&manager.system))
+        .await
+        .expect_err("a file cannot hold probe scratch");
+    assert!(
+        error.starts_with("cannot create live-TV probe scratch: "),
+        "{error}"
+    );
 }

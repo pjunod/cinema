@@ -58,6 +58,8 @@ pub(crate) struct AppliedMark {
     /// Writer-local: the `PRAGMA schema_version` seen at the last publish,
     /// [`SCHEMA_UNKNOWN`] when it could not be read.
     schema_version: AtomicI64,
+    /// Patch 40: stage timing of the entry the writer last applied.
+    pub(crate) stages: crate::store::state_machine::sqlite::apply_stages::ApplyStages,
 }
 
 /// `schema_version` before the writer first reads it, or after a read failed.
@@ -98,6 +100,7 @@ impl AppliedMark {
             changed: tokio::sync::Notify::new(),
             failed_replacements: AtomicU64::new(0),
             schema_version: AtomicI64::new(SCHEMA_UNKNOWN),
+            stages: Default::default(),
         })
     }
 

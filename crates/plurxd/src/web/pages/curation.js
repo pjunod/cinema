@@ -7,8 +7,8 @@
 const CURATION={tags:null,at:0,canManage:false};
 const TAG_SWATCH={violet:"#a78bfa",blue:"#60a5fa",teal:"#2dd4bf",green:"#4ade80",lime:"#a3e635",
   amber:"#fbbf24",orange:"#fb923c",red:"#f87171",pink:"#f472b6",slate:"#94a3b8"};
-const HOME_BUILTIN=["continue_watching","next_up","watchlist","favorites","recently_added","coming_soon","libraries"];
-const HOME_BUILTIN_NAMES={continue_watching:"Continue watching",next_up:"Next up",watchlist:"Watchlist",
+const HOME_BUILTIN=["continue_watching","next_up","binging","watchlist","favorites","recently_added","coming_soon","libraries"];
+const HOME_BUILTIN_NAMES={continue_watching:"Continue watching",next_up:"Next up",binging:"Binging",watchlist:"Watchlist",
   favorites:"Favorites",recently_added:"Recently added",coming_soon:"Coming soon",libraries:"Library previews"};
 // Per person: the next account signed in on this browser must not paint in
 // the previous one's order.
@@ -60,6 +60,9 @@ function homeRegions(p,previews){
   const shelves={
     continue_watching:["hubs",hub("continue_watching").length?rail("Continue watching",hub("continue_watching").map(i=>card(i,true)).join(""),"watch"):""],
     next_up:["hubs",hub("next_up").length?rail("Next up",hub("next_up").map(i=>card(i,true)).join(""),"watch"):""],
+    // The binge plans rail: drawn only while the person has a plan or an
+    // invitation, and only when the server supports binge plans.
+    binging:["binge",bingeRailHtml(p.binge)],
     watchlist:["hubs",listRail("watchlist","Watchlist")],
     favorites:["hubs",listRail("favorite","Favorites")],
     recently_added:["hubs",hub("recently_added").length?rail("Recently added",hub("recently_added").map(i=>card(i)).join("")):""],
@@ -293,7 +296,8 @@ async function viewRow(id){
 // ---- detail page: the title's tags -----------------------------------------
 async function paintItemTags(id,generation){
   const page=WATCH_ITEM_PAGE;
-  if(!page||!page.item||["season","episode"].includes(page.item.kind))return;
+  if(!page||!page.item||["season","episode"].includes(page.item.kind)
+    ||(["folder","photo"].includes(page.item.kind)&&page.item.parent_id!=null))return;
   let on,tags;
   try{[on,tags]=await Promise.all([api(`/items/${encodeURIComponent(id)}/tags`),curationTags()]);}
   catch(e){return;}
@@ -305,11 +309,15 @@ async function paintItemTags(id,generation){
     const anchor=main.querySelector(".actions");
     if(anchor)anchor.parentNode.insertBefore(host,anchor);else (main.querySelector("h1")||main.firstElementChild||main).insertAdjacentElement("afterend",host);
   }
-  host.dataset.itemId=String(id);
+  // Title ids are 64-bit: they stay text here, because Number() rounds the
+  // large ones to a title that does not exist.
+  const itemId=exactWireId(page.item);
+  host.dataset.itemId=itemId;
   host.innerHTML=`<span class="item-tags-label">Tags</span>`
-    +(on.tags||[]).map(t=>`<a class="tag-link" href="#/tag/${t.id}">${tagChip(t)}</a>${t.editable?`<button class="tag-x" aria-label="Remove ${esc(t.name)}" onclick="setItemTag(${Number(id)},${t.id},false)">✕</button>`:""}`).join("")
-    +`<button class="ghost sm tag-add" aria-haspopup="dialog" onclick="openTagPicker(${Number(id)})">+ Add tag</button>`;
+    +(on.tags||[]).map(t=>`<a class="tag-link" href="#/tag/${t.id}">${tagChip(t)}</a>${t.editable?`<button class="tag-x" aria-label="Remove ${esc(t.name)}" onclick="setItemTag('${itemId}',${t.id},false)">✕</button>`:""}`).join("")
+    +`<button class="ghost sm tag-add" aria-haspopup="dialog" onclick="openTagPicker('${itemId}')">+ Add tag</button>`;
 }
+/** @param {string} itemId @param {number} tagId @param {boolean} on */
 async function setItemTag(itemId,tagId,on){
   try{
     const current=await api(`/items/${itemId}/tags`);
@@ -321,7 +329,7 @@ async function setItemTag(itemId,tagId,on){
 }
 async function openTagPicker(itemId){
   const tags=await curationTags(true);
-  const d=curationDialog("tag-picker","Add a tag",`<form onsubmit="event.preventDefault();tagPickerEnter(${itemId})"><label>Tag <input id="tag-picker-q" autocomplete="off" enterkeyhint="done" placeholder="Type to find or create…" oninput="paintTagPicker(${itemId})"></label></form><div id="tag-picker-list"></div>${CURATION.canManage?`<div class="row" style="gap:12px"><span class="muted">New tags are</span><label class="row" style="gap:4px"><input type="radio" name="tag-new-scope" value="private" checked>Just me</label><label class="row" style="gap:4px"><input type="radio" name="tag-new-scope" value="household">Household</label></div>`:""}<p id="tag-picker-error" role="status"></p>`);
+  const d=curationDialog("tag-picker","Add a tag",`<form onsubmit="event.preventDefault();tagPickerEnter('${itemId}')"><label>Tag <input id="tag-picker-q" autocomplete="off" enterkeyhint="done" placeholder="Type to find or create…" oninput="paintTagPicker('${itemId}')"></label></form><div id="tag-picker-list"></div>${CURATION.canManage?`<div class="row" style="gap:12px"><span class="muted">New tags are</span><label class="row" style="gap:4px"><input type="radio" name="tag-new-scope" value="private" checked>Just me</label><label class="row" style="gap:4px"><input type="radio" name="tag-new-scope" value="household">Household</label></div>`:""}<p id="tag-picker-error" role="status"></p>`);
   d.dataset.tags=JSON.stringify(tags.filter(t=>t.editable&&!t.archived));
   paintTagPicker(itemId);inputIn(d,"#tag-picker-q")?.focus();
 }
@@ -330,33 +338,37 @@ function paintTagPicker(itemId){
   const q=(inputIn(d,"#tag-picker-q")?.value||"").trim(),key=q.toLocaleLowerCase();
   const tags=JSON.parse(d.dataset.tags||"[]").filter(t=>!key||t.name.toLocaleLowerCase().includes(key));
   const exact=tags.some(t=>t.name.toLocaleLowerCase()===key);
-  d.querySelector("#tag-picker-list").innerHTML=tags.slice(0,30).map(t=>`<button class="ghost tag-option" onclick="setItemTag(${itemId},${t.id},true);document.getElementById('tag-picker')?.close()">${tagChip(t)} <span class="muted">${t.item_count}</span></button>`).join("")
-    +(q&&!exact?`<button class="tag-option tag-create" onclick="tagPickerEnter(${itemId})">Create “${esc(q)}”</button>`:"");
+  d.querySelector("#tag-picker-list").innerHTML=tags.slice(0,30).map(t=>`<button class="ghost tag-option" onclick="setItemTag('${itemId}',${t.id},true);document.getElementById('tag-picker')?.close()">${tagChip(t)} <span class="muted">${t.item_count}</span></button>`).join("")
+    +(q&&!exact?`<button class="tag-option tag-create" onclick="tagPickerEnter('${itemId}')">Create “${esc(q)}”</button>`:"");
 }
 async function tagPickerEnter(itemId){
-  const d=dialogById("tag-picker");if(!d)return;
+  const d=dialogById("tag-picker");if(!d||d.dataset.saving)return;
   const q=(inputIn(d,"#tag-picker-q")?.value||"").trim();if(!q)return;
+  const status=d.querySelector("#tag-picker-error");
   const existing=JSON.parse(d.dataset.tags||"[]").find(t=>t.name.toLocaleLowerCase()===q.toLocaleLowerCase());
+  d.dataset.saving="1";if(status)status.textContent=existing?"":"Creating…";
   try{
     const scope=inputIn(d,'input[name="tag-new-scope"]:checked')?.value||"private";
     const tag=existing||await api("/tags",{method:"POST",body:{name:q,scope}});
     d.close();await setItemTag(itemId,tag.id,true);
-  }catch(e){const el=d.querySelector("#tag-picker-error");if(el)el.textContent=e.message;}
+  }catch(e){if(status)status.textContent=e.message;}
+  finally{delete d.dataset.saving;}
 }
 
 // ---- library grid: tag filter and bulk tagging -------------------------------
 // The grid loads the whole library and filters in the browser, so a tag filter
 // is one id set per chosen tag, applied in the same pass as the other filters.
+// Every title id here is exact text (exactWireId), never a Number.
 const LIB_TAGS={include:new Set(),exclude:new Set(),mode:"any",sets:new Map(),select:null,shown:[]};
 async function tagItemIds(id){
   if(!LIB_TAGS.sets.has(id)){
-    const r=await api(`/tags/${id}/item-ids`);LIB_TAGS.sets.set(id,new Set(r.item_ids||[]));
+    const r=await api(`/tags/${id}/item-ids`);LIB_TAGS.sets.set(id,new Set(r.item_ids_text||(r.item_ids||[]).map(String)));
   }
   return LIB_TAGS.sets.get(id);
 }
 function libraryTagFilterActive(){return LIB_TAGS.include.size>0||LIB_TAGS.exclude.size>0;}
 function libraryTagMatch(it){
-  const has=id=>(LIB_TAGS.sets.get(id)||new Set()).has(it.id);
+  const has=id=>(LIB_TAGS.sets.get(id)||new Set()).has(exactWireId(it));
   for(const id of LIB_TAGS.exclude) if(has(id)) return false;
   if(!LIB_TAGS.include.size) return true;
   const inc=[...LIB_TAGS.include];
@@ -366,7 +378,7 @@ function libraryTagMatch(it){
 // what is on screen after every filter.
 function libraryTagFilter(items){
   const out=libraryTagFilterActive()?items.filter(libraryTagMatch):items;
-  LIB_TAGS.shown=out.map(i=>i.id);
+  LIB_TAGS.shown=out.map(exactWireId);
   return out;
 }
 function curationLibraryTools(){
@@ -404,7 +416,7 @@ function libraryPickClick(ev){
   if(!LIB_TAGS.select)return;
   const card=ev.target.closest("[data-remote-item]");if(!card)return;
   ev.preventDefault();ev.stopPropagation();
-  const id=Number(card.dataset.remoteItem);
+  const id=card.dataset.remoteItem;
   LIB_TAGS.select.has(id)?LIB_TAGS.select.delete(id):LIB_TAGS.select.add(id);
   card.classList.toggle("tag-picked",LIB_TAGS.select.has(id));
   paintLibrarySelectBar();
@@ -501,7 +513,7 @@ async function viewTag(id,tab="items"){
   try{
     if(tab==="items"){const r=await api(`/tags/${tag.id}/items?limit=200`);host.innerHTML=r.items.length?grid(r.items):`<div class="empty">Nothing carries this tag yet.</div>`;}
     else if(tab==="suggested")await paintSuggestions(tag,host);
-    else if(tab==="rejected"){const r=await api(`/tags/${tag.id}/rejected?limit=200`);host.innerHTML=r.items.length?`<p class="muted">These never come back as suggestions unless you restore them.</p><ul class="suggestions">${r.items.map(i=>`<li>${card(i)}<button class="ghost sm" onclick="reviewSuggestion(${tag.id},{restore:[${i.id}]})">Restore</button></li>`).join("")}</ul>`:`<div class="empty">Nothing rejected.</div>`;}
+    else if(tab==="rejected"){const r=await api(`/tags/${tag.id}/rejected?limit=200`);host.innerHTML=r.items.length?`<p class="muted">These never come back as suggestions unless you restore them.</p><ul class="suggestions">${r.items.map(i=>`<li>${card(i)}<button class="ghost sm" onclick="reviewSuggestion(${tag.id},{restore:['${exactWireId(i)}']})">Restore</button></li>`).join("")}</ul>`:`<div class="empty">Nothing rejected.</div>`;}
     else host.innerHTML=tagSettingsHtml(tag);
   }catch(e){host.innerHTML=`<div class="empty">${esc(e.message)}</div>`;}
 }
@@ -510,7 +522,7 @@ async function paintSuggestions(tag,host){
   const terms=`<div class="card tag-terms"><label>Suggest titles whose TMDB keywords or labels include <input id="tag-terms" value="${esc((tag.suggest_terms||[]).join(", "))}" placeholder="gay theme, lgbt, queer"></label><button class="ghost sm" onclick="saveTagTerms(${tag.id})">Save terms</button><p class="hint">Nothing is tagged until you accept it. Broad keywords can match a single minor character — check before accepting.</p></div>`;
   if(!(tag.suggest_terms||[]).length){host.innerHTML=terms+`<div class="empty">Add a few keywords above to see suggested titles.</div>`;return;}
   host.innerHTML=terms+(r.total?`<div class="row" style="gap:8px;margin:10px 0"><b>${r.total} suggested</b><span style="flex:1"></span><button onclick="if(confirm('Tag all ${r.total} suggested titles?'))reviewSuggestion(${tag.id},{accept_all:true})">Accept all ${r.total}</button></div>
-    <ul class="suggestions">${r.suggestions.map(s=>`<li>${card(s.item)}<span class="muted">matched <b>${esc(s.matched.join(", "))}</b></span><span class="row" style="gap:6px"><button class="ghost sm" onclick="reviewSuggestion(${tag.id},{reject:[${s.item.id}]})">Reject</button><button class="sm" onclick="reviewSuggestion(${tag.id},{accept:[${s.item.id}]})">Accept</button></span></li>`).join("")}</ul>`
+    <ul class="suggestions">${r.suggestions.map(s=>`<li>${card(s.item)}<span class="muted">matched <b>${esc(s.matched.join(", "))}</b></span><span class="row" style="gap:6px"><button class="ghost sm" onclick="reviewSuggestion(${tag.id},{reject:['${exactWireId(s.item)}']})">Reject</button><button class="sm" onclick="reviewSuggestion(${tag.id},{accept:['${exactWireId(s.item)}']})">Accept</button></span></li>`).join("")}</ul>`
     :`<div class="empty">No open suggestions. New titles that match will show up here.</div>`);
 }
 async function reviewSuggestion(tagId,body){
@@ -570,6 +582,6 @@ function curationRepaintPicks(){
   if(!LIB_TAGS.select)return;
   document.querySelectorAll("#libbody [data-remote-item]").forEach(c=>{
     const el=/** @type {HTMLElement} */(c);
-    el.classList.toggle("tag-picked",LIB_TAGS.select.has(Number(el.dataset.remoteItem)));
+    el.classList.toggle("tag-picked",LIB_TAGS.select.has(el.dataset.remoteItem));
   });
 }

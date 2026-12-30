@@ -3194,3 +3194,56 @@ fn the_sql_fel_rule_out_matches_the_rust_rule_for_every_record() {
         assert_eq!(sql, Some(i64::from(rust)), "{document}");
     }
 }
+
+/// The overview and the job lists look for each failure's later runs on every
+/// poll. Each step has to start from the failure: starting from the retained
+/// analysis receipts reads thousands of them, and every index build for each.
+#[test]
+fn later_runs_of_an_index_build_are_sought_from_the_failure() {
+    use super::background_jobs_observation::{causes_sql, job_list_sql, latest_run_sql};
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("later-runs.db");
+    let _store = SqliteStore::open(&path).expect("migrated store");
+    let conn = rusqlite::Connection::open(&path).expect("reader");
+    for (name, sql) in [
+        ("causes", causes_sql()),
+        ("latest run", latest_run_sql()),
+        ("list", job_list_sql(Some(JobListState::Failed), "0", true)),
+    ] {
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .query_map(["{}"], |row| row.get::<_, String>(3))
+            .expect("plan")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("plan rows");
+        let steps = |table: &str| {
+            plan.iter()
+                .filter(|step| {
+                    ["SEARCH", "SCAN"]
+                        .iter()
+                        .any(|verb| step.starts_with(&format!("{verb} {table} ")))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (table, seek) in [
+            ("request", "(component=? AND file_id=?"),
+            ("linked", "(request_scope=? AND request_id=?)"),
+            ("served", "(job_id=?)"),
+            ("own", "(request_id=?)"),
+        ] {
+            let mut steps = steps(table);
+            // The list names its library requests the same.
+            steps.retain(|step| !step.contains("background_library_requests"));
+            assert_eq!(steps.len(), 2, "{name}: {plan:#?}");
+            assert!(
+                steps.iter().all(|step| step.contains(seek)),
+                "{name}: {table} is not sought from the failure: {plan:#?}"
+            );
+        }
+        assert!(
+            steps("run").iter().any(|step| step.contains("(id=?)")),
+            "{name}: {plan:#?}"
+        );
+    }
+}

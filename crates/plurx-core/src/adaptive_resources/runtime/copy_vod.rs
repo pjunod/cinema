@@ -20,7 +20,8 @@ pub(in crate::adaptive_resources::runtime) use cleanup_custody::{
 pub use command::CopyPipeCommand;
 pub use owner::{
     CopyCleanupHoldDiagnostic, CopyCleanupHoldReason, CopyCloseTicket, CopyFile, CopyOutput,
-    CopyProductionResult, CopyServedRevision, CopyVodOwner, COPY_VOD_MAX_SEGMENT_BYTES,
+    CopyProducerProgress, CopyProductionResult, CopyServedRevision, CopyVodOwner,
+    COPY_VOD_MAX_SEGMENT_BYTES,
 };
 pub(in crate::adaptive_resources) use sink::CopySink;
 
@@ -30,6 +31,12 @@ impl NodeResourceRuntime {
     /// report true; a false answer is never physical close authority.
     pub fn has_failed_copy_admission(&self) -> bool {
         self.has_failed_copy_admission_inner()
+    }
+
+    /// Read-only shutdown barrier: true while any rolling copy that a wait can
+    /// still settle has not settled. A busy book cell reports true.
+    pub fn has_unsettled_copy(&self) -> bool {
+        self.has_unsettled_copy_inner()
     }
 
     /// Retry the SAME charged copy role and original settlement. The caller

@@ -6,7 +6,7 @@ use plurx_core::{
     config::{SharingEgressConfig, SharingNetworkConfig},
     error::StoreError,
     secrets::CredentialKey,
-    sharing_tls::{LiveNodeTls, PinnedEgress, SharingTlsListener},
+    sharing_tls::{LiveNodeTls, NodeSocket, PinnedEgress, SharingTlsListener},
     store::{keys as setting_keys, stored_switch, Store},
 };
 use serde::Serialize;
@@ -21,6 +21,7 @@ pub(crate) use plurxd_app::sharing::{
     asset_wire, control_wire, decision_wire, receiver_presentation, start_decode,
 };
 pub(crate) mod direct_wire;
+pub(crate) mod series_titles;
 
 impl plurxd_app::sharing_client::PeerEgress for SharingManager {
     fn peer_egress(&self) -> PinnedEgress {
@@ -72,26 +73,53 @@ pub(crate) struct StrandedReceiver {
     pub reason: &'static str,
     pub observed_at_ms: i64,
 }
+#[cfg(test)]
+pub(crate) type MemberReply = (axum::http::StatusCode, serde_json::Value);
+/// What a unit test answers in place of the Tailscale control API and the
+/// applied membership.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct NetworkFixture {
+    pub api: Option<String>,
+    pub clustered: Option<bool>,
+    /// When an issue stops asking for further shares.
+    pub issue_timeout: Option<std::time::Duration>,
+    /// What becomes of a member's answer to the operation named first; `None`
+    /// loses it.
+    pub member_reply: Option<fn(&str, MemberReply) -> Option<MemberReply>>,
+    /// The other cluster members, answering in this process.
+    pub members: Vec<crate::state::AppState>,
+}
 pub(crate) struct SharingManager {
     pub(crate) accepted_drivers: crate::sharing_connection_custody::AcceptedDriverRegistry,
     #[allow(dead_code)] // Receiver HTTP registration follows relay qualification.
     pub(crate) receiver_starts: crate::http::shared_receiver_playback::ReceiverStartRegistry,
     pub key: Arc<CredentialKey>,
     pub network: SharingNetworkConfig,
-    pub(crate) network_invite_error: Mutex<Option<&'static str>>,
+    pub(crate) network_invite_error: Mutex<Option<crate::sharing_network::Problem>>,
     pub(crate) network_invite_lock: tokio::sync::Mutex<()>,
     /// What the Tailscale control API last said about this node's device
     /// shares; an observation for operators, never authority.
     pub(crate) network_observation: Mutex<crate::sharing_network::NetworkObservation>,
+    /// What the last cleanup pass could not finish.
+    pub(crate) network_swept: Mutex<crate::sharing_network::Swept>,
+    /// The designated key holder this node misses from the roster, and since
+    /// when.
+    pub(crate) network_holder_absent: Mutex<Option<(String, i64)>>,
+    /// The key holder's account status as this member last asked for it.
+    pub(crate) network_holder_status:
+        tokio::sync::Mutex<Option<crate::sharing_handoff::HolderStatus>>,
+    #[cfg(test)]
+    pub(crate) network_fixture: Mutex<NetworkFixture>,
     /// The host's Tailscale CLI is reachable from this process (not a
     /// container), so connection checks can consult this host's netmap.
     native_host: std::sync::atomic::AtomicBool,
     automatic_egress: RwLock<Option<std::net::IpAddr>>,
-    /// Set when this Cinema runs its own Tailscale node: that node's control
-    /// socket. Its sockets then have no route but the node.
-    own_node_socket: RwLock<Option<PathBuf>>,
-    /// The own node's SOCKS listener, published only while setup is ready.
-    own_node_route: RwLock<Option<std::net::SocketAddr>>,
+    /// Which Tailscale carries sharing: Cinema's own node or the host's.
+    /// Changed only at startup and under [`Self::own_node_lock`].
+    route: RwLock<(crate::sharing_route::Route, crate::sharing_route::Saved)>,
+    /// The way out through the own node, published only while setup is ready.
+    own_node_route: RwLock<Option<NodeSocket>>,
     /// Held by whoever changes the own node: the setup loop or its removal.
     pub(crate) own_node_lock: tokio::sync::Mutex<()>,
     key_directory: PathBuf,
@@ -497,13 +525,18 @@ impl SharingManager {
             network_invite_error: Mutex::new(None),
             network_invite_lock: tokio::sync::Mutex::new(()),
             network_observation: Mutex::new(Default::default()),
+            network_swept: Mutex::new(Default::default()),
+            network_holder_absent: Default::default(),
+            network_holder_status: tokio::sync::Mutex::new(None),
+            #[cfg(test)]
+            network_fixture: Mutex::new(Default::default()),
             native_host: std::sync::atomic::AtomicBool::new(false),
             receiver_starts: Default::default(),
             accepted_drivers: Default::default(),
             key,
             key_directory,
             automatic_egress: RwLock::new(None),
-            own_node_socket: RwLock::new(None),
+            route: RwLock::default(),
             own_node_route: RwLock::new(None),
             own_node_lock: tokio::sync::Mutex::new(()),
             status: RwLock::new(SharingStatus {
@@ -595,20 +628,21 @@ impl SharingManager {
         lifetime.as_ref().expect("new sharing lifetime").clone()
     }
     pub fn egress(&self) -> PinnedEgress {
-        if self
-            .own_node_socket
-            .read()
-            .expect("own node socket")
-            .is_some()
-        {
-            // A container's only private route is its own node. Until that
-            // node is ready, no socket source exists: never the bridge.
-            return match *self.own_node_route.read().expect("own node route") {
-                Some(proxy) => PinnedEgress::OwnNode(proxy),
-                None => PinnedEgress::LocalAddress(std::net::IpAddr::V4(
-                    std::net::Ipv4Addr::UNSPECIFIED,
-                )),
-            };
+        let nowhere =
+            PinnedEgress::LocalAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        match self.carrier() {
+            crate::sharing_route::Route::Host => {}
+            crate::sharing_route::Route::Unresolved => return nowhere,
+            // Until Cinema's own node is ready, no socket source exists:
+            // never the host's network or a container's bridge.
+            crate::sharing_route::Route::OwnNode => {
+                return self
+                    .own_node_route
+                    .read()
+                    .expect("own node route")
+                    .clone()
+                    .map_or(nowhere, PinnedEgress::OwnNode)
+            }
         }
         // The historical default names a Linux interface. Native non-Linux
         // hosts discover their own Tailnet source address instead; explicit
@@ -641,15 +675,43 @@ impl SharingManager {
             .expect("node TLS directory parent")
             .join("sharing-node")
     }
-    pub(crate) fn observe_own_node(&self, socket: PathBuf) {
-        *self.own_node_socket.write().expect("own node socket") = Some(socket);
+    /// The directory that holds this server's own files.
+    pub(crate) fn data_directory(&self) -> &std::path::Path {
+        self.key_directory
+            .parent()
+            .expect("node TLS directory parent")
     }
-    /// The own node's control socket, when this Cinema runs one.
+    pub(crate) fn set_route(&self, saved: crate::sharing_route::Saved) {
+        *self.route.write().expect("sharing route") = (saved.route(), saved);
+        if saved.route() != crate::sharing_route::Route::OwnNode || saved.joining {
+            *self.own_node_route.write().expect("own node route") = None;
+        }
+    }
+    /// The saved choice could not be read: nothing is dialled until the
+    /// owner chooses again.
+    pub(crate) fn route_unresolved(&self) {
+        *self.route.write().expect("sharing route") = (
+            crate::sharing_route::Route::Unresolved,
+            crate::sharing_route::Saved::HOST,
+        );
+    }
+    pub(crate) fn route(&self) -> (crate::sharing_route::Route, crate::sharing_route::Saved) {
+        *self.route.read().expect("sharing route")
+    }
+    /// What carries sharing now: during a switch that is still the host,
+    /// until Cinema's own node has been ready once.
+    pub(crate) fn carrier(&self) -> crate::sharing_route::Route {
+        match self.route() {
+            (crate::sharing_route::Route::OwnNode, saved) if saved.joining => {
+                crate::sharing_route::Route::Host
+            }
+            (route, _) => route,
+        }
+    }
+    /// The own node's control socket, when that node carries sharing.
     pub(crate) fn own_node_socket(&self) -> Option<PathBuf> {
-        self.own_node_socket
-            .read()
-            .expect("own node socket")
-            .clone()
+        (self.carrier() == crate::sharing_route::Route::OwnNode)
+            .then(|| self.own_node_directory().join("tailscaled.sock"))
     }
     pub(crate) fn observe_native_host(&self, native: bool) {
         self.native_host
@@ -662,7 +724,7 @@ impl SharingManager {
         &self,
         setup: crate::sharing_host::SetupStatus,
         ip: Option<std::net::IpAddr>,
-        own_node_route: Option<std::net::SocketAddr>,
+        own_node_route: Option<NodeSocket>,
     ) {
         *self.own_node_route.write().expect("own node route") = own_node_route;
         *self
@@ -1322,6 +1384,17 @@ impl SharingManager {
         }
         if grant.state != "active" {
             return Err(PeerError::Unavailable);
+        }
+        // Retried on the next refresh; the connection itself is fine.
+        if let Err(error) = crate::sharing_first_viewer::assign(
+            state,
+            &import.summary,
+            &mut peer,
+            &credentials.credential,
+        )
+        .await
+        {
+            tracing::debug!(import_id = %import.summary.id, code = crate::http::sharing::peer_error_code(&error), "a share's first viewer is not assigned yet; retrying");
         }
         let manifest: PeerEndpointManifest = peer.endpoints(&credentials.credential).await?;
         if manifest.server_id != source.server_id
@@ -2007,23 +2080,32 @@ impl SharingManager {
     }
 }
 
-/// No waiters are retained: unavailable imports cannot build a metadata queue.
+/// One read per import at a time. A page asks for several of one Source's lists
+/// at once, so a second read waits its turn; it waits only `CATALOGUE_TURN`, and
+/// only `CATALOGUE_WAITERS` may, so an unavailable import cannot build a queue.
 struct CatalogueAdmission {
     imports: Mutex<std::collections::BTreeSet<uuid::Uuid>>,
     global: Arc<tokio::sync::Semaphore>,
+    waiters: tokio::sync::Semaphore,
+    released: tokio::sync::Notify,
 }
+/// Longer than a healthy Source takes over the reads one page asks for.
+const CATALOGUE_TURN: Duration = Duration::from_secs(3);
+const CATALOGUE_WAITERS: usize = 32;
 impl Default for CatalogueAdmission {
     fn default() -> Self {
         Self {
             imports: Mutex::new(Default::default()),
             global: Arc::new(tokio::sync::Semaphore::new(4)),
+            waiters: tokio::sync::Semaphore::new(CATALOGUE_WAITERS),
+            released: tokio::sync::Notify::new(),
         }
     }
 }
 struct CataloguePermit {
     admission: Arc<CatalogueAdmission>,
     import: uuid::Uuid,
-    _global: tokio::sync::OwnedSemaphorePermit,
+    global: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl Drop for CataloguePermit {
     fn drop(&mut self) {
@@ -2032,6 +2114,9 @@ impl Drop for CataloguePermit {
             .lock()
             .expect("catalogue admission")
             .remove(&self.import);
+        // Both are free before a waiter looks again.
+        drop(self.global.take());
+        self.admission.released.notify_waiters();
     }
 }
 impl CatalogueAdmission {
@@ -2059,8 +2144,37 @@ impl CatalogueAdmission {
         Ok(CataloguePermit {
             admission: self.clone(),
             import,
-            _global: global,
+            global: Some(global),
         })
+    }
+
+    /// Takes the import's turn, waiting for the read that has it.
+    async fn turn(
+        self: &Arc<Self>,
+        import: uuid::Uuid,
+    ) -> Result<CataloguePermit, crate::sharing_client::PeerError> {
+        let busy = match self.acquire(import) {
+            Err(busy) => busy,
+            permit => return permit,
+        };
+        let Ok(_waiter) = self.waiters.try_acquire() else {
+            return Err(busy);
+        };
+        tokio::time::timeout(CATALOGUE_TURN, async {
+            loop {
+                // Listening starts before the look, so a release between the
+                // two is not missed.
+                let released = self.released.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                if let Ok(permit) = self.acquire(import) {
+                    return permit;
+                }
+                released.await;
+            }
+        })
+        .await
+        .map_err(|_| busy)
     }
 }
 
@@ -2088,6 +2202,22 @@ pub(crate) enum CatalogueReply {
     Batch(plurx_core::sharing_catalogue::CataloguePeerBatch),
     Item(plurx_core::sharing_catalogue_details::SourceItemDetails),
 }
+impl CatalogueReply {
+    fn items(&self) -> Vec<&plurx_core::sharing_catalogue::SourceCatalogueItem> {
+        match self {
+            Self::Libraries(_) => vec![],
+            Self::Item(details) => vec![&details.item],
+            Self::Page(page) => page.items.iter().collect(),
+            Self::Batch(batch) => batch
+                .items
+                .iter()
+                .filter_map(|entry| entry.item.as_ref())
+                .collect(),
+        }
+    }
+}
+/// The whole of one receiver catalogue read, connection included.
+const CATALOGUE_DEADLINE: Duration = Duration::from_secs(8);
 // Bytes are boxed in an Arc, so the charged payload has no spare Vec capacity.
 // Cache hits never substitute for a fresh Source read or receiver authority.
 const CATALOGUE_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -2615,9 +2745,51 @@ impl SharingManager {
         (plurx_core::sharing::ImportSummary, CatalogueReply),
         crate::sharing_client::PeerError,
     > {
+        let (summary, reply, _) = self
+            .read_catalogue_within(CATALOGUE_DEADLINE, state, import_id, user, request, false)
+            .await?;
+        Ok((summary, reply))
+    }
+    /// [`Self::read_catalogue`] for a batch or an item, plus the series title
+    /// of each episode in it. The titles have their own time on top of the
+    /// read's, so looking for them never costs the reply its deadline.
+    pub async fn read_catalogue_with_series(
+        &self,
+        state: &AppState,
+        import_id: uuid::Uuid,
+        user: i64,
+        request: CatalogueRead,
+    ) -> Result<
+        (
+            plurx_core::sharing::ImportSummary,
+            CatalogueReply,
+            series_titles::SeriesTitles,
+        ),
+        crate::sharing_client::PeerError,
+    > {
+        let deadline = CATALOGUE_DEADLINE + series_titles::SERIES_TITLE_BUDGET;
+        self.read_catalogue_within(deadline, state, import_id, user, request, true)
+            .await
+    }
+    async fn read_catalogue_within(
+        &self,
+        deadline: Duration,
+        state: &AppState,
+        import_id: uuid::Uuid,
+        user: i64,
+        request: CatalogueRead,
+        series: bool,
+    ) -> Result<
+        (
+            plurx_core::sharing::ImportSummary,
+            CatalogueReply,
+            series_titles::SeriesTitles,
+        ),
+        crate::sharing_client::PeerError,
+    > {
         tokio::time::timeout(
-            Duration::from_secs(8),
-            self.read_catalogue_inner(state, import_id, user, request),
+            deadline,
+            self.read_catalogue_inner(state, import_id, user, request, series),
         )
         .await
         .map_err(|_| {
@@ -2631,8 +2803,13 @@ impl SharingManager {
         import_id: uuid::Uuid,
         user: i64,
         request: CatalogueRead,
+        series: bool,
     ) -> Result<
-        (plurx_core::sharing::ImportSummary, CatalogueReply),
+        (
+            plurx_core::sharing::ImportSummary,
+            CatalogueReply,
+            series_titles::SeriesTitles,
+        ),
         crate::sharing_client::PeerError,
     > {
         use crate::sharing_client::{PeerConnection, PeerError};
@@ -2640,7 +2817,7 @@ impl SharingManager {
         if user <= 0 {
             return Err(PeerError::Authentication);
         }
-        let _permit = self.catalogue_admission.acquire(import_id)?;
+        let _permit = self.catalogue_admission.turn(import_id).await?;
         let import = tokio::time::timeout(
             Duration::from_secs(1),
             state.store.sharing_import(import_id),
@@ -2756,6 +2933,20 @@ impl SharingManager {
                 elapsed_ms = request_started.elapsed().as_millis() as u64,
                 "shared catalogue request failed");
         })?;
+        // Read before the authority checks below, so they cover the titles too.
+        let titles = if series {
+            series_titles::series_titles(
+                &mut series_titles::PeerParents {
+                    peer: &mut peer,
+                    credential: &credentials.credential,
+                },
+                &reply.items(),
+                &assigned,
+            )
+            .await
+        } else {
+            series_titles::SeriesTitles::new()
+        };
         let current = state
             .store
             .sharing_import(import_id)
@@ -2818,17 +3009,7 @@ impl SharingManager {
                 }
             }
         }
-        let art_items: Vec<&plurx_core::sharing_catalogue::SourceCatalogueItem> = match &reply {
-            CatalogueReply::Libraries(_) => vec![],
-            CatalogueReply::Item(details) => vec![&details.item],
-            CatalogueReply::Page(page) => page.items.iter().collect(),
-            CatalogueReply::Batch(batch) => batch
-                .items
-                .iter()
-                .filter_map(|entry| entry.item.as_ref())
-                .collect(),
-        };
-        for item in art_items {
+        for item in reply.items() {
             for art in &item.art {
                 let resource = art
                     .resource
@@ -2874,7 +3055,7 @@ impl SharingManager {
         } else {
             cache.remember(cache_key, bytes, now);
         }
-        Ok((import.summary, reply))
+        Ok((import.summary, reply, titles))
     }
 }
 
@@ -3103,6 +3284,48 @@ mod catalogue_cancellation_tests {
         assert!(task.await.expect_err("cancelled fixture").is_cancelled());
         assert_eq!(admission.global.available_permits(), 4);
         drop(admission.acquire(import).expect("released import"));
+    }
+
+    /// Play reads a title while the page's own lists are still being read. The
+    /// second read was refused at once and the viewer was told the server was
+    /// offline or busy.
+    #[tokio::test]
+    async fn sharing_catalogue_second_read_takes_its_turn_when_the_first_ends() {
+        let admission = Arc::new(CatalogueAdmission::default());
+        let import = uuid::Uuid::new_v4();
+        let first = admission.acquire(import).expect("first read");
+        let mut second = Box::pin(admission.turn(import));
+        tokio::select! {
+            biased;
+            _ = second.as_mut() => panic!("the first read still has the turn"),
+            () = std::future::ready(()) => {}
+        }
+        drop(first);
+        let second = second.await.expect("its turn");
+        assert!(admission.acquire(import).is_err(), "still one at a time");
+        drop(second);
+        assert_eq!(admission.global.available_permits(), 4);
+        assert_eq!(admission.waiters.available_permits(), CATALOGUE_WAITERS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sharing_catalogue_turn_is_bounded_in_time_and_number() {
+        let admission = Arc::new(CatalogueAdmission::default());
+        let import = uuid::Uuid::new_v4();
+        let _first = admission.acquire(import).expect("a read that hangs");
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            admission.turn(import).await,
+            Err(crate::sharing_client::PeerError::Busy { .. })
+        ));
+        assert_eq!(started.elapsed(), CATALOGUE_TURN);
+        let _full = admission
+            .waiters
+            .try_acquire_many(CATALOGUE_WAITERS as u32)
+            .expect("every place");
+        let started = tokio::time::Instant::now();
+        assert!(admission.turn(import).await.is_err());
+        assert_eq!(started.elapsed(), Duration::ZERO, "no place, no wait");
     }
 }
 
