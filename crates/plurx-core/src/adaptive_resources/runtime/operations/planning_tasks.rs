@@ -1413,7 +1413,10 @@ impl NodeResourceRuntime {
             }
             let selected = (|| {
                 let mut book = self.operations.lock().ok()?;
-                let eligible = |(_, state): &(&Uuid, &Arc<AsyncMutex<Bundle>>)| {
+                let eligible = |(id, state): &(&Uuid, &Arc<AsyncMutex<Bundle>>)| {
+                    if book.direct_only(id) {
+                        return false;
+                    }
                     state.try_lock().ok().is_some_and(|bundle| {
                         bundle
                             .roles

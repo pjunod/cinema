@@ -15322,9 +15322,25 @@ async fn sharing_pinned_transport_recovers_committed_claim_and_rotation_after_re
         .expect("isolated source listener");
     let port = socket.local_addr().expect("fixture port").port();
     let acceptor = SharingTlsListener::new(socket, tls);
-    let (source_app, source) = test_app_with_state();
+    let source_path = temporary.path().join("source.sqlite");
+    let source_store = SqliteStore::open(&source_path).expect("source store");
+    let source = test_state_with_store(Arc::new(source_store), "test-node".into());
+    let source_app = router(source.clone());
     let source_admin = setup_admin(&source_app).await;
     let seeded = seed_content(&source).await;
+    // A grant can be active while the Source still refuses catalogue reads.
+    // Install the same identity and ordering checks as the catalogue fixture
+    // so the first refresh can discover the libraries to assign.
+    {
+        use plurx_core::store::sharing_catalogue_source::{
+            CANDIDATE_ITEM_IDENTITY_SCHEMA, CANDIDATE_SCHEMA,
+        };
+        let db = rusqlite::Connection::open(&source_path).expect("source catalogue");
+        db.execute_batch(CANDIDATE_ITEM_IDENTITY_SCHEMA)
+            .expect("source item identity");
+        db.execute_batch(CANDIDATE_SCHEMA)
+            .expect("source catalogue order");
+    }
     source
         .store
         .put_setting(plurx_core::store::keys::SHARING_ENABLED, "1")
@@ -15522,7 +15538,13 @@ async fn sharing_pinned_transport_recovers_committed_claim_and_rotation_after_re
         .assignments;
     assert_eq!(assigned.len(), 1, "whoever accepted watches the library");
     assert_eq!(assigned[0].library_id.as_str(), seeded.lib.to_string());
-    assert_eq!(assigned[0].user_ids.len(), 1);
+    let accepter = recipient
+        .store
+        .get_user_by_username("paul")
+        .await
+        .expect("read recipient administrator")
+        .expect("recipient administrator");
+    assert_eq!(assigned[0].user_ids, [accepter.id]);
     let active = load(recipient.clone()).await;
     assert!(
         recipient

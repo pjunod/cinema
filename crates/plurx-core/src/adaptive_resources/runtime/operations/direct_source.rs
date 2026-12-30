@@ -38,8 +38,12 @@ impl DirectSourceClosure {
 
 /// Whether this role is a direct source or the read domain its sources share.
 pub(super) fn owns_role(role: &OwnedRole) -> bool {
+    direct_plan(role.typed_members.as_deref())
+}
+
+pub(super) fn direct_plan(members: Option<&[v2::MemberPlan]>) -> bool {
     matches!(
-        role.typed_members.as_deref(),
+        members,
         Some([v2::MemberPlan::DirectSourceV1 { .. } | v2::MemberPlan::DirectReadDomainV1 { .. }])
     )
 }
