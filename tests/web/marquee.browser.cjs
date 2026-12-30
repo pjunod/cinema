@@ -162,6 +162,16 @@ test("Marquee Home reaches rail arrows by Tab and hands off focus at each limit"
   await checkFocus(page,rail+" .railarrow.r");
   await page.keyboard.press("Tab");
   await checkFocus(page,rail+" .poster:first-child");
+  await page.setViewportSize({width:640,height:844});
+  const short='.mq-home [data-home-slot="next_up"]';
+  const arrow=page.locator(short+" .railarrow.r");
+  await arrow.waitFor();
+  await page.locator('.mq-home [data-home-slot="continue_watching"] .poster').last().focus();
+  await page.keyboard.press("Tab");
+  await checkFocus(page,arrow);
+  await page.setViewportSize({width:1800,height:844});
+  await arrow.waitFor({state:"hidden"});
+  await checkFocus(page,short+" .poster:first-child");
   assertClean(errors);
  }finally{await browser.close();}
 });
@@ -250,6 +260,12 @@ test("Marquee TV remote clears the sticky header when moving back up Home rows",
    assert.equal(await page.evaluate(direction=>CinemaRemote.dispatch({type:"navigate",direction},CinemaRemote.snapshot()),direction),"applied");
    await checkFocus(page,poster);
   }
+  await page.evaluate(()=>marqueeSearch());
+  await page.waitForSelector(".mq-search-open #q");
+  assert.equal(await page.evaluate(()=>CinemaRemote.focusById("item:15")),"applied");
+  await checkFocus(page,page.locator('.mq-home [data-remote-item="15"]').first());
+  assert.equal(await page.evaluate(()=>CinemaRemote.dispatch({type:"navigate",direction:"up"},CinemaRemote.snapshot())),"applied");
+  await checkFocus(page,page.locator('.mq-home [data-remote-item="9"]').first());
   assertClean(errors);
  }finally{await browser.close();}
 });

@@ -342,8 +342,14 @@ function marqueeRailArrows(box,focused){
   const left=box.querySelector(".railarrow.l"),right=box.querySelector(".railarrow.r");
   if(!left||!right)return;
   if(box.firstElementChild===left){box.prepend(right);box.append(left);}
-  if(focused===right&&!box.classList.contains("can-r"))left.focus({preventScroll:true});
-  if(focused===left&&!box.classList.contains("can-l"))right.focus({preventScroll:true});
+  if(focused!==right&&focused!==left)return;
+  const canLeft=box.classList.contains("can-l"),canRight=box.classList.contains("can-r");
+  if(!canLeft&&!canRight){
+    // A wider viewport can remove both arrows. Keep the next Tab in this rail.
+    const poster=/** @type {HTMLElement|null} */(box.querySelector(".poster"));
+    if(poster)poster.focus({preventScroll:true});
+  }else if(focused===right&&!canRight)left.focus({preventScroll:true});
+  else if(focused===left&&!canLeft)right.focus({preventScroll:true});
 }
 // Native Tab scrolling may leave part of the control beyond a strip's edge.
 // Honour the strip and document scroll padding without changing the tab order.

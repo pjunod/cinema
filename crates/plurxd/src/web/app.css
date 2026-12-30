@@ -5023,6 +5023,7 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 /* Remote Up uses nearest-edge scrolling. Exclude the sticky pill (48px
    tabs plus 12px inset) and the header padding from the document scrollport. */
 html[data-layout=marquee][data-marquee-surface=tv]{scroll-padding-top:108px}
+html[data-layout=marquee][data-marquee-surface=tv]:has(.mq-shell.mq-search-open){scroll-padding-top:180px}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-top{position:sticky;top:0;z-index:31;display:flex;flex-wrap:nowrap;align-items:center;column-gap:24px;padding:32px 64px 16px;background:var(--bg);border:0;min-height:0}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-top-lead{display:flex;flex:1 0 0;min-width:max-content}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-top-brand{display:flex;font-size:24px}
