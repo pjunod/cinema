@@ -21,13 +21,15 @@ import sys
 from pathlib import Path
 import posixpath
 import re
+import shutil
+import tempfile
 import unittest
 
 from test_status_pr_claims import STATUS_PAGES
 
 ROOT = Path(__file__).resolve().parents[2]
 STATUS = ROOT / "docs/status/STATUS.md"
-# Five recent efforts in full plus one index row per moved section. Lowered
+# The open efforts plus a link to the index of moved ones. Lowered
 # from 400 on 2026-10-17 so the page an agent reads at the start of a session
 # stays small; when an append crosses it, move the oldest effort out.
 MAX_LINES = 180
@@ -72,6 +74,17 @@ class StatusPageShapeCase(unittest.TestCase):
             "docs/status/STATUS.md has outgrown its page: move the oldest docs/status/ entries "
             "into their folder's STATUS-HISTORY.md and leave a row in docs/status/INDEX.md",
         )
+
+    def test_archiving_an_entry_shortens_the_page(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shutil.copytree(ROOT / "docs/status", root / "docs/status")
+            before = FOLD.render_status(root).count("\n")
+            oldest = min((root / "docs/status").glob("20*.md"))
+            oldest.unlink()
+            with (root / FOLD.STATUS_INDEX).open("a", encoding="utf-8") as index:
+                index.write("| 2026-01-01 | Archived | [history](../features/STATUS-HISTORY.md) |\n")
+            self.assertLess(FOLD.render_status(root).count("\n"), before)
 
     def test_every_status_entry_is_one_dated_bullet_or_section(self):
         entries = FOLD.status_entries(ROOT)  # raises FoldError naming the file

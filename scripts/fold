@@ -118,9 +118,10 @@ def render_status(root: Path) -> str:
     if bullets:
         parts.append("\n".join(bullets))
     parts.extend(sections)
-    index = root / STATUS_INDEX
-    if index.exists():
-        parts.append(index.read_text(encoding="utf-8").strip())
+    # A link, not the rows: the index gains one for every entry archived, so a
+    # copy here would keep the page at its length budget however many move out.
+    if (root / STATUS_INDEX).exists():
+        parts.append("## Older efforts\n\n[INDEX.md](INDEX.md) lists every archived effort and where its history lives.")
     return "\n\n".join(parts) + "\n"
 
 
