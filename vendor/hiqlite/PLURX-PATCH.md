@@ -1,7 +1,7 @@
 # Vendored Hiqlite 0.14.0
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries forty-five patches for clustered deployments. An
+Apache-2.0. Plurx carries forty-six patches for clustered deployments. An
 upstream release can retire the fourteen generic bugs and the one dependency-only
 constraint. Twenty-nine patches encode Plurx policies.
 
@@ -56,6 +56,7 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 43 | A node holds a committed entry its own storage refuses | generic bug | pending M6 | Upstream release never advances the applied index past an entry that failed for a node-local reason (full disk, I/O, memory, damaged file). |
 | 44 | A voter holding a refused entry reports it, campaigns last and can hand off | plurx policy | — | Never; Plurx moves leadership off a node whose storage refuses entries, and only this crate knows that it does. |
 | 45 | Read cut pinned at one log entry | plurx policy | — | Never; Plurx compares the contents of its replicas at one applied index. Retire it once upstream can hand out a read-only view of the database at a named entry. |
+| 46 | A sharing membership outcome is judged on metrics that show it applied | plurx policy | — | Never; the outcome check belongs to Plurx's sharing membership intents. Retire it with them. |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -850,12 +851,20 @@ patch description remains the historical/local contract; row 19 stays
   Files: `src/applied_cut.rs`, `src/applied_mark.rs`, `src/config.rs`,
   `src/config_toml.rs`, `src/client/mgmt.rs`, `src/lib.rs`,
   `src/store/mod.rs`, `src/store/state_machine/sqlite/writer.rs`.
+- After a join is committed, `sharing_membership_finish` waits until the Raft
+  metrics show the linearizable read's index applied, then judges the outcome.
+  OpenRaft publishes metrics at the end of a core turn and answers
+  `ensure_linearizable` within one, without waiting when the entry is already
+  applied. The snapshot could predate a committed vote, and the joining node
+  stopped with "sharing membership outcome remains unresolved". The
+  `a_membership_outcome_waits_for_metrics_that_show_it_applied` test covers it.
+  Files: `src/network/management.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
 upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34, 36, 41 and 43: the
 `generic bug` and `dependency-only` kinds) have met their drop conditions in
 releases Plurx has upgraded to. Second, none of the `plurx policy` rows
-(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39, 40, 42, 44 and 45)
+(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39, 40, 42, 44, 45 and 46)
 still needs a patch. Their drop condition is `Never` by design (ARCHITECTURE §7 decision 10), so no
 upstream release retires them on its own: a policy row leaves only when
 upstream offers a way to express it without patching this source, or when the
