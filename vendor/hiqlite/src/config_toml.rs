@@ -402,6 +402,8 @@ impl NodeConfig {
             applied_mark_tables: Vec::new(),
             #[cfg(feature = "sqlite")]
             applied_mark_deletes_only: Vec::new(),
+            #[cfg(feature = "sqlite")]
+            applied_cut_table: None,
             tls_raft,
             tls_api,
             secret_raft,

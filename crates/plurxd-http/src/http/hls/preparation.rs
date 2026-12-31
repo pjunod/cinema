@@ -962,6 +962,8 @@ pub(super) fn cancel_preparations_for_incumbent_wait(
         i64,
     )>,
 ) {
+    let kept_change = accepted
+        .and_then(|(_, request, _)| crate::playback_control::change_to_keep_through_wait(request));
     // Decide while entries stay registered. A cached keeper may still share
     // its token with the pending guard until the candidate task returns.
     let cancelled = {
@@ -975,6 +977,13 @@ pub(super) fn cancel_preparations_for_incumbent_wait(
                     return None;
                 }
                 let (route, request, deadline) = accepted?;
+                if kept_change.is_some()
+                    && active.executor.asked() == kept_change.as_deref()
+                    && matches!(active.purpose, PreparationPurpose::SelectionChange)
+                    && !active.processed_upgrade
+                {
+                    return Some((id.clone(), active.planning_registration.clone()));
+                }
                 let fresh = (route.owner_node_id == active.state.node_id
                     && cached_recovery_matches_accepted_wait(active, route, request, deadline)
                         == Some(true))
@@ -1020,7 +1029,8 @@ pub(super) fn cancel_preparations_for_incumbent_wait(
                         Arc::ptr_eq(registration, &candidate.registered)
                     })
                 });
-                if !same_keeper {
+                let kept = kept_change.as_deref() == Some(candidate.desired_digest.as_str());
+                if !same_keeper && !kept {
                     candidate.cancelled.cancel();
                 }
             }

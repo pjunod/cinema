@@ -74,7 +74,8 @@ pub(super) fn after_repair(
 
 /// This node could not take a copy that may well exist. Five charged attempts
 /// pass in under two minutes, less than a full disk takes to clear. `claims`
-/// counts every run of this delivery, so each wait is twice the last.
+/// counts every run of this delivery, those that waited for a repair too, so
+/// the wait doubles with each run and is long at once after a long repair.
 pub(super) fn after_own_failure(claims: i64, queued_ms: i64, now_ms: i64) -> AfterRepair {
     if now_ms.saturating_sub(queued_ms) >= FRAGMENT_DELIVERY_HOLD_MS {
         return AfterRepair::Charge {

@@ -1713,8 +1713,9 @@ impl HiqliteAuthStore {
     }
 
     /// [`Self::retire_analysis_requests_where`] for every node membership
-    /// has removed. A store used before membership created `cluster_nodes`
-    /// (the store contract, a fresh install) has no removed node to consult.
+    /// has removed, and the settlement of the queued jobs that wait for one. A
+    /// store used before membership created `cluster_nodes` (the store
+    /// contract, a fresh install) has no removed node to consult.
     async fn retire_requests_of_removed_nodes(
         &self,
         method: &'static str,
@@ -1752,16 +1753,26 @@ impl HiqliteAuthStore {
             .await?
             .first()
             .is_some_and(|row| row.0 != 0);
-        if !owed {
-            return Ok(0);
+        let retired = if owed {
+            self.retire_analysis_requests_where(
+                method,
+                "target_node_id <> '' AND target_node_id IN (
+                   SELECT node_id FROM cluster_nodes WHERE removed_at IS NOT NULL)",
+                params!(now_ms),
+            )
+            .await?
+        } else {
+            0
+        };
+        // Their queued jobs after the requests: cancelling a job ends the
+        // request waiting on it, which would then lose its `node_removed`.
+        // Housekeeping beside the requests, so a failure here is only logged.
+        match super::background_jobs::settle_jobs_of_departed_nodes(self, now_ms).await {
+            Ok(0) => {}
+            Ok(settled) => tracing::info!(settled, "settled a removed node's queued jobs"),
+            Err(error) => tracing::warn!(%error, "settling a removed node's queued jobs"),
         }
-        self.retire_analysis_requests_where(
-            method,
-            "target_node_id <> '' AND target_node_id IN (
-               SELECT node_id FROM cluster_nodes WHERE removed_at IS NOT NULL)",
-            params!(now_ms),
-        )
-        .await
+        Ok(retired)
     }
 }
 
@@ -4286,13 +4297,13 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .into_iter()
             .map(|row| row.0)
             .collect::<Vec<_>>();
-        // Every row the terminal delete can match has its key among the
-        // candidates, whose conditions are a subset of the delete's. With no
-        // candidate the delete would only make every node read the whole
-        // retained history again on its serial apply path.
+        // The terminal delete only looks at the candidates' jobs, so with no
+        // candidate there is nothing to replicate.
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
+        let candidate_keys = serde_json::to_string(&candidates)
+            .map_err(|error| StoreError::Task(error.to_string()))?;
         let mut statements = Vec::with_capacity(candidates.len() * 2 + 1);
         for cache_key in &candidates {
             statements.push((
@@ -4334,7 +4345,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         }
         statements.push((
             super::fragment_index_cluster::FRAGMENT_PRUNE_TERMINAL_JOBS.to_owned(),
-            params!(older_than_ms, limit),
+            params!(candidate_keys, older_than_ms, limit),
         ));
         let results = self
             .client()

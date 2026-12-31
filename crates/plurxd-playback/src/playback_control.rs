@@ -2278,6 +2278,24 @@ pub fn recovery_outranks_hold(delivery: &DeliveryView, request: &ControlRequestV
         && (loaded_but_waiting || published_but_unfetched)
 }
 
+/// The manual quality change to go on with while the incumbent waits.
+///
+/// A wait normally takes a speculative successor's capacity back for the
+/// incumbent. A player can also hold a full contiguous buffer and still not
+/// present it (a tunnelled start that never shows its first frame, a decoder
+/// that wedged). No capacity gets that player its media sooner, and ending the
+/// successor throws away the quality the viewer asked for.
+///
+/// Returns the digest of that ask, so that only work built for it is kept.
+/// Auto names none: its changes are the server's or client's own and still
+/// give way to any wait. An unknown runway reads 0 and stays starved.
+pub fn change_to_keep_through_wait(request: &ControlRequestV1) -> Option<String> {
+    let anchor_ms = request.seek_target_ms.unwrap_or(request.position_ms);
+    (matches!(request.selection.quality, QualitySelection::Manual { .. })
+        && contiguous_runway_ms(request, anchor_ms) > STARVED_RUNWAY_MS)
+        .then(|| request.selection.desired().digest())
+}
+
 pub fn resolve_action(
     decided: &ControlAction,
     delivery: &DeliveryView,

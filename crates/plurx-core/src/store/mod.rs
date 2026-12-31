@@ -197,6 +197,7 @@ mod sqlite;
 mod telemetry;
 mod timeline_annotations;
 
+pub(crate) mod catalog_guard;
 // Only the replicated (hiqlite-store) install plans an object set.
 #[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) mod object_set;
@@ -1692,22 +1693,28 @@ pub(crate) fn normalized_directory(directory: &str) -> Result<&str, StoreError> 
 /// directory; it does not change file paths or make arbitrary editions
 /// equivalent.
 pub(crate) fn directory_family_identity(directory: &str) -> String {
-    static COPY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^(.+) \(Manual copy [0-9a-f]{10}\)(?: \(([2-9]|[1-9][0-9]+)\))?$")
-            .expect("valid manual copy suffix")
-    });
     let separator = if directory.contains('/') { '/' } else { '\\' };
     let directory = directory.trim_end_matches(separator);
     let Some((parent, name)) = directory.rsplit_once(separator) else {
         return directory.to_owned();
     };
-    match COPY.captures(name).and_then(|caps| caps.get(1)) {
-        // Nested copies have no unambiguous single family identity.
-        Some(base) if !COPY.is_match(base.as_str()) => {
-            format!("{parent}{separator}{}", base.as_str())
-        }
-        _ => directory.to_owned(),
+    match original_series_name(name) {
+        Some(base) => format!("{parent}{separator}{base}"),
+        None => directory.to_owned(),
     }
+}
+
+/// A release may have been named after a generated physical copy. Normalize
+/// only that exact reserved spelling, never edition labels or nested copies.
+pub(crate) fn original_series_name(name: &str) -> Option<&str> {
+    static COPY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(.+) \(Manual copy [0-9a-f]{10}\)(?: \(([2-9]|[1-9][0-9]+)\))?$")
+            .expect("valid manual copy suffix")
+    });
+    COPY.captures(name)
+        .and_then(|caps| caps.get(1))
+        .map(|base| base.as_str())
+        .filter(|base| !COPY.is_match(base))
 }
 
 /// Indexable conservative range covering the physical base directory and
@@ -1723,15 +1730,29 @@ pub(crate) fn directory_family_path_bounds(
 }
 
 pub(crate) fn directory_matches_show_path(path: &str, directory: &str) -> bool {
-    let path = std::path::Path::new(path);
-    crate::scan::parse::parse_episode(path)
-        .or_else(|_| crate::scan::parse::parse_anime_episode(path))
-        .ok()
-        .and_then(|parsed| parsed.source_directory)
+    crate::scan::parse::stored_episode(std::path::Path::new(path))
+        .and_then(|candidate| candidate.source_directory)
         .is_some_and(|candidate| {
             directory_family_identity(&candidate.to_string_lossy())
                 == directory_family_identity(directory)
         })
+}
+
+/// A shared folder is only a search bound for a preview, never sufficient
+/// proof of a merge. Include unanchored flat files in the completeness guard
+/// so an omitted third owner cannot be smuggled into a binding.
+fn repair_show_directory(path: &str) -> Option<String> {
+    let path = std::path::Path::new(path);
+    let parsed = crate::scan::parse::stored_episode(path)?;
+    let directory = parsed
+        .source_directory
+        .as_deref()
+        .or_else(|| crate::scan::parse::flat_series_parent(path))?;
+    Some(directory_family_identity(&directory.to_string_lossy()))
+}
+
+fn repair_directory_owner(path: &str, directory: &str) -> bool {
+    repair_show_directory(path).is_some_and(|candidate| candidate == directory)
 }
 
 pub(crate) fn directory_matches_movie_path(path: &str, directory: &str) -> bool {
@@ -1813,7 +1834,7 @@ pub const ANALYSIS_LIFECYCLE_METRICS: [(&str, &str); 27] = [
 /// the failure codes Activity → Analysis explains
 /// (`crates/plurxd/src/web/pages/analysis.js`, `analysisErrorInfo`), with
 /// every other code — including none — counted as the final `other`.
-pub const ANALYSIS_FAILURE_CODES: [&str; 45] = [
+pub const ANALYSIS_FAILURE_CODES: [&str; 48] = [
     "foreground_preempted",
     "request_reconciled",
     "source_unavailable",
@@ -1825,6 +1846,7 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 45] = [
     "source_changed",
     "source_deleted",
     "pipeline_superseded",
+    "publication_superseded",
     "invalid_cache_identity",
     "queue_write_failed",
     "queue_full_or_busy",
@@ -1848,6 +1870,7 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 45] = [
     "encode_failed",
     "pipeline_version_unavailable",
     "local_publish_failed",
+    "publication_refused",
     "hevc_census_pending",
     "hevc_census_source_unreadable",
     "hevc_census_interrupted",
@@ -1858,6 +1881,7 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 45] = [
     "copy_publication_retry",
     "copy_observation_refused",
     "copy_target_exceeded",
+    "copy_keyframes_too_far",
     "other",
 ];
 pub const ANALYSIS_FAILURE_CODE_SLOTS: usize = ANALYSIS_FAILURE_CODES.len();
@@ -3838,6 +3862,15 @@ pub trait MediaStore: Send + Sync + 'static {
         title: &str,
         year: Option<i32>,
     ) -> Result<Option<Item>, StoreError>;
+    /// Resolve up to two owners in this library. Two mean the identity is
+    /// ambiguous. A series ID takes precedence over display title and year.
+    async fn scan_show_candidates(
+        &self,
+        library_id: i64,
+        title: &str,
+        year: Option<i32>,
+        series_tmdb: Option<i64>,
+    ) -> Result<Vec<Item>, StoreError>;
     /// Directory candidates ordered with an owner of `season_number` first,
     /// then by `(added_at, id)`. Carrying the incoming season into this query
     /// avoids one catalogue round trip per duplicate show.
@@ -3846,6 +3879,7 @@ pub trait MediaStore: Send + Sync + 'static {
         library_id: i64,
         directory: &str,
         season_number: i32,
+        declared_flat: bool,
     ) -> Result<Vec<Item>, StoreError>;
     async fn find_season(
         &self,

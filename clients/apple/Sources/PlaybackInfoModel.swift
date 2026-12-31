@@ -846,10 +846,19 @@ enum PlaybackInfoModel {
         return "\(before) → \(after)"
     }
 
+    /// The server titles a downloaded subtitle "OpenSubtitles · <release name>",
+    /// and a release name says which film it is. The panel shows it; a report
+    /// must not.
+    private static func reportedSubtitle(_ value: String) -> String {
+        guard let marker = value.range(of: "OpenSubtitles · ") else { return value }
+        return value[..<marker.lowerBound] + "OpenSubtitles"
+    }
+
     /// Every reading as text, including those whose home is another page,
-    /// for Share report (design §2.6). Televisions have no such button.
+    /// for Share report (design §2.6). It never names what is playing: a
+    /// report is sent to other people. Televisions have no such button.
     static func report(_ document: PlaybackInfoDocument) -> String {
-        var lines = ["Playback info · \(document.title)",
+        var lines = ["Playback info",
                      "\(document.state.word) · \(document.method.label)"]
         if let reason = document.reason { lines.append(reason) }
         for page in document.pages where page != .overview {
@@ -868,7 +877,7 @@ enum PlaybackInfoModel {
                 }
                 if let title = group.title { lines.append("[\(title)]") }
                 for row in group.rows {
-                    lines.append("\(row.label): \(row.value)")
+                    lines.append("\(row.label): \(row.id == "subtitles" ? reportedSubtitle(row.value) : row.value)")
                     lines.append(contentsOf: row.lines.map { "  \($0)" })
                 }
                 if let warning = group.warning { lines.append(warning) }

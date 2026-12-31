@@ -205,6 +205,26 @@ pub fn vod_refusal(error: &str) -> Option<(&str, &str)> {
     Some((code, message))
 }
 
+/// Separates what a media tool's failure says from the tool's own log.
+const HELPER_LOG: &str = "; helper log: ";
+
+/// A media tool's failure with its own stderr. Those lines can name the
+/// server's executables, libraries and devices, so they are for the log;
+/// [`without_helper_log`] is what a viewer may read.
+pub fn with_helper_log(what: &str, log: Option<&str>) -> String {
+    match log {
+        Some(log) => format!("{what}{HELPER_LOG}{log}"),
+        None => what.to_owned(),
+    }
+}
+
+/// `reason` up to the tool log [`with_helper_log`] added, if any.
+pub fn without_helper_log(reason: &str) -> &str {
+    reason
+        .split_once(HELPER_LOG)
+        .map_or(reason, |(what, _)| what)
+}
+
 /// Process-private continuation data for a missing exact FEL quality receipt.
 /// The tagged error crosses existing String-returning preparation seams; only
 /// this validated payload, never explanatory text, can arm a later retry.

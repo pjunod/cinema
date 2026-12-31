@@ -706,7 +706,8 @@ mod live_refusal_tests {
 impl SourceWorkerError {
     pub(super) fn copy_failure(code: &str) -> Self {
         match code {
-            "copy_target_exceeded" => Self::CopyTargetExceeded,
+            // One answer to a player: this file is not streamed as it is.
+            "copy_target_exceeded" | "copy_keyframes_too_far" => Self::CopyTargetExceeded,
             "copy_sync_unverified" => Self::CopySyncUnverified,
             "copy_range_input_limit" => Self::CopyInputLimit,
             "copy_observation_skew" => Self::CopyOutputSkew,
@@ -2782,9 +2783,12 @@ impl TranscodeManager {
         *work = Some(super::source_preparation::start_source_probe(
             prepared.file().clone(),
             source,
-            proof,
+            super::source_preparation::SourceProbeAuthority::new(
+                Arc::clone(&owner.gate),
+                Arc::clone(&self.store),
+                proof,
+            ),
             permit,
-            Arc::clone(&self.store),
             deadline,
             Arc::clone(&self.source_workers.probe_hooks),
             burn,

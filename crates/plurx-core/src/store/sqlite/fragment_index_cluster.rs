@@ -2831,6 +2831,8 @@ impl ClusterFragmentIndexStore for SqliteStore {
                 let rows = statement.query_map(params![older_than_ms, limit], |row| row.get(0))?;
                 rows.collect::<Result<Vec<String>, _>>()?
             };
+            let candidate_keys = serde_json::to_string(&candidates)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
             let mut pruned_artifacts = Vec::new();
             for cache_key in candidates {
                 transaction.execute(
@@ -2873,7 +2875,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
             }
             transaction.execute(
                 crate::store::fragment_index_cluster::FRAGMENT_PRUNE_TERMINAL_JOBS,
-                params![older_than_ms, limit],
+                params![candidate_keys, older_than_ms, limit],
             )?;
             transaction.commit()?;
             Ok(pruned_artifacts)

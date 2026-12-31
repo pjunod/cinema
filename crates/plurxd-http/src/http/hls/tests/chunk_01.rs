@@ -1002,6 +1002,30 @@ fn an_unindexable_title_tells_the_client_the_code_not_the_indexer_log() {
     }
 }
 
+/// An engine attestation's refusal names the font, rule or library file it
+/// stopped on. That is for the log, not for the viewer.
+#[test]
+fn an_unattested_engine_tells_the_client_the_code_not_the_server_path() {
+    let error = crate::transcode::vod_refusal_error(
+        "vod_engine_unattested",
+        "Fontconfig rules and resolved font files could not be attested: \
+         /srv/fonts/Face.ttf changed while it was being attested",
+    );
+    match super::create::session_start_error(7, error) {
+        ApiError::Typed {
+            status,
+            code,
+            message,
+        } => {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(code, "vod_engine_unattested");
+            assert!(!message.contains("/srv"), "{message}");
+            assert!(!message.contains("Face.ttf"), "{message}");
+        }
+        other => panic!("not a typed refusal: {other:?}"),
+    }
+}
+
 #[test]
 fn same_incarnation_publication_rejection_is_retryable_not_not_found() {
     let error = response_publication_rejection(

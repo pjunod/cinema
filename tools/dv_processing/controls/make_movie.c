@@ -97,7 +97,7 @@ static void timing(const char *key, int64_t value, AVRational time_base)
 
 int main(int argc, char **argv)
 {
-    require(argc == 6 || argc == 7, "usage: mux_layers BL.mkv EL.mkv RPU-dir OUT.mkv normal|missing-el|swapped-el|swapped-rpu|missing-rpu [base5|base8]");
+    require(argc == 6 || argc == 7, "usage: mux_layers BL.mkv EL.mkv RPU-dir OUT.mkv normal|missing-el|late-el|swapped-el|swapped-rpu|missing-rpu [base5|base8]");
     const char *mode = argv[5];
     int base_profile = 0;
     if (argc == 7) {
@@ -105,7 +105,7 @@ int main(int argc, char **argv)
                 "base fixture profile5 or8");
         base_profile = !strcmp(argv[6], "base5") ? 5 : 8;
     }
-    require(!strcmp(mode,"normal") || !strcmp(mode,"missing-el") || !strcmp(mode,"swapped-rpu") || !strcmp(mode,"swapped-el") || !strcmp(mode,"missing-rpu"), "known control mode");
+    require(!strcmp(mode,"normal") || !strcmp(mode,"missing-el") || !strcmp(mode,"late-el") || !strcmp(mode,"swapped-rpu") || !strcmp(mode,"swapped-el") || !strcmp(mode,"missing-rpu"), "known control mode");
     struct input bl = open_input(argv[1]), el = open_input(argv[2]);
     require(bl.stream->codecpar->width == el.stream->codecpar->width &&
             bl.stream->codecpar->height == el.stream->codecpar->height,
@@ -172,6 +172,14 @@ int main(int argc, char **argv)
             }
         }
         int rpu_source = source;
+        // What a lost base picture leaves behind: every access unit carries the
+        // enhancement picture and metadata of the coded unit before it, so the
+        // enhancement layer restarts one unit after the base layer does.
+        if (!strcmp(mode,"late-el")) {
+            enhancement = el.packet[(i + COUNT - 1) % COUNT];
+            el_source = rpu_source = av_rescale_q(enhancement->pts, el.stream->time_base,
+                                                  av_inv_q(el.stream->avg_frame_rate));
+        }
         if (!strcmp(mode,"swapped-rpu") && (source == 1 || source == 2))
             rpu_source = 3 - source;
         char path[1024];

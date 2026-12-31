@@ -435,6 +435,10 @@ struct LibraryView: View {
         } else if rows {
             LazyVStack(alignment: .leading, spacing: 28) {
                 ForEach(state.groups) { group in
+                    #if os(iOS)
+                    let tracksIndex = encoreLayout
+                    let finalRow = group.id == state.groups.last?.id
+                    #endif
                     VStack(alignment: .leading, spacing: rowHeadingSpacing) {
                         #if os(tvOS)
                         // A heading is text. Its action is the tile at the
@@ -519,6 +523,22 @@ struct LibraryView: View {
                         }
                         }
                     }
+                    #if os(iOS)
+                    // The first row intersecting the viewport owns the pinned
+                    // index. At the end the last row may never reach the top.
+                    .onGeometryChange(for: Bool.self) { geometry in
+                        guard tracksIndex else { return false }
+                        let frame = geometry.frame(in: .scrollView(axis: .vertical))
+                        let end = geometry.bounds(of: .scrollView(axis: .vertical))?.height ?? 0
+                        if frame.maxY <= 0 || frame.minY >= end { return false }
+                        if finalRow, frame.maxY <= end - 23 { return true }
+                        return frame.minY <= 16
+                    } action: { active in
+                        if active, selectedGroup != group.id { selectedGroup = group.id }
+                    }
+                    #endif
+                    // Outermost: a lazy stack finds a row it has not built yet
+                    // only by the ID on the outside of it.
                     .id(LibraryScrollTarget.row(group.id))
                 }
             }
@@ -808,6 +828,12 @@ struct LibraryView: View {
             EncoreLibraryBar(title: collection.title, showsTitle: scrolledPastTitle && !shelfStyle.wide, wide: shelfStyle.wide,
                              count: encoreCount, back: { dismissPage() })
             if shelfStyle.wide { encoreTools }
+            if rows, !state.groups.isEmpty {
+                EncoreRowIndex(groups: state.groups, sort: sort, selected: selectedGroup) { id in
+                    selectedGroup = id
+                    proxy.scrollTo(LibraryScrollTarget.row(id), anchor: .top)
+                }
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     if !shelfStyle.wide {

@@ -153,6 +153,13 @@ only case item 5 below addresses.
    any RPU parse error while its Rust parser tolerates padding; CB1's
    `ffmpeg-9900-09-dovi-aligned-padding.patch` shows the tolerance. Check
    first whether the pinned FFmpeg already has it.
+   *Answered 2026-12-30: it did not.* The pin accepted 0–7 alignment bits and
+   zeros after the terminator, and refused one whole zero byte before the CRC.
+   The published syntax has no such byte, but FFmpeg's maintainers report
+   files that carry it. FFmpeg's own commit `5e95a3ddfb` is backported as
+   `0009-skip-full-dovi-alignment-byte.patch`; nothing came from CB1. The
+   samples and both parsers' expected answers are in
+   `tests/playback/dv-rpu-padding.json`.
 9. **Cheap practice items:** a bug-report template with required build,
    hardware and display-chain fields; a per-file provenance manifest for
    adapted third-party code; diagnostics that state what a fact does not prove.

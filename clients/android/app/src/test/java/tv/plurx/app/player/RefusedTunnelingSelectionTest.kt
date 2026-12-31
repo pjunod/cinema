@@ -146,6 +146,24 @@ class RefusedTunnelingSelectionTest {
         assertTrue(controller.contains("videoDecoderEvidence, tunnelingRefusals)"))
     }
 
+    /** A quality picked while a tunnelled start is frozen rebuilds the player for the untunnelled retry. */
+    @Test
+    @Config(qualifiers = "television")
+    fun aPlayerRebuiltForTheSamePlaybackKeepsWhatItRefused() {
+        val refusals = TunnelingRefusals()
+        fun recovery() = TunnelingRecovery(remembered = { emptySet() }, proved = { _, _ -> }, here = refusals)
+        recovery().refuse(AudioPathKind.Decoded, TunnelingEvidence.Stall)
+        assertTrue(recovery().refuses(AudioPathKind.Decoded))
+        offeredBy(PlayerRole.Finite, refusals) { offered ->
+            assertEquals(RendererCapabilities.TUNNELING_NOT_SUPPORTED, offered())
+        }
+        val screen = java.io.File("src/main/java/tv/plurx/app/player/PlayerScreen.kt").readText()
+        assertTrue(screen.contains("val tunnelingRefusals = remember(itemId, fileId) { TunnelingRefusals() }"))
+        assertTrue(screen.contains("buildPlayer(context, vm, plan.isAudioOnly, tunnelingRefusals)"))
+        val controller = java.io.File("src/main/java/tv/plurx/app/player/Controller.kt").readText()
+        assertTrue(controller.contains("PlayerRole.Finite, tunnelingRefusals)"))
+    }
+
     @Test
     fun aPlayerThatNeverTunnelsDoesNotLookTheRefusalUp() {
         TunnelingMemory.remember(context, TunnelingMemory.currentRoute(context), AudioPathKind.Decoded)

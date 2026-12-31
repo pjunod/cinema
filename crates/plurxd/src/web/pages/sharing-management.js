@@ -284,7 +284,7 @@ function sharingCheckHTML(kind,label,text,detail=""){
   return `<li class="sharing-check sharing-check-${kind}"><span class="sharing-check-mark" aria-hidden="true">${mark}</span><span class="sharing-check-text"><strong>${esc(label)}:</strong> ${esc(text)}${detail}</span></li>`;
 }
 function sharingClustered(){return typeof SERVER!=="undefined"&&!!SERVER?.cluster_enabled;}
-// An unreachable server is listed under its id. Use a roster another page has
+// A server the cluster has no hostname for can be listed under its id. Use a roster another page has
 // already read, never a new request; the app shows an unnamed node by its id.
 function sharingRosterName(id){
   const roster=typeof SETTINGS_DATA!=="undefined"?SETTINGS_DATA.cluster?.nodes:null;

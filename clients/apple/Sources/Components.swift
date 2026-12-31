@@ -828,6 +828,7 @@ struct MediaRow: View {
     private let rowPadding: CGFloat = 10
     #else
     @Environment(\.shelfStyle) private var shelfStyle
+    @Environment(\.pageMargin) private var railMargin
     private var headingGap: CGFloat { shelfStyle.headingGap }
     private var rowPadding: CGFloat { shelfStyle.rowPadding }
     #endif
@@ -910,9 +911,17 @@ struct MediaRow: View {
                             }
                         }
                     }
+                    #if os(iOS)
+                    .scrollTargetLayout(isEnabled: shelfStyle.wide)
+                    .padding(.horizontal, shelfStyle.wide ? 0 : railMargin)
+                    #else
                     .pageMargin()
-
+                    #endif
                 }
+                #if os(iOS)
+                .contentMargins(.horizontal, shelfStyle.wide ? railMargin : 0, for: .scrollContent)
+                .modifier(EncoreShelfSnap(enabled: shelfStyle.wide))
+                #endif
                 .encoreRail()
                 .onChange(of: remoteNavigation.focusRequestRevision) { _, _ in
                     guard let shelf = remoteShelf, let key = remoteNavigation.requestedFocus,

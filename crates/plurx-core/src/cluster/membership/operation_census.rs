@@ -42,6 +42,10 @@ const SOURCES: &[(&str, &str)] = &[
     ("membership/directory.rs", include_str!("directory.rs")),
     ("membership/lifecycle.rs", include_str!("lifecycle.rs")),
     (
+        "membership/replica_checks.rs",
+        include_str!("replica_checks.rs"),
+    ),
+    (
         "membership/sharing_source_schema.rs",
         include_str!("sharing_source_schema.rs"),
     ),

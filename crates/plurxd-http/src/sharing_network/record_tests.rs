@@ -1075,8 +1075,12 @@ async fn every_member_answers_with_the_holders_status() {
 #[tokio::test]
 async fn every_member_lists_every_nodes_setup() {
     let cluster = Cluster::new().await;
-    let a = cluster.node("node-a", true);
-    let b = cluster.node("node-b", true);
+    let mut a = cluster.node("node-a", true);
+    let mut b = cluster.node("node-b", true);
+    // One server name for the whole cluster tells no node apart; a node
+    // without a machine name still answers with it.
+    a.node_hostname = Some("lab6".into());
+    b.node_hostname = None;
     joined(&b, &a);
     authorize(&a, KEY_A).await.expect("holder");
     let listed = crate::sharing_handoff::nodes(&b).await;
@@ -1086,7 +1090,7 @@ async fn every_member_lists_every_nodes_setup() {
         json!({"nodes":[
             {"node_id":"node-b","name":"Cinema node-b","is_self":true,"reachable":true,"holds_key":false,
              "setup_state":"pending","tailscale_online":null,"tailscale":null,"message":message},
-            {"node_id":"node-a","name":"Cinema node-a","is_self":false,"reachable":true,"holds_key":true,
+            {"node_id":"node-a","name":"lab6","is_self":false,"reachable":true,"holds_key":true,
              "setup_state":"pending","tailscale_online":null,"tailscale":null,"message":message},
         ]})
     );
@@ -1193,6 +1197,159 @@ async fn a_member_issues_through_the_holder_only_for_published_endpoints() {
     assert_eq!(job.origin_node, "node-a");
     assert_eq!(job.device_names["11"], "cinema.tail-a.ts.net");
     assert_eq!(job.shares.len(), 1);
+}
+
+/// Two servers were replaced. Their devices are gone from Tailscale, but the
+/// published list still named them, and that refused every new invitation.
+#[tokio::test]
+async fn an_invitation_is_issued_again_once_departed_servers_addresses_are_dropped() {
+    const HOLDER: &str = "75813686-9927-41d0-97e0-18d152f9efa2";
+    const MEMBER: &str = "6b98c6cb-8388-48ba-8c2b-69c9dc6fc8a9";
+    let cluster = Cluster::new().await;
+    let a = cluster.node(HOLDER, true);
+    let b = cluster.node(MEMBER, true);
+    cluster.api.lock().expect("api").listings.insert(
+        KEY_A,
+        vec![
+            device("11", "cinema-plurx-75813686", "tail-a", "100.64.1.2"),
+            device("12", "cinema-plurx-fbde86df", "tail-a", "100.64.1.3"),
+        ],
+    );
+    authorize(&a, KEY_A).await.expect("holder");
+    let mut invite = open_invitation(&a).await;
+    let endpoint = |host: &str, last: u8| {
+        let mut endpoint = invite.endpoints[0].clone();
+        endpoint.ts_fqdn = format!("{host}.tail-a.ts.net");
+        endpoint.ipv4 = format!("100.64.1.{last}").parse().expect("address");
+        endpoint.spki_sha256 = format!("{last:x}").repeat(64);
+        endpoint
+    };
+    // The listing lacks the member's device for now; a member keeps its address.
+    let live = endpoint("cinema-plurx-75813686", 2);
+    let leaving = endpoint("cinema-plurx-fbde86df", 3);
+    let dead = endpoint("cinema-plurx-5deeeebc", 4);
+    let member = endpoint("cinema-plurx-6b98c6cb", 5);
+    a.store
+        .set_sharing_endpoint_manifest(0, vec![live.clone(), leaving.clone(), dead, member.clone()])
+        .await
+        .expect("published endpoints");
+    let published = || async {
+        let manifest = a.store.sharing_endpoint_manifest().await;
+        manifest.expect("read").expect("manifest").endpoints
+    };
+
+    // Without a roster nothing shows who left.
+    crate::sharing_handoff::prune_departed(&a).await;
+    assert_eq!(published().await.len(), 4);
+
+    joined(&a, &b);
+    joined(&b, &a);
+    // Only the node that keeps the key acts.
+    crate::sharing_handoff::prune_departed(&b).await;
+    assert_eq!(published().await.len(), 4);
+    // The device of the second departed server still exists.
+    crate::sharing_handoff::prune_departed(&a).await;
+    assert_eq!(
+        published().await,
+        [live.clone(), leaving.clone(), member.clone()]
+    );
+
+    cluster.api.lock().expect("api").listings.insert(
+        KEY_A,
+        vec![
+            device("11", "cinema-plurx-75813686", "tail-a", "100.64.1.2"),
+            device("15", "cinema-plurx-6b98c6cb", "tail-a", "100.64.1.5"),
+        ],
+    );
+    let held = |endpoints: Vec<Endpoint>| Invitation {
+        identity: invite.identity.clone(),
+        name: invite.name.clone(),
+        endpoints,
+        id: invite.id,
+        secret: Secret::from_cleartext(invite.secret.expose().to_owned()),
+        expires_at_ms: invite.expires_at_ms,
+    };
+    let stale = held(published().await);
+    assert_eq!(
+        issue_owned(&a, stale, false).await.err(),
+        Some("sharing_network_device_mismatch")
+    );
+    // Tailscale was asked about that device a moment ago.
+    cluster.calls();
+    crate::sharing_handoff::prune_departed(&a).await;
+    assert!(cluster.calls().is_empty());
+    assert_eq!(published().await.len(), 3);
+    a.sharing
+        .departed_addresses
+        .lock()
+        .expect("asked")
+        .as_mut()
+        .expect("asked")
+        .1 = 0;
+    crate::sharing_handoff::prune_departed(&a).await;
+    assert_eq!(published().await, [live, member]);
+    invite.endpoints = published().await;
+    let combined = issue_owned(&a, invite, false).await.expect("issued");
+    let combined = ConnectionInvitation::parse(&combined).expect("combined invitation");
+    assert_eq!(combined.network.len(), 2);
+}
+
+/// Every published server was replaced: the list makes room for the new ones,
+/// and gives up its last old address only once one of them is on it.
+#[tokio::test]
+async fn a_list_of_departed_servers_only_makes_room_and_then_loses_the_last() {
+    const HOLDER: &str = "75813686-9927-41d0-97e0-18d152f9efa2";
+    let cluster = Cluster::new().await;
+    let a = cluster.node(HOLDER, true);
+    let b = cluster.node("6b98c6cb-8388-48ba-8c2b-69c9dc6fc8a9", true);
+    joined(&a, &b);
+    authorize(&a, KEY_A).await.expect("holder");
+    let template = open_invitation(&a).await.endpoints.remove(0);
+    let endpoint = |name: &str, last: u8| {
+        let mut endpoint = template.clone();
+        endpoint.ts_fqdn = name.into();
+        endpoint.ipv4 = format!("100.64.1.{last}").parse().expect("address");
+        endpoint.spki_sha256 = format!("{last:x}").repeat(64);
+        endpoint
+    };
+    let publish = |revision, endpoints| a.store.set_sharing_endpoint_manifest(revision, endpoints);
+    let manifest = || async {
+        let manifest = a.store.sharing_endpoint_manifest().await;
+        manifest.expect("read").expect("manifest")
+    };
+    let gone = [
+        endpoint("cinema-plurx-aaaaaaa1.tail-a.ts.net", 2),
+        endpoint("cinema-plurx-aaaaaaa2.tail-a.ts.net", 3),
+        endpoint("cinema-plurx-aaaaaaa3.tail-a.ts.net", 4),
+        // This key's listing says nothing about another tailnet.
+        endpoint("cinema-plurx-aaaaaaa4.tail-b.ts.net", 5),
+    ];
+    publish(0, gone.to_vec()).await.expect("published");
+    // An answer Tailscale did not give shows nothing.
+    cluster.listing_status(Some(500));
+    crate::sharing_handoff::prune_departed(&a).await;
+    assert_eq!(manifest().await.endpoints, gone);
+    cluster.listing_status(None);
+    crate::sharing_handoff::prune_departed(&a).await;
+    assert_eq!(manifest().await.endpoints, gone[3..]);
+
+    let same = gone[..3].to_vec();
+    publish(manifest().await.revision, same)
+        .await
+        .expect("published");
+    crate::sharing_handoff::prune_departed(&a).await;
+    let last = manifest().await;
+    assert_eq!(last.endpoints, gone[2..3]);
+    // The last one stays, without asking Tailscale on every pass.
+    cluster.calls();
+    crate::sharing_handoff::prune_departed(&a).await;
+    assert!(cluster.calls().is_empty());
+    let live = endpoint("cinema-plurx-75813686.tail-a.ts.net", 6);
+    publish(last.revision, vec![last.endpoints[0].clone(), live.clone()])
+        .await
+        .expect("a member published");
+    crate::sharing_handoff::prune_departed(&a).await;
+    assert_eq!(manifest().await.endpoints, [live]);
 }
 
 #[tokio::test]

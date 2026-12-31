@@ -211,6 +211,10 @@ impl VodServe {
             drop(root_admission);
             rendition.kick();
             let serve = VodServe::callback_handle(shared);
+            // This enum is the owner's final decision. Generic lifecycle
+            // telemetry has no viewer identity and cannot attribute it.
+            crate::telemetry::diagnostics(Arc::clone(&serve.shared.store))
+                .producer_ended(&session_id, cause.durable_reason());
             serve.emit_lifecycle(
                 &session_id,
                 file_id,
