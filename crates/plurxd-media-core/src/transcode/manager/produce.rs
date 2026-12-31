@@ -2335,6 +2335,7 @@ impl TranscodeManager {
             .ensure_text_subtitle(
                 file,
                 opts.subtitle_burn.as_ref(),
+                OutputGrade::Sdr,
                 crate::process_control::ChildWork::background(
                     "text subtitle for an offline package",
                 ),

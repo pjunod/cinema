@@ -3050,6 +3050,24 @@ test("HDR subtitle burns keep the current delivery instead", () => {
   );
 });
 
+test("a burn into an HDR10 encode proceeds when the server keeps the grade", () => {
+  const action = (deliveredRange) =>
+    policy.subtitleBurnAction({ requiresBurn: true, deliveredRange, burnKeepsHdr10: true });
+  assert.equal(action("hdr10"), "burn");
+  assert.equal(action("dolby_vision"), "keep_hdr");
+  assert.equal(action("hlg"), "keep_hdr");
+
+  const prePlay = new PlaybackContextFunction(
+    "PlaybackPolicy", "prePlayBurnNeeded",
+    [shippedSource("prePlayApplication"), "return prePlayApplication;"].join("\n"),
+  )(policy, () => true);
+  const decision = { method: "transcode", delivered_dynamic_range: "hdr10", subtitle_burn_keeps_hdr10: true };
+  assert.equal(prePlay(decision, { subtitle: 3 }).burnedSub, 3);
+  // The same server, sending the picture as a copy: a burn would replace it.
+  assert.equal(prePlay({ ...decision, method: "remux" }, { subtitle: 3 }).blockedByHdr, true);
+  assert.equal(prePlay({ ...decision, subtitle_burn_keeps_hdr10: undefined }, { subtitle: 3 }).blockedByHdr, true);
+});
+
 // The server-side half of this arc stopped sending a non-forced bitmap track
 // as `default: true`, so the auto-apply below stops firing for one. The client
 // veto stays anyway: an older server can still send one, and the viewer who

@@ -7072,9 +7072,35 @@ final class AppleClientTests: XCTestCase {
         XCTAssertFalse(PlayerController.subtitleBurnWouldDiscardHDR(
             0, tracks: tracks, deliveredRange: "sdr"
         ))
+        // An HDR10 encode the server can draw into keeps its grade; Dolby
+        // Vision never does.
+        XCTAssertFalse(PlayerController.subtitleBurnWouldDiscardHDR(
+            0, tracks: tracks, deliveredRange: "hdr10", burnKeepsHDR10: true
+        ))
+        XCTAssertTrue(PlayerController.subtitleBurnWouldDiscardHDR(
+            0, tracks: tracks, deliveredRange: "dolby_vision", burnKeepsHDR10: true
+        ))
         XCTAssertFalse(PlayerController.subtitleBurnWouldDiscardHDR(
             nil, tracks: tracks, deliveredRange: "hdr10"
         ))
+    }
+
+    func testABurnKeepsHDR10OnlyInAnEncodeTheServerCanDrawInto() throws {
+        func keeps(_ method: String, _ range: String, _ flag: String) throws -> Bool {
+            let json = #"{"file_id":1,"method":"\#(method)","play_url":"/x","delivered_dynamic_range":"\#(range)"\#(flag)}"#
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            return try decoder.decode(Decision.self, from: Data(json.utf8)).burnKeepsHDR10
+        }
+        let able = #","subtitle_burn_keeps_hdr10":true"#
+        XCTAssertTrue(try keeps("transcode", "hdr10", able))
+        XCTAssertFalse(try keeps("remux", "hdr10", able))
+        XCTAssertFalse(try keeps("transcode", "sdr", able))
+        XCTAssertFalse(try keeps("transcode", "hdr10", ""))
+        // The attached picture decides, not the plan it started from.
+        XCTAssertTrue(PlayerController.burnKeepsHDR10(planKeeps: true, original: false, videoAction: "encode"))
+        XCTAssertFalse(PlayerController.burnKeepsHDR10(planKeeps: true, original: false, videoAction: "copy"))
+        XCTAssertFalse(PlayerController.burnKeepsHDR10(planKeeps: true, original: true, videoAction: nil))
     }
 
     @MainActor

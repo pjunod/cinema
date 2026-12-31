@@ -25373,6 +25373,35 @@ async fn hls_create_refuses_hdr_downgrades_and_preserves_an_existing_sdr_plan() 
     );
     assert_eq!(preflight["reasons"], json!([]), "{preflight}");
 
+    // mpv draws the same track from the original file, so nothing burns. With
+    // another delivery there is no image track left for it to draw.
+    for (force, method, burns) in [
+        ("auto", "direct_play", false),
+        ("transcode", "transcode", true),
+    ] {
+        let (status, mpv) = call(
+            &app,
+            get(
+                &format!(
+                    "/api/v1/files/{file}/decision?vcodec=h264&acodec=aac&container=mp4&hdr=1&subtitle=2&transport=mpv&force={force}"
+                ),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{mpv}");
+        assert_eq!(mpv["method"], method, "{mpv}");
+        assert_eq!(
+            mpv["selection"]["subtitle_requires_burn_in"], burns,
+            "{mpv}"
+        );
+        assert_eq!(
+            mpv["selection"]["subtitle_route"],
+            if burns { "burn" } else { "native" },
+            "{mpv}"
+        );
+    }
+
     // The HDR delivery: a copy of the source, which is what the preflight
     // above says this client is getting. There is no encode to burn into,
     // so keeping the grade and honouring the request are exclusive.

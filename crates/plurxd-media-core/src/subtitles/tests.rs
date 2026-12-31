@@ -2241,3 +2241,63 @@ async fn a_refused_cue_index_step_answers_pending_instead_of_demuxing() {
     assert!(vtt_routes_for_test(windowed.id).is_empty(), "no span demux");
     drop(viewer);
 }
+
+/// A burn on an HDR10 encode reads this file: every colour, the fallback style
+/// and the text's own colour tags are PQ code values, and the cue times hold.
+#[tokio::test]
+async fn an_hdr10_text_burn_converts_the_whole_track() {
+    crate::transcode::require_ffmpeg();
+    let dir = crate::test_tempdir().expect("tempdir");
+    let srt = dir.path().join("in.srt");
+    std::fs::write(
+        &srt,
+        "1\n00:00:01,000 --> 00:00:02,000\nplain <font color=\"#ff0000\">red</font>\n\n",
+    )
+    .expect("srt");
+    let sidecar = dir.path().join("in.mkv");
+    let made = std::process::Command::new(ffmpeg_bin())
+        .args(["-v", "error", "-i"])
+        .arg(&srt)
+        .args(["-c:s", "srt"])
+        .arg(&sidecar)
+        .status()
+        .expect("mux");
+    assert!(made.success());
+    let mut file = media_file(sidecar.clone());
+    file.subtitle_streams = vec![plurx_core::domain::SubtitleStream {
+        index: 0,
+        codec: "subrip".into(),
+        ..Default::default()
+    }];
+    let cache = dir.path().join("cache");
+    std::fs::create_dir(&cache).expect("cache");
+    let mut converted = hdr10_text_burn(
+        &cache,
+        &file,
+        0,
+        &std::fs::File::open(&sidecar).expect("sidecar"),
+        crate::process_control::ChildClass::Background,
+    )
+    .await
+    .expect("converted");
+    assert_eq!(
+        std::fs::read_dir(&cache).expect("cache").count(),
+        0,
+        "the conversion leaves nothing in the cache"
+    );
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut converted, &mut bytes).expect("bytes");
+    let copy = dir.path().join("out.mkv");
+    std::fs::write(&copy, bytes).expect("copy");
+    let script = std::process::Command::new(ffmpeg_bin())
+        .args(["-v", "error", "-copyts", "-i"])
+        .arg(&copy)
+        .args(["-c", "copy", "-f", "ass", "-"])
+        .output()
+        .expect("read back");
+    let script = String::from_utf8(script.stdout).expect("utf8");
+    assert!(script.contains("YCbCr Matrix: None"), "{script}");
+    assert!(script.contains("0:00:01.00,0:00:02.00"), "{script}");
+    assert!(script.contains("&H385388&"), "converted red: {script}");
+    assert!(!script.to_ascii_lowercase().contains("ffffff"), "{script}");
+}

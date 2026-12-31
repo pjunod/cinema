@@ -2228,6 +2228,109 @@ async fn run_burn_extraction(
     Ok(())
 }
 
+/// The burn sidecar with its colours converted for a BT.2020/PQ picture
+/// ([`plurx_core::transcode::burn_color`]), and its fonts kept.
+///
+/// Every text codec goes through one ASS script: FFmpeg turns SRT, WebVTT and
+/// mov_text into ASS before libass sees them anyway, their own colour tags
+/// included. The result is an unlinked file, made per session from the cached
+/// sidecar.
+pub(crate) async fn hdr10_text_burn(
+    dir: &Path,
+    file: &MediaFile,
+    index: i64,
+    sidecar: &std::fs::File,
+    class: crate::process_control::ChildClass,
+) -> Result<std::fs::File, String> {
+    let codec = if is_styled(file, index) {
+        "copy"
+    } else {
+        "ass"
+    };
+    let scratch = {
+        let dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || tempfile::tempdir_in(dir))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("preparing subtitle colours: {error}"))?
+    };
+    let script = scratch.path().join("track.ass");
+    let mut command = tokio::process::Command::new(ffmpeg_bin());
+    crate::ffmpeg::inherit_file_descriptors(&mut command, &[(sidecar, 3)]);
+    #[cfg(unix)]
+    let input = PathBuf::from("/dev/fd/3");
+    #[cfg(windows)]
+    let input = crate::ffmpeg::windows_source_path(sidecar)?;
+    command
+        .args(["-hide_banner", "-loglevel", "error", "-copyts", "-i"])
+        .arg(&input)
+        .args(["-map", "0:s:0", "-c:s", codec, "-f", "ass", "pipe:1"])
+        .stdin(std::process::Stdio::null());
+    let (status, diagnostics) = on_flight_thread(async {
+        crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
+            &mut command,
+            crate::process_control::ChildWork::new(class, "burned-subtitle colours"),
+        )
+        .map_err(|error| format!("starting subtitle colour conversion: {error}"))?
+        .output_to_bounded_file(&script, MAX_BURN_BYTES)
+        .await
+        .map_err(|error| format!("waiting for subtitle colour conversion: {error}"))
+    })
+    .await?;
+    if !status.success() {
+        return Err(format!(
+            "reading the subtitle's colours failed: {}",
+            diagnostics.trim()
+        ));
+    }
+    let converted_path = scratch.path().join("hdr10.ass");
+    let converted = {
+        let (script, converted_path) = (script, converted_path);
+        tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+            let text = std::fs::read(&script).map_err(|error| error.to_string())?;
+            let text = plurx_core::transcode::burn_color::ass_script_to_pq(
+                &String::from_utf8_lossy(&text),
+            );
+            std::fs::write(&converted_path, text).map_err(|error| error.to_string())?;
+            std::fs::File::open(&converted_path).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())??
+    };
+    let output = scratch.path().join("hdr10.mkv");
+    run_burn_extraction(
+        &output,
+        &converted,
+        &["-copyts".to_owned()],
+        0,
+        Some(sidecar),
+        class,
+        false,
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        let opened = std::fs::File::open(&output)
+            .map_err(|error| format!("opening the converted subtitle: {error}"));
+        // The handle keeps the bytes; nothing is left in the cache.
+        drop(scratch);
+        opened
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// What an HDR10 burn reads for a track that turned out to have no cues.
+pub(crate) fn empty_hdr10_text_burn() -> Result<std::fs::File, String> {
+    use std::io::{Seek as _, Write as _};
+    let write = || -> std::io::Result<std::fs::File> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(plurx_core::transcode::burn_color::ass_script_to_pq("").as_bytes())?;
+        file.rewind()?;
+        Ok(file)
+    };
+    write().map_err(|error| format!("preparing an empty subtitle: {error}"))
+}
+
 /// Whether a subset carries the source's attachments beside its track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SparseAttachments {
