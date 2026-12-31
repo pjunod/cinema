@@ -86,9 +86,9 @@ mod tests {
         sharing_catalogue_details::CatalogueRevisionKey,
         sharing_ingress_custody::IngressRegistration,
         sharing_source_sessions::{
-            SourceAuthority, SourceClaimOutcome, SourceIntentRead, SourcePublicationAuthorityRead,
-            SourceReleaseOutcome, SourceSessionIntent, SourceSessionRequest,
-            SourceWriteAuthorityRead,
+            SourceAuthority, SourceCapacity, SourceClaimOutcome, SourceIntentRead,
+            SourcePublicationAuthorityRead, SourceReleaseOutcome, SourceSessionIntent,
+            SourceSessionRequest, SourceWriteAuthorityRead,
         },
         storage::{
             backup::restore_native_backup_artifact, open_native_store_at, NativeStoreHandle,
@@ -629,6 +629,237 @@ mod tests {
             .await
             .expect("maintenance after release");
         assert_eq!(requests().await, ["0"]);
+        assert!(matches!(
+            store
+                .claim_source_media_session(&intent, &proof)
+                .await
+                .expect("late Start"),
+            SourceClaimOutcome::Retired(_)
+        ));
+    }
+
+    /// A process that died between its claims and their owner assignment left
+    /// them held for good, and two such claims refused the whole grant. An
+    /// older build's maintenance also deleted their request rows.
+    #[tokio::test]
+    async fn native_restart_releases_claims_no_owner_was_assigned() {
+        let root = tempfile::tempdir().expect("native test directory");
+        let key = root.path().join("credentials.key");
+        let handle = open_native_store_at(root.path(), &key)
+            .await
+            .expect("open native store");
+        let dead = SourceAuthority::Local(handle.source_authority.clone());
+        let node = handle.source_authority.node_id().to_owned();
+        let dead_boot = handle.source_authority.boot_id();
+        let first = source_request(&handle).await;
+        let named = |name: &str, boot: Uuid| {
+            let mut intent = first.clone();
+            intent.request.request_id = name.into();
+            intent.request.playback_id = format!("{name}-playback");
+            intent.request.incarnation_id = Uuid::new_v4();
+            intent.request.ingress_registry_boot_id = boot;
+            intent
+        };
+        let second = named("second", dead_boot);
+        for intent in [&first, &second] {
+            assert!(matches!(
+                handle
+                    .sqlite
+                    .claim_source_media_session(intent, &dead)
+                    .await
+                    .expect("claim"),
+                SourceClaimOutcome::Acquired(_)
+            ));
+        }
+        // The claiming boot is still current: nothing is orphaned.
+        assert!(handle
+            .sqlite
+            .superseded_unassigned_source_claims(&node, dead_boot, &dead)
+            .await
+            .expect("live claims")
+            .is_empty());
+        handle
+            .sqlite
+            .sharing_txn(vec![(
+                "DELETE FROM media_session_requests WHERE request_id='second'".into(),
+                vec![],
+            )])
+            .await
+            .expect("an older build's maintenance");
+        drop(handle);
+
+        let restarted = open_native_store_at(root.path(), &key)
+            .await
+            .expect("restart native store");
+        let store = &restarted.sqlite;
+        let proof = SourceAuthority::Local(restarted.source_authority.clone());
+        let boot = restarted.source_authority.boot_id();
+        let third = named("third", boot);
+        assert!(matches!(
+            store
+                .claim_source_media_session(&third, &proof)
+                .await
+                .expect("a new Start"),
+            SourceClaimOutcome::Capacity(SourceCapacity::PendingStarts)
+        ));
+        assert!(store
+            .superseded_unassigned_source_claims(&node, dead_boot, &dead)
+            .await
+            .expect("the dead boot has no authority")
+            .is_empty());
+        let claims = store
+            .superseded_unassigned_source_claims(&node, boot, &proof)
+            .await
+            .expect("orphaned claims");
+        assert_eq!(claims.len(), 2);
+        for claim in &claims {
+            for outcome in [
+                SourceReleaseOutcome::Released,
+                SourceReleaseOutcome::ExactReplay,
+            ] {
+                assert_eq!(
+                    store
+                        .release_source_never_dispatched(claim)
+                        .await
+                        .expect("release"),
+                    outcome
+                );
+            }
+        }
+        for late in [
+            named("native-source", boot),
+            named("second", boot),
+            first.clone(),
+        ] {
+            let mut late = late;
+            late.request.ingress_registry_boot_id = boot;
+            late.request.playback_id = if late.request.request_id == "second" {
+                second.request.playback_id.clone()
+            } else {
+                first.request.playback_id.clone()
+            };
+            assert!(matches!(
+                store
+                    .claim_source_media_session(&late, &proof)
+                    .await
+                    .expect("late Start"),
+                SourceClaimOutcome::Retired(_)
+            ));
+        }
+        assert!(matches!(
+            store
+                .claim_source_media_session(&third, &proof)
+                .await
+                .expect("the grant's slots are back"),
+            SourceClaimOutcome::Acquired(_)
+        ));
+    }
+
+    /// An older build's maintenance deleted both the request and the ended
+    /// route of a published playback that was still held.
+    #[tokio::test]
+    async fn native_restart_settles_a_dispatched_binding_whose_rows_were_deleted() {
+        let root = tempfile::tempdir().expect("native test directory");
+        let key = root.path().join("credentials.key");
+        let handle = open_native_store_at(root.path(), &key)
+            .await
+            .expect("open native store");
+        let dead = SourceAuthority::Local(handle.source_authority.clone());
+        let node = handle.source_authority.node_id().to_owned();
+        let mut intent = source_request(&handle).await;
+        let SourceClaimOutcome::Acquired(binding) = handle
+            .sqlite
+            .claim_source_media_session(&intent, &dead)
+            .await
+            .expect("claim")
+        else {
+            panic!("fresh native binding")
+        };
+        handle
+            .sqlite
+            .assign_source_dispatch(&binding, &handle.credential_key, &dead)
+            .await
+            .expect("assign")
+            .expect("actual assignment");
+        handle
+            .sqlite
+            .sharing_txn(vec![
+                (
+                    "UPDATE sharing_source_session_bindings SET start_resolved_at_ms=created_at_ms"
+                        .into(),
+                    vec![],
+                ),
+                ("DELETE FROM media_session_requests".into(), vec![]),
+            ])
+            .await
+            .expect("what the older build left");
+        drop(handle);
+
+        let restarted = open_native_store_at(root.path(), &key)
+            .await
+            .expect("restart native store");
+        let store = &restarted.sqlite;
+        let proof = SourceAuthority::Local(restarted.source_authority.clone());
+        let boot = restarted.source_authority.boot_id();
+        let superseded = || async {
+            store
+                .superseded_source_incarnations(&node, boot, None, None, &proof, 4)
+                .await
+                .expect("superseded incarnations")
+        };
+        assert!(store
+            .superseded_unassigned_source_claims(&node, boot, &proof)
+            .await
+            .expect("an owner was assigned")
+            .is_empty());
+        assert!(superseded().await.is_empty());
+        // Repeating it changes nothing.
+        for _ in 0..2 {
+            store
+                .restore_superseded_source_requests(&node, boot, &proof)
+                .await
+                .expect("restore the request row");
+        }
+        let found = superseded().await;
+        let [found] = found.as_slice() else {
+            panic!("one superseded incarnation");
+        };
+        assert_eq!(found.published(), None);
+        assert_eq!(
+            store
+                .settle_source_superseded_without_route(found)
+                .await
+                .expect("unsealed ledger"),
+            SourceReleaseOutcome::Refused
+        );
+        assert_eq!(
+            store
+                .seal_source_ingress_custody(found.assignment())
+                .await
+                .expect("seal"),
+            SourceCustodyWrite::Applied
+        );
+        assert_eq!(
+            store
+                .settle_source_assigned_without_activation(found.assignment())
+                .await
+                .expect("a resolved Start did spawn"),
+            SourceReleaseOutcome::Refused
+        );
+        for outcome in [
+            SourceReleaseOutcome::Released,
+            SourceReleaseOutcome::ExactReplay,
+        ] {
+            assert_eq!(
+                store
+                    .settle_source_superseded_without_route(found)
+                    .await
+                    .expect("release"),
+                outcome
+            );
+        }
+        intent.request.incarnation_id = Uuid::new_v4();
+        intent.request.ingress_registry_boot_id = boot;
         assert!(matches!(
             store
                 .claim_source_media_session(&intent, &proof)

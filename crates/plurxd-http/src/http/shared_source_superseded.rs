@@ -17,8 +17,11 @@
 //! seal the ledger, take real closure receipts from ingress drivers that are
 //! still alive, record slots whose own boot is superseded as supersession
 //! (never as a closure receipt), end the media session, release the binding.
-//! Start, media and Register never come here and stay fail-closed. A request
-//! no member ever assigned finds no row here; the ingress settles its End by
+//! Start, media and Register never come here and stay fail-closed.
+//!
+//! A process can also die between its claim and the owner assignment. That
+//! claim dispatched nothing, so recovery only releases it. A request that no
+//! member ever claimed has no row at all; the ingress settles its End by
 //! fencing the request (`ingress::end_unadmitted`).
 use super::*;
 use crate::http::sharing_direct_wire::SourceDirectStart;
@@ -192,9 +195,9 @@ async fn route(
     .then_some(route)
 }
 
-/// What a released incarnation's receipt states as its published session and
+/// What a released or superseded incarnation's receipt states as its published session and
 /// control epoch, given what a durable row still says and what the End names.
-fn released_lineage(
+fn durable_lineage(
     incarnation: Uuid,
     published: Option<(Uuid, i64)>,
     known: Option<&SourcePublishedLineage>,
@@ -240,7 +243,7 @@ async fn released(
             .forwarding
             .unpin_request(&principal, input.start.request_id);
     }
-    let lineage = released_lineage(
+    let lineage = durable_lineage(
         route.incarnation_id,
         route.released_lineage(),
         input.known.as_ref(),
@@ -410,7 +413,7 @@ async fn settle(
         None => {
             state
                 .store
-                .settle_source_assigned_without_activation(assignment)
+                .settle_source_superseded_without_route(found)
                 .await
         }
     }?;
@@ -458,7 +461,7 @@ pub(super) async fn end(
         }
         return Err(missing.response());
     };
-    validate_known(&found, input.known.as_ref())?;
+    let published = known_lineage(&found, input.known.as_ref())?;
     let deadline = headers.deadline(Duration::from_secs(9));
     if !found.released() {
         let drivers = ingress::end_request_drivers(state, headers, connection);
@@ -471,7 +474,6 @@ pub(super) async fn end(
             return Err(SourceStartFailure::Unresolved.response());
         }
     }
-    let published = found.published();
     let confirmation_id = settle(state, &found, Some(deadline))
         .await
         .map_err(|_| SourceStartFailure::Unresolved.response())?;
@@ -514,17 +516,16 @@ fn start_drain(
     });
 }
 
-fn validate_known(
+fn known_lineage(
     found: &SupersededSourceIncarnation,
     known: Option<&SourcePublishedLineage>,
-) -> Result<(), ApiError> {
-    if known.is_some_and(|known| {
-        known.incarnation_id != found.assignment().binding().incarnation_id()
-            || found.published() != Some((known.session_id, known.control_epoch))
-    }) {
-        return Err(SourceStartFailure::Conflict.response());
-    }
-    Ok(())
+) -> Result<Option<(Uuid, i64)>, ApiError> {
+    durable_lineage(
+        found.assignment().binding().incarnation_id(),
+        found.published(),
+        known,
+    )
+    .map_err(SourceStartFailure::response)
 }
 
 /// Cleanup-only Status for such an incarnation observes; it never settles.
@@ -555,14 +556,14 @@ pub(super) async fn status(
     if require_sealed && !sealed {
         return Ok(None);
     }
-    validate_known(&found, input.known.as_ref())?;
+    let published = known_lineage(&found, input.known.as_ref())?;
     let mut facts = serde_json::json!({
         "reference": input.start.reference,
         "request_id": input.start.request_id,
         "incarnation_id": found.assignment().binding().incarnation_id(),
         "state": if found.released() { "settled" } else { "unresolved" },
     });
-    if let Some((session, epoch)) = found.published() {
+    if let Some((session, epoch)) = published {
         facts["session_id"] = serde_json::json!(session);
         facts["control_epoch"] = serde_json::json!(epoch);
     }
@@ -641,9 +642,50 @@ pub(crate) async fn reconcile_loop(
     }
 }
 
+/// Release the claims no owner was assigned, then restore the request rows
+/// that `lookup` needs. First, so that an assignment the dead process had
+/// already sent, committing under a release, is still found by `lookup`.
+/// False when a release met a Store fault and is worth another pass.
+async fn recover_claims(state: &crate::state::AppState) -> Result<bool, ApiError> {
+    use plurx_core::sharing_source_sessions::SourceReleaseOutcome;
+    let boot = state.sharing.accepted_drivers.boot_id();
+    let members = state
+        .cluster
+        .source_members()
+        .observe()
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?;
+    let claims = state
+        .store
+        .superseded_unassigned_source_claims(&state.node_id, boot, &members)
+        .await
+        .map_err(|_| unavailable())?;
+    let mut complete = true;
+    for claim in claims {
+        match state.store.release_source_never_dispatched(&claim).await {
+            Ok(SourceReleaseOutcome::Released) => tracing::info!(
+                target: "plurx::sharing",
+                stage = "source_superseded.unassigned_released",
+                incarnation_id = %claim.incarnation_id(),
+                "Source claim released: its process ended before assigning an owner"
+            ),
+            // Another member released it, or its assignment committed first.
+            Ok(SourceReleaseOutcome::ExactReplay | SourceReleaseOutcome::Refused) => {}
+            Err(_) => complete = false,
+        }
+    }
+    state
+        .store
+        .restore_superseded_source_requests(&state.node_id, boot, &members)
+        .await
+        .map_err(|_| unavailable())?;
+    Ok(complete)
+}
+
 async fn reconcile_boots(state: &crate::state::AppState) -> Result<(), ApiError> {
+    let mut store_failed = !recover_claims(state).await?;
     let mut after = None;
-    let mut store_failed = false;
     loop {
         let batch = lookup(state, None, after, RECONCILE_BATCH).await?;
         let more = batch.len() == RECONCILE_BATCH;
@@ -679,15 +721,15 @@ mod tests {
         let exact = named(incarnation, session, 3);
         for published in [row, None] {
             assert_eq!(
-                released_lineage(incarnation, published, Some(&exact)).ok(),
+                durable_lineage(incarnation, published, Some(&exact)).ok(),
                 Some(row)
             );
             assert_eq!(
-                released_lineage(incarnation, published, None).ok(),
+                durable_lineage(incarnation, published, None).ok(),
                 Some(published)
             );
             // Only this Source mints an incarnation: another is never it.
-            assert!(released_lineage(
+            assert!(durable_lineage(
                 incarnation,
                 published,
                 Some(&named(Uuid::new_v4(), session, 3))
@@ -698,7 +740,7 @@ mod tests {
             named(incarnation, Uuid::new_v4(), 3),
             named(incarnation, session, 4),
         ] {
-            assert!(released_lineage(incarnation, row, Some(&other)).is_err());
+            assert!(durable_lineage(incarnation, row, Some(&other)).is_err());
         }
     }
 }

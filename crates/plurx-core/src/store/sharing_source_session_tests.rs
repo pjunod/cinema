@@ -848,6 +848,107 @@ async fn sharing_source_superseded_lookup_requires_exact_durable_owner_and_repla
         .is_empty());
 }
 
+/// Only a replaced or removed owner's unassigned claims are orphans, and an
+/// assignment that commits before the release keeps its claim.
+#[tokio::test]
+async fn sharing_source_unassigned_claims_need_a_replaced_or_removed_owner() {
+    for removed in [false, true] {
+        let store = SqliteStore::open_in_memory().expect("actual Store");
+        let (grant, credential) = setup(&store).await;
+        install_fixture_ingress_context(&store).await;
+        let mut bindings = Vec::new();
+        for name in ["orphaned", "assigned"] {
+            let planned = intent(&store, grant, &credential, name).await;
+            let SourceClaimOutcome::Acquired(binding) = store
+                .claim_source_media_session(&planned, &proof())
+                .await
+                .expect("claim")
+            else {
+                panic!("fresh claim");
+            };
+            bindings.push(binding);
+        }
+        let old = Uuid::parse_str("01a1128a-944d-4f11-9bf2-c7599d355213").expect("fixture boot");
+        let current = Uuid::new_v4();
+        // A peer's recovery only ever sees a removed member's claims.
+        let owner = if removed { "peer" } else { "voter" };
+        let orphans = || async {
+            store
+                .superseded_unassigned_source_claims(owner, current, &proof())
+                .await
+                .expect("orphaned claims")
+        };
+        assert!(orphans().await.is_empty(), "the owner still runs");
+        if removed {
+            // Unreachable for years is not removed.
+            store
+                .sharing_txn(vec![(
+                    "UPDATE cluster_nodes SET last_seen_at=1 WHERE node_id='voter'".into(),
+                    vec![],
+                )])
+                .await
+                .expect("offline owner");
+            assert!(orphans().await.is_empty(), "absence proves nothing");
+            store
+                .sharing_txn(vec![(
+                    "UPDATE cluster_nodes SET last_seen_at=(SELECT max(last_seen_at) FROM cluster_node_capabilities WHERE node_id='voter') WHERE node_id='voter'".into(),
+                    vec![],
+                )])
+                .await
+                .expect("owner returned");
+        }
+        // This assignment was already on its way and commits first.
+        let late = |statement: &'static str| store.sharing_txn(vec![(statement.into(), vec![])]);
+        if removed {
+            late("UPDATE cluster_nodes SET removed_at=last_seen_at WHERE node_id='voter'")
+                .await
+                .expect("removed owner");
+        } else {
+            store
+                .sharing_txn(vec![(
+                    "UPDATE cluster_node_capabilities SET capability=$1 WHERE capability=$2".into(),
+                    vec![
+                        format!("sharing_ingress_boot_v1:{current}").into(),
+                        format!("sharing_ingress_boot_v1:{old}").into(),
+                    ],
+                )])
+                .await
+                .expect("replacement boot");
+            assert!(store
+                .superseded_unassigned_source_claims("voter", old, &proof())
+                .await
+                .expect("the replaced boot")
+                .is_empty());
+        }
+        let found = orphans().await;
+        assert_eq!(found.len(), 2);
+        late("UPDATE sharing_source_session_bindings SET dispatch_generation=1 WHERE request_id='assigned'")
+            .await
+            .expect("the assignment commits first");
+        for claim in &found {
+            let outcome = if claim.request_id() == "assigned" {
+                SourceReleaseOutcome::Refused
+            } else {
+                SourceReleaseOutcome::Released
+            };
+            assert_eq!(
+                store
+                    .release_source_never_dispatched(claim)
+                    .await
+                    .expect("release"),
+                outcome
+            );
+        }
+        assert!(orphans().await.is_empty());
+        // The other order: a released claim can no longer be assigned.
+        assert!(store
+            .assign_source_dispatch(&bindings[0], &credential, &proof())
+            .await
+            .expect("late assignment")
+            .is_none());
+    }
+}
+
 #[tokio::test]
 async fn sharing_source_ingress_ack_retries_seal_race_without_losing_actual_receipt() {
     use crate::sharing_ingress_custody::IngressRegistration;
