@@ -320,6 +320,10 @@ internal enum class InfoGlyph { Play, Pause, Clock, Warning, Info, Check, Swap, 
 /** A status word and its mark; [note] is drawn under the value on the line that shows it. */
 internal data class InfoStatus(val word: String, val glyph: InfoGlyph, val tone: InfoTone, val note: String? = null)
 
+/** The decoder in use and the codec it was given. The codec alone names no decoder. */
+internal fun decoderReading(name: String?, codec: String?): String? =
+    name?.let { listOfNotNull(it, codec).joinToString(" · ") }
+
 internal sealed interface InfoLine {
     /** The contract fields this line draws; each field is drawn once, on its home page. */
     val fields: List<String>

@@ -13,24 +13,27 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = "THIRD-PARTY-ADAPTED.toml"
+SELF = "tests/operations/test_third_party_adapted.py"
 TREE = re.compile(r"(vendor/[^/]+|\.github/actions/[^/]+(?=/upstream\.json$))(?:/|$)")
-SOURCE = (".c", ".cpp", ".glsl", ".h", ".java", ".js", ".kt", ".lua", ".m", ".metal", ".mjs", ".py", ".rs", ".sh", ".swift")
-# A file says it is derived by naming its upstream in a comment near the top.
+# A file says it is derived by naming its upstream near the top: a link on the
+# same line, or FFmpeg and its like by name.
 MARKER = re.compile(
-    rb"^\W{1,6}(?:Upstream:|(?:Adapted|Backported|Copied|Derived|Ported) from\b).*https?://", re.IGNORECASE | re.MULTILINE
+    rb"(?:^\W{1,6}Upstream:|\b(?:adapted|backported|copied|derived|ported) from\b)"
+    rb".*?(?:https?://|\b(?:FFmpeg|jellyfin-ffmpeg|libplacebo|mpv|libbluray|libass|moby|Kodi) )",
+    re.IGNORECASE | re.MULTILINE,
 )
+ADAPTED_COMMIT = re.compile(rb"(?:adapted|backported|cherry picked) from (?:\w+ )*commit [0-9a-f]{12}", re.IGNORECASE)
+VERSION = re.compile(rb'^version = "([^"]+)"', re.MULTILINE)
 COMMIT = re.compile(r"[0-9a-f]{40}")
 REQUIRED = {"path", "origin", "upstream_version", "license", "kind", "changes"}
 OPTIONAL = {"upstream_commit", "upstream_path", "record", "sha256"}
 KINDS = {"adapted", "backport", "own", "patch", "vendored"}
-# GPL-only text cannot enter an Apache-2.0 tree. The Linux headers in the
-# Raspberry Pi patch offer BSD-3-Clause as well.
-LICENSES = {
-    "Apache-2.0",
-    "LGPL-2.1-or-later",
-    "LGPL-2.1-or-later AND ((GPL-2.0-or-later WITH Linux-syscall-note) OR BSD-3-Clause)",
-    "MIT",
-    "Unlicense",
+LICENSES = {"Apache-2.0", "LGPL-2.1-or-later", "MIT", "Unlicense"}
+# One patch for the separately built GPL FFmpeg carries GPL-2.0-only headers.
+# No other file may.
+LICENSE_EXCEPTIONS = {
+    "deploy/pi-runtime-assets/jellyfin-8.1.3-rpi.patch": "LGPL-2.1-or-later AND GPL-2.0-only AND "
+    "((GPL-2.0-or-later WITH Linux-syscall-note) OR BSD-3-Clause) AND MIT AND BSD-3-Clause",
 }
 
 
@@ -38,11 +41,11 @@ def expected(tracked: list[str], read: Callable[[str], bytes]) -> set[str]:
     """Every path the manifest must name."""
     found = set()
     for path in tracked:
-        if path.startswith("docs/"):
+        if path.startswith("docs/") or path.endswith(".md") or path in (MANIFEST, SELF):
             continue
         if tree := TREE.match(path):
             found.add(tree[1])
-        elif path.endswith(".patch") or (path.endswith(SOURCE) and MARKER.search(read(path)[:4096])):
+        elif path.endswith((".patch", ".diff")) or MARKER.search(read(path)[:4096]):
             found.add(path)
     return found
 
@@ -62,18 +65,25 @@ def problems(entries: list[dict], tracked: list[str], read: Callable[[str], byte
             continue
         if kind not in KINDS:
             out.append(f"{path}: unknown kind {kind}")
-        if entry["license"] not in LICENSES:
+        if entry["license"] not in LICENSES and entry["license"] != LICENSE_EXCEPTIONS.get(path):
             out.append(f"{path}: licence {entry['license']} is not accepted")
         if "upstream_commit" in entry and not COMMIT.fullmatch(entry["upstream_commit"]):
             out.append(f"{path}: upstream_commit is not a full commit")
         if kind in ("adapted", "backport") and "upstream_commit" not in entry:
             out.append(f"{path}: a {kind} file names the upstream commit it came from")
+        if (kind == "own") != (entry["origin"] == "plurx"):
+            out.append(f"{path}: only plurx's own text has kind own and origin plurx")
         if kind == "vendored":
+            cargo = f"{path}/Cargo.toml"
+            if cargo in files and (found := VERSION.search(read(cargo))) and found[1].decode() != entry["upstream_version"]:
+                out.append(f"{path}: Cargo.toml says version {found[1].decode()}")
             record = entry.get("record", "")
             if "sha256" in entry or record not in files or not record.startswith(path + "/"):
                 out.append(f"{path}: a vendored tree names a record of its changes inside it")
         elif path not in files:
             out.append(f"{path}: no such tracked file")
+        elif kind not in ("adapted", "backport") and ADAPTED_COMMIT.search(read(path)):
+            out.append(f"{path}: names an upstream commit, so it is a backport")
         elif entry.get("sha256") != (digest := hashlib.sha256(read(path)).hexdigest()):
             out.append(f"{path}: changed; review its entry, then set sha256 = \"{digest}\"")
     return out
@@ -106,7 +116,11 @@ class ThirdPartyAdaptedCase(unittest.TestCase):
             ("b.patch", b""),
             ("vendor/new/src/lib.rs", b""),
             (".github/actions/new/upstream.json", b""),
+            ("b.diff", b""),
             ("src/new.rs", b"//! Adapted from https://example.test/new.rs\n"),
+            ("src/new.json", b'{"comment": "Adapted from https://example.test/new.json"}'),
+            ("scripts/new", b"#!/bin/sh\n# This script is derived from https://example.test/new\n"),
+            ("src/new.c", b"// Adapted from FFmpeg libavcodec/new.c\n"),
         ):
             with self.subTest(path=path):
                 self.assertIn("not in THIRD-PARTY-ADAPTED.toml", self.check([self.ENTRY], {"a.patch": b"a", path: body}))
@@ -119,10 +133,21 @@ class ThirdPartyAdaptedCase(unittest.TestCase):
             ({"upstream_commit": None}, "names the upstream commit"),
             ({"path": "gone.patch"}, "no such tracked file"),
             ({"changes": None}, "wrong fields"),
+            ({"kind": "own", "upstream_commit": None}, "only plurx's own"),
+            ({"license": "GPL-2.0-only"}, "is not accepted"),
         ):
             with self.subTest(change=change):
                 entry = {key: value for key, value in {**self.ENTRY, **change}.items() if value is not None}
                 self.assertIn(said, self.check([entry], {"a.patch": b"a"}))
+
+    def test_a_backport_or_version_cannot_be_mislabelled(self) -> None:
+        body = b"Adapted from FFmpeg commit 0123456789abcdef\n"
+        entry = {**self.ENTRY, "kind": "patch", "sha256": hashlib.sha256(body).hexdigest()}
+        self.assertIn("so it is a backport", self.check([entry], {"a.patch": body}))
+        tree = {"path": "vendor/x", "origin": "https://example.test/x", "upstream_version": "2", "license": "MIT",
+                "kind": "vendored", "record": "vendor/x/P.md", "changes": "One."}
+        files = {"vendor/x/P.md": b"", "vendor/x/Cargo.toml": b'[package]\nversion = "1"\n'}
+        self.assertEqual(self.check([tree], files), "vendor/x: Cargo.toml says version 1")
 
 
 if __name__ == "__main__":

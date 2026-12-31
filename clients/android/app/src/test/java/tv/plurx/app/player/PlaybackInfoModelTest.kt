@@ -144,6 +144,13 @@ class PlaybackInfoModelTest {
     }
 
     @Test
+    fun aCodecAloneIsNotADecoder() {
+        assertNull(decoderReading(null, "hvc1.2.4.L153"))
+        assertEquals("c2.qti.hevc.decoder · hvc1.2.4.L153", decoderReading("c2.qti.hevc.decoder", "hvc1.2.4.L153"))
+        assertEquals("c2.qti.hevc.decoder", decoderReading("c2.qti.hevc.decoder", null))
+    }
+
+    @Test
     fun theTextExportKeepsOneLineARow() {
         val details = rich.copy(surfaceKind = "Banner", surfaceHistory = "newest fault\nolder fault")
         val report = playbackInfoReport(details, playbackInfoRows(details), emptyList())

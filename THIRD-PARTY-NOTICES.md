@@ -1077,8 +1077,10 @@ binaries are built from are listed with their licenses in Tailscale's own
 ## Keeping this file honest
 
 [THIRD-PARTY-ADAPTED.toml](THIRD-PARTY-ADAPTED.toml) names every third-party file
-that plurx changed: its upstream, version, license and what differs. A test fails
-when a patch, a vendored tree or a file marked as derived is missing from it.
+known to have been changed by plurx: its upstream, version, license and what
+differs. A test fails when a patch, a tree under `vendor/` or a file whose opening
+lines name an upstream is missing from it. A copied file without such a note is
+not detected, so add the note when you copy one.
 
 This document is a claim about what is in the dependency graph, so it goes
 stale the moment the graph moves. `deny.toml` is the mechanical half:
