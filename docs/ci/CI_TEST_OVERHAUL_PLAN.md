@@ -307,11 +307,12 @@ broad command's `--list` output. One assertion should produce one set of
 runner-minutes.
 
 For Apple changes, T1 begins on the private-repository lab runner selected by
-`[self-hosted, macOS, ARM64, lab, apple, xcode-27.2]`. The M4 MacBook Air is
-primary and the M3 Max MacBook Pro is standby, as described in
-[APPLE-RUNNER-FAILOVER.md](APPLE-RUNNER-FAILOVER.md).
-Every Apple job verifies Xcode 27.2 build 27B52 and XcodeGen 2.46.0 before it
-builds. The full `ci.yml` lane also verifies the iOS 27.2 and tvOS 27.2 SDKs,
+`[self-hosted, macOS, ARM64, lab, apple, xcode-27.3]`. The M4 MacBook Air is
+primary and the M3 Max MacBook Pro is standby; each gets that label with its
+upgrade to Xcode 27.3, and until then the M5 workstation is the only carrier.
+See [APPLE-RUNNER-FAILOVER.md](APPLE-RUNNER-FAILOVER.md).
+Every Apple job verifies Xcode 27.3 build 27C47 and XcodeGen 2.49.0 before it
+builds. The full `ci.yml` lane also verifies the iOS 27.3 and tvOS 27.3 SDKs,
 then resolves the available standard simulator for each active SDK before
 booting any simulator. The tvOS journey runner uses the same selection and
 records the runtime in its receipt. The
@@ -472,7 +473,7 @@ A successful job publishes a small JSON manifest as a workflow artifact:
   "workflow_sha": "...",
   "head_sha": "...",
   "base_sha": "...",
-  "runner": "gha-macb-apple-01/xcode-27.2",
+  "runner": "gha-macb-apple-01/xcode-27.3",
   "image_version": "...",
   "tests": 196,
   "result": "passed"
