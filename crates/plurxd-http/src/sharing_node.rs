@@ -357,9 +357,44 @@ pub(crate) fn hostname(server: &str, node: &str) -> String {
     name
 }
 
+/// Whether `ts_fqdn` is the name [`hostname`] gives a node of this kind of
+/// cluster (`cinema-<server>-<first eight digits of its ID>`), and that node
+/// is none of `members`. Any other name says nothing about whose it is.
+pub(crate) fn names_a_non_member<'a>(
+    ts_fqdn: &str,
+    members: impl IntoIterator<Item = &'a String>,
+) -> bool {
+    let label = ts_fqdn.split('.').next().unwrap_or_default();
+    let Some((_, node)) = label
+        .strip_prefix("cinema-")
+        .and_then(|rest| rest.rsplit_once('-'))
+    else {
+        return false;
+    };
+    node.len() == 8
+        && node.bytes().all(|b| b.is_ascii_hexdigit())
+        && !members
+            .into_iter()
+            .any(|member| hostname("", member) == format!("cinema-{node}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_node_name_that_no_member_has_names_a_non_member() {
+        let members = ["75813686-9927-41d0-97e0-18d152f9efa2".to_owned()];
+        let gone = |name: &str| names_a_non_member(name, &members);
+        assert!(gone("cinema-plurx-5deeeebc.tail1.ts.net"));
+        assert!(!gone("cinema-plurx-75813686.tail1.ts.net"));
+        // A server renamed since: the node is still a member.
+        assert!(!gone("cinema-old-name-75813686.tail1.ts.net"));
+        // A computer's own Tailscale name says nothing about its node.
+        assert!(!gone("lab6.tail1.ts.net"));
+        assert!(!gone("cinema-plurx.tail1.ts.net"));
+        assert!(!gone("cinema-plurx-5deeeebc-1.tail1.ts.net"));
+    }
 
     #[test]
     fn hostnames_are_dns_labels_unique_per_node() {

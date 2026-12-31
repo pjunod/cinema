@@ -31,6 +31,31 @@ contact a support service. A ZIP contains `summary.txt`, `manifest.json`, the
 user's `description.txt`, bounded structured client events, and available
 user-scoped server evidence. Title and platform attachments stay opt-in.
 
+On 2026-12-30 the owner requested a web administrator report for playback on
+another device hours earlier. A server operator can now open **Find earlier
+playback on this server**, enter the UTC interval and select each affected
+device session in the results. **Save incident ZIP** records the interval and
+coverage in the description and selected typed rows in the server event file.
+A gap still produces a ZIP. Only this local administrator download uses the
+selection. Drafts and support delivery use the ordinary viewer-scoped evidence.
+See the [history contract](../API.md#earlier-playback-on-this-server).
+
+
+When a viewer opens a report, the Apple, Android and web clients request
+[server events](../API.md#incident-diagnostics-and-independent-support-delivery)
+for up to eight distinct recent playback sessions. This keeps the first
+failure visible after a retry. A signed-in viewer can match a network refusal
+to a retry by its hashed session label and compare the server status, typed
+code and duration with the client timeline. A terminal observation means
+the node saw an ended route. Repeated reads of that route add no duplicate
+transition. Offline clients can still save their local evidence.
+
+When available, `terminal_cause` records the server's decision separately from
+the observed HTTP code. For example, a control lease expiration followed by a
+410 explains more than a stopped state. The caller has to own the playback
+receipt. The recorder drops free text and labels an unfamiliar cause
+`unknown`. Older readers receive the existing event vocabulary.
+
 Credential sign-in forms omit the reporting action (issue #1321). Server
 selection, first-account setup, saved-session connection recovery, and
 signed-in Help/player reporting retain their existing entry points. Anonymous
