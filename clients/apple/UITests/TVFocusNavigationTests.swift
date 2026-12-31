@@ -161,5 +161,63 @@ final class TVFocusNavigationTests: TVNavigationTestCase {
         }
     }
     func testFocusedSettingsRowIsReadableInStandard() throws { try focusedSettingsRow(.standard) }
+
+    /// Opens a cover again and again and presses the remote as it finishes
+    /// opening. For a few hundredths of a second focus is still on the page
+    /// behind, and a press handled then can keep it there. Only some presses
+    /// in that moment lose, so the rounds crowd around it.
+    private func assertCoverTakesFocus(_ name: String, from opener: XCUIElement, press: XCUIRemote.Button, after sweep: [Int],
+                                       in app: XCUIApplication, owned: @escaping () -> Bool) {
+        for milliseconds in sweep {
+            assertFocus(opener, in: app, context: "\(name) opener", timeout: 10, captureOnSuccess: false)
+            // The page settles before the next round, so the moment stays put.
+            Thread.sleep(forTimeInterval: 0.5)
+            remote.press(.select)
+            Thread.sleep(forTimeInterval: Double(milliseconds) / 1000)
+            remote.press(press)
+            // Focus lost to the page behind stays there; let it settle.
+            Thread.sleep(forTimeInterval: 1)
+            waitUntil("\(name) owns focus after a press at \(milliseconds) ms", app: app, timeout: 5, condition: owned)
+            remote.press(.menu)
+        }
+        assertFocus(opener, in: app, context: "\(name) closes to its opener", timeout: 10)
+    }
+
+    func testEncoreSettingTakesFocusFromAPressMadeWhileItOpens() throws {
+        executionTimeAllowance = 240
+        let server = try TVNavigationServer(showcase: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openSignIn(origin: origin, layout: .encore)
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        XCTAssertTrue(app.buttons["theater-play"].waitForExistence(timeout: 20), app.debugDescription)
+        remote.press(.up)
+        let gear = app.viewerTab("Settings")
+        for _ in 0..<6 where !gear.hasFocus { remote.press(.right) }
+        remote.press(.select)
+        assertFocus(app.buttons["settings-category-Playback"], in: app, context: "Encore Settings arrival", timeout: 10, captureOnSuccess: false)
+        remote.press(.right)
+        let choice = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'choice:' AND hasFocus == true")).firstMatch
+        assertCoverTakesFocus("Encore setting", from: app.buttons["settings-quality"], press: .down,
+                              after: [310, 315, 320, 325, 312, 318, 322, 310, 315, 320, 325, 330], in: app) { choice.exists }
+    }
+
+    func testCustomizeHomeTakesFocusFromAPressMadeWhileItOpens() throws {
+        executionTimeAllowance = 240
+        let server = try TVNavigationServer(showcase: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openSignIn(origin: origin)
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        let open = app.buttons.matching(NSPredicate(format: "label == 'Customize Home'")).firstMatch
+        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 20), app.debugDescription)
+        for _ in 0..<16 where !(open.exists && open.hasFocus) { remote.press(.down) }
+        let own = app.buttons.matching(NSPredicate(format: "label IN {'Rows', 'Libraries', 'Save'} AND hasFocus == true")).firstMatch
+        let bar = app.tabBars.buttons.matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        assertCoverTakesFocus("Customize Home", from: open, press: .up,
+                              after: [310, 315, 320, 325, 312, 318, 322, 310, 315, 320, 325, 330], in: app) { own.exists && !bar.exists }
+    }
 }
 #endif

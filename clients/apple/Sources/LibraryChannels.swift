@@ -1087,7 +1087,9 @@ struct LibraryChannelsView: View {
                     #endif
                 }
                 .diagnosticReportHost(owner: "channel-player")
-
+                #if os(tvOS)
+                .ownsCoverFocus()
+                #endif
         }
         .onAppear { channelNavigation.setOrder(scope: "library-channels", keys: encoreLayout ? [] : ["channel:layout"], columns: 1) }
         .remoteScope("library-channels")

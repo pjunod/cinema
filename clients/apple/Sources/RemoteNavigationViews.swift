@@ -738,6 +738,15 @@ struct RemoteCoverFocusOwner: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> Controller { Controller() }
     func updateUIViewController(_ controller: Controller, context: Context) {}
 }
+
+extension View {
+    /// For the content of a full-screen cover that opens with an animation.
+    /// tvOS keeps the page behind every such cover in the window, an opaque
+    /// one included, so a press as it finishes opening can leave focus there.
+    func ownsCoverFocus() -> some View {
+        background(RemoteCoverFocusOwner().allowsHitTesting(false).accessibilityHidden(true))
+    }
+}
 #endif
 
 /// An explicit owner marker authorizes only its actual UIKit presentation
@@ -830,7 +839,7 @@ private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
             }
             .presentationBackground(.clear)
             .background(RemoteOwnedPresentationProbe(navigation: navigation, token: token, scope: scope))
-            .background(RemoteCoverFocusOwner().allowsHitTesting(false).accessibilityHidden(true))
+            .ownsCoverFocus()
             .interactiveDismissDisabled()
             .remotePhysicalDirections()
             .onAppear { presentedScope = scope; modalIdentity = navigation.ownedModalIdentity }

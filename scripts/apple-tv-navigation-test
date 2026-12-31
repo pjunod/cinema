@@ -101,6 +101,8 @@ REQUIRED = [
     "TVFocusNavigationTests/testLibraryStartsOnATitleInRowsAndGrid",
     "TVFocusNavigationTests/testBackFromClearFiltersReachesTheToolbar",
     "TVFocusNavigationTests/testFocusedSettingsRowIsReadableInStandard",
+    "TVFocusNavigationTests/testEncoreSettingTakesFocusFromAPressMadeWhileItOpens",
+    "TVFocusNavigationTests/testCustomizeHomeTakesFocusFromAPressMadeWhileItOpens",
 ]
 
 

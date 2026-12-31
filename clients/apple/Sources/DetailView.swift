@@ -1066,7 +1066,7 @@ struct DetailView: View {
         }
         #else
         .fullScreenCover(item: $workJob) { job in
-            EnhancementWorkView(jobId: job.id) { workJob = nil }.environmentObject(model)
+            EnhancementWorkView(jobId: job.id) { workJob = nil }.environmentObject(model).ownsCoverFocus()
         }
         #endif
         .onTitleChange { changed in

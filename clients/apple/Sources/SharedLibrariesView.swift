@@ -1291,7 +1291,7 @@ struct SharedLibraryDetailView: View {
             // where the viewer stopped.
             onDismiss: { dismissedPlayback = true; restorePlaybackFocus(); Task { await load(quiet: true) } }
         ) {
-            if let playbackPlan { SharedPlayerView(plan: playbackPlan, requiresExplicitPlay: remotePreplay).environmentObject(model) }
+            if let playbackPlan { SharedPlayerView(plan: playbackPlan, requiresExplicitPlay: remotePreplay).environmentObject(model).ownsCoverFocus() }
         }
         .onChange(of: loading) { _, _ in restorePlaybackFocus() }
         #else

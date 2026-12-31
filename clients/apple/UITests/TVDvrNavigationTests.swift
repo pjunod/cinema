@@ -13,8 +13,11 @@ final class TVDvrNavigationTests: TVNavigationTestCase {
         let tab = app.viewerTab("Recordings")
         reachForSetup(tab, in: app, limit: 8)
         assertFocus(tab, in: app, context: "Recordings tab")
-        remote.press(.down)
+        // tvOS shows a tab's page a moment after the tab takes focus. Down
+        // pressed in between moves into the page that is leaving.
         let row = app.buttons["recording:scheduled"]
+        XCTAssertTrue(row.waitForExistence(timeout: 8), app.debugDescription)
+        remote.press(.down)
         reachForSetup(row, in: app, limit: 8)
         assertFocus(row, in: app, context: "Recording title opens details")
         remote.press(.select)
