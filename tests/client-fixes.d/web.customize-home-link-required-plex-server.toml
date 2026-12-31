@@ -1,0 +1,9 @@
+# Customize Home asked a Plex server that waits for an account link for its
+# libraries.
+[[fixes]]
+id = "web.customize-home-link-required-plex-server"
+commits = ["76339e6c85ab65b443ba4f79bdc069c67e250af1"]
+source = "crates/plurxd/src/web/pages/shared-libraries.js"
+source_anchor = "if(!group||group.availability===SHARED_ACCOUNT_LINK_REQUIRED) return;"
+test = "tests/web/shared-libraries.test.js"
+test_anchor = "Customize Home names the libraries it lists the same way."
