@@ -515,9 +515,9 @@ macro_rules! source_replaced_sql {
             $job,
             ".kind = 'subtitle_extract' AND json_extract(",
             $job,
-            ".payload_json, '$.track') IS NULL AND NOT EXISTS (SELECT 1 FROM analysis_requests request ",
-            "JOIN files source ON source.id = request.file_id AND source.size = request.source_size ",
-            "AND source.mtime = request.source_mtime WHERE request.request_id = json_extract(",
+            ".payload_json, '$.track') IS NULL AND NOT EXISTS (SELECT 1 FROM analysis_requests asked ",
+            "JOIN files source ON source.id = asked.file_id AND source.size = asked.source_size ",
+            "AND source.mtime = asked.source_mtime WHERE asked.request_id = json_extract(",
             $job,
             ".payload_json, '$.source_generation'))))"
         )
