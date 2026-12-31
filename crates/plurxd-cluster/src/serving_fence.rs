@@ -1155,6 +1155,28 @@ impl ServingFence {
         self.authority().accepting_new_media().await
     }
 
+    /// [`Self::accepting_new_media`], waiting out a loss of quorum authority
+    /// until `deadline`. For work only this node can do: most losses last under
+    /// a second, and turning it away meanwhile refuses the viewer for good.
+    /// Nothing is admitted while the authority is gone. A planned outage is not
+    /// waited for: it ends with this node going away.
+    pub async fn accepting_new_media_before(&self, deadline: tokio::time::Instant) -> bool {
+        // Subscribed before the first look, so no recovery falls in between.
+        let mut serving = self.subscribe();
+        loop {
+            if self.accepting_new_media().await {
+                return true;
+            }
+            if self.current_planned_outage().await.is_some() {
+                return false;
+            }
+            match tokio::time::timeout_at(deadline, serving.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return false,
+            }
+        }
+    }
+
     /// Admit one direct prepare/cancel handler without queuing request futures.
     /// Once accepted, its detached owner retains this guard until every
     /// replicated and local outcome is definitive.
@@ -2274,6 +2296,50 @@ mod tests {
             started.elapsed() < SERVING_FENCE_SESSION_GRACE,
             "a fresh budget was granted"
         );
+    }
+
+    /// 2026-12-31, "Avatar: Fire and Ash": a jump reached the one node that may
+    /// play the film 34 ms before its half-second fence ended, and was refused
+    /// for good. Work only this node can do is taken once the authority is
+    /// back, never before, and a node that stays away or goes away says no.
+    #[tokio::test(start_paused = true)]
+    async fn work_for_this_node_alone_waits_out_a_brief_loss_and_nothing_else() {
+        let fence = ServingFence::local();
+        fence.validation_set_ready(true).await;
+        let started = tokio::time::Instant::now();
+        let deadline = started + SERVING_FENCE_SESSION_GRACE;
+        assert!(fence.accepting_new_media_before(deadline).await);
+        assert_eq!(started.elapsed(), Duration::ZERO, "no wait while ready");
+
+        fence.validation_set_ready(false).await;
+        {
+            let mut waiting = std::pin::pin!(fence.accepting_new_media_before(deadline));
+            tokio::select! {
+                biased;
+                _ = &mut waiting => panic!("nothing is admitted while the authority is gone"),
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            fence.validation_set_ready(true).await;
+            assert!(waiting.as_mut().await);
+            assert_eq!(started.elapsed(), Duration::from_millis(500));
+        }
+
+        fence.validation_set_ready(false).await;
+        assert!(!fence.accepting_new_media_before(deadline).await);
+        assert_eq!(started.elapsed(), SERVING_FENCE_SESSION_GRACE);
+
+        // Preparing for a restart is not a loss to wait out.
+        let _token = fence
+            .begin_restart_preparation_until(unix_ms() + 60_000)
+            .await
+            .expect("restart preparation");
+        let later = tokio::time::Instant::now();
+        assert!(
+            !fence
+                .accepting_new_media_before(later + SERVING_FENCE_SESSION_GRACE)
+                .await
+        );
+        assert_eq!(later.elapsed(), Duration::ZERO);
     }
 
     /// M2: in the pending-loss window `.admit()` already refuses while the

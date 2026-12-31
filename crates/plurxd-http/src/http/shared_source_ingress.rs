@@ -1421,6 +1421,24 @@ fn designation_admits(designated_owner: Option<&str>, node_id: &str) -> bool {
     designated_owner.is_none_or(|owner| owner == node_id)
 }
 
+/// Whether this node may take a Start now. The file's designated owner is the
+/// only candidate there is, so it waits out a brief loss of its own quorum
+/// authority, for no longer than running sessions are kept through one. Any
+/// other node says no at once, so that the rest can answer.
+async fn admits_media(
+    cluster: &crate::cluster::Cluster,
+    designated: bool,
+    deadline: Instant,
+) -> bool {
+    if !designated {
+        return cluster.admitting_new_media().await;
+    }
+    let grace = Instant::now() + crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+    cluster
+        .admitting_new_media_before(tokio::time::Instant::from_std(deadline.min(grace)))
+        .await
+}
+
 /// Every answer other than a location costs a Start one candidate, and losing
 /// them all refuses it. Each names its own gate here, once.
 fn not_a_candidate(state: &crate::state::AppState, wire: &FreshAuthority, gate: &'static str) {
@@ -1494,7 +1512,13 @@ pub(super) async fn source_forward_locality(
         tracing::info!(target: "plurx::sharing", gate = "designated_elsewhere", node_id = %state.node_id, designated_owner = ?designated_owner, file_id = %wire.reference.file_id.as_str(), request_id = %wire.request_id, "Source candidate withheld");
         return Ok(None);
     }
-    if !state.cluster.admitting_new_media().await {
+    if !admits_media(
+        &state.cluster,
+        designated_owner.as_deref() == Some(state.node_id.as_str()),
+        deadline,
+    )
+    .await
+    {
         not_a_candidate(state, wire, "not_admitting_media");
         return Ok(None);
     }

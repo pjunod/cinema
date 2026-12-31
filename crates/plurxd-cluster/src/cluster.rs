@@ -1571,6 +1571,12 @@ impl Cluster {
     pub async fn admitting_new_media(&self) -> bool {
         self.fence.accepting_new_media().await
     }
+
+    /// The same admission, waiting out a brief loss of quorum authority; see
+    /// [`ServingFence::accepting_new_media_before`].
+    pub async fn admitting_new_media_before(&self, deadline: tokio::time::Instant) -> bool {
+        self.fence.accepting_new_media_before(deadline).await
+    }
     pub async fn media_targets_for_route(
         &self,
         allow_learners: bool,
