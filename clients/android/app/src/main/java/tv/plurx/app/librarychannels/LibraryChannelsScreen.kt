@@ -232,6 +232,8 @@ internal fun LibraryChannelPicture(controller: LibraryChannelPlayer) {
             PlayerView(context).apply {
                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                 useController = false
+                // A picture that changes size where it is, as in LiveTvPlayerSurface (androidx/media#1237).
+                setEnableComposeSurfaceSyncWorkaround(true)
                 player = controller.player
             }
         },
