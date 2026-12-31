@@ -4643,6 +4643,12 @@ fn features_read_each_switch_with_the_settings_parser() {
         system::FeaturesDto::from_snapshot(&snapshot(&[(keys::DVR_ENABLED, "1")]), "node-a");
     assert!(dvr_only.recordings && !dvr_only.live_tv);
     assert!(!dvr_only.shared_libraries && !dvr_only.library_channels);
+    // Either kind of share is offered in the same place.
+    let plex_only = system::FeaturesDto::from_snapshot(
+        &snapshot(&[(keys::PLEX_SOURCE_ENABLED, "1")]),
+        "node-a",
+    );
+    assert!(plex_only.shared_libraries && !plex_only.library_channels);
 }
 
 #[tokio::test]

@@ -420,7 +420,7 @@ families. No `/api/v1/cluster/*` path matches either.
 | POST | `/api/v1/auth/device-sign-ins/{id}/approve` | the bearer that claimed it | Signs the device in as the caller; 204 |
 | POST | `/api/v1/auth/device-sign-ins/{id}/deny` | the bearer that claimed it | Declines; 204 |
 | GET | `/api/v1/me` | bearer | The caller's own user record |
-| GET | `/api/v1/features` | bearer | Which optional sections to list in navigation: `live_tv`, `recordings` (the DVR switch), `shared_libraries`, `library_channels`. Presentation only — the routes stay reachable |
+| GET | `/api/v1/features` | bearer | Which optional sections to list in navigation: `live_tv`, `recordings` (the DVR switch), `shared_libraries` (on while Cinema sharing or Plex sources are), `library_channels`. Presentation only — the routes stay reachable |
 | GET | `/api/v1/me/devices` | bearer | This account's bounded token inventory; eight-hex digest prefixes only, plus `expires_at` (null while sign-ins do not expire) and `expired` |
 | DELETE | `/api/v1/me/devices/{prefix}` | bearer | Revokes one other device through the cluster revocation fence; the current device must use logout |
 | GET | `/api/v1/plex/account` | bearer | The caller's own linked Plex account and any PIN link in progress; never a token ([PLEX-SOURCE-CONNECTOR-API.md](features/PLEX-SOURCE-CONNECTOR-API.md)) |

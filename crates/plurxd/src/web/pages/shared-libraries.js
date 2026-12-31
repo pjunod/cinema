@@ -272,9 +272,11 @@ async function sharedCatalogueHome(home,capture,found){
 }
 // The names of the shared libraries Customize Home lists, by layout key.
 async function sharedCatalogueNames(importIds,capture,found){
+  const groups=Array.from((await sharedCatalogueAssigned(capture)).values());
   await sharedCatalogueEach(importIds,capture,async importId=>{
-    const reply=await sharedCatalogueRead(`/shared/imports/${importId}/libraries`,capture);
-    for(const lib of Array.isArray(reply.libraries)?reply.libraries:[])
+    // A server that waits for the viewer to link a Plex account is not read.
+    const group=groups.find(g=>g.import_id===importId);if(!group||group.availability===SHARED_ACCOUNT_LINK_REQUIRED) return;
+    for(const lib of await sharedCatalogueGroupLibraries(group,capture))
       if(typeof lib.name==="string"&&lib.name) found(`shared:${importId}:${sharedCatalogueId(lib.library_id)}`,lib.name);
   });
 }

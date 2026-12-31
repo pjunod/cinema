@@ -180,7 +180,7 @@ function homeEditNames(edit){
   void sharedCatalogueNames(imports,capture,(key,name)=>{
     if(HOME_EDIT!==edit)return;
     edit.sharedNames[key]=name;paintCustomizeHome();
-  });
+  }).catch(()=>{ /* Each share keeps its server's name. */ });
 }
 // A library's place is not stored: it follows from the layout.
 function homePlace(edit,key){

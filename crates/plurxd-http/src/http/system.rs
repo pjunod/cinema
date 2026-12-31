@@ -204,7 +204,8 @@ pub struct FeaturesDto {
     pub live_tv: bool,
     /// Recordings follow the DVR switch (`dvr.enabled`).
     pub recordings: bool,
-    /// Libraries other Cinemas share with this one (`sharing_enabled`).
+    /// Libraries shared with this server: by other Cinemas (`sharing_enabled`)
+    /// or from Plex servers (`plex_source_enabled`).
     pub shared_libraries: bool,
     /// Library channels (`library_channels.enabled`).
     pub library_channels: bool,
@@ -212,10 +213,11 @@ pub struct FeaturesDto {
 
 impl FeaturesDto {
     /// The only settings `from_snapshot` reads.
-    const KEYS: [&'static str; 4] = [
+    const KEYS: [&'static str; 5] = [
         keys::LIVE_TV_ENABLED,
         keys::DVR_ENABLED,
         keys::SHARING_ENABLED,
+        keys::PLEX_SOURCE_ENABLED,
         keys::LIBRARY_CHANNELS_ENABLED,
     ];
 
@@ -226,10 +228,9 @@ impl FeaturesDto {
         Self {
             live_tv: crate::live_tv::LiveTvConfig::from_snapshot(settings, node_id).enabled,
             recordings: crate::live_tv::DvrConfig::from_snapshot(settings).enabled,
-            shared_libraries: plurx_core::store::stored_switch(
-                setting(keys::SHARING_ENABLED),
-                false,
-            ),
+            shared_libraries: [keys::SHARING_ENABLED, keys::PLEX_SOURCE_ENABLED]
+                .into_iter()
+                .any(|key| plurx_core::store::stored_switch(setting(key), false)),
             library_channels: plurx_core::store::stored_switch(
                 setting(keys::LIBRARY_CHANNELS_ENABLED),
                 false,
@@ -243,9 +244,9 @@ pub async fn features(
     AuthUser(_user): AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<FeaturesDto>, ApiError> {
-    // Every client reads this on each home load, so it names its four keys
+    // Every client reads this on each home load, so it names its five keys
     // instead of taking the whole settings table, which grows with the
-    // catalogue. One snapshot keeps the four mutually consistent.
+    // catalogue. One snapshot keeps them mutually consistent.
     let settings = state.applied.setting_values(&FeaturesDto::KEYS).await?;
     Ok(Json(FeaturesDto::from_snapshot(&settings, &state.node_id)))
 }

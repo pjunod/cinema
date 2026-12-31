@@ -45,8 +45,10 @@ final class CustomizeHomeModel: ObservableObject {
         await withTaskGroup(of: Void.self) { group in
             for (importId, source) in Dictionary(grouping: assigned, by: \.importId) {
                 group.addTask { @MainActor in
-                    // A Source that is away keeps its name in the list.
-                    guard let rows = try? await client.libraries(source) else { return }
+                    // A Source that is away keeps its name in the list, and so
+                    // does one that waits for a Plex account link: it is not read.
+                    let readable = SharedPlexAccountLink.split(source).readable
+                    guard !readable.isEmpty, let rows = try? await client.libraries(readable) else { return }
                     for row in rows { self.sharedNames["shared:\(importId):\(row.identity.libraryId)"] = row.name }
                 }
             }

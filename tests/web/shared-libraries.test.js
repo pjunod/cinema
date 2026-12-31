@@ -22,7 +22,7 @@ function harness(read,absent=[]){
  for(const detailSource of detailSources)vm.runInContext(detailSource,context);
  vm.runInContext(hdrLabelSource,context);
  vm.runInContext(resumeSource,context);
- vm.runInContext(source+"\nthis.shared={id:sharedCatalogueId,key:sharedCatalogueGroupKey,href:sharedCatalogueHref,route:sharedCatalogueRoute,item:sharedCatalogueItemHtml,unreachable:sharedCatalogueUnreachableHtml,detail:sharedCatalogueDetailHtml,libbar:sharedCatalogueLibbarHtml,read:sharedCatalogueRead,view:viewSharedCatalogue,home:sharedCatalogueHome,page:sharedCatalogueLoadPage};",context);
+ vm.runInContext(source+"\nthis.shared={id:sharedCatalogueId,key:sharedCatalogueGroupKey,href:sharedCatalogueHref,route:sharedCatalogueRoute,item:sharedCatalogueItemHtml,unreachable:sharedCatalogueUnreachableHtml,detail:sharedCatalogueDetailHtml,libbar:sharedCatalogueLibbarHtml,read:sharedCatalogueRead,view:viewSharedCatalogue,home:sharedCatalogueHome,names:sharedCatalogueNames,page:sharedCatalogueLoadPage};",context);
  return {context,h:context.shared,elements,requests,capture(){return {generation:1,auth:1,token:"login-a",origin:"/api/v1",route:"#/shared"};}};
 }
 function reply(value){return new Response(JSON.stringify(value),{headers:{"content-type":"application/json"}});}
@@ -466,6 +466,9 @@ test("Home keeps the tile of a shared Plex server without the viewer's link, lea
  const found=[];
  await fixture.h.home({layout:[entry("waiting-row",rows[0]),entry("row",rows[1])],shortcuts:[entry("waiting-tile",rows[0])]},fixture.capture(),(key,library)=>found.push([key,library.name,library.items?.length]));
  assert.deepEqual(found.sort(),[["row","Good library",1],["waiting-tile","",undefined]]);
+ // Customize Home names the libraries it lists the same way.
+ const names=[];await fixture.h.names([ref.import_id,other.import_id],fixture.capture(),(key,name)=>names.push([key,name]));
+ assert.deepEqual(names,[[`shared:${other.import_id}:${other.library_id}`,"Good library"]]);
  assert.ok(!fixture.requests.some(path=>path.includes(ref.import_id)));
 });
 test("a catalogue read refused for the viewer's own Plex account says why and offers the right action",async()=>{

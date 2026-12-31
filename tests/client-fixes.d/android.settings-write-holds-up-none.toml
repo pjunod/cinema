@@ -4,6 +4,6 @@
 id = "android.settings-write-holds-up-none"
 commits = ["2161debca59c31c3b8688165e149b1869953d374"]
 source = "clients/android/app/src/main/java/tv/plurx/app/data/SettingsStore.kt"
-source_anchor = "withContext(Dispatchers.Unconfined) { context.dataStore.edit(change) }"
+source_anchor = "withContext(settingsEdits) { context.dataStore.edit(change) }"
 test = "clients/android/app/src/test/java/tv/plurx/app/data/SettingsStoreWritesTest.kt"
 test_anchor = "fun aWriteFromABusyMainThreadHoldsUpNoOther()"

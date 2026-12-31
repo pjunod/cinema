@@ -2525,8 +2525,9 @@ async fn viewer_watched(
 /// the server is shared with before anything can be read or played (T4c).
 /// Every other row says `unverified`: nothing is read to list it.
 pub(crate) const ACCOUNT_LINK_REQUIRED: &str = "account_link_required";
-/// What `user` is assigned, per active import whose kind's switch is on, from
-/// B's own imports and assignments. Nothing is read from a Source, so B's
+/// What `user` is assigned, per active import, and whether the switch of the
+/// import's kind is on, from B's own imports and assignments. Only one that is
+/// on may be listed; Home keeps the place of one that is off. Nothing is read from a Source, so B's
 /// current login, import and assignment authority decides it alone, and a
 /// Source that is away hides nothing. An import that assigns this viewer
 /// nothing is left out. Home asks this on every load, so it never waits on a
@@ -2534,13 +2535,11 @@ pub(crate) const ACCOUNT_LINK_REQUIRED: &str = "account_link_required";
 pub(crate) async fn assigned_libraries(
     state: &AppState,
     user: i64,
-) -> Result<Vec<(plurx_core::sharing::ImportSummary, Vec<SourceId>)>, ApiError> {
+) -> Result<Vec<(plurx_core::sharing::ImportSummary, Vec<SourceId>, bool)>, ApiError> {
     let (switches, imports) = receiver_listing_switches(state).await?;
     let mut out = Vec::new();
-    for import in imports
-        .into_iter()
-        .filter(|i| i.state == "active" && switches.on(i.kind))
-    {
+    for import in imports.into_iter().filter(|i| i.state == "active") {
+        let on = switches.on(import.kind);
         let assigned = state
             .store
             .assigned_catalogue_libraries(
@@ -2552,7 +2551,7 @@ pub(crate) async fn assigned_libraries(
             .await
             .map_err(unavailable)?;
         if !assigned.is_empty() {
-            out.push((import, assigned));
+            out.push((import, assigned, on));
         }
     }
     Ok(out)
@@ -2570,7 +2569,10 @@ async fn viewer_assigned_libraries(
 ) -> Result<Response, ApiError> {
     let mut listed = Vec::new();
     let mut shared_plex = Vec::new();
-    for (import, assigned) in assigned_libraries(&state, user.id).await? {
+    for (import, assigned, on) in assigned_libraries(&state, user.id).await? {
+        if !on {
+            continue;
+        }
         if import.kind == plurx_core::sharing::ImportKind::Plex {
             if let Some(stored) = state
                 .store

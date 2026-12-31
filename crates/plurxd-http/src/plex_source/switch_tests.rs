@@ -81,6 +81,24 @@ impl Fixture {
         )
     }
 
+    async fn put(&self, uri: &str, body: &Value) {
+        let mut request = Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {LOGIN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40_000))));
+        let response = crate::http::router(self.state().clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{uri} {body}");
+    }
+
     /// An active Cinema import whose Source cannot be reached, with
     /// `library` assigned to the viewer.
     async fn cinema_import(&self, library: &str) -> Uuid {
@@ -518,5 +536,66 @@ async fn home_places_only_imports_whose_switch_is_on() {
             expected,
             "{on_cinema} {on_plex}"
         );
+    }
+}
+
+/// A layout saved while a kind of share is off keeps the places it hid, in
+/// order, so turning the switch on again restores them.
+#[tokio::test]
+async fn a_home_saved_while_a_switch_is_off_keeps_the_places_it_hid() {
+    let f = fixture().await;
+    f.switches(true, true).await;
+    let (_, _, body) = f.get("/api/v1/home/layout").await;
+    let plex = body["libraries"]
+        .as_array()
+        .expect("libraries")
+        .iter()
+        .find(|library| library["scope"] == "shared")
+        .expect("the Plex library")["key"]
+        .as_str()
+        .expect("key")
+        .to_owned();
+    let entry = |key: &str, hidden: bool| serde_json::json!({"key": key, "hidden": hidden});
+    let row = serde_json::json!({
+        "entries": [entry("next_up", false), entry(&plex, false), entry("continue_watching", false)],
+        "shortcuts": ["dest:live_tv"],
+    });
+    let tile = serde_json::json!({
+        "entries": [entry("next_up", false), entry(&plex, true)],
+        "shortcuts": ["dest:live_tv", plex, "dest:recordings"],
+    });
+    for (placed, place) in [(row, "row"), (tile, "shortcut")] {
+        // With and without the shortcuts an older client leaves out.
+        for old_client in [false, true] {
+            f.switches(true, true).await;
+            f.put("/api/v1/home/layout", &placed).await;
+            let (_, _, before) = f.get("/api/v1/home/layout").await;
+
+            f.switches(true, false).await;
+            let (_, _, hidden) = f.get("/api/v1/home/layout").await;
+            assert!(!hidden.to_string().contains(&plex), "{hidden}");
+            let mut save = serde_json::json!({"entries": hidden["entries"]});
+            if !old_client {
+                save["shortcuts"] = hidden["shortcuts"].clone();
+            }
+            f.put("/api/v1/home/layout", &save).await;
+            let (_, _, rows) = f.get("/api/v1/home/rows").await;
+            assert!(!rows.to_string().contains(&plex), "{rows}");
+
+            f.switches(true, true).await;
+            let (_, _, after) = f.get("/api/v1/home/layout").await;
+            assert_eq!(after["entries"], before["entries"], "{place} {old_client}");
+            assert_eq!(
+                after["shortcuts"], before["shortcuts"],
+                "{place} {old_client}"
+            );
+            let library = after["libraries"]
+                .as_array()
+                .expect("libraries")
+                .iter()
+                .find(|library| library["key"] == plex.as_str())
+                .expect("listed again");
+            assert_eq!(library["place"], place);
+        }
     }
 }

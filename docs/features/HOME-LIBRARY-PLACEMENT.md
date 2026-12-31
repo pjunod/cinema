@@ -131,6 +131,15 @@ What Home draws. `layout` lists visible, non-empty entries in order:
   `GET /api/v1/shared/imports/{import}/libraries/{library}/items`, titled with
   the library's name and marked "From {source_name}". While the Source is away
   (503) the row is left out; nothing stale is drawn.
+- A shared library is listed and drawn only while the switch for its kind of
+  source (Cinema sharing, or Plex sources) is on. Its place is kept: a layout
+  saved while the switch is off still holds it, and it returns with the switch.
+- Neither route reads the Source or asks Plex about the viewer's account, so
+  both may name a Plex library the viewer's own account does not show. Its row
+  draws nothing and its tile carries only the server's name.
+- A Plex server whose row in `/shared/libraries` says `account_link_required`
+  is not read. Its rows are left out; a tile stays, and opens the page that asks
+  the viewer to link an account.
 - A shortcut tile opens: a library → that library's browse screen; a shared
   library → its shared browse screen; `dest:live_tv` / `dest:recordings` /
   `dest:channels` → that screen; a row → the row's "see all" listing. A tile

@@ -1204,6 +1204,9 @@ struct SharedLibrary {
     import: Uuid,
     id: SourceId,
     source_name: String,
+    /// Whether the switch its import follows is on. Home neither lists nor
+    /// draws one that is off, and keeps its place for when it is on again.
+    on: bool,
 }
 
 /// The libraries a layout may place for one viewer.
@@ -1216,7 +1219,7 @@ async fn shared_libraries(state: &AppState, user: &User) -> Result<Vec<SharedLib
     let assigned = shared_library::assigned_libraries(state, user.id).await?;
     Ok(assigned
         .into_iter()
-        .flat_map(|(import, libraries)| {
+        .flat_map(|(import, libraries, on)| {
             libraries.into_iter().map(move |id| SharedLibrary {
                 library: LibraryRef::Shared {
                     import: import.id,
@@ -1225,6 +1228,7 @@ async fn shared_libraries(state: &AppState, user: &User) -> Result<Vec<SharedLib
                 import: import.id,
                 id,
                 source_name: import.source_name.clone(),
+                on,
             })
         })
         .collect())
@@ -1307,7 +1311,8 @@ async fn resolved_layout(
     shared: SharedScope,
 ) -> Result<(HomeLayout, LayoutSource, HomeLibraries), ApiError> {
     let (stored, source) = stored_layout(state, user).await?;
-    let libraries = home_libraries(state, user, &stored, shared).await?;
+    let mut libraries = home_libraries(state, user, &stored, shared).await?;
+    libraries.shared.retain(|library| library.on);
     let resolved = stored.resolve(ScopeIds::new(rows, &libraries).scope());
     Ok((resolved, source, libraries))
 }
@@ -1483,6 +1488,41 @@ pub struct LayoutBody {
     pub shortcuts: Option<Vec<String>>,
 }
 
+/// Puts back into `layout` the places `stored` gives libraries whose switch is
+/// off. The caller was not shown them, so leaving them out is no choice to
+/// remove them; one the caller names after all is the caller's.
+fn keep_switched_off(layout: &mut HomeLayout, stored: &HomeLayout, off: &[String]) {
+    let kept: Vec<&String> = off
+        .iter()
+        .filter(|key| {
+            !layout.entries.iter().any(|e| e.key == **key) && !layout.shortcuts.contains(key)
+        })
+        .collect();
+    for (at, entry) in stored.entries.iter().enumerate() {
+        if kept.contains(&&entry.key) && !layout.entries.iter().any(|e| e.key == entry.key) {
+            // After the nearest entry it followed that is still there.
+            let after = stored.entries[..at]
+                .iter()
+                .rev()
+                .find_map(|e| layout.entries.iter().position(|l| l.key == e.key));
+            layout
+                .entries
+                .insert(after.map_or(0, |i| i + 1), entry.clone());
+        }
+    }
+    for (at, key) in stored.shortcuts.iter().enumerate() {
+        if kept.contains(&key) && !layout.shortcuts.contains(key) {
+            let after = stored.shortcuts[..at]
+                .iter()
+                .rev()
+                .find_map(|k| layout.shortcuts.iter().position(|l| l == k));
+            layout
+                .shortcuts
+                .insert(after.map_or(0, |i| i + 1), key.clone());
+        }
+    }
+}
+
 async fn validated(
     state: &AppState,
     user: &User,
@@ -1490,20 +1530,23 @@ async fn validated(
     household: bool,
 ) -> Result<HomeLayout, ApiError> {
     let inherited = body.shortcuts.is_none();
-    let shortcuts = match body.shortcuts {
-        Some(shortcuts) => shortcuts,
-        None if household => household_default(state)
-            .await?
-            .map(|layout| layout.shortcuts)
-            .unwrap_or_default(),
-        None => stored_layout(state, user).await?.0.shortcuts,
+    let stored = if household {
+        household_default(state).await?.unwrap_or_default()
+    } else {
+        stored_layout(state, user).await?.0
     };
+    let shortcuts = body.shortcuts.unwrap_or_else(|| stored.shortcuts.clone());
     let mut layout = HomeLayout {
         entries: body.entries,
         shortcuts,
     };
     let rows = state.store.visible_rows(user.id).await?;
-    let libraries = home_libraries(state, user, &layout, SharedScope::Placed).await?;
+    let placed = if names_shared(&stored) {
+        SharedScope::All
+    } else {
+        SharedScope::Placed
+    };
+    let libraries = home_libraries(state, user, &layout, placed).await?;
     let ids = ScopeIds::new(&rows, &libraries);
     let scope = ids.scope();
     if inherited {
@@ -1556,6 +1599,13 @@ async fn validated(
             ));
         }
     }
+    let off: Vec<String> = libraries
+        .shared
+        .iter()
+        .filter(|library| !library.on)
+        .map(|library| library.library.key())
+        .collect();
+    keep_switched_off(&mut layout, &stored, &off);
     Ok(layout)
 }
 
