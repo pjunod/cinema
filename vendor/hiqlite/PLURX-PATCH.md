@@ -653,6 +653,14 @@ made-up URL and prevents the fork from being declared fully tracked.
   These are not physical sends, delivery, network RTT or authority. Tests:
   `append_timing::tests::gaps_include_heartbeats_and_data_and_reset_on_identity_changes`
   and `append_timing::tests::registry_and_completion_latency_are_bounded_observations`.
+- **Row 36 — Membership outcome reads applied metrics:**
+  `src/network/management.rs` waits in `sharing_membership_finish` until the
+  Raft metrics show the linearizable read's index applied. OpenRaft publishes
+  metrics at the end of a core turn and answers `ensure_linearizable` within
+  one, without waiting when the entry is already applied. The snapshot could
+  predate a committed vote, which failed the joining node's startup with
+  "sharing membership outcome remains unresolved". Test:
+  `network::management::applied_metrics_tests::a_membership_outcome_waits_for_metrics_that_show_it_applied`.
 
 **Row 26 upstream receipt, 2026-10-13:** [PR 374](https://github.com/sebadob/hiqlite/pull/374)
 was accepted on 2026-10-05 as
