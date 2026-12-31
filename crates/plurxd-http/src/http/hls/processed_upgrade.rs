@@ -927,10 +927,10 @@ impl UpgradeRun {
     /// terminal skip its report describes. A run displaced before its trial
     /// began is still waiting for capacity, and says so.
     fn wait_again(&self, intent: Box<UpgradeIntent>) {
-        self.wait(intent, std::time::Duration::ZERO);
+        self.back_to_waiting(intent, std::time::Duration::ZERO);
     }
 
-    fn wait(&self, intent: Box<UpgradeIntent>, spacing: std::time::Duration) {
+    fn back_to_waiting(&self, intent: Box<UpgradeIntent>, spacing: std::time::Duration) {
         let mut entries = lock();
         let Some(Entry::Running {
             claim, capacity, ..
@@ -1026,7 +1026,7 @@ impl UpgradeRun {
     /// Wait for capacity: a rendering exchange looks for room again after
     /// [`CAPACITY_LOOK_SPACING`], and the viewer keeps reading why.
     fn wait_for_capacity(&self, intent: Box<UpgradeIntent>) {
-        self.wait(intent, CAPACITY_LOOK_SPACING);
+        self.back_to_waiting(intent, CAPACITY_LOOK_SPACING);
     }
 
     fn skipped(&self, reason: &str) {
