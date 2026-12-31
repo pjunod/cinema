@@ -2005,7 +2005,7 @@ container-smoke: docker ## Build, start, probe, restart, re-probe, then back up 
 .PHONY: docker-startup-budget-check
 docker-startup-budget-check: # Prove the resolved Compose startup budget before deployment
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
-	  && trap 'rm -f "$$hardware"' EXIT HUP INT TERM \
+	  && trap 'rm -f "$$hardware"' EXIT && trap 'exit 130' HUP INT TERM \
 	  && compose_files="$$(python3 ../scripts/docker-hardware --output "$$hardware")" \
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
 	  && period="$$(python3 ../scripts/validate-docker-startup-budget --emit-start-period)" \
@@ -2037,10 +2037,14 @@ docker-startup-budget-check: # Prove the resolved Compose startup budget before 
 # until it is healthy. `turn` gets the build's variables because the preferred
 # builder compiles in there while its claim settles; the build below then finds
 # every layer cached. No step can fail the deploy.
+#
+# A signal exits the recipe's shell, not only the command it reached: Ctrl-C
+# during the push, whose own failure is ignored, must not go on to replace the
+# server.
 .PHONY: docker-up
 docker-up: ## Build + (re)start Compose after its startup budget passes
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
-	  && trap 'rm -f "$$hardware"' EXIT HUP INT TERM \
+	  && trap 'rm -f "$$hardware"' EXIT && trap 'exit 130' HUP INT TERM \
 	  && period="$$(python3 ../scripts/validate-docker-startup-budget --emit-start-period)" \
 	  && compose_files="$$(python3 ../scripts/docker-hardware --prepare-pi --output "$$hardware")" \
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
@@ -2061,6 +2065,12 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 	  && python3 ../scripts/shared-image settle
 	@echo "up: $(VERSION) ($(BUILD_REF))"
 
+.PHONY: docker-turn docker-turn-reset
+docker-turn: ## Show which host holds the deploy turn
+	@python3 scripts/shared-image status
+docker-turn-reset: ## Clear the deploy turn, whoever holds it, so the next host goes
+	@python3 scripts/shared-image reset
+
 # Fleet voters consume the already-qualified registry image. Pulling is safe
 # while the old container is running; the replacement still waits for the
 # resolved startup budget proof. That proof reads constants from this checkout,
@@ -2071,7 +2081,7 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 .PHONY: docker-image-up
 docker-image-up: ## Pull + (re)start the prebuilt image after its startup budget passes
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
-	  && trap 'rm -f "$$hardware"' EXIT HUP INT TERM \
+	  && trap 'rm -f "$$hardware"' EXIT && trap 'exit 130' HUP INT TERM \
 	  && compose_files="$$(python3 ../scripts/docker-hardware --output "$$hardware")" \
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
 	  && image_ref="$$(docker compose config --images plurxd)" \
