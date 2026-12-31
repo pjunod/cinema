@@ -1,0 +1,9 @@
+# DataStore runs an edit on its caller's dispatcher, so a stopped screen held
+# every later settings save in the process.
+[[fixes]]
+id = "android.settings-save-outlives-its-caller"
+commits = ["ac63324ad90faed539e0e07a3bcfa572eebb6505"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/SettingsStore.kt"
+source_anchor = "withContext(settingsEdits) { context.dataStore.edit(change) }"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/SettingsStoreEditTest.kt"
+test_anchor = "@Test fun anEditWhoseCallerStoppedDoesNotHoldTheNextOne() = runBlocking {"
