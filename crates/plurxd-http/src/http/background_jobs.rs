@@ -1222,15 +1222,17 @@ async fn retry_job(
         ));
     }
     if settled_failure(job) {
-        let replaced = job
-            .last_error_code
-            .as_deref()
-            .is_some_and(|code| code.ends_with("_superseded") || code == "source_deleted");
         return Err(ApiError::Conflict(
-            if replaced {
-                "Newer work replaced this job, so running it again would change nothing. To index the file again, request a new analysis from the file."
-            } else {
-                "This file cannot be processed as it is, and running the job again would end the same way. A changed file is analysed again automatically."
+            match job.last_error_code.as_deref() {
+                Some("publication_superseded") => {
+                    "A newer index of this file replaced the one this job was building, so there is nothing to run again."
+                }
+                Some("pipeline_superseded" | "source_superseded" | "source_deleted") => {
+                    "The engine or the file this job was made for is no longer the current one, so there is nothing to run again."
+                }
+                _ => {
+                    "This file cannot be processed as it is, and running the job again would end the same way. A changed file is analysed again automatically."
+                }
             }
             .into(),
         ));

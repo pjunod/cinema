@@ -61,10 +61,9 @@
 > publishes a matching complete artifact to the existing Forgejo badge branch.
 > See [the repair ledger](ci/UNIT-COVERAGE-REPAIR.md) for the test scope.
 >
-> **Coverage amendment, 2026-12-29:** Coverage no longer needs a
-> [sharing-restart-native.yml](../.forgejo/workflows/sharing-restart-native.yml)
-> run. That test adds no coverage data; dispatch it on `main` on its own when
-> sharing changes.
+> **Coverage amendment, 2026-12-30:** The sharing daemon restart test is an
+> ordinary Rust unit test. It has no workflow of its own, and the coverage
+> run's workspace phase includes it.
 >
 > When a full official Forgejo run on `main` is already planned, set
 > `measure_coverage=true` and `coverage_main_sha` to its exact commit.

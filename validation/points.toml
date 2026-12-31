@@ -576,6 +576,7 @@ paths = [
   "crates/plurx-core/src/store/mod.rs",
   "crates/plurx-core/src/store/adaptive_resource_attempts.rs",
   "crates/plurx-core/src/store/adaptive_resource_attempts/**",
+  "crates/plurx-core/src/store/duplicate_shows.rs",
   "crates/plurx-core/src/store/scan_identity_repair.rs",
   "crates/plurx-core/src/store/dv_conversion.rs",
   "crates/plurx-core/src/store/hiqlite_dv_conversion.rs",
@@ -738,6 +739,8 @@ paths = [
   "crates/plurx-core/src/store/background_job_maintenance_indexes.rs",
   "crates/plurx-core/src/store/background_queue_upkeep{,_tests}.rs",
   "crates/plurx-core/src/store/background_queue_upkeep.sql",
+  "crates/plurx-core/src/store/analysis_ready_interest.rs",
+  "crates/plurx-core/src/store/analysis_ready_interest.sql",
   "crates/plurx-core/src/store/job_file_lookup_tests.rs",
   "crates/plurx-core/src/store/reader_turns.rs",
   "crates/plurx-core/src/store/background_job_waiter_indexes.rs",
@@ -2507,7 +2510,6 @@ paths = [
   "tests/sharing/**",
   "crates/plurxd/tests/sharing_daemon_restart.rs",
   "docs/features/SHARED-LIBRARIES-*.md",
-  "scripts/sharing-restart-native",
 ]
 checks = ["rust-gate", "rust-gate-ci", "unit-core", "cluster-auth", "database-upgrades", "credential-encryption", "web-static"]
 depends_on = ["identity.access", "cluster.auth", "persistence.upgrades"]

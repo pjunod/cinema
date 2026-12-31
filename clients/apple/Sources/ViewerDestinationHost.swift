@@ -643,15 +643,21 @@ struct SwiftUIViewerDestinationHost: View {
         layout == .encore
         #endif
     }
-    /// Encore's Home fills the top of the screen with artwork, so its page
-    /// starts there and keeps its own controls below the bar.
-    private var pageRunsUnderBar: Bool {
-        #if os(tvOS)
-        layout == .encore && selection == .home
-        #else
-        false
-        #endif
+    #if os(tvOS)
+    /// Marquee's top bar is on a destination's root screen only; a pushed
+    /// screen takes the full height, as Standard's tabs do.
+    private var marqueeBar: Bool { marqueeOwnsBar && !standardNavigationIsPushed }
+
+    /// Room a tab's page leaves for the bar. Encore's Home fills the top of
+    /// the screen with artwork and keeps its own controls below the bar.
+    /// The page takes this, never the tab view: a tab view that changes size
+    /// as the selection changes leaves the arriving page at its old height,
+    /// and Home came back from another tab with its bottom 180 pt empty.
+    private func barInset(_ tab: HomeTab) -> CGFloat {
+        guard marqueeBar, !(layout == .encore && tab == .home) else { return 0 }
+        return MarqueeTVMetrics.barHeight + MarqueeTVMetrics.barGap
     }
+    #endif
     private var hidesStandardBar: Bool {
         #if os(tvOS)
         standardNavigationIsPushed
@@ -677,22 +683,14 @@ struct SwiftUIViewerDestinationHost: View {
             #endif
             let headerHeight: CGFloat = rail ? 64 : 0
             let bottomHeight: CGFloat = meridian && !rail ? barHeight : 0
-            // Marquee's top bar is on a destination's root screen only; a
-            // pushed screen takes the full height, as Standard's tabs do.
-            #if os(tvOS)
-            let marqueeBar = marqueeOwnsBar && !standardNavigationIsPushed
-            #else
-            let marqueeBar = false
-            #endif
-            let topHeight: CGFloat = marqueeBar && !pageRunsUnderBar ? MarqueeTVMetrics.barHeight + MarqueeTVMetrics.barGap : 0
 
             // The tab view always occupies the same structural position. Layout
             // changes alter its bounds, never its type, identity, or parent.
             ZStack(alignment: .topLeading) {
                 nativeTabs
                     .frame(width: max(0, geometry.size.width - railWidth),
-                           height: max(0, geometry.size.height - headerHeight - bottomHeight - topHeight))
-                    .offset(x: railWidth, y: headerHeight + topHeight)
+                           height: max(0, geometry.size.height - headerHeight - bottomHeight))
+                    .offset(x: railWidth, y: headerHeight)
                     .disabled(expanded)
                     .allowsHitTesting(!expanded)
                     .accessibilityHidden(expanded)
@@ -704,10 +702,12 @@ struct SwiftUIViewerDestinationHost: View {
                     .environment(\.leaveRootPage, marqueeBar ? focusTopBar : nil)
                     #endif
 
+                #if os(tvOS)
                 if marqueeBar {
                     chrome
                         .frame(width: geometry.size.width, height: MarqueeTVMetrics.barHeight)
                 }
+                #endif
 
                 #if os(iOS)
                 if encore != nil {
@@ -771,6 +771,9 @@ struct SwiftUIViewerDestinationHost: View {
                 Tab(tabTitle(tab), systemImage: tab.symbol, value: tab) {
                     root(tab)
                         .id(tab)
+                        #if os(tvOS)
+                        .padding(.top, barInset(tab))
+                        #endif
                         .background(SwiftUITabChromeProbe(state: nativeChrome))
                         .toolbarVisibility(configuration.hideBar ? .hidden : .visible, for: .tabBar)
                 }
@@ -829,8 +832,8 @@ private final class SwiftUITabChromeState: ObservableObject {
 
     /// On tvOS, UITabBarController keeps reserving its tab bar's band (157 pt)
     /// at the top of every tab's safe area even while the bar is hidden.
-    /// Marquee hides that bar for good, draws its own pill, and already lays
-    /// the tab view out below the pill, so the reserved band is a second top
+    /// Marquee hides that bar for good, draws its own pill, and already
+    /// insets each page below the pill, so the reserved band is a second top
     /// inset: rows started 204 pt under the pill instead of `barGap`. For
     /// Marquee only, cancel exactly the band UIKit reserved; any other layout
     /// gets its children's insets back untouched.

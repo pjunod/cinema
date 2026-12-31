@@ -19,13 +19,13 @@ internal class SharedSharingManagementClient private constructor(private val aut
         if (after != null) builder.addQueryParameter("after", id(after))
         val url = builder.build()
         val request = Request.Builder().url(url).header("Authorization", "Bearer ${auth.token}")
-        val payload = body?.toString()?.toByteArray()?.also { require(it.size <= 16_384) { "Sharing update exceeds the server’s 16 KiB mutation limit. No request was sent." } }?.toRequestBody("application/json".toMediaType())
+        val payload = body?.toString()?.toByteArray()?.also { require(it.size <= 131_072) { "Sharing update exceeds the server’s 128 KiB mutation limit. No request was sent." } }?.toRequestBody("application/json".toMediaType())
         request.method(method, payload)
         transport.newCall(request.build()).execute().use { response ->
             requireCurrent(); require(response.request.url == url && response.priorResponse == null)
             if (response.code == 401 || response.code == 403) SharedSharingSecretDraft.retireAuthorization(auth.generation)
             val source = requireNotNull(response.body).source()
-            val limit = if (path == "libraries" || path == "users" || path.endsWith("/assignments")) 4_194_304L else 131_072L
+            val limit = if (path == "libraries" || path == "users" || path == "sharing/imports" || path.endsWith("/assignments")) 4_194_304L else 131_072L
             source.request(limit + 1); val bytes = source.buffer.readByteArray(source.buffer.size.coerceAtMost(limit + 1))
             require(bytes.size <= limit)
             val text = bytes.toString(Charsets.UTF_8)
@@ -71,10 +71,12 @@ internal class SharedSharingManagementClient private constructor(private val aut
     private fun invitation(value: String): String {
         require(SharedSharingValidation.invitation(value)) { "Paste a valid Cinema invitation." }; return value
     }
-    suspend fun invite(libraries: List<String>, ttlSeconds: Long = 86400): SharedSharingInvitation {
+    /** [olderRecipient]: the other Cinema refuses an invitation with more than four servers. */
+    suspend fun invite(libraries: List<String>, ttlSeconds: Long = 86400, olderRecipient: Boolean = false): SharedSharingInvitation {
         SharedSharingValidation.ids(libraries); require(libraries.isNotEmpty() && ttlSeconds in 1..604800)
         val wire = request("sharing/invitations", "POST", buildJsonObject {
             put("library_ids", JsonArray(libraries.map(::JsonPrimitive))); put("ttl_seconds", ttlSeconds)
+            if (olderRecipient) put("older_recipient", true)
         })
         return json.decodeFromJsonElement<SharedSharingInvitation>(wire).also { id(it.id); invitation(it.invitation) }
     }
@@ -126,7 +128,7 @@ internal class SharedSharingManagementClient private constructor(private val aut
             require(url.matches(Regex("^https://login\\.tailscale\\.com/admin/invite/[A-Za-z0-9_-]{1,256}$")))
             NetworkShare(row.getValue("ts_fqdn").jsonPrimitive.content, url)
         }
-        require(shares.size <= 4 && shares.map { it.fqdn }.toSet().size == shares.size)
+        require(shares.map { it.fqdn }.toSet().size == shares.size)
         val acceptance = wire["acceptance"]?.takeUnless { it == JsonNull }?.jsonArray.orEmpty().map { item ->
             ShareOutcome(item.jsonObject.getValue("ts_fqdn").jsonPrimitive.content, item.jsonObject.getValue("outcome").jsonPrimitive.content)
         }
@@ -167,11 +169,11 @@ internal class SharedSharingManagementClient private constructor(private val aut
     suspend fun endpoints(): SharedSharingEndpointManifest? {
         val wire = request("sharing/endpoints").jsonObject["manifest"]?.takeUnless { it == JsonNull } ?: return null
         return json.decodeFromJsonElement<SharedSharingEndpointManifest>(wire).also {
-            require(it.revision >= 0 && it.endpoints.size in 1..4); it.endpoints.forEach { endpoint -> endpoint.validate() }
+            require(it.revision >= 0 && it.endpoints.isNotEmpty()); it.endpoints.forEach { endpoint -> endpoint.validate() }
         }
     }
     private fun endpointBody(endpoints: List<SharedSharingEndpoint>): JsonArray {
-        require(endpoints.size in 1..4); endpoints.forEach { it.validate() }
+        require(endpoints.isNotEmpty()); endpoints.forEach { it.validate() }
         return JsonArray(endpoints.map { endpoint -> buildJsonObject {
             put("ipv4", endpoint.ipv4); put("ipv6", endpoint.ipv6?.let(::JsonPrimitive) ?: JsonNull)
             put("ts_fqdn", endpoint.ts_fqdn); put("port", endpoint.port); put("spki_sha256", endpoint.spki_sha256)

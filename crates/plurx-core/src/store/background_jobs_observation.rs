@@ -1879,6 +1879,7 @@ mod activity_tests {
                 Some("unsupported"),
                 Some("source_video_short"),
                 Some("source_video_damaged"),
+                Some("publication_superseded"),
                 Some("index_video_shortfall"),
                 Some("index_process_failed"),
                 Some("probe_refused"),

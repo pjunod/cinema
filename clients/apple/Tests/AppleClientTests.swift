@@ -8638,15 +8638,16 @@ final class AppleClientTests: XCTestCase {
 
     func testHDRDisplayPeakStorageUsesAndroidsValuesAndFallsBackToAuto() throws {
         XCTAssertEqual(HDRDisplayPeak.allCases.map(\.storageValue),
-                       ["auto", "400", "600", "1000", "1600", "2000", "4000"])
+                       ["auto", "400", "500", "600", "800", "1000", "1400", "1600", "2000", "2500", "3000", "4000", "5000"])
         XCTAssertEqual(HDRDisplayPeak.allCases.map(\.label),
-                       ["Auto (unknown)", "400 nits", "600 nits", "1000 nits", "1600 nits", "2000 nits", "4000 nits"])
+                       ["Auto (unknown)", "400 nits", "500 nits", "600 nits", "800 nits", "1000 nits", "1400 nits",
+                        "1600 nits", "2000 nits", "2500 nits", "3000 nits", "4000 nits", "5000 nits"])
         XCTAssertNil(HDRDisplayPeak.auto.nits)
         for peak in HDRDisplayPeak.allCases {
             XCTAssertEqual(HDRDisplayPeak.fromStorage(peak.storageValue), peak)
         }
         XCTAssertEqual(HDRDisplayPeak.fromStorage(nil), .auto)
-        XCTAssertEqual(HDRDisplayPeak.fromStorage("800"), .auto)
+        XCTAssertEqual(HDRDisplayPeak.fromStorage("700"), .auto)
 
         let suite = "tv.plurx.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
