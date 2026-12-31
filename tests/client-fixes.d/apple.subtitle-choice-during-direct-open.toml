@@ -1,0 +1,8 @@
+# A subtitle chosen while a direct-play title was still opening went back to Off, and its replacement stream carried none.
+[[fixes]]
+id = "apple.subtitle-choice-during-direct-open"
+commits = ["b78b96dbc3e4789c693dc12a5165f4269f51fecf"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "return isDirectPlayback && recipeRevision.needsReopen"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testSavedSubtitleChosenDuringDirectFirstOpenSurvivesIt() async throws {"

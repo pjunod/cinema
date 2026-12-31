@@ -280,9 +280,10 @@ function piValueText(value){
   return value!=null&&typeof value==="object"?value.text:value;
 }
 // "label: text" sub-rows (Dolby Vision metadata, Mapped for) as their own rows.
+// A subtitle's name may hold a line break too, and is still one reading.
 function piSubRows(id,value,note){
   const text=piValueText(value);
-  if(typeof text!=="string"||!text.includes("\n")) return null;
+  if(id==="subtitles"||typeof text!=="string"||!text.includes("\n")) return null;
   return text.split("\n").map((line,index)=>{
     const at=line.indexOf(": ");
     const label=at>0?line.slice(0,at):STATS_ROWS[id].label;
@@ -407,10 +408,16 @@ function playbackInfoModel(r){
     pages:[{id:"overview",label:"Overview",groups:[]}].concat(pages),topics,availability,strip,
     tabs:["overview"].concat(pageIds)};
 }
+// The server titles a downloaded subtitle "OpenSubtitles · <release name>", and
+// a release name says which film it is. The panel shows it; a report must not.
+function playbackInfoReportSubtitle(value){
+  return String(value).replace(/OpenSubtitles · [\s\S]*$/,"OpenSubtitles");
+}
 // Every reading as text, for Copy report: each page in order, the ones whose
-// home is another page included.
+// home is another page included. It never names what is playing: a report is
+// pasted where the viewer's titles are nobody's business.
 function playbackInfoReport(model){
-  const lines=[`Playback info — ${model.title}`,`State: ${model.state.word}`];
+  const lines=["Playback info",`State: ${model.state.word}`];
   if(model.method) lines.push(`Method: ${model.method.word}${model.reason?` — ${model.reason}`:""}`);
   for(const page of model.pages){
     if(page.id==="overview") continue;
@@ -423,7 +430,7 @@ function playbackInfoReport(model){
           ?`${item.source??"—"} → ${item.sent??"—"}${item.changed?" (changed)":""}`:item.source}`);
         if(c.provenance) lines.push(`  ${c.provenance}`);
       }
-      for(const item of group.rows) lines.push(`  ${item.label}: ${item.value}${item.age?` · ${item.age}`:""}${item.note?` (${item.note})`:""}`);
+      for(const item of group.rows) lines.push(`  ${item.label}: ${item.id==="subtitles"?playbackInfoReportSubtitle(item.value):item.value}${item.age?` · ${item.age}`:""}${item.note?` (${item.note})`:""}`);
       if(group.note) lines.push(`  ${group.note}`);
     }
   }

@@ -4,6 +4,7 @@
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::StoreError;
+use crate::store::catalog_guard;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
@@ -327,17 +328,7 @@ pub(crate) fn worker_unfenced_guard(worker_node_id: &str) -> String {
 pub const CATALOG_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL AND (name GLOB 'media_resource_*' OR tbl_name GLOB 'media_resource_*') ORDER BY name";
 
 fn objects_guard(objects: Vec<(String, String)>) -> String {
-    let predicates = objects
-        .iter()
-        .map(|(name, sql)| {
-            format!(
-                "EXISTS(SELECT 1 FROM sqlite_master WHERE name={} AND sql={})",
-                quote(name),
-                quote(sql)
-            )
-        })
-        .collect::<Vec<_>>();
-    format!("(SELECT count(*) FROM sqlite_master WHERE sql IS NOT NULL AND (name GLOB 'media_resource_*' OR tbl_name GLOB 'media_resource_*'))={} AND ({})",objects.len(),predicates.join(") AND ("))
+    format!("(SELECT count(*) FROM sqlite_master WHERE sql IS NOT NULL AND (name GLOB 'media_resource_*' OR tbl_name GLOB 'media_resource_*'))={} AND ({})",objects.len(),catalog_guard::named_objects(&objects))
 }
 
 pub fn exact_objects_guard(layout: Layout) -> String {
@@ -422,7 +413,7 @@ pub(crate) fn session_shape_guard_for(layout: Layout, outage: OutageFence) -> St
                 source::native_adaptive_layout_guard()
             ),
         };
-        let mut exact = vec![source_guard];
+        let mut rebuilt = Vec::new();
         for part in crate::store::MEDIA_SESSION_PRINCIPAL_REBUILD_SCHEMA.split("-- next statement")
         {
             let part = part.trim();
@@ -432,11 +423,7 @@ pub(crate) fn session_shape_guard_for(layout: Layout, outage: OutageFence) -> St
             let sql = part.trim_end_matches(';').replace("IF NOT EXISTS ", "");
             let words = sql.split_whitespace().collect::<Vec<_>>();
             allowed.push(words[2].to_owned());
-            exact.push(format!(
-                "EXISTS(SELECT 1 FROM sqlite_master WHERE name={} AND sql={})",
-                quote(words[2]),
-                quote(&sql)
-            ));
+            rebuilt.push((words[2].to_owned(), sql.clone()));
         }
         for sql in crate::store::sharing_source_sessions::candidate_statements() {
             let words = sql.split_whitespace().collect::<Vec<_>>();
@@ -444,8 +431,11 @@ pub(crate) fn session_shape_guard_for(layout: Layout, outage: OutageFence) -> St
                 allowed.push(words[2].to_owned());
             }
         }
-        exact.push(format!("NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN('trigger','index') AND sql IS NOT NULL AND (tbl_name IN('media_session_requests','media_playback_pointers','media_sessions','media_session_preparations','media_playback_desired','media_session_producer_recovery','library_channel_session_recipes') OR name='background_analysis_viewer_refresh') AND name NOT IN({}))",allowed.iter().map(|name|quote(name)).collect::<Vec<_>>().join(",")));
-        return format!("({})", exact.join(") AND ("));
+        let unexpected = format!("NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN('trigger','index') AND sql IS NOT NULL AND (tbl_name IN('media_session_requests','media_playback_pointers','media_sessions','media_session_preparations','media_playback_desired','media_session_producer_recovery','library_channel_session_recipes') OR name='background_analysis_viewer_refresh') AND name NOT IN({}))",allowed.iter().map(|name|quote(name)).collect::<Vec<_>>().join(","));
+        return format!(
+            "({source_guard}) AND ({}) AND ({unexpected})",
+            catalog_guard::named_objects(&rebuilt)
+        );
     }
     type Object = (String, String, String, Vec<Option<String>>);
     let objects: Vec<Object> =

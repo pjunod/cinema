@@ -229,6 +229,21 @@ impl TranscodeManager {
             .map(|proof| proof.milli_realtime)
     }
 
+    /// Marks a recipe as produced faster than real time. It does not expire
+    /// during a slow test run.
+    #[cfg(feature = "test-support")]
+    pub fn prove_candidate_production_for_test(&self, recipe: [u8; 32]) {
+        self.candidate_production_proofs.record_for_test(
+            recipe,
+            crate::vodencode::ActiveProductionEvidence {
+                milli_realtime: 1500,
+                active_ms: 2000,
+                completed_segments: 2,
+                observed_at: std::time::Instant::now() + std::time::Duration::from_secs(600),
+            },
+        );
+    }
+
     pub(super) fn rolling_retirement_context(&self) -> RollingRetirementContext {
         RollingRetirementContext {
             sessions: Arc::downgrade(&self.sessions),
