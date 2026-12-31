@@ -629,6 +629,7 @@ fun PlayerScreen(
     val subtitleTextIntent = remember(itemId, fileId) { SubtitleTextTranslationIntent() }
     val replay = remember(itemId, fileId) { SubtitleReplaySession() }
     val replayCues = remember(itemId, fileId) { SubtitleReplayCues(captionScope) }
+    DisposableEffect(replayCues) { onDispose { replayCues.cancel() } }
     // Identity and outstanding destination belong to the presentation. A
     // quality change replaces both the plan and Controller, but not the viewer
     // or the seek that caused the replacement.
@@ -1258,6 +1259,8 @@ private fun PlayerContent(
     fun startSubtitleReplay(): Boolean {
         // The Up next card has the viewer; its countdown would run on under a replay.
         if (upNext != null) return false
+        // A fault waiting for an answer has the viewer too, and nothing can play under it.
+        if (blockingFault != null) return false
         val candidate = controller.subtitleReplayCandidate()
         val begun = replay.begin(
             controller.positionForPlaybackIntent(), controller.captionsOn,

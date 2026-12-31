@@ -1697,9 +1697,17 @@ class Controller internal constructor(
         })
     }
 
-    /** Ends a subtitle replay's own track: back to what was on before it, a forced track or nothing. */
+    /**
+     * Ends a subtitle replay's own track: back to what was on before it, a
+     * forced track or nothing. A forced track that a rebuilt plan no longer
+     * lists, or can no longer show, gives way to Off: the replay's track never
+     * outlives the replay.
+     */
     internal fun endSubtitleReplay(before: SubtitleChoice): Boolean =
-        switchSubtitle(before.resolve(plan.subtitles), endsReplay = true)
+        switchSubtitle(
+            before.resolve(plan.subtitles).takeUnless { subtitleBurnWouldDiscardHdr(trackFor(it), deliveredRange) },
+            endsReplay = true,
+        )
 
     /** Where the cue timings of the captions on now are, or else those of [candidate]; this server's text only. */
     internal fun subtitleReplayCuePath(candidate: SubTrack? = null): String? =
@@ -3379,6 +3387,9 @@ class Controller internal constructor(
         subtitleDelivery = route.delivery
         refreshAutoCatalogForViewerRecipe()
         val recipe = currentRecipe()
+        // A replay that ran to the end of the title has nothing left to open a
+        // stream for. A seek back opens one, with this selection.
+        if (endsReplay && restsAtEnd && recipeOwnership.needsMediaReplacement(recipe)) return true
         val pending = playbackIntent.beginSeek(position, position)
         sampleTargetPresentationDeadline()
         val publicationEpoch = mediaMutationEpoch

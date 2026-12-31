@@ -1,9 +1,20 @@
 package tv.plurx.app.player
 
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -137,5 +148,45 @@ class SubtitleReplaySessionTest {
         assertNull(cues.timesFor("bad"))
         assertNull(cues.timesFor(null))
         assertEquals(listOf(cue), cues.timesFor("a"))
+        cues.cancel()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `a request does not outlive its title`() = runTest(UnconfinedTestDispatcher()) {
+        val waiting = CompletableDeferred<List<SubtitleReplayCue>?>()
+        var stopped = false
+        val asked = mutableListOf<String>()
+        val cues = SubtitleReplayCues(this) { path ->
+            asked += path
+            try { waiting.await() } catch (cancelled: CancellationException) { stopped = true; throw cancelled }
+        }
+        cues.request("a")
+        assertFalse(stopped)
+        cues.cancel()
+        assertTrue(stopped)
+        waiting.complete(listOf(SubtitleReplayCue(1, 2)))
+        assertNull(cues.timesFor("a"))
+        cues.request("b")
+        assertEquals(listOf("a"), asked)
+        assertTrue("the scope it was given went with it", isActive)
+    }
+
+    @Test fun `cancelling ends the request on the network`() = runBlocking {
+        val sent = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        val call = OkHttpClient.Builder().addInterceptor { chain ->
+            sent.countDown()
+            answer.await(10, TimeUnit.SECONDS)
+            chain.proceed(chain.request())
+        }.build().newCall(Request.Builder().url("http://plurx.test/subs/1.vtt").build())
+        try {
+            val load = launch(Dispatchers.IO) { call.subtitleReplayCues() }
+            assertTrue(sent.await(10, TimeUnit.SECONDS))
+            assertFalse(call.isCanceled())
+            load.cancelAndJoin()
+            assertTrue(call.isCanceled())
+        } finally {
+            answer.countDown()
+        }
     }
 }

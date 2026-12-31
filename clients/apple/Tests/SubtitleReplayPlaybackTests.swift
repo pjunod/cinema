@@ -124,12 +124,14 @@ final class SubtitleReplayPlaybackTests: XCTestCase {
         func play(at ms: Int) async throws {
             try await until { !self.controller.isChangingStream && self.controller.pendingPlaybackIntentForTesting.targetMs == nil }
             (player.currentItem as? ReplayItem)?.time = CMTime(value: Int64(ms), timescale: 1000)
-            sample()
+            await sample()
         }
 
-        func sample() {
+        /// One tick of the player's own clock observer, with no view anywhere,
+        /// and the turn of the main queue the replay sees it on.
+        func sample() async {
             controller.makePeriodicPlaybackObservation()()
-            controller.observeSubtitleReplayPosition()
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
         }
 
         /// The clock runs while waiting, as it would: an executed seek is
@@ -179,7 +181,7 @@ final class SubtitleReplayPlaybackTests: XCTestCase {
         XCTAssertEqual(f.creates, [570_000])
         XCTAssertEqual(f.seeks, [])
 
-        f.sample()
+        await f.sample()
         XCTAssertTrue(f.controller.subtitleReplay.isActive)
         try await f.play(at: 600_100)
         XCTAssertFalse(f.controller.subtitleReplay.isActive)
@@ -215,7 +217,7 @@ final class SubtitleReplayPlaybackTests: XCTestCase {
         XCTAssertTrue(f.controller.pgsOverlayIsActive)
         XCTAssertEqual(f.creates, [])
         XCTAssertEqual(f.seeks, [570_000])
-        f.sample()
+        await f.sample()
         try await f.play(at: 600_100)
         try await f.settled()
         XCTAssertFalse(f.controller.pgsOverlayIsActive)
@@ -267,7 +269,7 @@ final class SubtitleReplayPlaybackTests: XCTestCase {
         // it is theirs now.
         f.controller.selectSubtitle(2)
         XCTAssertEqual(f.controller.subtitleReplay.state?.subtitles, .alreadyOn)
-        f.sample()
+        await f.sample()
         try await f.play(at: 600_100)
         XCTAssertFalse(f.controller.subtitleReplay.isActive)
         XCTAssertEqual(f.controller.selectedSubtitle, 2)
@@ -288,7 +290,7 @@ final class SubtitleReplayPlaybackTests: XCTestCase {
         XCTAssertTrue(f.controller.startSubtitleReplay())
         XCTAssertEqual(f.controller.subtitleReplay.pillLabel, SubtitleReplayRules.alreadyOnPillLabel)
         try await f.settled()
-        f.sample()
+        await f.sample()
         try await f.play(at: 600_100)
         XCTAssertFalse(f.controller.subtitleReplay.isActive)
         XCTAssertEqual(f.controller.selectedSubtitle, 2)
@@ -313,11 +315,11 @@ final class SubtitleReplayPlaybackTests: XCTestCase {
             XCTAssertEqual(f.controller.selectedSubtitle, 2)
             XCTAssertEqual(f.controller.subtitleReplay.pillLabel, SubtitleReplayRules.temporaryPillLabel)
             try await f.settled()
-            f.sample()
+            await f.sample()
             try await f.play(at: 590_000)
             XCTAssertTrue(f.controller.startSubtitleReplay(), "asking again keeps what the first replaced")
             try await f.settled()
-            f.sample()
+            await f.sample()
             try await f.play(at: 600_100)
             XCTAssertFalse(f.controller.subtitleReplay.isActive)
             XCTAssertEqual(f.controller.selectedSubtitle, 3)
@@ -335,7 +337,7 @@ final class SubtitleReplayPlaybackTests: XCTestCase {
         XCTAssertEqual(f.controller.selectedSubtitle, 2)
         try await f.settled()
         XCTAssertEqual(f.creates, [570_000])
-        f.sample()
+        await f.sample()
         try await f.play(at: 600_100)
         XCTAssertEqual(f.controller.selectedSubtitle, 4)
         try await f.settled()
@@ -353,10 +355,55 @@ final class SubtitleReplayPlaybackTests: XCTestCase {
         XCTAssertEqual(f.controller.selectedSubtitle, 3)
         XCTAssertEqual(f.selections.last, .some(3))
         XCTAssertEqual(f.seeks, [570_000])
-        f.sample()
+        await f.sample()
         try await f.play(at: 600_100)
         XCTAssertFalse(f.controller.subtitleReplay.isActive)
         XCTAssertEqual(f.controller.selectedSubtitle, 3)
+    }
+
+    func testATitleThatEndsBelowTheOriginEndsTheReplayWithoutMovingThePlayer() async throws {
+        let f = try fixture("remux", [Fixture.text, Fixture.forced])
+        try await f.start(subtitle: 3)
+        XCTAssertTrue(f.controller.startSubtitleReplay())
+        try await f.settled()
+        await f.sample()
+        let seeks = f.seeks
+        f.player.pause()
+        f.controller.finishAfterObservedEnd(at: 590_000)
+        XCTAssertFalse(f.controller.subtitleReplay.isActive)
+        XCTAssertEqual(f.controller.selectedSubtitle, 3)
+        try await f.until { f.selections.last == .some(3) }
+        try await f.settled()
+        XCTAssertTrue(f.controller.finished)
+        XCTAssertEqual(f.player.rate, 0)
+        XCTAssertEqual(f.seeks, seeks)
+        XCTAssertEqual(f.creates, [])
+    }
+
+    func testATitleThatEndsDoesNotReopenToPutABurnBack() async throws {
+        let f = try fixture("remux", [Fixture.text, Fixture.forcedBurn])
+        try await f.start(subtitle: 4)
+        XCTAssertTrue(f.controller.startSubtitleReplay())
+        try await f.settled()
+        await f.sample()
+        f.player.pause()
+        f.controller.finishAfterObservedEnd(at: 590_000)
+        try await f.settled()
+        XCTAssertFalse(f.controller.subtitleReplay.isActive)
+        XCTAssertEqual(f.controller.selectedSubtitle, 4)
+        XCTAssertTrue(f.controller.finished)
+        XCTAssertEqual(f.creates.count, 1, "only the replay's own")
+        XCTAssertTrue(f.controller.recipeRevision.needsReopen, "a seek back in draws it again")
+    }
+
+    func testThereIsNothingToReplayInTheFirstSecondOrAfterTheEnd() async throws {
+        let f = try fixture("remux", [Fixture.text])
+        try await f.start()
+        try await f.play(at: 500)
+        XCTAssertFalse(f.controller.startSubtitleReplay())
+        try await f.play(at: 600_000)
+        f.controller.finishAfterObservedEnd(at: 1_200_000)
+        XCTAssertFalse(f.controller.startSubtitleReplay())
     }
 
     func testStoppingOrAnotherTitleLeavesNoTemporaryTrack() async throws {
@@ -389,7 +436,7 @@ final class SubtitleReplayPlaybackTests: XCTestCase {
         XCTAssertEqual(ReplayCueHTTP.paths, ["/api/v1/files/7/subs/2.vtt"])
         XCTAssertEqual(f.seeks, [570_000], "the first replay does not wait for them")
 
-        f.sample()
+        await f.sample()
         try await f.play(at: 600_100)
         try await f.settled()
         try await f.play(at: 600_000)
@@ -442,45 +489,92 @@ final class PlayerSelectHoldTimingTests: XCTestCase {
     func testAShortPressIsATapOnRelease() {
         var timing = PlayerSelectHoldTiming()
         timing.began(at: 10, timed: true)
-        XCTAssertFalse(timing.hold(at: 10.4))
+        XCTAssertFalse(timing.hold(at: 10.9))
         XCTAssertTrue(timing.deliversTap())
         timing.retire()
-        XCTAssertFalse(timing.hold(at: 11), "a released press cannot become a hold")
+        XCTAssertFalse(timing.hold(at: 12), "a released press cannot become a hold")
     }
 
-    func testAHoldFiresOnceAndSwallowsItsRelease() {
+    func testAHoldFiresOnceAndSwallowsOnlyItsRelease() {
         var timing = PlayerSelectHoldTiming()
         timing.began(at: 10, timed: true)
-        XCTAssertTrue(timing.hold(at: 10.5))
-        XCTAssertFalse(timing.hold(at: 11))
-        // The control's release and the recognizer's end come in either order.
+        XCTAssertTrue(timing.hold(at: 11))
+        XCTAssertFalse(timing.hold(at: 12))
+        // The control's release first, then the recognizer's end.
         XCTAssertFalse(timing.deliversTap())
         timing.retire()
-        XCTAssertFalse(timing.deliversTap())
+        timing.released()
+        XCTAssertTrue(timing.deliversTap(), "an activation without a press is never swallowed")
+
+        // The recognizer's end first.
         timing.began(at: 20, timed: true)
-        XCTAssertTrue(timing.deliversTap(), "the next press is its own")
+        XCTAssertTrue(timing.hold(at: 21))
+        timing.retire()
+        XCTAssertFalse(timing.deliversTap())
+        timing.released()
+        XCTAssertTrue(timing.deliversTap())
+
+        // No control was left to release.
+        timing.began(at: 30, timed: true)
+        XCTAssertTrue(timing.hold(at: 31))
+        timing.retire()
+        timing.released()
+        XCTAssertTrue(timing.deliversTap())
+    }
+
+    func testTheEndOfOnePressLeavesTheNextAlone() {
+        var timing = PlayerSelectHoldTiming()
+        timing.began(at: 10, timed: true)
+        timing.released()
+        XCTAssertTrue(timing.hold(at: 11))
+    }
+
+    @MainActor
+    func testARefusedHoldIsStillATap() async {
+        let hold = PlayerSelectHold()
+        var asked = 0
+        hold.began(at: 10, timed: true)
+        hold.hold(at: 11) { asked += 1; return false }
+        hold.hold(at: 12) { asked += 1; return true }
+        XCTAssertEqual(asked, 1)
+        XCTAssertTrue(hold.deliversTap())
+
+        hold.began(at: 20, timed: true)
+        hold.hold(at: 21) {
+            // Taking it hides the chrome, which retires what is not held.
+            hold.retire()
+            return true
+        }
+        hold.ended()
+        XCTAssertFalse(hold.deliversTap())
+
+        hold.began(at: 30, timed: true)
+        hold.hold(at: 31) { true }
+        hold.ended()
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertTrue(hold.deliversTap())
     }
 
     func testAPressThatLosesItsPlaceNeverFires() {
         var timing = PlayerSelectHoldTiming()
         timing.began(at: 10, timed: true)
         timing.retire()
-        XCTAssertFalse(timing.hold(at: 10.6))
+        XCTAssertFalse(timing.hold(at: 11))
         XCTAssertTrue(timing.deliversTap())
 
         timing.began(at: 20, timed: true)
-        XCTAssertTrue(timing.hold(at: 20.5))
+        XCTAssertTrue(timing.hold(at: 21))
         timing.reset()
         XCTAssertTrue(timing.deliversTap(), "an inactive app leaves nothing swallowed")
     }
 
-    func testMenusPanelsAndFailuresKeepThePlatformsPress() {
+    func testAScrubMenusPanelsAndFailuresKeepThePlatformsPress() {
         for state in PlayerInputState.allCases {
-            XCTAssertEqual(PlayerSelectHoldTiming.isTimed(in: state), ![.menu, .info, .failed].contains(state), state.rawValue)
+            XCTAssertEqual(PlayerSelectHoldTiming.isTimed(in: state), ![.scrub, .menu, .info, .failed].contains(state), state.rawValue)
         }
         var timing = PlayerSelectHoldTiming()
         timing.began(at: 10, timed: false)
-        XCTAssertFalse(timing.hold(at: 11))
+        XCTAssertFalse(timing.hold(at: 12))
         XCTAssertTrue(timing.deliversTap())
     }
 }

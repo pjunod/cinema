@@ -36,8 +36,7 @@ struct SubtitleReplayHint: View {
     }
 }
 
-/// The replay's pill, and the one place the player tells it that the position
-/// moved: the same value, at the same moment, as the timeline draws.
+/// The replay's pill.
 struct SubtitleReplayOverlay: View {
     @ObservedObject var controller: PlayerController
     /// Something else has the screen.
@@ -57,7 +56,6 @@ struct SubtitleReplayOverlay: View {
         }
         .animation(.easeOut(duration: 0.2), value: controller.subtitleReplay.pillLabel)
         .allowsHitTesting(false)
-        .onChange(of: controller.currentMs) { _, _ in controller.observeSubtitleReplayPosition() }
     }
 }
 

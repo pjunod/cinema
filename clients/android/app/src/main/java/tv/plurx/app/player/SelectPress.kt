@@ -11,8 +11,8 @@ internal enum class SelectPhase { Down, Repeat, Up, Canceled }
  * the threshold is where a hold is noticed.
  *
  * Who answers the press is settled at its DOWN. Where the reducer does (hidden,
- * timeline, scrub), nothing happens until the press is known to be a tap or a
- * hold, so a hold never also taps. Where the focused control does, the events
+ * timeline, scrub), nothing happens until the release or a hold the player
+ * takes, so a replay never also taps. Where the focused control does, the events
  * go to it as they come, and only a hold the player took keeps the rest of the
  * press, its UP included, away from it.
  */
@@ -68,12 +68,10 @@ internal class SelectPress(private val holdMs: Long = HOLD_MS) {
 
         if (held && !current.spent && !current.holdSettled) {
             current.holdSettled = true
+            // Only a replay the player took uses the press up. Anywhere else, a
+            // scrub for one, a slow press is still the tap it was meant as.
             if (current.hold == PlayerInputOutcome.Replay && hold == PlayerInputOutcome.Replay) {
-                // A replay the player did not take leaves the press a tap.
                 current.spent = deliver(PlayerContractInput.SelectHold)
-            } else if (current.reducer) {
-                // `select_hold` is not `select`, and here it does nothing.
-                current.spent = true
             }
         }
         if (current.spent) return true

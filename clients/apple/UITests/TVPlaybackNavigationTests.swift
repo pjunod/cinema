@@ -68,7 +68,7 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         waitUntil("Controls hide", app: app, timeout: 15) { !pause.exists }
 
         // Hidden: the hold replays, and its release does not reveal.
-        remote.press(.select, forDuration: 1)
+        remote.press(.select, forDuration: 1.5)
         XCTAssertTrue(pill.waitForExistence(timeout: 3), app.debugDescription)
         Thread.sleep(forTimeInterval: 1)
         XCTAssertFalse(pause.exists, "a hold must not also reveal")
@@ -81,7 +81,7 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
 
         // On a transport button: the hold replays and the button does nothing,
         // even when the release comes while the row is still fading.
-        for duration in [0.6, 1.2] {
+        for duration in [1.1, 1.5] {
             if !pause.exists { remote.press(.select) }
             assertFocus(pause, in: app, context: "Play Pause before the hold")
             XCTAssertEqual(pause.label, "Pause")
@@ -94,12 +94,23 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
             XCTAssertEqual(pause.label, "Pause", "a hold on Pause must not pause")
         }
 
+        // A slow press is not a hold: the replay under way ends first, so
+        // that a pill could only be a new one.
+        waitUntil("The held replay ends", app: app, timeout: 60) { !pill.exists }
+        if !pause.exists { remote.press(.select) }
+        assertFocus(pause, in: app, context: "Play Pause before the slow press")
+        for expected in ["Play", "Pause"] {
+            remote.press(.select, forDuration: 0.6)
+            waitUntil("A slow press reads \(expected)", app: app, timeout: 3) { pause.exists && pause.label == expected }
+            XCTAssertFalse(pill.exists, "a slow press must not replay")
+        }
+
         // The timeline owns Select the same way.
         remote.press(.up)
         let timeline = app.descendants(matching: .any)
             .matching(NSPredicate(format: "label == %@ AND hasFocus == true", "Playback position")).firstMatch
         assertFocus(timeline, in: app, context: "Timeline before the hold")
-        remote.press(.select, forDuration: 1)
+        remote.press(.select, forDuration: 1.5)
         waitUntil("The hold on the timeline hides the row", app: app, timeout: 3) { !pause.exists }
         remote.press(.select)
         XCTAssertTrue(pause.waitForExistence(timeout: 3), app.debugDescription)

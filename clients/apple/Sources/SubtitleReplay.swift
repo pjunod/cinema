@@ -27,7 +27,7 @@ enum SubtitleReplayRules {
     static let replayMs = 30_000
     static let maxSnapBackMs = 10_000
     static let minPositionMs = 1_000
-    static let holdMs = 500
+    static let holdMs = 1_000
     static let chipMs = 5_000
 
     static let buttonLabel = "What was that?"
@@ -56,7 +56,8 @@ enum SubtitleReplayRules {
         guard let header = lines.first, isBlock(header, named: "WEBVTT") else { return [] }
 
         // The first block is the header; each later one is a cue or a comment.
-        let blocks = lines.split(whereSeparator: { $0.allSatisfy(\.isWhitespace) }).dropFirst()
+        // Only an empty line ends a block: a line of spaces is cue text.
+        let blocks = lines.split(whereSeparator: \.isEmpty).dropFirst()
         var cues: [SubtitleReplayCue] = []
         for block in blocks {
             guard let first = block.first,
@@ -67,7 +68,10 @@ enum SubtitleReplayRules {
             else { continue }
             cues.append(cue)
         }
-        return cues.sorted { ($0.startMs, $0.endMs) < ($1.startMs, $1.endMs) }
+        // Equal starts keep the file's order, which `sorted` does not promise.
+        return cues.enumerated()
+            .sorted { ($0.element.startMs, $0.offset) < ($1.element.startMs, $1.offset) }
+            .map(\.element)
     }
 
     /// The track to show for a temporary replay, or nil if none can be used.
@@ -109,11 +113,13 @@ enum SubtitleReplayRules {
     }
 
     private static func cue(fromTimingLine line: String) -> SubtitleReplayCue? {
-        let sides = line.components(separatedBy: "-->")
-        guard sides.count == 2,
-              let start = milliseconds(sides[0].trimmingCharacters(in: .whitespaces)),
+        let isSpace = { (character: Character) in character == " " || character == "\t" }
+        guard let arrow = line.range(of: "-->") else { return nil }
+        let before = line[..<arrow.lowerBound], after = line[arrow.upperBound...]
+        guard before.last.map(isSpace) == true, after.first.map(isSpace) == true,
+              let start = milliseconds(before.trimmingCharacters(in: .init(charactersIn: " \t"))),
               // Anything after the end time is cue settings.
-              let endToken = sides[1].split(whereSeparator: \.isWhitespace).first,
+              let endToken = after.split(whereSeparator: isSpace).first,
               let end = milliseconds(String(endToken)),
               end > start
         else { return nil }

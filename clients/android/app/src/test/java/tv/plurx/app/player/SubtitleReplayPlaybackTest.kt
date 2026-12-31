@@ -47,6 +47,7 @@ class SubtitleReplayPlaybackTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val creates = ArrayDeque<Continuation<HlsStart>>()
     private val listeners = mutableListOf<Player.Listener>()
+    private var ended = false
     private val seeks = mutableListOf<Long>()
     private val replans = mutableListOf<Long>()
     private lateinit var real: ExoPlayer
@@ -76,7 +77,7 @@ class SubtitleReplayPlaybackTest {
     ) { _, method, args ->
         when (method.name) {
             "prepare" -> null
-            "getPlaybackState" -> if (real.currentMediaItem == null) Player.STATE_IDLE else Player.STATE_READY
+            "getPlaybackState" -> if (ended) Player.STATE_ENDED else if (real.currentMediaItem == null) Player.STATE_IDLE else Player.STATE_READY
             "isPlaying" -> real.currentMediaItem != null && real.playWhenReady
             else -> {
                 if (method.name == "addListener") listeners += args[0] as Player.Listener
@@ -91,7 +92,7 @@ class SubtitleReplayPlaybackTest {
     } as ExoPlayer
 
     /** Plays an encoded title from ten minutes in, as one whole-title session. */
-    private fun play(vararg tracks: SubTrack) {
+    private fun play(vararg tracks: SubTrack, range: String = "sdr") {
         OfflineDownloads.initialize(context)
         OfflineBooks.initialize(context)
         real = ExoPlayer.Builder(context).setLooper(Looper.getMainLooper()).build()
@@ -114,7 +115,7 @@ class SubtitleReplayPlaybackTest {
                 override val sourceHeight = 1080
                 override val aac = true
                 override val preserveDolbyVision = false
-                override val deliveredDynamicRange = "sdr"
+                override val deliveredDynamicRange = range
                 override val deliveredDolbyVisionProfile: Int? = null
             },
             caps = emptyMap(),
@@ -160,9 +161,9 @@ class SubtitleReplayPlaybackTest {
     }
 
     /** The player's own order: the seek, then the track. */
-    private fun startReplay() {
+    private fun startReplay(before: SubtitleChoice = controller.subtitleChoice) {
         val begun = replay.begin(
-            600_000, controller.captionsOn, controller.subtitleReplayCandidate(), null, controller.subtitleChoice,
+            600_000, controller.captionsOn, controller.subtitleReplayCandidate(), null, before,
         )
         assertEquals(570_000L, begun.seekToMs)
         controller.seekTo(570_000)
@@ -221,5 +222,34 @@ class SubtitleReplayPlaybackTest {
         reachTheOrigin()
         assertEquals(3L, controller.selectedSubtitle)
         assertEquals("a rendition session carries no overlay", 1, creates.size)
+    }
+
+    @Test fun `a forced track that can no longer be shown gives way to Off`() {
+        val burnt = SubTrack(index = 4, codec = "dvd_subtitle", language = "eng", forced = true, text = false, native = false)
+        for ((index, why) in listOf(4L to "refused over HDR", 9L to "gone from the plan")) {
+            play(fullText, burnt, range = "hdr10")
+            assertTrue(subtitleBurnWouldDiscardHdr(burnt, "hdr10"))
+            startReplay(before = SubtitleChoice(index))
+            answerCreate()
+            assertEquals(2L, controller.selectedSubtitle)
+            reachTheOrigin()
+            assertNull(why, controller.selectedSubtitle)
+            assertTrue(why, creates.isEmpty())
+            if (index == 4L) { controller.release(); listeners.clear(); settle() }
+        }
+    }
+
+    @Test fun `a replay that runs to the end of the title opens nothing there`() {
+        play(forcedPgs, fullText)
+        startReplay()
+        answerCreate()
+        ended = true
+        reachTheOrigin()
+        assertEquals(3L, controller.selectedSubtitle)
+        assertTrue("a stream was opened at the end of the title", creates.isEmpty())
+        // Seeking back opens it, once.
+        controller.seekTo(500_000)
+        settle()
+        assertEquals(1, creates.size)
     }
 }

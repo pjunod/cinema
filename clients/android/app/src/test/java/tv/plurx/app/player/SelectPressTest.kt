@@ -58,10 +58,26 @@ class SelectPressTest {
         }
     }
 
-    @Test fun `a hold over a scrub does nothing`() {
+    @Test fun `a slow press over a scrub commits once, on the release`() {
         state = PlayerInputState.Scrub
-        assertTrue(holdFor(1_500).all { it })
-        assertEquals(emptyList<PlayerInputOutcome>(), delivered)
+        event(SelectPhase.Down, 0)
+        for (at in 500L..1_450L step 50) assertTrue(event(SelectPhase.Repeat, at))
+        assertEquals("committed before the release", emptyList<PlayerInputOutcome>(), delivered)
+        assertTrue(event(SelectPhase.Up, 1_500))
+        assertEquals(listOf(PlayerInputOutcome.Commit), delivered)
+        assertFalse(event(SelectPhase.Up, 1_550))
+        assertEquals(1, delivered.size)
+    }
+
+    @Test fun `on a touch surface a slow press over a scrub commits as well`() {
+        surface = PlayerInputSurface.Touch
+        state = PlayerInputState.Scrub
+        val quick = holdFor(100)
+        val tapped = delivered.toList()
+        delivered.clear()
+        assertEquals(quick.last(), holdFor(1_500).last())
+        assertEquals(tapped.last(), delivered.last())
+        assertEquals(1, delivered.count { it == PlayerInputOutcome.Commit })
     }
 
     @Test fun `a control's own press goes to it and a hold keeps the rest from it`() {
@@ -70,36 +86,47 @@ class SelectPressTest {
         assertEquals(listOf(PlayerInputOutcome.Activate), delivered)
         delivered.clear()
         assertFalse(event(SelectPhase.Down, 0))
-        assertTrue(event(SelectPhase.Repeat, 500))
+        assertFalse(event(SelectPhase.Repeat, HOLD_MS - 1))
+        assertTrue(event(SelectPhase.Repeat, HOLD_MS))
         // The replay hides the controls.
         state = PlayerInputState.Hidden
-        assertTrue(event(SelectPhase.Repeat, 550))
-        assertTrue(event(SelectPhase.Up, 600))
-        assertEquals(listOf(PlayerInputOutcome.Activate, PlayerInputOutcome.Replay), delivered)
+        assertTrue(event(SelectPhase.Repeat, HOLD_MS + 50))
+        assertTrue(event(SelectPhase.Up, HOLD_MS + 100))
+        assertEquals(listOf(PlayerInputOutcome.Activate, PlayerInputOutcome.Activate, PlayerInputOutcome.Replay), delivered)
+    }
+
+    @Test fun `a 600 ms press is an ordinary press`() {
+        state = PlayerInputState.Transport
+        assertFalse("kept from the focused control", holdFor(600).any { it })
+        assertEquals(setOf(PlayerInputOutcome.Activate), delivered.toSet())
+        delivered.clear()
+        state = PlayerInputState.Hidden
+        assertTrue(holdFor(600).all { it })
+        assertEquals(listOf(PlayerInputOutcome.Reveal), delivered)
     }
 
     @Test fun `in a menu, the information and a failure a hold is an ordinary press`() {
         for (where in listOf(PlayerInputState.Menu, PlayerInputState.Info, PlayerInputState.Failed)) {
             state = where
             delivered.clear()
-            assertFalse("$where", holdFor(1_000).any { it })
+            assertFalse("$where", holdFor(1_500).any { it })
             assertEquals(setOf(PlayerInputOutcome.Activate), delivered.toSet())
         }
     }
 
     @Test fun `a replay the player does not take leaves the press a tap`() {
         takesReplay = false
-        assertTrue(holdFor(1_000).all { it })
+        assertTrue(holdFor(1_500).all { it })
         assertEquals(listOf(PlayerInputOutcome.Replay, PlayerInputOutcome.Reveal), delivered)
         delivered.clear()
         state = PlayerInputState.Transport
-        assertFalse("the button was kept from its own release", holdFor(1_000).any { it })
+        assertFalse("the button was kept from its own release", holdFor(1_500).any { it })
         assertEquals(1, delivered.count { it == PlayerInputOutcome.Replay })
     }
 
     @Test fun `a long press without repeats is still a hold`() {
         event(SelectPhase.Down, 0)
-        assertTrue(event(SelectPhase.Up, 700))
+        assertTrue(event(SelectPhase.Up, 1_200))
         assertEquals(listOf(PlayerInputOutcome.Replay), delivered)
     }
 
@@ -107,8 +134,8 @@ class SelectPressTest {
         state = PlayerInputState.Menu
         event(SelectPhase.Down, 0)
         state = PlayerInputState.Hidden
-        event(SelectPhase.Repeat, 500)
-        event(SelectPhase.Up, 600)
+        event(SelectPhase.Repeat, 1_200)
+        event(SelectPhase.Up, 1_300)
         assertEquals(listOf(PlayerInputOutcome.Activate), delivered)
     }
 
@@ -155,7 +182,7 @@ class SelectPressTest {
         surface = PlayerInputSurface.Touch
         for (where in listOf(PlayerInputState.Hidden, PlayerInputState.Transport, PlayerInputState.Timeline)) {
             state = where
-            assertFalse("$where", holdFor(1_000).any { it })
+            assertFalse("$where", holdFor(1_500).any { it })
         }
         assertFalse(PlayerInputOutcome.Replay in delivered)
     }

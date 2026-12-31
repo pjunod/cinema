@@ -230,6 +230,12 @@ final class PlayerController: ObservableObject {
         deviceCaptions.$notice.removeDuplicates().compactMap { $0 }.sink { [weak self] notice in
             self?.showPlaybackNotice(notice)
         }.store(in: &deviceCaptionObservations)
+        // Every write of the position, once the change that made it is complete:
+        // a seek writes it halfway through, and ending a replay is itself a
+        // subtitle selection.
+        subtitleReplayPosition = $currentMs.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.observeSubtitleReplayPosition()
+        }
         progressiveCaptionObservation = progressiveCaptions.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }
@@ -637,6 +643,7 @@ final class PlayerController: ObservableObject {
     /// track gets per title; see `requestSubtitleReplayCues`.
     private var subtitleReplayCues: [Int: [SubtitleReplayCue]] = [:]
     private var subtitleReplayCueTasks: [Int: Task<Void, Never>] = [:]
+    private var subtitleReplayPosition: AnyCancellable?
     @Published private(set) var selectedAudio: Int?
     private var pendingSplitAudio: Int?
     @Published private var confirmedSplitAudio: (item: ObjectIdentifier, index: Int)?
@@ -3350,14 +3357,30 @@ final class PlayerController: ObservableObject {
         return true
     }
 
-    /// Called whenever the position the timeline shows has moved. The position
-    /// alone ends a replay.
-    func observeSubtitleReplayPosition() {
-        guard started, subtitleReplay.isActive else { return }
+    /// The position moved. While the title plays, that alone ends a replay.
+    private func observeSubtitleReplayPosition() {
+        guard started, !finished, subtitleReplay.isActive else { return }
         var session = subtitleReplay
         let result = session.position(positionForPlaybackIntent())
         if session != subtitleReplay { subtitleReplay = session }
         if result.disableSubtitles { restoreSubtitlesReplacedByReplay() }
+    }
+
+    /// The title ended, perhaps short of where the viewer had been.
+    private func finishSubtitleReplay() {
+        guard let replay = subtitleReplay.state else { return }
+        subtitleReplay.reset()
+        guard replay.subtitles == .temporary else { return }
+        let route = Self.subtitleSelectionRoute(
+            for: subtitleReplayReplaced, tracks: subtitles, activeBurn: activeBurnedSubtitle,
+            isDirectPlayback: isDirectPlayback, activeOverlay: pgsOverlayTrackIndex
+        )
+        guard route == .reopen else { return restoreSubtitlesReplacedByReplay() }
+        // A new stream would start an ended title again. The choice is put
+        // back, and a seek into the title opens the stream it needs.
+        selectedSubtitle = subtitleReplayReplaced
+        subtitleReplayReplaced = nil
+        recipeRevision.change()
     }
 
     private func restoreSubtitlesReplacedByReplay() {
@@ -8503,6 +8526,7 @@ final class PlayerController: ObservableObject {
         currentMs = max(0, durationMs)
         report(currentMs)
         updateNowPlaying()
+        finishSubtitleReplay()
         finished = true
     }
 

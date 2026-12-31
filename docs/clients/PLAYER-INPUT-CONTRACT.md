@@ -336,7 +336,7 @@ _Generated from [`tests/playback/player-input-contract.json`](../../tests/playba
 | `hidden_only_while_playing` | true |
 | `preview_auto_commit_ms` | none |
 | `desktop_hotkey_coalesce_ms` | 350 |
-| `select_hold_ms` | 500 |
+| `select_hold_ms` | 1000 |
 | `steps.skip_seconds` | 10 |
 | `steps.replay_seconds` | 30 |
 | `steps.preview_acceleration` | 10 s from repeat 0 · 30 s from repeat 5 · 60 s from repeat 10 |
@@ -345,7 +345,7 @@ _Generated from [`tests/playback/player-input-contract.json`](../../tests/playba
 - hide_after_ms: chrome hides this long after the last input while playing. Never while paused, failed, scrubbing, or with a menu or the info panel open.
 - preview_auto_commit_ms is null: a pending preview commits only on `select` (ten-foot) or pointer release (touch); it never commits on a timer.
 - desktop_hotkey_coalesce_ms: arrow hotkeys on the desktop body accumulate against one frozen base, but the physical key owns the gesture. The timer may commit only after keyup; blur commits the visible target and attachment replacement cancels it.
-- select_hold_ms: Select/OK held this long is `select_hold`, not `select`. Where the reducer owns the press (hidden, timeline, scrub) the tap is delivered on release so a hold never also taps; where the platform's focused control owns it (transport, menu, info, failed) the press goes to that control as before and, in transport, a hold that fires `replay` swallows the release.
+- select_hold_ms: Select/OK held this long is `select_hold`, not `select`. Where the reducer owns the press (hidden, timeline, scrub) the tap is delivered on release, so a replay never also taps, and a long press that is not a replay (in a scrub, or one the player refuses) is still that tap; where the platform's focused control owns it (transport, menu, info, failed) the press goes to that control as before and, in transport, a hold that fires `replay` swallows the release.
 
 <!-- contract:timings:end -->
 
@@ -363,7 +363,7 @@ the app becomes inactive. Native move repeats cannot double-count timer ticks.
 
 On ten-foot, Select/OK held for `timings.select_hold_ms` is `select_hold`, not
 `select`. Where the reducer owns the press (`hidden`, `timeline`, `scrub`) the
-tap is delivered on release, so a hold never also taps. Where the platform's
+tap is delivered on release, so a replay never also taps, and a long press that is not a replay (in a scrub, or one the player refuses) is still that tap. Where the platform's
 focused control owns it (`transport`, `menu`, `info`, `failed`) the press goes
 to that control as before; in `transport`, a hold that fires `replay` swallows
 the release.
@@ -528,7 +528,7 @@ Per-surface adapters map inputs as follows; anything not listed is
 |---|---|---|---|---|
 | `left`/`right`/`up`/`down` | `onMoveCommand` directions | `KEYCODE_DPAD_*` | — | Arrow keys |
 | `select` | Select (`onTapGesture` on the focused view) | `DPAD_CENTER`/`ENTER` | tap on a control | Enter; Space when the timeline is focused |
-| `select_hold` | Select held 500 ms | `DPAD_CENTER`/`ENTER` held 500 ms | — | — |
+| `select_hold` | Select held 1 s | `DPAD_CENTER`/`ENTER` held 1 s | — | — |
 | `back` | Menu (`onExitCommand`) | `BACK` | system back (Android); iOS has no producer | Escape; `GoBack`/`BrowserBack`; `keyCode` 10009 (Tizen) or 461 (webOS) |
 | `close` (`close_control`, not a table input) | — | — | ✕ (iOS) / back arrow (Android phone) | `✕ Close` |
 | `play_pause` | Play/Pause (`onPlayPauseCommand`, **on every state's root**, not only the hidden surface) | `MEDIA_PLAY_PAUSE` | lock-screen / headset commands | Space or K when the timeline is not focused; MediaSession `play` and `pause` as two handlers, each routed through this table and idempotent on the viewer's intent |

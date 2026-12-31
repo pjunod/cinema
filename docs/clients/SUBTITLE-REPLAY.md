@@ -15,7 +15,7 @@ On Apple TV and on Android TV / Google TV, in the library player:
 
 | Way in | Detail |
 |---|---|
-| Hold Select / OK for 500 ms | Works with the chrome hidden, on a transport button and on the timeline. It is the `select_hold` input, and its outcome is `replay`. |
+| Hold Select / OK for 1 s | Works with the chrome hidden, on a transport button and on the timeline. It is the `select_hold` input, and its outcome is `replay`. |
 | The **What was that?** button | First control in the transport row, left of the skip buttons. Ten-foot only. |
 | The hint chip | After a manual skip back, "Missed it? Hold Select to replay with subtitles" (OK on Android) shows above the timeline for 5 s or until the chrome hides. It is a hint, not a control: it takes no focus, so it can never be where a direction lands. It is not shown while a skip-intro or credits marker is offered. |
 
@@ -82,16 +82,17 @@ title, is. A play that never uses the feature adds no request.
 - **Routing.** `select_hold` is a contract input and `replay` a contract
   outcome; each client's reducer reproduces the rows and each adapter is the
   only place that measures the hold. Where the reducer owns Select (hidden,
-  timeline, scrub) the tap is delivered on release, so a hold never also taps.
+  timeline, scrub) the tap is delivered on release, so a replay never also taps, and a long press that is not a replay (in a scrub, or one the player refuses) is still that tap.
   On a focused transport button the press goes to the button as before and a
   hold that fires `replay` swallows the release. Android has no timer: a held
-  key repeats, and the first event at or past 500 ms is the hold
+  key repeats, and the first event at or past 1 s is the hold
   (`SelectPress.kt`). Apple times the press with a recognizer on the player's
   window, and every control of the chrome asks `PlayerSelectHold` before it
   acts on a release (`PlayerRemoteAdapter.swift`).
 - **Refused.** A replay does not start in the first second of a title, while
-  playback is blocked or finished, or (Android) while the Up next card is
-  showing. A held Select is then the tap it otherwise is.
+  playback is blocked, or while the Up next card is showing; on Apple also not
+  once the title has finished. A held Select is then the tap it otherwise is,
+  and so is a long press during a scrub, which commits on release.
 - **Logic.** One value type per client (`SubtitleReplay.swift`,
   `SubtitleReplay.kt`): the snap, the track pick, the WebVTT timing reader and
   the session (`begin`, `position`, viewer-changed-subtitles, reset). Both are
@@ -110,4 +111,5 @@ title, is. A play that never uses the feature adds no request.
   bare phrase to a third-party app, and both remotes send their microphone
   button to the system. It would need the app itself to listen on a
   microphone, which the clients today promise not to do
-  ([DEVICE-CAPTIONS.md](../features/DEVICE-CAPTIONS.md)). Owner decision pending.
+  ([DEVICE-CAPTIONS.md](../features/DEVICE-CAPTIONS.md)). Decided 2026-12-31: no
+  listening. The button and the hold are the only ways in.

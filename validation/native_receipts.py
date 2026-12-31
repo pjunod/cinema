@@ -199,6 +199,8 @@ def ci_producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
+# Subtitle replay: the shape now includes the replay case file bundled into
+# both unit-test targets (see BUILD_SPECS above); nothing else moved.
 APPLE_PROJECT_SHAPE = "f8b50f342477c103203285683dc347bb3d739ae29d1f8e9e9d8f93d3d7db9d20"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
@@ -743,6 +745,8 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # Reviewed required-journey addition: the five TVFocusNavigationTests journeys;
 # selection, parsing and simulator are unchanged.
 # Reviewed required-journey addition: four Encore Home and Libraries journeys;
+# selection, parsing and simulator are unchanged.
+# Reviewed required-journey addition: the Encore player's About journey;
 # selection, parsing and simulator are unchanged.
 # Reviewed required-journey addition: the held-Select subtitle replay journey;
 # selection, parsing and simulator are unchanged.

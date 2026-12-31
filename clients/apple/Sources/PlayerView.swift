@@ -1205,7 +1205,10 @@ struct PlayerView: View {
             timelineHold: timelineHold,
             selectHold: selectHold,
             // The Up next card's own buttons have the remote.
-            selectHoldAllowed: { upNext == nil && !findingNext && !lifecycle.isTearingDown }
+            selectHoldAllowed: { upNext == nil && !findingNext && !lifecycle.isTearingDown },
+            // Chrome that hid in mid-press would take the pressed button, and
+            // the hold with it.
+            selectHoldBegan: { if controlsVisible { restartAutoHideTimer() } }
         )
         #endif
         .task {
@@ -1573,7 +1576,7 @@ struct PlayerView: View {
             toggleStats: toggleStats,
             pendingMs: pendingMs,
             skip: skipManually,
-            startReplay: startSubtitleReplay,
+            startReplay: { _ = startSubtitleReplay() },
             skippedBackAt: $skippedBackAt,
             controlsVisible: $controlsVisible,
             tvMoreOpen: $tvMoreOpen,
@@ -1889,9 +1892,12 @@ struct PlayerView: View {
         revealControls()
     }
 
-    /// "What was that?": the transport button and a held Select.
-    private func startSubtitleReplay() {
-        if controller.startSubtitleReplay() { hideControls() }
+    /// "What was that?": the transport button and a held Select. False when
+    /// there was nothing to replay.
+    private func startSubtitleReplay() -> Bool {
+        guard controller.startSubtitleReplay() else { return false }
+        hideControls()
+        return true
     }
     #endif
 
@@ -2203,8 +2209,7 @@ struct PlayerView: View {
             return true
         case .replay:
             #if os(tvOS)
-            startSubtitleReplay()
-            return true
+            return startSubtitleReplay()
             #else
             return false
             #endif

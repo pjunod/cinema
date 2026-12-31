@@ -15,12 +15,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import java.io.IOException
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.plus
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Request
+import okhttp3.Response
 import tv.plurx.app.data.Net
 import tv.plurx.app.data.PlaybackFileContext
 import tv.plurx.app.data.Session
@@ -130,13 +137,20 @@ internal fun pickReturningReplayTrack(
  * asked for once; without an answer a replay is simply not snapped.
  */
 internal class SubtitleReplayCues(
-    private val scope: CoroutineScope,
-    private val load: suspend (String) -> List<SubtitleReplayCue>? = ::loadSubtitleReplayCues,
+    scope: CoroutineScope,
+    private val load: suspend (String) -> List<SubtitleReplayCue>? = { path ->
+        Net.client.newCall(Request.Builder().url(Session.url(path)).build()).subtitleReplayCues()
+    },
 ) {
+    private val job = SupervisorJob(scope.coroutineContext[Job])
+    private val scope = scope + job
     private val asked = mutableSetOf<String>()
     private val times = mutableMapOf<String, List<SubtitleReplayCue>>()
 
     fun timesFor(path: String?): List<SubtitleReplayCue>? = times[path]
+
+    /** The title is gone, and a request still out goes with it. */
+    fun cancel() = job.cancel()
 
     fun request(path: String?) {
         if (path == null || !asked.add(path)) return
@@ -152,10 +166,16 @@ internal class SubtitleReplayCues(
     }
 }
 
-private suspend fun loadSubtitleReplayCues(path: String): List<SubtitleReplayCue>? = runInterruptible(Dispatchers.IO) {
-    Net.client.newCall(Request.Builder().url(Session.url(path)).build()).execute().use { response ->
-        if (response.isSuccessful) response.body?.string()?.let(::webVttCueTimes) else null
-    }
+/** Cancelling ends the request itself, and with it the server's work on the track. */
+internal suspend fun Call.subtitleReplayCues(): List<SubtitleReplayCue>? = suspendCancellableCoroutine { waiting ->
+    waiting.invokeOnCancellation { cancel() }
+    enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) = waiting.resumeWithException(e)
+
+        override fun onResponse(call: Call, response: Response) = waiting.resumeWith(runCatching {
+            response.use { if (it.isSuccessful) it.body?.string()?.let(::webVttCueTimes) else null }
+        })
+    })
 }
 
 /** A subtitle track of this file as WebVTT. A downloaded one is named by its own id, which outlives its index. */

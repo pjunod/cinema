@@ -97,11 +97,11 @@ class SubtitleReplayControlsTest {
 
     private fun holding(encore: Boolean) {
         player(encore)
-        hold(1_200)
+        hold(1_500)
         assertEquals("a hold also clicked the button under it", listOf("replay"), done)
         assertFalse(controls)
         // Hidden: a hold again, then a tap.
-        hold(1_200)
+        hold(1_500)
         assertEquals(listOf("replay", "replay"), done)
         hold(100)
         assertEquals(listOf("replay", "replay", "reveal"), done)
@@ -114,9 +114,16 @@ class SubtitleReplayControlsTest {
     @Test fun `a held OK replays once and clicks nothing on Encore`() = holding(encore = true)
     @Test fun `a held OK replays once and clicks nothing on the other layouts`() = holding(encore = false)
 
+    @Test fun `a 600 ms press clicks the button and replays nothing`() {
+        player(encore = true)
+        hold(600)
+        assertEquals(listOf("pause"), done)
+        assertTrue(controls)
+    }
+
     @Test fun `a player without a replay lets a long press click`() {
         player(encore = true, takesReplay = false)
-        hold(1_200)
+        hold(1_500)
         assertEquals(listOf("replay", "pause"), done)
     }
 

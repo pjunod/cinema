@@ -12,7 +12,7 @@ import java.util.Locale
 internal const val REPLAY_MS = 30_000L
 internal const val MAX_SNAP_BACK_MS = 10_000L
 internal const val MIN_POSITION_MS = 1_000L
-internal const val HOLD_MS = 500L
+internal const val HOLD_MS = 1_000L
 internal const val CHIP_MS = 5_000L
 
 internal const val SUBTITLE_REPLAY_BUTTON_LABEL = "What was that?"
