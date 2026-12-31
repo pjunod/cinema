@@ -1345,12 +1345,48 @@ impl ReceiverStartActor {
         {
             return Err(ReceiverStartError::Unavailable);
         }
-        let (authority, attachment, _) = self.current_delivery_attachment(state).await?;
+        let failed = |step: &'static str| {
+            move |error: &ReceiverStartError| {
+                tracing::warn!(target: "plurx::sharing", step, ?error, "shared progress beat not saved");
+            }
+        };
+        let (_, attachment, _) = self
+            .current_delivery_attachment(state)
+            .await
+            .inspect_err(failed("attachment"))?;
+        if attachment.owner.session_id.to_string() != beat.session_id {
+            return Err(ReceiverStartError::Unavailable).inspect_err(failed("session"));
+        }
+        self.current_source_status(state)
+            .await
+            .inspect_err(failed("source_status"))?;
+        self.save_progress_under_current_lease(state, user_id, beat)
+            .await
+            .inspect_err(failed("save"))
+    }
+    /// The write names the exact lease it was proved under, and the owner
+    /// renews that lease every ten seconds. The Source exchange before this
+    /// takes long enough for a renewal to commit, so the lease is read here,
+    /// after it, and held still until the write is answered.
+    async fn save_progress_under_current_lease(
+        &self,
+        state: &AppState,
+        user_id: i64,
+        beat: &ReceiverProgressBeat,
+    ) -> Result<
+        (
+            plurx_core::sharing_receiver_progress::ReceiverProgressOutcome,
+            Option<i64>,
+        ),
+        ReceiverStartError,
+    > {
+        use plurx_core::sharing_receiver_progress::{ReceiverProgress, ReceiverProgressOutcome};
+        let _lease_observation = self.0.lease_observation.lock().await;
+        let (authority, attachment, _) = self.current_delivery_attachment_locked(state).await?;
         if attachment.owner.session_id.to_string() != beat.session_id {
             return Err(ReceiverStartError::Unavailable);
         }
-        self.current_source_status(state).await?;
-        let progress = plurx_core::sharing_receiver_progress::ReceiverProgress {
+        let progress = ReceiverProgress {
             attachment,
             sequence: beat.sequence,
             position_ms: beat.position_ms,
@@ -1362,8 +1398,7 @@ impl ReceiverStartActor {
             .save_receiver_progress(&authority, &progress)
             .await
             .map_err(|_| ReceiverStartError::Unresolved)?;
-        self.current_delivery_attachment(state).await?;
-        use plurx_core::sharing_receiver_progress::ReceiverProgressOutcome;
+        self.current_delivery_attachment_locked(state).await?;
         let current = if matches!(
             outcome,
             ReceiverProgressOutcome::Stale | ReceiverProgressOutcome::Conflict
@@ -1371,10 +1406,15 @@ impl ReceiverStartActor {
             let reference = &self.0.intent.recipe.reference;
             let watch = state
                 .store
-                .remote_watch(import, reference.library_id.clone(), item.clone(), user_id)
+                .remote_watch(
+                    reference.import_id,
+                    reference.library_id.clone(),
+                    reference.item_id.clone(),
+                    user_id,
+                )
                 .await
                 .map_err(|_| ReceiverStartError::Unresolved)?;
-            self.current_delivery_attachment(state).await?;
+            self.current_delivery_attachment_locked(state).await?;
             watch.map(|watch| watch.sequence)
         } else {
             None
@@ -4107,6 +4147,22 @@ pub(super) async fn test_actual_lease_commit_read_overlap(state: &AppState, sess
         owner_blocked.is_err(),
         "actual owner proof must wait for complete SQL/memory writeback"
     );
+    // The save step of a progress beat, meeting that same renewal.
+    let beat = ReceiverProgressBeat {
+        session_id: session.to_string(),
+        sequence: 1,
+        position_ms: 4_000,
+        duration_ms: Some(60_000),
+        watched: false,
+    };
+    let mut save =
+        Box::pin(actor.save_progress_under_current_lease(state, actor.0.intent.user_id, &beat));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut save)
+            .await
+            .is_err(),
+        "a beat must not be written under the lease a renewal just replaced"
+    );
     attachment.owner.lease_expires_at_ms = new_lease;
     {
         let mut owned = actor.0.state.lock().expect("actual retained owner");
@@ -4129,6 +4185,16 @@ pub(super) async fn test_actual_lease_commit_read_overlap(state: &AppState, sess
         .expect("finite actual owner proof after writeback")
         .expect("exact retained owner proof");
     assert!(Arc::ptr_eq(&actual_owner.0, &actor.0));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(9), save)
+            .await
+            .expect("finite actual save after writeback"),
+        Ok((
+            plurx_core::sharing_receiver_progress::ReceiverProgressOutcome::Applied,
+            None
+        )),
+        "the beat is saved under the renewed lease"
+    );
 }
 
 #[cfg(test)]

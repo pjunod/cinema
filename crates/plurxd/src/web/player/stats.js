@@ -1648,7 +1648,16 @@ function closePlayer(options={}){
   // the restored authoritative source, rather than its disposed successor.
   video=document.getElementById("video")||video;
   resetMediaSource(video);
-  for(const id of closingSessions) releaseSession(id);
+  // A shared session takes positions only until it is released, so the one the
+  // last beat names is released after that beat is answered. A page that is
+  // going away cannot wait for the answer.
+  const beatSession=options.pageHide!==true&&progressPlayer?.fileContext?.source_ref?.kind==="shared"
+    ?progressPlayer.fileContext.session_id:null;
+  const closingToken=beatSession?TOKEN:null;
+  for(const id of closingSessions){
+    if(id===beatSession)Promise.resolve(finalProgress).catch(()=>{}).then(()=>releaseSession(id,closingToken));
+    else releaseSession(id);
+  }
   // The attempt is over, so every fault about it is about nothing. §3.6: the
   // model resets with the player.
   resetPlaybackSurface();

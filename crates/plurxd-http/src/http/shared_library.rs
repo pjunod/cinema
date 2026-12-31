@@ -2400,10 +2400,11 @@ async fn viewer_progress(
             json!({"code":"sharing_progress_conflict","current_sequence":current}),
         ),
         ReceiverProgressOutcome::Refused => {
+            tracing::warn!(target: "plurx::sharing", step = "save_refused", "shared progress beat not saved");
             return Err(fail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "sharing_progress_session_binding_unavailable",
-            ))
+            ));
         }
     };
     Ok(receiver_private_history(status, value))

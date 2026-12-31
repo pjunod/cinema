@@ -280,6 +280,7 @@ function fullOpenHarness() {
     shippedSource("installPlayerMediaSession"), shippedSource("clearPlayerMediaSession"),
     shippedSource("updatePlayerMediaSession"),
     shippedSource("retryPlayback"),
+    "const AUTH_GENERATION=0,sharedBeats=[],SHARED_DECISION={progress:(context,position)=>new Promise((resolve,reject)=>sharedBeats.push({session:context.session_id,position,resolve,reject}))};",
     shippedSource("closePlayer"),
     // The paused-repeat floor is shipped beside `reportProgress` and read by it.
     shippedConst("PAUSED_BEAT_FLOOR_MS"), shippedSource("reportProgress"),
@@ -294,7 +295,7 @@ function fullOpenHarness() {
       shippedSource('wirePlayerMedia').match(/v\.addEventListener\("waiting",\(\)=>\{[\s\S]*?\n  \}\);/)[0]+"v.addEventListener=add;return handler();}",
     "function incumbentError(owned=false){let handler;const v=owned?video:Object.create(video),add=v.addEventListener;v.addEventListener=(_,fn)=>{handler=fn;};"+
       shippedSource('wirePlayerMedia').match(/v\.addEventListener\("error",(?:async)?\(\)=>\{[\s\S]*?\n  \}\);/)[0]+"v.addEventListener=add;return handler();}",
-    "return {attach(p){PLAYER=p;},setOpen(value){modalOpen=value;},isOpen:()=>modalOpen,node,current:()=>PLAYER,failedPreparation:()=>play.failedPreparation,nextEpisodeTicks,decisions,sessions,released,media,loading,requestIds,surface:surfacePainted,stops:()=>surfaceStops.length,posted,video,play,setQuality:qualityMenuPick,seekTo,switchAudio,setSub,setSync,togglePlay,retryPlayback,closePlayer,incumbentError,incumbentWaiting,checkMarkers,skipCurrent,skipMarker,ttff,pbTick,reportProgress,end:()=>handleEnded(PLAYER.fileId,video),lateWait:(p,began)=>persistentWait(video,p,began,0,0),attachHls:()=>attachHls(video,'/A/index.m3u8',10),installPlayerMediaSession,updatePlayerMediaSession,mediaHandlers,mediaLog,mediaSession:navigator.mediaSession,setInputState(value){inputState=value;},spendHlsRetry:()=>scheduleHlsNetworkRetry(video,PLAYER,'network'),hlsInstances,settle:()=>settlePlaybackControlSeek(video,PLAYER,video.currentTime,100,{epoch:PLAYER.controlPresentationEpoch||0,attachment:PLAYER.mediaAttachment,intent:PLAYER.controlSeek?.sequence}),playing:()=>handlePlaybackPlaying(video,PLAYER),startTranscodeFallback,switchAutoRung,resetMediaSource,applyPlaybackTransportIntent,handlePlaybackTransportEvent,advance(ms){now+=ms;for(const [id,timer] of [...timers])if(timer.at<=now){timers.delete(id);timer.fn();}}};",
+    "return {sharedBeats,shareContext:id=>registerPlaybackFileContext({source_ref:{kind:'shared'},session_id:id,auth_generation:AUTH_GENERATION,auth_origin:typeof API==='string'?API:null}),attach(p){PLAYER=p;},setOpen(value){modalOpen=value;},isOpen:()=>modalOpen,node,current:()=>PLAYER,failedPreparation:()=>play.failedPreparation,nextEpisodeTicks,decisions,sessions,released,media,loading,requestIds,surface:surfacePainted,stops:()=>surfaceStops.length,posted,video,play,setQuality:qualityMenuPick,seekTo,switchAudio,setSub,setSync,togglePlay,retryPlayback,closePlayer,incumbentError,incumbentWaiting,checkMarkers,skipCurrent,skipMarker,ttff,pbTick,reportProgress,end:()=>handleEnded(PLAYER.fileId,video),lateWait:(p,began)=>persistentWait(video,p,began,0,0),attachHls:()=>attachHls(video,'/A/index.m3u8',10),installPlayerMediaSession,updatePlayerMediaSession,mediaHandlers,mediaLog,mediaSession:navigator.mediaSession,setInputState(value){inputState=value;},spendHlsRetry:()=>scheduleHlsNetworkRetry(video,PLAYER,'network'),hlsInstances,settle:()=>settlePlaybackControlSeek(video,PLAYER,video.currentTime,100,{epoch:PLAYER.controlPresentationEpoch||0,attachment:PLAYER.mediaAttachment,intent:PLAYER.controlSeek?.sequence}),playing:()=>handlePlaybackPlaying(video,PLAYER),startTranscodeFallback,switchAutoRung,resetMediaSource,applyPlaybackTransportIntent,handlePlaybackTransportEvent,advance(ms){now+=ms;for(const [id,timer] of [...timers])if(timer.at<=now){timers.delete(id);timer.fn();}}};",
   ].join("\n"))(policy);
 }
 
@@ -380,6 +381,26 @@ test("a refused cold start keeps its player identity and can close", async()=>{
   await h.closePlayer();
   assert.equal(h.isOpen(),false);
  }
+});
+
+test("closing a shared title releases it only once its last position is answered", async()=>{
+  const shared=h=>({fileId:"shared-file",sessionId:"shared-session",started:true,offset:0,
+    knownDur:600000,source:{},curSub:-1,bookOffset:0,method:"transcode",
+    fileContext:h.shareContext("shared-session")});
+  for(const answer of ["resolve","reject"]){
+    const h=fullOpenHarness();h.attach(shared(h));
+    const closing=h.closePlayer();
+    assert.equal(h.isOpen(),false,"the player closes at once");
+    assert.deepEqual(h.sharedBeats.map(({session,position})=>[session,position]),[["shared-session",10000]]);
+    for(let turn=0;turn<20;turn+=1)await Promise.resolve();
+    assert.deepEqual(h.released,[],"a release now would end the session under its own save");
+    h.sharedBeats[0][answer](true);await closing;
+    for(let turn=0;turn<20;turn+=1)await Promise.resolve();
+    assert.deepEqual(h.released,["shared-session"],"released exactly once, whatever the answer");
+  }
+  const leaving=fullOpenHarness();leaving.attach(shared(leaving));
+  leaving.closePlayer({routeLeave:true,pageHide:true});
+  assert.deepEqual(leaving.released,["shared-session"],"a page going away cannot wait");
 });
 
 test("only an open same-title replacement inherits playback control ordering", async()=>{
