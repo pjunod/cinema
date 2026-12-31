@@ -1033,6 +1033,7 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
     "DV_CONVERSION_LEDGER_BATCH_MAX",
     `const PAGE_RENDER_GENERATION=1, DV_FILE_PAGE_FILES=[], dvConversionOfferHtml=()=>"";
      ${shippedSource("paintDvFile")}
+     ${shippedSource("clearDvFileOffer")}
      ${hydrate}
      return hydrateDvFileActions;`,
   )(
@@ -1070,6 +1071,7 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
     "DV_CONVERSION_LEDGER_BATCH_MAX",
     `const PAGE_RENDER_GENERATION=1, DV_FILE_PAGE_FILES=[], dvConversionOfferHtml=()=>"";
      ${shippedSource("paintDvFile")}
+     ${shippedSource("clearDvFileOffer")}
      ${hydrate}
      return hydrateDvFileActions;`,
   )(
@@ -1102,6 +1104,8 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
     "files beyond the fixed page budget get an explicit state");
 
   for (const mount of cappedMounts.values()) mount.innerHTML = "Checking";
+  const staleOffer = { innerHTML: "Convert" };
+  cappedMounts.set("dv-offer-1", staleOffer);
   let failedCalls = 0;
   const rejectFinalBatch = new Function(
     "ME", "document", "exactWireId", "api", "dvConversionIsActive",
@@ -1109,6 +1113,7 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
     "DV_CONVERSION_LEDGER_BATCH_MAX",
     `const PAGE_RENDER_GENERATION=1, DV_FILE_PAGE_FILES=[], dvConversionOfferHtml=()=>"";
      ${shippedSource("paintDvFile")}
+     ${shippedSource("clearDvFileOffer")}
      ${hydrate}
      return hydrateDvFileActions;`,
   )(
@@ -1128,6 +1133,8 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
   );
   assert.equal(await rejectFinalBatch(cappedFiles), false);
   assert.equal(failedCalls, 4);
+  assert.equal(staleOffer.innerHTML, "",
+    "a file whose status could not be read is no longer offered a conversion");
   assert.match(cappedMounts.get("dv-file-1").innerHTML, /final bounded batch failed/,
     "one failed batch makes every selected result explicitly unavailable");
   assert.match(cappedMounts.get("dv-file-1024").innerHTML, /final bounded batch failed/);
@@ -1173,6 +1180,7 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
   const fileHarness = new Function(
     "api", "toast", "document", "exactWireId", "dvConversionStateHtml", "dvConversionOfferHtml", "armDvFilePoll",
     `let DV_FILE_PAGE_FILES=[{id:"42"}];
+     const closeManageMenu=(button)=>{ button.menuClosed=true; };
      ${shippedSource("dvConversionIsActive")}
      ${shippedSource("paintDvFile")}
      ${shippedSource("queueDvFile")}
@@ -1191,7 +1199,10 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
     (_file, snapshot) => `offer after ${snapshot.conversion.state}`,
     () => { filePollArms += 1; },
   );
-  await fileHarness.queue("42", { disabled: false });
+  const queueButton = { disabled: false };
+  await fileHarness.queue("42", queueButton);
+  assert.equal(queueButton.menuClosed, true,
+    "the Manage menu closes before its offer is repainted away, so focus is not left on a removed button");
   assert.equal(fileMount.innerHTML, "queued:true",
     "the file mutation response paints success without a follow-up read");
   assert.equal(fileOffer.innerHTML, "offer after queued",

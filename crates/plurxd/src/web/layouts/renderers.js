@@ -88,7 +88,7 @@ function recomposeItemPresentation(page){
   const panels=Array.from(main.querySelectorAll(".version"));
   const incoming=Array.from(template.content.querySelectorAll(".version"));
   if(panels.length===incoming.length)panels.forEach((node,index)=>incoming[index].replaceWith(node));
-  for(const node of Array.from(main.querySelectorAll('.preplay,[id^="subtitle-"],[id^="dv-file-"]'))){
+  for(const node of Array.from(main.querySelectorAll('.preplay,[id^="subtitle-"],[id^="dv-file-"],[id^="dv-offer-"]'))){
     const replacement=node.id?template.content.querySelector("#"+CSS.escape(node.id)):null;
     if(replacement&&replacement!==node)replacement.replaceWith(node);
   }

@@ -632,6 +632,12 @@ function paintDvFile(file,snapshot,active){
   const offer=document.getElementById(`dv-offer-${id}`);
   if(offer) offer.innerHTML=dvConversionOfferHtml(file,snapshot,DV_FILE_PAGE_FILES.length>1?file.filename||"":"");
 }
+// A file whose conversion state could not be read is not offered a
+// conversion: the menu must not promise what the card says is unknown.
+function clearDvFileOffer(file){
+  const offer=document.getElementById(`dv-offer-${exactWireId(file)}`);
+  if(offer) offer.innerHTML="";
+}
 async function hydrateDvFileActions(files,generation=PAGE_RENDER_GENERATION){
   if(!ME||!ME.is_admin) return false;
   const targets=(files||[]).filter(file=>document.getElementById(`dv-file-${exactWireId(file)}`));
@@ -646,6 +652,7 @@ async function hydrateDvFileActions(files,generation=PAGE_RENDER_GENERATION){
     if(!mount) continue;
     mount.innerHTML=`<div class="problem">Conversion status not loaded for this file: this item exposes ${uniqueIds.length} Dolby Vision file actions; this page checks at most ${cap}.</div>`;
     mount.dataset.dvActive="false";
+    clearDvFileOffer(file);
   }
   try{
     const batches=[];
@@ -693,6 +700,7 @@ async function hydrateDvFileActions(files,generation=PAGE_RENDER_GENERATION){
       const mount=document.getElementById(`dv-file-${exactWireId(file)}`);
       if(!mount) continue;
       mount.innerHTML=`<div class="problem">Conversion status unavailable: ${esc(e.message||"request failed")}</div>`;
+      clearDvFileOffer(file);
       anyActive=anyActive||mount.dataset.dvActive==="true";
     }
     return anyActive;
@@ -728,6 +736,10 @@ async function queueDvFile(id,btn){
     const active=dvConversionIsActive(result&&result.conversion);
     const queued=result&&result.queued===true;
     if(file&&result&&result.conversion){
+      // The repaint removes the menu's offer, and with it the button that has
+      // focus. Close the menu first so focus lands on Manage, not on nothing.
+      // (A Retry pressed in the card is not in the menu and is left alone.)
+      closeManageMenu(btn);
       paintDvFile(file,{
         conversion:result.conversion,eligible:queued||active,capabilities:{available:true},
       },active);

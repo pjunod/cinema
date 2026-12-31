@@ -3178,7 +3178,12 @@
    where the eye ends up after the picture. min-height is the viewport less
    the lead, so the backdrop owns the first screen and the version cards /
    episode list begin below the fold. */
-[data-layout=theater] .th-detail{min-height:calc(100vh - 40px); align-items:flex-end}
+[data-layout=theater] .th-detail{min-height:calc(100vh - 40px); align-items:flex-end;
+  /* The home hero clips; this one must not. Its backdrop and scrim are inset
+     layers that never leave the box, and the Manage menu hangs from the top of
+     the text column, so on a short page it has to be able to run past the
+     hero's floor over the file cards below. */
+  overflow:visible}
 /* An item with NO backdrop reserves no screen for one. min-height is an
    artwork budget and there is no artwork: a season with only a poster would
    otherwise open on two thirds of a screen of empty wash, which on a light

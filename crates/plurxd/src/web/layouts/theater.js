@@ -343,8 +343,9 @@ function theaterItemBody(p){
   const kick=[esc(itemKindLabel(it)), esc(yrs)].filter(Boolean).join(' · ');
 
   // The time line under Play states the runtime; the pill says it only on a
-  // page that has no such line.
-  const playInfo=itemPlayInfo(p);
+  // page that has no such line. This layout draws a play lockup for the
+  // "versions" shape alone, so that is the only shape whose line it can show.
+  const playInfo=p.shape==="versions"?itemPlayInfo(p):"";
   const chips=[];
   if(it.recorded_at) chips.push(`<span>${esc(fmtDate(it.recorded_at))}</span>`);
   if(p.runtime&&!playInfo) chips.push(`<span>${esc(fmtDur(p.runtime))}</span>`);

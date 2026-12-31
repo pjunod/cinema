@@ -124,7 +124,7 @@ function itemManageMenu(p){
 // had it. Close the menu and put focus on its button first, so that is a
 // control still on screen rather than an item inside a closed menu.
 function closeManageMenu(el){
-  const menu=el.closest("details.manage"); if(!menu) return;
+  const menu=el&&el.closest?el.closest("details.manage"):null; if(!menu) return;
   menu.removeAttribute("open");
   const summary=menu.querySelector("summary"); if(summary instanceof HTMLElement) summary.focus();
 }

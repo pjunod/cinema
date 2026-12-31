@@ -75,6 +75,90 @@ test("a season page shows its air dates in every layout", () => {
   }
 });
 
+// One context that can render every layout's item page for the shapes that
+// have a runtime to state, with the real Manage menu and the real time line.
+function itemPageContext(me) {
+  const vm = require("node:vm");
+  const blank = () => "";
+  const context = vm.createContext({
+    ME: me, NAV_ORIGIN: null, APP_NAME: "Cinema", PHOTO_SET: [],
+    esc: value => String(value ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`),
+    exactWireId: value => String(value.id),
+    fmtDur: ms => `${Math.round(ms / 60000)}m`, endsAt: ms => ms > 0 ? "9:00 PM" : "",
+    pageHead: (_trail, _title, aside = "") => aside,
+    artHtml: blank, bookByline: blank, bookEditionSection: blank, watchControls: blank,
+    specBadges: blank, specBlock: blank, unprobedNote: blank, dvFileActionMount: blank,
+    playCall: blank, playbackMetaFor: () => ({}), offloadActions: blank, watchOffload: () => {},
+    bingeStripSlot: blank, offloadContainerActions: blank, grid: blank, chapterList: blank,
+    dvFileOfferMount: file => `<div id="dv-offer-${file.id}"></div>`,
+  });
+  for (const name of ["itemKindLabel", "itemTitleHtml", "itemSpanText", "ratingsSlot", "playInfoHtml",
+    "itemPlayInfo", "itemManageMenu", "classicItemBody", "catalogItemBody", "theaterItemBody"]) {
+    vm.runInContext(declaration(name), context);
+  }
+  return context;
+}
+const ITEM_RENDERERS = ["classicItemBody", "catalogItemBody", "theaterItemBody"];
+const RUNTIME_MS = 156 * 60000;
+function itemPage(shape, extra = {}, itemExtra = {}) {
+  const file = {id: 7, available: true, probed: true, duration_ms: RUNTIME_MS, dv_profile: 7, filename: "film.mkv"};
+  return {
+    id: "9", item: {id: 9, kind: shape === "audiobook" ? "audiobook" : "movie", title: "A <Film>", runtime_ms: RUNTIME_MS, ...itemExtra},
+    files: [file], children: [], ancestors: [], best: file, playable: file, multi: false,
+    shape, runtime: RUNTIME_MS, resume: 0, playStart: 0, meta: {}, editable: true, canFixMatch: true, ...extra,
+  };
+}
+
+test("an item page states its runtime exactly once in every layout", () => {
+  const context = itemPageContext({is_admin: false});
+  const missing = {id: 7, available: false, duration_ms: RUNTIME_MS, missing_path: "/gone"};
+  const cases = [
+    ["unstarted film", itemPage("versions"), /156m · ends ~9:00 PM/],
+    ["part-watched film", itemPage("versions", {resume: 60 * 60000}), /96m left<\/b> of 156m · ends ~9:00 PM/],
+    ["missing file", itemPage("versions", {files: [missing], best: missing, playable: null}), /<span>156m<\/span>/],
+    ["offloaded film", itemPage("versions", {}, {offloaded: true}), /<span>156m<\/span>/],
+    ["audiobook", itemPage("audiobook"), /156m/],
+    ["season", itemPage("children", {files: [], best: null, playable: null, childLabel: "Episodes"}), /<span>156m<\/span>/],
+  ];
+  for (const renderer of ITEM_RENDERERS) {
+    for (const [label, page, expected] of cases) {
+      const markup = context[renderer](page);
+      assert.equal(markup.split("156m").length - 1, 1, `${renderer}: ${label} states the runtime once`);
+      // The audiobook's line belongs to the layout that draws its play lockup;
+      // the other two keep the pill.
+      if (label !== "audiobook") assert.match(markup, expected, `${renderer}: ${label}`);
+    }
+    const partWatched = context[renderer](itemPage("versions", {resume: 60 * 60000}));
+    assert.match(partWatched, /role="progressbar"[^>]*aria-valuenow="38"/, `${renderer}: the bar reports how far in`);
+    assert.doesNotMatch(context[renderer](itemPage("versions")), /role="progressbar"/, `${renderer}: no bar before it is started`);
+  }
+});
+
+test("a title's admin tools are one Manage menu, and only for those who have any", () => {
+  const admin = itemPageContext({is_admin: true});
+  for (const renderer of ITEM_RENDERERS) {
+    const markup = admin[renderer](itemPage("versions"));
+    assert.equal(markup.split('<details class="manage ').length - 1, 1, `${renderer}: one menu`);
+    const menu = markup.slice(markup.indexOf('<details class="manage '), markup.indexOf("</details>"));
+    for (const action of ["Edit details", "Fix Match", "Refresh artwork", "Reanalyze", "Re-evaluate M7"]) {
+      assert.equal(markup.split(`>${action}</button>`).length - 1, 1, `${renderer}: ${action} is offered once`);
+      assert.ok(menu.includes(`>${action}</button>`), `${renderer}: ${action} is in the menu`);
+    }
+    assert.ok(menu.includes('id="dv-offer-7"'), `${renderer}: the conversion offer mounts in the menu`);
+    assert.match(menu, /class="manage nav-disclosure px-admin th-admin"/, `${renderer}: hidden on television surfaces`);
+    assert.match(menu, /aria-label="Manage A &#60;Film&#62;"/, `${renderer}: the title is escaped in the button's name`);
+    const sdr = admin[renderer](itemPage("versions", {files: [{id: 7, available: true, probed: true}]}));
+    assert.doesNotMatch(sdr, /Re-evaluate M7/, `${renderer}: M7 is for Profile 7 files only`);
+    const unread = admin[renderer](itemPage("versions", {files: [{id: 7, available: true, probed: false}]}));
+    assert.doesNotMatch(unread, />Reanalyze<\/button>/, `${renderer}: a never-read file offers Reanalyze in its own card`);
+  }
+  const viewer = itemPageContext({is_admin: false});
+  for (const renderer of ITEM_RENDERERS) {
+    assert.doesNotMatch(viewer[renderer](itemPage("versions", {editable: false, canFixMatch: false})),
+      /class="manage |Refresh artwork|Reanalyze/, `${renderer}: a viewer with nothing to manage sees no menu`);
+  }
+});
+
 const hero = new Function(
   `const THEATER_HERO_KINDS={movie:1,episode:1,video:1}; ${declaration('theaterHeroPick')}; return theaterHeroPick;`)();
 const continued = {id:'continue',kind:'episode',title:'The episode I was watching'};
