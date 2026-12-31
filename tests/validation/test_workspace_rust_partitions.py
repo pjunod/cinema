@@ -239,11 +239,6 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 scratch = Path(env["TMPDIR"])
                 self.assertEqual(scratch.parent, output)
                 self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
-                # The CI checkout, this scratch and the longest socket path that
-                # crates/plurxd/tests/sharing_daemon_restart.rs makes below it.
-                socket = (Path("/workspace/noirr/plurx") / scratch.relative_to(root)
-                          / "oSPP/r/sharing-node/tailscaled.sock")
-                self.assertLessEqual(len(str(socket)), 103)
                 filesystem.assert_called_once_with(str(scratch))
                 disk.assert_called_once_with(str(scratch))
                 self.assertEqual(env["RUST_TEST_THREADS"], "2")
@@ -294,6 +289,22 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
             if name in release.DAEMON_PARTITIONS:
                 expected_receipt["daemon_cases"] = self.daemon_cases(name)
             self.assertEqual(receipt, expected_receipt)
+
+    def test_scratch_leaves_room_for_a_daemon_socket_in_the_ci_checkout(self):
+        # crates/plurxd/tests/sharing_daemon_restart.rs refuses a longer path.
+        socket = "/xxxx/r/sharing-node/tailscaled.sock"
+        output = Path("/workspace/noirr/plurx") / release.OUTPUT.relative_to(release.workspace.ROOT)
+        with tempfile.TemporaryDirectory() as temp:
+            for name in release.PARTITIONS:
+                with self.subTest(name), \
+                        patch.object(release, "identity", return_value={}), \
+                        patch.object(release, "OUTPUT", Path(temp) / name), \
+                        patch.object(release, "require_custody_filesystem",
+                                     side_effect=InterruptedError) as filesystem:
+                    with self.assertRaises(InterruptedError):
+                        release.run_partition(name)
+                    scratch = output / Path(filesystem.call_args.args[0]).name
+                    self.assertLessEqual(len(f"{scratch}{socket}"), 103)
 
     def test_unsupported_checkout_scratch_fails_before_cargo_and_cleans_up(self):
         with tempfile.TemporaryDirectory() as temp:

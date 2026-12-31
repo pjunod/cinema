@@ -32,6 +32,9 @@ PREREQUISITES = ("fmt-check", "spike-lock-check", "lint", "test-socket-permissio
 RESTART_CHECK = "vodencode-restart-check"
 OUTPUT = workspace.ROOT / "target/validation/official-rust"
 PLAN = OUTPUT / "plan.json"
+# A test daemon's Unix socket below TMPDIR may have at most 103 characters in
+# all, so the scratch folder's name stays short.
+SCRATCH_PREFIX = "t"
 
 
 def partition(target: str) -> str:
@@ -137,10 +140,8 @@ def run_partition(name: str) -> None:
     provenance = identity()
     OUTPUT.mkdir(parents=True, exist_ok=False)
     # Custody fixtures need the checkout's local disk. The container's
-    # default /tmp can be on the overlay for any partition. The name is short
-    # because sharing_daemon_restart puts a Unix socket below it, and the whole
-    # path may have at most 103 characters.
-    with tempfile.TemporaryDirectory(prefix="t", dir=OUTPUT) as directory:
+    # default /tmp can be on the overlay for any partition.
+    with tempfile.TemporaryDirectory(prefix=SCRATCH_PREFIX, dir=OUTPUT) as directory:
         require_custody_filesystem(directory)
         rust_units.require_test_disk(directory)
         env = {**os.environ, "TMPDIR": directory}
