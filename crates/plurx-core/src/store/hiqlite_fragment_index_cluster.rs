@@ -4267,13 +4267,13 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .into_iter()
             .map(|row| row.0)
             .collect::<Vec<_>>();
-        // Every row the terminal delete can match has its key among the
-        // candidates, whose conditions are a subset of the delete's. With no
-        // candidate the delete would only make every node read the whole
-        // retained history again on its serial apply path.
+        // The terminal delete only looks at the candidates' jobs, so with no
+        // candidate there is nothing to replicate.
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
+        let candidate_keys = serde_json::to_string(&candidates)
+            .map_err(|error| StoreError::Task(error.to_string()))?;
         let mut statements = Vec::with_capacity(candidates.len() * 2 + 1);
         for cache_key in &candidates {
             statements.push((
@@ -4315,7 +4315,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         }
         statements.push((
             super::fragment_index_cluster::FRAGMENT_PRUNE_TERMINAL_JOBS.to_owned(),
-            params!(older_than_ms, limit),
+            params!(candidate_keys, older_than_ms, limit),
         ));
         let results = self
             .client()
