@@ -104,6 +104,9 @@ pub(crate) struct SharingManager {
     pub(crate) network_observation: Mutex<crate::sharing_network::NetworkObservation>,
     /// What the last cleanup pass could not finish.
     pub(crate) network_swept: Mutex<crate::sharing_network::Swept>,
+    /// The departed nodes' addresses whose devices Tailscale still had, and
+    /// when it was asked.
+    pub(crate) departed_addresses: Mutex<Option<(Vec<String>, i64)>>,
     /// The designated key holder this node misses from the roster, and since
     /// when.
     pub(crate) network_holder_absent: Mutex<Option<(String, i64)>>,
@@ -529,6 +532,7 @@ impl SharingManager {
             network_invite_lock: tokio::sync::Mutex::new(()),
             network_observation: Mutex::new(Default::default()),
             network_swept: Mutex::new(Default::default()),
+            departed_addresses: Mutex::new(None),
             network_holder_absent: Default::default(),
             network_holder_status: tokio::sync::Mutex::new(None),
             #[cfg(test)]
