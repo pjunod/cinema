@@ -24,8 +24,6 @@ OPTIONAL_CARGO_IDENTITIES = frozenset(
         # This pinned transport fixture is compiled only on Linux.
         "crates/plurxd-http/src/http/tests.rs::http::tests::"
         "sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart",
-        "crates/plurxd/tests/sharing_daemon_restart.rs::"
-        "sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart",
         "crates/plurx-core/tests/store_contract.rs::hiqlite_activation_node_process",
         "crates/plurx-core/tests/store_contract.rs::hiqlite_contract_node_process",
         "crates/plurxd-media-core/src/live_tv/videotoolbox_tests.rs::"
