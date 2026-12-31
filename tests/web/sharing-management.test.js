@@ -57,7 +57,7 @@ test("endpoint edits validate private Tailnet fields before requests and save wi
  const {m,requests}=harness(async(path)=>reply(path.endsWith("/endpoints")?{manifest:{revision:large,endpoints:[endpoint]}}:{updated:true}));
  await m.open("manifest");await m.save();const write=requests.find(r=>r.options.method==="PUT");assert.ok(write);assert.equal(m.parse(write.options.body).expected_revision,large);
  for(const patch of [{ipv4:"127.0.0.1"},{ipv4:"100.128.0.1"},{ipv4:"100.064.0.1"},{ipv6:"2001:db8::1"},{ipv6:"fd7a:115c:a1e0::1::2"},{ts_fqdn:"source.ts.net"},{ts_fqdn:"source.other.example"},{port:65536n},{spki_sha256:"A".repeat(64)}])assert.throws(()=>m.endpoint({...endpoint,...patch}));
- assert.throws(()=>m.endpoints([]));assert.throws(()=>m.endpoints(Array(5).fill(endpoint)));assert.equal(m.endpoint(endpoint).ipv4,"100.127.255.254");
+ assert.throws(()=>m.endpoints([]));assert.equal(m.endpoints(Array(30).fill(endpoint)).length,30);assert.equal(m.endpoint(endpoint).ipv4,"100.127.255.254");
 });
 test("current401 and403 retire secrets before oversized response bodies while old account responses cannot retire new drafts",async()=>{
  for(const status of [401,403]){
@@ -72,7 +72,7 @@ test("page leave and late edit responses cannot restore retired secrets or overw
  let finish;const delay=new Promise(resolve=>finish=resolve);const newer=harness(async()=>{await delay;return reply({manifest:{revision:large,endpoints:[endpoint]}});});const opening=newer.m.open("manifest");newer.m.state().editor.revision++;finish();await opening;assert.equal(newer.m.state().editor.ready,false);assert.equal(newer.m.state().busy,false);
 });
 test("bounded management bodies refuse oversized mutation and complete reads without partial publish",async()=>{
- const h=harness();await assert.rejects(h.m.request("/sharing/imports",{method:"POST",body:{invitation:"x".repeat(16385)}}));assert.equal(h.requests.length,0);
+ const h=harness();await assert.rejects(h.m.request("/sharing/imports",{method:"POST",body:{invitation:"x".repeat(131073)}}));assert.equal(h.requests.length,0);
  const big=harness(async()=>new Response("x".repeat(131073)));await assert.rejects(big.m.request("/sharing/status"));
  const invalid=harness(async()=>new Response(new Uint8Array([0xff])));await assert.rejects(invalid.m.request("/sharing/status"));
 });
@@ -1273,4 +1273,23 @@ test("ending the old connection does not claim its Tailscale shares are already 
  h.c.sharingConfirm("route","host");
  const html=h.c.sharingRouteHTML(h.m.state());
  assert.match(html,/If this server used this computer's Tailscale before, nobody needs a new link/);
+});
+test("an invitation offers an older recipient four addresses only when this Cinema has more",async()=>{
+  for(const count of [4,6]){
+    const bodies=[],rows=Array.from({length:count},(_,i)=>({...endpoint,ts_fqdn:`node${i}.private.ts.net`}));
+    const h=harness(async(path,options)=>{
+      if(path==="/api/v1/libraries")return reply([{id:7n,name:"Films",kind:"movies"}]);
+      if(path==="/api/v1/sharing/endpoints")return reply({manifest:{revision:3n,endpoints:rows}});
+      if(options.method==="POST"){bodies.push(JSON.parse(options.body));return reply({id,invitation:"cinema-share-v1:Zml4dHVyZQ",expires_at_ms:Date.now()+1000});}
+      return listReply(path)||reply({});
+    });
+    h.m.panel(h.data);await h.c.sharingOpen("invite");await settle(h);
+    const older="The other Cinema is an older version";
+    assert.equal(h.m.panel(h.data).includes(older),count>4);
+    for(const checked of [false,true]){
+      if(checked){await h.c.sharingOpen("invite");await settle(h);}
+      h.c.sharingSelect(0,true);h.c.sharingOlderRecipient(checked);await h.c.sharingSave();await settle(h);
+    }
+    assert.deepEqual(bodies.map(b=>b.older_recipient),[undefined,count>4?true:undefined]);
+  }
 });

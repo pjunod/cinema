@@ -1,0 +1,8 @@
+# Up and Down passed Group by and See All on Libraries.
+[[fixes]]
+id = "apple.tv-libraries-headings-reachable"
+commits = ["e23d1df81d8e2944d5744f598da2cda0b281f619"]
+source = "clients/apple/Sources/Components.swift"
+source_anchor = ".modifier(TVHeadingFocusSection(active: seeAll != nil))"
+test = "clients/apple/UITests/TVEncoreBrowseNavigationTests.swift"
+test_anchor = "func testLibrariesHeadingsAreReachedFromAnywhereInARow() throws {"
