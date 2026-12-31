@@ -978,6 +978,7 @@ struct EncoreSharedPlayerScreen: View {
         case .reveal: revealFromRemote()
         case .focusRow, .activate, .menuFocus, .ignore: return false
         case .focusMarkerOrIgnore: break
+        case .replay: return false // SUBTITLE-REPLAY: applied in the view-integration change
         case .focusTransport: focusTransport()
         case .togglePlay: togglePlay()
         case .skip:

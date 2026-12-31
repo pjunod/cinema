@@ -267,6 +267,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
                 }
                 true
             }
+            // SUBTITLE-REPLAY: applied in the view-integration change
+            PlayerInputOutcome.Replay -> false
             PlayerInputOutcome.FocusMarkerOrIgnore -> true
             PlayerInputOutcome.CancelThenFocusMarkerOrIgnore -> {
                 pendingMs = null

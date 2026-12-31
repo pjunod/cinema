@@ -22,7 +22,7 @@ allowed to answer that question.**
 
 ## 1. The state machine
 
-Seven states, eleven inputs, three surfaces. States are about *where focus
+Seven states, twelve inputs, three surfaces. States are about *where focus
 is and what is pending*, never about which platform delivered the press.
 
 ```
@@ -73,39 +73,39 @@ _Generated from [`tests/playback/player-input-contract.json`](../../tests/playba
 
 **Surface `ten-foot`** — Directional input moves focus: Siri Remote (tvOS), D-pad (Android TV / Google TV), keyboard arrows on a TV browser, and keyboard arrows on the web when the timeline has focus.
 
-| state \ input | `left` | `right` | `up` | `down` | `select` | `back` | `play_pause` | `skip_back` | `skip_forward` | `tap_surface` | `idle` |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| `hidden` | `reveal` | `reveal` | `reveal` | `reveal` | `reveal` | `exit` | `toggle_play` | `skip` | `skip` | `reveal` | `ignore` |
-| `transport` | `focus_row` | `focus_row` | `focus_row` | `focus_row` | `activate` | `hide` | `toggle_play` | `skip` | `skip` | `ignore` | `hide` |
-| `timeline` | `preview` | `preview` | `focus_marker_or_ignore` | `focus_transport` | `toggle_play` | `hide` | `toggle_play` | `skip` | `skip` | `ignore` | `hide` |
-| `scrub` | `preview` | `preview` | `cancel_then_focus_marker_or_ignore` | `cancel_then_focus_transport` | `commit` | `cancel` | `commit_then_toggle_play` | `ignore` | `ignore` | `ignore` | `ignore` |
-| `menu` | `menu_focus` | `menu_focus` | `menu_focus` | `menu_focus` | `activate` | `close_menu` | `toggle_play` | `ignore` | `ignore` | `close_menu` | `ignore` |
-| `info` | `menu_focus` | `menu_focus` | `menu_focus` | `menu_focus` | `activate` | `close_info` | `toggle_play` | `ignore` | `ignore` | `close_info` | `ignore` |
-| `failed` | `focus_row` | `focus_row` | `ignore` | `ignore` | `activate` | `exit` | `ignore` | `ignore` | `ignore` | `ignore` | `ignore` |
+| state \ input | `left` | `right` | `up` | `down` | `select` | `select_hold` | `back` | `play_pause` | `skip_back` | `skip_forward` | `tap_surface` | `idle` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `hidden` | `reveal` | `reveal` | `reveal` | `reveal` | `reveal` | `replay` | `exit` | `toggle_play` | `skip` | `skip` | `reveal` | `ignore` |
+| `transport` | `focus_row` | `focus_row` | `focus_row` | `focus_row` | `activate` | `replay` | `hide` | `toggle_play` | `skip` | `skip` | `ignore` | `hide` |
+| `timeline` | `preview` | `preview` | `focus_marker_or_ignore` | `focus_transport` | `toggle_play` | `replay` | `hide` | `toggle_play` | `skip` | `skip` | `ignore` | `hide` |
+| `scrub` | `preview` | `preview` | `cancel_then_focus_marker_or_ignore` | `cancel_then_focus_transport` | `commit` | `ignore` | `cancel` | `commit_then_toggle_play` | `ignore` | `ignore` | `ignore` | `ignore` |
+| `menu` | `menu_focus` | `menu_focus` | `menu_focus` | `menu_focus` | `activate` | `activate` | `close_menu` | `toggle_play` | `ignore` | `ignore` | `close_menu` | `ignore` |
+| `info` | `menu_focus` | `menu_focus` | `menu_focus` | `menu_focus` | `activate` | `activate` | `close_info` | `toggle_play` | `ignore` | `ignore` | `close_info` | `ignore` |
+| `failed` | `focus_row` | `focus_row` | `ignore` | `ignore` | `activate` | `activate` | `exit` | `ignore` | `ignore` | `ignore` | `ignore` | `ignore` |
 
 **Surface `desktop`** — Pointer plus keyboard on the web. Tab moves focus; arrows are global hotkeys except while the timeline has focus, where the ten-foot timeline rows apply verbatim.
 
-| state \ input | `left` | `right` | `up` | `down` | `select` | `back` | `play_pause` | `skip_back` | `skip_forward` | `tap_surface` | `idle` |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| `hidden` | `skip` | `skip` | `ignore` | `ignore` | `ignore` | `exit` | `toggle_play` | `skip` | `skip` | `toggle_play` | `ignore` |
-| `transport` | `skip` | `skip` | `ignore` | `ignore` | `activate` | `exit` | `toggle_play` | `skip` | `skip` | `toggle_play` | `hide` |
-| `timeline` | `preview` | `preview` | `ignore` | `ignore` | `toggle_play` | `exit` | `toggle_play` | `skip` | `skip` | `toggle_play` | `hide` |
-| `scrub` | `preview` | `preview` | `ignore` | `ignore` | `commit` | `cancel` | `commit_then_toggle_play` | `ignore` | `ignore` | `ignore` | `ignore` |
-| `menu` | `menu_focus` | `menu_focus` | `menu_focus` | `menu_focus` | `activate` | `close_menu` | `toggle_play` | `ignore` | `ignore` | `close_menu` | `ignore` |
-| `info` | `menu_focus` | `menu_focus` | `menu_focus` | `menu_focus` | `activate` | `close_info` | `toggle_play` | `ignore` | `ignore` | `close_info` | `ignore` |
-| `failed` | `ignore` | `ignore` | `ignore` | `ignore` | `activate` | `exit` | `ignore` | `ignore` | `ignore` | `ignore` | `ignore` |
+| state \ input | `left` | `right` | `up` | `down` | `select` | `select_hold` | `back` | `play_pause` | `skip_back` | `skip_forward` | `tap_surface` | `idle` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `hidden` | `skip` | `skip` | `ignore` | `ignore` | `ignore` | `ignore` | `exit` | `toggle_play` | `skip` | `skip` | `toggle_play` | `ignore` |
+| `transport` | `skip` | `skip` | `ignore` | `ignore` | `activate` | `ignore` | `exit` | `toggle_play` | `skip` | `skip` | `toggle_play` | `hide` |
+| `timeline` | `preview` | `preview` | `ignore` | `ignore` | `toggle_play` | `ignore` | `exit` | `toggle_play` | `skip` | `skip` | `toggle_play` | `hide` |
+| `scrub` | `preview` | `preview` | `ignore` | `ignore` | `commit` | `ignore` | `cancel` | `commit_then_toggle_play` | `ignore` | `ignore` | `ignore` | `ignore` |
+| `menu` | `menu_focus` | `menu_focus` | `menu_focus` | `menu_focus` | `activate` | `ignore` | `close_menu` | `toggle_play` | `ignore` | `ignore` | `close_menu` | `ignore` |
+| `info` | `menu_focus` | `menu_focus` | `menu_focus` | `menu_focus` | `activate` | `ignore` | `close_info` | `toggle_play` | `ignore` | `ignore` | `close_info` | `ignore` |
+| `failed` | `ignore` | `ignore` | `ignore` | `ignore` | `activate` | `ignore` | `exit` | `ignore` | `ignore` | `ignore` | `ignore` | `ignore` |
 
 **Surface `touch`** — Direct manipulation: iPhone/iPad and Android phones/tablets. Focus states do not apply; the pointer rows below are the whole contract.
 
-| state \ input | `left` | `right` | `up` | `down` | `select` | `back` | `play_pause` | `skip_back` | `skip_forward` | `tap_surface` | `idle` |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| `hidden` | `ignore` | `ignore` | `ignore` | `ignore` | `ignore` | `exit` | `toggle_play` | `skip` | `skip` | `toggle_chrome` | `ignore` |
-| `transport` | `ignore` | `ignore` | `ignore` | `ignore` | `activate` | `hide` | `toggle_play` | `skip` | `skip` | `toggle_chrome` | `hide` |
-| `timeline` | `ignore` | `ignore` | `ignore` | `ignore` | `ignore` | `hide` | `toggle_play` | `skip` | `skip` | `toggle_chrome` | `hide` |
-| `scrub` | `ignore` | `ignore` | `ignore` | `ignore` | `commit` | `cancel` | `commit_then_toggle_play` | `ignore` | `ignore` | `ignore` | `ignore` |
-| `menu` | `ignore` | `ignore` | `ignore` | `ignore` | `activate` | `close_menu` | `toggle_play` | `ignore` | `ignore` | `close_menu` | `ignore` |
-| `info` | `ignore` | `ignore` | `ignore` | `ignore` | `activate` | `close_info` | `toggle_play` | `ignore` | `ignore` | `close_info` | `ignore` |
-| `failed` | `ignore` | `ignore` | `ignore` | `ignore` | `activate` | `exit` | `ignore` | `ignore` | `ignore` | `ignore` | `ignore` |
+| state \ input | `left` | `right` | `up` | `down` | `select` | `select_hold` | `back` | `play_pause` | `skip_back` | `skip_forward` | `tap_surface` | `idle` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `hidden` | `ignore` | `ignore` | `ignore` | `ignore` | `ignore` | `ignore` | `exit` | `toggle_play` | `skip` | `skip` | `toggle_chrome` | `ignore` |
+| `transport` | `ignore` | `ignore` | `ignore` | `ignore` | `activate` | `ignore` | `hide` | `toggle_play` | `skip` | `skip` | `toggle_chrome` | `hide` |
+| `timeline` | `ignore` | `ignore` | `ignore` | `ignore` | `ignore` | `ignore` | `hide` | `toggle_play` | `skip` | `skip` | `toggle_chrome` | `hide` |
+| `scrub` | `ignore` | `ignore` | `ignore` | `ignore` | `commit` | `ignore` | `cancel` | `commit_then_toggle_play` | `ignore` | `ignore` | `ignore` | `ignore` |
+| `menu` | `ignore` | `ignore` | `ignore` | `ignore` | `activate` | `ignore` | `close_menu` | `toggle_play` | `ignore` | `ignore` | `close_menu` | `ignore` |
+| `info` | `ignore` | `ignore` | `ignore` | `ignore` | `activate` | `ignore` | `close_info` | `toggle_play` | `ignore` | `ignore` | `close_info` | `ignore` |
+| `failed` | `ignore` | `ignore` | `ignore` | `ignore` | `activate` | `ignore` | `exit` | `ignore` | `ignore` | `ignore` | `ignore` | `ignore` |
 
 **Watch presentation** — Presentation is independent of input surface. Web remains desktop at every width. Inline chrome ignores idle; overlay chrome retains the paused, failed, scrub and panel exclusions. Unmounted return_browser resolves to exit. Legacy native route() remains in force until retained-owner layout acceptance.
 
@@ -224,6 +224,7 @@ _Generated from [`tests/playback/player-input-contract.json`](../../tests/playba
 | `activate` | Press the focused control. |
 | `toggle_play` | Play/pause. Chrome reveals if hidden and the hide timer restarts. |
 | `skip` | Immediate relative seek of ±`steps.skip_seconds`. Chrome reveals if hidden. |
+| `replay` | Start a subtitle replay, or extend the one running: rewind `steps.replay_seconds` (snapped to the start of the subtitle cue on screen there), show subtitles until playback returns to where the viewer was, resume playing if paused, and hide chrome. See SUBTITLE-REPLAY.md. |
 | `preview` | Enter or continue `scrub`: move the pending position by the acceleration ladder; no seek and no playback request. |
 | `commit` | Seek to the pending position; return to `timeline` with chrome visible. |
 | `cancel` | Discard the pending position; return to `timeline`. |
@@ -298,7 +299,7 @@ _Generated from [`tests/playback/player-input-contract.json`](../../tests/playba
 | `bar` | `airplay` · `close` | `desktop` · `touch` | all | A corner strip over the picture, not a row in the chrome: every client that has a Close puts it there — top-trailing on the web, top-leading on iOS and on Android, where a television cannot focus it at all. `close` is last here for the same reason it was last in the transport row: the control that ends the session is the one you should not land on by accident. Nothing here is a horizontal neighbour of a transport button. `close` when touch and desktop only — a ten-foot player exits with `back` · `airplay` when web, and only while the browser reports an AirPlay target |
 | `marker` | `skip_marker` | all | all | Present only while a skip-intro/credits marker is active. Sits above the timeline row, right-aligned. Reachable by `up` from the timeline; never a horizontal neighbour of anything. |
 | `timeline` | `time_elapsed` · `timeline` · `time_total` | all | `timeline` | Its own full-width row. The timeline is never a horizontal neighbour of a button — Left/Right on it belong to scrubbing, so a button beside it would be unreachable without a seek. |
-| `transport` | `skip_back_30` · `skip_back` · `play_pause` · `skip_forward` · `skip_forward_30` · spacer · `audio` · `subtitles` · `quality` · `settings` · `info` · `title_info` · `pip` · `larger` · `fullscreen` | all | all | One row on ten-foot and on wide touch/desktop. Narrow touch splits it after `spacer` into a transport line and an options line; order within each line is unchanged. `surface_placement` names the one control a surface renders somewhere else: the web puts `info` in the `bar` row, where its ✕ already lives, and the native clients keep it here. Narrow web also splits after spacer, without changing its desktop surface placement; constrained overlay players wrap their options based on player width to preserve touch target sizes. `audio` when more than one audio track · `subtitles` when at least one subtitle track · `quality` when server ladder has rungs · `pip` when platform reports picture-in-picture possible (never tvOS) · `title_info` when web only, wide watch or fullscreen; compact has an always-on side panel · `fullscreen` when web only — a native player is already full screen · `larger` when web only, non-narrow watch browser; absent from the DOM on narrow web `desktop` renders `info` at position 0 of the `bar` row |
+| `transport` | `replay` · `skip_back_30` · `skip_back` · `play_pause` · `skip_forward` · `skip_forward_30` · spacer · `audio` · `subtitles` · `quality` · `settings` · `info` · `title_info` · `pip` · `larger` · `fullscreen` | all | all | One row on ten-foot and on wide touch/desktop. Narrow touch splits it after `spacer` into a transport line and an options line; order within each line is unchanged. `surface_placement` names the one control a surface renders somewhere else: the web puts `info` in the `bar` row, where its ✕ already lives, and the native clients keep it here. Narrow web also splits after spacer, without changing its desktop surface placement; constrained overlay players wrap their options based on player width to preserve touch target sizes. `replay` when ten-foot only (Apple TV, Android TV / Google TV) · `audio` when more than one audio track · `subtitles` when at least one subtitle track · `quality` when server ladder has rungs · `pip` when platform reports picture-in-picture possible (never tvOS) · `title_info` when web only, wide watch or fullscreen; compact has an always-on side panel · `fullscreen` when web only — a native player is already full screen · `larger` when web only, non-narrow watch browser; absent from the DOM on narrow web `desktop` renders `info` at position 0 of the `bar` row |
 
 **`settings` holds:** `autoplay_next` · `auto_skip` · `audio_sync` · `playback_speed_reserved`.
 
@@ -335,13 +336,16 @@ _Generated from [`tests/playback/player-input-contract.json`](../../tests/playba
 | `hidden_only_while_playing` | true |
 | `preview_auto_commit_ms` | none |
 | `desktop_hotkey_coalesce_ms` | 350 |
+| `select_hold_ms` | 500 |
 | `steps.skip_seconds` | 10 |
+| `steps.replay_seconds` | 30 |
 | `steps.preview_acceleration` | 10 s from repeat 0 · 30 s from repeat 5 · 60 s from repeat 10 |
 | `steps.vertical_seek_seconds` | none |
 
 - hide_after_ms: chrome hides this long after the last input while playing. Never while paused, failed, scrubbing, or with a menu or the info panel open.
 - preview_auto_commit_ms is null: a pending preview commits only on `select` (ten-foot) or pointer release (touch); it never commits on a timer.
 - desktop_hotkey_coalesce_ms: arrow hotkeys on the desktop body accumulate against one frozen base, but the physical key owns the gesture. The timer may commit only after keyup; blur commits the visible target and attachment replacement cancels it.
+- select_hold_ms: Select/OK held this long is `select_hold`, not `select`. Where the reducer owns the press (hidden, timeline, scrub) the tap is delivered on release so a hold never also taps; where the platform's focused control owns it (transport, menu, info, failed) the press goes to that control as before and, in transport, a hold that fires `replay` swallows the release.
 
 <!-- contract:timings:end -->
 
@@ -356,6 +360,13 @@ previews after 350 ms, then advances every 150 ms through the same acceleration
 ladder. Release stops the preview; Select commits and Back cancels. The hold
 owner retires when focus leaves the timeline, a different command arrives, or
 the app becomes inactive. Native move repeats cannot double-count timer ticks.
+
+On ten-foot, Select/OK held for `timings.select_hold_ms` is `select_hold`, not
+`select`. Where the reducer owns the press (`hidden`, `timeline`, `scrub`) the
+tap is delivered on release, so a hold never also taps. Where the platform's
+focused control owns it (`transport`, `menu`, `info`, `failed`) the press goes
+to that control as before; in `transport`, a hold that fires `replay` swallows
+the release.
 
 ---
 
@@ -483,7 +494,7 @@ Three layers, and the middle one is the only one allowed to think.
 
 - **Adapter** — the only file per client that may mention a key code,
   `MoveCommandDirection`, `KeyEvent.KEYCODE_*`, or `e.key`. It turns the
-  platform event into one of the eleven contract inputs and reads the
+  platform event into one of the twelve contract inputs and reads the
   current state off the view model. It is deliberately boring.
 - **Reducer** — one pure function per client, no platform imports,
   signature-equivalent to `route(surface, state, input) → outcome`. Apple
@@ -517,6 +528,7 @@ Per-surface adapters map inputs as follows; anything not listed is
 |---|---|---|---|---|
 | `left`/`right`/`up`/`down` | `onMoveCommand` directions | `KEYCODE_DPAD_*` | — | Arrow keys |
 | `select` | Select (`onTapGesture` on the focused view) | `DPAD_CENTER`/`ENTER` | tap on a control | Enter; Space when the timeline is focused |
+| `select_hold` | Select held 500 ms | `DPAD_CENTER`/`ENTER` held 500 ms | — | — |
 | `back` | Menu (`onExitCommand`) | `BACK` | system back (Android); iOS has no producer | Escape; `GoBack`/`BrowserBack`; `keyCode` 10009 (Tizen) or 461 (webOS) |
 | `close` (`close_control`, not a table input) | — | — | ✕ (iOS) / back arrow (Android phone) | `✕ Close` |
 | `play_pause` | Play/Pause (`onPlayPauseCommand`, **on every state's root**, not only the hidden surface) | `MEDIA_PLAY_PAUSE` | lock-screen / headset commands | Space or K when the timeline is not focused; MediaSession `play` and `pause` as two handlers, each routed through this table and idempotent on the viewer's intent |

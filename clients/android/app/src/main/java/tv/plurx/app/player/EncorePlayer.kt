@@ -739,6 +739,8 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             PlayerInputOutcome.ToggleChrome -> if (controlsVisible) controlsVisible = false else { poke(); focusOn(lastFocused) }
             // No other server sends skip markers, so nothing is above the timeline.
             PlayerInputOutcome.FocusMarkerOrIgnore -> Unit
+            // SUBTITLE-REPLAY: applied in the view-integration change
+            PlayerInputOutcome.Replay -> return false
             PlayerInputOutcome.FocusRow, PlayerInputOutcome.Activate -> { poke(); return false }
             PlayerInputOutcome.MenuFocus -> return false
             PlayerInputOutcome.Ignore -> return input == PlayerContractInput.PlayPause || input == PlayerContractInput.SkipBack || input == PlayerContractInput.SkipForward

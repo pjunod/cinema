@@ -1335,6 +1335,8 @@ private fun PlayerContent(
                 poke()
                 true
             }
+            // SUBTITLE-REPLAY: applied in the view-integration change
+            PlayerInputOutcome.Replay -> false
             PlayerInputOutcome.Skip -> {
                 val delta = if (input == PlayerContractInput.SkipBack || input == PlayerContractInput.Left) {
                     -PlayerInputPolicy.SKIP_STEP_MS

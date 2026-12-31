@@ -2159,6 +2159,9 @@ struct PlayerView: View {
             controller.togglePlayPause()
             revealControls()
             return true
+        case .replay:
+            // SUBTITLE-REPLAY: applied in the view-integration change
+            return false
         case .skip:
             if input == .skipBack { controller.skip(seconds: -10) }
             if input == .skipForward { controller.skip(seconds: 10) }

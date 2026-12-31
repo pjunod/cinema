@@ -1,0 +1,1 @@
+- **2026-12-31 · "What was that?" subtitle replay:** Claude, `E-E3FC3E2430`. Being built for the Apple TV and Android TV library players: input-contract rows and shared replay logic first, then each view. [Design](../clients/SUBTITLE-REPLAY.md).
