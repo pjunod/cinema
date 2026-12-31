@@ -482,8 +482,17 @@ async fn stopped_after_a_sheet(fixture: &mut Fixture) -> PathBuf {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         stop.cancel();
+        std::future::pending::<()>().await
     };
-    tokio::join!(fixture.sweep.turn(&stop), sheet_written);
+    let turns = async {
+        while !stop.is_cancelled() {
+            fixture.sweep.turn(&stop).await;
+        }
+    };
+    tokio::select! {
+        () = turns => {}
+        () = sheet_written => {}
+    }
     let build = fixture.sweep.build.as_ref().expect("kept for the next run");
     assert!(build.stored.manifest.ready_tiles > 0);
     build.dir.clone()
@@ -553,9 +562,10 @@ async fn sheets_removed_between_runs_are_never_counted_again() {
     assert!(fixture.sweep.build.is_none(), "put aside");
     let previews = Arc::clone(&fixture.sweep.deps.previews);
     assert!(previews.held(&fixture.file).await.is_none());
-    // Made again from the start when it comes up next.
+    // Made again from the start when it comes up next, in as many runs as
+    // this machine needs: one lets the lane go after `RUN`.
     previews.want(fixture.file.id);
-    fixture.sweep.turn(&shutdown).await;
+    assert!(turns_until(&mut fixture, 1).await, "made again");
     let held = previews.held(&fixture.file).await.expect("set").manifest;
     assert!(held.complete());
     let sheets = held.tile_count.div_ceil(TILES_PER_SHEET);
