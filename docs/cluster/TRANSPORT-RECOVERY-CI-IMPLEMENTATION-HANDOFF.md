@@ -4,8 +4,9 @@
 **Reviewed source:** `9fcd151c98485707d2dc28195adf9c0c1e4a6d4c`
 
 > **2026-11-29:** the resource sample now carries hiqlite's Raft stream
-> ledger, the canonical artifact is schema version 3 and the role report
-> version 2. What the check asserts is in
+> ledger (canonical artifact schema version 3, role report 2). **2026-12-30:**
+> both also record how long the harness keeps an idle thread (schema version
+> 4, role report 3). What the check asserts is in
 > [TRANSPORT-RECOVERY-RESOURCE-CONTRACT-DECISION.md](TRANSPORT-RECOVERY-RESOURCE-CONTRACT-DECISION.md)
 > §0.8; the schema notes below describe the version this handoff built.
 

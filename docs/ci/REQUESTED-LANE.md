@@ -36,7 +36,10 @@ head you mean to land, when you ask for it.
 4. **Land it:** `scripts/land <pr> --head <sha>`, never the raw merge API. The
    script requires a green `Main promotion gate` on that exact head; one green
    requested run is the receipt, even if a later cheap or label event on the
-   same head posted a newer `skipped` gate. It lands with the description (its
+   same head posted a newer `skipped` gate. Only a status that Forgejo Actions
+   posted itself (`creator` is null) is read, and its success counts only when
+   a requested `main-fast-lane.yml` run of this pull request on this head has
+   exactly one `Main promotion gate` job and it succeeded. It lands with the description (its
    `Regression-Test:` lines) and `Reviewed-on:` in the landing commit and reads
    the landing commit back. An `effort/` or `integration/*-into-main`
    promotion needs more than the green lane: it lands only with
@@ -139,6 +142,56 @@ limit, when the request touches one of ci-fleet's `solo_paths` (the lane's
 own code), or when it is the last member of a red batch that split
 (`cifleet/lane_batch.py` lists every case). A solo pass has no
 merge-result coverage, and sessions never merge `main` just to get it.
+
+## Job families
+
+ci-fleet can also combine one scarce job instead of whole runs. The only
+family today is Apple: `Apple compile and native TV navigation` holds a Mac
+for about an hour. A member is a head whose own requested run is green in
+every job but that one, which still waits for a runner. ci-fleet merges
+several such heads onto `main` on a `lane-batch/b-<id>` branch, as for a batch,
+and labels the pull request `lane-apple`, not `lane`.
+
+On a label event of a ready `lane-batch/` pull request that carries
+`lane-apple` and not `lane`, `validation/lane_request.py` writes
+`lane_family=apple` and switches every surface off but `apple` and
+`desktop_macos`. `Main promotion gate` is then skipped, so the run is never a
+promotion pass, and `Lane family gate` gives the verdict. On any other branch
+the label does nothing.
+
+When that gate is green, ci-fleet posts on each member head a status
+`main fast lane / Apple family (batch)` whose description reads
+`ci-fleet apple batch b-<id>: run <run> of #<pr> at <head> green · own run <run>`.
+The member's own run is cancelled once the combined Apple job is in line, so its
+waiting Apple job does not hold the Mac again.
+
+`scripts/land` accepts that status in place of the head's promotion gate only after
+`verify_family` traces both halves. Anything that does not check out is ignored,
+and land prints why.
+
+- **The combined run.** Every check of a batch above, with `lane-apple` as the
+  request and `Lane family gate` as the job.
+- **The combined tree.** From a commit on `main`, each commit merges one head
+  and has exactly the tree Git makes of that merge, and one of those heads is
+  this one. An ancestor of a combined head is not enough.
+- **The head's own run.** It is the requested lane of this pull request on
+  this head. `paperwork`, `fast-lane validation scope`, `structural gate`,
+  `fast policy and contract preflight` and the Rust units succeeded, every
+  other job succeeded or was skipped by its own condition, and the Apple job
+  gave no verdict. One that failed or is running is refused.
+- **The lane's own code.** Neither the combined tree nor the head changes
+  `.forgejo/`, `.github/`, `validation/`, `scripts/land` or
+  `scripts/paperwork`. Such a head runs alone.
+
+A copy of `scripts/land` from before this section does not know the status and
+refuses the head. Land from a checkout of current `main`. If land cannot trace a
+family pass, `ci-fleet lane request --solo` runs the head's own lane again.
+
+The workflow comes from the combined tree, so a head that is older than a change
+to the Apple job on `main`, such as a new Xcode, runs `main`'s version there.
+
+A combined Apple pass is not a native receipt for a later head of the member: the
+receipt names the batch pull request. A pushed member runs its Apple job again.
 
 ## Known costs
 

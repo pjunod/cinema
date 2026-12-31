@@ -42,6 +42,13 @@ import tv.plurx.app.ui.components.TvFocusStyle
 import tv.plurx.app.ui.theme.PlurxTheme
 
 /**
+ * How long a page test waits for a state it expects. A wait ends as soon as the
+ * state is there, so this only bounds a failure. 10 s was too short for a CI
+ * host that stalled: three tests that take 2 s timed out together (run 23039).
+ */
+internal const val UI_WAIT_MS = 30_000L
+
+/**
  * Encore's television pages under test: a view model whose server answers
  * from the test, one page in a navigation host as MainNav would hold it, and
  * a remote. Every move after the first focus is a real key press.
@@ -52,20 +59,20 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
     private lateinit var input: InputModeManager
 
     /** What the server was asked for, in order: the call's name and its arguments. */
-    val asked = mutableListOf<Pair<String, List<Any?>>>()
+    val asked: MutableList<Pair<String, List<Any?>>> = java.util.concurrent.CopyOnWriteArrayList()
 
     fun viewModel(layout: ViewerLayout = ViewerLayout.Encore, answer: (String, List<Any?>) -> Any): AppViewModel {
         val app = ApplicationProvider.getApplicationContext<Application>()
         tv.plurx.app.data.offline.OfflineDownloads.initialize(app)
         tv.plurx.app.data.offline.OfflineBooks.initialize(app)
         val vm = AppViewModel(app)
-        compose.waitUntil(10_000) { ShadowLooper.idleMainLooper(); vm.phase.value != Phase.Loading }
+        compose.waitUntil(UI_WAIT_MS) { ShadowLooper.idleMainLooper(); vm.phase.value != Phase.Loading }
         compose.runOnIdle { vm.setLayout(layout) }
-        compose.waitUntil(10_000) { ShadowLooper.idleMainLooper(); vm.preferences.value.layout == layout }
+        compose.waitUntil(UI_WAIT_MS) { ShadowLooper.idleMainLooper(); vm.preferences.value.layout == layout }
         val api = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PlurxApi::class.java)) { _, method, arguments ->
             // The last argument of a suspend call is its continuation.
             val given = arguments.orEmpty().toList().dropLast(1)
-            synchronized(asked) { asked += method.name to given }
+            asked += method.name to given
             answer(method.name, given)
         }
         AppViewModel::class.java.getDeclaredField("api").apply { isAccessible = true }.set(vm, api)
@@ -129,7 +136,7 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
         compose.onAllNodes(hasText(text, substring = true) or hasContentDescription(text, substring = true)).fetchSemanticsNodes().isNotEmpty()
 
     /** Waits for [text], for a page whose data is put together off the main thread. */
-    fun await(text: String) { compose.waitUntil(10_000) { ShadowLooper.idleMainLooper(); shows(text) }; settle() }
+    fun await(text: String) { compose.waitUntil(UI_WAIT_MS) { ShadowLooper.idleMainLooper(); shows(text) }; settle() }
 
     /** Puts [text] in the page's text field, as a keyboard would. */
     fun type(text: String) { compose.onNode(hasSetTextAction()).performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString(text)) }; settle() }

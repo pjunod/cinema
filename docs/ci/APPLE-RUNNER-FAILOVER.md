@@ -1,6 +1,6 @@
 # Apple runners — the M4 primary and M3 Max standby
 
-**Status:** live · **Updated:** 2026-11-01
+**Status:** live · **Updated:** 2026-12-30
 
 Companion to [CI_TEST_OVERHAUL_PLAN.md](CI_TEST_OVERHAUL_PLAN.md) (what Apple
 CI verifies) and [RUNNER-DISK.md](RUNNER-DISK.md) (runner disk maintenance).
@@ -10,24 +10,60 @@ This document owns Apple runner preference, outage detection and installation.
 
 | Role | Forgejo runner | Host | Account | Toolchain |
 |---|---|---|---|---|
-| Primary | `gha-maca-apple-01` | M4 MacBook Air, `maca` | `githubrunner` | Xcode 27.2, `27B52`; two runner slots |
-| Backup | `gha-macb-apple-01` | M3 Max MacBook Pro | `pjunod` | Xcode 27.2, `27B52` |
+| Primary | `gha-maca-apple-01` | M4 MacBook Air, `maca` | `githubrunner` | Xcode 27.2, `27B52`, label `xcode-27.2`, until its upgrade; two runner slots |
+| Backup | `gha-macb-apple-01` | M3 Max MacBook Pro | `pjunod` | Label `xcode-27.2`; its installed version is unverified |
+| Backlog helper | `gha-m5-apple-01` | M5 workstation, `m5` | `plurxci`, not an administrator | Xcode 27.3, `27C47`, label `xcode-27.3`; one runner slot |
 
-The toolchain pin is Xcode 27.2 (`27B52`). The standby's Xcode updated itself
-from 27.1 to 27.2 on 2026-10-30, which removed 27.1, so no runner matched the old
-pin and every Apple job failed its toolchain check. It was observed on 2026-11-01
-with the iOS 27.2 and tvOS 27.2 SDKs. Apple test jobs resolve the standard
-simulators for those SDKs from the selected Xcode installation. Provision both
-current runtimes on each Apple runner. The primary was brought to the same
-Xcode pin on 2026-11-01 and its idle daemon
-restarted with capacity two. Its v13.1 configuration uses `runner.labels` in
-the runner account's `~/forgejo-runner/config.yml` and keeps its existing
-registration file. The standby v13.2 labels live in its `server.connections`
-entry in `/opt/homebrew/etc/forgejo-runner/config.yaml`; creating a legacy
-`.runner` file there makes that daemon refuse to start. The standby's
-`xcode-27.1:host` label became `xcode-27.2:host` there on 2026-11-01, and its
-daemon was restarted while idle. This source change installs and restarts
-nothing.
+The toolchain pin moved from Xcode 27.2 (`27B52`) to Xcode 27.3 (`27C47`) on
+2026-12-30, and XcodeGen from 2.46.0 to 2.49.0, because the Apple Macs are being
+upgraded to one version. Apple jobs now ask for `xcode-27.3`, a new label.
+
+The Macs move one at a time, in this order:
+
+1. **The M5 first.** It carries `xcode-27.3` and takes the new jobs. It is Paul's
+   workstation, so a file on it switches the runner on for a backlog and it is
+   off otherwise. It is outside the Raft cluster and outside the standby
+   controller, so nothing starts it when jobs queue. Until step 2 is done, a new
+   Apple job waits whenever the M5 is off.
+2. **Then the M4 Air**, after this pin is on `main`. Until then it keeps Xcode
+   27.2 and `xcode-27.2` and works through branches that predate the pin.
+3. **Then the M3 Max backup.** Until it is upgraded it cannot stand in for the
+   Air on new jobs, so an Air outage leaves only the M5.
+
+The roster in `validation/runner-fleet.toml` states what each Mac carries today;
+change a Mac's row when that Mac is upgraded. A runner may carry `xcode-27.3`
+only when every line below holds:
+
+| What the job needs | Check on that Mac |
+|---|---|
+| Xcode 27.3, build `27C47`, at `/Applications/Xcode.app` | `xcodebuild -version` |
+| XcodeGen 2.49.0 in `/opt/homebrew/bin` | `xcodegen --version` |
+| The tvOS 27.3 simulator runtime (every Apple job with TV journeys) | `python3 -m validation.apple_simulator_runtime tvOS` |
+| The iOS 27.3 simulator runtime (`ci.yml` unit tests) | `python3 -m validation.apple_simulator_runtime iOS` |
+
+- **An upgraded Mac must drop `xcode-27.2` in the same edit.** A branch without
+  this change still asks for `xcode-27.2` and checks for that Xcode, so on an
+  upgraded Mac that kept the old label its job would fail.
+- **Old branches wait for an `xcode-27.2` Mac.** The Air serves them until its
+  upgrade, and the backup only during an Air outage. After the last such Mac is
+  upgraded their jobs wait forever: merge `main` into the branch and request a
+  new lane.
+- **A 27.2 pass is not evidence for 27.3.** `validation.native_receipts` accepts
+  only this pin's label, Xcode and runtime, so each branch runs its journeys
+  again once. The compiler, the SDK and the simulator all changed.
+- **Homebrew installs only its newest XcodeGen**, which was already 2.49.1 on
+  2026-12-30. Install the pinned version from a saved 2.49.0 bottle, and do not
+  let `brew upgrade` move it.
+
+The primary's v13.1 configuration uses `runner.labels` in the runner account's
+`~/forgejo-runner/config.yml` and keeps its existing registration file. The
+standby v13.2 labels live in its `server.connections` entry in
+`/opt/homebrew/etc/forgejo-runner/config.yaml`; creating a legacy `.runner` file
+there makes that daemon refuse to start. Restart a daemon only while it is idle.
+This source change installs, relabels and restarts nothing. The health command
+below checks the same pin, so reinstall it on the primary with its upgrade and
+not before: the new copy reports a 27.2 primary as unavailable, and the old copy
+reports an upgraded one so. Either would start the backup.
 
 Apple jobs keep DerivedData inside their own checkout and reuse it between
 that job's build, unit-test and navigation steps. Whole DerivedData is neither
@@ -71,10 +107,11 @@ while the job was active, without a terminal outcome. The former
 60-minute full-job budget left insufficient room for this measured pipeline.
 The per-test 180/240-second limits and all unit/navigation gates remain.
 
-Both carry `self-hosted`, `macOS`, `ARM64`, `lab`, `apple`, and `xcode-27`.
-The primary also carries `primary`, and the backup carries `backup`.
-Apple workflows additionally require `xcode-27.2`. Both runners provide that label after the primary
-toolchain and runner-account checks on 2026-11-01. Forgejo matches labels; the role
+All three carry `self-hosted`, `macOS`, `ARM64`, `lab`, `apple`, and `xcode-27`.
+The primary also carries `primary`, and the backup carries `backup`; the M5
+carries neither.
+Apple workflows additionally require `xcode-27.3`, which a runner gets after
+the checks above. Forgejo matches labels; the role
 labels do not make its scheduler prefer one runner. The
 [standby controller](../../deploy/apple-runner/plurx-apple-standby) enforces
 preference by starting the backup daemon only during an outage. Apple jobs request the common labels plus the exact toolchain label.

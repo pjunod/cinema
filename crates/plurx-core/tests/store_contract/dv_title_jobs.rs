@@ -3223,43 +3223,48 @@ async fn failed_title_revisit_leaves_the_next_discovery_turn_available() {
         let old = seed(&store, "title-revisit-error").await;
         let new = seed(&store, "title-after-error").await;
         let mut cursor = TitleMaintenanceCursor::default();
-        let (rows, after) = cursor
+        let rows = cursor
             .next_page(store.as_ref(), &scanner, 1, 1000)
             .await
-            .expect("discovery");
+            .expect("discovery")
+            .demands;
         assert_eq!(rows[0].file_id, old.id, "{backend}");
-        *after = rows[0].probe_revision;
-        // Make just the revisit read fail, before it can return or advance a row.
+        cursor.examined(&rows[0], &scanner);
+        // The read fails before it can return or advance a row.
         assert!(cursor
             .next_page(store.as_ref(), "invalid scanner", 1, 1001)
             .await
             .is_err());
-        let (rows, after) = cursor
+        let rows = cursor
             .next_page(store.as_ref(), &scanner, 1, 1002)
             .await
-            .expect("next turn");
+            .expect("next turn")
+            .demands;
         assert_eq!(
             rows[0].file_id, new.id,
-            "{backend}: failed historical read pinned forward discovery"
+            "{backend}: a failed read pinned discovery"
         );
-        *after = rows[0].probe_revision;
-        let (rows, after) = cursor
+        cursor.examined(&rows[0], &scanner);
+        let rows = cursor
             .next_page(store.as_ref(), &scanner, 1, 1003)
             .await
-            .expect("historical turn");
+            .expect("historical turn")
+            .demands;
         assert_eq!(rows[0].file_id, old.id, "{backend}");
-        *after = rows[0].probe_revision;
+        cursor.examined(&rows[0], &scanner);
         assert!(cursor
             .next_page(store.as_ref(), "invalid scanner", 1, 1004)
             .await
             .is_err());
-        let (rows, _) = cursor
+        let rows = cursor
             .next_page(store.as_ref(), &scanner, 1, 1005)
             .await
-            .expect("retry historical work");
+            .expect("retry historical work")
+            .demands;
         assert_eq!(
-            rows[0].file_id, old.id,
-            "{backend}: failed forward read pinned historical demand"
+            rows.iter().map(|row| row.file_id).collect::<Vec<_>>(),
+            [new.id, old.id],
+            "{backend}: a failed read loses neither demand nor the position"
         );
     })
     .await;
@@ -3325,13 +3330,14 @@ async fn maintenance_revisits_the_oldest_released_source_while_new_titles_arrive
         reprobe(&store, &independent).await;
 
         let mut cursor = TitleMaintenanceCursor::default();
-        // Both the first discovery page and its first revisit hit the busy disk.
-        // A permanently blocked prefix must leave a discovery turn for the next disk.
-        for _ in 0..2 {
-            let (rows, after) = cursor
+        // The first discovery page hits the busy disk. A permanently blocked
+        // prefix must leave a discovery turn for the next disk.
+        {
+            let rows = cursor
                 .next_page(store.as_ref(), &scanner, 1, 1_003)
                 .await
-                .expect("page");
+                .expect("page")
+                .demands;
             assert_eq!(rows.len(), 128, "{backend}");
             assert_eq!(rows[0].file_id, old.id, "{backend}");
             let job = store
@@ -3359,15 +3365,16 @@ async fn maintenance_revisits_the_oldest_released_source_while_new_titles_arrive
                 Some(ClaimBlock::MaintenanceReader),
                 "{backend}"
             );
-            *after = rows.last().expect("full page").probe_revision;
+            cursor.examined(rows.last().expect("full page"), &scanner);
         }
-        let (rows, after) = cursor
+        let rows = cursor
             .next_page(store.as_ref(), &scanner, 1, 1_004)
             .await
-            .expect("next disk");
+            .expect("next disk")
+            .demands;
         let free = rows.first().expect("disjoint title");
         assert_eq!(free.file_id, independent.id, "{backend}");
-        *after = free.probe_revision;
+        cursor.examined(free, &scanner);
         store
             .bind_dv_title_demand(free.probe_revision, &scanner, 1, 1_000)
             .await
@@ -3397,13 +3404,16 @@ async fn maintenance_revisits_the_oldest_released_source_while_new_titles_arrive
             )
             .await
             .expect("new demand keeps the forward walk nonempty");
-        let (rows, after) = cursor
+        let rows = cursor
             .next_page(store.as_ref(), &scanner, 1, 1_006)
             .await
-            .expect("revisit released disk");
-        let revisited = rows.first().expect("old demand");
+            .expect("revisit released disk")
+            .demands;
+        // Newest first from the last position, then around to the oldest.
+        cursor.examined(&rows[0], &scanner);
+        let revisited = rows.get(1).expect("old demand");
         assert_eq!(revisited.file_id, old.id, "{backend}");
-        *after = revisited.probe_revision;
+        cursor.examined(revisited, &scanner);
         assert_eq!(
             claim(&store, &old_job, 1_006).await.id,
             old_job,
@@ -3411,6 +3421,398 @@ async fn maintenance_revisits_the_oldest_released_source_while_new_titles_arrive
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn first_scans_go_before_titles_reopened_over_a_stored_aggregate() {
+    use plurx_core::store::background_jobs_resources::StorageDomainMapping;
+
+    // Turns a node takes on this cursor: the files it tries, in order.
+    async fn turn(
+        store: &Arc<dyn Store>,
+        cursor: &mut TitleMaintenanceCursor,
+        scanner: &str,
+    ) -> Vec<TitleDemand> {
+        cursor
+            .next_page(store.as_ref(), scanner, 1, 2_000)
+            .await
+            .expect("maintenance turn")
+            .demands
+    }
+
+    for_each_backend(|store, backend| async move {
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "1")
+            .await
+            .expect("one maintenance reader per root");
+        let scanner = "a".repeat(64);
+        // Two titles scanned long ago on one disk, then reopened over their
+        // stored aggregates, as the M7 sweep does: same (oldest) generation.
+        let first = seed(&store, "title-first-scan").await;
+        let (item, size, mtime) = (first.item_id, first.size, first.mtime);
+        let library = store
+            .get_item(item)
+            .await
+            .expect("read")
+            .expect("item")
+            .library_id;
+        assert!(super::set_storage_domains(
+            store.as_ref(),
+            vec![StorageDomainMapping {
+                library_id: library,
+                root_path: "/title-first-scan".into(),
+                domain_id: "title-first-scan".into(),
+            }],
+            1_000
+        )
+        .await
+        .expect("install domain"));
+        let add = |name: &'static str| {
+            let store = Arc::clone(&store);
+            async move {
+                let mut facts = probe();
+                facts.dolby_vision.el_present = Some(true);
+                let id = store
+                    .upsert_file(
+                        item,
+                        &format!("/title-first-scan/{name}.mkv"),
+                        size,
+                        mtime,
+                        &facts,
+                    )
+                    .await
+                    .expect("title");
+                store.get_file(id).await.expect("file").expect("file")
+            }
+        };
+        let reopened = [add("reopened-a").await, add("reopened-b").await];
+        for file in &reopened {
+            let (demand, job) = active(&store, file.id, &scanner, 1_000).await;
+            assert!(matches!(
+                store
+                    .publish_dv_title_job(publication(&demand, &job, &scanner, 1_001))
+                    .await
+                    .expect("scanned"),
+                JobPublishOutcome::Published { .. }
+            ));
+        }
+        // The first scans: newer generations, each with its waiting job. The
+        // seed file is one of them.
+        let mut waiting = Vec::new();
+        for file in [add("scan-a").await, add("scan-b").await] {
+            let demand = bound(&store, file.id, &scanner).await;
+            let EnqueueOutcome::Accepted { job_id, .. } =
+                enqueue(&store, &demand, &scanner, 1_002).await
+            else {
+                panic!("a first scan enqueues");
+            };
+            waiting.push((file.id, job_id));
+        }
+        let seed_file = demand_for_seed(&store, item, &scanner).await;
+        let mut reopened_ids: Vec<_> = reopened.iter().map(|file| file.id).collect();
+        let mut swept = store
+            .reopen_stale_dv_m7_titles(
+                &"d".repeat(64),
+                plurx_core::transcode::dv_refit::FIT_VERSION,
+                16,
+                1_003,
+            )
+            .await
+            .expect("M7 sweep");
+        swept.sort_unstable();
+        reopened_ids.sort_unstable();
+        assert_eq!(swept, reopened_ids, "{backend}: both titles reopen");
+
+        // Every title is tried in vain, turn after turn. Whenever a turn offers a reopened
+        // title, it has offered every first scan before it.
+        let scans: std::collections::BTreeSet<i64> = waiting
+            .iter()
+            .map(|(id, _)| *id)
+            .chain([seed_file])
+            .collect();
+        let mut cursor = TitleMaintenanceCursor::default();
+        let mut evaluations = 0;
+        for _ in 0..12 {
+            let rows = turn(&store, &mut cursor, &scanner).await;
+            let mut tried = std::collections::BTreeSet::new();
+            for row in &rows {
+                if reopened_ids.contains(&row.file_id) {
+                    evaluations += 1;
+                    assert_eq!(tried, scans, "{backend}: an evaluation went ahead");
+                } else {
+                    tried.insert(row.file_id);
+                }
+                cursor.examined(row, &scanner);
+            }
+            assert!(
+                rows.first().is_some_and(|row| scans.contains(&row.file_id)),
+                "{backend}: a turn on a freed disk starts with a first scan"
+            );
+        }
+        // Scans that cannot start here never hold evaluations back for good.
+        assert!(evaluations >= 4, "{backend}: evaluations starved");
+
+        // Each time the disk frees, the next first scan has the reader, also
+        // when the walk stopped partway through the scans it had to try.
+        for _ in 0..scans.len() {
+            let mut claimed = None;
+            for _ in 0..3 {
+                let rows = turn(&store, &mut cursor, &scanner).await;
+                if let Some(row) = rows.first() {
+                    cursor.examined(row, &scanner);
+                    claimed = Some(row.clone());
+                    break;
+                }
+            }
+            let row = claimed.expect("work waits");
+            assert!(
+                scans.contains(&row.file_id),
+                "{backend}: a reopened title took a first scan's reader"
+            );
+            cursor.claimed(&row, &scanner);
+            let job_id = match row.queued_job_id.clone() {
+                Some(id) => id,
+                None => {
+                    let demand = bound(&store, row.file_id, &scanner).await;
+                    let EnqueueOutcome::Accepted { job_id, .. } =
+                        enqueue(&store, &demand, &scanner, 2_000).await
+                    else {
+                        panic!("a first scan enqueues");
+                    };
+                    job_id
+                }
+            };
+            let job = claim(&store, &job_id, 2_000).await;
+            let demand = demand(&store, row.file_id, &scanner).await;
+            assert!(matches!(
+                store
+                    .publish_dv_title_job(publication(&demand, &job, &scanner, 2_001))
+                    .await
+                    .expect("scanned"),
+                JobPublishOutcome::Published { .. }
+            ));
+        }
+        // With no first scan left the reopened titles follow at once.
+        let mut last = Vec::new();
+        for _ in 0..2 {
+            let rows = turn(&store, &mut cursor, &scanner).await;
+            last.extend(rows.iter().map(|row| row.file_id));
+            for row in &rows {
+                cursor.examined(row, &scanner);
+            }
+        }
+        assert!(
+            reopened_ids.iter().all(|id| last.contains(id)),
+            "{backend}: evaluations run once the scans are done"
+        );
+    })
+    .await;
+}
+
+/// One title reopened over its stored aggregate, and `count` titles that wait
+/// for their first scan. Returns the reopened file, then the waiting ones.
+async fn one_reopened_and_waiting(
+    store: &Arc<dyn Store>,
+    scanner: &str,
+    name: &str,
+    count: usize,
+) -> (i64, Vec<i64>) {
+    let reopened = seed_playback(store, name).await;
+    let (demand, job) = active(store, reopened.id, scanner, 1_000).await;
+    assert!(matches!(
+        store
+            .publish_dv_title_job(publication(&demand, &job, scanner, 1_001))
+            .await
+            .expect("scanned"),
+        JobPublishOutcome::Published { .. }
+    ));
+    let mut waiting = Vec::new();
+    for index in 0..count {
+        waiting.push(add_waiting(store, &reopened, name, index).await);
+    }
+    assert_eq!(
+        store
+            .reopen_stale_dv_m7_titles(
+                &"d".repeat(64),
+                plurx_core::transcode::dv_refit::FIT_VERSION,
+                16,
+                1_003,
+            )
+            .await
+            .expect("M7 sweep"),
+        [reopened.id]
+    );
+    (reopened.id, waiting)
+}
+
+async fn add_waiting(store: &Arc<dyn Store>, beside: &MediaFile, name: &str, index: usize) -> i64 {
+    store
+        .upsert_file(
+            beside.item_id,
+            &format!("/{name}/waiting-{index}.mkv"),
+            beside.size,
+            beside.mtime,
+            &probe(),
+        )
+        .await
+        .expect("waiting title")
+}
+
+#[tokio::test]
+async fn refused_scans_filling_whole_pages_do_not_stop_evaluations() {
+    for count in [127, 128, 129] {
+        for_each_backend(|store, backend| async move {
+            let scanner = "a".repeat(64);
+            let (reopened, waiting) =
+                one_reopened_and_waiting(&store, &scanner, "title-full-pages", count).await;
+            let mut cursor = TitleMaintenanceCursor::default();
+            let mut offered = 0;
+            for _ in 0..8 {
+                let page = cursor
+                    .next_page(store.as_ref(), &scanner, 1, 2_000)
+                    .await
+                    .expect("turn");
+                let order: Vec<_> = page.demands.iter().map(|row| row.file_id).collect();
+                if let Some(at) = order.iter().position(|id| *id == reopened) {
+                    offered += 1;
+                    assert!(
+                        order[..at].contains(&waiting[0]),
+                        "{backend}/{count}: the oldest scan was not tried first"
+                    );
+                }
+                for row in &page.demands {
+                    cursor.examined(row, &scanner);
+                }
+            }
+            assert!(offered >= 2, "{backend}/{count}: offered {offered} times");
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn evaluations_wait_out_a_long_lap_in_which_a_scan_was_claimed() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let (reopened, waiting) =
+            one_reopened_and_waiting(&store, &scanner, "title-long-lap", 130).await;
+        let mut cursor = TitleMaintenanceCursor::default();
+        let mut offered = Vec::new();
+        for index in 0..8 {
+            let rows = cursor
+                .next_page(store.as_ref(), &scanner, 1, 2_000)
+                .await
+                .expect("turn")
+                .demands;
+            if index == 2 {
+                assert_eq!(rows.last().map(|row| row.file_id), Some(waiting[127]));
+            }
+            if rows.iter().any(|row| row.file_id == reopened) {
+                offered.push(index);
+            }
+            for row in &rows {
+                cursor.examined(row, &scanner);
+                if index == 0 {
+                    // The lap's only claim; its title waits again at once.
+                    cursor.claimed(row, &scanner);
+                    break;
+                }
+            }
+        }
+        // Turn 2 wraps to the oldest after a lap with a claim, turn 3 after
+        // one without.
+        assert_eq!(offered.first(), Some(&3), "{backend}: {offered:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_arriving_title_does_not_let_an_evaluation_pass_the_older_scans() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let (reopened, mut waiting) =
+            one_reopened_and_waiting(&store, &scanner, "title-arrival", 3).await;
+        let beside = store.get_file(reopened).await.expect("read").expect("file");
+        let mut cursor = TitleMaintenanceCursor::default();
+        for index in 3..7 {
+            let rows = cursor
+                .next_page(store.as_ref(), &scanner, 1, 2_000)
+                .await
+                .expect("turn")
+                .demands;
+            let ahead: std::collections::BTreeSet<_> = rows
+                .iter()
+                .map(|row| row.file_id)
+                .take_while(|id| *id != reopened)
+                .collect();
+            assert_eq!(ahead, waiting.iter().copied().collect(), "{backend}");
+            for row in &rows {
+                cursor.examined(row, &scanner);
+            }
+            waiting.push(add_waiting(&store, &beside, "title-arrival", index).await);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn scans_that_keep_handing_themselves_back_do_not_stop_evaluations() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let (reopened, waiting) =
+            one_reopened_and_waiting(&store, &scanner, "title-yielding", 3).await;
+        let mut cursor = TitleMaintenanceCursor::default();
+        // Whatever stands first is claimed. A scan then yields uncharged and
+        // waits again; an evaluation is refused, so the turn goes on.
+        let mut claims = std::collections::BTreeMap::new();
+        let mut evaluations = 0;
+        for _ in 0..16 {
+            let rows = cursor
+                .next_page(store.as_ref(), &scanner, 1, 2_000)
+                .await
+                .expect("turn")
+                .demands;
+            for row in &rows {
+                cursor.examined(row, &scanner);
+                if row.file_id == reopened {
+                    evaluations += 1;
+                } else {
+                    cursor.claimed(row, &scanner);
+                    *claims.entry(row.file_id).or_insert(0) += 1;
+                    break;
+                }
+            }
+        }
+        assert!(evaluations >= 3, "{backend}: {evaluations} evaluations");
+        for id in waiting {
+            assert!(
+                claims.get(&id).is_some_and(|count| *count >= 3),
+                "{backend}: the scans take turns: {claims:?}"
+            );
+        }
+    })
+    .await;
+}
+
+/// The one demand of `item` that is neither added title.
+async fn demand_for_seed(store: &Arc<dyn Store>, item: i64, scanner: &str) -> i64 {
+    let mut found = Vec::new();
+    for demand in store
+        .dv_title_demands(scanner, 0, 1_000)
+        .await
+        .expect("demands")
+    {
+        let file = store
+            .get_file(demand.file_id)
+            .await
+            .expect("file")
+            .expect("file");
+        if file.item_id == item && !file.path.to_string_lossy().contains("scan-") {
+            found.push(demand.file_id);
+        }
+    }
+    assert_eq!(found.len(), 1, "the seed title waits for its first scan");
+    found[0]
 }
 
 #[tokio::test]
