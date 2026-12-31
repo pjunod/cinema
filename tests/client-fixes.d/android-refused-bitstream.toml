@@ -9,7 +9,7 @@ test_anchor = "fun aRefusedBitstreamCostsTheSoundFormatAndNotThePicture()"
 
 [[fixes]]
 id = "android.busy-server-keeps-the-ordinary-start"
-commits = ["6d21f752ebc73af5ebfa2f19d62e872d3db80e08"]
+commits = ["6d21f752ebc73af5ebfa2f19d62e872d3db80e08", "16a73f43f073c61f0bc3e8b60195405c297faace"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/ContinuousEnrollment.kt"
 source_anchor = "internal class OrdinaryInstead("
 test = "clients/android/app/src/test/java/tv/plurx/app/player/ContinuousEnrollmentTest.kt"
