@@ -52,11 +52,14 @@ esac
 
 
 TURN_DOCKER_STUB = """#!/bin/sh
+for ref; do :; done
+file="$STUB_TAG"
+case "$ref" in *:deploy-turn-cleared) file="$STUB_TAG.cleared" ;; esac
 case "$1" in
-  pull) [ -f "$STUB_TAG" ] || { echo "manifest unknown" >&2; exit 1; } ;;
-  import) cat >/dev/null; printf '%s\\n' "$5" | sed 's/^LABEL tv.plurx.deploy-turn="//; s/"$//' > "$STUB_TAG.local" ;;
-  push) cp "$STUB_TAG.local" "$STUB_TAG"; cat "$STUB_TAG" >> "$STUB_TAG.log" ;;
-  image) case "$2 $4" in *tv.plurx.deploy-turn*) cat "$STUB_TAG" ;; "rm "*) ;; *) exit 97 ;; esac ;;
+  pull) [ -f "$file" ] || { echo "manifest unknown" >&2; exit 1; } ;;
+  import) cat >/dev/null; printf '%s\\n' "$5" | sed 's/^LABEL tv.plurx.deploy-turn="//; s/"$//' > "$file.local" ;;
+  push) cp "$file.local" "$file"; cat "$file" >> "$file.log" ;;
+  image) case "$2 $4" in *tv.plurx.deploy-turn*) cat "$file" ;; "rm "*) ;; *) exit 97 ;; esac ;;
   *) exit 98 ;;
 esac
 """
@@ -314,6 +317,7 @@ class FakeRegistry:
         self.slow: dict[str, float] = {}  # a host's first write takes this long
         self.slow_reads: dict[str, list[float]] = {}  # and its first reads these
         self.unreported: dict[str, float] = {}  # a first write that lands, then reports a timeout
+        self.void: list[str] = []  # the claims an operator reset
 
     def _check(self) -> None:
         if self.down is not None:
@@ -325,6 +329,16 @@ class FakeRegistry:
         self.hosts.sleep(times.pop(0) if times else 0.5)
         self._check()
         return value
+
+    def cleared(self) -> list[str]:
+        self.hosts.sleep(0.5)
+        self._check()
+        return list(self.void)
+
+    def clear(self, owner: str) -> None:
+        self.hosts.sleep(2)
+        self._check()
+        self.void.append(owner)
 
     def write(self, value: str) -> None:
         host = value.split()[0]
@@ -355,7 +369,6 @@ class DeployTurnCase(unittest.TestCase):
         def work() -> None:
             age = self.script.take_turn(self.registry, name, name, delay,
                                   self.hosts.sleep, self.hosts.clock)
-            count = self.script.resets(self.registry.value)
             self.events.append((name, "start", self.hosts.now))
             found = self.image
             seconds = 60 if found else build
@@ -368,7 +381,7 @@ class DeployTurnCase(unittest.TestCase):
                     self.image = True
                 return self.hosts.now < end
             self.script.hold_turn(self.registry, name, name, 1,
-                                  self.hosts.sleep, self.hosts.clock, running, age, count)
+                                  self.hosts.sleep, self.hosts.clock, running, age)
             self.events.append((name, "end", self.hosts.now))
         return work
 
@@ -808,7 +821,7 @@ class DeployTurnCase(unittest.TestCase):
         script, registry, hosts = self.script, self.registry, self.hosts
         def operator() -> None:
             hosts.sleep(200)
-            self.assertEqual(script.reset(registry, hosts.sleep).split()[0], "a")
+            self.assertEqual(script.reset(registry).split()[0], "a")
             self.events.append(("operator", "reset", hosts.now))
         # b's claim is on the tag well before a's holder looks again.
         hosts.run(a=self.deploy("a", build=5000), b=self.deploy("b", build=3000, delay=30),
@@ -816,26 +829,56 @@ class DeployTurnCase(unittest.TestCase):
         at = {(name, what): when for name, what, when in self.events}
         self.assertLess(at["b", "start"], at["operator", "reset"] + 150)
         self.assertLess(at["a", "end"], at["b", "end"])
-        self.assertEqual(registry.value, "free 1")
-        # The next deploys take turns as before, under the new count.
+        self.assertEqual(registry.value, "free")
+        # The next deploys take turns as before.
         self.events.clear()
         self.image = False
         hosts.now = 0.0
         hosts.run(c=self.deploy("c"), d=self.deploy("d"))
         self.assertSerial("cd")
         self.assertEqual(len(self.kinds("build")), 1)
-        self.assertEqual(registry.value, "free 1")
+        self.assertEqual(registry.value, "free")
 
-    def test_a_refresh_that_lands_on_a_reset_does_not_undo_it(self):
+    def test_a_refresh_that_lands_long_after_a_reset_does_not_undo_it(self):
         script, registry, hosts = self.script, self.registry, self.hosts
-        registry.value = "a 4 a"
-        def refresh() -> None:
-            hosts.sleep(5)
-            registry.value = "a 5 a"
-        hosts.run(operator=lambda: script.reset(registry, hosts.sleep), refresh=refresh)
-        self.assertEqual(registry.value, "free 1")
-        self.assertEqual(script.reset(registry), "free 1")  # nothing held: nothing written
-        self.assertEqual(registry.value, "free 1")
+        for lands in (1, 8, 20, 60, 200):
+            with self.subTest(lands=lands):
+                self.setUp()
+                script, registry, hosts = self.script, self.registry, self.hosts
+                registry.value = "a 4 a"
+                def operator() -> None:
+                    script.reset(registry)
+                    self.assertEqual(script.holder(registry), "")
+                def refresh() -> None:
+                    hosts.sleep(lands)
+                    registry.value = "a 5 a"
+                hosts.run(operator=operator, refresh=refresh, b=self.deploy("b", build=600))
+                self.assertLess(self.events[0][2], 60 if lands < 60 else 100)
+                self.assertEqual(registry.value, "free")
+                self.assertEqual(script.describe("a 5 a"), "held by a")
+
+    def test_an_interrupted_claim_that_lands_late_is_still_freed(self):
+        registry, hosts = self.registry, self.hosts
+        def lands() -> None:
+            hosts.sleep(12)
+            registry.value = "a 0 a"
+        hosts.run(late=lands, holder=lambda: self.script.hold_turn(
+            registry, "a", "a", 1, hosts.sleep, hosts.clock, lambda _pid: False, linger=30))
+        self.assertEqual(registry.value, "free")
+
+    def test_a_second_ctrl_c_still_stops_the_early_compile(self):
+        early = mock.Mock()
+        early.cancel.side_effect = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        before = signal.getsignal(signal.SIGTERM)
+        with mock.patch.dict(os.environ, {
+                "PLURX_IMAGE_REPOSITORY": REPOSITORY, "PLURXD_VARIANT": "cluster",
+                "PLURX_DEPLOY_TURN_DELAY": "0"}), \
+                mock.patch.object(self.script, "identity", return_value="a"), \
+                mock.patch.object(self.script, "EarlyBuild", return_value=early), \
+                mock.patch.object(self.script, "take_turn", side_effect=KeyboardInterrupt):
+            self.assertRaises(KeyboardInterrupt, self.script.turn, 1)
+        early.cancel.assert_called_once()
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
     def test_ctrl_c_ends_the_recipe_and_not_only_the_step_it_reached(self):
         lines = [line for line in (ROOT / "Makefile").read_text(encoding="utf-8").splitlines()
@@ -870,12 +913,16 @@ class DeployTurnCase(unittest.TestCase):
                 return result.returncode, result.stdout
             self.assertIn("left behind by an interrupted deploy on this host", ask("status")[1])
             self.assertIn("cleared", ask("reset")[1])
-            self.assertEqual(tag.read_text().strip(), "free 1")
+            self.assertEqual(tag.read_text().strip(), "free")
+            # Its last refresh lands now, and changes nothing.
+            tag.write_text((directory / "tag.cleared").read_text().strip() + " 1 a\n", encoding="utf-8")
             self.assertEqual(ask("status"), (0, "deploy turn: free\n"))
             self.assertEqual(ask("reset"), (0, "deploy turn: already free\n"))
             self.assertIn("not used", ask("status", PLURX_IMAGE_REPOSITORY="")[1])
             stub.write_text("#!/bin/sh\necho refused >&2\nexit 1\n", encoding="utf-8")
             self.assertEqual(ask("reset"), (1, ""))
+            stub.unlink()
+            self.assertEqual(ask("status", PATH=str(directory)), (1, ""))
 
     def test_a_deploy_interrupted_while_its_claim_settles_frees_the_turn(self):
         """No holder runs yet, so nothing else would free the claim for eight minutes."""

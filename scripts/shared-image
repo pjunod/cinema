@@ -46,8 +46,9 @@ refreshing is passed over, and a registry that cannot carry the turn leaves each
 host deploying on its own. A claim names the machine and the recipe shell it
 belongs to, so a host passes over its own ended deploy at once.
 
-`status` prints who holds the turn. `reset` frees it whoever holds it: a deploy
-still running carries on, but gives the turn up instead of writing it back.
+`status` prints who holds the turn. `reset` clears it whoever holds it: a deploy
+still running carries on, but gives the turn up. The claims it cleared are named
+by a second tag that only a reset writes, so no late refresh can undo it.
 
 Sharing applies only when it is safe to name the image by its commit:
 
@@ -103,6 +104,8 @@ TRANSFER_TIMEOUT = 900
 
 # One fixed tag, so taking turns leaves one tag behind, not one per deploy.
 TURN_TAG = "deploy-turn"
+CLEARED_TAG = "deploy-turn-cleared"
+CLEARED_KEPT = 8         # the last claims reset; an older one has no holder left
 TURN_LABEL = "tv.plurx.deploy-turn"
 TURN_PLATFORM = "linux/amd64"   # it never runs; one value lets every host read it
 TURN_TIMEOUT = 30        # one Docker command on the turn, so a refresh is bounded
@@ -310,15 +313,13 @@ def setting(name: str) -> str:
 class Registry:
     """The turn as one label on an empty image: `<id> <beat> <host>`, or `free`.
 
-    Once an operator has reset the turn, both carry how often: `<id> <beat>.<resets>
-    <host>` and `free <resets>`. A holder that sees a higher count than its own
-    knows its turn was taken away, not overwritten by a late claim.
+    A second image names the claims an operator has reset. Holders never write it,
+    so a refresh already on its way cannot bring a cleared claim back to life.
     """
 
     def __init__(self, name: str) -> None:
-        self.ref = f"{name}:{TURN_TAG}"
+        self.ref, self.cleared_ref = f"{name}:{TURN_TAG}", f"{name}:{CLEARED_TAG}"
         self.claimed = False  # whether this process may have left a claim there
-        self.resets = 0       # the count this process's claim was made under
 
     @contextlib.contextmanager
     def _alone(self):
@@ -338,64 +339,56 @@ class Registry:
         finally:
             os.close(directory)
 
-    def _forget(self) -> None:
+    def _forget(self, ref: str) -> None:
         """Drop the local copy. Slow here says nothing about the registry."""
         try:
-            run("docker", "image", "rm", self.ref, timeout=TURN_TIMEOUT)
+            run("docker", "image", "rm", ref, timeout=TURN_TIMEOUT)
         except subprocess.TimeoutExpired:
             pass
 
+    def _read(self, ref: str) -> str:
+        with self._alone():
+            result = run("docker", "pull", "--quiet", "--platform", TURN_PLATFORM, ref,
+                         timeout=TURN_TIMEOUT)
+            if result.returncode != 0:
+                detail = " ".join(result.stderr.split())
+                if MISSING_PATTERN.search(detail):
+                    return ""
+                raise Skip(f"cannot read {ref} ({detail})")
+            value = inspect(ref, "{{ index .Config.Labels \"%s\" }}" % TURN_LABEL, TURN_TIMEOUT)
+            self._forget(ref)
+            return value
+
+    def _write(self, ref: str, value: str) -> None:
+        with self._alone():
+            made = subprocess.run(
+                ["docker", "import", "--platform", TURN_PLATFORM, "--change", f'LABEL {TURN_LABEL}="{value}"', "-", ref],
+                input=EMPTY_TAR, capture_output=True, timeout=TURN_TIMEOUT)
+            if made.returncode != 0:
+                raise Skip(f"cannot make {ref} ({made.stderr.decode(errors='replace').strip()})")
+            pushed = run("docker", "push", "--quiet", ref, timeout=TURN_TIMEOUT)
+            self._forget(ref)
+            if pushed.returncode != 0:
+                raise Skip(f"cannot write {ref} ({' '.join(pushed.stderr.split())})")
+
     def read(self) -> str:
         """The current turn, or "" when no host has ever taken one."""
-        with self._alone():
-            return self._read()
-
-    def _read(self) -> str:
-        result = run("docker", "pull", "--quiet", "--platform", TURN_PLATFORM, self.ref,
-                     timeout=TURN_TIMEOUT)
-        if result.returncode != 0:
-            detail = " ".join(result.stderr.split())
-            if MISSING_PATTERN.search(detail):
-                return ""
-            raise Skip(f"cannot read {self.ref} ({detail})")
-        value = inspect(self.ref, "{{ index .Config.Labels \"%s\" }}" % TURN_LABEL, TURN_TIMEOUT)
-        self._forget()
-        return value
+        return self._read(self.ref)
 
     def write(self, value: str) -> None:
         self.claimed = True  # first: an interrupted push may still have landed
-        with self._alone():
-            self._write(value)
+        self._write(self.ref, value)
 
-    def _write(self, value: str) -> None:
-        made = subprocess.run(
-            ["docker", "import", "--platform", TURN_PLATFORM, "--change", f'LABEL {TURN_LABEL}="{value}"', "-", self.ref],
-            input=EMPTY_TAR, capture_output=True, timeout=TURN_TIMEOUT)
-        if made.returncode != 0:
-            raise Skip(f"cannot make {self.ref} ({made.stderr.decode(errors='replace').strip()})")
-        pushed = run("docker", "push", "--quiet", self.ref, timeout=TURN_TIMEOUT)
-        self._forget()
-        if pushed.returncode != 0:
-            raise Skip(f"cannot write {self.ref} ({' '.join(pushed.stderr.split())})")
+    def cleared(self) -> list[str]:
+        """The ids of the claims an operator has reset, newest last."""
+        return self._read(self.cleared_ref).split()
+
+    def clear(self, owner: str) -> None:
+        self._write(self.cleared_ref, " ".join([*self.cleared(), owner][-CLEARED_KEPT:]))
 
 
 def held(value: str) -> bool:
     return len(value.split()) == 3
-
-
-def resets(value: str) -> int:
-    """How often the turn had been reset when `value` was written."""
-    words = value.split()
-    count = words[1].partition(".")[2] if held(value) else "".join(words[1:2])
-    return int(count) if count.isdecimal() else 0
-
-
-def claim(me: str, beat: int, host: str, count: int) -> str:
-    return f"{me} {beat}.{count} {host}" if count else f"{me} {beat} {host}"
-
-
-def freed(count: int) -> str:
-    return f"free {count}" if count else "free"
 
 
 def machine() -> str:
@@ -534,6 +527,8 @@ def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
                     sleep(TURN_HANDBACK)
                     continue
                 owner = ""
+            if owner and owner in registry.cleared():
+                owner = ""
             if owner and early:
                 early.cancel()
             if owner != holder:
@@ -557,8 +552,7 @@ def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
                 sleep(delay + random.uniform(0, TURN_JITTER))
                 continue
             claimed, settled = looked, False
-            registry.resets = resets(value)
-            registry.write(claim(me, 0, host, registry.resets))
+            registry.write(f"{me} 0 {host}")
             written = clock()
             if early:
                 early.start()
@@ -593,8 +587,11 @@ def alive(pid: int) -> bool:
 
 def hold_turn(registry, me: str, host: str, pid: int, sleep=time.sleep,
               clock=time.monotonic, running=alive, age: float = 0,
-              count: int = 0) -> None:
-    """Refresh the turn, last written `age` seconds ago, until the deploy's shell ends; then free it."""
+              linger: float = 0) -> None:
+    """Refresh the turn, last written `age` seconds ago, until the deploy's shell ends; then free it.
+
+    `linger` keeps looking that much longer for a claim whose push was interrupted.
+    """
     beat, tried, written = 0, clock() - age, clock() - age
     while running(pid):
         if clock() - tried >= TURN_REFRESH:
@@ -603,40 +600,44 @@ def hold_turn(registry, me: str, host: str, pid: int, sleep=time.sleep,
                 # Another host's turn here is a late claim that landed on this
                 # one, unless this turn went unrefreshed long enough to be passed
                 # over. Then the other host is deploying: leave the turn to it.
-                value = registry.read()
-                if resets(value) > count:
+                if me in registry.cleared():
                     return  # an operator gave the turn away
-                if value.split()[:1] != [me] and clock() - written >= TURN_STALE:
+                if registry.read().split()[:1] != [me] and clock() - written >= TURN_STALE:
                     return
-                registry.write(claim(me, beat, host, count))
+                registry.write(f"{me} {beat} {host}")
                 written = clock()
             except Exception:  # noqa: BLE001 - the next refresh retries
                 pass
         sleep(1)
-    for _ in range(TURN_ERRORS):
+    errors, until = 0, clock() + linger
+    while errors < TURN_ERRORS:
         try:
             # A host that passed over this one owns the turn now: leave it alone.
-            value = registry.read()
-            if value.split()[:1] == [me]:
-                registry.write(freed(resets(value)))
-            return
+            if registry.read().split()[:1] == [me]:
+                registry.write("free")
+                return
+            if clock() >= until:
+                return
         except Exception:  # noqa: BLE001 - waiting hosts pass over it in the end
-            sleep(2)
+            errors += 1
+        sleep(2)
 
 
-def reset(registry, sleep=time.sleep) -> str:
-    """Free the turn whoever holds it, and return what it was."""
-    before = registry.read()
-    if not held(before):
-        return before
-    count = resets(before) + 1
-    for _ in range(TURN_ERRORS):
-        registry.write(freed(count))
-        # A refresh already on its way when that landed would put the old claim back.
-        sleep(TURN_HANDBACK)
-        if resets(registry.read()) >= count:
-            return before
-    raise Skip("the turn was claimed back each time; stop that deploy, then reset again")
+def holder(registry) -> str:
+    """The turn's current claim, or "" when it is free or an operator cleared it."""
+    value = registry.read()
+    return value if held(value) and value.split()[0] not in registry.cleared() else ""
+
+
+def reset(registry) -> str:
+    """Clear the turn whoever holds it, and return the claim it was."""
+    before = holder(registry)
+    if before:
+        registry.clear(before.split()[0])
+        # That decides it. This is for hosts whose older checkout reads one tag.
+        if registry.read().split()[:1] == before.split()[:1]:
+            registry.write("free")
+    return before
 
 
 def describe(value: str) -> str:
@@ -655,25 +656,25 @@ def operate(action: str) -> int:
     try:
         registry = Registry(repository())
         if action == "status":
-            print(f"deploy turn: {describe(registry.read())}")
+            print(f"deploy turn: {describe(holder(registry))}")
         else:
             before = reset(registry)
-            print(f"deploy turn: cleared; it was {describe(before)}" if held(before)
+            print(f"deploy turn: cleared; it was {describe(before)}" if before
                   else "deploy turn: already free")
     except Unconfigured:
         print("deploy turn: not used, because PLURX_IMAGE_REPOSITORY is not set")
-    except (Skip, subprocess.TimeoutExpired) as error:
+    except (Skip, OSError, subprocess.TimeoutExpired) as error:
         note(str(error))
         return 1
     return 0
 
 
-def start_holder(me: str, host: str, pid: int, age: float = 0, count: int = 0) -> None:
+def start_holder(me: str, host: str, pid: int, age: float = 0, linger: float = 0) -> None:
     """Hold the turn until `pid` ends, then free it, whatever ends this process."""
     # Its own session: Ctrl-C ends the deploy, and the holder then frees the turn.
     subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), "hold", "--pid", str(pid), f"--me={me}",
-         f"--host={host}", f"--age={age:.0f}", f"--resets={count}"], start_new_session=True,
+         f"--host={host}", f"--age={age:.0f}", f"--linger={linger:.0f}"], start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -709,15 +710,18 @@ def turn(pid: int) -> None:
         except Skip as skip:
             note(f"{skip}; deploying without taking turns")
         else:
-            start_holder(me, host, pid, age, registry.resets)
+            start_holder(me, host, pid, age)
             holding = True
         if early:
             early.finish()
     except BaseException:
+        # A second Ctrl-C must not cut this short. Not SIG_IGN: the holder would inherit it.
+        for number in previous:
+            signal.signal(number, lambda *_: None)
         # Until the holder starts, nothing else would free a claim: every host,
         # this one included, would wait for a deploy that has already ended.
         if registry.claimed and not holding:
-            start_holder(me, host, os.getpid())
+            start_holder(me, host, os.getpid(), linger=TURN_TIMEOUT)
         if early:
             early.cancel()
         raise
@@ -765,7 +769,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--me", default="", help=argparse.SUPPRESS)
     parser.add_argument("--host", default="", help=argparse.SUPPRESS)
     parser.add_argument("--age", type=float, default=0, help=argparse.SUPPRESS)
-    parser.add_argument("--resets", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--linger", type=float, default=0, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.action in ("status", "reset"):
         return operate(args.action)
@@ -777,8 +781,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "turn":
             turn(args.pid)
         elif args.action == "hold":
-            hold_turn(Registry(repository()), args.me, args.host, args.pid, age=args.age,
-                      count=args.resets)
+            hold_turn(Registry(repository()), args.me, args.host, args.pid, age=args.age, linger=args.linger,
+                      running=lambda pid: alive(pid) and not ended(args.me))
         else:
             settle()
     except Unconfigured:
