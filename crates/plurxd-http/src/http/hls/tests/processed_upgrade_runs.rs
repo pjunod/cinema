@@ -1618,6 +1618,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
             dolby_vision_profile: profile81.then_some(8),
             fel: Some(true),
             may_wait_for_private_runway: false,
+            viewer: None,
         }),
         None,
     )
@@ -1997,6 +1998,7 @@ async fn staging_a_processing_delivery_registers_an_upgrade_successor() {
             dolby_vision_profile: None,
             fel: None,
             may_wait_for_private_runway: false,
+            viewer: None,
         }),
         None,
     );

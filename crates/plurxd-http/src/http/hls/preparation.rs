@@ -3039,6 +3039,9 @@ pub(super) struct StagedProcessingDelivery {
     pub(super) dolby_vision_profile: Option<u8>,
     pub(super) fel: Option<bool>,
     pub(super) may_wait_for_private_runway: bool,
+    /// Where the viewer was when staging was asked for, so that a skip while
+    /// it reserves and primes is still seen as one.
+    pub(super) viewer: Option<(i64, std::time::Instant)>,
 }
 
 /// [`stage_prepared_successor_with_prime`] under identities the caller minted.
@@ -4037,7 +4040,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     PreparationStageRefusal::FelRunwayUnavailable,
                 );
             };
-            let mut seen: Option<(i64, Instant)> = None;
+            let mut seen = processing.and_then(|delivery| delivery.viewer);
             let mut sought = false;
             let fill = async {
                 loop {
@@ -4049,7 +4052,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                         sought |= seen.is_some_and(|(then, at)| {
                             viewer_sought_forward(then, now, at.elapsed())
                         });
-                        seen = Some((now, Instant::now()));
+                        seen = Some((now, std::time::Instant::now()));
                         if now > resume_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS) {
                             return Err(if sought {
                                 VIEWER_MOVED

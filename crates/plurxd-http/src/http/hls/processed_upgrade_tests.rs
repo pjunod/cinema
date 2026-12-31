@@ -817,6 +817,14 @@ fn only_a_jump_faster_than_playback_is_a_seek() {
     assert!(!viewer_sought_forward(10_000, 11_500, poll), "a correction");
     assert!(!viewer_sought_forward(10_000, 9_000, poll), "backward");
     assert!(viewer_sought_forward(10_000, 20_000, poll));
+    // The 10 s skip, however long staging had been running.
+    for seconds in [0, 5, 20] {
+        assert!(viewer_sought_forward(
+            10_000,
+            20_000 + seconds * 1_000,
+            std::time::Duration::from_secs(seconds as u64)
+        ));
+    }
     // A slow poll is elapsed playback, not a seek.
     assert!(!viewer_sought_forward(
         10_000,

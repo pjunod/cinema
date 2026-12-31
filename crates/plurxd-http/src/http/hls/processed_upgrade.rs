@@ -45,8 +45,9 @@ pub(super) use qualification::tests::pending_qualification_fixture;
 /// dropped at the next registration, not by a timer.
 const FIRST_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 /// How long an upgrade whose viewer left its switch waits for them to play on.
-/// Its first frame was shown long ago; the session's end removes it sooner.
-const MOVED_VIEWER_WINDOW: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
+/// Its first frame was shown long ago. An explicit end of the session removes
+/// it sooner; an abandoned one is dropped at a registration after this.
+const MOVED_VIEWER_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 fn waiting_window(viewer_moves: u8) -> std::time::Duration {
     if viewer_moves == 0 {
@@ -1223,11 +1224,19 @@ pub(super) fn leaves_private_runway_lead(
     }
 }
 
+/// How far ahead of the viewer a private runway starts to be rendered.
+fn private_runway_lead_ms() -> i64 {
+    i64::try_from(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET.as_millis())
+        .unwrap_or(i64::MAX)
+        .saturating_add(SUCCESSOR_MAX_HEAD_START_MS)
+}
+
 /// Whether the viewer went from `then` to `now` faster than playback can: a
-/// forward seek. The allowance covers fast playback and a corrected estimate.
+/// forward seek. The allowance is for a corrected estimate, and is well under
+/// the smallest skip a player offers (10 s).
 pub(super) fn viewer_sought_forward(then: i64, now: i64, elapsed: std::time::Duration) -> bool {
     let elapsed = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
-    now.saturating_sub(then) > elapsed.saturating_mul(2).saturating_add(2_000)
+    now.saturating_sub(then) > elapsed.saturating_add(3_000)
 }
 
 pub(super) fn fel_minimum_runway(floor_ms: i64) -> std::ops::Range<i64> {
@@ -1316,9 +1325,7 @@ pub(super) async fn await_named_runway_client(
     route: &MediaSessionRoute,
     floor_ms: i64,
 ) -> i64 {
-    let trial_ms = i64::try_from(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET.as_millis())
-        .unwrap_or(i64::MAX);
-    let reach_ms = trial_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS);
+    let reach_ms = private_runway_lead_ms();
     let mut previous = None;
     loop {
         let named = match state
@@ -1860,8 +1867,13 @@ where
                 None => std::future::pending().await,
             }
         };
+        let asked = std::time::Instant::now();
         match tokio::select! {
-            start = runway_client_named => Ok((start, true)),
+            // Seeing the viewer move takes two looks. Only a longer wait makes
+            // the admission before the trial old enough to ask again.
+            start = runway_client_named => {
+                Ok((start, asked.elapsed() > std::time::Duration::from_secs(2)))
+            }
             waited = await_successor_start(
                 state,
                 intent,
@@ -1906,10 +1918,12 @@ where
     }
     // Admission may await Store reads. Keep its elapsed time out of the
     // successor's start without losing the future prepared-entry floor.
-    let film_time_ms = film_time_ms.max(bounded_film_ms(
+    let viewer_ms = bounded_film_ms(
         viewer_film_time_ms(state, intent, run).await,
         source.duration_ms,
-    ));
+    );
+    let viewer_seen = std::time::Instant::now();
+    let film_time_ms = film_time_ms.max(viewer_ms);
     let runway_client = may_wait_for_private_runway
         && (runway_vod
             || renders_private_runway_early(
@@ -1924,17 +1938,23 @@ where
                 state.hls_route_hooks.get().primes_prepared_successor(),
             ));
     let film_time_ms = match prepared_window.as_ref() {
-        // Everything the trial rendered is behind the viewer. A private runway
-        // starting at their own position could not be filled in time.
-        Some(window) if runway_client && film_time_ms >= window.end => {
+        // The viewer is already past the prepared start (a skip during the
+        // trial), so the lead is gone. A private runway starting under them can
+        // rarely be filled in time: render ahead of them again instead. The
+        // last attempt takes its chance.
+        Some(window)
+            if runway_client
+                && film_time_ms > window.start
+                && run.viewer_moves < MAX_VIEWER_MOVES =>
+        {
             tracing::info!(target: "plurxd::http::hls", session = %session, film_time_ms,
-                "processed upgrade waits: the viewer is past its prepared window");
+                "processed upgrade waits: the viewer is past its prepared start");
             return run.viewer_moved();
         }
-        // A reused root has no window of its own to start at. Leave the same
-        // lead, so its runway need not be filled from under the viewer.
+        // A reused root has no window of its own to start at. Leave the lead a
+        // trial would, so its runway need not be filled from under the viewer.
         None if runway_client => bounded_film_ms(
-            film_time_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS),
+            film_time_ms.saturating_add(private_runway_lead_ms()),
             source.duration_ms,
         ),
         _ => film_time_ms,
@@ -1984,6 +2004,7 @@ where
         dolby_vision_profile: root.encoding.preserves_processed_dv().then_some(8),
         fel: root.encoding.processed_fel(),
         may_wait_for_private_runway,
+        viewer: Some((viewer_ms, viewer_seen)),
     };
     // Held until staging returns: the successor's first preparation takes it
     // by its incarnation, and whatever it did not take is freed on drop.
@@ -2449,6 +2470,7 @@ async fn stage_verified_remote_fel(
             dolby_vision_profile: Some(8),
             fel: Some(true),
             may_wait_for_private_runway: false,
+            viewer: None,
         }),
         Some(&deferred),
     )
