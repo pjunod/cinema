@@ -4,6 +4,55 @@ import XCTest
 /// Encore's player with the remote: the option panels and More.
 @MainActor
 final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
+    /// Down from the controls opens About; Up and Back each return to the
+    /// control the viewer came from, and playback is left alone.
+    func testDownOpensAboutAndUpOrBackReturnsToTheSameControl() throws {
+        executionTimeAllowance = 300
+        let server = try TVNavigationServer(playableEpisode: true)
+        let app = openSignIn(origin: try server.start(), layout: .encore, defaults: ["plurx.theme": "marquee"])
+        defer { server.stop(); app.terminate() }
+        signInToFixture(in: app)
+        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 45), app.debugDescription)
+        let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "The Crossing")).firstMatch
+        reachForSetup(card, in: app, limit: 12)
+        remote.press(.select)
+        let play = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "Play")).firstMatch
+        XCTAssertTrue(play.waitForExistence(timeout: 15), app.debugDescription)
+        reachForSetup(play, in: app, limit: 12)
+        remote.press(.select)
+        let pause = app.buttons["player-play-pause"], more = app.buttons["player-more"]
+        let about = app.buttons["player-about"], words = app.descendants(matching: .any)["player-about-text"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 25), "\(server.requests) \(app.debugDescription)")
+        assertFocus(pause, in: app, context: "Encore player opens on Pause", timeout: 10)
+        XCTAssertTrue(about.exists, "The About handle is under the controls: \(app.debugDescription)")
+        XCTAssertFalse(words.exists, "Nothing about the title shows until it is asked for")
+
+        remote.press(.down)
+        assertFocus(about, in: app, context: "Down from Pause reaches About")
+        XCTAssertTrue(words.waitForExistence(timeout: 5), "About shows the title's words: \(app.debugDescription)")
+        XCTAssertEqual(pause.label, "Pause", "Opening About leaves playback running")
+        remote.press(.up)
+        assertFocus(pause, in: app, context: "Up from About returns to Pause")
+        waitUntil("About closes", app: app, timeout: 5) { !words.exists }
+
+        // From the far end of the row, and out with Back.
+        reachForSetup(more, in: app, limit: 8)
+        remote.press(.down)
+        assertFocus(about, in: app, context: "Down from More reaches About")
+        XCTAssertTrue(words.waitForExistence(timeout: 5), app.debugDescription)
+        remote.press(.menu)
+        assertFocus(more, in: app, context: "Back from About returns to More")
+        waitUntil("About closes on Back", app: app, timeout: 5) { !words.exists }
+        XCTAssertTrue(pause.exists, "Back closed About, not the controls")
+
+        // Up goes back to where the viewer was too, not to the nearest control.
+        remote.press(.down)
+        assertFocus(about, in: app, context: "Down from More reaches About again")
+        remote.press(.up)
+        assertFocus(more, in: app, context: "Up from About returns to More")
+        waitUntil("About closes on Up", app: app, timeout: 5) { !words.exists }
+    }
+
     func testMoreOpensOnTheCurrentChoiceAndBackRestoresIt() throws {
         executionTimeAllowance = 300
         let server = try TVNavigationServer(playableEpisode: true)

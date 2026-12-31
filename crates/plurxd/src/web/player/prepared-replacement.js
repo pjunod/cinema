@@ -1704,7 +1704,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
   let settled=false,priorMediaTime=null,advancingSteps=0;
   let priorFrame=null,targetFrame=null,frameSeconds=null;
   let incumbentFrame=null,lastIncumbentFrameAt=null;
-  let previousLag=null,trim=null,corrected=false;
+  let previousOffset=null,trim=null,corrected=false;
   const restoreRate=()=>{
     if(!trim) return true;
     try{ spare.playbackRate=trim.rate; }catch(e){ return false; }
@@ -1731,6 +1731,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       try{ cancelPlaybackVideoFrame(v,state.handoffFrameCallbackId); }catch(e){}
     state.handoffFrameCallbackId=null;
     if(!live()) return;
+    const pairRate=trim?trim.adjusted:Number(v.playbackRate);
     restoreRate();
     if(voluntary&&(p.waitAt||v.paused||v.seeking||bufferRunway(v)<10
       ||(p.directedChange?.autoMove?.retainIncumbent&&!preparedQualityProofReady(p,state)))){
@@ -1753,7 +1754,9 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     const driftMs=Math.round(Math.abs((spare.currentTime||0)-target)*1000);
     const buffered=preparedAlignedBuffered(spare);
     const callbackAgeMs=lastFrameAt==null?null:Math.round(performance.now()-lastFrameAt);
-    const diagnostic=`phase=${phase} video_callbacks=${videoCallbacks} `+
+    // Positive: the successor's picture is ahead of the incumbent's.
+    const offsetMs=Math.round(preparedFrameOffsetSeconds(incumbentFrame,targetFrame,pairRate)*1000);
+    const diagnostic=`phase=${phase} offset_ms=${Number.isFinite(offsetMs)?offsetMs:"none"} video_callbacks=${videoCallbacks} `+
       `bad_frames=${badFrames} `+
       `last_frame_age_ms=${callbackAgeMs==null?"none":callbackAgeMs} `+
       `drift_ms=${driftMs} ready_state=${spare.readyState} buffered=${buffered}`;
@@ -1782,7 +1785,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       return true;
     }
     const rate=Number(v.playbackRate);
-    if(Number(spare.playbackRate)!==(trim?trim.faster:rate)
+    if(Number(spare.playbackRate)!==(trim?trim.adjusted:rate)
       ||(trim&&rate!==trim.rate)||!preparedAlignedBuffered(spare)){
       finish(false,"lost-alignment");
       return true;
@@ -1798,8 +1801,9 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     // decoded one-frame tolerance and fresh evidence from both observers.
     if(trim){
       if(targetFrame===trim.successorFrame||incumbentFrame===trim.incumbentFrame) return false;
-      const offset=preparedFrameOffsetSeconds(incumbentFrame,targetFrame,trim.faster);
-      if(!Number.isFinite(frameSeconds)||!(offset>=-frameSeconds/2)) return false;
+      const offset=preparedFrameOffsetSeconds(incumbentFrame,targetFrame,trim.adjusted);
+      if(!Number.isFinite(frameSeconds)
+        ||!(trim.adjusted>rate?offset>=-frameSeconds/2:offset<=frameSeconds/2)) return false;
       if(!restoreRate()){ finish(false,"frame-alignment-rate");return true; }
       clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frame_rate",
         message:`prepared ${state.sessionId} restored rate after decoded offset reached ${Math.round(offset*1000)} ms`},playbackContext()));
@@ -1821,25 +1825,27 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       return true;
     }
     if(!state.hls||corrected||!Number.isFinite(frameSeconds)) return false;
-    // Converge the hidden decoder with the incumbent without flushing it.
-    // Wait for repeated lag and restore the viewer's rate before new proof.
-    const lag=-preparedFrameOffsetSeconds(incumbentFrame,targetFrame,rate);
-    if(!(lag>frameSeconds&&lag*1000<=PREPARED_ALIGN_SLACK_MS)){
-      previousLag=null;
+    // Converge the hidden decoder with the incumbent without flushing it:
+    // faster when it is behind, slower when it landed ahead. Wait for a
+    // repeated offset and restore the viewer's rate before new proof.
+    const offset=preparedFrameOffsetSeconds(incumbentFrame,targetFrame,rate);
+    if(!(Math.abs(offset)>frameSeconds&&Math.abs(offset)*1000<=PREPARED_ALIGN_SLACK_MS)){
+      previousOffset=null;
       return false;
     }
-    if(previousLag?.frame===targetFrame) return false;
-    const stable=previousLag&&Math.abs(previousLag.seconds-lag)<=frameSeconds/2;
-    previousLag={frame:targetFrame,seconds:lag};
-    const faster=Math.min(4,rate*1.5);
-    if(!stable||!(faster>rate)||!preparedAlignedBuffered(spare,lag)) return false;
+    if(previousOffset?.frame===targetFrame) return false;
+    const stable=previousOffset&&Math.abs(previousOffset.seconds-offset)<=frameSeconds/2;
+    previousOffset={frame:targetFrame,seconds:offset};
+    const behind=offset<0,adjusted=behind?Math.min(4,rate*1.5):rate/2;
+    if(!stable||(behind&&!(adjusted>rate))
+      ||!preparedAlignedBuffered(spare,behind?-offset:0)) return false;
     corrected=true;
-    try{ spare.playbackRate=faster; }
+    try{ spare.playbackRate=adjusted; }
     catch(e){ finish(false,"frame-alignment-rate");return true; }
-    trim={rate,faster,successorFrame:targetFrame,incumbentFrame};
+    trim={rate,adjusted,successorFrame:targetFrame,incumbentFrame};
     state.restorePreparedFrameRate=restoreRate;
     clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frame_rate",
-      message:`prepared ${state.sessionId} trimming decoded lag of ${Math.round(lag*1000)} ms at rate ${faster}`},playbackContext()));
+      message:`prepared ${state.sessionId} trimming decoded ${behind?"lag":"lead"} of ${Math.round(Math.abs(offset)*1000)} ms at rate ${adjusted}`},playbackContext()));
     return false;
   };
   const requestIncumbentFrame=()=>{
