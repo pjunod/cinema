@@ -5390,6 +5390,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # same background_work_loop join, and await_preparation_claim polls Stop and the output switch each second in
 # the claim's own select, so the poll ends with the claim. Neither owns a task, process or permit. The other
 # +14 are test-only bounds and polls in output_preparation_drain_tests.rs and output_preparation_turn.rs.
+# Idle takeover of a finish that waits on a busy peer: subtitle_translation/manager.rs
+# 9 -> 10 (one four-second deadline on the takeover).
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5751,7 +5753,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/subtitle_text_translation/manager.rs" = 1
 "crates/plurxd-media-core/src/subtitle_text_translation/mod.rs" = 2
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 12
-"crates/plurxd-media-core/src/subtitle_translation/manager.rs" = 9
+"crates/plurxd-media-core/src/subtitle_translation/manager.rs" = 10
 "crates/plurxd-media-core/src/subtitle_translation/mod.rs" = 3
 "crates/plurxd-media-core/src/subtitle_translation/promotion.rs" = 2
 "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs" = 6
