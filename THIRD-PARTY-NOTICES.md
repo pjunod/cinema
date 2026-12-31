@@ -1076,6 +1076,10 @@ binaries are built from are listed with their licenses in Tailscale's own
 
 ## Keeping this file honest
 
+[THIRD-PARTY-ADAPTED.toml](THIRD-PARTY-ADAPTED.toml) names every third-party file
+that plurx changed: its upstream, version, license and what differs. A test fails
+when a patch, a vendored tree or a file marked as derived is missing from it.
+
 This document is a claim about what is in the dependency graph, so it goes
 stale the moment the graph moves. `deny.toml` is the mechanical half:
 `cargo deny check licenses` fails the build on any license not on the
