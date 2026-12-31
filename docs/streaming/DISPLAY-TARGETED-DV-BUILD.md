@@ -116,13 +116,19 @@ number, becomes part of the recipe.
 |---|---|
 | none / unknown / ≤ 0 | **master** (today's behaviour) |
 | 1–399 | phase 3 SDR (100); until then, master |
-| 400–599 | 400 |
-| 600–999 | 600 |
-| 1000–1599 | 1000 |
+| 400–499 | 400 |
+| 500–599 | 500 |
+| 600–799 | 600 |
+| 800–999 | 800 |
+| 1000–1399 | 1000 |
+| 1400–1599 | 1400 |
 | 1600–1999 | 1600 |
-| 2000–3999 | 2000 |
+| 2000–2499 | 2000 |
+| 2500–2999 | 2500 |
+| 3000–3999 | 3000 |
 | 4000–4999 | 4000 |
-| ≥ 5000 | master |
+| 5000 | 5000 |
+| > 5000 | master |
 
 **Every range starts at its bucket value.** Rendering above the display's
 peak brings back the display-side clipping this work exists to remove, so
@@ -297,8 +303,8 @@ segments). This works with every encoder. The other options are ruled out:
 | Client | Peak source | Notes |
 |---|---|---|
 | Android / Android TV | `Display.getHdrCapabilities().desiredMaxLuminance` | This is the EDID "desired content max": often 0, sometimes a marketing number. Treat ≤ 0 or ≥ 5000 as unknown. The viewer can override it in settings. Re-send on display change (HDMI hot-plug on TV boxes). |
-| Web | Settings → Playback → "HDR display peak": Auto (unknown) / 400 / 600 / 1000 / 1600 / 2000 / 4000 | Browsers expose `(dynamic-range: high)` but no nits. The setting includes a PQ step-wedge pattern ("pick the highest step you can still tell apart"), because nobody knows their display's nits, and picking too high quietly brings clipping back. Stored per browser (localStorage is fine for this per-viewer convenience) and sent as `peak_source: viewer`. For a Pro/Studio Display XDR the suggested value is **1000** (sustained full-field), not the 1600 peak. |
-| Apple (iOS, tvOS) | Settings → Playback → "HDR display peak": Auto (unknown) / 400 / 600 / 1000 / 1600 / 2000 / 4000, added 2026-11-23 | Viewer-chosen only, sent as `peak_source: "viewer"`; Auto sends no peak. No automatic value is sent: EDR headroom × reference white has no fixed answer, because reference white moves with the brightness slider. The peak is unused on the native Dolby Vision route, but a Dolby Vision-capable device that is served an HDR10 transcode of a Dolby Vision title can still be display-targeted, and an HDR10-only display (Apple TV on an HDR10-only TV, Mac or iPad on an HDR10 monitor) is served HDR10 and gets the master grade unless the viewer picks a peak. A playback keeps the peak admitted at its first decision; a changed setting applies to the next playback. |
+| Web | Settings → Playback → "HDR display peak": Auto (unknown) / 400 / 500 / 600 / 800 / 1000 / 1400 / 1600 / 2000 / 2500 / 3000 / 4000 / 5000 | Browsers expose `(dynamic-range: high)` but no nits. The setting includes a PQ step-wedge pattern ("pick the highest step you can still tell apart"), because nobody knows their display's nits, and picking too high quietly brings clipping back. Stored per browser (localStorage is fine for this per-viewer convenience) and sent as `peak_source: viewer`. For a Pro/Studio Display XDR the suggested value is **1000** (sustained full-field), not the 1600 peak. |
+| Apple (iOS, tvOS) | Settings → Playback → "HDR display peak": Auto (unknown) / 400 / 500 / 600 / 800 / 1000 / 1400 / 1600 / 2000 / 2500 / 3000 / 4000 / 5000, added 2026-11-23 | Viewer-chosen only, sent as `peak_source: "viewer"`; Auto sends no peak. No automatic value is sent: EDR headroom × reference white has no fixed answer, because reference white moves with the brightness slider. The peak is unused on the native Dolby Vision route, but a Dolby Vision-capable device that is served an HDR10 transcode of a Dolby Vision title can still be display-targeted, and an HDR10-only display (Apple TV on an HDR10-only TV, Mac or iPad on an HDR10 monitor) is served HDR10 and gets the master grade unless the viewer picks a peak. A playback keeps the peak admitted at its first decision; a changed setting applies to the next playback. |
 
 ### Phase 2: closed-form Dolby display management (L1, L3, L2, L8)
 

@@ -229,11 +229,9 @@ suite. The eight affected integration targets run completely. Optional `--native
 adds twelve named software-media/storage tests, never hardware qualification.
 No corpus phase stops early based on the measured percentage.
 
-A qualification leaves `sharing_daemon_restart` out of the sharing phase,
-because sharing changes its egress inside a container. The campaign receipt
-names it under `left_to_native_workflow`. The test adds no coverage data, so
-since 2026-12-29 the report does not wait for its VM run. The standalone
-command still runs the test in the container.
+`sharing_daemon_restart` is an ordinary workspace test since 2026-12-30: it
+reaches its source through a stand-in for Cinema's own Tailscale node, so it
+needs no fixture address and runs in the default workspace phase.
 
 The core execution boundary was re-reviewed for `4805cb6cf` against the prior
 `2b3730f8` pin. Both archive computations cover all 525 inputs and reproduce the
@@ -294,6 +292,19 @@ synthetic recognition execution with actual media decoding, cluster singleton
 admission/lease fences, held Dolby Vision observation contracts, catalogue
 backfills, and durable media-release cleanup. Synthetic helper tests establish
 protocol behavior, never installed-model or hardware qualification.
+
+## Source copy and its owner
+
+The first campaign with the desktop-control suites failed 49 ownership tests.
+They build fixtures inside the source copy and refuse a directory whose parent
+neither root nor the test user owns. Tests run as root, but the runner user had
+extracted the copy. The campaign now gives the copy to root and checks every
+parent before it installs or compiles anything; cleanup restores the runner
+user.
+
+That campaign's other failures were not defects: the runner had killed the job
+at its three-hour limit and deleted the checkout, so later tests missed their
+fixtures, sources and working directory.
 
 ## Evidence
 

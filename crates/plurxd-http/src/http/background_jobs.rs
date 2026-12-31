@@ -146,7 +146,7 @@ fn blocked_reason(facts: &BlockedFacts) -> String {
             "It is set to run on {node}, which has left the cluster; run it on another node."
         ),
         "refused" => {
-            format!("{node} turned it down twice ({detail}); it waits for another node to take it.")
+            format!("{node} handed it back twice in a row ({detail}); it stays queued and is tried again.")
         }
         "holder_unreachable" => format!(
             "It copies artwork that {node} holds, and {node} cannot be reached; it waits for that server."

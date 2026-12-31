@@ -150,28 +150,23 @@ async fn k06_clock_only_socket_denies_application_and_transfers_existing_keepali
         request(&mut stream, "/active").await.contains("503"),
         "no application route while pending, and it says the server is starting"
     );
+    owner
+        .activate(axum::Router::new().route("/active", axum::routing::get(|| async { "active" })))
+        .expect("activation");
+    // Nothing serves the activated socket yet: activation alone moves it.
+    assert!(
+        request(&mut stream, "/active").await.contains("200"),
+        "the same keepalive observes the transferred router at once"
+    );
     let (shutdown, stopped) = tokio::sync::oneshot::channel();
     let normal_owner = Arc::clone(&owner);
     let normal = tokio::spawn(async move {
         normal_owner
-            .serve_normal(
-                axum::Router::new().route("/active", axum::routing::get(|| async { "active" })),
-                async move {
-                    let _ = stopped.await;
-                },
-            )
+            .serve_activated(async move {
+                let _ = stopped.await;
+            })
             .await
     });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if request(&mut stream, "/active").await.contains("200") {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("same keepalive observes transferred router");
     assert!(
         tokio::net::TcpListener::bind(address).await.is_err(),
         "activation did not release/rebind the socket"
