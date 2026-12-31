@@ -34,13 +34,8 @@
 # appear in the ansible inventory, so they are derived from `os` and `arch`
 # rather than repeated by hand.
 #
-# Exception: the legacy Forgejo media1 registration is managed by
-# its persistent runner configuration, as documented in RUNNER-DISK.md. Its
-# labels/child bounds must not be provisioned through the older GitHub Ansible
-# registration. The roster records placement; it does not activate a daemon.
-#
 # Runner names carry their host: `gha-<host>-<role>-<NN>`. Host names here
-# are the fleet's neutral names (`lab1`…`lab6`, `media1`, `media2`, `maca`, `macb`); the
+# are the fleet's neutral names (`lab1`…`lab6`, `media2`, `maca`, `macb`); the
 # ansible inventory maps each one to the machine it runs on, and the runners
 # are registered under these names. The spare laptops `x1e`, `x1c` and
 # `intelmac` carry those names on the machines themselves.
@@ -50,8 +45,7 @@ version = 1
 # Hosts that also run production plurx. hiqlite is a three-voter Raft store, so
 # a voter carrying a heavy CI lane is a quorum flake waiting for a busy
 # afternoon — the shape behind the artwork-fence failures. The voters are
-# `media2`, `lab4` and `lab6`. On 2026-12-28 media2 replaced media1. The
-# old runner registrations still identify media1, a separate machine.
+# `media2`, `lab4` and `lab6`. On 2026-12-28 media2 replaced media1.
 # A build guest inherits the physical host's voter status.
 #
 # `lab3` runs production plurx as the cluster's non-voting learner, so it is
@@ -393,53 +387,18 @@ arch = "X64"
 # a merge slot. One daemon per 8 GiB guest; duplicate services are disabled.
 labels = ["lab", "incus", "ubuntu-24.04", "ci-coverage"]
 
-# The registration name predates the move to media1. The live registration
-# no longer advertises ci-effort-compile.
-[[runners]]
-name = "gha-lab3-effort-compile-01"
-host = "media1"
-os = "Linux"
-arch = "X64"
-labels = ["lab", "baremetal", "ubuntu-26.04"]
-
 # Keep Plurx CI off lab3. The owner paused gha-lab3-plurx-compile-01
 # on 2026-12-10 after its running job drained. The service remains installed.
 
 # The former lab6 general and lab4 guests are retired; recovery must not
 # recreate the obsolete FFmpeg capability. The diagnostic guest remains.
 
-# --- media1: baremetal, former production voter -------------------------------
-[[runners]]
-name = "gha-media1-general-01"
-host = "media1"
-os = "Linux"
-arch = "X64"
-# Dedicated full unit capacity: one 16 GiB resident / 18 GiB combined job.
-# Retain the former 12g capability for existing consumers.
-# Keep the sole selector available after qualification; general jobs use the
-# other registrations. This grants no heavy replicated-cluster eligibility.
-labels = ["lab", "unit-memory-12g", "unit-memory-16g", "baremetal", "ubuntu-26.04"]
-
-[[runners]]
-name = "gha-media1-general-02"
-host = "media1"
-os = "Linux"
-arch = "X64"
-labels = ["lab", "general", "high-cpu", "baremetal", "ubuntu-26.04"]
-
-[[runners]]
-name = "gha-media1-general-03"
-host = "media1"
-os = "Linux"
-arch = "X64"
-labels = ["lab", "general", "high-cpu", "baremetal", "ubuntu-26.04"]
-
-[[runners]]
-name = "gha-media1-general-04"
-host = "media1"
-os = "Linux"
-arch = "X64"
-labels = ["lab", "general", "high-cpu", "baremetal", "ubuntu-26.04"]
+# --- media1: retired from CI 2026-12-31 -------------------------------------
+# media1 (a former production voter) is powered off and out for the foreseeable
+# future; ms02ultra replaces it. Its four general runners and the legacy
+# `gha-lab3-effort-compile-01` registration that had moved there are no longer
+# rostered. With them go `unit-memory-12g` and `unit-memory-16g`, which no
+# workflow on main asks for: give a runner the label again before a job does.
 
 # --- maca / macb: laptops, non-voters -----------------------------------------
 # Apple CI uses the M4 Air (`maca`) as primary and the M3 Max Pro (`macb`)

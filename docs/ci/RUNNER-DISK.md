@@ -36,9 +36,13 @@ qualification rules. Main's roster only records the observed label: no proof
 workflow, session or credit. Removing it because main has no requesting
 workflow would break that branch's consumer.
 
-`unit-memory-12g`, `ci-coverage`, `primary` and `backup` also retain their
-documented compatibility, diagnostic or operational roles. A current workflow
-scan alone does not establish that a label is obsolete.
+`ci-coverage`, `primary` and `backup` also retain their documented
+compatibility, diagnostic or operational roles. A current workflow scan alone
+does not establish that a label is obsolete.
+
+`media1` left CI on 2026-12-31 (powered off, replaced by ms02ultra). Its runners
+were the only carriers of `unit-memory-12g` and `unit-memory-16g`, so no
+rostered runner has either label now.
 
 ## Runner recovery and memory budgets
 
