@@ -86,8 +86,8 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
     private func openEncoreShelf(_ server: TVNavigationServer) throws -> (app: XCUIApplication, first: XCUIElement) {
         let app = openSignIn(origin: try server.start(), layout: .encore, posterSize: "m", theme: "marquee")
         signInToFixture(in: app)
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 20)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         // An empty Home takes focus once it has loaded; leave after that.
         assertFocus(app.buttons["home:retry"], in: app, context: "Encore empty Home arrival", timeout: 15, captureOnSuccess: false)
         remote.press(.up)

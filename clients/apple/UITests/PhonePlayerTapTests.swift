@@ -62,8 +62,8 @@ final class PhonePlayerTapTests: XCTestCase {
             }
         }
         XCTAssertTrue(app.staticTexts["cinema"].waitForExistence(timeout: 20), app.debugDescription)
-        let live = app.viewerTab("Live TV")
-        XCTAssertTrue(live.waitForExistence(timeout: 20), app.debugDescription)
+        let live = app.viewerTab("Live TV", waiting: 20)
+        XCTAssertTrue(live.exists, app.debugDescription)
         // Live TV reopens on the view it was left on; start from On now.
         let onNow = app.buttons["live-view-on-now"]
         for _ in 0..<3 where !(onNow.exists && onNow.isHittable) {
@@ -309,8 +309,8 @@ final class PhonePlayerTapTests: XCTestCase {
         if notNow.waitForExistence(timeout: 8) { notNow.tap() }
         let phone = UIDevice.current.userInterfaceIdiom == .phone
         if !phone { XCUIDevice.shared.orientation = .landscapeLeft }
-        let live = app.viewerTab("Live TV"), onNow = app.buttons["live-view-on-now"]
-        XCTAssertTrue(live.waitForExistence(timeout: 20), app.debugDescription)
+        let live = app.viewerTab("Live TV", waiting: 20), onNow = app.buttons["live-view-on-now"]
+        XCTAssertTrue(live.exists, app.debugDescription)
         for _ in 0..<3 where !(onNow.exists && onNow.isHittable) {
             live.tap()
             _ = onNow.waitForExistence(timeout: 8)
@@ -468,8 +468,8 @@ final class PhonePlayerTapTests: XCTestCase {
                 _ = notNow.waitForNonExistence(timeout: 3)
             }
         }
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 20)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         expect("The password sheet leaves", app) { !notNow.exists && libraries.isHittable }
         Thread.sleep(forTimeInterval: 1.5)
         libraries.tap()
@@ -539,8 +539,8 @@ final class PhonePlayerTapTests: XCTestCase {
     }
 
     private func reachPlayableMovie(_ app: XCUIApplication) -> XCUIElement {
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 20)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         let notNow = app.buttons["Not Now"]
         if notNow.waitForExistence(timeout: 3) { notNow.tap() }
         // Fixture item 1 carries the playable file. A tab tap can land while
@@ -560,11 +560,10 @@ final class PhonePlayerTapTests: XCTestCase {
     private func signIn(_ app: XCUIApplication, origin: String) {
         let manual = app.buttons["Add server manually"]
         let changeServer = app.buttons["Use a different server"]
-        let libraries = app.viewerTab("Libraries")
         // A previous fixture's closed port may hold the app on its saved
         // server; leave it through the ordinary controls, as the library tests do.
         let initial = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            manual.exists || changeServer.exists || libraries.exists
+            manual.exists || changeServer.exists || app.viewerTab("Libraries").exists
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [initial], timeout: 45), .completed, app.debugDescription)
         if !manual.exists {

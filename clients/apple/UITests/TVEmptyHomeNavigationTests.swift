@@ -15,10 +15,10 @@ final class TVEmptyHomeNavigationTests: TVNavigationTestCase {
         let app = openSignIn(origin: try server.start(), layout: layout)
         defer { server.stop(); app.terminate() }
         signInToFixture(in: app)
-        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 45), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Home", waiting: 45).exists, app.debugDescription)
         app.terminate()
         app.launch()
-        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 45), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Home", waiting: 45).exists, app.debugDescription)
         let empty = app.staticTexts.matching(NSPredicate(format: "label IN %@", ["Nothing new yet", "Nothing here yet"])).firstMatch
         XCTAssertTrue(empty.waitForExistence(timeout: 20), app.debugDescription)
         let focused = app.buttons.matching(NSPredicate(format: "hasFocus == true")).firstMatch

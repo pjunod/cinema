@@ -18,7 +18,7 @@ final class TVConnectionNavigationTests: TVNavigationTestCase {
         assertFocus(manual, in: app, context: "Server picker remains reachable after leaving Sign in")
         connectManually(origin: origin, in: app)
         signInToFixture(in: app)
-        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Home", waiting: 15).exists, app.debugDescription)
         XCTAssertEqual(server.requestCount("POST /api/v1/auth/login"), 1)
     }
 
@@ -29,7 +29,7 @@ final class TVConnectionNavigationTests: TVNavigationTestCase {
         let app = openSignIn(origin: try server.start())
         defer { app.terminate() }
         signInToFixture(in: app)
-        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Home", waiting: 15).exists, app.debugDescription)
         app.terminate()
         server.stop()
         app.launch()
@@ -48,7 +48,7 @@ final class TVConnectionNavigationTests: TVNavigationTestCase {
         let app = openSignIn(origin: origin)
         defer { app.terminate() }
         signInToFixture(in: app)
-        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Home", waiting: 15).exists, app.debugDescription)
         app.terminate()
         server.setConnectionFailure(true)
         app.launch()
@@ -71,7 +71,7 @@ final class TVConnectionNavigationTests: TVNavigationTestCase {
         assertFocus(retry, in: app, context: "Retry after connection recovers")
         let signIns = server.requestCount("POST /api/v1/auth/login")
         remote.press(.select)
-        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Home", waiting: 15).exists, app.debugDescription)
         XCTAssertEqual(server.requestCount("POST /api/v1/auth/login"), signIns,
                        "Retry must reuse the saved sign-in")
     }

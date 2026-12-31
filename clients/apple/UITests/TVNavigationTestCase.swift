@@ -10,8 +10,8 @@ class TVNavigationTestCase: XCTestCase {
     func openLibrary(origin: String, presentation: String = "grid", collectionID: String = "movie", layout: ViewerLayoutChoice = .standard, posterSize: String? = nil, liveTvView: String? = nil) -> XCUIApplication {
         let app = openSignIn(origin: origin, layout: layout, posterSize: posterSize, liveTvView: liveTvView)
         signInToFixture(in: app)
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 15), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 15)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         reachForSetup(libraries, in: app, limit: 8)
         assertFocus(libraries, in: app, context: "Libraries tab")
         remote.press(.select)
@@ -47,9 +47,8 @@ class TVNavigationTestCase: XCTestCase {
         app.launchArguments.removeLast(forget.count)
         let manual = app.buttons["Add server manually"]
         let change = app.buttons["Use a different server"]
-        let libraries = app.viewerTab("Libraries")
         let screen = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            manual.exists || change.exists || libraries.exists
+            manual.exists || change.exists || app.viewerTab("Libraries").exists
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [screen], timeout: 45), .completed, app.debugDescription)
         if !manual.exists {

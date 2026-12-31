@@ -11,7 +11,7 @@ final class TVHomeNavigationTests: TVNavigationTestCase {
         defer { app.terminate() }
         XCTAssertFalse(app.tabBars.firstMatch.exists, "Standard's pushed library replaces the tab shell")
         remote.press(.menu)
-        XCTAssertTrue(app.viewerTab("Libraries").waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Libraries", waiting: 5).exists, app.debugDescription)
         XCTAssertTrue(app.tabBars.firstMatch.exists, "Back restores the system tab bar")
         for title in ["Home", "Settings", "Home", "Settings"] {
             let tab = app.viewerTab(title)
