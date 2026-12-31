@@ -9,8 +9,12 @@ private final class ClusterHTTP: URLProtocol {
     private static var answers: [String: (Int, String)] = [:]
     private static var down: [String: URLError.Code] = [:]
     private static var seen: [URLRequest] = []
+    private static var owner = ""
+    static let ownerHeader = "X-Test-Owner"
 
-    static func reset() { lock.withLock { answers = [:]; down = [:]; seen = [] } }
+    /// Only requests carrying this owner are answered and counted. A model
+    /// from an earlier test may still be refreshing its node list.
+    static func reset(owner next: String) { lock.withLock { answers = [:]; down = [:]; seen = []; owner = next } }
     static func answer(_ host: String, _ path: String, _ body: String, status: Int = 200) {
         lock.withLock { answers[host + " " + path] = (status, body) }
     }
@@ -30,6 +34,7 @@ private final class ClusterHTTP: URLProtocol {
     override func startLoading() {
         let host = request.url?.host ?? "", path = request.url?.path ?? ""
         let (failure, answer) = Self.lock.withLock { () -> (URLError.Code?, (Int, String)) in
+            guard request.value(forHTTPHeaderField: Self.ownerHeader) == Self.owner else { return (.cancelled, (0, "")) }
             Self.seen.append(request)
             return (Self.down[host], Self.answers[host + " " + path] ?? (200, "{}"))
         }
@@ -61,14 +66,15 @@ final class ClusterIdentityTests: XCTestCase {
     private var transport: URLSession!
 
     override func setUp() async throws {
-        ClusterHTTP.reset()
         suite = "plurx-cluster-\(UUID().uuidString)"
+        ClusterHTTP.reset(owner: suite)
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         vault = Vault()
         settings = SettingsStore(defaults: defaults, tokenVault: vault, persistentDomainName: suite)
         prior = Session.shared.credentials
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ClusterHTTP.self]
+        configuration.httpAdditionalHeaders = [ClusterHTTP.ownerHeader: suite]
         transport = URLSession(configuration: configuration)
         for node in [a, b, c] { cluster(node) }
     }
@@ -143,6 +149,15 @@ final class ClusterIdentityTests: XCTestCase {
     private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(type, from: Data(json.utf8))
+    }
+
+    func testARequestFromAnEarlierTestIsNeitherAnsweredNorCounted() async throws {
+        let request = URLRequest(url: try XCTUnwrap(URL(string: a + "/api/v1/server")))
+        _ = try await transport.data(for: request)
+        XCTAssertEqual(ClusterHTTP.requests().count, 1)
+        ClusterHTTP.reset(owner: "the next test")
+        do { _ = try await transport.data(for: request); XCTFail("a finished test was answered") } catch {}
+        XCTAssertTrue(ClusterHTTP.requests().isEmpty)
     }
 
     // MARK: Discovery
