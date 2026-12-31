@@ -61,8 +61,8 @@ use crate::sharing_network::{AccountStatus, DeviceMatch, Result, HOLDER_UNREACHA
 use crate::state::AppState;
 
 pub(crate) const PATH: &str = "/internal/cluster/sharing/node/key";
-/// An encoded invitation is at most 11 KiB; every other request is under 1 KiB.
-pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024;
+/// Room for the longest invitation; every request without one is under 1 KiB.
+pub(crate) const MAX_REQUEST_BYTES: usize = 128 * 1024;
 /// The holder makes at most two Tailscale API calls of at most 15 s each.
 const TIMEOUT: Duration = Duration::from_secs(35);
 /// At most one request of each kind per member in this interval. A member's
@@ -128,9 +128,10 @@ impl Op {
 
     fn max_response_bytes(self) -> usize {
         match self {
-            Op::Join | Op::Keep | Op::Remove | Op::Discard | Op::Accept | Op::AcceptKey => 4 * 1024,
+            Op::Join | Op::Keep | Op::Remove | Op::Discard | Op::AcceptKey => 4 * 1024,
             Op::Node => 16 * 1024,
-            Op::Issue | Op::Reshare => 32 * 1024,
+            // One entry for each server of the other Cinema.
+            Op::Issue | Op::Reshare | Op::Accept => MAX_REQUEST_BYTES,
             Op::Status => 512 * 1024,
         }
     }
@@ -719,7 +720,7 @@ fn open_shares(
         .map_err(|_| INVALID)?;
     let shares: Vec<NetworkShare> = serde_json::from_str(text.expose()).map_err(|_| INVALID)?;
     let names: BTreeSet<_> = shares.iter().map(|share| &share.ts_fqdn).collect();
-    let bounded = (1..=4).contains(&shares.len()) && names.len() == shares.len();
+    let bounded = !shares.is_empty() && names.len() == shares.len();
     let strict = |s: &NetworkShare| validate_network_invite_url(&s.invite_url).is_ok();
     if !bounded || !shares.iter().all(strict) {
         return Err(INVALID);
@@ -1478,11 +1479,176 @@ pub(crate) async fn prune_departed(state: &AppState) {
     }
 }
 
+/// The address each node publishes, by node ID; empty for a node that
+/// publishes none. It tells whose an address is after that node has left, and
+/// a node that keeps one reads an address list of any length.
+const ADDRESS_PREFIX: &str = "sharing.endpoint.node.";
+
+/// Record this node's own address. A pass that learned none leaves the earlier
+/// one: the node may only be offline.
+pub(crate) async fn record_address(state: &AppState, name: Option<&str>) {
+    if !crate::sharing_network::clustered(state) {
+        return;
+    }
+    let key = format!("{ADDRESS_PREFIX}{}", state.node_id);
+    let result = match (state.store.get_setting(&key).await, name) {
+        (Err(error), _) => Err(error),
+        (Ok(None), _) => state.store.put_setting(&key, name.unwrap_or("")).await,
+        (Ok(Some(known)), Some(name)) if known != name => state.store.put_setting(&key, name).await,
+        _ => Ok(()),
+    };
+    if let Err(error) = result {
+        tracing::warn!(
+            ?error,
+            "this server's sharing address could not be recorded; retrying"
+        );
+    }
+}
+
+/// Every address a member recorded or is retiring; `None` while a member has
+/// recorded nothing, because it runs an earlier release.
+async fn recorded_addresses(
+    state: &AppState,
+    members: &BTreeSet<String>,
+) -> Result<Option<BTreeSet<String>>> {
+    let rows = state.store.settings_with_prefix(ADDRESS_PREFIX).await;
+    let rows: BTreeMap<_, _> = rows
+        .map_err(|_| AUTHORITY)?
+        .into_iter()
+        .map(|(key, name)| (key[ADDRESS_PREFIX.len()..].to_owned(), name))
+        .collect();
+    if !members.iter().all(|member| rows.contains_key(member)) {
+        return Ok(None);
+    }
+    let retiring = state
+        .store
+        .settings_with_prefix(crate::sharing_host::RETIRING_PREFIX)
+        .await
+        .map_err(|_| AUTHORITY)?;
+    Ok(Some(
+        rows.into_values().chain(retiring.into_values()).collect(),
+    ))
+}
+
+/// Whether every other member runs a release that reads a long address list.
+pub(crate) async fn every_member_records_its_address(state: &AppState) -> bool {
+    if !crate::sharing_network::clustered(state) {
+        return true;
+    }
+    let Some(mut members) = roster(state).await else {
+        return false;
+    };
+    members.remove(&state.node_id);
+    matches!(recorded_addresses(state, &members).await, Ok(Some(_)))
+}
+
+/// What this cluster can store of another Cinema's addresses: every member
+/// dials with the same saved list, and one that runs an earlier release refuses
+/// a longer one. The rest follow with the refresh after its update.
+pub(crate) async fn storable_endpoints(
+    state: &AppState,
+    mut endpoints: Vec<plurx_core::sharing::Endpoint>,
+) -> Vec<plurx_core::sharing::Endpoint> {
+    let most = plurx_core::sharing::OLDER_CINEMA_ENDPOINTS;
+    if endpoints.len() > most && !every_member_records_its_address(state).await {
+        endpoints.truncate(most);
+    }
+    endpoints
+}
+
+/// On every member: take the recorded addresses of nodes that have been out of
+/// the cluster for the grace period off the published list. This needs neither
+/// a Tailscale key nor the device to be gone: a computer that no longer runs
+/// this Cinema can stay in the tailnet.
+pub(crate) async fn purge_departed_addresses(state: &AppState) {
+    if !crate::sharing_network::clustered(state) {
+        return;
+    }
+    if let Err(code) = purge_recorded(state).await {
+        tracing::warn!(
+            code,
+            "could not remove the recorded addresses of nodes that left the cluster; retrying"
+        );
+    }
+}
+
+async fn purge_recorded(state: &AppState) -> Result<()> {
+    let Some(members) = roster(state).await else {
+        return Ok(());
+    };
+    let mut live = BTreeSet::new();
+    let mut left: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for prefix in [ADDRESS_PREFIX, crate::sharing_host::RETIRING_PREFIX] {
+        let rows = state.store.settings_with_prefix(prefix).await;
+        for (key, name) in rows.map_err(|_| AUTHORITY)? {
+            let node = key[prefix.len()..].to_owned();
+            if members.contains(&node) {
+                live.insert(name);
+            } else {
+                left.entry(node).or_default().push((key, name));
+            }
+        }
+    }
+    let now = now_ms();
+    {
+        let mut since = state.sharing.departed_since.lock().expect("departed nodes");
+        since.retain(|node, _| left.contains_key(node));
+        left.retain(|node, _| {
+            let since = *since.entry(node.clone()).or_insert(now);
+            now.saturating_sub(since) >= DEPARTED_GRACE_MS
+        });
+    }
+    if left.is_empty() {
+        return Ok(());
+    }
+    let published: Vec<String> = state
+        .store
+        .sharing_endpoint_manifest()
+        .await
+        .map_err(|_| AUTHORITY)?
+        .map(|manifest| manifest.endpoints)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|endpoint| endpoint.ts_fqdn)
+        .collect();
+    let mut dead: Vec<String> = published
+        .iter()
+        .filter(|name| {
+            // A server set up again keeps its computer's Tailscale name.
+            !live.contains(*name) && left.values().flatten().any(|(_, known)| known == *name)
+        })
+        .cloned()
+        .collect();
+    // The list is never emptied; the last address goes after a member's own.
+    let kept = (dead.len() == published.len())
+        .then(|| dead.pop())
+        .flatten();
+    if !dead.is_empty() {
+        crate::sharing_host::unpublish(state, &dead).await?;
+        tracing::info!(addresses = ?dead, "removed the published addresses of nodes that left the cluster");
+    }
+    let done: Vec<&str> = left
+        .values()
+        .flatten()
+        .filter(|(_, name)| Some(name) != kept.as_ref())
+        .map(|(key, _)| key.as_str())
+        .collect();
+    // The store removes at most 32 at a time.
+    for keys in done.chunks(32) {
+        state
+            .store
+            .delete_settings(keys)
+            .await
+            .map_err(|_| AUTHORITY)?;
+    }
+    Ok(())
+}
+
 /// Take the addresses of nodes that left the cluster off the published list,
 /// once Tailscale no longer has their devices. A new invitation shares every
-/// published device, so one address without a device refuses them all; and
-/// the list holds four, so it also keeps a new node's address out. `deleted`
-/// says that this pass just removed a device.
+/// published device, so one address without a device refuses them all. This also
+/// covers addresses from before nodes recorded theirs. `deleted` says that this
+/// pass just removed a device.
 async fn unpublish_departed(state: &AppState, deleted: bool) -> Result<()> {
     let Some(members) = roster(state).await else {
         return Ok(());
@@ -1496,11 +1662,17 @@ async fn unpublish_departed(state: &AppState, deleted: bool) -> Result<()> {
         return Ok(());
     };
     let published = manifest.endpoints.len();
+    // Once every member has said which address is its own, any other is
+    // nobody's, whatever its name.
+    let recorded = recorded_addresses(state, &members).await?;
     let strangers: Vec<String> = manifest
         .endpoints
         .into_iter()
         .map(|endpoint| endpoint.ts_fqdn)
-        .filter(|name| crate::sharing_node::names_a_non_member(name, &members))
+        .filter(|name| {
+            crate::sharing_node::names_a_non_member(name, &members)
+                || recorded.as_ref().is_some_and(|known| !known.contains(name))
+        })
         .collect();
     // The list is never emptied: a sole address waits for a member's own.
     if strangers.is_empty() || published == 1 {

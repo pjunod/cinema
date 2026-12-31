@@ -88,13 +88,6 @@ requires = "Linux disposable CGNAT namespace; PLURX_SHARING_FIXTURE_IP"
 command = "PLURX_SHARING_FIXTURE_IP=100.127.88.2 cargo test --locked -p plurxd-http --lib http::tests::sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart -- --ignored --exact --nocapture"
 
 [[fixtures]]
-test = "crates/plurxd/tests/sharing_daemon_restart.rs::sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart"
-owner = "sharing"
-reason = "Separate shipped daemon processes require a disposable CGNAT namespace and persistent fixture stores."
-requires = "Unix disposable CGNAT namespace; PLURX_SHARING_FIXTURE_IP"
-command = "PLURX_SHARING_FIXTURE_IP=100.127.88.2 cargo test --locked -p plurxd --test sharing_daemon_restart sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart -- --ignored --exact --nocapture"
-
-[[fixtures]]
 test = "crates/plurxd-http/src/http/sharing_start_decode.rs::http::sharing_start_decode::tests::sharing_start_transport_pinned_source_h1_and_receiver_h1_h2_preserve_raw_envelope"
 owner = "sharing"
 reason = "Mock Source actor envelope uses real pinned Source H1 and B H1/H2 transport in a disposable CGNAT namespace."

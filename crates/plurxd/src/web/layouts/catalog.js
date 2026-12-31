@@ -547,22 +547,13 @@ function catalogLibraryShell(m){
 // it is the answer to "can I play this", not a footnote.
 function catalogItemBody(p){
   const d={files:p.files, ancestors:p.ancestors, children:p.children};
-  const it=p.item, id=p.id, editable=p.editable;
-
-  // Admin affordances. px-admin is the hook the TV surface hides them with —
-  // see the television block in styles.css and NOTES §5.
-  const artBtn = ME&&ME.is_admin
-    ? ` <button class="ghost sm px-admin" title="Re-fetch this item's poster and backdrop" aria-label="Refresh artwork" onclick="refreshArtwork('${exactWireId(it)}',this)">⟳ Refresh artwork</button>`
-    : '';
-  const editBtn = editable
-    ? ` <button class="ghost sm px-admin" title="Edit details" aria-label="Edit details" onclick='openEdit(${esc(JSON.stringify(it))})'>✎ Edit</button>`
-    : '';
+  const it=p.item;
 
   const trail=[{href:"#/",label:"Home"}]
     .concat(NAV_ORIGIN?[{href:NAV_ORIGIN.href,label:NAV_ORIGIN.label}]:[])
     .concat((d.ancestors||[]).map(a=>({href:`#/item/${exactWireId(a)}`,label:a.title})))
     .concat([{label:it.title}]);
-  const crumbs=pageHead(trail);
+  const crumbs=pageHead(trail,"",itemManageMenu(p));
 
   const best=d.files[0];
   const multi=d.files.length>1;
@@ -572,10 +563,14 @@ function catalogItemBody(p){
   // above the title as the kicker ("MOVIE", "EPISODE") the way catalog labels a
   // detail page, instead of sitting in the middle of the pill row. It is moved,
   // never dropped — an item with a kind still says so on the page.
+  // The time line under Play states the runtime; the pill says it only on a
+  // page that has no such line. This layout draws a play lockup for the
+  // "versions" shape alone, so that is the only shape whose line it can show.
+  const playInfo=p.shape==="versions"?itemPlayInfo(p):"";
   const chips=[];
   if(it.recorded_at){ chips.push(`<span>${esc(fmtDate(it.recorded_at))}</span>`); }
   { const span=itemSpanText(p); if(span) chips.push(`<span>${esc(span)}</span>`); }
-  if(runtime) chips.push(`<span>${fmtDur(runtime)}</span>`);
+  if(runtime&&!playInfo) chips.push(`<span>${fmtDur(runtime)}</span>`);
   if(it.rollup&&it.rollup.leaves){
     const r=it.rollup;
     chips.push(`<span>${r.watched===r.leaves?`all ${r.leaves} watched`:`${r.watched} of ${r.leaves} watched`}</span>`);
@@ -608,8 +603,7 @@ function catalogItemBody(p){
         <button class="btnplay" onclick='play(${playable.id},${esc(JSON.stringify(it.title))},${resume},${playable.duration_ms||0},${esc(JSON.stringify(pmeta))})'>▶ ${resume?`Resume · ${fmtDur(resume)}`:'Play'}</button>
         ${resume?`<button class="ghost" onclick='play(${playable.id},${esc(JSON.stringify(it.title))},0,${playable.duration_ms||0},${esc(JSON.stringify(pmeta))})'>Start over</button>`:''}
         ${watchBtn}</div>`;
-      const pdur=playable.duration_ms||runtime||0, prem=resume?Math.max(0,pdur-resume):pdur, pend=endsAt(prem);
-      if(prem) acts+=`<div class="playinfo">${resume?fmtDur(prem)+" left":fmtDur(prem)}${pend?" · ends ~"+pend:""}</div>`;
+      acts+=playInfo;
     } else {
       // `mp`, not `p`: classic can shadow its page argument here because it
       // never uses it again. This function's `p` is still live.
@@ -621,7 +615,7 @@ function catalogItemBody(p){
       const header=(multi||miss)
         ? `<div class="vh"><span class="vbadges">${specBadges(v)||`<span class="vt">${esc(v.filename)}</span>`}${miss?'<span class="missbadge">missing</span>':''}</span>${(!miss&&multi)?`<button class="ghost sm" onclick='play(${v.id},${esc(JSON.stringify(it.title))},${resume},${v.duration_ms||0},${esc(JSON.stringify(playbackMetaFor(p,v)))})'>▶ Play</button>`:''}</div>`
         : '';
-      return `<div class="version">${header}${specBlock(v)}${miss&&ME.is_admin&&v.missing_path?`<div class="problem">${esc(v.missing_path)}</div>`:''}${unprobedNote(v,it.id)}${dvFileActionMount(v)}${fileAdminActions(v,it.id)}</div>`;
+      return `<div class="version">${header}${specBlock(v)}${miss&&ME.is_admin&&v.missing_path?`<div class="problem">${esc(v.missing_path)}</div>`:''}${unprobedNote(v,it.id)}${dvFileActionMount(v)}</div>`;
     }).join("");
   } else if(p.shape==="episodes"){
     const a=watchControls(it);
@@ -649,7 +643,7 @@ function catalogItemBody(p){
     <div class="dwrap">
       <div class="poster">${artHtml(it)}</div>
       <div class="dhead">${crumbs}${kick}
-        <h1>${itemTitleHtml(it)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"px-admin"):""}</h1>${bookByline(it)}
+        <h1>${itemTitleHtml(it)}</h1>${bookByline(it)}
         ${chips.length?`<div class="chips">${chips.join("")}</div>`:''}
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips px-tags">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

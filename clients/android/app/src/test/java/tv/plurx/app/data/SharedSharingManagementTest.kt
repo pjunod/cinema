@@ -160,7 +160,7 @@ class SharedSharingManagementTest {
             assertNotNull(runCatching { invalid.validated() }.exceptionOrNull())
         }
         requests.clear()
-        for (endpoints in listOf(emptyList(), List(5) { endpoint }, listOf(endpoint.copy(ipv4 = "127.0.0.1")))) {
+        for (endpoints in listOf(emptyList(), listOf(endpoint.copy(ipv4 = "127.0.0.1")))) {
             assertNotNull(runCatching { client.saveManifest(0, endpoints) }.exceptionOrNull())
         }
         assertTrue(requests.isEmpty())
@@ -204,7 +204,7 @@ class SharedSharingManagementTest {
         assertTrue(draft.acceptInvitation(scanned, draft.snapshot()!!.revision))
         assertEquals(scanned, draft.snapshot()!!.invitation)
         assertTrue(requests.isEmpty())
-        for (invalid in listOf("https://example.test", scanned + "\n", "cinema-share-v1:", "cinema-share-v1:" + "a".repeat(10924))) {
+        for (invalid in listOf("https://example.test", scanned + "\n", "cinema-share-v1:", "cinema-share-v1:" + "a".repeat(32769))) {
             assertNotNull(runCatching { draft.acceptInvitation(invalid, draft.snapshot()!!.revision) }.exceptionOrNull())
             assertEquals(scanned, draft.snapshot()!!.invitation)
         }
@@ -222,7 +222,10 @@ class SharedSharingManagementTest {
     @Test fun actualInvitationImportRePairRotationAndExplicitDisconnectRoutes(): Unit = runBlocking {
         val client = client(); val token = "cinema-share-v1:Zml4dHVyZQ"
         body = """{"id":"$uuid","invitation":"$token","expires_at_ms":1000}"""
+        client.invite(listOf(precise.toString()), olderRecipient = true)
+        assertEquals(JsonPrimitive(true), requestJSON()["older_recipient"])
         client.invite(listOf(precise.toString()))
+        assertNull(requestJSON()["older_recipient"])
         assertEquals("/api/v1/sharing/invitations", requests.last().url.encodedPath)
         assertEquals(precise.toString(), requestJSON().getValue("library_ids").jsonArray[0].jsonPrimitive.content)
         val wire = """{"import":{"id":"$uuid","source_server_id":"$server","catalogue_epoch":"$epoch","source_name":"Source A","claim_id":"$uuid","remote_grant_id":"44444444-4444-4444-8444-444444444444","state":"active","assignment_generation":2,"lifecycle_generation":4,"endpoint_generation":2,"observed_endpoint_revision":null,"endpoints":[{"ipv4":"100.64.1.2","ipv6":null,"ts_fqdn":"cinema.example.ts.net","port":8443,"spki_sha256":"${"a".repeat(64)}"}]},"pairing_code":"1234567890abcdef"}"""

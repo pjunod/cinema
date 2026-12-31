@@ -91,8 +91,23 @@ impl ApplyDiagnostic {
 }
 
 fn is_prune(sql: &str) -> bool {
-    sql.starts_with("DELETE FROM cluster_fragment_index_jobs\n              WHERE (cache_key, target_node_id) IN (\n                SELECT terminal_job.cache_key, terminal_job.target_node_id")
-        && sql.ends_with("ORDER BY terminal_job.updated_at_ms, terminal_job.cache_key,\n                          terminal_job.target_node_id\n                 LIMIT $2\n              )")
+    // The boundaries of the retention statement. A node still on the previous
+    // release proposes it without the index hint and with one bind fewer.
+    let body = sql
+        .strip_prefix("DELETE FROM cluster_fragment_index_jobs\n")
+        .and_then(|rest| rest.strip_suffix("\n              )"));
+    let Some(body) = body else {
+        return false;
+    };
+    let selection = body
+        .strip_prefix("              INDEXED BY sqlite_autoindex_cluster_fragment_index_jobs_1\n")
+        .unwrap_or(body);
+    selection.starts_with("              WHERE (cache_key, target_node_id) IN (\n                SELECT terminal_job.cache_key, terminal_job.target_node_id")
+        && ["$2", "$3"].iter().any(|limit| {
+            selection.strip_suffix(limit).is_some_and(|rest| {
+                rest.ends_with("ORDER BY terminal_job.updated_at_ms, terminal_job.cache_key,\n                          terminal_job.target_node_id\n                 LIMIT ")
+            })
+        })
 }
 
 fn is_renewal(sql: &str) -> bool {
@@ -333,10 +348,19 @@ mod tests {
             .split_once("\";")
             .expect("end of retention statement")
             .0;
-        assert_eq!(
-            capture(vec![query("SELECT 1"), query(prune)]).class,
-            "fragment_index_prune"
-        );
+        let previous_prune = prune
+            .replace(
+                "\n              INDEXED BY sqlite_autoindex_cluster_fragment_index_jobs_1\n              WHERE",
+                "\n              WHERE",
+            )
+            .replace("LIMIT $3", "LIMIT $2");
+        assert_ne!(previous_prune, prune, "fixture uses the current statement");
+        for statement in [prune, &previous_prune] {
+            assert_eq!(
+                capture(vec![query("SELECT 1"), query(statement)]).class,
+                "fragment_index_prune"
+            );
+        }
         assert_eq!(
             execute("DELETE FROM cluster_fragment_index_jobs").class,
             "execute"

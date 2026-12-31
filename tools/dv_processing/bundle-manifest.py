@@ -12,6 +12,8 @@ INPUTS = (
     'dm_closed_form.h',
     'dm_cm29_gamut_tables.h',
     'dm_pq_tables.h',
+    'dovi-full-alignment-byte.patch',
+    'dovi-strip-zero-padding.patch',
     'dv_dm.h',
     'dv_metadata.h',
     'dv_trace.h',

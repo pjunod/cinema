@@ -4,7 +4,7 @@ use super::*;
 use crate::resource_custody::codec_v2 as v2;
 use crate::resource_custody::tests::{deadline, new_obligation};
 use crate::resource_custody::transaction::typed::tests::bootstrap::{
-    frozen_source_fixture, frozen_source_fixture_with_segment,
+    frozen_output_fixture, frozen_source_fixture, frozen_source_fixture_with_segment,
 };
 
 struct RetirementFixture {
@@ -732,3 +732,5 @@ fn assert_v7_typed_migration(f: &mut RetirementFixture, after_ddl_error: bool) {
         1
     );
 }
+
+mod ended_container;
