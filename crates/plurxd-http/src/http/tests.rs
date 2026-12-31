@@ -29747,7 +29747,7 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
     assert_eq!(home["shortcuts"][0]["key"], row_key, "{home}");
     assert_eq!(home["rows"][row_id.to_string()]["total"], 1, "{home}");
@@ -29768,7 +29768,7 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         "{home}"
     );
     let (status, _) = call(&app, delete("/api/v1/home/layout", Some(&admin))).await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Customize Home says which listed rows are empty and why; Home leaves
     // them out. A row on a tag nobody has applied names that tag.
