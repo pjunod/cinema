@@ -171,9 +171,11 @@ only what this hardware genuinely can't play.
 ## Requirements
 
 - **Xcode 26+** for App Store uploads; the deployment target remains iOS 17 /
-  tvOS 17.
+  tvOS 17. CI builds and tests with exactly **Xcode 27.3** (build `27C47`) and
+  its iOS 27.3 and tvOS 27.3 simulators; use the same to reproduce a CI result.
 - [**XcodeGen**](https://github.com/yonaskolb/XcodeGen) to generate the project:
-  `brew install xcodegen`.
+  `brew install xcodegen`. CI requires exactly **2.49.0**, and Homebrew installs
+  its newest version, so check `xcodegen --version`.
 - An Apple Developer account for signing (free personal team is fine for
   sideloading to your own devices).
 - A reachable plurx server (default port `32400`). Because home servers are

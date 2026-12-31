@@ -140,12 +140,12 @@ class AppleRunnerStandbyTests(unittest.TestCase):
                 script = script.replace(original, str(path))
             candidate = base / "health"
             candidate.write_text(script)
-            expected = "Xcode 27.2\nBuild version 27B52\n"
+            expected = "Xcode 27.3\nBuild version 27C47\n"
             cases = (
                 ({}, True),
                 ({"PRIMARY_SERVICE_READY": "0"}, False),
-                ({"PRIMARY_XCODE_VERSION": "Xcode 27.1\nBuild version 27B52"}, False),
-                ({"PRIMARY_XCODE_VERSION": "Xcode 27.2\nBuild version 27WRONG"}, False),
+                ({"PRIMARY_XCODE_VERSION": "Xcode 27.1\nBuild version 27C47"}, False),
+                ({"PRIMARY_XCODE_VERSION": "Xcode 27.3\nBuild version 27WRONG"}, False),
                 ({"PRIMARY_FORGE_READY": "0"}, False),
             )
             for changes, healthy in cases:

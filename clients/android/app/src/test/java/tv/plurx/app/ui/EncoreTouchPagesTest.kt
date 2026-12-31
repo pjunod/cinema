@@ -182,7 +182,9 @@ class EncoreTouchPagesTest {
         }
         rig.tap("Night Ferry")
         rig.await("The title page")
-        compose.waitUntil(10_000) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); saved.isCompleted && !saved.isCancelled }
+        compose.waitUntil(UI_WAIT_MS) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); saved.isCompleted }
+        // A failed read is reported as itself, not as a wait that ran out.
+        kotlinx.coroutines.runBlocking { saved.await() }
         rig.back()
         assertTrue("the results stay", rig.shows("2 results"))
         rig.tap("Clear")
@@ -191,7 +193,7 @@ class EncoreTouchPagesTest {
         rig.await("2 results")
         rig.tap("Clear")
         rig.tap("Forget")
-        compose.waitUntil(10_000) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); !rig.shows("Recent searches") }
+        compose.waitUntil(UI_WAIT_MS) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); !rig.shows("Recent searches") }
         assertTrue(rig.shows("Search your library"))
     }
 
