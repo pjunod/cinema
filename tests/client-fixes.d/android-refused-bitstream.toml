@@ -11,6 +11,6 @@ test_anchor = "fun aRefusedBitstreamCostsTheSoundFormatAndNotThePicture()"
 id = "android.busy-server-keeps-the-ordinary-start"
 commits = ["6d21f752ebc73af5ebfa2f19d62e872d3db80e08"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/ContinuousEnrollment.kt"
-source_anchor = "private fun declines(refusal: ContinuousQualityHttpFailure)"
+source_anchor = "internal class OrdinaryInstead("
 test = "clients/android/app/src/test/java/tv/plurx/app/player/ContinuousEnrollmentTest.kt"
 test_anchor = "fun aServerWithNoRoomForAFamilyLeavesTheStartToTheOrdinaryCreate()"

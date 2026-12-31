@@ -163,4 +163,12 @@ class SetupCheckModelTest {
         listOf(23.976f, 24f, 47.952f, 48f, 119.88f, 120f).forEach { assertTrue("$it", fitsFilm(it)) }
         listOf(25f, 30f, 50f, 59.94f, 60f, 90f).forEach { assertFalse("$it", fitsFilm(it)) }
     }
+
+    /** A refused format is left out of the claims, which is not the same as having no decoder. */
+    @Test
+    fun aFormatTheOutputRefusedCanStillBeChecked() {
+        val caps = setupCaps().let { it.copy(audio_sinks = it.audio_sinks.filterNot { sink -> sink.codec == "eac3" }) }
+        assertTrue(clipSupport(SetupCheck.Surround, caps) is ClipSupport.NotHere)
+        assertNotNull((clipSupport(SetupCheck.Surround, caps, setOf("eac3")) as ClipSupport.Plays).note)
+    }
 }

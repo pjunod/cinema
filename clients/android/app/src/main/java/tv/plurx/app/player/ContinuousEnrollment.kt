@@ -13,6 +13,28 @@ import tv.plurx.app.data.HlsStart
 import tv.plurx.app.data.Net
 import tv.plurx.app.data.QualityCandidate
 
+/** The server cannot hold both encodes of a continuous family now. It holds no session for the request. */
+internal class NoRoomForFamily(cause: Exception) : IOException("No room for a continuous family", cause)
+
+/**
+ * The ordinary create that stands in for a refused family. The server ties a
+ * request id to the first request that used it, for an hour and also after a
+ * failure, so the ordinary create needs an id of its own; and every retry of
+ * the sequence must use that same one, or it could start a second encode.
+ */
+internal class OrdinaryInstead(private val freshRequestId: () -> String = { java.util.UUID.randomUUID().toString() }) {
+    private var moved: Pair<String, String>? = null
+
+    /** [body] under its own id, when this sequence already gave up its family. */
+    fun of(body: CreateSessionReq): CreateSessionReq? =
+        moved?.takeIf { it.first == body.request_id }?.let { body.copy(request_id = it.second) }
+
+    fun move(body: CreateSessionReq): CreateSessionReq {
+        body.request_id?.let { moved = it to freshRequestId() }
+        return of(body) ?: body
+    }
+}
+
 /** One captured creating profile. The returned parent owns this transport
  * through terminal reconciliation; ordinary fallback closes it immediately. */
 internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseable {
@@ -43,15 +65,18 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
     }
 
     /**
-     * A server without the route, or with no room for it now. A family holds two
-     * encodes at once and an ordinary session holds one, so 503 here says
-     * nothing about the film: the ordinary create is asked next, and it owns
-     * the "not yet" ladder ([CreateRetry]) and the failure if there is one.
+     * What a refusal means for this start. No route: null, the ordinary create.
+     * No room for the family's two encodes: [NoRoomForFamily], because one may
+     * still fit. Any other "not yet" is the server's refusal as the retry
+     * ladder reads it: the server may still be building this very request, so
+     * the same request is asked again.
      */
-    private fun declines(refusal: ContinuousQualityHttpFailure): Boolean =
-        (refusal.status in setOf(404, 405, 503)).also {
-            if (it) Log.i("PlurxPlayback", "continuous enrollment declined: http_${refusal.status}")
-        }
+    private fun refused(failure: ContinuousQualityHttpFailure, created: Boolean): Start? {
+        val refusal = failure.refusal?.takeIf { it.status == 503 }
+        if (failure.status in setOf(404, 405)) return null
+        if (created && refusal?.code == "transcode_capacity_pending") throw NoRoomForFamily(refusal)
+        throw if (refusal != null && refusal.code in CreateRetry.codes) refusal else failure
+    }
 
     suspend fun open(fileId: Long, body: CreateSessionReq): Start? {
         val declined = declineReason(fileId, body)
@@ -64,7 +89,7 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
         val catalog = try { profile.request("/api/v1/files/$fileId/hls/continuous-candidates", buildJsonObject {
             put("version", 1); put("start", request)
         }) } catch (error: ContinuousQualityHttpFailure) {
-            if (declines(error)) return null else throw error
+            return refused(error, created = false)
         }
         if (catalog.number("version") != 1L) throw IOException("Continuous catalog version")
         val candidates = (catalog["candidates"] as? JsonArray)?.takeIf { it.size <= 32 }
@@ -95,7 +120,7 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
             put("primary_candidate_id", candidate.id); put("companion_candidate_id", companion.id)
             put("start", Json.parseToJsonElement(Net.json.encodeToString(start)))
         }) } catch (error: ContinuousQualityHttpFailure) {
-            if (declines(error)) return null else throw error
+            return refused(error, created = true)
         }
         val playback = response.obj("playback")
         val session = playback?.text("session_id")?.takeIf(ContinuousQualityWire::uuid)

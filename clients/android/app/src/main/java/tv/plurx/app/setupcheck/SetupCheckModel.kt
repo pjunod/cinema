@@ -108,9 +108,12 @@ internal sealed interface ClipSupport {
     data class NotHere(val reason: String) : ClipSupport
 }
 
-internal fun clipSupport(check: SetupCheck, caps: DeviceCaps): ClipSupport {
+/** [refused] are the formats the sound output refused lately, which [caps] therefore leaves out. */
+internal fun clipSupport(check: SetupCheck, caps: DeviceCaps, refused: Set<String> = emptySet()): ClipSupport {
     val hevc = caps.video.filter { it.codec == "hevc" }
     fun sound(codec: String, name: String): ClipSupport {
+        // Playing it is how the viewer finds out whether it still refuses.
+        if (codec in refused) return ClipSupport.Plays("The sound output refused $name a short while ago, so Cinema converts it for now.")
         val sink = caps.audio_sinks.firstOrNull { it.codec == codec }
             ?: return ClipSupport.NotHere("This device has no $name decoder, and the sound output does not take it either.")
         // Null is a decoder that did not say, not one that refuses.

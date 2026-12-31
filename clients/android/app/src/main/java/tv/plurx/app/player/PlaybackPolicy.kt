@@ -215,8 +215,8 @@ internal fun audioSinkFailure(errorCode: Int): AudioSinkFailure = when (errorCod
  * advertises and had not refused before ([tv.plurx.app.data.PassthroughRefusals]).
  * The format leaves the claim and the server is asked again, so only the sound
  * changes; a transcode would give up the picture too, and could be sent the
- * same bitstream. Each format can be refused once for an output, so this
- * cannot repeat.
+ * same bitstream. While a refusal stands it is not new, so this cannot
+ * repeat.
  */
 internal fun audioSinkAction(
     failure: AudioSinkFailure,

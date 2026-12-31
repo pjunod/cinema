@@ -32,6 +32,20 @@ class PassthroughRefusalsTest {
         assertTrue(refusals.refuse(hdmi, "eac3"))
     }
 
+    /** One bad moment must not cost the format for as long as the app runs. */
+    @Test
+    fun aRefusedFormatIsTriedAgainLater() {
+        var now = 0L
+        val refusals = PassthroughRefusals { now }
+        refusals.refuse(hdmi, "eac3")
+        now = PassthroughRefusals.STANDS_MS - 1
+        assertFalse("eac3" in refusals.remaining(hdmi, claims).codecs())
+        now = PassthroughRefusals.STANDS_MS
+        assertEquals(claims, refusals.remaining(hdmi, claims))
+        assertTrue(refusals.refuse(hdmi, "eac3"))
+        assertFalse("eac3" in refusals.remaining(hdmi, claims).codecs())
+    }
+
     @Test
     fun anotherOutputIsAskedAgain() {
         val refusals = PassthroughRefusals()

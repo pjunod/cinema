@@ -74,6 +74,8 @@ import java.util.Date
 internal interface SetupSource {
     /** The document Cinema plans films with, or null when the probe failed. */
     suspend fun caps(context: Context): DeviceCaps?
+    /** The sound formats the output in use refused lately. */
+    suspend fun refused(context: Context): Set<String> = emptySet()
     suspend fun device(context: Context): DeviceReadings
     /** Starts [check]'s clip. Called from a press and nowhere else. */
     fun play(context: Context, check: SetupCheck): SetupClipRun
@@ -81,6 +83,7 @@ internal interface SetupSource {
 
 internal object ThisDevice : SetupSource {
     override suspend fun caps(context: Context) = runCatching { Caps.snapshot(context).document }.getOrNull()
+    override suspend fun refused(context: Context) = runCatching { Caps.refusedPassthrough(context) }.getOrDefault(emptySet())
     override suspend fun device(context: Context) = withContext(Dispatchers.IO) { readDevice(context) }
     override fun play(context: Context, check: SetupCheck): SetupClipRun = MediaSetupClipRun(context, check)
 }
@@ -117,8 +120,9 @@ internal fun SetupCheckScreen(onBack: () -> Unit, source: SetupSource = ThisDevi
         // A page that has only just been drawn is resumed next.
         if (reads == 0) return@LaunchedEffect
         val caps = source.caps(context)
+        val refused = source.refused(context)
         // A probe that failed rules nothing out; the clip itself then says whether it plays.
-        support = caps?.let { SetupCheck.entries.associateWith { check -> clipSupport(check, it) } }.orEmpty()
+        support = caps?.let { SetupCheck.entries.associateWith { check -> clipSupport(check, it, refused) } }.orEmpty()
         probed = true
         readings = source.device(context)
     }

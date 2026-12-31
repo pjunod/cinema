@@ -13,29 +13,41 @@ internal data class SoundOutputKey(val deviceTypes: Set<Int>, val encodings: Set
  * way and fail the same way. The server then converts that sound and leaves
  * the picture as it was.
  *
- * It lasts for the life of the process and for this output only. An output
- * that starts advertising something else (another receiver, another input
- * mode) is asked again; one that drops off HDMI and returns unchanged is not,
- * or a display mode switch would make the same failure repeat.
+ * It is for this output only. An output that starts advertising something else
+ * (another receiver, another input mode) is asked again; one that drops off
+ * HDMI and returns unchanged is not, or a display mode switch would make the
+ * same failure repeat.
+ *
+ * It lasts [STANDS_MS]. A failure cannot say whether the output never plays
+ * the format or was busy for a moment (an AM9 Pro refused E-AC-3 once and
+ * played it before and after), so the format is tried again later.
  */
-internal class PassthroughRefusals {
+internal class PassthroughRefusals(private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 }) {
     private var output: SoundOutputKey? = null
-    private val refused = mutableSetOf<String>()
+    private val refusedAt = mutableMapOf<String, Long>()
 
-    /** Records that [output] would not play [codec]. False when that was already known. */
+    /** Records that [output] would not play [codec]. False while an earlier refusal stands. */
     @Synchronized
     fun refuse(output: SoundOutputKey, codec: String): Boolean {
-        if (this.output != output) refused.clear()
+        if (this.output != output) refusedAt.clear()
         this.output = output
-        return refused.add(codec)
+        if (codec in standing(output)) return false
+        refusedAt[codec] = nowMs()
+        return true
     }
+
+    /** The formats [output] refused that are not claimed now. */
+    @Synchronized
+    fun standing(output: SoundOutputKey): Set<String> =
+        if (this.output != output) emptySet() else refusedAt.filterValues { nowMs() - it < STANDS_MS }.keys
 
     /** [claims] without the formats [output] has refused. */
     @Synchronized
     fun remaining(output: SoundOutputKey, claims: List<AudioSinkClaim>): List<AudioSinkClaim> =
-        if (this.output != output) claims else claims.filterNot { it.codec in refused }
+        standing(output).let { refused -> claims.filterNot { it.codec in refused } }
 
     companion object {
+        const val STANDS_MS = 30 * 60_000L
         val process = PassthroughRefusals()
     }
 }

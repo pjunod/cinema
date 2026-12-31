@@ -525,6 +525,7 @@ class Controller internal constructor(
     private var continuousAttempt: ContinuousEnrollment? = null
     private var continuousUsed = false
     private var continuousFailedRequest: String? = null
+    private val ordinaryInstead = OrdinaryInstead()
     private var continuousAttachment: ContinuousAttachment? = null
 
     /** A replaced continuous session's End, held while its commit is outstanding. */
@@ -540,13 +541,22 @@ class Controller internal constructor(
         if (body.request_id != null && body.request_id == continuousFailedRequest) {
             throw java.io.IOException("Controlled parent failed after admission; a new request identity is required")
         }
+        ordinaryInstead.of(body)?.let {
+            return vm.createHlsSession(plan.fileId, it, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(it))
+        }
         if (continuousUsed || player !== continuousPlayer || predecessorAttached() || plan.isAudioOnly) {
             Log.i("PlurxPlayback", "continuous enrollment not offered: used=$continuousUsed ownPlayer=${player === continuousPlayer} " +
                 "predecessor=${predecessorAttached()} audioOnly=${plan.isAudioOnly}")
             return vm.createHlsSession(plan.fileId, body, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(body))
         }
         val enrollment = continuousAttempt ?: ContinuousEnrollment(Session.origin, Session.token.orEmpty()).also { continuousAttempt = it }
-        val started = enrollment.open(plan.fileId, body)
+        val started = try { enrollment.open(plan.fileId, body) } catch (full: NoRoomForFamily) {
+            enrollment.close()
+            continuousAttempt = null
+            Log.i("PlurxPlayback", "continuous enrollment declined: no_room")
+            val ordinary = ordinaryInstead.move(body)
+            return vm.createHlsSession(plan.fileId, ordinary, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(ordinary))
+        }
         if (started == null) {
             enrollment.close()
             continuousAttempt = null

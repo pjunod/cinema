@@ -209,9 +209,14 @@ object Caps {
         audioOutputRoute(context)?.devices.orEmpty().mapTo(mutableSetOf()) { it.type }, encodings,
     )
 
-    /** The output in use would not play [codec]'s bitstream. False when that was already known. */
+    /** The output in use would not play [codec]'s bitstream. False while an earlier refusal stands. */
     internal fun notePassthroughRefused(context: Context, codec: String): Boolean =
         PassthroughRefusals.process.refuse(soundOutputKey(context, sinkEncodings(context)), codec)
+
+    /** The formats the output in use refused and which are not claimed now. */
+    internal suspend fun refusedPassthrough(context: Context): Set<String> = withContext(Dispatchers.IO) {
+        PassthroughRefusals.process.standing(soundOutputKey(context, sinkEncodings(context)))
+    }
 
     // Require the active HDMI device and the actual player to agree on this
     // input. A Media3 fallback from DTS-HD to the core is not an MA path.

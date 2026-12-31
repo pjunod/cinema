@@ -145,8 +145,8 @@ absent when the tuner reports none, and Data availability says so.
 
 ### 2.6 Diagnostics
 
-On Android, Player also shows hardware or software decoding, tunnelling, the
-display output and the display's HDR types, each only when observed.
+On Android, Player also shows hardware or software decoding, tunnelling, and
+display output and HDR types, when observed.
 
 Groups of at most nine rows, so a television page can show whole groups:
 Session · Player · Production · Ready window · Requests and delivery ·
