@@ -117,6 +117,7 @@ pub use access_tokens::AccessTokenStore;
 pub mod binge;
 pub use binge::BingeStore;
 pub(crate) mod analysis_history_sweep;
+mod analysis_ready_interest;
 pub(crate) mod apply_indexes;
 mod background_job_dispatch;
 mod background_job_maintenance_indexes;

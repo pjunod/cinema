@@ -1901,6 +1901,8 @@ mod tests {
             // v180 adds the queue upkeep command. The shared history sweep v3
             // rewind drops it first.
             "CREATE TABLE queue_upkeep_commands",
+            // v181 adds one trigger. The shared rewind drops it first.
+            "CREATE TRIGGER analysis_ready_settles_build_interest",
         ];
 
         assert!(
