@@ -225,6 +225,21 @@ pub fn without_helper_log(reason: &str) -> &str {
         .map_or(reason, |(what, _)| what)
 }
 
+/// The refusal of a start whose held source could not be probed. FFprobe's own
+/// stderr, which a damaged file fills, is kept apart as the tool's log.
+pub(super) fn held_probe_refusal(error: &crate::decode_facts::DecodeFactError) -> String {
+    use crate::decode_facts::DecodeFactError;
+    let what = "the held source could not be verified against its scan";
+    let message = match error {
+        DecodeFactError::Failed(code, log) => with_helper_log(
+            &format!("{what}: bound FFprobe failed ({code:?})"),
+            Some(log),
+        ),
+        error => format!("{what}: {error}"),
+    };
+    vod_refusal_error("vod_source_rescan_required", message)
+}
+
 /// Process-private continuation data for a missing exact FEL quality receipt.
 /// The tagged error crosses existing String-returning preparation seams; only
 /// this validated payload, never explanatory text, can arm a later retry.

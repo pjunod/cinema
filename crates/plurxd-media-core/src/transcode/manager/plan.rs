@@ -638,12 +638,7 @@ impl TranscodeManager {
                 )
                 .await
                 .map(Some)
-                .map_err(|error| {
-                    vod_refusal_error(
-                        "vod_source_rescan_required",
-                        format!("the held source could not be verified against its scan: {error}"),
-                    )
-                })
+                .map_err(|error| crate::transcode::errors::held_probe_refusal(&error))
         }
     }
 

@@ -261,28 +261,11 @@ fn lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, En
 /// left in the sentence withholds it.
 fn viewer_reason(reason: &str) -> String {
     let shown = explained_reason(crate::transcode::without_helper_log(reason));
-    if names_absolute_path(&shown) {
+    if super::create::names_absolute_path(&shown) {
         return "this server could not prepare the enhanced stream; its log names the cause"
             .to_owned();
     }
     shown
-}
-
-/// Whether `text` has a `/` that starts a path, not one inside a word or a
-/// ratio (`BL/EL`, `24000/1001`).
-fn names_absolute_path(text: &str) -> bool {
-    let mut before = None;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '/'
-            && !before.is_some_and(char::is_alphanumeric)
-            && chars.peek().is_some_and(|next| !next.is_whitespace())
-        {
-            return true;
-        }
-        before = Some(c);
-    }
-    false
 }
 
 fn explained_reason(reason: &str) -> String {

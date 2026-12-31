@@ -9590,7 +9590,64 @@ pub(super) fn public_refusal_message<'a>(code: &str, message: &'a str) -> &'a st
     }
 }
 
+/// Whether `text` names a file by its absolute path, Unix or Windows. A `/`
+/// inside a word or a ratio (`BL/EL`, `24000/1001`) starts no path, and a probe
+/// field (`/streams/0/width`) is one the comparison renders to be shown.
+pub(super) fn names_absolute_path(text: &str) -> bool {
+    let mut before = None;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let mut read = c.len_utf8();
+        if c == '/' && !before.is_some_and(char::is_alphanumeric) {
+            if let Some(field) = plurxd_media::ffprobe_compare::leading_rendered_probe_path(rest) {
+                read = field;
+            } else if rest[read..].starts_with(|next: char| !next.is_whitespace()) {
+                return true;
+            }
+        } else if c == '\\' && (before == Some(':') || rest[read..].starts_with('\\')) {
+            return true;
+        }
+        before = Some(c);
+        rest = &rest[read..];
+    }
+    false
+}
+
+/// A failed start as the client may read it. The error crosses many layers as
+/// plain text, and an operating system error can name the source, cache or
+/// tool file it stopped on, so a sentence with an absolute path is withheld
+/// whatever its class. The status and code are kept, and the full error is
+/// logged.
 pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
+    tracing::warn!(target: "plurxd::http::hls", file = file_id, "session create failed: {error}");
+    let mut refused = classified_start_error(error);
+    let code = refused.code();
+    match &mut refused {
+        ApiError::Typed { message, .. }
+        | ApiError::TypedRetry { message, .. }
+        | ApiError::Conflict(message)
+        | ApiError::BadRequest(message)
+        | ApiError::ServiceUnavailable(message) => {
+            let shown = crate::transcode::without_helper_log(message);
+            if names_absolute_path(shown) {
+                *message = match code {
+                    Some("vod_source_rescan_required") => {
+                        "this server could not open or verify this title's source file; \
+                         reanalyze this item before playback"
+                    }
+                    _ => "this server could not start playback; its log names the cause",
+                }
+                .to_owned();
+            } else if shown.len() < message.len() {
+                *message = shown.to_owned();
+            }
+        }
+        _ => {}
+    }
+    refused
+}
+
+fn classified_start_error(error: String) -> ApiError {
     if crate::transcode::is_catalog_input_error(&error) {
         return ApiError::typed(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -9601,7 +9658,6 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
     if error.contains("already used") {
         return ApiError::Conflict(error);
     }
-    tracing::warn!(target: "plurxd::http::hls", file = file_id, "session create failed: {error}");
     // A sidecar this start needs is still being produced. Nothing is wrong and
     // nothing about the request should change — the only useful answer is
     // "ask again", which is what `startup_timeout` already means to every
@@ -9672,7 +9728,7 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
                 retry_after_seconds: crate::transcode::REPLACEMENT_WAIT_RETRY_AFTER_SECS,
             };
         }
-        // The WARN above keeps the refusal's own words.
+        // The caller's WARN keeps the refusal's own words.
         let reason = public_refusal_message(code, reason);
         let (status, code) = match code {
             "vod_disabled" => (StatusCode::SERVICE_UNAVAILABLE, "vod_disabled"),
