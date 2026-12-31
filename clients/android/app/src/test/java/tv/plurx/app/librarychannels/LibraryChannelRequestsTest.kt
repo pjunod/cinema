@@ -101,6 +101,23 @@ class LibraryChannelRequestsTest {
         assertEquals(null, player.player.currentMediaItem); assertEquals(stopped, player.state.value)
     }
 
+    /** Stopped while a join gives back the session before it: the channel joined does not start after all. */
+    @Test fun aStopWhileTheLastSessionIsGivenBackStartsNothing() {
+        join()
+        until { player.player.currentMediaItem != null }
+        val given = CountDownLatch(1)
+        held["DELETE /api/v1/hls/s1"] = given
+        join("s2")
+        until { "DELETE /api/v1/hls/s1" in called }
+        player.stop(byViewer = true)
+        val stopped = player.state.value
+        given.countDown()
+        until { "DELETE /api/v1/hls/s2" in called }
+        assertTrue("$called", "DELETE /api/v1/hls/s2" in called)
+        ShadowLooper.idleMainLooper()
+        assertEquals(null, player.player.currentMediaItem); assertEquals(stopped, player.state.value)
+    }
+
     /** The picture a join replaces can fail before the join is answered. */
     @Test fun anErrorOfTheOldPictureDoesNotEndTheJoinThatReplacesIt() {
         val answer = CountDownLatch(1)
@@ -122,14 +139,14 @@ class LibraryChannelRequestsTest {
         while (!done() && System.currentTimeMillis() < end) { ShadowLooper.idleMainLooper(); Thread.sleep(20) }
     }
 
-    /** Asks for channel a, which the server answers with session s1. */
-    private fun join() {
+    /** Asks for channel a, which the server answers with [session]. */
+    private fun join(session: String = "s1") {
         val now = System.currentTimeMillis()
         answers["POST /a/resolve"] = """{"source":"library","channel_id":"a","definition_revision":1,"generation_id":"g","occurrence":{"cycle":0,"ordinal":0},"server_now_ms":$now,"starts_at_ms":${now - 60_000},"ends_at_ms":${now + 600_000},"item_id":1,"file_id":1,"position_ms":60000,"capabilities":{"join_schedule":true,"watch_from_start":true,"seek_while_following":false,"record":false}}"""
         setApi(Net.api(origin))
         // The number of the join is the player's own, and comes back in the answer.
         val next = LibraryChannelPlayer::class.java.getDeclaredField("tuneSequence").apply { isAccessible = true }.getLong(player) + 1
-        answers["POST /a/sessions"] = """{"playback":{"session_id":"s1","playlist_url":"/api/v1/hls/s1/index.m3u8","start_seconds":60.0},"library_channel":{"channel_id":"a","generation_id":"g","cycle":0,"ordinal":0,"tune_sequence":$next,"starts_at_ms":${now - 60_000},"ends_at_ms":${now + 600_000}}}"""
+        answers["POST /a/sessions"] = """{"playback":{"session_id":"$session","playlist_url":"/api/v1/hls/$session/index.m3u8","start_seconds":60.0},"library_channel":{"channel_id":"a","generation_id":"g","cycle":0,"ordinal":0,"tune_sequence":$next,"starts_at_ms":${now - 60_000},"ends_at_ms":${now + 600_000}}}"""
         player.tune(LibraryChannel("a", 1, "Harbor Nights", enabled = true, revision = 1, recipe = LibraryChannelRecipe()))
     }
 

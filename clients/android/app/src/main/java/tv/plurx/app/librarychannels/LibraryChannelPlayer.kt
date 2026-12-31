@@ -248,8 +248,11 @@ class LibraryChannelPlayer private constructor(context: Context) {
                     runCatching { client.endHlsSession(started.playback.session_id) }
                     return@launch
                 }
-                sessionId?.let { old -> runCatching { client.endHlsSession(old) } }
+                val before = sessionId
                 sessionId = started.playback.session_id
+                before?.let { runCatching { client.endHlsSession(it) } }
+                // Stopped or tuned again meanwhile, and that has the new session to end.
+                if (expected != tuneSequence) return@launch
                 val title = mutableState.value.programmes.firstOrNull {
                     it.channel_id == channel.id && it.generation_id == resolved.generation_id &&
                         it.cycle == resolved.occurrence.cycle && it.ordinal == resolved.occurrence.ordinal
