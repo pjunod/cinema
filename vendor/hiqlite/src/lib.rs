@@ -93,6 +93,7 @@ pub use crate::transport_status::{
     SnapshotTransportStatus,
 };
 #[cfg(any(feature = "sqlite", feature = "cache"))]
+pub use crate::network::management::HEADER_NAME_RECONCILE_MEMBERSHIP;
 pub use crate::{client::Client, error::Error};
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 pub use config::{NodeConfig, NodeListeners, RaftConfig, RateLimitConfig};
