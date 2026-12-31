@@ -29,6 +29,13 @@ use crate::state::AppState;
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 #[path = "images_worker.rs"]
 mod worker;
+/// One pass of this node's artwork worker, for the shared-artwork tests.
+#[cfg(test)]
+pub(super) async fn run_artwork_worker(
+    state: &AppState,
+) -> Result<bool, plurx_core::error::StoreError> {
+    worker::run_one(state).await
+}
 pub(crate) use worker::run as durable_artwork_loop;
 
 const NODE_ID_HEADER: &str = "x-plurx-node-id";
@@ -386,6 +393,9 @@ pub(crate) struct ArtworkCoordinator {
     jellyfin_budget: Mutex<JellyfinArtworkBudget>,
     jellyfin_demands: Mutex<HashMap<String, JellyfinArtworkDemand>>,
     wake: tokio::sync::Notify,
+    /// Counts the variants that became available on this node, for a request
+    /// that waits for one ([`Self::landings`]).
+    landed: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
     hashes: AtomicU64,
     /// Committed derivative generations. A single-flight test needs to count
@@ -409,6 +419,7 @@ impl ArtworkCoordinator {
             jellyfin_budget: Mutex::new(JellyfinArtworkBudget::default()),
             jellyfin_demands: Mutex::new(HashMap::new()),
             wake: tokio::sync::Notify::new(),
+            landed: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
             hashes: AtomicU64::new(0),
             #[cfg(test)]
@@ -482,6 +493,12 @@ impl ArtworkCoordinator {
         if self.verified.lock().await.remove(filename) {
             record_verification(ArtworkVerification::Invalidated);
         }
+    }
+
+    /// Changes whenever a variant becomes available on this node. Subscribe
+    /// before looking for the variant, so none lands unseen in between.
+    pub(super) fn landings(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.landed.subscribe()
     }
 
     async fn derive_permit(&self) -> Option<OwnedSemaphorePermit> {
@@ -3161,7 +3178,7 @@ pub(crate) async fn materialize_loop(state: AppState) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 mod reconciliation_scope_tests;

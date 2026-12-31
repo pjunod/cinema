@@ -772,6 +772,51 @@ async fn sharing_source_artwork_outlasts_the_short_peer_deadline() {
     }
 }
 
+/// The first viewer of a poster is the one who orders it. The Source used to
+/// send that viewer away at once with "ask again in two seconds"; the page asks
+/// once more and then leaves the space blank.
+#[tokio::test]
+async fn sharing_source_answers_the_viewer_who_ordered_a_poster_with_that_poster() {
+    use plurx_core::sharing_artwork::{ArtVariant, SourceArtReference};
+    let _serial = BODY_FIXTURES.lock().await;
+    let _art_serial = super::super::shared_artwork::ART_FIXTURES.lock().await;
+    let (fixture, key, resource) = art_fixture().await;
+    super::super::images::tests::write_test_image(
+        &fixture.state.artwork_dir.join("fixture.png"),
+        "color=c=blue:s=640x960",
+        &["-frames:v", "1"],
+    );
+    let poster = SourceArtReference {
+        variant: ArtVariant::W300,
+        ..resource.reference_unverified().expect("closed reference")
+    };
+    let poster = key.issue_art(&poster, clock_ms()).expect("poster");
+    let request = Request::builder()
+        .uri(format!("/sharing/v1/art/{}", poster.as_str()))
+        .header(
+            "authorization",
+            format!("CinemaShare {}", fixture.secret.expose()),
+        )
+        .body(Body::empty())
+        .expect("art request");
+    let answer = sharing::peer_router(fixture.state.clone()).oneshot(request);
+    let worker = async {
+        while !super::super::images::run_artwork_worker(&fixture.state)
+            .await
+            .expect("worker pass")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let (response, ()) = tokio::join!(answer, worker);
+    let response = response.expect("art answer");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("poster bytes")
+        .is_empty());
+}
+
 #[tokio::test]
 async fn sharing_artwork_blocked_http1_http2_bytes_own_their_lease_without_a_monitor() {
     use plurx_core::sharing_artwork::ArtVariant;

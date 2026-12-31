@@ -1379,7 +1379,7 @@ pub(super) fn derivative_state() -> AppState {
 
 /// One real image, written by the shipped ffmpeg, as the plan's §5.2
 /// "generated fixtures only" requires.
-pub(super) fn write_test_image(path: &FsPath, source: &str, extra: &[&str]) {
+pub(in crate::http) fn write_test_image(path: &FsPath, source: &str, extra: &[&str]) {
     let mut command = std::process::Command::new(crate::ffmpeg::ffmpeg_bin());
     command.args([
         "-nostdin",

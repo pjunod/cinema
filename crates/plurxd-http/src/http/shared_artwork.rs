@@ -240,6 +240,8 @@ pub(super) async fn source(
     if raw.as_deref().is_some_and(|q| !q.is_empty()) {
         return Err(fail(StatusCode::BAD_REQUEST, "sharing_invalid_request"));
     }
+    // Set while the only thing missing is the variant this node is making.
+    let rendering = std::sync::atomic::AtomicBool::new(false);
     tokio::time::timeout(SOURCE_BUDGET,async {
         if !crate::sharing::enabled(state.store.as_ref()).await.map_err(|_| unavailable())? {return Err(missing());}
         let (hash,grant)=super::shared_library::authority(&state,&headers).await?;
@@ -251,9 +253,19 @@ pub(super) async fn source(
         let reference=key.verify_art(&resource,grant,clock_ms()).map_err(|_| missing())?;
         #[cfg(test)]
         SOURCE_PAUSE.hold().await;
-        let lease=ArtBodyLease::source(reference.variant!=ArtVariant::Original)?;
-        let asset=super::images::shared_artwork_asset(&state,&selection,&hash,lease.clone()).await?;
-        let Some(asset)=asset else {return Err(if reference.variant==ArtVariant::Original {missing()} else {variant_busy()});};
+        // Asking for a variant this node does not have orders it, and a poster
+        // takes about a second to make: the viewer who ordered it waits here
+        // for it, holding no artwork memory, instead of being sent away.
+        let mut landings=state.artwork_fetch.landings();
+        let (asset,lease)=loop {
+            let lease=ArtBodyLease::source(reference.variant!=ArtVariant::Original)?;
+            if let Some(asset)=super::images::shared_artwork_asset(&state,&selection,&hash,lease.clone()).await? {break (asset,lease);}
+            if reference.variant==ArtVariant::Original {return Err(missing());}
+            drop(lease);
+            rendering.store(true,std::sync::atomic::Ordering::Relaxed);
+            landings.changed().await.map_err(|_| unavailable())?;
+            rendering.store(false,std::sync::atomic::Ordering::Relaxed);
+        };
         let current=state.store.source_art_snapshot(&hash,grant,&reference).await.map_err(|_| unavailable())?;
         if !matches!(current,SourceArtRead::Authorized(ref snapshot) if selection.same_selection(snapshot)) || !asset.still_current().await
             || !super::shared_library::source_art_scope_current(&state,&reference).await
@@ -268,7 +280,7 @@ pub(super) async fn source(
         }
         super::shared_library::attach_source_art_authority(&mut response,&reference);
         Ok(response)
-    }).await.map_err(|_| unavailable())?
+    }).await.map_err(|_| if rendering.load(std::sync::atomic::Ordering::Relaxed) {variant_busy()} else {unavailable()})?
 }
 
 pub(super) async fn receiver(
@@ -465,6 +477,8 @@ pub(super) async fn receiver_key(
 
 const DISK_BYTES: u64 = 256 * 1024 * 1024;
 const DISK_ENTRIES: usize = 2048;
+/// The largest picture, stored with its proof.
+const DISK_FILE_BYTES: usize = plurx_core::sharing_artwork::MAX_ART_BYTES + STORED_POSTER_HEADER;
 static DISK_WRITER: LazyLock<Arc<tokio::sync::Mutex<()>>> =
     LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 /// Bytes that own their admission lease. A response body hands these to the
@@ -554,6 +568,132 @@ fn remember_snapshot(view: [u8; 32], asset: &crate::sharing_client::PeerArtwork)
         },
     );
 }
+/// The poster a Source shows for one item under one grant, whoever looks at it
+/// and however often the catalogue is read. Only the size the lists show has a
+/// revision that both the catalogue and the picture itself carry.
+fn poster_slot(
+    reference: &plurx_core::sharing_artwork::ReceiverArtReference,
+    source: &plurx_core::sharing_artwork::SourceArtReference,
+) -> Option<[u8; 32]> {
+    use plurx_core::sharing_artwork::ArtKind;
+    use sha2::{Digest, Sha256};
+    if source.kind != ArtKind::Poster || source.variant != ArtVariant::W300 {
+        return None;
+    }
+    let slot = serde_json::to_vec(&serde_json::json!([
+        "receiver-poster-slot-v1",
+        reference.lifecycle_generation,
+        reference.item,
+        source.grant_id
+    ]))
+    .ok()?;
+    Some(Sha256::digest(slot).into())
+}
+/// The newest revision a Source named for a poster.
+struct AdvertisedPoster {
+    expires_at_ms: i64,
+    revision: String,
+}
+static ADVERTISED: LazyLock<Mutex<std::collections::HashMap<[u8; 32], AdvertisedPoster>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+/// More than one screenful for every viewer; a forgotten poster is fetched.
+const ADVERTISED_ENTRIES: usize = 16 * 1024;
+/// Remember which poster the Source shows now, from an answer it authenticated.
+/// The request for the picture cannot say: its link names the item, not the
+/// revision. An older answer never replaces a newer one.
+pub(super) fn advertise_poster(
+    reference: &plurx_core::sharing_artwork::ReceiverArtReference,
+    revision: &str,
+) {
+    let Ok(source) = reference.source.reference_unverified() else {
+        return;
+    };
+    let Some(slot) = poster_slot(reference, &source) else {
+        return;
+    };
+    if !crate::sharing_client::valid_poster_revision(revision) {
+        return;
+    }
+    let mut advertised = ADVERTISED.lock().expect("advertised posters");
+    match advertised.get(&slot) {
+        Some(known) if known.expires_at_ms > source.expires_at_ms => return,
+        Some(_) => {}
+        None if advertised.len() >= ADVERTISED_ENTRIES => {
+            let oldest = advertised
+                .iter()
+                .min_by_key(|(_, poster)| poster.expires_at_ms)
+                .map(|(slot, _)| *slot);
+            if let Some(oldest) = oldest {
+                advertised.remove(&oldest);
+            }
+        }
+        None => {}
+    }
+    advertised.insert(
+        slot,
+        AdvertisedPoster {
+            expires_at_ms: source.expires_at_ms,
+            revision: revision.to_owned(),
+        },
+    );
+}
+fn stored_poster_name(slot: &[u8; 32], revision: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut name = Sha256::new();
+    name.update(b"receiver-poster-disk-v1\0");
+    name.update(slot);
+    name.update(revision.as_bytes());
+    format!("{}.bin", hex::encode(name.finalize()))
+}
+const STORED_POSTER_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+/// A stored poster carries its own proof, so it outlives this process: the
+/// proof, the type, then the picture.
+const STORED_POSTER_HEADER: usize = 33;
+
+/// A poster this receiver already fetched, if it is still the one the Source
+/// shows. As with a snapshot, authority is the caller's, and anything but the
+/// exact proved bytes is a miss.
+async fn read_stored_poster(
+    state: &AppState,
+    reference: &plurx_core::sharing_artwork::ReceiverArtReference,
+    lease: Arc<ArtBodyLease>,
+) -> Option<crate::sharing_client::PeerArtwork> {
+    let source = reference.source.reference_unverified().ok()?;
+    let slot = poster_slot(reference, &source)?;
+    let revision = ADVERTISED
+        .lock()
+        .expect("advertised posters")
+        .get(&slot)?
+        .revision
+        .clone();
+    let name = stored_poster_name(&slot, &revision);
+    let key = receiver_key(state).await.ok().flatten()?;
+    let (stored, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        read_disk_file(state, &name, lease),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let mime = *STORED_POSTER_TYPES.get(usize::from(*stored.get(32)?))?;
+    let bytes = axum::body::Bytes::from(stored);
+    let picture = bytes.slice(STORED_POSTER_HEADER..);
+    if picture.is_empty() {
+        return None;
+    }
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest(&picture).into();
+    if !key.stored_poster_is_proved(&name, mime, &digest, &bytes[..32]) {
+        return None;
+    }
+    Some(crate::sharing_client::PeerArtwork {
+        bytes: picture,
+        digest,
+        mime,
+        poster_revision: Some(revision),
+    })
+}
+
 /// Choose verified local bytes before issuing an image fetch. The caller
 /// checks `artwork_authority` first and attaches the live response proof afterward.
 async fn receiver_artwork_asset(
@@ -562,7 +702,11 @@ async fn receiver_artwork_asset(
     import: &plurx_core::sharing::StoredImport,
     lease: Arc<ArtBodyLease>,
 ) -> Result<(crate::sharing_client::PeerArtwork, bool), super::error::ApiError> {
-    match read_disk_snapshot(state, reference, lease).await {
+    let held = match read_stored_poster(state, reference, lease.clone()).await {
+        Some(poster) => Some(poster),
+        None => read_disk_snapshot(state, reference, lease).await,
+    };
+    match held {
         Some(asset) => Ok((asset, false)),
         None => Ok((
             state
@@ -573,6 +717,35 @@ async fn receiver_artwork_asset(
             true,
         )),
     }
+}
+
+/// One file of the receiver's artwork cache, with the digest of what it holds.
+async fn read_disk_file(
+    state: &AppState,
+    filename: &str,
+    lease: Arc<ArtBodyLease>,
+) -> std::io::Result<(Vec<u8>, [u8; 32])> {
+    use plurx_core::fs_secure;
+    let root = state.runtime_cache_dir.join("sharing-art-v1");
+    fs_secure::directory_identity_nofollow(&root).await?;
+    let file = fs_secure::open_read_nofollow(&root.join(filename)).await?;
+    let file = file.into_std().await;
+    tokio::task::spawn_blocking(move || {
+        // The admission lease stays with the blocking read.
+        let _owner = lease;
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        file.take(DISK_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() > DISK_FILE_BYTES {
+            return Err(std::io::Error::other("art cache size"));
+        }
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        Ok((bytes, digest))
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// The receiver's own verified snapshot for this view, or `None` (then the
@@ -593,29 +766,7 @@ async fn read_disk_snapshot(
         .get(&view)?
         .clone();
     let filename = disk_filename(reference, &source, record.digest).ok()?;
-    let root = state.runtime_cache_dir.join("sharing-art-v1");
-    let read = async {
-        use plurx_core::fs_secure;
-        fs_secure::directory_identity_nofollow(&root).await?;
-        let file = fs_secure::open_read_nofollow(&root.join(&filename)).await?;
-        let file = file.into_std().await;
-        tokio::task::spawn_blocking(move || {
-            // The admission lease stays with the blocking read.
-            let _owner = lease;
-            use sha2::{Digest, Sha256};
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            file.take(plurx_core::sharing_artwork::MAX_ART_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.is_empty() || bytes.len() > plurx_core::sharing_artwork::MAX_ART_BYTES {
-                return Err(std::io::Error::other("art cache size"));
-            }
-            let digest: [u8; 32] = Sha256::digest(&bytes).into();
-            Ok::<_, std::io::Error>((bytes, digest))
-        })
-        .await
-        .map_err(std::io::Error::other)?
-    };
+    let read = read_disk_file(state, &filename, lease);
     match tokio::time::timeout(std::time::Duration::from_secs(2), read).await {
         Ok(Ok((bytes, digest))) if digest == record.digest => {
             let used = SNAPSHOT_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -653,11 +804,38 @@ async fn publish_disk_snapshot(
         .source
         .reference_unverified()
         .map_err(|_| unavailable())?;
-    let filename = disk_filename(reference, &source, asset.digest)?;
+    let stored = match (
+        poster_slot(reference, &source),
+        asset.poster_revision.as_deref(),
+    ) {
+        (Some(slot), Some(revision)) => receiver_key(state)
+            .await?
+            .zip(
+                STORED_POSTER_TYPES
+                    .iter()
+                    .position(|mime| *mime == asset.mime),
+            )
+            .map(|(key, mime)| {
+                let name = stored_poster_name(&slot, revision);
+                let proof = key.stored_poster_proof(&name, asset.mime, &asset.digest);
+                let mut stored = Vec::with_capacity(STORED_POSTER_HEADER + asset.bytes.len());
+                stored.extend_from_slice(&proof);
+                stored.push(mime as u8);
+                stored.extend_from_slice(&asset.bytes);
+                (name, axum::body::Bytes::from(stored), revision)
+            }),
+        _ => None,
+    };
+    let (filename, bytes, digest) = match &stored {
+        Some((name, bytes, _)) => (name.clone(), bytes.clone(), Sha256::digest(bytes).into()),
+        None => (
+            disk_filename(reference, &source, asset.digest)?,
+            asset.bytes.clone(),
+            asset.digest,
+        ),
+    };
     let view = snapshot_view(reference, &source)?;
     let root = state.runtime_cache_dir.join("sharing-art-v1");
-    let bytes = asset.bytes.clone();
-    let digest = asset.digest;
     let task = tokio::spawn(async move {
         let owner = lease;
         let _serial = DISK_WRITER.lock().await;
@@ -692,9 +870,7 @@ async fn publish_disk_snapshot(
             }
             let file = fs_secure::open_read_nofollow(&root.join(&name)).await?;
             let metadata = file.metadata().await?;
-            if !metadata.is_file()
-                || metadata.len() == 0
-                || metadata.len() > plurx_core::sharing_artwork::MAX_ART_BYTES as u64
+            if !metadata.is_file() || metadata.len() == 0 || metadata.len() > DISK_FILE_BYTES as u64
             {
                 return Err(std::io::Error::other("art cache shape"));
             }
@@ -726,7 +902,7 @@ async fn publish_disk_snapshot(
                         break;
                     }
                     size += n;
-                    if size > plurx_core::sharing_artwork::MAX_ART_BYTES {
+                    if size > DISK_FILE_BYTES {
                         return Err(std::io::Error::other("art cache size"));
                     }
                     hash.update(&buffer[..n]);
@@ -784,7 +960,12 @@ async fn publish_disk_snapshot(
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?;
-    remember_snapshot(view, asset);
+    match stored {
+        // The picture names its own revision: this one is what the Source
+        // shows, also when no catalogue read here has said so yet.
+        Some((_, _, revision)) => advertise_poster(reference, revision),
+        None => remember_snapshot(view, asset),
+    }
     Ok(())
 }
 
@@ -1350,6 +1531,113 @@ mod tests {
         assert!(state
             .sharing
             .artwork_authority(state, &reference)
+            .await
+            .is_err());
+    }
+    /// A poster crosses the share once. Neither a new catalogue read, nor a
+    /// restart, nor another viewer fetches it again; new artwork does.
+    /// The Source of this fixture cannot be reached, so whatever is answered
+    /// comes from this receiver's own disk.
+    #[tokio::test]
+    async fn sharing_art_receiver_keeps_a_poster_until_the_source_shows_another() {
+        use plurx_core::sharing::Assignment;
+        use sha2::{Digest, Sha256};
+        let _serial = ART_FIXTURES.lock().await;
+        let fixture = receiver_art_fixture().await;
+        let state = &fixture.state;
+        let now = clock_ms();
+        let first = fixture.reference(now);
+        let shown = fixture.source_key.poster_revision(1, "poster-one.jpg");
+        let import = state
+            .sharing
+            .artwork_authority(state, &first)
+            .await
+            .expect("assigned viewer of an active import");
+        let bytes = axum::body::Bytes::from(vec![7u8; 4096]);
+        publish_disk_snapshot(
+            state,
+            &first,
+            &crate::sharing_client::PeerArtwork {
+                poster_revision: Some(shown.clone()),
+                digest: Sha256::digest(&bytes).into(),
+                bytes: bytes.clone(),
+                mime: "image/jpeg",
+            },
+            ArtBodyLease::receiver().expect("permit"),
+        )
+        .await
+        .expect("the first view stores it");
+        let view = |reference: ReceiverArtReference| {
+            let import = &import;
+            async move {
+                receiver_artwork_asset(
+                    state,
+                    &reference,
+                    import,
+                    ArtBodyLease::receiver().expect("permit"),
+                )
+                .await
+            }
+        };
+        let restart = || {
+            ADVERTISED.lock().expect("advertised").clear();
+            SNAPSHOT_INDEX.lock().expect("snapshots").clear();
+        };
+        let later = fixture.reference(now + 60_000);
+        let mut other_viewer = later.clone();
+        other_viewer.user_id += 1;
+        for (reference, restarted) in [(&later, false), (&later, true), (&other_viewer, false)] {
+            if restarted {
+                restart();
+            }
+            advertise_poster(reference, &shown);
+            let (held, from_peer) = view(reference.clone()).await.expect("held here");
+            assert!(!from_peer, "restarted={restarted}: fetched again");
+            assert_eq!(held.bytes, bytes);
+            assert_eq!(held.mime, "image/jpeg");
+            assert_eq!(held.poster_revision.as_deref(), Some(shown.as_str()));
+        }
+        // An answer that was issued earlier does not bring old artwork back.
+        let newer = fixture.reference(now + 120_000);
+        let replaced = fixture.source_key.poster_revision(2, "poster-two.jpg");
+        advertise_poster(&newer, &replaced);
+        advertise_poster(&later, &shown);
+        assert!(
+            view(newer.clone()).await.is_err(),
+            "new artwork is asked of the Source, never answered with the old"
+        );
+        // Altered bytes are a miss.
+        restart();
+        advertise_poster(&newer, &shown);
+        assert!(view(newer.clone()).await.is_ok());
+        let root = state.runtime_cache_dir.join("sharing-art-v1");
+        let file = std::fs::read_dir(&root)
+            .expect("entries")
+            .next()
+            .expect("entry")
+            .expect("entry")
+            .path();
+        let mut altered = std::fs::read(&file).expect("stored poster");
+        *altered.last_mut().expect("bytes") ^= 1;
+        std::fs::write(&file, altered).expect("alter it");
+        assert!(view(newer.clone()).await.is_err());
+        // A viewer who lost the library is refused before the disk is read.
+        state
+            .store
+            .assign_share_viewers(
+                fixture.import,
+                2,
+                vec![Assignment {
+                    library_id: SourceId::parse("2").expect("other library"),
+                    user_id: fixture.viewer,
+                }],
+                1003,
+            )
+            .await
+            .expect("assignment change");
+        assert!(state
+            .sharing
+            .artwork_authority(state, &newer)
             .await
             .is_err());
     }

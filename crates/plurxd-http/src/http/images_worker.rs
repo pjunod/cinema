@@ -814,6 +814,7 @@ async fn prepare(
         }
     }
     remember(state, &key, Some(location)).await;
+    state.artwork_fetch.landed.send_modify(|n| *n += 1);
     Ok(true)
 }
 
@@ -1020,25 +1021,80 @@ async fn pass(
         *cursor = page.next;
         return Ok(false);
     }
-    // One job at a time; a derivative's ffmpeg is bounded to one thread
-    // (`images::derivative_command`), and hydrate and verify only move and
-    // hash bytes.
-    let Some(admission) = state.transcode.admit_fragment(1).await else {
-        return Ok(false);
+    // Artwork is only made or fetched because somebody asked to see it, so it
+    // runs beside playback and scans. Verification has no viewer and waits for
+    // an idle node.
+    let (wanted, upkeep): (Vec<_>, Vec<_>) = page.jobs.into_iter().partition(|job| {
+        !matches!(
+            job.supported_payload(),
+            Ok(JobPayload::ArtifactVerify { .. })
+        )
+    });
+    for (jobs, wanted) in [(wanted, true), (upkeep, false)] {
+        if jobs.is_empty() {
+            continue;
+        }
+        match run_first(state, boot, &authority, jobs, wanted).await? {
+            Ran::NothingHere => {}
+            Ran::NotAdmitted => return Ok(false),
+            Ran::Settled(published) => {
+                *cursor = None;
+                return Ok(published);
+            }
+        }
+    }
+    *cursor = page.next;
+    Ok(false)
+}
+
+/// What one admission did with its candidates.
+enum Ran {
+    /// The node had no room; the candidates were not looked at.
+    NotAdmitted,
+    /// None of them can run on this node.
+    NothingHere,
+    /// One was tried, or had to wait; whether it was published.
+    Settled(bool),
+}
+
+/// Run the first of `jobs` this node can run. One job at a time: a
+/// derivative's ffmpeg is bounded to one thread (`images::derivative_command`),
+/// and hydrate and verify only move and hash bytes.
+async fn run_first(
+    state: &AppState,
+    boot: &str,
+    authority: &Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
+    jobs: Vec<plurx_core::store::background_jobs::BackgroundJob>,
+    wanted: bool,
+) -> Result<Ran, StoreError> {
+    let admission = if wanted {
+        state.transcode.admit_wanted_artwork().await
+    } else {
+        state.transcode.admit_fragment(1).await
+    };
+    let Some(admission) = admission else {
+        return Ok(Ran::NotAdmitted);
     };
     let Some(_derive) = state.artwork_fetch.derive_permit().await else {
-        return Ok(false);
+        return Ok(Ran::NotAdmitted);
     };
 
     // A child keeps the admission until it is reaped, so a dropped pass cannot
     // free the thread under a running encoder.
     let admission = Arc::new(admission);
     let keeper: Arc<dyn OriginalWorkKeeper> = admission.clone();
+    let must_yield = || {
+        if wanted {
+            state.transcode.wanted_artwork_must_yield(&admission)
+        } else {
+            !state.transcode.fragment_worker_idle(&admission)
+        }
+    };
     let (png_pipeline, other_pipeline) = with_original_work_keeper(Arc::clone(&keeper), async {
         (pipeline("png").await, pipeline("jpeg").await)
     })
     .await;
-    for candidate in page.jobs {
+    for candidate in jobs {
         let kind = match candidate.supported_payload() {
             Ok(JobPayload::ArtworkDerivative { spec, .. })
                 if spec.pipeline
@@ -1070,10 +1126,8 @@ async fn pass(
             }
             _ => continue,
         };
-        if !authority.may_execute_job(kind).await
-            || !state.transcode.fragment_worker_idle(&admission)
-        {
-            return Ok(false);
+        if !authority.may_execute_job(kind).await || must_yield() {
+            return Ok(Ran::Settled(false));
         }
         let now = now_ms();
         let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
@@ -1097,7 +1151,7 @@ async fn pass(
         };
         let active = crate::background_jobs::ActiveBackgroundJob::start(
             Arc::clone(&state.store),
-            Arc::clone(&authority),
+            Arc::clone(authority),
             job.token
                 .clone()
                 .ok_or_else(|| StoreError::Task("artwork claim missing token".into()))?,
@@ -1117,7 +1171,7 @@ async fn pass(
                 tokio::select! {
                     result = &mut work => break result,
                     () = tokio::time::sleep(Duration::from_millis(250)) => {
-                        if !state.transcode.fragment_worker_idle(&admission) { cancel.cancel(); }
+                        if must_yield() { cancel.cancel(); }
                     }
                 }
             }
@@ -1171,11 +1225,9 @@ async fn pass(
         active.finish().await;
         // admission and the derive permit outlive all reads, writers and the
         // joined cancellation collector above.
-        *cursor = None;
-        return Ok(published);
+        return Ok(Ran::Settled(published));
     }
-    *cursor = page.next;
-    Ok(false)
+    Ok(Ran::NothingHere)
 }
 
 #[cfg(test)]
@@ -1760,6 +1812,51 @@ mod tests {
             .expect("corrupt lookup")
             .is_none());
         assert!(!root.join(ready_name).exists());
+    }
+
+    /// Somebody is looking at a blank space until the poster is made, so it
+    /// does not wait for the node to be idle: a title scan holds the heavy
+    /// lane for hours, and another viewer's film for as long as it plays.
+    #[tokio::test]
+    async fn a_wanted_poster_is_made_beside_a_scan_and_a_playing_film() {
+        use crate::admission::Priority;
+        for playing in [false, true] {
+            let state = super::super::tests::derivative_state();
+            let source = "wanted.png";
+            super::super::tests::write_test_image(
+                &state.artwork_dir.join(source),
+                "color=c=green:s=640x360",
+                &["-frames:v", "1"],
+            );
+            drop(
+                serve_derivative(&state, source, &HeaderMap::new(), ArtworkSize::W300)
+                    .await
+                    .expect("the request orders it"),
+            );
+            let budget = state.transcode.software_budget().await;
+            let film = playing.then(|| {
+                state
+                    .transcode
+                    .admissions()
+                    .try_admit_software(budget, 1, Priority::Live)
+                    .expect("a playing film")
+            });
+            let lane = state
+                .transcode
+                .background_heavy_gate()
+                .try_acquire_owned()
+                .expect("a scan");
+            assert!(
+                run_one(&state).await.expect("worker pass"),
+                "playing={playing}: the poster waited for an idle node"
+            );
+            assert_eq!(
+                state.transcode.test_software_threads_in_use(),
+                usize::from(playing),
+                "its thread is free again"
+            );
+            drop((lane, film));
+        }
     }
 
     /// The current-thread runtime makes this exact: nothing runs between the

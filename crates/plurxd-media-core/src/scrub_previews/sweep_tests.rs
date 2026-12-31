@@ -1029,6 +1029,61 @@ async fn pictures_without_the_lane_leave_the_other_jobs_their_turn() {
     assert!(transcode.admit_wanted_scrub_previews(None).await.is_some());
 }
 
+/// A poster and an opened film's pictures each have a place, with or without
+/// the lane; neither starts beside a companion that is not a picture, and both
+/// leave when somebody asks them to.
+#[tokio::test]
+async fn a_wanted_poster_and_an_opened_film_make_their_pictures_together() {
+    let Some(fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let transcode = Arc::clone(&fixture.sweep.deps.transcode);
+    let lane = transcode.background_heavy_gate();
+    for film_has_the_lane in [false, true] {
+        let heavy = Arc::clone(&lane).acquire_owned().await.expect("lane");
+        let (job, turn) = if film_has_the_lane {
+            (None, Some(heavy))
+        } else {
+            (Some(heavy), None)
+        };
+        let film = transcode
+            .admit_wanted_scrub_previews(turn)
+            .await
+            .expect("the film's pictures");
+        let poster = transcode.admit_wanted_artwork().await.expect("the poster");
+        assert!(!transcode.wanted_artwork_must_yield(&poster));
+        assert!(
+            transcode.admit_wanted_artwork().await.is_none(),
+            "no third place"
+        );
+        drop(film);
+        // The poster still runs, and it alone is no reason to refuse a film.
+        let film = transcode.admit_wanted_scrub_previews(None).await;
+        assert!(film.is_some(), "film_has_the_lane={film_has_the_lane}");
+        drop((film, poster, job));
+    }
+    let budget = transcode.software_budget().await;
+    let qualification = transcode
+        .admissions()
+        .try_admit_software(budget, 1, Priority::Companion)
+        .expect("a thread");
+    assert!(transcode.admit_wanted_artwork().await.is_none());
+    drop(qualification);
+    let poster = transcode.admit_wanted_artwork().await.expect("the poster");
+    let leave = async {
+        while !transcode.wanted_artwork_must_yield(&poster) {
+            tokio::task::yield_now().await;
+        }
+        drop(poster);
+    };
+    let (scan, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(transcode.admit_interactive_library(), leave)
+    })
+    .await
+    .expect("asked to leave");
+    assert!(scan.is_some());
+}
+
 #[tokio::test]
 async fn a_node_takes_a_film_unless_it_has_a_viewer_or_another_film() {
     let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {

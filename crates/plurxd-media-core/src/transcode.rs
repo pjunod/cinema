@@ -1073,8 +1073,9 @@ pub struct TranscodeManager {
     /// with background work. A parked scan holding that lane cancels for it
     /// ([`Self::background_park_refused`]).
     progressive_speech_waiters: tokio::sync::watch::Sender<usize>,
-    /// Held by the pictures of an opened video while they run beside the job
-    /// that has `background_heavy`.
+    /// Places for the pictures a viewer waits for, which run beside the job
+    /// that has `background_heavy`: one for an opened video's seek bar, one
+    /// for artwork ([`Self::PICTURES_BESIDE`]).
     pictures_beside: Arc<tokio::sync::Semaphore>,
     /// Jobs that got `background_heavy` and wait for those pictures to leave.
     pictures_asked_aside: tokio::sync::watch::Sender<usize>,
