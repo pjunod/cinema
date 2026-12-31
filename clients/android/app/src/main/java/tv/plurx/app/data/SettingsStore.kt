@@ -17,6 +17,9 @@ import kotlinx.serialization.encodeToString
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "plurx")
 
+/** Where edits run, one at a time and in the order they were asked for. */
+private val settingsEdits = Dispatchers.Default.limitedParallelism(1)
+
 /** How many searches a profile keeps. */
 private const val RECENT_SEARCHES = 8
 private const val RECENT_SEARCHES_KEY = "recent_searches:"
@@ -32,16 +35,6 @@ internal fun searchProfile(instance: String?, viewer: Long?): String? = if (inst
  * of the box.
  */
 class SettingsStore(private val context: Context) {
-    /**
-     * Every write goes through here. The store takes writes one at a time and
-     * applies each in its caller's context, so a write asked for on the main
-     * thread held up all the others until that thread was free. Unconfined
-     * hands the change over in the order it was asked for and applies it on
-     * the store's own thread.
-     */
-    private suspend fun edit(change: suspend (MutablePreferences) -> Unit): Preferences =
-        withContext(Dispatchers.Unconfined) { context.dataStore.edit(change) }
-
     data class Saved(
         val origin: String = "",
         val instanceId: String? = null,
@@ -98,6 +91,12 @@ class SettingsStore(private val context: Context) {
         val NEARBY_SIGN_IN = booleanPreferencesKey("nearby_sign_in")
         val NEARBY_SIGN_IN_MUTED_UNTIL = longPreferencesKey("nearby_sign_in_muted_until")
     }
+
+    /** DataStore runs an edit on its caller's dispatcher, and every later edit in
+     *  the process waits for it. A caller whose dispatcher has stopped would hold
+     *  them all, so none runs on the caller's. */
+    private suspend fun edit(change: suspend (MutablePreferences) -> Unit): Preferences =
+        withContext(settingsEdits) { context.dataStore.edit(change) }
 
     val flow: Flow<Saved> = context.dataStore.data.map { p ->
         Saved(
