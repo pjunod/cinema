@@ -1280,9 +1280,9 @@ async function alignPreparedReplacement(p,state,v,spare){
   // next seek's latency is unknown: anywhere from none to the last one's, it
   // then lands within half the loss either way, where a full lead overshoots a
   // fast second seek by the whole loss. The lead never exceeds half the clock
-  // slack (half a frame once cadence is known): the decoded-frame proof can
-  // trim a successor that lags but has nothing that pulls back one that leads,
-  // so an instant seek may land at most half a frame ahead, inside that proof.
+  // slack (half a frame once cadence is known), so an instant seek lands at most
+  // half a frame ahead: already inside the decoded-frame proof, with nothing
+  // left for that step to pull together by rate.
   let lastAlignment="",lastFailure="alignment_seek",lastDriftMs,leadMs=0;
   for(let attempt=0;attempt<PREPARED_ALIGN_ATTEMPTS;attempt++){
     if(!live()) return false;
