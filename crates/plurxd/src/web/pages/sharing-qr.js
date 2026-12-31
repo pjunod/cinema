@@ -51,7 +51,7 @@ function sharingQRUnpack(text){
   const encode=value=>btoa(String.fromCharCode(...value)).replaceAll("+","-").replaceAll("/","_").replace(/=+$/,"");
   const wire=value=>encode(new TextEncoder().encode(JSON.stringify(value)));
   const server_id=uuid(),catalogue_epoch=uuid(),invitation_id=uuid(),secret=encode(take(32)),expires_at_ms=take(6).reduce((sum,v)=>sum*256+v,0),name=string(),end=string(),count=byte();
-  if(count<1||count>4||/[\u0000-\u001f\u007f-\u009f]/.test(name))refuse();
+  if(count<1||/[\u0000-\u001f\u007f-\u009f]/.test(name))refuse();
   const endpoints=[],network=[];
   for(let i=0;i<count;i++){
     const flags=byte();if(flags>7)refuse();

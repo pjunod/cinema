@@ -2141,9 +2141,24 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the v181 trigger. It holds no rows, and settled waiters stay settled.
+fn rewind_analysis_ready_interest_to_v180(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("analysis ready interest ordinal");
+    if version != 181 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP TRIGGER analysis_ready_settles_build_interest; PRAGMA user_version=180;",
+    )
+    .expect("remove the analysis ready trigger");
+}
+
 /// Remove the v180 queue upkeep command. Its table keeps no rows, and dropping
 /// it drops its triggers.
 fn rewind_queue_upkeep_to_v179(conn: &rusqlite::Connection) {
+    rewind_analysis_ready_interest_to_v180(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("queue upkeep ordinal");

@@ -32,6 +32,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
     var exports by remember { mutableStateOf<List<SharedSharingExport>>(emptyList()) }
     var manifest by remember { mutableStateOf<SharedSharingEndpointManifest?>(null) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var olderRecipient by remember { mutableStateOf(false) }
     var nextExport by remember { mutableStateOf<String?>(null) }
     val cursors = remember { mutableSetOf<String>() }
     var invitationId by remember { mutableStateOf<String?>(null) }
@@ -123,10 +124,18 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                     Text(library.name, Modifier.padding(top = 12.dp))
                 }
             }
+            val offersOlder = (manifest?.endpoints?.size ?: 0) > 4
+            if (offersOlder) {
+                Row {
+                    Checkbox(checked = olderRecipient, onCheckedChange = { olderRecipient = it }, modifier = Modifier.tvFocusRing())
+                    Text("The other Cinema is an older version", Modifier.padding(top = 12.dp))
+                }
+                Text("Older versions refuse an invitation with more than four servers. Check this only if they can’t open the invitation: it then names four of this Cinema’s ${manifest?.endpoints?.size}.")
+            }
             Button(enabled = !busy && selected.isNotEmpty(), onClick = { scope.launch {
                 val requested = secrets.snapshot() ?: return@launch; val selection = selected.sorted()
                 run { client ->
-                    val result = client.invite(selection); client.requireCurrent()
+                    val result = client.invite(selection, olderRecipient = offersOlder && olderRecipient); client.requireCurrent()
                     if (secrets.snapshot() != null) {
                         invitationId = result.id
                         if (secrets.accepts(requested.revision)) secrets.edit(invitation = result.invitation, packedQr = result.invitation_qr)
@@ -386,7 +395,7 @@ private sealed interface SharedSharingEndpointTarget {
                         Text("Current endpoint generation ${source?.endpoint_generation ?: target.row.endpoint_generation}")
                     }
                 }
-                Text("Enter one to four private Tailnet endpoints. Pins are exact 64-character lowercase SHA-256 SPKI fingerprints.")
+                Text("Enter one or more private Tailnet endpoints. Pins are exact 64-character lowercase SHA-256 SPKI fingerprints.")
                 fields.forEach { field -> key(field.id) {
                     fun change(value: SharedSharingEndpointFields) { fields = fields.map { if (it.id == field.id) value else it }; edited() }
                     val enabled = !busy && !saved && readCurrent
@@ -398,7 +407,7 @@ private sealed interface SharedSharingEndpointTarget {
                     Text("Exact pin: ${field.pin}")
                     TextButton(enabled = enabled && fields.size > 1, onClick = { fields = fields.filterNot { it.id == field.id }; edited() }) { Text("Remove endpoint") }
                 } }
-                TextButton(enabled = !busy && !saved && readCurrent && fields.size < 4, onClick = { fields = fields + SharedSharingEndpointFields(); edited() }) { Text("Add endpoint") }
+                TextButton(enabled = !busy && !saved && readCurrent, onClick = { fields = fields + SharedSharingEndpointFields(); edited() }) { Text("Add endpoint") }
                 Row {
                     Checkbox(checked = confirmPins, enabled = !busy && !saved && readCurrent, onCheckedChange = { confirmPins = it; authority.edit() }, modifier = Modifier.tvFocusRing())
                     Text("I explicitly checked and confirm the exact TLS pins shown above.", Modifier.padding(top = 12.dp))
