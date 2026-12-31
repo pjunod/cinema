@@ -859,15 +859,23 @@ patch description remains the historical/local contract; row 19 stays
   applied. The snapshot could predate a committed vote, and the joining node
   stopped with "sharing membership outcome remains unresolved". The
   `a_membership_outcome_waits_for_metrics_that_show_it_applied` test covers it.
-  Files: `src/network/management.rs`.
+  A member whose intent outlived its leader repeats the request with the
+  `X-RECONCILE-MEMBERSHIP` header. The leader then proves the membership and
+  releases the intent, or refuses when the membership is not in place; it never
+  adds one, so a member removed in the meantime is not added again. The
+  `a_restarted_voter_has_the_leader_release_its_leftover_membership_intent`
+  test in `crates/plurx-core/src/cluster/migration/tests.rs` covers it.
+  Files: `src/network/management.rs`, `src/lib.rs`.
 - OpenRaft's `change_membership` commits a joint configuration and then a
   uniform one from the same caller's future. A leader change, or a client that
   gives up and drops the handler, can stop it in between, and no leader
   finishes it alone. A retry then found the node already voting and proposed
   nothing. `become_member` now proposes the uniform half under the same
-  `raft_lock`, once the joint entry is applied. It redeems no admission: the
-  joint entry spent the one this vote needed. A node on its way out of the
-  voter set is refused instead. The
+  `raft_lock`, once the joint entry is applied, also for a request with the
+  `X-RECONCILE-MEMBERSHIP` header. It redeems no admission: the joint entry
+  spent the one this vote needed, and the proposal can add no voter. It
+  finishes only the joint configuration that added this node, and refuses a
+  node on its way out of the voter set. The
   `a_retry_finishes_a_promotion_that_stopped_between_its_two_entries` test
   covers it.
   Files: `src/helpers.rs`, `src/network/management.rs`.

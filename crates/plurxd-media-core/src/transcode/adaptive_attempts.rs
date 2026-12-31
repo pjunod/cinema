@@ -2592,6 +2592,15 @@ impl super::TranscodeManager {
                 } else {
                     AdaptiveProcessedRefusal::RecipeUnverified
                 };
+                // The origin receives only the typed code; the reason that
+                // tells one refusal from another stays in this worker's log.
+                tracing::warn!(
+                    target: "plurxd::transcode",
+                    attempt_id = %entry.attempt_id(),
+                    ?refusal,
+                    reason = %message,
+                    "adaptive FEL preparation refused"
+                );
                 *entry
                     .processed_refusal
                     .lock()
