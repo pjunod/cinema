@@ -248,6 +248,21 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertEqual(comparison?.provenance.columnTitle, "Planned")
     }
 
+    func testTheChangeLineNamesACroppedPictureByBothEdges() {
+        func change(_ from: (Int, Int), _ to: (Int, Int)) -> String? {
+            let sent = SentStream(session: .init(kind: "hls", id: "s"), packaging: V(value: "hls", basis: .planned),
+                                  video: .init(action: V(value: "encode", basis: .planned),
+                                               width: V(value: to.0, basis: .planned), height: V(value: to.1, basis: .planned)))
+            return PlaybackInfoModel.pictureChange(
+                PlaybackComparison.picture(kind: .transcode, source: PlaybackSourceFacts(width: from.0, height: from.1), sent: sent),
+                kind: .transcode)
+        }
+        XCTAssertEqual(change((3840, 1600), (1920, 800)), "4K → 1080p")
+        XCTAssertEqual(change((1920, 800), (1280, 534)), "1080p → 720p")
+        XCTAssertEqual(change((2560, 1072), (854, 356)), "1440p → 480p")
+        XCTAssertNil(change((1920, 1080), (1920, 800)), "two sizes with one name are no change worth a line")
+    }
+
     func testSentStreamDecodesLenientlyAndNeverThrows() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase

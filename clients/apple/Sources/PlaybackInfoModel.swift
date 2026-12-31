@@ -316,12 +316,7 @@ enum PlaybackInfoFormat {
 
     /// A short picture name: "4K Dolby Vision 7", "1080p HDR10".
     static func shortPicture(width: Int?, height: Int?, range: String?) -> String? {
-        var parts = [String]()
-        if let height, height > 0 {
-            let w = width ?? 0
-            if w >= 3_800 || height >= 2_100 { parts.append("4K") } else { parts.append("\(height)p") }
-        }
-        if let range { parts.append(range) }
+        let parts = [resolutionLabel(width: width, height: height), range].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 }
@@ -832,7 +827,8 @@ enum PlaybackInfoModel {
         guard let before = PlaybackInfoFormat.shortPicture(width: from.0, height: from.1, range: range?.source),
               let after = PlaybackInfoFormat.shortPicture(width: to.0, height: to.1, range: range?.sent)
         else { return nil }
-        return "\(before) → \(after)"
+        // Two sizes with one name are no change worth a line; the rows show them.
+        return before == after ? nil : "\(before) → \(after)"
     }
 
     /// "TrueHD 7.1 → E-AC-3 5.1" when the server converts the audio.
