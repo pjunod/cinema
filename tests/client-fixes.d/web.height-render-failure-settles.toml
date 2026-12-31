@@ -1,0 +1,8 @@
+# Safari reopened a film without end after its 7.1.4 render failed: the create kept claiming the heights.
+[[fixes]]
+id = "web.height-render-failure-settles"
+commits = ["a1ab042ec423493b1ad2cf1d8f34c71bd2332e9f"]
+source = "crates/plurxd/src/web/core/file-context.js"
+source_anchor = "p.heightRenderFailedFile===playbackFileContext(file).file_base"
+test = "tests/playback/web-policy.test.js"
+test_anchor = "a failed height render settles on the bed through the create itself"
