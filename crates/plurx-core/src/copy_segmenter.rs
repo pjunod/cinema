@@ -424,6 +424,7 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     let mut converter: Option<crate::vod_generation::conversion::Converter> = None;
     // The track table and NAL length size the layer drop reads samples with.
     let mut layer_drop: Option<(Vec<fmp4::Track>, u32, u8)> = None;
+    let mut warned_damage = false;
     let mut warned_memory = false;
 
     loop {
@@ -650,25 +651,41 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                     // First, so everything after it sees the stream FFmpeg's
                     // strip filter would have written.
                     if let Some((tracks, track, nal_length_size)) = layer_drop.as_ref() {
-                        if let Err(error) = fmp4::drop_dolby_vision_layers(
+                        match fmp4::drop_dolby_vision_layers(
                             &mut fragment,
                             tracks,
                             *track,
                             *nal_length_size,
+                            segmenter.is_none(),
                         ) {
-                            return match error {
-                                // The retry this permits is FFmpeg's own HLS
-                                // writer, which still strips with its filter.
-                                fmp4::Fmp4Error::Unsupported(reason) => Outcome::Unsupported(
-                                    format!("dropping the Dolby Vision layers: {reason}"),
-                                ),
-                                error => Outcome::ReaderFailed {
-                                    reason: format!("dropping the Dolby Vision layers: {error}"),
-                                    counts: segmenter
-                                        .as_ref()
-                                        .map_or_else(SegmentCounts::default, Segmenter::counts),
-                                },
-                            };
+                            Ok(0) => {}
+                            Ok(damaged) => {
+                                if !std::mem::replace(&mut warned_damage, true) {
+                                    tracing::warn!(
+                                        session = %session_id,
+                                        damaged,
+                                        "the source has damaged HEVC pictures; \
+                                         their unreadable part was dropped"
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                return match error {
+                                    // The retry this permits is FFmpeg's own HLS
+                                    // writer, which still strips with its filter.
+                                    fmp4::Fmp4Error::Unsupported(reason) => Outcome::Unsupported(
+                                        format!("dropping the Dolby Vision layers: {reason}"),
+                                    ),
+                                    error => Outcome::ReaderFailed {
+                                        reason: format!(
+                                            "dropping the Dolby Vision layers: {error}"
+                                        ),
+                                        counts: segmenter
+                                            .as_ref()
+                                            .map_or_else(SegmentCounts::default, Segmenter::counts),
+                                    },
+                                };
+                            }
                         }
                     }
                     if let Some((init, _)) = pending_init.as_ref() {

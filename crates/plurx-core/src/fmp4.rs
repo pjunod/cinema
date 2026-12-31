@@ -2198,43 +2198,65 @@ where
 /// in-band parameter sets included.
 ///
 /// This is `dovi_rpu=strip=1,filter_units=remove_types=62-63` without the
-/// parse FFmpeg does for it. A sample whose lengths do not add up, or that
-/// holds nothing else, is refused rather than passed on.
+/// parse FFmpeg does for it.
+///
+/// One damaged picture must not end a film: FFmpeg's filter discards it and
+/// carries on. Here a sample whose lengths do not add up keeps the units before
+/// the damage, and the unreadable rest is dropped, since it could hold a layer.
+/// A sample left with nothing becomes an access unit delimiter, so its place in
+/// the timeline survives. Returns how many samples were damaged.
+///
+/// A sample that holds only layers means the layers were muxed as pictures of
+/// their own. `opening` refuses that as `Unsupported`, while FFmpeg's own HLS
+/// writer can still take over; later it is emptied like a damaged one.
 pub fn drop_dolby_vision_layers(
     fragment: &mut Fragment,
     tracks: &[Track],
     video_track: u32,
     nal_length_size: u8,
-) -> Result<bool, Fmp4Error> {
+    opening: bool,
+) -> Result<usize, Fmp4Error> {
+    const DELIMITER: [u8; 3] = [0x46, 0x01, 0x50];
     let prefix = usize::from(nal_length_size);
     if !(1..=4).contains(&prefix) {
         return malformed("an HEVC track without a usable NAL length size");
     }
+    let mut damaged = 0;
     rewrite_video_samples(fragment, tracks, video_track, |sample| {
         let mut kept = Vec::with_capacity(sample.len());
         let mut rest = sample;
+        let mut whole = true;
         while !rest.is_empty() {
             let Some((length, body)) = rest.split_at_checked(prefix) else {
-                return malformed("an HEVC sample ends inside a NAL length");
+                whole = false;
+                break;
             };
             let length = length
                 .iter()
                 .fold(0usize, |value, byte| (value << 8) | usize::from(*byte));
             let Some(nal) = body.get(..length) else {
-                return malformed("an HEVC NAL unit runs past its sample");
+                whole = false;
+                break;
             };
             if !matches!(hevc_nal_type(nal), Some(62 | 63)) {
                 kept.extend_from_slice(&rest[..prefix + length]);
             }
             rest = &body[length..];
         }
+        damaged += usize::from(!whole);
         if kept.is_empty() && !sample.is_empty() {
-            return Err(Fmp4Error::Unsupported(
-                "an HEVC sample holds only Dolby Vision layers".into(),
-            ));
+            if whole && opening {
+                return Err(Fmp4Error::Unsupported(
+                    "an HEVC sample holds only Dolby Vision layers".into(),
+                ));
+            }
+            kept.resize(prefix - 1, 0);
+            kept.push(DELIMITER.len() as u8);
+            kept.extend_from_slice(&DELIMITER);
         }
         Ok(kept)
-    })
+    })?;
+    Ok(damaged)
 }
 
 /// When one video sample presents, in its track's timescale: the fragment's
