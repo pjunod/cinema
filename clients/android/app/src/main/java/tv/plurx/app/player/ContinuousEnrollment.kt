@@ -42,6 +42,17 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
         }
     }
 
+    /**
+     * A server without the route, or with no room for it now. A family holds two
+     * encodes at once and an ordinary session holds one, so 503 here says
+     * nothing about the film: the ordinary create is asked next, and it owns
+     * the "not yet" ladder ([CreateRetry]) and the failure if there is one.
+     */
+    private fun declines(refusal: ContinuousQualityHttpFailure): Boolean =
+        (refusal.status in setOf(404, 405, 503)).also {
+            if (it) Log.i("PlurxPlayback", "continuous enrollment declined: http_${refusal.status}")
+        }
+
     suspend fun open(fileId: Long, body: CreateSessionReq): Start? {
         val declined = declineReason(fileId, body)
         if (declined != null) {
@@ -53,7 +64,7 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
         val catalog = try { profile.request("/api/v1/files/$fileId/hls/continuous-candidates", buildJsonObject {
             put("version", 1); put("start", request)
         }) } catch (error: ContinuousQualityHttpFailure) {
-            if (error.status in setOf(404, 405)) return null else throw error
+            if (declines(error)) return null else throw error
         }
         if (catalog.number("version") != 1L) throw IOException("Continuous catalog version")
         val candidates = (catalog["candidates"] as? JsonArray)?.takeIf { it.size <= 32 }
@@ -84,7 +95,7 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
             put("primary_candidate_id", candidate.id); put("companion_candidate_id", companion.id)
             put("start", Json.parseToJsonElement(Net.json.encodeToString(start)))
         }) } catch (error: ContinuousQualityHttpFailure) {
-            if (error.status in setOf(404, 405)) return null else throw error
+            if (declines(error)) return null else throw error
         }
         val playback = response.obj("playback")
         val session = playback?.text("session_id")?.takeIf(ContinuousQualityWire::uuid)
