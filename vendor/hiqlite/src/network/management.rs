@@ -439,9 +439,8 @@ pub(crate) async fn add_learner(
     }
 }
 
-/// What an unfinished joint configuration does to one node's vote. Every
-/// membership change here is a delta, so a node in both voter sets, or in
-/// neither, belongs to a change about another node.
+/// What an unfinished joint configuration does to one node's vote. For a node
+/// in both voter sets, or in neither, the change is about another node.
 #[derive(Debug, PartialEq)]
 enum JointChange {
     Adds,
