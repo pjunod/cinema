@@ -1318,6 +1318,13 @@ async function alignPreparedReplacement(p,state,v,spare){
     }
   }
   if(!live()) return false;
+  // Out of seeks, but buffered and near enough for the decoded-frame step to
+  // pull together by rate. It proves the same picture under its own deadline,
+  // so a miss of a few milliseconds past one frame is its to judge. Without
+  // both pictures' callbacks nothing there corrects it.
+  if(lastFailure==="alignment_drift"&&Math.abs(lastDriftMs)<=PREPARED_ALIGN_SLACK_MS&&streamHasVideo(p,spare)
+    &&typeof v.requestVideoFrameCallback==="function"&&typeof spare.requestVideoFrameCallback==="function")
+    return exposePreparedReplacementAtFrame(p,state,v,spare);
   // The incumbent is untouched and still playing. `failPreparedReplacement`
   // settles the staging with the server and hands the directed change its one
   // reopen.
