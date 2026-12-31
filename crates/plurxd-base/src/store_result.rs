@@ -72,6 +72,7 @@ operations! {
     AdvanceDvQueueCursor => "advance_dv_queue_cursor",
     ResetDvRecoveryCursor => "reset_dv_recovery_cursor",
     ResetDvGuardCursor => "reset_dv_guard_cursor",
+    AdvanceLostDvCursor => "advance_lost_dv_cursor",
     MergeProbeChapters => "merge_probe_chapters",
     RecordPublishedAnalysisPhase => "record_published_analysis_phase",
     SettleAnalysisAfterQueueAdmission => "settle_analysis_after_queue_admission",
@@ -430,8 +431,9 @@ mod tests {
         // and cancellation after a failed or undelivered sharing invitation,
         // and the copy index's attempt retry and unpublished-job settlement,
         // and the persisted HEVC scan verdict (#1827), and forgetting who was
-        // waiting to be the first viewer of a deleted share.
-        assert_eq!(Operation::ALL.len(), 56, "one fixed label per audited site");
+        // waiting to be the first viewer of a deleted share, and the lost Dolby
+        // Vision conversion sweep's cursor.
+        assert_eq!(Operation::ALL.len(), 57, "one fixed label per audited site");
         let metrics = Metrics::default();
         for operation in Operation::ALL {
             for severity in Discard::ALL {

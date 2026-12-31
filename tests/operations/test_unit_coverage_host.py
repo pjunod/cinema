@@ -4,6 +4,7 @@ import contextlib
 import copy
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -91,6 +92,41 @@ class HostCoverageGuards(unittest.TestCase):
             (cache / "coverage/target").symlink_to(root)
             with self.assertRaises(ValueError):
                 WRAPPER["prepared_cache"](cache)
+
+    def test_source_copy_and_its_parents_belong_to_root(self):
+        script = WRAPPER["campaign_script"](COMMIT, "0" * 64, 1, False, "100.127.251.2")
+        setup, separator, _ = script.partition('case "$(stat -f')
+        self.assertTrue(separator)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            stubs, source, owned = root / "bin", root / "source", root / "owned"
+            (source / "crates").mkdir(parents=True)
+            stubs.mkdir()
+            # Nothing under the copy is root's until chown has been given it.
+            (stubs / "chown").write_text('#!/bin/sh\n[ "$*" = "-R 0:0 $SOURCE" ] && : > "$OWNED"\n')
+            (stubs / "stat").write_text(
+                "#!/bin/sh\nuid=0 mode=755\n"
+                'case "$3" in "$SOURCE"*) [ -e "$OWNED" ] || uid=1001;; esac\n'
+                'if [ "$3" = "$ODD_PATH" ]; then uid=$ODD_UID mode=$ODD_MODE; fi\n'
+                'case "$2" in %u) echo "$uid";; %a) echo "$mode";; *) echo "$uid:0 $mode";; esac\n')
+            for stub in stubs.iterdir():
+                stub.chmod(0o755)
+            for script, odd, uid, mode, passes in (
+                (setup, "", 0, 755, True),
+                (setup.replace('chown -R 0:0 "$PWD"\n', ""), "", 0, 755, False),
+                (setup, root, 1001, 700, False),
+                (setup, source, 0, 775, False),
+                (setup, source / "crates", 0, 1777, False),
+            ):
+                owned.unlink(missing_ok=True)
+                environment = {"PATH": f"{stubs}:{os.environ['PATH']}", "TMPDIR": str(root / "tmp"),
+                               "SOURCE": str(source), "OWNED": str(owned),
+                               "ODD_PATH": str(odd), "ODD_UID": str(uid), "ODD_MODE": str(mode)}
+                result = subprocess.run(["bash", "-c", script], cwd=source, env=environment, text=True, capture_output=True, timeout=30)
+                with self.subTest(odd=str(odd), uid=uid, mode=mode, passes=passes):
+                    self.assertEqual(result.returncode == 0, passes, result.stderr)
+                    if not passes:
+                        self.assertIn("must be a real directory that only root can write", result.stderr)
 
     def test_disk_guard_refuses_less_than_25_gib(self):
         with patch.object(GLOBALS["shutil"], "disk_usage", return_value=types.SimpleNamespace(free=24 * GIB)):

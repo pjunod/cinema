@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-26, Cinema has 530 routes declared by the ordinary listener's
+As of 2026-12-30, Cinema has 531 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 530 routes across the registered routers.
+plurx has 531 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -1376,6 +1376,7 @@ position through their session instead.
 | POST | `/api/v1/libraries/{id}/scan` | admin | Starts a background scan |
 | POST | `/api/v1/libraries/{id}/files` | admin | Index one existing server-side file under this library |
 | GET | `/api/v1/libraries/{id}/files/requests/{request_id}` | admin | Read the result of an Add File request |
+| GET | `/api/v1/libraries/{id}/identity-repairs/duplicates` | admin | Lists shows that look like one series, and whether each group can be combined (§6.6) |
 | POST | `/api/v1/libraries/{id}/identity-repairs/preview` | admin | Builds one bounded, catalogue-only duplicate-show repair preview |
 | GET | `/api/v1/libraries/{id}/identity-repairs/{plan_id}` | admin who created the preview | Reads the node-local preview/apply status |
 | POST | `/api/v1/libraries/{id}/identity-repairs/{plan_id}/apply` | admin who created the preview | Applies the exact fingerprinted plan under the library scan lease |
@@ -1775,6 +1776,20 @@ decimal strings, verifies that they form one complete exact-directory owner
 set in one Shows library, and returns a deterministic mapping. Every new
 catalogue, user and file ID in this response is a decimal string so IDs above
 JavaScript's exact-integer range round-trip safely.
+
+`GET …/identity-repairs/duplicates?limit=10&after=…` finds the groups to
+preview. It reads the catalogue, not the disk, and changes nothing. A group
+is either shows whose files share one series folder (`reason: "folder"`), or
+shows with the same TMDB or IMDb ID that are not already such a group
+(`"provider"`). A library root, or a folder of loose files that no show's name
+matches, is not a series folder. Each group has `show_ids`, `shows` (title,
+year, IDs, `folders`, `episodes`, `files`), a `status` of `ready` or
+`blocked`, and `blockers` (`code`, first `detail`, `count`) from the same
+planner a preview uses. Two are added by the list: `loose_in_library_root`,
+and `changed_while_checking` when the shows kept changing during the check.
+`limit` is clamped to `1..=25`, and a slow store may end a page sooner; `next`
+is the `after` value of the following page, or null. The web app shows this under
+**Settings › Libraries › Find duplicates**.
 
 Preview is catalogue-only and reports `file_availability: "not_checked"`.
 It keeps the show, season and episode rows carrying the complete known
@@ -3951,7 +3966,8 @@ Every route here is admin.
 | GET | `/api/v1/dv-conversions` | Fleet progress and recovery guards, or a per-file ledger page |
 
 Mode is exactly three literals: **`off`** (the default — queueing is refused
-with 409 and the message *"library Dolby Vision conversion mode is Off"*),
+with 409 and the message *"library Dolby Vision conversion mode is Off"*, and
+[a finished conversion waits](#held-and-ended-conversions)),
 **`manual`** (only when an operator asks), **`auto`** (the daemon queues
 eligible files itself). Anything else is a 400 naming all three.
 
@@ -3966,13 +3982,120 @@ Ledger rows carry a state of `queued` · `running` · `verified` · `committed` 
 `failed`, plus `el_type`, `original_path`, byte counts before and after, the
 error, timestamps, and an optional recovery guard.
 
+### Held and ended conversions
+
+A `queued` or `running` row whose `error` starts with "Not started" waits
+without any work or space spent on it. Before a conversion begins, an empty file
+is moved from the film's folder into a directory and back. If the filesystem
+refuses renames that never replace a file, as the Linux NFS client is expected
+to, and also the links that can stand in for them, the result could not be
+published, so nothing starts. Each node asks a refusing filesystem again after an hour, or after its restart, and the
+conversion starts by itself once the move works. Until then nothing is written
+in the library, and such a film does not take the turn of another. A check that
+failed for another reason also waits, with that reason, and is repeated after the
+same growing pauses as below. A good answer is not asked for again until the
+conversion starts.
+
+A `verified` row has a finished replacement that is not committed yet. While
+something holds it, its `error` says what, and where the original film is if
+that is not at its own path. Each node looks again by itself. While the film or
+the original is not in its place, or may not be, it does so in every pass.
+Otherwise it looks three times and then after pauses that grow from two minutes
+to an hour. These end a pause, at the next pass:
+
+- a plain look at the film's path finds nothing, or another file, size or time.
+  Over NFS an old answer can hide that; the pause then runs on
+- the row's state, queue time or converted size changes, also by a retry
+- the film's path, size or time in the catalogue changes
+- the library's mode changes between `off` and another one
+- the setting to keep originals changes
+- the server restarts
+
+A new F+ fit or a repair of the working directory does not end it. Until the
+replacement takes the film's place, these are decided again:
+
+- **The library is `off`:** the row and its working directory stay, and it
+  continues when the mode is `manual` or `auto`. Off does not abandon it.
+- **The filesystem refuses renames that never replace a file, and links too:**
+  publishing there is not supported. The film stays as it is, and a replacement finished
+  earlier stays in its working directory and uses its space. It is asked again
+  as above, and neither is read.
+- **The replacement could not take the film's place:** the film is put back in
+  the same pass. It is not moved again for an hour, and then only after the
+  replacement alone has made that move to a hidden name and back; a refused
+  trial starts another hour. If the film cannot be put back, it stays in the
+  working directory, the row names the path, and each later look tries. A node whose
+  own mount refuses the move cannot put it back.
+- **The replacement disappeared:** the film is put back if it was moved aside,
+  and the row becomes `failed`.
+- **The film changed** (other bytes, size or modification time, or the file is
+  gone): the row becomes `failed` with the reason and its working directory is
+  removed, but not while no film is at the path. Storage that cannot be read, or
+  a lost lease, only holds the row.
+- **The F+ fit or helper of an FEL film is no longer current:** it also becomes
+  `failed`, because the replacement carries the older fit. Retry it.
+- **Keep original:** the original is kept if the setting was on when the
+  conversion ran or is on now. Turning it off later does not delete the original
+  of an earlier conversion. A conversion finished by a build that did not yet
+  record that it can publish keeps its original whatever the setting says. An
+  older build ignores that record, and removes it if it rewrites the manifest,
+  so a mixed cluster errs towards keeping.
+
+Where an NFS client refuses only the renames, films are moved by links: a film
+gets its new name first, and its old one is kept in the working directory until
+the conversion has ended. The original is then always kept, because without the
+rename an original is never deleted. If the setting is off, the `error` of the
+`committed` row says so. If a node with the rename has begun a publication that
+deletes the original, other nodes leave it alone. If a newer film that somebody
+put there during a move cannot be put back, nothing is published, and the row
+names the file. A film that its user deletes is not put back; an original that
+is then only in the working directory stays there, and a row that has not been
+committed names it. If the folder cannot be asked, the row says where the original was last
+seen. To read a folder afresh there, a node first makes and deletes an empty
+file `.plurx-renewal-…` in it, also in the film's own. If a node stops in
+between, the file stays until this code next lists that folder, which may never
+happen; it can be deleted by hand. Upgrade every node first: an older one deletes
+the names kept aside. `scripts/dv-nfs-lab.py` tests this by hand on a real server
+and clients, also for a film whose library is removed in between.
+
+A stop between moving the film aside and publishing its replacement leaves no
+film at the path. The next pass moves it back first, then decides as above.
+
+Once the replacement has taken the film's place, the publication finishes or is
+rolled back under its recorded choice, also while the library is `off`. If the
+published replacement fails its check before the deletion of the original has
+begun, the original is restored, and its catalogue row describes it again before
+the conversion becomes `failed`. If somebody has put another film at the path
+instead, the conversion becomes `failed` and that film and any original stay as
+they are. A film that cannot be read only holds the row.
+
+After the commit, each node looks at the folder until nothing of the conversion
+is left there, and then not again before its restart, unless the film's path or
+the row's times change. What cannot be removed it tries again after growing pauses
+of up to a day. A missing film whose working directory is still there ends the
+pause, or a change of the row's path or times. A recovery guard whose row is gone
+pauses in the same way, until its own state changes.
+
+Where renames are refused, the working directory of an ended conversion cannot
+be removed automatically, but its large files are. Nothing is deleted anywhere
+while the original is in the working directory, its record says that it may be,
+or no film is at the path.
+
+If a film leaves the library while its conversion is unfinished, a film that is
+in the working directory goes back to its path if that is empty, and the
+directory is removed. Nothing is replaced. An empty or unreadable folder may
+only be unmounted, so it is tried again.
+
 `GET /api/v1/dv-conversions` has two shapes. With `?file_ids=` (comma
 separated, at most **256** ids and 6 KiB of raw input, each malformed token
 its own 400) it returns per-file ledger rows and eligibility. Without it,
 optionally narrowed by `?library_id=`, it returns tool `capabilities`, every
 library's mode, the `keep_original` and `parallel` settings, `progress`
 (`eligible`, `queued`, `running`, `verified`, `committed`, `failed`),
-`progress_by_library`, and `recovery_guards`. Progress and guards are read in
+`progress_by_library`, `recovery_guards`, and `lost_conversions`: the `path`
+and `reason` of at most 64 unfinished conversions whose film was deleted from
+the library and whose files could not be settled. `lost_conversions_truncated`
+says that there are more. Progress and guards are read in
 one join so the counts and the page come from a coherent snapshot, and
 `orphans_truncated` makes a large orphan set visible as a count even when the
 page is capped at 256.
@@ -4754,8 +4877,8 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | DELETE | `/api/v1/cluster/join-tokens/{fingerprint}` | admin | Revokes one unused join token by its eight-hex fingerprint; 404 once it is used, expired or unknown |
 | GET | `/api/v1/cluster/work/storage-domains` | admin | Library roots, applied `mappings`, latest `pending` revision/state, `waiting_on` (at most 32 rows) and distinct `waiting_total`. Each domain can have an aggregate background source reader limit through `storage_domain_source_readers` on `/api/v1/settings`. Without a domain limit, the per-root limits still apply. Library workers have a separate limit of two per provider. |
 | PUT | `/api/v1/cluster/work/storage-domains` | admin | Array of `{library_id, root_path, domain_id}` saves the desired revision immediately, at most 256 roots / 64 KiB. Empty IDs are omitted for the global fallback. Returns 200 with `saved`, `revision`, `applied`, latest `pending`, `waiting_on` and `waiting_total`; 400 for invalid input or a stale library root. Eligible nodes apply atomically when affected jobs and disturbed-domain readers no longer depend on the previous mapping. [Apply status](server/STORAGE-DOMAINS-DEFERRED-APPLY-STATUS.md) |
-| GET | `/api/v1/cluster/jobs` | admin | Optional `state` (a stored state, or `active` = queued+running+cancelling, `blocked`, `finished` = succeeded+failed+cancelled, `all`), `kind`, `group` (`library`, `analysis`, `dv`, `prep`, `subtitles`, `housekeeping`), `node_id`, `q` (substring of title, library or id), `by` (`requested_by`), `error_code` (exact last error code, `unknown` for none, across every retained row; failures a later run superseded are left out), `limit` (1–100; default 100) and `cursor` (the previous `next_cursor`). Queued, active and blocked lists are in claim order (administrator front, due, priority, age) with a 1-based `position` on queued rows; other lists are newest first. `total` counts every matching row. Each row adds `group`, `requested_by` (`playback`, `manual`, `schedule`, `discovery` or the stored consumer kind), `item_id`, `front`, `retry` (`null`, or a failed or cancelled job's newest later run `{job_id, state}`, `state` one of `queued`, `running`, `succeeded`, `failed`, `cancelled`: the same work started again by any path, an administrator retry included), `waiting_on` when a queued row waits on something nameable (a targeted library scan's value as in §6.3, or `output_capacity:<node>`: that node has less room than the `copy_output_prepare` or `encoded_output_prepare` job reserves, by the rule its claim uses; read from the node per request, and absent when the node does not say or is building another output), and `blocked` with `reason`, `refused_by` and `suggested_node` when it cannot start. `settled` is true on a failed row whose last error is a verdict about the file itself (`fragment_index_build` ended `unsupported`, `source_video_short` or `source_video_damaged`, `media_probe` ended `probe_refused`): history, not a failure to act on, with `retry_supported` false. `node_bound` is true when the job's payload names the one node it can run on; such a row carries no `suggested_node`. `waits_for_node` is the node a blocked row waits for: a `node_bound` row whose node takes no work, or a hydration whose artwork holder cannot be reached (blocked as `holder_unreachable` from its first hand-back). Bounded counts and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
-| GET | `/api/v1/cluster/jobs/overview` | admin | `{observed_at_ms, paused_all, state_all, groups:[{id, running, queued, blocked, failed_24h, state, paused, drainable, completed_window, pace_window_ms, pace_per_min, eta_ms, churn, last_finished_ms}], churn:{window_ms, retries, yields, lost_leases}, causes:[{group, kind, code, count, retry_count, retrying, request_only, nodes, retryable, last_ms}], running, running_total, blocked, blocked_total, waiting_on_nodes:[{node_id, count, bound, unreachable, more, reason}], finished:[{group, kind, count, succeeded, failed, last_ms, node_id, nodes, title?, took_ms?, scan}], oldest_queued_ms:{all, <group>}, overdue_manual}`. `state` (and `state_all`) is the switch: `running`, `draining` (new work declined, queued work continues) or `paused` (nothing new claimed); `paused` stays for compatibility. Pace: a group's attempts that succeeded in the last 15 minutes, per minute; `eta_ms` is the queued count that can start (blocked left out) at that pace (`null` at zero pace or while the group or all work is paused). Churn: attempts finished in the last 5 minutes as `retry`, `yielded` or `lease_expired`, for all work and per group. Causes: every retained failure no later run superseded (a later run that succeeded, or that failed and is counted itself, so work that keeps failing counts once), by group and last error code, including failed analysis requests that never had a job (`request_only` of `count`, which the list cannot show) unless running them again could not help (its target node reports a different index engine and no reporting node runs the one it names, its target was removed, its source revision is gone, it was superseded, or it ended `unsupported`, `source_video_short` or `source_video_damaged`; a target that reports nothing retires nothing). A failed job whose last error is a verdict about the file (`fragment_index_build` ended `unsupported`, `source_video_short` or `source_video_damaged`, `media_probe` ended `probe_refused`) is a settled outcome, no cause and not in `failed_24h`; `kind` is the kind with most of them; `retry_count` is what `retry-cause` acts on now (retryable kinds and request-only analysis failures with no live later run) and `retryable` is `retry_count > 0`. `retrying` is how many of `count` have a queued or running later run: they are being retried, are in neither `retry_count` nor a failure nothing can retry, and a cause whose `retrying` equals its `count` is work in progress (`retryable` is then `false`). `running` and `blocked` hold at most 50 list rows; `blocked` also holds queued jobs pinned to a node in maintenance or a learner that is not serving (`reason`, `refused_by`, `suggested_node`). `waiting_on_nodes` counts the `blocked` rows that carry `waits_for_node`, per node, and exactly those: `count` rows, of which `bound` can only run on that node and `unreachable` copy artwork it holds; `more` when the node may hold more than the rows read; `reason`, why they wait (why the node takes no work, or that it cannot be reached). `nodes` is `{<node_id>: {running, queued_pinned}}`, counts not rows: running jobs by owner and queued jobs pinned or targeted to the node. `finished` groups terminal attempts of the last 30 minutes by kind. Its `scan` is `{jobs, added, updated, unchanged, removed}` summed over the library scans that finished, and is `null` for other kinds, or when any of those scans has no stored result; `unchanged` is the newest count per scanned path, not a sum over repeat scans. |
+| GET | `/api/v1/cluster/jobs` | admin | Optional `state` (a stored state, or `active` = queued+running+cancelling, `blocked`, `finished` = succeeded+failed+cancelled, `all`), `kind`, `group` (`library`, `analysis`, `dv`, `prep`, `subtitles`, `housekeeping`), `node_id`, `q` (substring of title, library or id), `by` (`requested_by`), `error_code` (exact last error code, `unknown` for none, across every retained row; failures a later run superseded are left out), `limit` (1–100; default 100) and `cursor` (the previous `next_cursor`). Queued, active and blocked lists are in claim order (administrator front, due, priority, age) with a 1-based `position` on queued rows; other lists are newest first. `total` counts every matching row. Each row adds `group`, `requested_by` (`playback`, `manual`, `schedule`, `discovery` or the stored consumer kind), `item_id`, `front`, `retry` (`null`, or a failed or cancelled job's newest later run `{job_id, state}`, `state` one of `queued`, `running`, `succeeded`, `failed`, `cancelled`: the same work started again by any path, an administrator retry included), `waiting_on` when a queued row waits on something nameable (a targeted library scan's value as in §6.3, or `output_capacity:<node>`: that node has less room than the `copy_output_prepare` or `encoded_output_prepare` job reserves, by the rule its claim uses; read from the node per request, and absent when the node does not say or is building another output), and `blocked` with `reason`, `refused_by` and `suggested_node` when it cannot start. `settled` is true on a failed row whose last error is a verdict about the file itself (`fragment_index_build` ended `unsupported`, `source_video_short` or `source_video_damaged`, `media_probe` ended `probe_refused`) or a `fragment_index_build` a newer index replaced (`publication_superseded`): history, not a failure to act on, with `retry_supported` false. `node_bound` is true when the job's payload names the one node it can run on; such a row carries no `suggested_node`. `waits_for_node` is the node a blocked row waits for: a `node_bound` row whose node takes no work, or a hydration whose artwork holder cannot be reached (blocked as `holder_unreachable` from its first hand-back). Bounded counts and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
+| GET | `/api/v1/cluster/jobs/overview` | admin | `{observed_at_ms, paused_all, state_all, groups:[{id, running, queued, blocked, failed_24h, state, paused, drainable, completed_window, pace_window_ms, pace_per_min, eta_ms, churn, last_finished_ms}], churn:{window_ms, retries, yields, lost_leases}, causes:[{group, kind, code, count, retry_count, retrying, request_only, nodes, retryable, last_ms}], running, running_total, blocked, blocked_total, waiting_on_nodes:[{node_id, count, bound, unreachable, more, reason}], finished:[{group, kind, count, succeeded, failed, last_ms, node_id, nodes, title?, took_ms?, scan}], oldest_queued_ms:{all, <group>}, overdue_manual}`. `state` (and `state_all`) is the switch: `running`, `draining` (new work declined, queued work continues) or `paused` (nothing new claimed); `paused` stays for compatibility. Pace: a group's attempts that succeeded in the last 15 minutes, per minute; `eta_ms` is the queued count that can start (blocked left out) at that pace (`null` at zero pace or while the group or all work is paused). Churn: attempts finished in the last 5 minutes as `retry`, `yielded` or `lease_expired`, for all work and per group. Causes: every retained failure no later run superseded (a later run that succeeded, or that failed and is counted itself, so work that keeps failing counts once), by group and last error code, including failed analysis requests that never had a job (`request_only` of `count`, which the list cannot show) unless running them again could not help (its target node reports a different index engine and no reporting node runs the one it names, its target was removed, its source revision is gone, it was superseded, or it ended `unsupported`, `source_video_short` or `source_video_damaged`; a target that reports nothing retires nothing). A failed job whose last error is a verdict about the file (`fragment_index_build` ended `unsupported`, `source_video_short` or `source_video_damaged`, `media_probe` ended `probe_refused`) or a `fragment_index_build` a newer index replaced (`publication_superseded`) is a settled outcome, no cause and not in `failed_24h`; `kind` is the kind with most of them; `retry_count` is what `retry-cause` acts on now (retryable kinds and request-only analysis failures with no live later run) and `retryable` is `retry_count > 0`. `retrying` is how many of `count` have a queued or running later run: they are being retried, are in neither `retry_count` nor a failure nothing can retry, and a cause whose `retrying` equals its `count` is work in progress (`retryable` is then `false`). `running` and `blocked` hold at most 50 list rows; `blocked` also holds queued jobs pinned to a node in maintenance or a learner that is not serving (`reason`, `refused_by`, `suggested_node`). `waiting_on_nodes` counts the `blocked` rows that carry `waits_for_node`, per node, and exactly those: `count` rows, of which `bound` can only run on that node and `unreachable` copy artwork it holds; `more` when the node may hold more than the rows read; `reason`, why they wait (why the node takes no work, or that it cannot be reached). `nodes` is `{<node_id>: {running, queued_pinned}}`, counts not rows: running jobs by owner and queued jobs pinned or targeted to the node. `finished` groups terminal attempts of the last 30 minutes by kind. Its `scan` is `{jobs, added, updated, unchanged, removed}` summed over the library scans that finished, and is `null` for other kinds, or when any of those scans has no stored result; `unchanged` is the newest count per scanned path, not a sum over repeat scans. |
 | GET | `/api/v1/cluster/jobs/{id}` | admin | Durable summary, latest 16 attempts and first 100 interests. Each attempt carries `outcome` (`succeeded`, `failed`, `cancelled`; `yielded`: requeued uncharged; `retry`: requeued and charged; `lease_expired`: its owner stopped renewing) and `error_code`, the failure or yield reason (for a yield, why the node gave the job back, such as `node_local_refusal`, `source_changed`, `foreground_preempted` or `library_turn_limit`). `more_waiters` identifies truncation. `job.retry` is the newest later run and `job.waiting_on` the `output_capacity` wait as in the list, and `job.index_diagnostic` is `null` or the bounded index diagnostic an analysis build recorded (`selected_stream`, `expectation_provenance`, `covered_ms`, `expected_ms`, `container_ms`, `fragment_count`, `output_bytes`, `elapsed_ms`, `budget_ms`, `exit_category`, `stderr_tail`, …). Add `?explain=true` to sample the first blocking store claim predicate on the serving node. An empty block with `evaluated=true` means these predicates passed. Placement, physical capability and turn arbitration are checked separately. |
 | POST | `/api/v1/cluster/jobs/{id}/prioritize` | admin | Idempotently raises a queued Dolby Vision title-scan or F+ refit job ahead of ordinary maintenance. The original job, interests, retry timing and resource admission still apply. Returns `{id, prioritized: true}` on success. A job that is already running answers `{id, prioritized: false, running: true}`: its claim took it off the front and nothing is kept for a later retry. 404 for other work, 409 when the job cannot be prioritized |
 | POST | `/api/v1/cluster/jobs/{id}/cancel` | admin | Idempotent cooperative cancellation; running children retain reservations until joined or expired |
@@ -5515,8 +5638,10 @@ removes.
 `ready` confirms local host
 configuration; peer access and two-home reachability still need pairing.
 Managed host reconciliation may CAS-update this node's observed address and
-certificate in the endpoint manifest. Other hosts, custom ports and an existing
-four-host selection are preserved. This never creates or approves an invitation.
+certificate in the endpoint manifest. Other hosts and custom ports are
+preserved. The list has no fixed length; `PUT /api/v1/sharing/endpoints` answers
+`409 sharing_cluster_outdated` for more than four while a server in the cluster
+runs a release that reads only four. This never creates or approves an invitation.
 Configuration does not prove reachability. See
 [Cinema address setup](OPERATIONS.md#sharing-cinema-addresses--set-up-before-creating-invitations)
 for the private Serve port and trusted pin source.

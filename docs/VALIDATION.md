@@ -230,13 +230,9 @@ lane. After the current-head and base gate passes, it publishes the PR gate
 badge; the PR lint badge updates when that PR also ran the Rust lane. Coverage
 comes from an explicitly enrolled full Forgejo run on `main`: dispatch
 [ci.yml](../.forgejo/workflows/ci.yml) with
-`measure_coverage=true` and that commit as `coverage_main_sha`. The sharing
-daemon restart test runs separately, in
-[sharing-restart-native.yml](../.forgejo/workflows/sharing-restart-native.yml),
-and coverage does not wait for it. The bounded coverage
+`measure_coverage=true` and that commit as `coverage_main_sha`. The bounded coverage
 job replaces the usual workspace unit invocation and VOD restart tests in
-that run and covers the ignored sharing suites, except the daemon restart test
-that the native run supplies, and the remaining augmented suites. The
+that run and covers the ignored sharing suites and the remaining augmented suites. The
 existing Store shards, schema lineage and daemon test jobs contribute their
 own profiles. The final job unions executable and hit lines across those
 reports. Formatting, Clippy, doctests and ordinary requested PR tests keep

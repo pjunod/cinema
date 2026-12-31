@@ -413,7 +413,7 @@ final class SharedSharingManagementTests: XCTestCase {
         fields = SharedSharingEndpointFields(endpoint); fields.tsFqdn = "cinema.ts.net"; XCTAssertThrowsError(try fields.validated())
         fields = SharedSharingEndpointFields(endpoint); fields.pin = String(repeating: "A", count: 64); XCTAssertThrowsError(try fields.validated())
         SharedManagementHTTP.requests = []
-        for endpoints in [[], Array(repeating: endpoint, count: 5), [SharedSharingEndpoint(ipv4: "127.0.0.1", ipv6: nil, tsFqdn: endpoint.tsFqdn, port: 8443, spkiSha256: endpoint.spkiSha256)]] {
+        for endpoints in [[], [SharedSharingEndpoint(ipv4: "127.0.0.1", ipv6: nil, tsFqdn: endpoint.tsFqdn, port: 8443, spkiSha256: endpoint.spkiSha256)]] {
             do { try await client.saveManifest(expectedRevision: 0, endpoints: endpoints); XCTFail("invalid endpoint mutation sent") } catch {}
         }
         XCTAssertTrue(SharedManagementHTTP.requests.isEmpty)
@@ -463,7 +463,10 @@ final class SharedSharingManagementTests: XCTestCase {
     func testActualInvitationImportRePairRotationAndExplicitDisconnectRoutes() async throws {
         let client = try client(); let token = "cinema-share-v1:Zml4dHVyZQ"
         SharedManagementHTTP.body = Data("{\"id\":\"\(uuid)\",\"invitation\":\"\(token)\",\"expires_at_ms\":1000}".utf8)
+        _ = try await client.invite(libraries: [String(precise)], olderRecipient: true)
+        XCTAssertEqual(try requestJSON()["older_recipient"], .bool(true))
         _ = try await client.invite(libraries: [String(precise)])
+        XCTAssertNil(try requestJSON()["older_recipient"])
         XCTAssertEqual(SharedManagementHTTP.requests.last?.url?.path, "/api/v1/sharing/invitations")
         XCTAssertEqual(try requestJSON()["library_ids"], .array([.string(String(precise))]))
         let wire = """

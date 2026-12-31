@@ -759,7 +759,9 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # Channels five. Nothing else in the runner moves.
 # Reviewed required-journey addition: the five TVFocusNavigationTests journeys;
 # selection, parsing and simulator are unchanged.
-CASE_RUNNER_SHA256 = '822ac7d813a9e767142e4dfd91d35784b4fba7833d2778071276728daea0ec19'
+# Reviewed required-journey addition: four Encore Home and Libraries journeys;
+# selection, parsing and simulator are unchanged.
+CASE_RUNNER_SHA256 = 'c0bcd997ecde324c1887edab4eb699edc4a298bea6f2f3237e916342d58503a4'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing

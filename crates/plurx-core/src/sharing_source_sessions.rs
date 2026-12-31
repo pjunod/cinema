@@ -329,8 +329,8 @@ pub enum SourceCapacity {
     SourceSlots,
     GrantSlots,
     PendingStarts,
-    RetainedBindings,
-    RetainedRequests,
+    /// The grant resolved its whole allowance of Starts inside one day.
+    GrantWindow,
 }
 
 /// Exact retries retain the original incarnation, including after retirement.

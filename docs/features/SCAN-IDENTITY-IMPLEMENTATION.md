@@ -47,7 +47,8 @@ Weak evidence ranks owners. It never skips a file:
   season's owner, then the oldest, and reports the duplicate for repair.
 
 Use the [admin repair preview](../API.md#66-bounded-show-identity-repair)
-for already indexed splits. Include every owner. Distinct playback states,
+for already indexed splits, or **Settings › Libraries › Find duplicates**, which
+lists the groups and runs that preview and apply. Include every owner. Distinct playback states,
 conflicting provider identities and inconsistent episode coordinates block
 apply. The admin acknowledgement cannot discard history. Provider-bearing
 owners survive at show, season and episode level, or the preview blocks.

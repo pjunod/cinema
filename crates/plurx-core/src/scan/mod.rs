@@ -78,6 +78,14 @@ impl WalkFilter {
     }
 }
 
+/// Whether a directory is the hidden working directory, or its cleanup
+/// quarantine, that Dolby Vision disk conversion keeps beside a film. It holds
+/// a whole second copy of the film for hours, which is not a library entry.
+pub fn is_dv_disk_work_directory(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.starts_with('.') && name.contains(".plurx-dv-"))
+}
+
 fn spawn_walker(
     roots: Vec<PathBuf>,
     filter: WalkFilter,
@@ -119,7 +127,12 @@ where
             if !root.is_dir() {
                 page.push(WalkEvent::RootNotDirectory(root.clone()));
             } else {
-                for entry in WalkDir::new(&root).follow_links(true) {
+                let entries = WalkDir::new(&root).follow_links(true).into_iter();
+                for entry in entries.filter_entry(|entry| {
+                    !(entry.depth() > 0
+                        && entry.file_type().is_dir()
+                        && is_dv_disk_work_directory(entry.file_name()))
+                }) {
                     // Candidate pages are deliberately based on matching media,
                     // but cancellation is based on every visited entry. A large
                     // subtitles/documents tree may produce no page at all; only
