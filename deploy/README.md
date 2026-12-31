@@ -450,10 +450,24 @@ one. Hosts take turns, so started together they still compile once:
 A cluster member keeps the turn until its container is healthy, so voters
 restart one at a time. If it turns unhealthy instead, that host says so, but the
 next one still goes ahead: deploy a risky commit to one host first. The turn is one small image in the same
-repository, tagged `deploy-turn`, that the deploying host refreshes. It ends
-with the deploy, including after a failed build or Ctrl-C. If a host loses
-power, the next one goes ahead after about ten minutes. If the registry
-cannot carry the turn, the host says so and deploys on its own.
+repository, tagged `deploy-turn`, that the deploying host refreshes (a reset adds
+`deploy-turn-cleared`). It ends
+with the deploy, including after a failed build or Ctrl-C. A host that finds
+its own interrupted deploy still holding the turn takes over within seconds. If
+a host loses power, another one goes ahead after about ten minutes. If the
+registry cannot carry the turn, the host says so and deploys on its own.
+
+To see or clear the turn, from any of the hosts:
+
+```bash
+make docker-turn         # who holds it
+make docker-turn-reset   # clear it, whoever holds it
+```
+
+A reset does not stop a deploy that is still running. That deploy carries on
+without the turn, so the next host may restart its voter at the same time: stop
+the deploy first, or check that it is gone. A host on a checkout without this
+command may still wait for a running deploy that was reset.
 
 Any host may win the first turn. If one compiles much slower, make it wait
 longer to claim one, in seconds, in its `deploy/.env`: `PLURX_DEPLOY_TURN_DELAY=30`.
@@ -463,7 +477,7 @@ turn. Leaving the setting out adds no wait, but does not compile early.
 
 Hosts that share a repository share the turn, whatever their architecture or
 cluster. Give separate clusters separate repositories if they should not wait
-for each other. The deploying host and each waiting one read the tag about
+for each other. The deploying host and each waiting one read both tags about
 once a minute; on a registry that limits pulls, such as Docker Hub, that
 counts towards the limit.
 

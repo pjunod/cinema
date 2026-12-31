@@ -4244,6 +4244,25 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             == 1)
     }
 
+    async fn owed_cluster_fragment_index_copies(
+        &self,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let since = now_ms.saturating_sub(super::fragment_index_cluster::FRAGMENT_DELIVERY_HOLD_MS);
+        Ok(self
+            .client()
+            .query_map::<CacheKeyRow, _>(
+                "owed_cluster_fragment_index_copies",
+                super::fragment_index_cluster::OWED_FRAGMENT_COPIES,
+                params!(node_id, now_ms, since),
+            )
+            .await?
+            .into_iter()
+            .map(|row| row.0)
+            .collect())
+    }
+
     async fn prune_cluster_fragment_indexes(
         &self,
         older_than_ms: i64,

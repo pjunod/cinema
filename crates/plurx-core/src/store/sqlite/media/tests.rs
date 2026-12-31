@@ -2147,3 +2147,114 @@ async fn library_pages_read_top_level_items_from_the_title_index() {
         }
     }
 }
+
+/// A 2.40:1 film is 3840x1600. Its card once said 1080p while its own page said
+/// 2160p, because the card's number was the height alone. The card, the media
+/// block and the sort must all say 2160, and a taller but smaller sibling must
+/// not outrank it.
+#[tokio::test]
+async fn a_wide_4k_film_is_2160_on_its_card() {
+    let store = SqliteStore::open_in_memory().expect("open");
+    let lib = store
+        .create_library(&NewLibrary {
+            name: "Movies".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![PathBuf::from("/media")],
+            anime: false,
+        })
+        .await
+        .expect("library")
+        .id;
+    let rasters = [
+        // (width, height, standard height)
+        (Some(3840), Some(1600), Some(2160)),
+        (Some(3840), Some(2160), Some(2160)),
+        (Some(2560), Some(1072), Some(1440)),
+        (Some(1920), Some(800), Some(1080)),
+        (Some(1080), Some(1920), Some(1080)),
+        (Some(1440), Some(1080), Some(1080)),
+        (Some(1280), Some(534), Some(720)),
+        (Some(720), Some(304), Some(480)),
+        (Some(320), Some(240), Some(240)),
+        (None, Some(2160), Some(2160)),
+        (Some(1920), None, None),
+        (None, None, None),
+    ];
+    let mut ids = Vec::new();
+    for (n, (width, height, standard)) in rasters.into_iter().enumerate() {
+        assert_eq!(
+            crate::mediafacts::standard_height(width, height),
+            standard,
+            "{width:?}x{height:?} in Rust"
+        );
+        let item = store
+            .insert_item(&NewItem {
+                library_id: lib,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: format!("Film {n:02}"),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        store
+            .upsert_file(
+                item,
+                &format!("/media/{n}.mkv"),
+                1,
+                1,
+                &ProbeResult {
+                    width,
+                    height,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("file");
+        let heights = store.item_max_heights(&[item]).await.expect("heights");
+        assert_eq!(
+            heights.get(&item).copied(),
+            standard,
+            "{width:?}x{height:?} in SQL"
+        );
+        let facts = store.item_media_facts(&[item]).await.expect("facts");
+        assert_eq!(facts[&item].height, standard, "{width:?}x{height:?} facts");
+        ids.push(item);
+    }
+    // The grid's sort ranks by the number the cards show.
+    let page = store
+        .list_top_items_in_genre(lib, ItemSort::Resolution, 0, 50, None)
+        .await
+        .expect("page");
+    let order: Vec<_> = page.items.iter().map(|item| item.id).collect();
+    let expected: Vec<_> = [0, 1, 9, 2, 3, 4, 5, 6, 7, 8, 10, 11]
+        .into_iter()
+        .map(|n: usize| ids[n])
+        .collect();
+    assert_eq!(order, expected);
+    // The best version is the larger picture, not the taller raster.
+    store
+        .upsert_file(
+            ids[3],
+            "/media/wide-4k.mkv",
+            1,
+            1,
+            &ProbeResult {
+                width: Some(3840),
+                height: Some(790),
+                video_codec: Some("hevc".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("second version");
+    let facts = store.item_media_facts(&[ids[3]]).await.expect("facts");
+    assert_eq!(facts[&ids[3]].height, Some(2160));
+    assert_eq!(facts[&ids[3]].video.as_deref(), Some("HEVC"));
+    // And it is the version the item's own page opens on.
+    let files = store.files_for_item(ids[3]).await.expect("files");
+    assert_eq!(files[0].video_codec.as_deref(), Some("hevc"));
+    assert_eq!(files.len(), 2);
+}

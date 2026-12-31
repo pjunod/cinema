@@ -52,6 +52,20 @@ esac
 """
 
 
+TURN_DOCKER_STUB = """#!/bin/sh
+for ref; do :; done
+file="$STUB_TAG"
+case "$ref" in *:deploy-turn-cleared) file="$STUB_TAG.cleared" ;; esac
+case "$1" in
+  pull) [ -f "$file" ] || { echo "manifest unknown" >&2; exit 1; } ;;
+  import) cat >/dev/null; printf '%s\\n' "$5" | sed 's/^LABEL tv.plurx.deploy-turn="//; s/"$//' > "$file.local" ;;
+  push) cp "$file.local" "$file"; cat "$file" >> "$file.log" ;;
+  image) case "$2 $4" in *tv.plurx.deploy-turn*) cat "$file" ;; "rm "*) ;; *) exit 97 ;; esac ;;
+  *) exit 98 ;;
+esac
+"""
+
+
 class SharedImageCase(unittest.TestCase):
     def run_script(
         self, action: str, *extra: str, env_file: str | None = None,
@@ -304,6 +318,7 @@ class FakeRegistry:
         self.slow: dict[str, float] = {}  # a host's first write takes this long
         self.slow_reads: dict[str, list[float]] = {}  # and its first reads these
         self.unreported: dict[str, float] = {}  # a first write that lands, then reports a timeout
+        self.void: list[str] = []  # the claims an operator reset
 
     def _check(self) -> None:
         if self.down is not None:
@@ -315,6 +330,16 @@ class FakeRegistry:
         self.hosts.sleep(times.pop(0) if times else 0.5)
         self._check()
         return value
+
+    def cleared(self) -> list[str]:
+        self.hosts.sleep(0.5)
+        self._check()
+        return list(self.void)
+
+    def clear(self, owner: str) -> None:
+        self.hosts.sleep(2)
+        self._check()
+        self.void.append(owner)
 
     def write(self, value: str) -> None:
         host = value.split()[0]
@@ -611,6 +636,7 @@ class DeployTurnCase(unittest.TestCase):
             with self.subTest(value=value), mock.patch.dict(os.environ, {
                     "PLURX_IMAGE_REPOSITORY": REPOSITORY, "PLURXD_VARIANT": "cluster",
                     "PLURX_DEPLOY_TURN_DELAY": value}), \
+                    mock.patch.object(self.script, "identity", return_value="a"), \
                     mock.patch.object(self.script, "take_turn", return_value=0) as take, \
                     mock.patch.object(self.script.subprocess, "Popen"):
                 self.script.turn(1)
@@ -627,6 +653,7 @@ class DeployTurnCase(unittest.TestCase):
         with mock.patch.dict(os.environ, {
                 "PLURX_IMAGE_REPOSITORY": REPOSITORY, "PLURXD_VARIANT": "cluster",
                 "PLURX_DEPLOY_TURN_DELAY": "0"}), \
+                mock.patch.object(self.script, "identity", return_value="a"), \
                 mock.patch.object(self.script, "EarlyBuild", return_value=early), \
                 mock.patch.object(self.script, "take_turn", side_effect=KeyboardInterrupt):
             self.assertRaises(KeyboardInterrupt, self.script.turn, 1)
@@ -704,15 +731,6 @@ class DeployTurnCase(unittest.TestCase):
 
     def test_turn_refreshes_through_docker_until_the_deploy_shell_ends(self):
         """The real script, its holder process and Docker's commands, on a file registry."""
-        docker = """#!/bin/sh
-case "$1" in
-  pull) [ -f "$STUB_TAG" ] || { echo "manifest unknown" >&2; exit 1; } ;;
-  import) cat >/dev/null; printf '%s\\n' "$5" | sed 's/^LABEL tv.plurx.deploy-turn="//; s/"$//' > "$STUB_TAG.local" ;;
-  push) cp "$STUB_TAG.local" "$STUB_TAG"; cat "$STUB_TAG" >> "$STUB_TAG.log" ;;
-  image) case "$2 $4" in *tv.plurx.deploy-turn*) cat "$STUB_TAG" ;; "rm "*) ;; *) exit 97 ;; esac ;;
-  *) exit 98 ;;
-esac
-"""
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             (directory / "scripts").mkdir()
@@ -724,7 +742,7 @@ esac
             script = directory / "scripts" / "shared-image"
             script.write_text(source, encoding="utf-8")
             stub = directory / "docker"
-            stub.write_text(docker, encoding="utf-8")
+            stub.write_text(TURN_DOCKER_STUB, encoding="utf-8")
             stub.chmod(0o755)
             tag = directory / "tag"
             environment = dict(
@@ -750,6 +768,209 @@ esac
                 shell.kill()
                 shell.wait()
             wait_for(lambda: tag.read_text().strip() == "free")
+
+    def ended_claim(self) -> str:
+        shell = subprocess.Popen(["sleep", "60"])
+        claim = self.script.identity(shell.pid)
+        self.assertFalse(self.script.ended(claim))
+        shell.kill()
+        shell.wait()
+        self.assertTrue(self.script.ended(claim))
+        return claim
+
+    def test_a_host_takes_over_from_its_own_ended_deploy_at_once(self):
+        self.registry.value = f"{self.ended_claim()} 3 a"
+        early, _, started = self.early()
+        self.hosts.run(a=self.claim("a", early))
+        self.assertLess(self.events[0][2], 60)
+        self.assertEqual(len(started), 1)  # its own ghost does not cost the head start
+        self.assertEqual(len([note for note in self.notes if "taking over" in note]), 1)
+
+    def test_the_ended_deploys_holder_can_free_the_turn_meanwhile(self):
+        ghost = self.ended_claim()
+        self.registry.value = f"{ghost} 3 a"
+        self.hosts.run(a=self.deploy("a", build=60), holder=lambda: self.script.hold_turn(
+            self.registry, ghost, "a", 1, self.hosts.sleep, self.hosts.clock, lambda _pid: False))
+        self.assertLess(self.events[0][2], 60)
+        self.assertEqual(self.registry.value, "free")
+
+    def test_only_this_machines_ended_deploy_is_passed_over(self):
+        ghost = self.ended_claim()
+        name, _, pid, began = ghost.split("_")
+        self.assertFalse(self.script.ended("_".join((name, "0" * 12, pid, began))))
+        self.assertFalse(self.script.ended("0" * 32))  # a claim by an older checkout
+        mine = self.script.identity(os.getpid())
+        self.assertFalse(self.script.ended(mine))
+        # The same number, but a process that started at another time.
+        with mock.patch.object(self.script, "started", return_value="2"):
+            self.assertTrue(self.script.ended(mine.rpartition("_")[0] + "_1"))
+        with mock.patch.object(self.script, "started", return_value=""):
+            self.assertFalse(self.script.ended(mine))  # unknown is not ended
+
+    def test_waiting_for_a_live_deploy_on_this_host_says_so(self):
+        mine = self.script.identity(os.getpid())
+        self.registry.value = f"{mine} 0 a"
+        def finish() -> None:
+            self.hosts.sleep(40)
+            self.registry.value = "free"
+        self.hosts.run(a=self.claim("a", None), other=finish)
+        self.assertGreater(self.events[0][2], 40)
+        self.assertIn(f"another deploy on this host (process {os.getpid()})", self.notes[0])
+        self.assertIn("docker-turn-reset", self.notes[0])
+
+    def test_a_reset_turn_is_not_taken_back_by_the_deploy_that_lost_it(self):
+        script, registry, hosts = self.script, self.registry, self.hosts
+        def operator() -> None:
+            hosts.sleep(200)
+            self.assertEqual(script.reset(registry).split()[0], "a")
+            self.events.append(("operator", "reset", hosts.now))
+        # b's claim is on the tag well before a's holder looks again.
+        hosts.run(a=self.deploy("a", build=5000), b=self.deploy("b", build=3000, delay=30),
+                  operator=operator)
+        at = {(name, what): when for name, what, when in self.events}
+        self.assertLess(at["b", "start"], at["operator", "reset"] + 150)
+        self.assertLess(at["a", "end"], at["b", "end"])
+        self.assertEqual(registry.value, "free")
+        # The next deploys take turns as before.
+        self.events.clear()
+        self.image = False
+        hosts.now = 0.0
+        hosts.run(c=self.deploy("c"), d=self.deploy("d"))
+        self.assertSerial("cd")
+        self.assertEqual(len(self.kinds("build")), 1)
+        self.assertEqual(registry.value, "free")
+
+    def test_a_refresh_that_lands_long_after_a_reset_does_not_undo_it(self):
+        # While b claims, it costs b one more claim; before or after, nothing.
+        for lands, jitter in ((lands, jitter) for lands in (1, 8, 20, 60, 200) for jitter in (0, 3)):
+            with self.subTest(lands=lands, jitter=jitter):
+                self.setUp()
+                patcher = mock.patch.object(self.script.random, "uniform", return_value=jitter)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+                script, registry, hosts = self.script, self.registry, self.hosts
+                registry.value = "a 4 a"
+                def operator() -> None:
+                    script.reset(registry)
+                    self.assertEqual(script.holder(registry), "")
+                def refresh() -> None:
+                    hosts.sleep(lands)
+                    registry.value = "a 5 a"
+                hosts.run(operator=operator, refresh=refresh, b=self.deploy("b", build=600))
+                self.assertLess(self.events[0][2], 100)
+                self.assertEqual(registry.value, "free")
+                self.assertEqual(script.describe("a 5 a"), "held by a")
+
+    def test_an_interrupted_claim_that_lands_late_is_still_freed(self):
+        registry, hosts = self.registry, self.hosts
+        def lands() -> None:
+            hosts.sleep(12)
+            registry.value = "a 0 a"
+        hosts.run(late=lands, holder=lambda: self.script.hold_turn(
+            registry, "a", "a", 1, hosts.sleep, hosts.clock, lambda _pid: False, linger=30))
+        self.assertEqual(registry.value, "free")
+
+    def test_a_second_ctrl_c_still_stops_the_early_compile(self):
+        early = mock.Mock()
+        early.cancel.side_effect = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        before = signal.getsignal(signal.SIGTERM)
+        with mock.patch.dict(os.environ, {
+                "PLURX_IMAGE_REPOSITORY": REPOSITORY, "PLURXD_VARIANT": "cluster",
+                "PLURX_DEPLOY_TURN_DELAY": "0"}), \
+                mock.patch.object(self.script, "identity", return_value="a"), \
+                mock.patch.object(self.script, "EarlyBuild", return_value=early), \
+                mock.patch.object(self.script, "take_turn", side_effect=KeyboardInterrupt):
+            self.assertRaises(KeyboardInterrupt, self.script.turn, 1)
+        early.cancel.assert_called_once()
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+    def test_ctrl_c_ends_the_recipe_and_not_only_the_step_it_reached(self):
+        lines = [line for line in (ROOT / "Makefile").read_text(encoding="utf-8").splitlines()
+                 if "trap" in line and "$$hardware" in line]
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            with tempfile.TemporaryDirectory() as temporary:
+                overlay = Path(temporary) / "overlay"
+                overlay.touch()
+                traps = line.strip().removeprefix("&& ").removesuffix("\\").replace("$$", "$")
+                result = subprocess.run(
+                    ["sh", "-c", f'hardware="{overlay}"; {traps} && {{ kill -INT $$ || true; }} && echo replaced'],
+                    capture_output=True, text=True,
+                    # A test run in the background may itself ignore the signal.
+                    preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+                self.assertEqual((result.returncode, result.stdout), (130, ""))
+                self.assertFalse(overlay.exists())
+
+    def test_status_and_reset_through_docker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            stub, tag = directory / "docker", directory / "tag"
+            stub.write_text(TURN_DOCKER_STUB, encoding="utf-8")
+            stub.chmod(0o755)
+            tag.write_text(f"{self.ended_claim()} 0 a\n", encoding="utf-8")
+            environment = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", STUB_TAG=str(tag),
+                               PLURX_IMAGE_REPOSITORY=REPOSITORY)
+
+            def ask(action: str, **changes: str) -> tuple[int, str]:
+                result = subprocess.run([sys.executable, str(SCRIPT), action], text=True, timeout=60,
+                                        env=dict(environment, **changes), capture_output=True)
+                return result.returncode, result.stdout
+            self.assertIn("left behind by an interrupted deploy on this host", ask("status")[1])
+            self.assertIn("cleared", ask("reset")[1])
+            self.assertEqual(tag.read_text().strip(), "free")
+            # Its last refresh lands now, and changes nothing.
+            tag.write_text((directory / "tag.cleared").read_text().strip() + " 1 a\n", encoding="utf-8")
+            self.assertEqual(ask("status"), (0, "deploy turn: free\n"))
+            self.assertEqual(ask("reset"), (0, "deploy turn: already free\n"))
+            self.assertIn("not used", ask("status", PLURX_IMAGE_REPOSITORY="")[1])
+            stub.write_text("#!/bin/sh\necho refused >&2\nexit 1\n", encoding="utf-8")
+            self.assertEqual(ask("reset"), (1, ""))
+            stub.unlink()
+            self.assertEqual(ask("status", PATH=str(directory)), (1, ""))
+
+    def test_a_deploy_interrupted_while_its_claim_settles_frees_the_turn(self):
+        """No holder runs yet, so nothing else would free the claim for eight minutes."""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "scripts").mkdir()
+            (directory / "deploy").mkdir()
+            source, count = re.subn(r"(?m)^TURN_JITTER = [0-9]+", "TURN_JITTER = 0",
+                                    SCRIPT.read_text(encoding="utf-8"))
+            self.assertEqual(count, 1)
+            script = directory / "scripts" / "shared-image"
+            script.write_text(source, encoding="utf-8")
+            stub = directory / "docker"
+            stub.write_text(TURN_DOCKER_STUB, encoding="utf-8")
+            stub.chmod(0o755)
+
+            def wait_for(ready, what: str) -> None:
+                deadline = time.monotonic() + 20
+                while not ready():
+                    self.assertLess(time.monotonic(), deadline, what)
+                    time.sleep(0.05)
+
+            def written(tag: Path) -> str:
+                return tag.read_text().strip() if tag.exists() else ""
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                with self.subTest(signal=number.name):
+                    tag = directory / f"tag-{number.name}"
+                    environment = dict(
+                        os.environ, PATH=f"{directory}:{os.environ['PATH']}", STUB_TAG=str(tag),
+                        PLURX_IMAGE_REPOSITORY=REPOSITORY, PLURXD_VARIANT="cluster")
+                    environment.pop("PLURX_DEPLOY_TURN_DELAY", None)
+                    # A test run in the background may itself ignore the signal.
+                    process = subprocess.Popen(
+                        [sys.executable, str(script), "turn", "--pid", str(os.getpid())],
+                        env=environment, stderr=subprocess.DEVNULL,
+                        preexec_fn=lambda: signal.signal(number, signal.SIG_DFL))
+                    try:
+                        wait_for(lambda: len(written(tag).split()) == 3, "never claimed")
+                        process.send_signal(number)
+                        self.assertEqual(process.wait(10), 128 + number)
+                    finally:
+                        process.kill()
+                        process.wait()
+                    wait_for(lambda: written(tag) == "free", "the claim was left behind")
 
 
 def build_tag(commit: str, repository: str = REPOSITORY, kind: str = "standalone") -> str:

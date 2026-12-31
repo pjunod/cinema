@@ -1115,7 +1115,7 @@ impl UpgradeRun {
     }
 
     /// `peer` failed an attempt; the trial may go on to the next one.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn peer_failed(&self, peer: &crate::media_pool::DeferredFelPeer) {
         self.peers_failed(std::slice::from_ref(peer));
     }
@@ -2684,6 +2684,18 @@ impl From<&str> for DeferredFelPeerFailure {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+impl From<ApiError> for DeferredFelPeerFailure {
+    fn from(error: ApiError) -> Self {
+        let detail = format!("{error:?}");
+        if error.code() == Some(crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED) {
+            Self::AdmissionRefused(detail)
+        } else {
+            Self::Unverified(detail)
+        }
+    }
+}
+
 impl From<String> for DeferredFelPeerFailure {
     fn from(detail: String) -> Self {
         Self::Unverified(detail)
@@ -2696,6 +2708,29 @@ impl From<String> for DeferredFelPeerFailure {
 #[cfg(any(target_os = "linux", test))]
 fn recipe_unverified(code: Option<&str>) -> bool {
     code == Some(crate::media_sessions::ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED)
+}
+
+/// Whether the next peer may be asked after `peer` failed. Only a refusal
+/// whose attempt is confirmed closed (`settled`) lets another worker start:
+/// until then this one may still hold capacity for the same viewer.
+#[cfg(any(target_os = "linux", test))]
+fn after_peer_failure(
+    run: &UpgradeRun,
+    peer: &crate::media_pool::DeferredFelPeer,
+    error: ApiError,
+    settled: bool,
+) -> std::ops::ControlFlow<DeferredFelPeerFailure, DeferredFelPeerFailure> {
+    use std::ops::ControlFlow;
+    if recipe_unverified(error.code()) {
+        run.recipe_refused(peer.worker);
+    } else {
+        run.peer_failed(peer);
+    }
+    if settled {
+        ControlFlow::Continue(error.into())
+    } else {
+        ControlFlow::Break(error.into())
+    }
 }
 
 /// A test's own answer for the peers a trial selected.
@@ -3059,36 +3094,20 @@ async fn stage_remote_fel_after_capacity_refusal(
                     DeferredFelPeerFailure::Unverified(error)
                 });
             }
-            Err(AdaptiveOriginFailure::SettledDeferredFelCapacity(error)) => {
-                run.peer_failed(peer);
-                last_refusal = Some(format!("{error:?}"));
-            }
-            Err(AdaptiveOriginFailure::NextWorker(error) | AdaptiveOriginFailure::Hold(error)) => {
-                if recipe_unverified(error.code()) {
-                    run.recipe_refused(*worker);
-                } else {
-                    run.peer_failed(peer);
+            Err(failure) => {
+                let (error, settled) = match failure {
+                    AdaptiveOriginFailure::SettledDeferredFelRefusal(error) => (error, true),
+                    AdaptiveOriginFailure::NextWorker(error)
+                    | AdaptiveOriginFailure::Hold(error) => (error, false),
+                };
+                match after_peer_failure(run, peer, error, settled) {
+                    std::ops::ControlFlow::Continue(refusal) => last_refusal = Some(refusal),
+                    std::ops::ControlFlow::Break(refusal) => return Err(refusal),
                 }
-                return Err(
-                    if error.code()
-                        == Some(crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED)
-                    {
-                        DeferredFelPeerFailure::AdmissionRefused(format!("{error:?}"))
-                    } else {
-                        DeferredFelPeerFailure::Unverified(format!("{error:?}"))
-                    },
-                );
             }
         }
     }
-    Err(last_refusal.map_or_else(
-        || {
-            DeferredFelPeerFailure::Unverified(
-                "deferred FEL worker quote is no longer current".into(),
-            )
-        },
-        DeferredFelPeerFailure::AdmissionRefused,
-    ))
+    Err(last_refusal.unwrap_or_else(|| "deferred FEL worker quote is no longer current".into()))
 }
 
 #[cfg(target_os = "linux")]

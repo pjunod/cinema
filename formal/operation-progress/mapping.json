@@ -595,7 +595,7 @@
         "anchor": "pub async fn settle(&self, settlement: JobSettlement) -> Result<bool, StoreError> {",
         "scope": "item",
         "item": "impl JobFence > fn settle",
-        "item_sha256": "ff4271b9cb899c10f8f4baf85c6be75d9a2b6fae82b357428045f5f71b84063a"
+        "item_sha256": "ef5a1534bc628a80401843ca89b909fea305f1b3ad31a8840ba607836d14fce8"
       },
       {
         "table": "same-file dependency of retire: background_jobs.rs fn settlement_event",

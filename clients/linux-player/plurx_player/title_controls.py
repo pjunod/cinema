@@ -91,8 +91,25 @@ class TitleControls:
 
     def read_scope(self):
         """The audio sink, mpv's displays and what is connected to them, now."""
-        displays = self.player.mpv.get("display-names")
+        displays = self.read_displays()
         return self.current_sink(), displays, self.player.output_chain(displays)
+
+    def read_displays(self):
+        """mpv's displays, from its change notifications once one value is known.
+
+        mpv answers this property on its video thread while it holds the core
+        that also feeds the sound. When the desktop stalls and keeps the video
+        buffers, a reading waits for it and the sound runs dry, so never poll.
+        A reading that failed is no value: it is repeated and replaces nothing.
+        """
+        p = self.player
+        if not p.displays_observed:
+            return p.mpv.get("display-names")
+        if not p.displays_known:
+            displays = p.mpv.get("display-names")
+            if displays is not None:
+                p.displays_seen, p.displays_known = displays, True
+        return p.displays_seen
 
     def settled_output(self, fresh=False):
         """The output to scope by: the adopted one until another has lasted.
