@@ -5,7 +5,8 @@ reach main) and [RUNNER-DISK.md](RUNNER-DISK.md) (builder storage limits).
 
 **Status:** built. Cinema pins the published Jellyfin FFmpeg 8.1.3-2 runtime in the
 `runtime-assets` stage of `Dockerfile`. The application builds the DV helper
-bundle against the separate `dv-processing-dependencies` image from December 4.
+bundle against the separate `dv-processing-dependencies` image. Both pins date
+from December 30 and carry the Dolby Vision RPU padding fix.
 
 ## Application builds consume the committed digest
 
@@ -154,6 +155,39 @@ always requires the same digest to be available anonymously from the canonical
 public repository before updating source. Publish publicly first, then commit
 the source update. A missing base fails at image resolution; application builds
 never fall back to rebuilding it.
+
+## Dolby Vision RPU padding — 2026-12-30
+
+Both images carry FFmpeg's own fix `5e95a3ddfb`, which accepts one whole zero
+byte before the RPU checksum. The DV dependency image's FFmpeg also takes
+`22b96de803`, which accepts zeros after the terminator in CM v2.9 metadata; the
+runtime's newer FFmpeg already did. Forgejo run 23206 (number 22698) built both
+platforms from `4b140378fa` with `audited_amd64` enabled.
+
+| Image | Index | linux/amd64 | linux/arm64 |
+|---|---|---|---|
+| Media runtime | `sha256:d4e1d9ef3d15241a29150e3eebfafe779df30506da58acf3da50f1064cca5e3c` | `sha256:bce7630e4bc7e505c4005dfe0b59fa7908532c0db51a1d5c0f0ae2ade9a8b143` | `sha256:af6a4bea96dc8ca05d14c4f7194517c0b6e193e760e982bd4f95cb48f8468234` |
+| DV build dependencies | `sha256:d176b955bd15cea9e96a84be94f986530d9b3d9230ff7b56f66bb64277466442` | `sha256:da293abd4c17ba941e9d3f1e1db4e3b79adf023f86f6cfc8f769f557c0ea3873` | `sha256:7f33ea06a53d28d5db81dcb6b593cbb7c622df9618d9fe048dc154fb7e545ab9` |
+
+What the build checked:
+
+- The helpers' decoder gave the recorded answer for all 40 padding cases on
+  both platforms, malformed RPUs refused.
+- The installed amd64 FFmpeg passed `tests/operations/test_dovi_rpu_padding.py`.
+
+**The arm64 runtime's main FFmpeg does not have the fix.** That image installs
+Jellyfin's stock package rather than the patched build. Its `ffprobe` and the
+DV helpers are built from patched source.
+
+FDK-AAC is now pinned by commit. Upstream replaced the `stripped5` tag with a
+branch, which renamed the archive's top folder and changed its checksum. The
+commit and all 284 files are the same as in the previous runtime's source offer.
+
+The public copy followed the 2026-11-27 procedure from an operator Mac, with
+the owner's approval. That Mac has no Docker, so both pin commands ran with a
+small stand-in for the `docker` calls they make. It read the public registry
+anonymously, checked every digest, and took each platform's input record from
+the image's own layers.
 
 ## Vulkan speech engine — 2026-12-26
 

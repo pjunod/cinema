@@ -119,7 +119,7 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
 # (its base, Debian snapshot and package list included) that this image was
 # published from. A contract fails when that recipe changes without a pin.
 # dv-dependency-recipe-sha256: 9872101c8f80468c5e841938d57c8b4582ac8d0c4369aa8130f03ff2f420d280
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:b272a13b6e345c496cf9b3943eefdb11bf5cab99c6fc99bcc99d1508c1a3263e AS dv-processing-dependencies
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:d176b955bd15cea9e96a84be94f986530d9b3d9230ff7b56f66bb64277466442 AS dv-processing-dependencies
 
 # These stages sit before runtime-assets so release packaging keeps them
 # (validation/release_dockerfile.py); they see no daemon source.
@@ -229,7 +229,7 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
 # `scripts/media-runtime pin` recorded them. A contract fails when they change
 # without a pin, and the runtime stage compares the image's own record.
 # subtitle-engine-recipe-sha256: 1c754809aa585bf01ced7aaaf6b30f7b8913672baf521f75c116e8ab6a5ae955
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:73282be7da2c2f45c4001b04c87ba9ca17bac2f8622d1092e560fb9221f25f56 AS runtime-assets
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:d4e1d9ef3d15241a29150e3eebfafe779df30506da58acf3da50f1064cca5e3c AS runtime-assets
 
 # M5's CI image uses the shipped runtime's media assets, not a second ffmpeg
 # install on a persistent runner. These two tool images are pinned by index
@@ -377,7 +377,7 @@ RUN npm ci --prefix /opt/plurx-ci/web-types --no-audit --no-fund \
 # runtime assertions could report a result.
 FROM runtime-assets AS runtime
 ARG PLURX_BUILD_SHA=""
-ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:73282be7da2c2f45c4001b04c87ba9ca17bac2f8622d1092e560fb9221f25f56"
+ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:d4e1d9ef3d15241a29150e3eebfafe779df30506da58acf3da50f1064cca5e3c"
 ENV PLURX_MEDIA_RUNTIME_DIGEST=${PLURX_MEDIA_RUNTIME_DIGEST}
 # The fleet rollout inspects this label on the pulled image ID before it trusts
 # checkout-owned deployment policy. Redeclare the build arg in this final stage:
