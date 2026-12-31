@@ -42,6 +42,44 @@ test("native Chromium spawn error is reported and the disposable profile is remo
   assert.equal(fs.existsSync(fixture.profile()), false);
 });
 
+// `displayAfter` starts are refused for want of an X server; the next one runs.
+function displayFixture(displayAfter, deadlineMs) {
+  const module = {exports: {}}, state = {starts: 0};
+  let now = 0;
+  vm.runInNewContext(source, {module, process: {platform: "linux", getuid: () => 1000, env: {DISPLAY: ":99"}}, clearTimeout,
+    Date: {now: () => (now += deadlineMs)}, setTimeout: callback => setTimeout(callback, 1),
+    require(name) {
+      if (name === "playwright") return {chromium: {executablePath: () => "/disposable/chromium",
+        connectOverCDP: async () => ({contexts: () => [{}], close: async () => {}})}};
+      if (name === "node:child_process") return {spawn(_binary, args) {
+        const child = new EventEmitter();
+        child.stderr = new EventEmitter(); child.exitCode = null; child.signalCode = null;
+        child.kill = signal => { child.signalCode = signal; child.emit("exit"); };
+        state.profile = args.find(arg => arg.startsWith("--user-data-dir=")).split("=")[1];
+        if (++state.starts > displayAfter) fs.writeFileSync(path.join(state.profile, "DevToolsActivePort"), "12345\n");
+        else process.nextTick(() => {
+          child.stderr.emit("data", Buffer.from("Missing X server or $DISPLAY")); child.exitCode = 1; child.emit("exit");
+        });
+        return child;
+      }};
+      return require(name);
+    }});
+  return {run: () => module.exports.cinemaRealFocusBrowser(), state};
+}
+test("a display that is not up yet is asked again", async () => {
+  const fixture = displayFixture(3, 10);
+  const runtime = await fixture.run();
+  await runtime.close();
+  assert.equal(fixture.state.starts, 4);
+  assert.equal(fs.existsSync(fixture.state.profile), false);
+});
+test("a display that never comes up fails at the deadline and says so", async () => {
+  const fixture = displayFixture(Infinity, 1000);
+  await assert.rejects(fixture.run(), error => error.message.includes("display=:99") && error.message.includes("Missing X server"));
+  assert.ok(fixture.state.starts > 1);
+  assert.equal(fs.existsSync(fixture.state.profile), false);
+});
+
 test("TERM-unresponsive Chromium is reaped after KILL before profile removal", async () => {
   const events = [], module = {exports: {}};
   const child = new EventEmitter();

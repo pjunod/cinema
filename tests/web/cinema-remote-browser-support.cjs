@@ -10,10 +10,14 @@ async function cinemaRealFocusBrowser() {
   // Root inside the disposable Linux CI container cannot use Chromium's
   // sandbox. Keep the normal sandbox on every other host/user.
   if (process.platform === "linux" && process.getuid?.() === 0) args.unshift("--no-sandbox");
-  const child = spawn(process.env.CHROMIUM_EXECUTABLE || chromium.executablePath(), args, {stdio: ["ignore", "ignore", "pipe"]});
-  let browser, stderr = "", spawnError;
-  child.stderr.on("data", chunk => { stderr = (stderr + chunk.toString()).slice(-8192); });
-  child.once("error", error => { spawnError = error; });
+  let child, browser, stderr = "", refused = "", spawnError, starts = 0;
+  function start() {
+    starts++; stderr = "";
+    child = spawn(process.env.CHROMIUM_EXECUTABLE || chromium.executablePath(), args, {stdio: ["ignore", "ignore", "pipe"]});
+    child.stderr.on("data", chunk => { stderr = (stderr + chunk.toString()).slice(-8192); });
+    child.once("error", error => { spawnError = error; });
+  }
+  start();
   async function stop(graceful = false) {
     if (child.exitCode === null && child.signalCode === null && !spawnError) {
       await new Promise(resolve => {
@@ -64,10 +68,20 @@ async function cinemaRealFocusBrowser() {
   try {
     const deadline = Date.now() + 15000, file = path.join(profile, "DevToolsActivePort");
     while (!fs.existsSync(file)) {
+      // A loaded runner can start this before its Xvfb takes connections.
+      // Chromium then exits at once; ask again until the same deadline.
+      if (child.exitCode !== null && !spawnError && Date.now() < deadline && /Missing X server/.test(stderr)) {
+        refused = stderr;
+        await new Promise(resolve => setTimeout(resolve, 250));
+        start();
+        continue;
+      }
       if (Date.now() > deadline || spawnError || child.exitCode !== null || child.signalCode !== null) {
+        const display = process.env.DISPLAY || "", socket = "/tmp/.X11-unix/X" + display.replace(/^:(\d+).*$/, "$1");
         throw new Error("Disposable Chromium did not start" +
-          ` (exit=${child.exitCode}, signal=${child.signalCode}` + (spawnError ? `, spawn=${spawnError.message}` : "") + ")" +
-          (stderr.trim() ? "\n" + stderr.trim() : ""));
+          ` (exit=${child.exitCode}, signal=${child.signalCode}, starts=${starts}` +
+          (process.platform === "linux" ? `, display=${display || "none"}, socket=${fs.existsSync(socket)}` : "") + (spawnError ? `, spawn=${spawnError.message}` : "") + ")" +
+          ((stderr.trim() || refused.trim()) ? "\n" + (stderr.trim() || refused.trim()) : ""));
       }
       await new Promise(resolve => setTimeout(resolve, 100));
     }
