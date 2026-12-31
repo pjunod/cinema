@@ -450,7 +450,7 @@ internal val SURFACE_SOURCES: List<SurfaceSourceRow> = listOf(
  * that row": §3.3 row 6 for a create, row 8 for a playlist or segment. A code
  * in no row's list names no row — a 503 nobody explained is not a "still
  * building" answer and may not borrow one's class, which is the rule
- * `Controller.createIsStillBuilding` already applies to creates. A row is
+ * [createIsStillBuilding] applies to a create that names no session. A row is
  * consulted only in a context it declares, so a create-only code cannot claim
  * a segment refusal and the reverse.
  *
