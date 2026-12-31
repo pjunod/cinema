@@ -1496,7 +1496,8 @@ final class PlayerController: ObservableObject {
     private var ttffReason = "cold-start"
     private var diagnosticProbesEnabled = false
     private var stallObservation = PlaybackStallObservationState()
-    private var pictureLag = PictureLagMonitor()
+    /// Internal so that a test can feed it readings without a decoder.
+    var pictureLag = PictureLagMonitor()
     private var pictureLagContext: PictureLagContext?
     /// An item that ends before its expected boundary gets one reopen. A
     /// second end at the same position finishes an otherwise uncorroborated
@@ -2708,10 +2709,9 @@ final class PlayerController: ObservableObject {
     /// cannot keep up shows every frame late instead of dropping any, so the
     /// access log's dropped count does not show it.
     private func samplePictureLag(item: AVPlayerItem, playing: Bool) {
-        let attachment = ObjectIdentifier(item)
-        if !pictureLag.follows(attachment) {
+        if !pictureLag.follows(item) {
             finishPictureLag()
-            pictureLag.attach(attachment)
+            pictureLag.attach(item)
         }
         #if os(iOS)
         if offlineId != nil { return }
@@ -2739,8 +2739,16 @@ final class PlayerController: ObservableObject {
             framesPerSecond: track.map { Double($0.currentVideoFrameRate) },
             expectedFramesPerSecond: sent?.video?.frameRate?.value.framesPerSecond,
             droppedFrames: dropped.flatMap { $0 >= 0 ? $0 : nil },
-            rate: Double(player.rate)), nowMs: nowMs)
+            rate: Double(player.rate)), nowMs: nowMs, alone: preparedPlayer == nil)
         postPictureLag(report)
+    }
+
+    /// Whether Playback info says that the picture keeps falling behind. A new
+    /// item answers no before its first reading, and so does a picture that
+    /// another device or picture in picture draws.
+    var pictureKeepsFallingBehind: Bool {
+        pictureLag.showsSentence(for: player.currentItem,
+                                 held: isChangingStream || player.isExternalPlaybackActive || pictureInPictureIsActive)
     }
 
     private func finishPictureLag() {

@@ -55,6 +55,7 @@ REQUIRED = [
     "TVLiveNavigationTests/testLiveFullscreenRevealMoreReportAndBackRetainSession",
     "TVLiveNavigationTests/testPictureSizesResizeInPlaceAndFullOpensFullScreen",
     "TVDvrNavigationTests/testRecordingDetailsRuleConfirmationAndManualChannelReturn",
+    "TVDvrNavigationTests/testRuleOptionsTakeFocusFromAPressMadeWhileTheyOpen",
     "TVRemoteManagementNavigationTests/testPairingRevocationAndRegistrationResetStartSafeAndRestoreOpeners",
     "TVSecondaryNavigationTests/testMovieAboutReadsFinalRegionAndRestoresMovie",
     "TVSecondaryNavigationTests/testEpisodeDetailsDoNotStartPlayback",

@@ -39,7 +39,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import tv.plurx.app.BuildConfig
 import tv.plurx.app.data.Appearance
 import tv.plurx.app.data.serverSettingsLabel
-import tv.plurx.app.data.HomeGrouping
 import tv.plurx.app.data.PlaybackQuality
 import tv.plurx.app.data.OfflineNetwork
 import tv.plurx.app.data.OfflineQuality
@@ -230,7 +229,6 @@ fun SettingsScreen(
                 ChoicePicker("Theme", preferences.theme, ThemeId.entries, { it.label }, vm::setTheme)
                 ChoicePicker("Appearance", preferences.appearance, Appearance.entries, { it.label }, vm::setAppearance)
                 ChoicePicker("Poster size", preferences.posterSize, PosterSize.entries, { it.label }, vm::setPosterSize)
-                ChoicePicker("Home layout", preferences.homeGrouping, HomeGrouping.entries, { it.label }, vm::setHomeGrouping)
                 if (formFactor == FormFactor.Television) {
                     ChoicePicker(
                         "Live TV layout",

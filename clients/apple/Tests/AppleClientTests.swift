@@ -11462,7 +11462,6 @@ final class AppleClientTests: XCTestCase {
             HomeLayoutPolicy.topLevelTabs,
             ["Home", "Libraries", "Search", "Settings"]
         )
-        XCTAssertFalse(HomeLayoutPolicy.showsLibraryShelvesOnHome)
         XCTAssertLessThanOrEqual(LandscapeAccentPanelMetrics.fillOpacity, 0.06)
         XCTAssertLessThanOrEqual(LandscapeAccentPanelMetrics.strokeOpacity, 0.18)
         XCTAssertLessThanOrEqual(LandscapeAccentPanelMetrics.strokeWidth, 0.5)
@@ -11713,6 +11712,8 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(cardShelfMetadata(episode), "S4 E2  44m left")
         XCTAssertEqual(cardShelfMetadata(movie), "2025  115m left")
         XCTAssertEqual(resolutionLabel(movie.resolution), "4K")
+        XCTAssertEqual(resolutionLabel(1_440), "1440p")
+        XCTAssertEqual(resolutionLabel(width: 3_840, height: 1_600), "4K")
         XCTAssertFalse(cardShelfMetadata(movie).contains("4K"))
         XCTAssertFalse(cardShelfMetadata(episode).contains("TV"))
         XCTAssertFalse(cardShelfMetadata(movie).contains("Movies"))

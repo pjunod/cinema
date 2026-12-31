@@ -18,7 +18,6 @@ import UIKit
 /// Fetches and decodes station logos, once per address.
 final class LiveTvStationLogoLoader: @unchecked Sendable {
     static let shared = LiveTvStationLogoLoader()
-    static let programmeArt = LiveTvStationLogoLoader(decodePoints: 768, countLimit: 8, sameOriginOnly: true)
 
     /// The longest edge any chip draws a logo at, in points (the fullscreen
     /// identity tile). Decoding to this once lets every surface share one entry.
@@ -35,7 +34,7 @@ final class LiveTvStationLogoLoader: @unchecked Sendable {
 
     private let decodePoints: CGFloat
 
-    init(decodePoints: CGFloat = LiveTvStationLogoLoader.maxPoints, countLimit: Int = 256, sameOriginOnly: Bool = false) {
+    init(decodePoints: CGFloat = LiveTvStationLogoLoader.maxPoints, countLimit: Int = 256) {
         self.decodePoints = decodePoints
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieAcceptPolicy = .never
@@ -43,7 +42,7 @@ final class LiveTvStationLogoLoader: @unchecked Sendable {
         configuration.urlCredentialStorage = nil
         configuration.timeoutIntervalForRequest = 15
         configuration.httpMaximumConnectionsPerHost = 4
-        session = URLSession(configuration: configuration, delegate: HttpsOnlyRedirects(sameOriginOnly: sameOriginOnly), delegateQueue: nil)
+        session = URLSession(configuration: configuration, delegate: HttpsOnlyRedirects(), delegateQueue: nil)
         images.countLimit = countLimit
     }
 
@@ -105,20 +104,11 @@ final class LiveTvStationLogoLoader: @unchecked Sendable {
 /// The contract only admits `https://`; a redirect must not walk the request
 /// off it (the app allows arbitrary loads, for LAN servers).
 private final class HttpsOnlyRedirects: NSObject, URLSessionTaskDelegate {
-    let sameOriginOnly: Bool
-    init(sameOriginOnly: Bool) { self.sameOriginOnly = sameOriginOnly }
-
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
         guard let next = request.url, next.scheme?.lowercased() == "https" else { completionHandler(nil); return }
-        if sameOriginOnly {
-            guard let first = task.originalRequest?.url, LiveTvGuideReducer.sameArtworkOrigin(next, first) else {
-                completionHandler(nil)
-                return
-            }
-        }
         completionHandler(request)
     }
 }
