@@ -6,11 +6,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -182,6 +186,117 @@ class EncorePlayerTest {
         for (text in listOf("Harbor Lights", "Season 2", "Episode 4", "The Crossing", "Play now")) assertTrue(text, rig.shows(text))
         rig.tap("Cancel")
         assertEquals(listOf("series:34"), opened)
+    }
+
+    private fun about(touch: Boolean = false, durationMs: Long = 3_120_000) = rig.host(touch = touch) {
+        var open by remember { mutableStateOf(false) }
+        var last by remember { mutableStateOf(PlayerControlId.PlayPause) }
+        Controls(
+            title = "The Crossing", subtitle = "Harbor Lights   ·   S2E4", releaseDate = "Mar 4, 2024", overview = "Mara takes the last boat.",
+            positionMs = 1_680_000, durationMs = durationMs, isPlaying = true, requestInitialFocus = !touch,
+            lastFocusedControl = last, onControlFocused = { last = it },
+            onClose = {}, onPlayPause = {}, onSeekBack30 = {}, onSeekBack = {}, onSeekForward = {}, onSeekForward30 = {}, onScrub = {}, onScrubEnd = {},
+            onTracks = {}, onAudio = {}, onSettings = {}, onInfo = {}, onPip = null,
+            about = PlayerAbout(open, { open = it }, onStartOver = { opened += "start over" }, onTouched = { opened += "touched" }),
+        )
+    }
+
+    private fun aboutText() = compose.onNodeWithTag("player-about-text")
+
+    @Test fun downFromAnyControlOpensAboutAndUpOrSelectReturnsToIt() {
+        about()
+        assertTrue(rig.shows("About"))
+        aboutText().assertDoesNotExist()
+        rig.press(Key.DirectionRight, 3)
+        assertEquals("Subtitles", rig.focused)
+        rig.press(Key.DirectionDown)
+        assertEquals("About", rig.focused)
+        aboutText().assertIsDisplayed()
+        for (text in listOf("Harbor Lights · S2 · E4 · Mar 4, 2024 · 52 min", "Mara takes the last boat.")) assertTrue(text, rig.shows(text))
+        rig.press(Key.DirectionDown)
+        assertEquals("nothing is under the handle", "About", rig.focused)
+        rig.press(Key.DirectionUp)
+        assertEquals("Subtitles", rig.focused)
+        aboutText().assertDoesNotExist()
+        assertFalse(rig.shows("Start over"))
+        // Start over is beside the handle while the shelf is open, and Select on the handle closes it.
+        rig.press(Key.DirectionLeft, 2)
+        assertEquals("+10", rig.focused)
+        rig.press(Key.DirectionDown); rig.press(Key.DirectionRight)
+        assertEquals("Start over", rig.focused)
+        aboutText().assertIsDisplayed()
+        rig.press(Key.DirectionCenter)
+        assertEquals(listOf("start over"), opened)
+        rig.press(Key.DirectionRight)
+        assertEquals("Left and Right stay on the shelf", "Start over", rig.focused)
+        rig.press(Key.DirectionLeft, 2)
+        assertEquals("About", rig.focused)
+        rig.press(Key.DirectionCenter)
+        assertEquals("+10", rig.focused)
+        aboutText().assertDoesNotExist()
+    }
+
+    @Test fun startOverSitsBesideTheTitleAndTheSynopsisRunsUnderBoth() {
+        about(touch = true)
+        compose.onNodeWithTag("player-about-start-over").assertDoesNotExist()
+        rig.tap("About")
+        rig.settle()
+        val words = aboutText().fetchSemanticsNode().boundsInRoot
+        val startOver = compose.onNodeWithTag("player-about-start-over").fetchSemanticsNode().boundsInRoot
+        val title = compose.onNodeWithText("The Crossing").fetchSemanticsNode().boundsInRoot
+        val synopsis = compose.onNodeWithText("Mara takes the last boat.").fetchSemanticsNode().boundsInRoot
+        assertTrue("beside the title", startOver.left >= title.right && startOver.top < title.bottom && startOver.bottom > title.top)
+        assertEquals("at the far edge", words.right, startOver.right, 1f)
+        assertTrue("a full touch target", startOver.height >= with(compose.density) { 48.dp.toPx() } - 1f)
+        assertTrue("the synopsis is under both", synopsis.top >= startOver.bottom && synopsis.top >= title.bottom)
+        assertEquals("and starts at the leading edge", words.left, synopsis.left, 1f)
+        // Short words take their own height, not the limit's.
+        assertTrue(words.height < with(compose.density) { 240.dp.toPx() })
+        rig.tap("About")
+        rig.settle()
+        compose.onNodeWithTag("player-about-start-over").assertDoesNotExist()
+    }
+
+    @Test fun aLengthNobodyKnowsHasNoStartOver() {
+        about(durationMs = 0)
+        rig.press(Key.DirectionDown)
+        assertEquals("About", rig.focused)
+        aboutText().assertIsDisplayed()
+        assertFalse(rig.shows("Start over"))
+        rig.press(Key.DirectionRight)
+        assertEquals("About", rig.focused)
+    }
+
+    @Test fun otherLayoutsHaveNoAbout() {
+        rig.host(encore = false) {
+            Controls(
+                title = "The Crossing", positionMs = 1_000, durationMs = 8_000, isPlaying = true, requestInitialFocus = true,
+                onClose = {}, onPlayPause = {}, onSeekBack30 = {}, onSeekBack = {}, onSeekForward = {}, onSeekForward30 = {}, onScrub = {}, onScrubEnd = {},
+                onTracks = {}, onSettings = {}, onInfo = {}, onPip = null,
+                about = PlayerAbout(false, {}, {}, {}),
+            )
+        }
+        compose.onNodeWithTag("player-about").assertDoesNotExist()
+    }
+
+    @Test fun aHandPullsTheBarUpAndDownOrTapsIt() {
+        about(touch = true)
+        aboutText().assertDoesNotExist()
+        val bar = compose.onNodeWithTag("player-about")
+        bar.performTouchInput { swipe(center, center - Offset(0f, 240f), 300) }
+        rig.settle()
+        aboutText().assertIsDisplayed()
+        for (text in listOf("The Crossing", "Harbor Lights · S2 · E4 · Mar 4, 2024 · 52 min", "Mara takes the last boat.")) assertTrue(text, rig.shows(text))
+        assertTrue("a hand on the bar keeps the controls up", "touched" in opened)
+        rig.tap("Start over")
+        assertTrue("start over" in opened)
+        bar.performTouchInput { swipe(center, center + Offset(0f, 240f), 300) }
+        rig.settle()
+        aboutText().assertDoesNotExist()
+        rig.tap("About")
+        aboutText().assertIsDisplayed()
+        rig.tap("About")
+        aboutText().assertDoesNotExist()
     }
 
     @Test fun aFilmIsHeadedByItsYearAndLength() {
