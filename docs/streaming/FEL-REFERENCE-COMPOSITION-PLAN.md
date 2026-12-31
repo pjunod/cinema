@@ -552,7 +552,7 @@ composes nothing, so it keeps `pq-bilinear-*`, its bytes and its stored output.
 
 **What keeps the two apart.**
 
-- `FEL_RECONSTRUCTION_VERSION` is v4, so no verdict measured on the bilinear
+- `FEL_RECONSTRUCTION_VERSION` became v4, so no verdict measured on the bilinear
   picture answers for the new one, and the stale-title pass lists every FEL
   title. The export name alone would not do that: the pass lists by the
   reconstruction version.

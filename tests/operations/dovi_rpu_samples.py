@@ -10,9 +10,11 @@ film, from another player's test vectors or from an RPU library's writer.
 import argparse
 import json
 from pathlib import Path
+import struct
 
 ROOT = Path(__file__).resolve().parents[2]
 SAMPLES = ROOT / "tests/playback/dv-rpu-padding.json"
+RPU_NAL_TYPE = 62
 
 
 class Bits:
@@ -224,6 +226,55 @@ def samples():
         nal("cm40-unaligned", padding=pad), False, True,
         "a whole byte on top of alignment bits")
     return out
+
+
+def box(data, path, start=0, end=None):
+    """(payload start, box end) of the first box at `path`."""
+    end = len(data) if end is None else end
+    at = start
+    while at < end:
+        size, kind = struct.unpack_from(">I4s", data, at)
+        if kind == path[0]:
+            return (at + 8, at + size) if len(path) == 1 else box(data, path[1:], at + 8, at + size)
+        at += size
+    raise AssertionError(f"no {path[0]} box")
+
+
+def with_rpu(clip, rpu):
+    """The clip with every access unit's RPU replaced, in a new trailing mdat."""
+    out = bytearray(clip)
+    table = [b"moov", b"trak", b"mdia", b"minf", b"stbl"]
+    stsz = box(clip, table + [b"stsz"])[0]
+    stsc = box(clip, table + [b"stsc"])[0]
+    stco = box(clip, table + [b"stco"])[0]
+    fixed, count = struct.unpack_from(">II", clip, stsz + 4)
+    assert fixed == 0
+    sizes = struct.unpack_from(f">{count}I", clip, stsz + 12)
+    runs = [struct.unpack_from(">III", clip, stsc + 8 + 12 * n)
+            for n in range(struct.unpack_from(">I", clip, stsc + 4)[0])]
+    chunks = struct.unpack_from(">I", clip, stco + 4)[0]
+    mdat = bytearray()
+    base = len(clip) + 8
+    sample = replaced = 0
+    for chunk in range(chunks):
+        at = struct.unpack_from(">I", clip, stco + 8 + 4 * chunk)[0]
+        struct.pack_into(">I", out, stco + 8 + 4 * chunk, base + len(mdat))
+        for _ in range([run[1] for run in runs if run[0] <= chunk + 1][-1]):
+            start = len(mdat)
+            end = at + sizes[sample]
+            while at < end:
+                length = struct.unpack_from(">I", clip, at)[0]
+                unit = clip[at + 4:at + 4 + length]
+                if (unit[0] >> 1) & 0x3F == RPU_NAL_TYPE:
+                    unit = rpu
+                    replaced += 1
+                mdat += struct.pack(">I", len(unit)) + unit
+                at += 4 + length
+            struct.pack_into(">I", out, stsz + 12 + 4 * sample, len(mdat) - start)
+            sample += 1
+    # A fragmented clip has an empty table, and would pass with nothing replaced.
+    assert sample == replaced == count > 0
+    return bytes(out) + struct.pack(">I4s", len(mdat) + 8, b"mdat") + bytes(mdat)
 
 
 def document():
