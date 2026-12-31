@@ -352,13 +352,21 @@ final class EncoreSharedTitleTests: XCTestCase {
         XCTAssertEqual(card.watch?.positionMs, 3_120_000)
         screen.model.sharedServers = [SharedServer(id: "s", name: "Juniper", shelves: [SharedShelf(row: films, items: [card], total: 1)])]
 
+        #if os(iOS)
+        func reads() -> Int { SharedTitleHTTP.requests.filter { $0.hasPrefix("GET ") && $0.hasSuffix("/7") }.count }
+        let before = reads()
+        #endif
         watches[7] = ["position_ms": 6_000_000, "duration_ms": 7_440_000, "watched": false, "sequence": 4, "updated_at_ms": 20_000]
         await screen.model.sharedPlaybackStopped(reference)
         func shelved() -> Watch? { screen.model.sharedServers.first?.shelves.first?.items.first?.watch }
         XCTAssertEqual(shelved()?.positionMs, 6_000_000)
         XCTAssertEqual(SharedItems.shared.card(for: reference)?.watch?.positionMs, 6_000_000)
         #if os(iOS)
-        try await wait("The page says what is left now") { self.controls(screen)["detail:play"]?.label == "Resume · 24 min left" }
+        // The app reads it once for the shelves, then the open page for itself.
+        try await wait("The page reads the title again") { reads() >= before + 2 }
+        // A wide iPad page has the time left beside its progress bar, not on the button.
+        let resume = isPad ? "Resume" : "Resume · 24 min left"
+        try await wait("The page says what is left now") { self.controls(screen)["detail:play"]?.label == resume }
         #endif
 
         watches[7] = ["position_ms": 0, "watched": true, "sequence": 5, "updated_at_ms": 30_000]
