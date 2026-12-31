@@ -1124,14 +1124,19 @@ const FEL_SWITCH_RUNWAY_MS: i64 = 3_000;
 /// Android begins its overlap at the prepared entry. Apple acquires at the
 /// viewer's own position, so an offer made earlier sends AVPlayer to entries
 /// that were never prepared, and rendering those on demand spends its overlap.
+///
+/// A browser aims about 3 s past the viewer and re-aims when it falls behind.
+/// Offered with nothing rendered, it chased a renderer barely faster than
+/// playback: two Safari switches took 31 s and 88 s (2026-12-30). Its aim must
+/// lie inside prepared media too, so it waits as Apple does.
 pub(super) fn fel_offer_head_start_ms(
     platform: Option<crate::playback_control::ClientPlatform>,
 ) -> Option<i64> {
     use crate::playback_control::ClientPlatform;
     match platform? {
         ClientPlatform::Android => Some(SUCCESSOR_MAX_HEAD_START_MS),
-        ClientPlatform::Apple => Some(0),
-        ClientPlatform::Web | ClientPlatform::Linux => None,
+        ClientPlatform::Apple | ClientPlatform::Web => Some(0),
+        ClientPlatform::Linux => None,
     }
 }
 

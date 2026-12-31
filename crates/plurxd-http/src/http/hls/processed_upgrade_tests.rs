@@ -696,7 +696,7 @@ fn a_fel_offer_requires_a_reachable_materialized_switch_interval() {
         Some(12_000..19_000)
     );
     assert_eq!(fel_offer_interval(16_001, 12_000, android), None);
-    assert_eq!(fel_offer_head_start_ms(Some(ClientPlatform::Web)), None);
+    assert_eq!(fel_offer_head_start_ms(Some(ClientPlatform::Linux)), None);
     assert_eq!(fel_offer_head_start_ms(None), None);
 }
 
@@ -717,6 +717,26 @@ fn an_apple_fel_offer_waits_until_the_viewer_is_inside_prepared_media() {
         assert!(proved.contains(&viewer), "{viewer} outside {proved:?}");
     }
     assert_eq!(fel_offer_interval(10_007, 6_006, apple), None);
+}
+
+/// 2026-12-30: Safari was offered a FEL successor with one entry rendered. It
+/// re-aimed 3 and 4 times and switched after 31 s and 88 s.
+#[test]
+fn a_browser_fel_offer_waits_until_its_aim_is_inside_prepared_media() {
+    use super::{fel_offer_head_start_ms, fel_offer_interval};
+
+    // `PREPARED_CHASE_LEAD_MS` and `PREPARED_BUFFER_LEAD_MS` in the player.
+    const AIM_MS: i64 = 3_000;
+    const BUFFER_MS: i64 = 2_000;
+    let web = fel_offer_head_start_ms(Some(crate::playback_control::ClientPlatform::Web))
+        .expect("browser runway");
+    // The staged entry was 6.006 s and the viewer was at 4.99 s.
+    assert_eq!(fel_offer_interval(4_990, 6_006, web), None);
+    for viewer in [6_006, 8_000, 10_006] {
+        let proved = fel_offer_interval(viewer, 6_006, web).expect("offered");
+        assert!(proved.contains(&(viewer + AIM_MS)), "{viewer}: {proved:?}");
+        assert!(proved.contains(&(viewer + AIM_MS + BUFFER_MS)));
+    }
 }
 
 #[test]
@@ -899,7 +919,11 @@ fn every_client_that_waits_for_a_runway_starts_rendering_it_early() {
     use crate::playback_control::ClientPlatform;
     use crate::transcode::Presentation;
 
-    for platform in [ClientPlatform::Android, ClientPlatform::Apple] {
+    for platform in [
+        ClientPlatform::Android,
+        ClientPlatform::Apple,
+        ClientPlatform::Web,
+    ] {
         assert!(renders_private_runway_early(
             Some(platform),
             Presentation::Vod,
@@ -911,7 +935,7 @@ fn every_client_that_waits_for_a_runway_starts_rendering_it_early() {
             false
         ));
     }
-    for platform in [None, Some(ClientPlatform::Web), Some(ClientPlatform::Linux)] {
+    for platform in [None, Some(ClientPlatform::Linux)] {
         assert!(!renders_private_runway_early(
             platform,
             Presentation::Vod,
@@ -930,19 +954,21 @@ fn an_upgrade_started_before_the_client_is_named_leaves_the_runway_lead() {
     use crate::transcode::Presentation::{Live, Vod};
 
     assert!(leaves_private_runway_lead(None, Vod, true, false));
-    for platform in [ClientPlatform::Android, ClientPlatform::Apple] {
+    for platform in [
+        ClientPlatform::Android,
+        ClientPlatform::Apple,
+        ClientPlatform::Web,
+    ] {
         assert!(leaves_private_runway_lead(Some(platform), Vod, true, false));
     }
     // A named client that never waits, a native split, a live presentation
     // and a node that primes nothing keep the ordinary start.
-    for platform in [ClientPlatform::Web, ClientPlatform::Linux] {
-        assert!(!leaves_private_runway_lead(
-            Some(platform),
-            Vod,
-            true,
-            false
-        ));
-    }
+    assert!(!leaves_private_runway_lead(
+        Some(ClientPlatform::Linux),
+        Vod,
+        true,
+        false
+    ));
     assert!(!leaves_private_runway_lead(None, Vod, true, true));
     assert!(!leaves_private_runway_lead(None, Live, true, false));
     assert!(!leaves_private_runway_lead(None, Vod, false, false));

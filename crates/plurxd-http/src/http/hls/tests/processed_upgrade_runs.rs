@@ -413,7 +413,8 @@ async fn a_client_named_after_the_trial_starts_its_runway_only_while_playing_tow
     for (case, platform, (demand, render_state), floor_ms, starts) in [
         ("apple", ClientPlatform::Apple, playing, 40_000, true),
         ("android", ClientPlatform::Android, playing, 40_000, true),
-        ("web", ClientPlatform::Web, playing, 40_000, false),
+        ("web", ClientPlatform::Web, playing, 40_000, true),
+        ("linux", ClientPlatform::Linux, playing, 40_000, false),
         ("paused", ClientPlatform::Apple, paused, 40_000, false),
         ("far", ClientPlatform::Apple, playing, 90_000, false),
     ] {
