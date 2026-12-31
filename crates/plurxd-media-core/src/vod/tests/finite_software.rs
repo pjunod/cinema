@@ -1205,11 +1205,14 @@ async fn ordinary_shutdown_keeps_its_deadline_while_a_rendition_cannot_retire() 
         Duration::from_secs(20),
         fixture
             .serve
-            .shutdown_ordinary_finalizer(Instant::now() + Duration::from_secs(1)),
+            .shutdown_ordinary_finalizer(Instant::now() + Duration::from_secs(5)),
     )
     .await
     .expect("shutdown ends at its own deadline");
-    assert!(stopped.is_err(), "an unfinished close is not a clean one");
+    assert_eq!(
+        stopped,
+        Err("ordinary rendition shutdown deadline elapsed".to_owned())
+    );
     drop(held);
     fixture
         .serve

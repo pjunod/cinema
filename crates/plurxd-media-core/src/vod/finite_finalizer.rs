@@ -265,9 +265,9 @@ impl Shared {
             return Ok(());
         };
         if let Some(producer) = rendition.dir.finite_producer() {
-            producer
-                .join_installed_driver()
+            tokio::time::timeout_at(deadline.into(), producer.join_installed_driver())
                 .await
+                .map_err(|_| "original retained shutdown driver is still running")?
                 .map_err(|error| error.to_string())?;
         }
         let removed = {
