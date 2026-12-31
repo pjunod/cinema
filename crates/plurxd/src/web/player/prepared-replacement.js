@@ -1336,14 +1336,17 @@ async function alignNativePreparedReplacement(p,state,v,spare,live){
     while(live()&&!v.paused&&!v.seeking&&p.wantsPlayback!==false&&performance.now()<until
       &&!preparedForwardAim(p,state,v,spare,roomMs,extraMs)) await preparedAlignPause(state,20);
   };
-  let sounding=wantsSound&&preparedSoundRoom(p,state,v)
-    // Too thin a buffer is known before anything about the player changes.
-    &&!!preparedForwardAim(p,state,v,spare,(PREPARED_SOUND_START_MS+100)*Number(v.playbackRate),
-      PREPARED_SOUND_SETTLE_MS*Number(v.playbackRate))
-    &&await startPreparedSound(state,v,spare);
+  // All of this is known before anything about the player changes.
+  const skipped=!wantsSound?null:!preparedSoundRoom(p,state,v)?"no-time-for-fallback"
+    :!preparedForwardAim(p,state,v,spare,(PREPARED_SOUND_START_MS+100)*Number(v.playbackRate),
+      PREPARED_SOUND_SETTLE_MS*Number(v.playbackRate))?"thin-buffer":"";
+  let sounding=skipped===""&&await startPreparedSound(state,v,spare,live);
   if(!live()) return false;
   let soundLeadMs=PREPARED_SOUND_START_MS, resilenced=false;
   state.soundTried=sounding;
+  if(wantsSound&&!sounding&&live()) clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_sound",
+    message:`prepared ${state.sessionId} hidden sound start skipped=${skipped||"volume-not-settable"} `+
+      `runway_ms=${Math.round(bufferRunway(v)*1000)}`},playbackContext()));
   const drift=()=>spare.currentTime*1000-preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs);
   // Already aligned, and its sound cannot start early: today's immediate proof.
   if(wantsSound&&!sounding&&!spare.paused&&!spare.seeking&&Math.abs(drift())<=preparedClockAlignmentSlackMs(p))
@@ -1355,8 +1358,9 @@ async function alignNativePreparedReplacement(p,state,v,spare,live){
     try{ spare.pause(); }catch(e){}
     spare.muted=true;
     try{ spare.volume=v.volume; }catch(e){}
+    // Paused, it would load no further than its current segment.
+    try{ const running=spare.play();if(running&&running.catch) running.catch(()=>{}); }catch(e){}
     await refilled(PREPARED_BUFFER_LEAD_MS/2*Number(v.playbackRate),0);
-    state.soundTried=false;
   };
   if(sounding){
     await refilled((soundLeadMs+100)*Number(v.playbackRate),PREPARED_SOUND_SETTLE_MS*Number(v.playbackRate));
@@ -1391,6 +1395,7 @@ async function alignNativePreparedReplacement(p,state,v,spare,live){
         message:`prepared ${state.sessionId} native forward alignment seeked=${landed} `+
           `elapsed_ms=${Math.round(performance.now()-startedAt)} wanted_ms=${Math.round(wanted*1000)} `+
           `landed_ms=${Math.round(spare.currentTime*1000)} seeking=${spare.seeking} ready_state=${spare.readyState}`},playbackContext()));
+      if(!landed&&sounding){ await silence();if(!live()) return false;continue; }
       if(!landed){ failPreparedReplacement(p,state,"native forward alignment seek timed out","alignment_seek");return false; }
     }
     const held=await holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs,sounding?soundLeadMs:null);
@@ -1461,24 +1466,26 @@ function preparedSoundWanted(v,spare){
 function preparedSoundRoom(p,state,v){
   const rate=Number(v.playbackRate);
   if(!(rate>0)) return false;
+  // Both aims, both refills and the sounding start's settling.
   const aims=2*PREPARED_CHASE_LEAD_MS;
-  if(bufferRunway(v)*1000<aims+PREPARED_SOUND_SETTLE_MS*rate+PREPARED_BUFFER_LEAD_MS) return false;
+  const waits=2*PREPARED_ALIGN_SEEK_MS+PREPARED_SOUND_SETTLE_MS+PREPARED_SOUND_VOLUME_HOLD_MS;
+  if(bufferRunway(v)*1000<aims+waits*rate+PREPARED_BUFFER_LEAD_MS) return false;
   const d=state.deadline;
-  return !d||d.atElapsed-d.clock.sample()>=
-    aims/rate+PREPARED_SOUND_SETTLE_MS+PREPARED_ALIGN_SEEK_MS+PREPARED_FRAME_PROOF_MS;
+  return !d||d.atElapsed-d.clock.sample()>=aims/rate+waits+PREPARED_ALIGN_SEEK_MS+PREPARED_FRAME_PROOF_MS;
 }
 // Whether the hidden successor can start its sound now, inaudibly. iOS keeps a
 // page from setting `volume`; unmuting there would play both soundtracks
 // aloud. WebKit names that state, and the volume must also still hold after
 // the task that would revert it.
-async function startPreparedSound(state,v,spare){
+async function startPreparedSound(state,v,spare,live){
   if(!preparedSoundWanted(v,spare)) return false;
   const quiet=()=>spare.volume<=PREPARED_SOUND_VOLUME*2;
   try{
     try{ if(spare.matches(":volume-locked")) return false; }catch(e){ /* not WebKit */ }
     spare.volume=PREPARED_SOUND_VOLUME;
     if(quiet()) await preparedAlignPause(state,PREPARED_SOUND_VOLUME_HOLD_MS);
-    if(!quiet()||!preparedSoundWanted(v,spare)||state.state!=="committing"){
+    if(!live()) return false;
+    if(!quiet()||!preparedSoundWanted(v,spare)){
       spare.volume=v.volume;return false;
     }
     spare.muted=false;

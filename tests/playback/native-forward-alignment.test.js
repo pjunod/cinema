@@ -53,8 +53,17 @@ function harness({origin=0,rate=1,latency=97,warmAfter=150,landingOffset=0,
       if(value===muted)return;
       muted=value;if(!value)unmutes++;
       if(sound.refillMs==null)return;
-      const kept=spare.buffered.length?spare.buffered:ranges(buffer);spare.buffered=ranges([]);spare.readyState=2;
-      timer(()=>{spare.buffered=kept;if(!spare.seeking)spare.readyState=4;},sound.refillMs);
+      const drop=()=>{dropped=true;if(!spare.seeking)spare.readyState=2;
+        timer(()=>{dropped=false;if(!spare.seeking)spare.readyState=4;},sound.refillMs);};
+      if(sound.dropMs)timer(drop,sound.dropMs);else drop();
+    }});
+    // After a drop, a paused player reloads only the segment it stands in.
+    let dropped=false,reloading=false,rows=spare.buffered;
+    Object.defineProperty(spare,"buffered",{set(value){rows=value;},get(){
+      if(dropped){reloading=true;return ranges([]);}
+      if(!sound.segment||!reloading||!spare.paused){if(!spare.paused)reloading=false;return rows;}
+      const start=Math.floor(sparePosition/sound.segment)*sound.segment;
+      return ranges([[start,start+sound.segment]]);
     }});
     const play=spare.play;
     spare.play=function(){
@@ -293,6 +302,34 @@ for(const refillMs of [100,350,500])
       assert.equal(h.failed.length,0,h.failed.join());assert.equal(h.spare.muted,name!=="on time");
       await h.prove();assert.equal(h.exposed.length,1);
     });
+for(const segment of [2,4,6])
+  for(const [name,sound] of [["refused",{refused:true}],["never within a frame",{startMs:[242,242,242]}]])
+    test(`a sound start ${name} survives a paused player that reloads only ${segment} s`,async()=>{
+      const h=harness({buffer:DEEP,sound:{...sound,refillMs:100,segment}});h.start();
+      await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,20000);
+      assert.equal(h.failed.length,0,h.failed.join());
+      await h.prove();assert.equal(h.exposed.length,1);
+    });
+for(const dropMs of [20,120,200,300])
+  for(const [name,sound] of [["refused",{refused:true}],["never within a frame",{startMs:[242,242,242]}]])
+    test(`a sound start ${name} survives a buffer dropped ${dropMs} ms after the mute change`,async()=>{
+      const h=harness({buffer:DEEP,warmAfter:0,sound:{...sound,refillMs:300,dropMs}});h.start();
+      await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,20000);
+      assert.equal(h.failed.length,0,h.failed.join());
+      await h.prove();assert.equal(h.exposed.length,1);
+    });
+test("losing the page's media while the volume settles never unmutes the successor",async()=>{
+  const h=harness({buffer:DEEP,sound:{startMs:300}});h.start();await h.advance(50);h.detach();
+  await h.advance(4000);assert.equal(h.unmutes(),0);assert.equal(h.exposed.length,0);assert.equal(h.timers.size,0);
+});
+for(const refillMs of [0,350,1000])
+  for(const runway of [8,10,12,13,15])
+    test(`a draining ${runway} s runway with a ${refillMs} ms refill never costs the switch`,async()=>{
+      const h=harness({buffer:DEEP,sound:{startMs:60000,refillMs}});
+      const drain=()=>h.runway(runway-h.now()/1000);drain();h.start();
+      while(h.state.overlapPhase!=="video"&&!h.failed.length&&h.now()<20000){drain();await h.advance(20);}
+      assert.equal(h.failed.length,0,h.failed.join());
+    });
 test("a short incumbent runway takes the silent start at once",async()=>{
   const h=harness({buffer:DEEP,sound:{startMs:300}});h.runway(8);h.start();
   await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,9000);
@@ -300,7 +337,7 @@ test("a short incumbent runway takes the silent start at once",async()=>{
 });
 test("a preparation deadline too close for a second try takes the silent start at once",async()=>{
   const h=harness({buffer:DEEP,sound:{startMs:300}});
-  h.state.deadline={atElapsed:8000,clock:{elapsed:0,sample:()=>h.now()}};h.start();
+  h.state.deadline={atElapsed:11000,clock:{elapsed:0,sample:()=>h.now()}};h.start();
   await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,9000);
   assert.equal(h.failed.length,0);assert.equal(h.unmutes(),0);
 });
