@@ -368,6 +368,7 @@ internal object DiagnosticCodes {
         "sharing_caption_snapshot_expired",
         "sharing_caption_unavailable",
         "sharing_catalogue_response_unavailable",
+        "sharing_cluster_outdated",
         "sharing_connection_authority_capacity",
         "sharing_control_capacity",
         "sharing_control_unavailable",

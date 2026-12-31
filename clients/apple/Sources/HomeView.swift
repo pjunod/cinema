@@ -1188,6 +1188,8 @@ private struct LibrariesDashboard: View {
         }
         .pageMargin()
         .padding(.top, 18)
+        // Group by is left of everything under it; the whole line leads to it.
+        .tvNavigationFocusSection()
     }
 }
 

@@ -365,10 +365,15 @@ pub(crate) fn names_a_non_member<'a>(
     members: impl IntoIterator<Item = &'a String>,
 ) -> bool {
     let label = ts_fqdn.split('.').next().unwrap_or_default();
-    let Some((_, node)) = label
-        .strip_prefix("cinema-")
-        .and_then(|rest| rest.rsplit_once('-'))
-    else {
+    let Some(rest) = label.strip_prefix("cinema-") else {
+        return false;
+    };
+    // Tailscale numbers a name that was still taken: `cinema-…-5deeeebc-1`.
+    let rest = match rest.rsplit_once('-') {
+        Some((name, n)) if n.len() < 4 && n.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => rest,
+    };
+    let Some((_, node)) = rest.rsplit_once('-') else {
         return false;
     };
     node.len() == 8
@@ -393,7 +398,9 @@ mod tests {
         // A computer's own Tailscale name says nothing about its node.
         assert!(!gone("lab6.tail1.ts.net"));
         assert!(!gone("cinema-plurx.tail1.ts.net"));
-        assert!(!gone("cinema-plurx-5deeeebc-1.tail1.ts.net"));
+        // Tailscale numbers a name that was still taken.
+        assert!(gone("cinema-plurx-5deeeebc-1.tail1.ts.net"));
+        assert!(!gone("cinema-plurx-75813686-1.tail1.ts.net"));
     }
 
     #[test]

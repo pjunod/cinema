@@ -470,8 +470,11 @@ pub(super) async fn resolve_forward_route(
         // An affirmative no-claim result confers no ownership and leaves no
         // cleanup obligation here: every later operation, End included,
         // follows the durable route to the owner that did claim. So does the
-        // End of a Start that failed here before it could claim.
-        if !unassigned_retarget && !(ends_unpublished && entry.failed_before_claim()) {
+        // End of a Start that failed here before it could claim, and a Status
+        // that names a lineage this entry never published.
+        let elsewhere = path.ends_with("/end")
+            || (path.ends_with("/status") && !names_no_lineage(path, bytes)?);
+        if !unassigned_retarget && !(elsewhere && entry.failed_before_claim()) {
             return Ok(ForwardRoute::Local);
         }
     }
@@ -502,6 +505,11 @@ pub(super) async fn resolve_forward_route(
             return Err(SourceStartFailure::Conflict.response());
         }
         if route.owner_node_id == state.node_id {
+            return Ok(ForwardRoute::Local);
+        }
+        // A released binding answers its cleanup on any member, so that never
+        // depends on the owner still being here to ask.
+        if route.released && cleanup_legacy {
             return Ok(ForwardRoute::Local);
         }
         let principal = PlaybackPrincipal::sharing(route.grant_id, &route.viewer_key)
@@ -719,10 +727,14 @@ pub(super) async fn validate_retained_forward(
         Ok(retained) => retained,
         // Absent after a restart. End and cleanup-only Status alone may
         // reach the owner's handler, and only when the signed authority
-        // names this node under the exact boot the durable ledger routes to
-        // and that boot is superseded; the handler settles from those rows.
+        // names this node under the exact boot the durable ledger routes to,
+        // and that boot is superseded or the binding is already released
+        // (this process dropped its entry); the handler answers from those rows.
         Err(refused) => {
-            if cleanup && super::superseded::forwarded(state, wire).await.is_some() {
+            if cleanup
+                && (super::superseded::forwarded(state, wire).await.is_some()
+                    || super::superseded::forwarded_released(state, wire).await)
+            {
                 let input = input(path, bytes)?;
                 if input.reference != wire.reference || input.request_id != wire.request_id {
                     return Err(invalid());

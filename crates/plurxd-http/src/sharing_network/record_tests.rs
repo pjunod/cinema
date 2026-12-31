@@ -1352,6 +1352,100 @@ async fn a_list_of_departed_servers_only_makes_room_and_then_loses_the_last() {
     assert_eq!(manifest().await.endpoints, [live]);
 }
 
+/// A server that ran on its computer's own Tailscale left: its name is not a
+/// Cinema device's and the computer stays in the tailnet, yet its address goes.
+#[tokio::test]
+async fn a_departed_servers_recorded_address_goes_whatever_its_name() {
+    use crate::sharing_handoff::{
+        every_member_records_its_address, purge_departed_addresses, record_address,
+        DEPARTED_GRACE_MS,
+    };
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    let c = cluster.node("node-c", true);
+    let template = open_invitation(&a).await.endpoints.remove(0);
+    let endpoint = |name: &str, last: u8| {
+        let mut endpoint = template.clone();
+        endpoint.ts_fqdn = format!("{name}.tail-a.ts.net");
+        endpoint.ipv4 = format!("100.64.1.{last}").parse().expect("address");
+        endpoint.spki_sha256 = format!("{last:x}").repeat(64);
+        endpoint
+    };
+    let (mine, left, shared) = (
+        endpoint("lab1", 2),
+        endpoint("lab3", 3),
+        endpoint("lab2", 4),
+    );
+    let publish = |revision, endpoints| a.store.set_sharing_endpoint_manifest(revision, endpoints);
+    let manifest = || async {
+        let manifest = a.store.sharing_endpoint_manifest().await;
+        manifest.expect("read").expect("manifest")
+    };
+    publish(0, vec![mine.clone(), left.clone(), shared.clone()])
+        .await
+        .expect("published");
+    let passes = || {
+        for since in a.sharing.departed_since.lock().expect("since").values_mut() {
+            *since -= DEPARTED_GRACE_MS;
+        }
+    };
+
+    joined(&a, &b);
+    assert!(!every_member_records_its_address(&a).await);
+    record_address(&a, Some(&mine.ts_fqdn)).await;
+    record_address(&c, Some(&left.ts_fqdn)).await;
+    // A server that publishes nothing says so, and one that is offline keeps
+    // what it recorded.
+    record_address(&b, None).await;
+    assert!(every_member_records_its_address(&a).await);
+    record_address(&b, Some(&shared.ts_fqdn)).await;
+    record_address(&b, None).await;
+
+    purge_departed_addresses(&a).await;
+    assert_eq!(manifest().await.endpoints.len(), 3, "the grace period");
+    // Back within it: it starts again.
+    passes();
+    joined(&a, &c);
+    purge_departed_addresses(&a).await;
+    a.sharing
+        .network_fixture
+        .lock()
+        .expect("fixture")
+        .members
+        .pop();
+    purge_departed_addresses(&a).await;
+    assert_eq!(manifest().await.endpoints.len(), 3, "a new grace period");
+    passes();
+    purge_departed_addresses(&a).await;
+    assert_eq!(manifest().await.endpoints, [mine.clone(), shared.clone()]);
+    let records = a.store.settings_with_prefix("sharing.endpoint.node.").await;
+    assert_eq!(records.expect("records").len(), 2);
+
+    // Set up again under the same name: the member's address is not the old one's.
+    record_address(&c, Some(&shared.ts_fqdn)).await;
+    purge_departed_addresses(&a).await;
+    passes();
+    purge_departed_addresses(&a).await;
+    assert_eq!(manifest().await.endpoints, [mine.clone(), shared.clone()]);
+
+    // The list is never emptied; the record stays until its address can go.
+    record_address(&c, Some(&left.ts_fqdn)).await;
+    publish(manifest().await.revision, vec![left.clone()])
+        .await
+        .expect("published");
+    purge_departed_addresses(&a).await;
+    passes();
+    purge_departed_addresses(&a).await;
+    let last = manifest().await;
+    assert_eq!(last.endpoints, std::slice::from_ref(&left));
+    publish(last.revision, vec![left, mine.clone()])
+        .await
+        .expect("a member published");
+    purge_departed_addresses(&a).await;
+    assert_eq!(manifest().await.endpoints, [mine]);
+}
+
 #[tokio::test]
 async fn an_invitation_with_a_record_is_never_issued_again() {
     let cluster = Cluster::new().await;
@@ -1590,6 +1684,50 @@ async fn the_issue_deadline_never_cuts_off_a_share_already_asked_for() {
     let job = jobs(&a).await.expect("records").remove(0);
     assert_eq!(job.shares, [share("11", "900")]);
     assert!(job.completed && job.attempting.is_none());
+}
+
+/// With many servers the shares can outlast the time an invitation has.
+#[tokio::test]
+async fn an_invitation_past_the_issue_deadline_keeps_the_shares_it_has() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let listing = vec![
+        device("11", "cinema-one", "tail-a", "100.64.1.2"),
+        device("12", "cinema-two", "tail-a", "100.64.1.3"),
+    ];
+    cluster
+        .api
+        .lock()
+        .expect("api")
+        .listings
+        .insert(KEY_A, listing);
+    authorize(&a, KEY_A).await.expect("holder");
+    let mut invite = open_invitation(&a).await;
+    let mut second = invite.endpoints[0].clone();
+    for (endpoint, name, last) in [
+        (&mut invite.endpoints[0], "cinema-one", 2),
+        (&mut second, "cinema-two", 3),
+    ] {
+        endpoint.ts_fqdn = format!("{name}.tail-a.ts.net");
+        endpoint.ipv4 = std::net::Ipv4Addr::new(100, 64, 1, last);
+    }
+    invite.endpoints.truncate(1);
+    invite.endpoints.push(second);
+    let timeout = Duration::from_secs(1);
+    a.sharing
+        .network_fixture
+        .lock()
+        .expect("fixture")
+        .issue_timeout = Some(timeout);
+    cluster.api.lock().expect("api").share_delay = timeout + Duration::from_millis(500);
+    let combined = issue_owned(&a, invite, false).await.expect("issued");
+    let combined = ConnectionInvitation::parse(&combined).expect("combined invitation");
+    let named: Vec<_> = combined.network.iter().map(|s| &s.ts_fqdn).collect();
+    assert_eq!(named, ["cinema-one.tail-a.ts.net"]);
+    let inner = Invitation::parse(&combined.invitation).expect("invitation");
+    assert_eq!(inner.endpoints.len(), 2);
+    let job = jobs(&a).await.expect("records").remove(0);
+    assert!(job.completed && job.attempting.is_none() && job.shares.len() == 1);
 }
 
 #[tokio::test]
@@ -1844,6 +1982,70 @@ async fn a_recipient_is_sent_a_link_for_the_new_device_only_and_a_lost_link_is_r
         ]
     );
     assert_eq!(jobs(&a).await.expect("records")[0].shares.len(), 2);
+}
+
+/// With many servers the links can outlast the time a request has: asked again,
+/// the servers still missing come first.
+#[tokio::test]
+async fn device_links_go_on_where_time_ran_out() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let names = ["cinema-one", "cinema-two"];
+    let listing = (names
+        .iter()
+        .zip(["11", "12"])
+        .zip(["100.64.1.2", "100.64.1.3"]))
+    .map(|((name, id), ip)| device(id, name, "tail-a", ip))
+    .collect();
+    cluster
+        .api
+        .lock()
+        .expect("api")
+        .listings
+        .insert(KEY_A, listing);
+    authorize(&a, KEY_A).await.expect("key");
+    let invite = open_invitation(&a).await;
+    let endpoints = (names.iter().zip([2, 3]))
+        .map(|(name, last)| {
+            let mut endpoint = invite.endpoints[0].clone();
+            endpoint.ts_fqdn = format!("{name}.tail-a.ts.net");
+            endpoint.ipv4 = std::net::Ipv4Addr::new(100, 64, 1, last);
+            endpoint
+        })
+        .collect();
+    a.store
+        .set_sharing_endpoint_manifest(0, endpoints)
+        .await
+        .expect("published");
+    let timeout = Duration::from_secs(1);
+    a.sharing
+        .network_fixture
+        .lock()
+        .expect("fixture")
+        .issue_timeout = Some(timeout);
+    cluster.api.lock().expect("api").share_delay = timeout + Duration::from_millis(500);
+    for name in names {
+        let links = reshare(&a, invite.id).await.expect("links");
+        assert!(links.more);
+        let named: Vec<_> = links.shares.iter().map(|s| s.ts_fqdn.as_str()).collect();
+        assert_eq!(named, [format!("{name}.tail-a.ts.net")]);
+    }
+}
+
+/// An importing cluster in the middle of an update saves what every member can
+/// dial with.
+#[tokio::test]
+async fn a_long_list_is_saved_only_once_every_member_reads_it() {
+    use crate::sharing_handoff::{record_address, storable_endpoints};
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    let b = cluster.node("node-b", true);
+    let long = vec![open_invitation(&a).await.endpoints.remove(0); 6];
+    assert_eq!(storable_endpoints(&a, long.clone()).await.len(), 4);
+    joined(&a, &b);
+    assert_eq!(storable_endpoints(&a, long.clone()).await.len(), 4);
+    record_address(&b, None).await;
+    assert_eq!(storable_endpoints(&a, long).await.len(), 6);
 }
 
 #[tokio::test]

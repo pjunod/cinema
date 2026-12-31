@@ -10759,7 +10759,13 @@ async fn retry_cause_never_recreates_a_dead_analysis_failure() {
 async fn a_file_verdict_is_settled_and_never_retried() {
     // The indexer's refusal of the content, and a video that ends before its
     // own declared duration on a clean exit, or holds units that do not parse.
-    for code in ["unsupported", "source_video_short", "source_video_damaged"] {
+    // A build whose generation a requested rebuild replaced is as final.
+    for code in [
+        "unsupported",
+        "source_video_short",
+        "source_video_damaged",
+        "publication_superseded",
+    ] {
         file_verdict_is_settled_and_never_retried(code).await;
     }
 }
@@ -16111,6 +16117,65 @@ async fn sharing_http_claim_approval_rotation_and_pending_catalogue_denial() {
             .0,
         StatusCode::OK
     );
+    // A list of any length: an older recipient refuses more than four, so it
+    // is sent the first ones; one that says it reads all of them gets all.
+    let manifest = state.store.sharing_endpoint_manifest().await;
+    let manifest = manifest.expect("read").expect("manifest");
+    let many: Vec<_> = (1..=6)
+        .map(|index| {
+            let mut endpoint = manifest.endpoints[0].clone();
+            endpoint.ts_fqdn = format!("node{index}.tail123.ts.net");
+            endpoint.ipv4 = std::net::Ipv4Addr::new(100, 64, 9, index);
+            endpoint.ipv6 = None;
+            endpoint
+        })
+        .collect();
+    let saved = call(
+        &app,
+        put(
+            "/api/v1/sharing/endpoints",
+            Some(&admin),
+            json!({"expected_revision":manifest.revision,"endpoints":many}),
+        ),
+    )
+    .await;
+    assert_eq!(saved.0, StatusCode::OK, "{}", saved.1);
+    let listed = |value: &serde_json::Value| value["endpoints"].as_array().map(Vec::len);
+    let older = call(&peer, peer_get("/sharing/v1/endpoints", &credential)).await;
+    assert_eq!(listed(&older.1), Some(4));
+    let mut request = peer_get("/sharing/v1/endpoints", &credential);
+    request.headers_mut().insert(
+        crate::sharing_client::ENDPOINTS_HEADER,
+        axum::http::HeaderValue::from_static(crate::sharing_client::ENDPOINTS_HEADER_VALUE),
+    );
+    let all = call(&peer, request).await;
+    assert_eq!(all.1["endpoints"], json!(many));
+    assert_eq!(all.1["revision"], older.1["revision"]);
+    for (older_recipient, count) in [(false, 6), (true, 4)] {
+        let created = call(
+            &app,
+            post(
+                "/api/v1/sharing/invitations",
+                Some(&admin),
+                json!({"library_ids":[seeded.lib.to_string()],"include_network":false,"older_recipient":older_recipient}),
+            ),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+        let text = created.1["invitation"].as_str().expect("invitation");
+        let read = plurx_core::sharing::ConnectionInvitation::parse(&Secret::from_cleartext(
+            text.to_owned(),
+        ))
+        .expect("readable invitation");
+        let read = Invitation::parse(&read.invitation).expect("readable invitation");
+        assert_eq!(read.endpoints.len(), count);
+        let path = format!(
+            "/api/v1/sharing/invitations/{}",
+            created.1["id"].as_str().expect("invitation ID")
+        );
+        let cancelled = call(&app, delete(&path, Some(&admin))).await;
+        assert_eq!(cancelled.0, StatusCode::OK);
+    }
     let replacement = plurx_core::sharing::new_secret().expect("replacement credential");
     let rotation = uuid::Uuid::new_v4();
     let request = Request::builder()
@@ -27371,6 +27436,151 @@ async fn the_creating_scan_key_reads_its_own_request_and_another_scan_key_gets_4
         record.get("files").is_none(),
         "no sidecar, no files: {record}"
     );
+}
+
+#[tokio::test]
+async fn duplicate_shows_are_listed_paged_and_combined_through_a_reviewed_plan() {
+    use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let mut libraries = Vec::new();
+    for (name, kind, root) in [
+        ("Shows", LibraryKind::Shows, "/dup/tv"),
+        ("Movies", LibraryKind::Movies, "/dup/movies"),
+    ] {
+        libraries.push(
+            state
+                .store
+                .create_library(&NewLibrary {
+                    name: name.into(),
+                    kind,
+                    paths: vec![root.into()],
+                    anime: false,
+                })
+                .await
+                .expect("library")
+                .id,
+        );
+    }
+    let library_id = libraries[0];
+    let mut shows = Vec::new();
+    let mut episodes = Vec::new();
+    // Two halves of one show, two shows whose years disagree, and a lone show.
+    for (title, year, folder, episode_number) in [
+        ("Split Show", None, "Split Show", 1),
+        ("Split Show Alias", None, "Split Show", 2),
+        ("Remake", Some(1978), "Remake", 1),
+        ("Remake", Some(2004), "Remake", 2),
+        ("Alone", None, "Alone", 1),
+    ] {
+        let mut parent = None;
+        let mut ids = Vec::new();
+        for (kind, season_number, number) in [
+            (ItemKind::Show, None, None),
+            (ItemKind::Season, Some(1), None),
+            (ItemKind::Episode, Some(1), Some(episode_number)),
+        ] {
+            let id = state
+                .store
+                .insert_item(&NewItem {
+                    library_id,
+                    kind,
+                    parent_id: parent,
+                    title: title.into(),
+                    year: year.filter(|_| kind == ItemKind::Show),
+                    season_number,
+                    episode_number: number,
+                })
+                .await
+                .expect("item");
+            parent = Some(id);
+            ids.push(id);
+        }
+        let path = format!("/dup/tv/{folder}/Season 1/{folder}.S01E0{episode_number}.mkv");
+        state
+            .store
+            .upsert_file(ids[2], &path, 1, 1, &ProbeResult::default())
+            .await
+            .expect("file");
+        shows.push(ids[0].to_string());
+        episodes.push(ids[2]);
+    }
+    let base = format!("/api/v1/libraries/{library_id}/identity-repairs");
+    let url = format!("{base}/duplicates");
+
+    let (status, _) = call(&app, get(&url, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let movies = format!(
+        "/api/v1/libraries/{}/identity-repairs/duplicates",
+        libraries[1]
+    );
+    let (status, _) = call(&app, get(&movies, Some(&admin))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&app, get(&format!("{url}?after=nonsense"), Some(&admin))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, first) = call(&app, get(&format!("{url}?limit=1"), Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["total"], 2, "the lone show is not listed: {first}");
+    let group = &first["groups"][0];
+    assert_eq!(group["show_ids"], json!([shows[0], shows[1]]));
+    assert_eq!(group["reason"], "folder");
+    assert_eq!(group["status"], "ready", "{group}");
+    assert_eq!(group["shows"][0]["folders"], json!(["/dup/tv/Split Show"]));
+    assert_eq!(group["shows"][0]["episodes"], 1);
+
+    let next = first["next"].as_str().expect("second page");
+    let (_, second) = call(&app, get(&format!("{url}?after={next}"), Some(&admin))).await;
+    assert_eq!(second["next"], Value::Null);
+    let blocked = &second["groups"][0];
+    assert_eq!(blocked["show_ids"], json!([shows[2], shows[3]]));
+    assert_eq!(blocked["status"], "blocked");
+    assert!(
+        blocked["blockers"]
+            .as_array()
+            .expect("blockers")
+            .iter()
+            .any(|blocker| blocker["code"] == "conflicting_show_years"),
+        "{blocked}"
+    );
+    for id in &shows {
+        let id = id.parse().expect("id");
+        assert!(
+            state.store.get_item(id).await.expect("show").is_some(),
+            "listing changes nothing"
+        );
+    }
+
+    let (status, plan) = call(
+        &app,
+        post(
+            &format!("{base}/preview"),
+            Some(&admin),
+            json!({ "show_ids": group["show_ids"] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let (status, applied) = call(
+        &app,
+        post(
+            &format!("{base}/{}/apply", plan["plan_id"].as_str().expect("plan")),
+            Some(&admin),
+            json!({ "fingerprint": plan["fingerprint"] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["status"], "applied");
+    let (_, after) = call(&app, get(&url, Some(&admin))).await;
+    assert_eq!(after["total"], 1, "the combined pair is gone: {after}");
+    for id in &episodes[..2] {
+        assert!(
+            state.store.get_item(*id).await.expect("episode").is_some(),
+            "both episodes survive"
+        );
+    }
 }
 
 #[tokio::test]
