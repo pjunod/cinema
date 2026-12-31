@@ -807,11 +807,13 @@ class Controller internal constructor(
         if (transport == PlaybackMediaTransport.Direct || transport == PlaybackMediaTransport.ProgressiveRemux) {
             localAudioRevision = ++localAudioCounter
             sessionAudioClaim = decisionCaps.audio_sinks
-            // A notification during bootstrap may have preceded this attachment.
-            noteAudioRouteChange()
         } else {
             localAudioRevision = null
         }
+        // A notification before this attachment had nothing to compare: a
+        // display mode switched for the start drops HDMI while the session is
+        // still being created. An unchanged route gives an equal claim.
+        noteAudioRouteChange()
         sinkRetryUsed = false
         selectionRecipe = recipe
         textSelectionArmed = true
@@ -1787,6 +1789,11 @@ class Controller internal constructor(
             // Reopening an existing transcode with the same recipe is not a rescue.
             transcodeRescueAlreadyUsed = compatibilityTranscodeUsed || deliveryMode == "transcode",
             untunneledRetryAvailable = blame != SinkBlame.None,
+            // A failed route query names no output to remember a refusal for.
+            bitstreamRefused = {
+                currentRoute != null && tv.plurx.app.data.passthroughCodec(failedSoundFormat(error)?.sampleMimeType)
+                    ?.let { Caps.notePassthroughRefused(context, it) } == true
+            },
         )
         playbackTelemetry.report(
             event = "playback_audio_sink_failure",
@@ -1817,6 +1824,11 @@ class Controller internal constructor(
             AudioSinkRecovery.UntunneledRetry ->
                 if (blame == SinkBlame.Overtaken) reopenAfterOvertakenOpen(refusal)
                 else retryUntunneled(failedKind, TunnelingEvidence.SinkFailure, refusal)
+            AudioSinkRecovery.ConvertSound -> {
+                // The reload reads the claim again, now without this format.
+                replan(realPosition(), "audio-route", playbackIntent.desiredQuality)
+                raiseRecoveryStep(refusal, "Switching to compatible sound.")
+            }
             AudioSinkRecovery.TranscodeRescue -> retryAsCompatibilityTranscode(refusal)
             AudioSinkRecovery.FailDisconnected ->
                 stopAndRaisePlaybackFailure(null, "Audio output disconnected.")
@@ -1828,6 +1840,12 @@ class Controller internal constructor(
 
     /** Whether the failed sound track carried decoded samples or a bitstream, when the failure says. */
     private fun failedAudioPathKind(error: PlaybackException): AudioPathKind? {
+        val format = failedSoundFormat(error) ?: return null
+        return if (format.sampleMimeType == androidx.media3.common.MimeTypes.AUDIO_RAW) AudioPathKind.Decoded
+        else passthroughEncoding(format)?.let(AudioPathKind::passthrough)
+    }
+
+    private fun failedSoundFormat(error: PlaybackException): Format? {
         var cause: Throwable? = error
         repeat(8) {
             val format = when (val current = cause) {
@@ -1837,10 +1855,7 @@ class Controller internal constructor(
                 null -> return null
                 else -> null
             }
-            if (format != null) {
-                return if (format.sampleMimeType == androidx.media3.common.MimeTypes.AUDIO_RAW) AudioPathKind.Decoded
-                else passthroughEncoding(format)?.let(AudioPathKind::passthrough)
-            }
+            if (format != null) return format
             cause = cause?.cause
         }
         return null

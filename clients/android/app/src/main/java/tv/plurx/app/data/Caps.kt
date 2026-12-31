@@ -107,7 +107,10 @@ object Caps {
 
         val encodings = sinkEncodings(context)
         val sinkFacts = liveSinkFacts(context)
-        val audioSinks = audioSinkClaims(decoderMimes, encodings, sinkFacts.aacChannels, dtsPaths(context), flacDecoderChannels(codecs))
+        val audioSinks = PassthroughRefusals.process.remaining(
+            soundOutputKey(context, encodings),
+            audioSinkClaims(decoderMimes, encodings, sinkFacts.aacChannels, dtsPaths(context), flacDecoderChannels(codecs)),
+        )
         val audio = audioCodecClaims(audioSinks)
 
         val hdrTypes = displayHdrTypes(context)
@@ -194,9 +197,21 @@ object Caps {
             } catch (_: Exception) {
                 emptyArray()
             }
-            audioSinkClaims(decoderMimes(codecs), sinkEncodings(context), liveSinkFacts(context).aacChannels, dtsPaths(context),
-                flacDecoderChannels(codecs))
+            val encodings = sinkEncodings(context)
+            PassthroughRefusals.process.remaining(
+                soundOutputKey(context, encodings),
+                audioSinkClaims(decoderMimes(codecs), encodings, liveSinkFacts(context).aacChannels, dtsPaths(context),
+                    flacDecoderChannels(codecs)),
+            )
         }
+
+    private fun soundOutputKey(context: Context, encodings: Set<Int>) = SoundOutputKey(
+        audioOutputRoute(context)?.devices.orEmpty().mapTo(mutableSetOf()) { it.type }, encodings,
+    )
+
+    /** The output in use would not play [codec]'s bitstream. False when that was already known. */
+    internal fun notePassthroughRefused(context: Context, codec: String): Boolean =
+        PassthroughRefusals.process.refuse(soundOutputKey(context, sinkEncodings(context)), codec)
 
     // Require the active HDMI device and the actual player to agree on this
     // input. A Media3 fallback from DTS-HD to the core is not an MA path.
