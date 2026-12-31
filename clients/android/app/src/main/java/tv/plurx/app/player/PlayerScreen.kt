@@ -995,10 +995,13 @@ private fun PlayerContent(
     // HDMI hot-plug can change while this screen survives. Refresh display
     // truth for badges; decisionCaps and prepared successors remain immutable.
     var displayHdrTypes by remember(context) { mutableStateOf(Caps.displayHdrTypes(context)) }
+    // The mode in effect, for playback info: it follows a mode switch and its return.
+    var displayOutput by remember(context) { mutableStateOf(Caps.displayOutput(context)) }
     DisposableEffect(context) {
         val manager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         fun refreshDisplay() {
             displayHdrTypes = Caps.displayHdrTypes(context)
+            displayOutput = Caps.displayOutput(context)
             Log.i("plurx-capabilities", "display changed: desiredMaxLuminance=" +
                 Caps.displayDesiredMaxLuminance(context) + "; applies to next playback")
         }
@@ -1008,6 +1011,8 @@ private fun PlayerContent(
             override fun onDisplayChanged(displayId: Int) = refreshDisplay()
         }
         manager?.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        // A switch that landed before the listener was registered.
+        displayOutput = Caps.displayOutput(context)
         refreshDisplay()
         onDispose { manager?.unregisterDisplayListener(listener) }
     }
@@ -1875,6 +1880,7 @@ private fun PlayerContent(
             controller = controller,
             positionMs = positionMs,
             displayHdrTypes = displayHdrTypes,
+            displayOutput = displayOutput,
             phase = playerInfoPhase(
                 failed = blockingFault != null,
                 presented = controller.presentedFirstFrame,
@@ -3241,6 +3247,7 @@ private fun playerPlaybackInfo(
     controller: Controller,
     positionMs: Long,
     displayHdrTypes: Set<Int>,
+    displayOutput: String?,
     phase: InfoPhase,
     startingElapsedMs: Long?,
     waitingFor: String?,
@@ -3335,6 +3342,7 @@ private fun playerPlaybackInfo(
                 range = sourceDynamicRange(it) ?: it.hdr?.takeIf { hdr -> hdr.equals("sdr", ignoreCase = true) }?.let { "sdr" },
                 hdr10plus = it.hdr_format.equals("HDR10+", ignoreCase = true),
                 dolbyVisionProfile = it.dv_profile,
+                dolbyVisionLevel = it.dv_level,
                 bitrateBps = it.bitrate?.takeIf { rate -> rate > 0 },
                 container = it.container,
                 frameRate = plan.sourceFrameRate,
@@ -3371,8 +3379,14 @@ private fun playerPlaybackInfo(
             controller.deliveredRange,
         ),
         hdr10plusRow = tv.plurx.app.ui.components.hdr10plusInfoRow(controller.hdr10plus),
-        decoder = listOfNotNull(controller.selectedVideoDecoderName, videoFormat?.codecs ?: videoFormat?.sampleMimeType)
-            .joinToString(" · ").ifEmpty { null },
+        decoder = decoderReading(
+            controller.selectedVideoDecoderName,
+            controller.selectedVideoDecoderHardware,
+            videoFormat?.codecs ?: videoFormat?.sampleMimeType,
+        ),
+        tunneled = controller.currentTunneling,
+        displayOutput = displayOutput,
+        displayHdr = displayHdrLabel(displayHdrTypes),
         stalls = controller.playbackStallCount,
         finding = if (controller.framesKeepDropping) {
             FrameDropReading(lowerQualityOffered(qualityOptions(plan.ladder, controller.originalRefused), player.videoSize.height))

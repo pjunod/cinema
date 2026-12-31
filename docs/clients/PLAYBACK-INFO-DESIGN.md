@@ -145,6 +145,11 @@ absent when the tuner reports none, and Data availability says so.
 
 ### 2.6 Diagnostics
 
+The Player group also carries what the device itself reports about the output
+path, each only when observed (Android): hardware or software beside the
+decoder's name, whether the open sound track is tunnelled, the display's
+current mode and the HDR types the display reports.
+
 Groups of at most nine rows, so a television page can show whole groups:
 Session · Player · Production · Ready window · Requests and delivery ·
 Surface (only after a surface event) · Prepared switch (only after a switch)
