@@ -3420,8 +3420,10 @@ private fun playerPlaybackInfo(
             controller.deliveredRange,
         ),
         hdr10plusRow = tv.plurx.app.ui.components.hdr10plusInfoRow(controller.hdr10plus),
-        decoder = listOfNotNull(controller.selectedVideoDecoderName, videoFormat?.codecs ?: videoFormat?.sampleMimeType)
-            .joinToString(" · ").ifEmpty { null },
+        // The stream's codec alone does not name a decoder.
+        decoder = controller.selectedVideoDecoderName?.let { name ->
+            listOfNotNull(name, videoFormat?.codecs ?: videoFormat?.sampleMimeType).joinToString(" · ")
+        },
         stalls = controller.playbackStallCount,
         finding = if (controller.framesKeepDropping) {
             FrameDropReading(lowerQualityOffered(qualityOptions(plan.ladder, controller.originalRefused), player.videoSize.height))

@@ -420,7 +420,7 @@ internal fun buildPlaybackInfo(details: PlaybackInfoDetails): PlaybackInfo {
         picture?.let { add(it.group) }
         listOfNotNull(
             v("decode_resolution")?.let { InfoLine.Pair("Display size", it, fields = listOf("decode_resolution")) },
-            v("dynamic_range")?.let { InfoLine.Pair("Rendered as", it, n("dynamic_range"), fields = listOf("dynamic_range")) },
+            v("dynamic_range")?.let { InfoLine.Pair("Dynamic range", it, n("dynamic_range"), fields = listOf("dynamic_range")) },
         ).takeIf { it.isNotEmpty() }?.let { add(InfoGroup("Player", it)) }
         val dolby = buildList {
             v("enhancement")?.let { add(InfoLine.Pair("Enhancement", it, n("enhancement"), fields = listOf("enhancement"))) }

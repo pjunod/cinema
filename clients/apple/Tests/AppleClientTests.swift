@@ -9616,7 +9616,7 @@ final class AppleClientTests: XCTestCase {
                 source: source, delivered: "dolby_vision",
                 displayHDR: true, reasons: [reason]
             ),
-            "Dolby Vision (rendering)"
+            "Dolby Vision (delivered)"
         )
         XCTAssertEqual(
             PlayerView.dynamicRangeSummary(

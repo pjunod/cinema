@@ -2887,7 +2887,7 @@ struct PlayerView: View {
     }
 
     /// The same three-layer truth in one sentence, for the playback-info
-    /// panel's "Rendered as" row (the dynamic_range field) — the web player's equivalent row worded the
+    /// panel's "Dynamic range" row (the dynamic_range field) — the web player's equivalent row worded the
     /// same way. Nil when there is nothing to report: an SDR source with no
     /// session on it.
     static func dynamicRangeSummary(
@@ -2917,7 +2917,7 @@ struct PlayerView: View {
            DynamicRange.sourceIsHDR10Plus(hdr: source?.hdr, hdrFormat: source?.hdrFormat) {
             return "HDR10 — HDR10+ metadata not carried"
         }
-        guard rendered != grade else { return "\(long) (rendering)" }
+        guard rendered != grade else { return "\(long) (delivered)" }
         let displayLoss = delivered != DynamicRange.sdr && !displayHDR
         let note: String
         if displayLoss {
