@@ -1360,6 +1360,17 @@ struct PlayerView: View {
             focusedControl = Self.failureFocusTarget(for: controller.surface.surface)
         }
         .onChange(of: focusedControl) { oldControl, newControl in
+            // Up from the About handle is the focus engine's own move, and it
+            // lands on whichever control is nearest. The shelf is left for
+            // the control the viewer came from, as Back leaves it.
+            let opener = lastFocusedControl
+            if oldControl?.isAboutControl == true, let newControl, newControl.isTransportControl,
+               opener.isTransportControl, newControl != opener {
+                Task { @MainActor in
+                    await Task.yield()
+                    if focusedControl == newControl { focusedControl = opener }
+                }
+            }
             if let newControl, newControl.isChromeControl {
                 lastFocusedControl = newControl
             }
