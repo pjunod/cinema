@@ -65,6 +65,19 @@ class TargetMembershipTests(unittest.TestCase):
             for item in files_under(path):
                 self.assertTrue(covered(item, native.INPUTS['tv_navigation']), item)
 
+    def test_a_missing_project_source_stops_the_whole_family(self):
+        project = (APPLE / 'project.yml').read_bytes()
+        tracked = [path for path in native.git('ls-files', '-z').split('\0') if path]
+
+        def check(paths):
+            tree = ''.join(f'100644 blob {"a" * 40}\t{path}\0' for path in paths)
+            with patch.object(native, 'git', return_value=tree), patch.object(native, 'show', return_value=project):
+                native.project_sources_exist('commit')
+        check(tracked)
+        for gone in ('tests/playback/dvr-visibility-cases.json', 'tests/contracts/binge/', 'clients/apple/Tests/'):
+            with self.subTest(gone=gone), self.assertRaisesRegex(ReceiptError, 'source is missing'):
+                check([path for path in tracked if not path.startswith(gone)])
+
     def test_the_lane_build_compiles_no_unit_test(self):
         text = (APPLE / 'project.yml').read_text()
         for scheme in ('plurx-iOS', 'plurx-tvOS'):
@@ -122,7 +135,12 @@ class SourceViewTests(unittest.TestCase):
         for source in ('let r = /"/\n', 'let r = #/ " /#\n', 'let a = "open\n', '/* open\n',
                        '#if os(iOS)\n', '#endif\n', '#if os(iOS\n#endif\n', '#if a b\n#endif\n',
                        'log(#line)\n', 'f(file: #fileID)\n', '#sourceLocation(file: "a", line: 1)\n',
-                       '# if os(iOS)\n# endif\n', 'let a = "\\(b /* " */)"\n', 'a\r\n', 'a\0b\n'):
+                       '# if os(iOS)\n# endif\n',
+                       # Swift reads a directive after other code on its line.
+                       '#if os(iOS)\na(); #endif\ntv()\nb(); #if os(tvOS)\n#endif\n',
+                       '#if os(iOS)\n#endif tv()\n', '#if os(iOS)\n#else tv()\n#endif\n',
+                       'func `f // a`() {}\n', 'func `{`() {}\n', 'let a = #"""#\nlet b = ##" """# // k "##\n',
+                       '#if X\n#if os(iOS)\n#elseif D1\na()\n#elseif D2\nb()\n#endif\n#endif\n', 'let a = "\\(b /* " */)"\n', 'a\r\n', 'a\0b\n'):
             with self.subTest(source=source):
                 with self.assertRaises(Unclear):
                     tvos_view(source.encode())
@@ -175,6 +193,11 @@ class JourneyClassTests(unittest.TestCase):
             with self.subTest(new=new):
                 self.assertIsNone(self.changed(base, new))
                 self.assertIsNone(self.changed(new, base))
+        brought = self.source(imports='import SwiftUI\nimport XCTest\n')
+        self.assertIsNone(self.changed(None, brought))
+        self.assertIsNone(self.changed(brought, None))
+        escaped = self.source('func `{`() {}\n}\n  extension String { var zz: Int { 1 }\n  func `}`() {} }')
+        self.assertIsNone(self.changed(escaped, escaped.replace(b'{ 1 }', b'{ 2 }')))
         self.assertIsNone(self.changed(base, self.source('func b() {}'), [b'TVExampleNavigationTests.shared']))
         for path in ('TVNavigationTestCase', 'TVNavigationServer', 'ViewerNavigationQueries',
                      'TVPhysicalNavigationAcceptanceTests', 'LibraryRowsNavigationTests'):

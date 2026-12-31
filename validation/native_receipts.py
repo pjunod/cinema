@@ -26,6 +26,7 @@ import http.client
 import json
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -238,10 +239,26 @@ def regular_inputs(commit, family):
                     'Native input closure contains a symlink/submodule: ' + path)
 
 
+def project_sources_exist(commit):
+    """Every path project.yml names, or `xcodegen generate` and the build fail.
+
+    That includes the unit tests' fixtures, whose contents are no journey input.
+    """
+    files = {row.split('\t', 1)[1] for row in git('ls-tree', '-r', '-z', commit).split('\0') if row}
+    folders = {str(parent) for path in files for parent in PurePosixPath(path).parents}
+    named = re.findall(r'(?m)^ +- path: (\S+)', show(commit, journeys.PROJECT).decode())
+    require(named, 'Native project names no sources')
+    for path in named:
+        path = posixpath.normpath('clients/apple/' + path)
+        require(path in files or path in folders, 'Native project source is missing: ' + path)
+
+
 def unchanged(commit, current, family):
     for source in (commit, current):
         build_specs(source, family)
         regular_inputs(source, family)
+    if family == 'tv_navigation':
+        project_sources_exist(current)
     row = {'inputs': INPUTS[family]}
     return input_digest(commit, row) == input_digest(current, row)
 

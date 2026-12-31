@@ -103,6 +103,7 @@ class NativeReceiptTests(unittest.TestCase):
 
     def test_unchanged_input_proof_is_per_family(self):
         with patch.object(native, 'build_specs'), patch.object(native, 'regular_inputs'), \
+                patch.object(native, 'project_sources_exist'), \
                 patch.object(native, 'input_digest', side_effect=['same', 'same']) as digest:
             self.assertTrue(native.unchanged('old', 'new', 'tv_navigation'))
             self.assertIn('clients/apple/Sources/**', digest.call_args.args[1]['inputs'])
@@ -202,7 +203,8 @@ class NativeReceiptTests(unittest.TestCase):
         for index, changed in enumerate(cases):
             old, new = f'old-{index}', f'new-{index}'
             with self.subTest(changed=changed), patch.object(native, 'build_specs'), \
-                    patch.object(native, 'regular_inputs'), patch.object(preflight, '_TREE_CACHE', {}), \
+                    patch.object(native, 'regular_inputs'), patch.object(native, 'project_sources_exist'), \
+                    patch.object(preflight, '_TREE_CACHE', {}), \
                     patch.object(preflight, '_DIGEST_CACHE', {}), \
                     patch.object(preflight, 'git', side_effect=[original, changed]):
                 self.assertFalse(native.unchanged(old, new, 'tv_navigation'))

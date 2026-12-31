@@ -71,6 +71,10 @@ def changed_class(path, old, new, others):
     imports = [_only_class(match[1], data) for data in (old, new) if data is not None]
     if None in imports or len(set(imports)) != 1:
         return None
+    # An import reaches the whole bundle, so a file that comes or goes may bring
+    # only the one every journey file has.
+    if None in (old, new) and imports[0] != 'import XCTest\n':
+        return None
     named = re.compile(rb'\b' + match[1].encode() + rb'\b')
     return None if any(named.search(data) for data in others()) else match[1]
 

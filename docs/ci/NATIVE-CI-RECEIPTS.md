@@ -130,7 +130,11 @@ cannot reach that journey. The rules are in `validation/tv_journey_inputs.py`:
   line numbers passed to assertions, crash messages and task debug names.
 - **A journey class is confined only if its file holds nothing else** and no
   other UI-test file names it. An extension, a global or a changed import in
-  that file makes every journey due.
+  that file makes every journey due. A file that is added or removed may import
+  only `XCTest`.
+- **Every path `project.yml` names must still exist** before the whole family is
+  adopted. A deleted unit-test fixture affects no journey, but it breaks the
+  project generation that the skipped build would have run.
 
 ### Why a change to shared app code reruns every journey
 

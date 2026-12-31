@@ -14,6 +14,8 @@ import re
 
 OPEN = re.compile(r'(#*)("""|")')
 DIRECTIVE = re.compile(r'#(if|elseif|else|endif)\b(.*)', re.DOTALL)
+MULTILINE_OPENING = re.compile(r'[ \t]*\n')
+PLAIN_ESCAPED_NAME = re.compile(r'`\w+`')
 # A value here names a source position, so moving a line changes the program.
 # `#sourceLocation` rewrites those positions.
 POSITION = re.compile(r'#(?:line|column|file|fileID|filePath|function|dsohandle|sourceLocation)\b')
@@ -82,6 +84,8 @@ def _string_end(text, start):
     opening = OPEN.match(text, start)
     closing, escape = opening[2] + opening[1], '\\' + opening[1]
     single, at = opening[2] == '"', opening.end()
+    if not single and not MULTILINE_OPENING.match(text, at):
+        raise Unclear('Three quotes that open no multi-line string')  # #"""# is one quote
     while at < len(text):
         if text.startswith(escape + '(', at):
             at, depth = at + len(escape) + 1, 1
@@ -117,6 +121,15 @@ def _comment_end(text, start):
     return at
 
 
+def _starts_line(kept):
+    for piece in reversed(kept):
+        if '\n' in piece:
+            return not piece[piece.rindex('\n') + 1:].strip()
+        if piece.strip():
+            return False
+    return True
+
+
 def _without_comments(text):
     """Comments become the whitespace Swift reads them as; strings stay whole."""
     kept, at = [], 0
@@ -132,12 +145,20 @@ def _without_comments(text):
             end = _string_end(text, at)
             kept.append(text[at:end].replace('\n', NEWLINE_IN_STRING))
             at = end
+        elif text[at] == '`':
+            name = PLAIN_ESCAPED_NAME.match(text, at)
+            if not name:
+                raise Unclear('Raw identifier')  # it may hold //, braces or quotes
+            kept.append(name[0])
+            at = name.end()
         else:
             if text[at] == '/' or text.startswith('#/', at):
                 # Division has a space on both sides here. Anything else could
                 # open a regular expression, whose quotes are not strings.
                 if not (text[at - 1:at] == ' ' and text[at + 1:at + 2] in (' ', '=')):
                     raise Unclear('Possible regular expression literal')
+            if DIRECTIVE.match(text, at) and not _starts_line(kept):
+                raise Unclear('Compilation condition after other code')
             kept.append(text[at])
             at += 1
     return ''.join(kept)
@@ -183,6 +204,8 @@ def tvos_view(data):
         outer = stack if kind == 'if' else stack[:-1]
         if kind != 'if' and not stack:
             raise Unclear('Unbalanced compilation condition')
+        if kind in ('else', 'endif') and rest.strip():
+            raise Unclear('Text after a compilation condition')
         if kind == 'if':
             stack.append([_condition(rest), False])
             open_question = stack[-1][0] is None
@@ -197,6 +220,9 @@ def tvos_view(data):
                 now = False
             elif before is None and now is True:
                 now = None
+            if kind == 'elseif' and before is False and now is None:
+                # Its #if is not in the view, so nothing would show which one it continues.
+                raise Unclear('Unsettled #elseif after a settled #if')
             stack[-1] = [now, before]
             open_question = before is None or now is None
         # An unsettled condition keeps its own lines and every branch it leaves open.
