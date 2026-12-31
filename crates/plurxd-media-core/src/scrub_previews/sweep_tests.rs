@@ -328,7 +328,7 @@ async fn a_tile_between_distant_hevc_keyframes_shows_the_earlier_one() {
     let Some(mut fixture) = fixture_at(14, 70, &codec).await else {
         return;
     };
-    fixture.sweep.turn(&CancellationToken::new()).await;
+    assert!(turns_until(&mut fixture, 1).await);
     let held = fixture.sweep.deps.previews.held(&fixture.file).await;
     assert!(held.is_some_and(|held| held.manifest.complete()));
     let levels = tile_levels(&fixture, 35).await;
@@ -348,11 +348,9 @@ async fn an_idle_node_makes_a_set_whose_tiles_show_their_own_time() {
         return;
     };
     let shutdown = CancellationToken::new();
-    fixture.sweep.turn(&shutdown).await;
     let previews = Arc::clone(&fixture.sweep.deps.previews);
-    assert_eq!(
-        previews.snapshot().sets_built,
-        1,
+    assert!(
+        turns_until(&mut fixture, 1).await,
         "{:?}",
         previews.snapshot()
     );
@@ -423,8 +421,7 @@ async fn a_run_told_to_stop_keeps_its_place_and_blames_nobody() {
     let previews = Arc::clone(&fixture.sweep.deps.previews);
     assert!(fixture.sweep.build.is_some(), "kept for the next run");
     assert_eq!(previews.snapshot().sets_failed, 0);
-    fixture.sweep.turn(&CancellationToken::new()).await;
-    assert_eq!(previews.snapshot().sets_built, 1);
+    assert!(turns_until(&mut fixture, 1).await);
 }
 
 #[tokio::test]
@@ -465,8 +462,7 @@ async fn a_file_a_viewer_opened_is_made_even_after_the_walk_passed_it() {
     let previews = Arc::clone(&fixture.sweep.deps.previews);
     assert_eq!(previews.snapshot().sets_built, 0);
     previews.want(fixture.file.id);
-    fixture.sweep.turn(&shutdown).await;
-    assert_eq!(previews.snapshot().sets_built, 1);
+    assert!(turns_until(&mut fixture, 1).await);
 }
 
 /// Turns until the first sheet is written, then holds the build there.
@@ -555,7 +551,7 @@ async fn sheets_removed_between_runs_are_never_counted_again() {
     assert!(previews.held(&fixture.file).await.is_none());
     // Made again from the start when it comes up next.
     previews.want(fixture.file.id);
-    fixture.sweep.turn(&shutdown).await;
+    assert!(turns_until(&mut fixture, 1).await);
     let held = previews.held(&fixture.file).await.expect("set").manifest;
     assert!(held.complete());
     let sheets = held.tile_count.div_ceil(TILES_PER_SHEET);
@@ -701,6 +697,7 @@ async fn close_root(fixture: &Fixture, file: &MediaFile) -> BackgroundSourceOwne
 }
 
 /// Turns, without the pauses between them, until `done` sets are made.
+/// One turn stops after [`RUN`], so on a slow host a set takes several.
 async fn turns_until(fixture: &mut Fixture, done: u64) -> bool {
     for _ in 0..12 {
         fixture.sweep.turn(&CancellationToken::new()).await;
@@ -860,8 +857,7 @@ async fn an_opened_film_gets_its_pictures_while_it_plays_and_the_library_waits()
     assert!(wakeable, "opening a film cuts the wait short");
     assert_eq!(previews.snapshot().sets_built, 0, "nobody opened it");
     previews.want(fixture.file.id);
-    fixture.sweep.turn(&shutdown).await;
-    assert_eq!(previews.snapshot().sets_built, 1);
+    assert!(turns_until(&mut fixture, 1).await);
     // And then nothing more while the film plays.
     let (_, newer) = second_library(&fixture).await;
     assert!(!turns_until(&mut fixture, 2).await);
@@ -888,8 +884,7 @@ async fn an_opened_film_never_takes_a_thread_a_stream_holds() {
     assert!(previews.held(&fixture.file).await.is_none());
     assert!(fixture.sweep.build.is_some(), "kept for later");
     drop(playing);
-    fixture.sweep.turn(&CancellationToken::new()).await;
-    assert_eq!(previews.snapshot().sets_built, 1);
+    assert!(turns_until(&mut fixture, 1).await);
 }
 
 #[tokio::test]
@@ -972,10 +967,7 @@ async fn an_opened_film_gets_its_pictures_beside_a_job_that_keeps_the_lane() {
         .try_acquire(1, Priority::Background)
         .expect("encoder");
     previews.want(fixture.file.id);
-    for _ in 0..3 {
-        fixture.sweep.turn(&CancellationToken::new()).await;
-    }
-    assert_eq!(previews.snapshot().sets_built, 1);
+    assert!(turns_until(&mut fixture, 1).await);
     drop((job, encoder));
     // Nobody opened this one, so it still waits for the lane.
     assert!(transcode.admit_scrub_previews().await.is_some());
@@ -1221,6 +1213,5 @@ async fn a_film_another_node_is_making_is_looked_at_again_in_case_it_stops() {
     for (_, due) in &mut fixture.sweep.recheck {
         *due = Instant::now();
     }
-    fixture.sweep.turn(&shutdown).await;
-    assert_eq!(previews.snapshot().sets_built, 1, "it stopped");
+    assert!(turns_until(&mut fixture, 1).await, "it stopped");
 }
