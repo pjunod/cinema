@@ -2027,7 +2027,7 @@ jobs:
     name: Apple iOS + tvOS tests
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && ((needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true') || needs.scope.outputs.desktop_macos == 'true')
-    runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.2]
+    runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.3]
     # Full mobile units precede the same mandatory native suite as the fast lane.
     timeout-minutes: 120
     env:
@@ -2046,8 +2046,8 @@ jobs:
         run: |
           xcode_version="$(xcodebuild -version)"
           printf '%s\n' "$xcode_version"
-          grep -Fxq "Xcode 27.2" <<< "$xcode_version"
-          grep -Fxq "Build version 27B52" <<< "$xcode_version"
+          grep -Fxq "Xcode 27.3" <<< "$xcode_version"
+          grep -Fxq "Build version 27C47" <<< "$xcode_version"
           xcrun --find swift
       # Only the TV journeys and the server tray can stand on an earlier pass
       # (docs/ci/NATIVE-CI-RECEIPTS.md). Without usable evidence this retains
@@ -2086,9 +2086,9 @@ jobs:
       - name: Verify the pinned mobile Apple toolchain
         if: needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
         run: |
-          test "$(xcrun --sdk iphoneos --show-sdk-version)" = "27.2"
-          test "$(xcrun --sdk appletvos --show-sdk-version)" = "27.2"
-          test "$(xcodegen --version)" = "Version: 2.46.0"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = "27.3"
+          test "$(xcrun --sdk appletvos --show-sdk-version)" = "27.3"
+          test "$(xcodegen --version)" = "Version: 2.49.0"
       # Keep DerivedData local to this checkout across build/test steps.
       # Its absolute-path build state is not transferred between job roots.
       - name: Create isolated iPhone, iPad, and Apple TV simulators
