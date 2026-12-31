@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use plurx_core::store::{
     QueueDvConversionOutcome, DV_CONVERSION_LEDGER_READ_MAX, DV_CONVERSION_MODE_DISABLED_REASON,
-    DV_RECOVERY_GUARD_READ_MAX,
+    DV_LOST_CONVERSION_READ_MAX, DV_RECOVERY_GUARD_READ_MAX,
 };
 use serde::Deserialize;
 
@@ -101,12 +101,24 @@ pub async fn status(
             "capabilities": state.jobs.dv_disk_capabilities(),
         })));
     }
-    let (progress_snapshot, recovery_guards) = tokio::try_join!(
+    let (progress_snapshot, recovery_guards, lost_conversions) = tokio::try_join!(
         state.store.dv_conversion_progress_snapshot(),
         state
             .store
             .dv_recovery_guard_snapshot("", DV_RECOVERY_GUARD_READ_MAX),
+        state
+            .store
+            .dv_lost_conversions((0, ""), DV_LOST_CONVERSION_READ_MAX, true),
     )?;
+    // A full page may be all there is.
+    let lost_conversions_truncated = match lost_conversions.last() {
+        Some(last) if lost_conversions.len() as i64 >= DV_LOST_CONVERSION_READ_MAX => {
+            let after = (last.file_id, last.source_path.as_str());
+            let more = state.store.dv_lost_conversions(after, 1, true).await?;
+            !more.is_empty()
+        }
+        _ => false,
+    };
     let recovery_guard_orphans_truncated =
         recovery_guards.summary.orphaned > recovery_guards.orphans.len() as i64;
     let progress = query.library_id.map_or_else(
@@ -142,6 +154,11 @@ pub async fn status(
             "orphan_limit": DV_RECOVERY_GUARD_READ_MAX,
             "orphans_truncated": recovery_guard_orphans_truncated,
         },
+        // Conversions whose film's row was deleted and that could not be settled.
+        "lost_conversions": lost_conversions.into_iter().map(|lost| {
+            serde_json::json!({ "path": lost.source_path, "reason": lost.problem })
+        }).collect::<Vec<_>>(),
+        "lost_conversions_truncated": lost_conversions_truncated,
     })))
 }
 

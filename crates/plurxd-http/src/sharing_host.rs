@@ -6,7 +6,9 @@ use crate::clock::clock_ms;
 use crate::state::AppState;
 use plurx_core::{
     config::SharingListenerProfile,
-    sharing::{is_tailnet_address, validate_endpoints, Endpoint, MutationOutcome},
+    sharing::{
+        is_tailnet_address, validate_endpoints, Endpoint, MutationOutcome, OLDER_CINEMA_ENDPOINTS,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -955,11 +957,14 @@ async fn native_setup_with_program(
 }
 /// The published list with this server's address in it, or `None` when it
 /// needs no change. `retiring` is the address this server had on its host's
-/// Tailscale, which stays published beside the new one.
+/// Tailscale, which stays published beside the new one. `longer` says that every
+/// member reads a list longer than earlier releases accept; until then this
+/// server's address waits, and each pass asks again.
 fn merge_endpoint(
     mut endpoints: Vec<Endpoint>,
     endpoint: Endpoint,
     retiring: Option<&str>,
+    longer: bool,
 ) -> Result<Option<Vec<Endpoint>>, SetupState> {
     if let Some(existing) = endpoints.iter_mut().find(|e| {
         e.ts_fqdn == endpoint.ts_fqdn
@@ -969,7 +974,7 @@ fn merge_endpoint(
             return Ok(None);
         }
         *existing = endpoint;
-    } else if endpoints.len() < 4 {
+    } else if longer || endpoints.len() < OLDER_CINEMA_ENDPOINTS {
         endpoints.push(endpoint);
     } else {
         return Ok(None);
@@ -982,7 +987,7 @@ fn merge_endpoint(
 fn retiring_key(node: &str) -> String {
     format!("{RETIRING_PREFIX}{node}")
 }
-const RETIRING_PREFIX: &str = "sharing.endpoint.retiring.";
+pub(crate) const RETIRING_PREFIX: &str = "sharing.endpoint.retiring.";
 pub(crate) async fn retiring(
     state: &AppState,
 ) -> Result<Option<String>, plurx_core::error::StoreError> {
@@ -1233,6 +1238,8 @@ async fn publish_endpoint(state: &AppState, address: &HostAddress, from_host: bo
     })?;
     let revision = manifest.as_ref().map_or(0, |m| m.revision);
     let published = manifest.map_or_else(Vec::new, |m| m.endpoints);
+    let longer = published.len() < OLDER_CINEMA_ENDPOINTS
+        || crate::sharing_handoff::every_member_records_its_address(state).await;
     let mut old = None;
     if from_host {
         let unsaved = |_| {
@@ -1248,13 +1255,11 @@ async fn publish_endpoint(state: &AppState, address: &HostAddress, from_host: bo
             .clone()
             .or_else(|| replaced_address(&published, &endpoint));
         if old.is_some()
-            && published.len() >= 4
+            && !longer
+            && published.len() >= OLDER_CINEMA_ENDPOINTS
             && !published.iter().any(|e| e.ts_fqdn == endpoint.ts_fqdn)
         {
-            return Err(Failure::new(
-                SetupState::Unavailable,
-                "This Cinema already publishes four addresses, so this server's new one cannot be added beside its old one. Keep using this computer's Tailscale, or try again when fewer servers share.",
-            ));
+            return Err(Failure::new(SetupState::Unavailable, "The published address list has no room beside this server's old address until every server in this cluster runs this version of Cinema. Keep using this computer's Tailscale until then."));
         }
         // Recorded before the new address is published, so no pass can take
         // the old one for a stale address; and only once the new one fits, so
@@ -1267,14 +1272,13 @@ async fn publish_endpoint(state: &AppState, address: &HostAddress, from_host: bo
                 .map_err(unsaved)?;
         }
     }
-    // A Cinema can advertise four ingress hosts. Preserve that selection on
-    // larger clusters; configuring another host does not evict one.
-    let Some(endpoints) = merge_endpoint(published, endpoint, old.as_deref()).map_err(|state| {
-        Failure::new(
-            state,
-            "This node's address could not be added to the published address list.",
-        )
-    })?
+    let Some(endpoints) =
+        merge_endpoint(published, endpoint, old.as_deref(), longer).map_err(|state| {
+            Failure::new(
+                state,
+                "This node's address could not be added to the published address list.",
+            )
+        })?
     else {
         return Ok(());
     };
@@ -1787,6 +1791,14 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
                 Ok(_) => (SetupState::Disabled, String::new(), None),
                 Err(error) => (error.state, error.detail, discovered),
             };
+            crate::sharing_handoff::record_address(
+                &state,
+                address
+                    .as_ref()
+                    .filter(|_| setup == SetupState::Ready)
+                    .map(|address| address.ts_fqdn.as_str()),
+            )
+            .await;
             let mut joining = saved.joining;
             if joining && setup == SetupState::Ready {
                 let joined = saved.joined();
@@ -2318,12 +2330,17 @@ esac
     #[test]
     fn automatic_endpoint_publication_preserves_cluster_selection_and_custom_ports() {
         let selected = (1..=4).map(endpoint).collect::<Vec<_>>();
-        assert!(merge_endpoint(selected.clone(), endpoint(5), None)
+        // Earlier releases read four: a fifth waits until none is left.
+        assert!(merge_endpoint(selected.clone(), endpoint(5), None, false)
             .expect("synthetic sharing host fixture")
             .is_none());
+        let longer = merge_endpoint(selected.clone(), endpoint(5), None, true)
+            .expect("synthetic sharing host fixture")
+            .expect("a longer list");
+        assert_eq!(longer, (1..=5).map(endpoint).collect::<Vec<_>>());
         let mut corrected = endpoint(2);
         corrected.spki_sha256 = "a".repeat(64);
-        let updated = merge_endpoint(selected.clone(), corrected.clone(), None)
+        let updated = merge_endpoint(selected.clone(), corrected.clone(), None, false)
             .expect("synthetic sharing host fixture")
             .expect("synthetic sharing host fixture");
         assert_eq!(updated.len(), 4);
@@ -2332,10 +2349,10 @@ esac
         assert_eq!(updated[2..], selected[2..]);
         let mut custom = endpoint(2);
         custom.port = 8443;
-        assert!(merge_endpoint(vec![custom], endpoint(2), None)
+        assert!(merge_endpoint(vec![custom], endpoint(2), None, false)
             .expect("synthetic sharing host fixture")
             .is_none());
-        assert!(merge_endpoint(selected, endpoint(2), None)
+        assert!(merge_endpoint(selected, endpoint(2), None, false)
             .expect("synthetic sharing host fixture")
             .is_none());
     }
@@ -2352,13 +2369,13 @@ esac
             Some(old.ts_fqdn.clone())
         );
         assert_eq!(replaced_address(&published, &old), None);
-        let both = merge_endpoint(published, new.clone(), Some(&old.ts_fqdn))
+        let both = merge_endpoint(published, new.clone(), Some(&old.ts_fqdn), false)
             .expect("valid")
             .expect("changed");
         assert_eq!(both, [old.clone(), other.clone(), new.clone()]);
         // The next pass changes nothing, and neither address replaces the other.
         assert!(
-            merge_endpoint(both.clone(), new.clone(), Some(&old.ts_fqdn))
+            merge_endpoint(both.clone(), new.clone(), Some(&old.ts_fqdn), false)
                 .expect("valid")
                 .is_none()
         );
@@ -2366,7 +2383,7 @@ esac
         let mut renamed = new.clone();
         renamed.ts_fqdn = "cinema9.tail123.ts.net".into();
         assert_eq!(
-            merge_endpoint(both.clone(), renamed.clone(), Some(&old.ts_fqdn))
+            merge_endpoint(both.clone(), renamed.clone(), Some(&old.ts_fqdn), false)
                 .expect("valid")
                 .expect("changed"),
             [old.clone(), other.clone(), renamed]

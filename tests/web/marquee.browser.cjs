@@ -166,7 +166,13 @@ test("Marquee Home reaches rail arrows by Tab and hands off focus at each limit"
   const short='.mq-home [data-home-slot="next_up"]';
   const arrow=page.locator(short+" .railarrow.r");
   await arrow.waitFor();
-  await page.locator('.mq-home [data-home-slot="continue_watching"] .poster').last().focus();
+  // Focusing the last poster scrolls its row, which then gains a Scroll left
+  // button. That comes before the next row.
+  const above='.mq-home [data-home-slot="continue_watching"]';
+  await page.locator(above+" .poster").last().focus();
+  await page.locator(above+" .railarrow.l").waitFor();
+  await page.keyboard.press("Tab");
+  await checkFocus(page,above+" .railarrow.l");
   await page.keyboard.press("Tab");
   await checkFocus(page,arrow);
   // A Coming soon row can mix unlinked entries with actual destinations.
@@ -265,11 +271,20 @@ test("Marquee TV remote clears the sticky header when moving back up Home rows",
   await page.waitForSelector('.mq-home [data-home-slot="recently_added"] .poster');
   await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(()=>CinemaRemote.focusById("item:3")),"applied");
-  // Return to Next up while its poster is above the viewport. A further
-  // Up can select a sticky navigation link instead of another poster.
+  // Return to Next up while its poster is above the viewport and a sticky
+  // navigation link is nearer, straight above. Fonts move the links, so put
+  // one there.
   for(const [direction,id] of [["down",9],["down",15],["up",9]]){
    const poster=page.locator('.mq-home [data-remote-item="'+id+'"]').first();
-   if(direction==="up")assert.ok(await poster.evaluate(el=>el.getBoundingClientRect().top<0));
+   if(direction==="up"){
+    assert.ok(await poster.evaluate(el=>el.getBoundingClientRect().top<0));
+    assert.ok(await poster.evaluate(el=>{
+     const middle=e=>{const b=e.getBoundingClientRect();return [b.left+b.width/2,b.top+b.height/2];};
+     const tabs=document.querySelector(".mq-tabs"),link=tabs.querySelector('a[href="#/library/2"]');
+     tabs.style.translate=middle(document.activeElement)[0]-middle(link)[0]+"px";
+     return Math.abs(middle(link)[0]-middle(el)[0])<1&&middle(link)[1]>middle(el)[1];
+    }),"the link is nearer than the poster");
+   }
    assert.equal(await page.evaluate(direction=>CinemaRemote.dispatch({type:"navigate",direction},CinemaRemote.snapshot()),direction),"applied");
    await checkFocus(page,poster);
   }
@@ -279,7 +294,35 @@ test("Marquee TV remote clears the sticky header when moving back up Home rows",
   await checkFocus(page,page.locator('.mq-home [data-remote-item="15"]').first());
   assert.equal(await page.evaluate(()=>CinemaRemote.dispatch({type:"navigate",direction:"up"},CinemaRemote.snapshot())),"applied");
   await checkFocus(page,page.locator('.mq-home [data-remote-item="9"]').first());
+  // With no row left above, Up reaches the navigation.
+  for(let i=0;i<4&&!await page.evaluate(()=>!!document.activeElement.closest(".mq-top"));i++)
+   assert.equal(await page.evaluate(()=>CinemaRemote.dispatch({type:"navigate",direction:"up"},CinemaRemote.snapshot())),"applied");
+  assert.ok(await page.evaluate(()=>!!document.activeElement.closest(".mq-top")),"Up reaches the navigation from the first row");
   assertClean(errors);
+ }finally{await browser.close();}
+});
+test("TV remote Up never stops under a header on the way to it",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  for(const layout of ["classic","theater","meridian","marquee"])for(const height of [720,1080])for(const right of [0,4]){
+   const {page,errors}=await fixture(browser,{tv:true,layout,theme:"midnight",viewport:{width:height*16/9,height}});
+   await page.goto("http://marquee.test/#/library/1");await page.waitForSelector("#libbody [data-remote-item]");
+   await page.keyboard.press("Tab");
+   assert.equal(await page.evaluate(()=>CinemaRemote.focusById("item:1")),"applied");
+   const step=async direction=>{
+    assert.equal(await page.evaluate(direction=>CinemaRemote.dispatch({type:"navigate",direction},CinemaRemote.snapshot()),direction),"applied");
+    return page.evaluate(()=>{
+     const el=document.activeElement,b=el.getBoundingClientRect(),hit=document.elementFromPoint(b.left+b.width/2,b.top+b.height/2);
+     let bar=false;for(let at=el;at;at=at.parentElement)bar||=/^(sticky|fixed)$/.test(getComputedStyle(at).position);
+     return {name:el.innerText.trim().slice(0,30),top:b.top,seen:el.contains(hit),bar};
+    });
+   };
+   for(const direction of ["down","down",...Array(right).fill("right")])await step(direction);
+   let at={};
+   for(let i=0;i<8&&!at.bar;i++){at=await step("up");assert.ok(at.seen,`${layout} ${height}: ${JSON.stringify(at)}`);}
+   assert.ok(at.bar,`${layout} ${height}: Up reaches the header, stopped at ${JSON.stringify(at)}`);
+   assertClean(errors);await page.close();
+  }
  }finally{await browser.close();}
 });
 test("Marquee Cluster restores the log filter without scrolling on a status repaint",async()=>{

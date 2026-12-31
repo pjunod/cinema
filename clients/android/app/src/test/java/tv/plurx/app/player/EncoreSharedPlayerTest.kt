@@ -11,8 +11,11 @@ import android.graphics.Paint
 import android.graphics.Shader
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performTouchInput
 import androidx.media3.common.PlaybackException
@@ -97,8 +100,11 @@ class EncoreSharedPlayerTest {
     private var fault: PlaybackException? = null
     private var prepared = 0
     private val listeners = mutableListOf<Player.Listener>()
-    private fun screen(real: ExoPlayer) = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, arguments ->
+    private fun screen(real: ExoPlayer) = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ExoPlayer::class.java)) { self, method, arguments ->
         when (method.name) {
+            // The stand-in is one player to anything that remembers it by key.
+            "equals" -> self === arguments[0]
+            "hashCode" -> System.identityHashCode(self)
             "getPlaybackState" -> state
             "getPlayerError" -> fault
             "addListener" -> { listeners += arguments[0] as Player.Listener; null }
@@ -281,6 +287,104 @@ class EncoreSharedPlayerTest {
         rig.pressBack(); rig.pressBack()
         assertEquals(listOf("left"), exits)
         assertTrue(stopped)
+    }
+
+    @Test fun aboutStaysUpUntilBackReturnsToTheControlItCameFrom() {
+        open()
+        rig.press(Key.DirectionRight, 3)
+        assertEquals("Subtitles", rig.focused)
+        rig.press(Key.DirectionDown)
+        assertEquals("About", rig.focused)
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        repeat(6) { rig.settle() }
+        assertEquals("the controls wait under the shelf", "About", rig.focused)
+        rig.pressBack()
+        assertEquals("Back closes the shelf, not the controls", "Subtitles", rig.focused)
+        compose.onNodeWithTag("player-about-text").assertDoesNotExist()
+        assertTrue(rig.shows("From Juniper"))
+        // Hidden and shown again, the controls come back on the transport and the shelf closed.
+        rig.pressBack()
+        assertFalse(rig.shows("From Juniper"))
+        rig.press(Key.DirectionDown)
+        assertEquals("Subtitles", rig.focused)
+        compose.onNodeWithTag("player-about-text").assertDoesNotExist()
+        // Start over goes to the first frame and leaves the shelf where it is.
+        rig.press(Key.DirectionDown); rig.press(Key.DirectionRight)
+        assertEquals("Start over", rig.focused)
+        rig.press(Key.DirectionCenter)
+        until("the server is asked for the start") { f.bodies.any { (name, body) -> name.startsWith("control") && Regex("\"seek_target_ms\"\\s*:\\s*0\\b").containsMatchIn(body) } }
+        assertEquals("Start over", rig.focused)
+        assertEquals(emptyList<String>(), exits)
+        assertFalse(stopped)
+    }
+
+    private fun seeksAsked() = f.bodies.count { (name, body) -> name.startsWith("control") && Regex("\"seek_target_ms\"\\s*:\\s*[1-9]").containsMatchIn(body) }
+
+    @Test fun aSkipKeySeeksUnderAnOpenAboutAndLeftAndRightDoNot() {
+        open()
+        rig.press(Key.DirectionRight, 3)
+        rig.press(Key.DirectionDown)
+        assertEquals("About", rig.focused)
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        // The handle speaks the words it shows: they take no focus of their own.
+        assertTrue(compose.onNodeWithTag("player-about").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription].startsWith("Shown. "))
+        val before = seeksAsked()
+        rig.press(Key.DirectionLeft); rig.press(Key.DirectionRight, 2); rig.press(Key.DirectionLeft)
+        repeat(3) { rig.settle() }
+        assertEquals("Left and Right stay on the shelf", before, seeksAsked())
+        assertEquals("About", rig.focused)
+        rig.press(Key.MediaFastForward)
+        until("the skip key's seek reaches the server") { seeksAsked() > before }
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        assertEquals("About", rig.focused)
+        rig.pressBack()
+        compose.onNodeWithTag("player-about-text").assertDoesNotExist()
+        assertTrue("Back closes About and keeps the controls", rig.shows("From Juniper"))
+    }
+
+    private fun pictureTop(): Int {
+        fun find(view: android.view.View): android.view.View? =
+            if (view is androidx.media3.ui.PlayerView) view else (view as? android.view.ViewGroup)?.let { group -> (0 until group.childCount).firstNotNullOfOrNull { find(group.getChildAt(it)) } }
+        val picture = compose.runOnIdle { find(compose.activity.window.decorView) } ?: error("no picture")
+        return IntArray(2).also(picture::getLocationInWindow)[1]
+    }
+
+    @Test @Config(qualifiers = "w412dp-h892dp-port-mdpi") fun anUprightPhonesPictureRisesWithAboutOnceItsSizeIsKnown() {
+        open(touch = true)
+        val rest = pictureTop()
+        rig.tap("About")
+        repeat(2) { rig.settle() }
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        assertEquals("a picture of no known size stays put", rest, pictureTop())
+        compose.runOnIdle { listeners.toList().forEach { it.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 1080)) } }
+        repeat(2) { rig.settle() }
+        val words = compose.onNodeWithTag("player-about-text").fetchSemanticsNode().boundsInRoot.height
+        val risen = rest - pictureTop()
+        assertTrue("a 16:9 picture rises with the words: $risen for $words", risen > 0 && risen >= words.toInt())
+        // Closed, the picture is back where it was.
+        compose.onRoot().performTouchInput { click(Offset(centerX, height * 0.2f)) }
+        repeat(2) { rig.settle() }
+        compose.onNodeWithTag("player-about-text").assertDoesNotExist()
+        assertEquals(rest, pictureTop())
+    }
+
+    @Test fun aTouchOnThePictureClosesAboutAndLeavesTheControls() {
+        open(touch = true)
+        rig.tap("About")
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        repeat(6) { rig.settle() }
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        // The picture, above the controls the sheet has pushed up.
+        compose.onRoot().performTouchInput { click(Offset(centerX, height * 0.3f)) }
+        rig.settle()
+        compose.onNodeWithTag("player-about-text").assertDoesNotExist()
+        assertTrue("the controls stay", rig.shows("From Juniper"))
+        // Controls that hide take the sheet with them.
+        rig.tap("About")
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        rig.pressBack()
+        compose.onNodeWithTag("player-about-text").assertDoesNotExist()
+        assertEquals(emptyList<String>(), exits)
     }
 
     @Test fun theControlsHideThemselvesButNotUnderAPanel() {

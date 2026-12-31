@@ -86,8 +86,10 @@ that breaks one is refused, and the session serves muxed.
    - An unknown range on HEVC or DV refuses the presentation.
 8. **INDEPENDENT-SEGMENTS.** Written only when the layout proves every child
    starts each segment on a sync sample, and off by default. Copy video can cut
-   on its 15 s ceiling (`C/fmp4.rs` `playlist_header`), so no layout proves it
-   today. P49 loses the tag it carries now.
+   on its 15 s ceiling (`C/fmp4.rs` `playlist_header`), so no copy layout proves
+   it. Processed video (`EncodedSplitV1` with a processing plan, and the
+   `EncodedCompanionV1` made from it) does: each window has its own encoder and
+   is refused unless it opens on a clean random-access picture. P49 loses the tag it carries now.
 9. **Version and order.** `EXT-X-VERSION:10` when SUPPLEMENTAL-CODECS is
    present, else 7. Variants are ordered by height, width, then peak.
 10. **Subtitles.** The subtitle group is an input, rendered by the contract.

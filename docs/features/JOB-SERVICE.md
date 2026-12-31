@@ -182,7 +182,7 @@ so the call stopped early; run it again once the queue has drained.
 
 Some failures say nothing went wrong with the run: the work ran to completion
 on good reads, and the answer is that this revision of the file cannot be
-done. Three codes mean that, and only that.
+done. These codes mean that, and only that.
 
 A `fragment_index_build` ends `unsupported` only on what the index engine
 made of the file's bytes under one recipe: no video stream, a stream that
@@ -228,12 +228,34 @@ the one it names is stopped as `audio_packet_superseded`: it says nothing about
 the file. Anything else, a cache or store error included, is an
 `audio_packet_prepare_failed` retry.
 
+A `dv_title_scan` ends `title_scan_refused` only when the scanner read the
+whole selected video of an unchanged file without an error and refused its
+content. A changed file or another scanner opens the title again.
+
+An index job that newer work replaced is settled the same way, though it says
+nothing about the file: `publication_superseded`, `pipeline_superseded`,
+`source_superseded` and `source_deleted` on a `fragment_index_build` mean what
+they mean on its request, so neither is counted. `source_changed` stays counted
+and retryable, because a worker also reports it when only the file's metadata
+moved, and then nothing queues the index again. Whatever its code, a failed
+index build or `subtitle_extract` stops counting once the catalogue holds
+another revision of its file. A failed `subtitle_extract` also stops counting
+when a later request for the same revision succeeds, or fails and is counted
+itself: a retry is a new request with a job of its own.
+
+`scratch_space_exhausted` on a `subtitle_extract` is no verdict: the server's
+cache disk budget or its disk had no room for the pass's working files. The
+pass reserves the most its tracks may keep (a WebVTT sidecar 8 MiB, a PGS or
+Matroska track 256 MiB, and 8 MiB for each packet list), not the largest file
+a runaway output could leave. It is charged and retried on any server.
+
 A verdict is a settled outcome. Its job is not a failure cause and is not in
 the group's failed count, so it is not in Needs attention or *Failed, by
 cause*; the single Retry answers `409`, **Retry all** and `analysis/reopen`
 skip it, and its row offers no Retry. It stays in the job list among the
 failed rows, marked `settled` and shown as Settled, and in the analysis
-history: `unsupported` under its own disposition, a shortfall as expected. The verdict is about one
+history: `unsupported` under its own disposition, a shortfall as expected.
+The verdict is about one
 revision of the file: a changed file is a new revision under a new key, and
 discovery gives it new work. No step of a copy
 coordinator ends `unsupported`, so that code on one is not a verdict and a

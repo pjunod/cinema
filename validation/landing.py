@@ -101,6 +101,26 @@ BATCH_RE = re.compile(
     r"(?: · with(?: #[1-9][0-9]{0,9})+)?(?: · interaction)?"
 )
 
+# A family pass (same document, "Job families"): the head's own lane run is green
+# but for its Apple job, which ci-fleet ran once on a combined tree. The name
+# must not start with GATE_CONTEXT: copies of this script from before it would
+# read any such status as the gate itself, unverified.
+FAMILY_CONTEXT = "main fast lane / Apple family (batch)"
+FAMILY_LABEL = "lane-apple"
+FAMILY_GATE_JOB = "Lane family gate"
+FAMILY_JOB = "Apple compile and native TV navigation"
+FAMILY_RE = re.compile(
+    r"ci-fleet apple batch (?P<batch>b-[A-Za-z0-9][A-Za-z0-9._-]{0,63}): run (?P<run>[1-9][0-9]{0,18}) "
+    r"of #(?P<pull>[1-9][0-9]{0,9}) at (?P<head>[0-9a-f]{40}) green · own run (?P<own>[1-9][0-9]{0,18})"
+)
+# Jobs every requested run runs, so skipped is not an answer for them. Any other
+# job is skipped only by its own `if`; cancelling a run writes `cancelled`.
+FAMILY_REQUIRED = ("paperwork", "fast-lane validation scope", "structural gate",
+                   "fast policy and contract preflight", "Rust unit tests", "Rust unit verdict")
+# The lane's own code. A head that changes it is judged by its own rules, so it
+# never lands on a family pass (ci-fleet's cifleet/lane_family.py leaves it out).
+LANE_CODE = (".forgejo", ".github", "validation", "scripts/land", "scripts/paperwork")
+
 
 class LandRefused(Exception):
     """Nothing was merged, and the reason is the pull request's to fix."""
@@ -529,41 +549,44 @@ def _state(status: dict) -> str:
     return str(status.get("status") or status.get("state") or "")
 
 
-def verify_batch(forge, status: dict, head: str, root: Path) -> str:
-    """Why a batch status on member `head` is a pass; raises BatchUnverified otherwise.
+def _batch_claim(status: dict, grammar: re.Pattern, need) -> re.Match:
+    """The run a batch status names, once it is ci-fleet's own and parses exactly."""
 
-    Each claim in the description is checked against the forge and git: the
-    run is a pull_request run of the fast lane on the batch head that
-    succeeded, with a successful promotion gate job; the batch pull request is
-    ci-fleet's `lane-batch/` branch into main at that head; `head` is an
-    ancestor of the batch head; ci-fleet's bot posted the status.
+    description = str(status.get("description") or "")
+    claim = grammar.fullmatch(description)
+    need(claim, f"its description {description[:120]!r} is not ci-fleet's batch grammar")
+    need(str((status.get("creator") or {}).get("login") or "") == LANE_BOT,
+         f"it was posted by {(status.get('creator') or {}).get('login') or 'an unknown account'}, "
+         f"not {LANE_BOT}")
+    return claim
+
+
+def _batch_run(forge, claim: re.Match, gate_job: str, label: str | None, need, root: Path) -> object:
+    """The id of the green `gate_job` of the batch run `claim` names, its batch head fetched into `root`.
+
+    The run is a successful pull_request run of the fast lane on the batch
+    head (asked for with `label`, when given), and the pull request is
+    ci-fleet's `lane-batch/` branch into main at that head.
     """
 
     from validation.main_preflight_adoption import terminal_status
     from validation.python_unit_receipts import NOT_ADOPTED
 
-    def need(condition, why: str) -> None:
-        if not condition:
-            raise BatchUnverified(why)
-
-    description = str(status.get("description") or "")
-    claim = BATCH_RE.fullmatch(description)
-    need(claim, f"its description {description[:120]!r} is not ci-fleet's batch grammar")
     batch, run_id, pull_number, batch_head = (claim["batch"], int(claim["run"]), int(claim["pull"]),
                                               claim["head"])
-    need(str((status.get("creator") or {}).get("login") or "") == LANE_BOT,
-         f"it was posted by {(status.get('creator') or {}).get('login') or 'an unknown account'}, "
-         f"not {LANE_BOT}")
     try:
         run = forge.run(run_id)
         event = _lane_event(run, run_id, "batch head", batch_head, need)
         need(event.get("number") == pull_number and (event.get("pull_request") or {}).get("number") == pull_number,
              f"run {run_id} is not a run of #{pull_number}")
+        if label is not None:
+            from validation.lane_request import FAMILY_LABELS, family
+            need(family(event) == FAMILY_LABELS[label], f"run {run_id} was not asked for with {label!r}")
         need(terminal_status(run) == "success", f"run {run_id} concluded {terminal_status(run)!r}")
-        gates = [job for job in forge.run_jobs(run_id) if job.get("name") == GATE_JOB]
-        need(len(gates) == 1, f"run {run_id} has {len(gates)} '{GATE_JOB}' jobs, not one")
+        gates = [job for job in forge.run_jobs(run_id) if job.get("name") == gate_job]
+        need(len(gates) == 1, f"run {run_id} has {len(gates)} '{gate_job}' jobs, not one")
         need(gates[0].get("run_id") == run_id and terminal_status(gates[0]) == "success",
-             f"run {run_id}'s '{GATE_JOB}' job is {terminal_status(gates[0])!r}")
+             f"run {run_id}'s '{gate_job}' job is {terminal_status(gates[0])!r}")
         pull = forge.pull(pull_number)
     except BatchUnverified:
         raise
@@ -584,30 +607,141 @@ def verify_batch(forge, status: dict, head: str, root: Path) -> str:
     except HistoryError as error:
         raise BatchUnverified(str(error)) from None
     need(fetched == batch_head, f"refs/pull/{pull_number}/head is {fetched}, not {batch_head}")
+    return gates[0].get("id")
+
+
+def verify_batch(forge, status: dict, head: str, root: Path) -> str:
+    """Why a batch status on member `head` is a pass; raises BatchUnverified otherwise.
+
+    Each claim in the description is checked against the forge and git: the
+    run is a pull_request run of the fast lane on the batch head that
+    succeeded, with a successful promotion gate job; the batch pull request is
+    ci-fleet's `lane-batch/` branch into main at that head; `head` is an
+    ancestor of the batch head; ci-fleet's bot posted the status.
+    """
+
+    def need(condition, why: str) -> None:
+        if not condition:
+            raise BatchUnverified(why)
+
+    claim = _batch_claim(status, BATCH_RE, need)
+    batch_head = claim["head"]
+    gate = _batch_run(forge, claim, GATE_JOB, None, need, root)
     ancestor = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", head, batch_head],
                               capture_output=True, check=False).returncode == 0
     need(ancestor, f"{head} is not an ancestor of batch head {batch_head}")
-    return (f"batch {batch}: run {run_id} of #{pull_number} at {batch_head}, "
-            f"its '{GATE_JOB}' job {gates[0].get('id')}")
+    return (f"batch {claim['batch']}: run {claim['run']} of #{claim['pull']} at {batch_head}, "
+            f"its '{GATE_JOB}' job {gate}")
+
+
+def _own_run_but_apple(forge, run_id: int, number: int, head: str, need) -> None:
+    """`run_id` is `number`'s requested lane run on `head`, green in every job but the Apple one."""
+
+    from validation.lane_request import requested
+    from validation.main_preflight_adoption import terminal_status
+
+    run = forge.run(run_id)
+    need(run.get("id") == run_id and run.get("workflow_id") == LANE_WORKFLOW and run.get("event") == "pull_request"
+         and run.get("commit_sha") == head, f"own run {run_id} is not a {LANE_WORKFLOW} pull_request run of {head}")
+    event = json.loads(run["event_payload"])
+    need(event.get("number") == number and (event.get("pull_request") or {}).get("number") == number
+         and requested(event), f"own run {run_id} is not the requested lane of #{number}")
+    jobs: dict[str, list[str]] = {}
+    for job in forge.run_jobs(run_id):
+        need(job.get("run_id") == run_id, f"own run {run_id} lists a job of run {job.get('run_id')}")
+        jobs.setdefault(str(job.get("name")), []).append(str(terminal_status(job)))
+    for name in FAMILY_REQUIRED:
+        need(jobs.get(name) == ["success"], f"own run {run_id}'s '{name}' is {jobs.get(name) or 'missing'}, not success")
+    # `running` means its verdict is coming; `failure` is a verdict on this head.
+    need(len(jobs.get(FAMILY_JOB, [])) == 1 and jobs[FAMILY_JOB][0] in ("waiting", "blocked", "cancelled"),
+         f"own run {run_id}'s '{FAMILY_JOB}' is {jobs.get(FAMILY_JOB) or 'missing'}")
+    for name, states in jobs.items():
+        if name not in (FAMILY_JOB, GATE_JOB):
+            # The family gate decides nothing in a member's own run: it never starts there.
+            fine = ("success", "skipped", *(("blocked", "cancelled") if name == FAMILY_GATE_JOB else ()))
+            need(all(state in fine for state in states), f"own run {run_id}'s '{name}' is {states}")
+
+
+def _combined_tree(root: Path, batch_head: str, head: str, need) -> str:
+    """The main commit a combined tree starts from, once it is proved to be that main plus whole heads.
+
+    Along first parents, each commit merges one head and has exactly the tree
+    Git makes of that merge; `head` itself is one of them. Neither the combined
+    tree nor the member changes the lane's own code, so main's judged both runs.
+    """
+
+    def git(*args: str) -> str:
+        # The caller's own merge settings must not decide what the merge should be.
+        done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False,
+                              env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        need(done.returncode == 0, f"git {args[0]} cannot check the combined tree (exit {done.returncode})")
+        return done.stdout.strip()
+
+    commit, members = batch_head, []
+    while len(members) <= 16:
+        parents = git("rev-list", "--parents", "-n", "1", commit).split()[1:]
+        on_main = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", commit,
+                                  f"refs/land/{TARGET}"], capture_output=True, check=False).returncode
+        if on_main == 0:
+            break
+        need(on_main == 1 and len(parents) == 2, f"{commit} in the combined tree is not a merge of one head")
+        made = git("merge-tree", "--write-tree", "--no-messages", *parents).split("\n")[0]
+        need(made == git("rev-parse", f"{commit}^{{tree}}"), f"{commit} is not the merge of its parents")
+        members.append(parents[1])
+        commit = parents[0]
+    need(len(members) <= 16, "the combined tree does not start from main")
+    need(head in members, f"{head} is not one of the combined heads")
+    forks = git("merge-base", "--all", commit, head).split()
+    need(len(forks) == 1, f"{head} has {len(forks)} merge bases with the combined tree's main")
+    for old, new, what in ((commit, batch_head, "the combined tree"), (forks[0], head, head)):
+        changed = git("diff", "--name-only", old, new, "--", *LANE_CODE)
+        need(not changed, f"{what} changes the lane's own code ({changed.splitlines()[:1]})")
+    return commit
+
+
+def verify_family(forge, status: dict, number: int, head: str, root: Path) -> str:
+    """Why a family status on `head` completes its own lane run; raises BatchUnverified otherwise."""
+
+    def need(condition, why: str) -> None:
+        if not condition:
+            raise BatchUnverified(why)
+
+    claim = _batch_claim(status, FAMILY_RE, need)
+    run_id, batch_head, own = int(claim["run"]), claim["head"], int(claim["own"])
+    gate = _batch_run(forge, claim, FAMILY_GATE_JOB, FAMILY_LABEL, need, root)
+    from validation.python_unit_receipts import NOT_ADOPTED
+    try:
+        _own_run_but_apple(forge, own, number, head, need)
+        forge.fetch(root, number)  # brings refs/land/main
+        base = _combined_tree(root, batch_head, head, need)
+    except BatchUnverified:
+        raise
+    except (ForgeError, HistoryError, *NOT_ADOPTED) as error:
+        raise BatchUnverified(f"its own run or the combined tree could not be read ({error})") from None
+    return (f"own run {own} is green but for its Apple job, and apple batch {claim['batch']}: run {run_id} of "
+            f"#{claim['pull']} at {batch_head} (main {base[:9]}), its '{FAMILY_GATE_JOB}' job {gate}")
 
 
 class BatchUnverified(Exception):
     """A batch status that is not traced to a green batch run; it is ignored."""
 
 
-def batch_pass(forge, statuses: list[dict], head: str, root: Path,
+def batch_pass(forge, statuses: list[dict], number: int, head: str, root: Path,
                say: Callable[[str], None]) -> str | None:
-    """The verified batch pass among `head`'s statuses, newest first; None when there is none."""
+    """The verified batch or family pass among `head`'s statuses, newest first; None when there is none."""
 
+    checks = {BATCH_CONTEXT: lambda status: verify_batch(forge, status, head, root),
+              FAMILY_CONTEXT: lambda status: verify_family(forge, status, number, head, root)}
     batches = sorted((status for status in statuses
-                      if str(status.get("context") or "") == BATCH_CONTEXT and _state(status) == "success"),
+                      if str(status.get("context") or "") in checks and _state(status) == "success"),
                      key=lambda status: (str(status.get("updated_at") or ""), status.get("id") or 0),
                      reverse=True)
     for status in batches:
+        context = str(status["context"])
         try:
-            return verify_batch(forge, status, head, root)
+            return f"{context}: {checks[context](status)}"
         except BatchUnverified as why:
-            say(f"Ignoring '{BATCH_CONTEXT}' status {status.get('id')} on {head}: {why}")
+            say(f"Ignoring '{context}' status {status.get('id')} on {head}: {why}")
     return None
 
 
@@ -626,9 +760,9 @@ def require_green(forge, number: int, head: str, untested: str | None,
     state, url = gate_state(forge, number, head, statuses)
     if state == "success":
         return False
-    batch = batch_pass(forge, statuses, head, root or REPO_ROOT, say)
+    batch = batch_pass(forge, statuses, number, head, root or REPO_ROOT, say)
     if batch is not None:
-        say(f"Verified {BATCH_CONTEXT}: {batch}")
+        say(f"Verified {batch}")
         return False
     found = {
         "missing": f"the lane has reported no '{GATE_CONTEXT}' status for it",

@@ -1,8 +1,0 @@
-# A quality picked during a frozen tunnelled start ended the playback (AM9 Pro).
-[[fixes]]
-id = "android.frozen-tunnelled-start-outlives-quality-pick"
-commits = ["675857a593ba7a0ccae83845334cebc78305170a"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/TunnelingRecovery.kt"
-source_anchor = "fun startOverdue("
-test = "clients/android/app/src/test/java/tv/plurx/app/player/TunnelingRecoveryTest.kt"
-test_anchor = "fun aTunnelledStartIsOverdueOnItsOwnClock()"

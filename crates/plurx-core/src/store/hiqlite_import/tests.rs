@@ -492,6 +492,8 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // published with; the record alone would never be read again.
     assert!(names.contains(&"dv_active_area"));
     assert!(names.contains(&"dv_recovery_guards"));
+    // A film that is away from its path must still be put back.
+    assert!(names.contains(&"dv_lost_conversions"));
     assert!(names.contains(&"analysis_requests"));
     assert!(names.contains(&"analysis_attempts"));
     assert!(names.contains(&"cluster_fragment_index_heads"));
@@ -644,8 +646,9 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // 135 with binge members, invitations and skips (SQLite v170).
     // 136 with the queued binge joins (SQLite v172), 137 with the binge
     // start intents (SQLite v173), 138 with device sign-ins (SQLite v176),
-    // 139 with their nearby-prompt opt-ins (SQLite v177).
-    assert_eq!(names.len(), 139, "review every imported durable table");
+    // 139 with their nearby-prompt opt-ins (SQLite v177),
+    // 140 with the lost Dolby Vision conversions (SQLite v182).
+    assert_eq!(names.len(), 140, "review every imported durable table");
     assert!(names.contains(&"watched_seq"));
     // The watch-signal object-set marker is installed by the target itself.
     assert!(!names.contains(&"watch_signal_schema"));

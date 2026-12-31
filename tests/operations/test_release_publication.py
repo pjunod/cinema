@@ -553,6 +553,14 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
             with self.subTest(wider=wider), self.assertRaisesRegex(ValueError, "daemon's sources"):
                 render(dv_vectors.replace("crates/plurx-core/tests/fixtures/dv-synthetic/", wider))
 
+        padding_clip = source.replace(
+            "COPY tools/helpers /inputs",
+            "COPY crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4 /inputs",
+        )
+        render(padding_clip)
+        with self.assertRaisesRegex(ValueError, "daemon's sources"):
+            render(padding_clip.replace("linux-dolby/p5_4k24_fresh.mp4", "linux-dolby"))
+
         published = render(source, "forge.lan:3000/noirr/plurx-media-runtime@sha256:" + "b" * 64)
         self.assertNotIn("helper", published.lower())
 

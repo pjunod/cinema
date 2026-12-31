@@ -16,6 +16,12 @@ function navEnhanceClickables(root=document){
     el.setAttribute("role", /location\.hash/.test(el.getAttribute("onclick")||"") ? "link" : "button");
   }
 }
+// A disclosure menu (details.nav-disclosure: a channel row's More, a title
+// page's Manage) closes when the viewer clicks anywhere outside it. Esc inside
+// one is handled with the other keys below.
+document.addEventListener("click",event=>{
+  for(const open of document.querySelectorAll("details.nav-disclosure[open]"))if(!(event.target instanceof Node&&open.contains(event.target)))open.removeAttribute("open");
+});
 let NAV_KEYS_WIRED=false;
 function navKeyboardWireOnce(){
   if(NAV_KEYS_WIRED) return;

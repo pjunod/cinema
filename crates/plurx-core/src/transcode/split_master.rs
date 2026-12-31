@@ -141,8 +141,9 @@ pub struct SplitPresentation {
     /// subtitle writer. Empty when the presentation has none.
     pub subtitles: String,
     /// Only a layout that proves every child starts each segment on a sync
-    /// sample may set this. No layout proves it today: copy video can cut on
-    /// its ceiling, and init verification cannot attest every fragment join.
+    /// sample may set this. Processed video does, because each window has its
+    /// own encoder. Copy video can cut on its ceiling, and init verification
+    /// cannot attest every fragment join.
     pub independent_segments: bool,
 }
 
@@ -586,6 +587,15 @@ video/{b}/index.m3u8\n",
             )
         );
         assert!(!master.contains("INDEPENDENT-SEGMENTS"));
+    }
+
+    #[test]
+    fn a_proved_layout_claims_independent_segments_before_any_rendition() {
+        let mut p = presentation();
+        p.independent_segments = true;
+        let master = p.master_text().expect("master");
+        assert!(master
+            .starts_with("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MEDIA:"));
     }
 
     #[test]

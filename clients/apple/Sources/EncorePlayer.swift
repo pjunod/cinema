@@ -245,6 +245,8 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
     /// A line at the far end of the header: what comes next on a channel.
     var aside: Text? = nil
     var subtitles: AnyView? = nil
+    /// The About bar and the words it pulls up, under everything else.
+    var about: AnyView? = nil
     @ViewBuilder let close: Close
     @ViewBuilder let transport: Transport
     @ViewBuilder let marker: Marker
@@ -265,6 +267,7 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
                 }
                 .font(.caption.weight(.semibold).monospacedDigit())
                 footer
+                if let about { about }
             }
             .padding(.vertical, 6)
             .background {
