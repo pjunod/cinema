@@ -10,8 +10,8 @@ registry.
 ## What the job does now
 
 1. **Verifies its container limits** before any tool runs: no swap, 4 CPUs on
-   `0-3`, 4096 PIDs, and 16 GiB memory for the fast gate and the image probe,
-   20 GiB for the effort and full CI lanes ([Memory](#memory)).
+   `0-3`, 4096 PIDs, and 16 GiB memory for the fast gate, the full CI gate and the
+   image probe, 20 GiB for the effort lane ([Memory](#memory)).
 2. **Runs in a pinned image**, `noirr/plurx-rust-gate@sha256:…` from the fleet
    registry. The image already holds the Ubuntu 24.04 build packages,
    FFmpeg 6, Node 22.23.4 and Rust 1.97.1 with rustfmt and clippy, so the job
@@ -125,6 +125,11 @@ missed; "container" is the job's `memory.peak`, page cache included.
   compiler plus the system, so two together stay under 2 × 7.4 = 14.8 GiB.
   This rests on the p95 of one-job gates and assumes a compiler does not grow
   when it runs beside another, so it is an estimate and not a limit.
+- **The full CI gate pins one job**, so it takes the same 16 GiB container: 11 finished
+  gates to 2026-12-30, in 20 GiB containers, used at most 7.6 GiB of guest memory.
+- **The production worker controller proof** (`worker_control_proof`, Kani on one
+  small crate) takes 8 GiB: in 17 runs to 2026-12-30 its container peaked at 4.3 GiB with page cache
+  and its guest used at most 2.0 GiB.
 - **Three jobs have neither** a bound under 16 GiB nor a measurement.
 
 `Report the build's memory use` prints the container peak and any OOM kill of

@@ -250,12 +250,17 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # their VM fits more workers (docs/ci/RUST-GATE-IMAGE.md). Only the memory bound differs.
     GATE_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
                            (".forgejo/workflows/rust-gate-image.yml", "probe"),
-                           (".forgejo/workflows/main-fast-lane.yml", "worker_control_proof"),
+                           (".forgejo/workflows/ci.yml", "rust_compile"),
                            (".forgejo/workflows/ci.yml", "check"),
                            (".forgejo/workflows/ci.yml", "cluster_daemon"),
                            (".forgejo/workflows/ci.yml", "web_layout")})
     GATE_CAPS = {**CAPS, "--memory": "16g", "--memory-swap": "16g"}
     GATE_EFFECTIVE = {**EFFECTIVE, "memory.max": "17179869184"}
+    # The production worker controller proof (Kani on one small crate) peaked at 4.3 GiB in 17
+    # runs, page cache included (docs/ci/RUST-GATE-IMAGE.md).
+    PROOF_JOB = (".forgejo/workflows/main-fast-lane.yml", "worker_control_proof")
+    PROOF_CAPS = {**CAPS, "--memory": "8g", "--memory-swap": "8g"}
+    PROOF_EFFECTIVE = {**EFFECTIVE, "memory.max": "8589934592"}
     # The manual lint run takes one Clippy driver at a time: the largest needs about 7 GiB, so
     # 10 GiB holds it. CI Fleet's catalog gives its VM 2 GiB more (docs/ci/GENERAL-LANE-IMAGE.md).
     LINT_JOB = (".forgejo/workflows/lint.yml", "lint")
@@ -370,11 +375,13 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
 
     def caps_of(self, path, name):
         return (self.GATE_CAPS if (path, name) in self.GATE_JOBS
+                else self.PROOF_CAPS if (path, name) == self.PROOF_JOB
                 else self.LINT_CAPS if (path, name) == self.LINT_JOB
                 else self.POOL_ARCHIVE_CAPS if (path, name) == self.ARCHIVE_JOB else self.CAPS)
 
     def effective_of(self, path, name):
         return (self.GATE_EFFECTIVE if (path, name) in self.GATE_JOBS
+                else self.PROOF_EFFECTIVE if (path, name) == self.PROOF_JOB
                 else self.LINT_EFFECTIVE if (path, name) == self.LINT_JOB
                 else self.POOL_ARCHIVE_EFFECTIVE if (path, name) == self.ARCHIVE_JOB else self.EFFECTIVE)
 
@@ -516,6 +523,15 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(started)
                     script = script.replace("memory.max=17179869184 ", "memory.max=21474836480 ")
+                if (path, name) == self.PROOF_JOB:
+                    # The same check with the proof's own memory bound, and no other difference.
+                    self.assertEqual(script.count("memory.max=8589934592 "), 1)
+                    result, started = self.run_verifier(script, values=self.PROOF_EFFECTIVE)
+                    self.assertEqual((result.returncode, started), (0, True), result.stderr)
+                    result, started = self.run_verifier(script)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(started)
+                    script = script.replace("memory.max=8589934592 ", "memory.max=21474836480 ")
                 if (path, name) == self.LINT_JOB:
                     # The same check with lint's own memory and CPU bounds, and no other difference.
                     result, started = self.run_verifier(script, values=self.LINT_EFFECTIVE)
@@ -553,6 +569,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         self.assertEqual([a.split()[0] for a, _ in differing], ["runs-on:", "options:", "for", "want=none"])
         # Each route's checked values are its container's options, not a second set of numbers.
         for caps, effective in ((self.CAPS, self.EFFECTIVE), (self.GATE_CAPS, self.GATE_EFFECTIVE),
+                                (self.PROOF_CAPS, self.PROOF_EFFECTIVE),
                                 (self.LINT_CAPS, self.LINT_EFFECTIVE),
                                 (self.ARCHIVE_CAPS, self.ARCHIVE_EFFECTIVE)):
             self.assertEqual(effective, {
