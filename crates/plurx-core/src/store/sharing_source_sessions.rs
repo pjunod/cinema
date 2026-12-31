@@ -582,6 +582,11 @@ async fn authorized<T: Backend>(
 /// This deliberately narrow predicate requires proved global file quiescence.
 /// Offline nodes and expired leases never establish physical stop. Locate and
 /// the first-claim CAS use the identical predicate.
+///
+/// File work blocks only once started: claiming a job or beginning an analysis
+/// phase is what takes Source custody. Work still waiting to be claimed (a
+/// queued job, or a request queued or submitted to one) holds no reader and can
+/// wait for days, so it must not keep a file on a node that has left.
 fn designation_retirable(d: &str) -> String {
     let same = format!("peer.source_server_id={d}.server_id AND peer.catalogue_epoch={d}.catalogue_epoch AND peer.file_id={d}.file_id AND peer.file_revision={d}.file_revision");
     format!("{d}.designation_epoch<9223372036854775807 AND EXISTS(SELECT 1 FROM sharing_source_session_bindings old JOIN media_session_requests request ON request.owner_key=old.owner_key AND request.request_id=old.request_id AND request.incarnation_id=old.incarnation_id AND request.request_fingerprint=old.request_fingerprint AND request.playback_id=old.playback_id WHERE old.owner_key={d}.anchor_owner_key AND old.request_id={d}.anchor_request_id AND old.incarnation_id={d}.anchor_incarnation_id AND old.source_server_id={d}.server_id AND old.catalogue_epoch={d}.catalogue_epoch AND old.file_id={d}.file_id AND old.file_revision={d}.file_revision AND old.reservation_state='released' AND old.start_resolved_at_ms IS NOT NULL AND old.released_at_ms IS NOT NULL AND length(old.release_fingerprint)=64 AND request.state IN('failed','resolved'))
@@ -593,9 +598,9 @@ fn designation_retirable(d: &str) -> String {
  AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer JOIN media_session_preparations preparation ON preparation.staged_incarnation_id=peer.incarnation_id WHERE {same})
  AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer JOIN media_playback_pointers pointer ON pointer.current_incarnation_id=peer.incarnation_id WHERE {same})
  AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer JOIN library_channel_session_recipes recipe ON recipe.incarnation_id=peer.incarnation_id WHERE {same})
- AND NOT EXISTS(SELECT 1 FROM analysis_requests analysis WHERE analysis.file_id=CAST({d}.file_id AS INTEGER) AND analysis.state IN('queued','running','submitted'))
+ AND NOT EXISTS(SELECT 1 FROM analysis_requests analysis WHERE analysis.file_id=CAST({d}.file_id AS INTEGER) AND analysis.state='running')
  AND NOT EXISTS(SELECT 1 FROM analysis_coordination_roles role WHERE role.file_id=CAST({d}.file_id AS INTEGER) AND role.active_custody_id IS NOT NULL)
- AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=+CAST({d}.file_id AS INTEGER) AND job.state IN('queued','running','cancelling'))
+ AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=+CAST({d}.file_id AS INTEGER) AND job.state IN('running','cancelling'))
  AND NOT EXISTS(SELECT 1 FROM source_leases custody JOIN analysis_requests analysis ON custody.owner_kind='analysis' AND custody.work_id=analysis.request_id WHERE analysis.file_id=CAST({d}.file_id AS INTEGER))
  AND NOT EXISTS(SELECT 1 FROM source_leases custody JOIN background_jobs job ON custody.owner_kind='job' AND custody.work_id=job.id WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=CAST({d}.file_id AS INTEGER))")
 }
