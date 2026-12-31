@@ -1147,8 +1147,8 @@ fn art_scope_busy() -> ApiError {
 /// [`receiver_content_current`] (nothing cached, a fresh Source scope request
 /// per response). It differs only in how it fails: no capacity permit within
 /// the admission wait, or a Source that itself answers 429, is a typed 429 the
-/// loader retries; a refused, timed-out or unreachable proof stays 503
-/// `sharing_body_authority_unavailable`, since a retry hint would mislead.
+/// loader retries; a refused, timed-out or unreachable proof stays a plain 503
+/// `sharing_body_authority_unavailable`, since the loader does not retry one.
 async fn receiver_art_content_current(
     state: &AppState,
     authority: &ReceiverContentAuthority,
@@ -1234,11 +1234,17 @@ async fn receiver_content_current(
     .await
     .unwrap_or(Err(Outage("deadline")));
     if let Err(failure) = proof {
-        let step = match failure {
-            Refused => "refused",
-            Outage(step) => step,
-        };
-        tracing::warn!(target: "plurx::sharing", step, elapsed_ms = started.elapsed().as_millis() as u64, sources = authority.sources.len(), "receiver content proof failed");
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let sources = authority.sources.len();
+        match failure {
+            // The expected answer once access ends, and once per poster.
+            Refused => {
+                tracing::debug!(target: "plurx::sharing", elapsed_ms, sources, "receiver content proof refused")
+            }
+            Outage(step) => {
+                tracing::warn!(target: "plurx::sharing", step, elapsed_ms, sources, "receiver content proof not made")
+            }
+        }
     }
     proof
 }
@@ -1440,7 +1446,8 @@ pub(super) async fn attach_receiver_file_authority(
         scopes: vec![source.scope.clone()],
         sources: vec![source],
     };
-    receiver_content_current(state, &authority)
+    // The live Source proof is `receiver_content_guard`'s, on this router too.
+    receiver_local_current(state, &authority)
         .await
         .map_err(ContentProofFailure::refusal)?;
     response.extensions_mut().insert(authority);
@@ -1581,16 +1588,13 @@ fn peer_failure(error: crate::sharing_client::PeerError) -> ApiError {
     ) {
         fail(StatusCode::TOO_MANY_REQUESTS, "sharing_metadata_capacity")
     } else {
-        let outage = matches!(error, crate::sharing_client::PeerError::Unavailable);
+        // No retry hint: this also covers a Source that is switched off and a
+        // share that was turned off here, which asking again does not cure.
         super::shared_receiver_playback::log_source_peer_failure("catalogue", "read", error);
-        if outage {
-            retry_unavailable("sharing_source_unavailable")
-        } else {
-            fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sharing_source_unavailable",
-            )
-        }
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sharing_source_unavailable",
+        )
     }
 }
 /// A Source cursor refusal must stay a typed reopen result at B. Mapping it to
