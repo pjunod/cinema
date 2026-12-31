@@ -1,0 +1,8 @@
+# A prepared switch in Safari stopped picture and sound for a third of a second, while the unmuted player's sound output started.
+[[fixes]]
+id = "web.safari-swap-sound-start"
+commits = ["cf2b00627fa4a990791e7766c3f413f47273b81c", "54f9fb42fa028dafefcf55f2d6dcabe6780be6a2"]
+source = "crates/plurxd/src/web/player/prepared-replacement.js"
+source_anchor = "async function startPreparedSound(state,v,spare){"
+test = "tests/playback/native-forward-alignment.test.js"
+test_anchor = "a native successor starts its sound inaudibly before the swap and on the incumbent's frame"
