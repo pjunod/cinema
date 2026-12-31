@@ -1255,14 +1255,15 @@ struct PlayerView: View {
             // they route through the same table: a skip while a scrub is
             // pending is `ignore`, and play/pause commits it first.
             #if os(iOS)
-            controller.remoteInput = { input in
+            controller.remoteInput = { input, skipSeconds in
                 applyPlayerInputOutcome(
                     PlayerInputRouting.route(
                         surface: .touch,
                         state: inputState(aboutIsMenu: false),
                         input: input
                     ),
-                    input: input
+                    input: input,
+                    skipSeconds: skipSeconds
                 )
             }
             #endif
@@ -2113,6 +2114,17 @@ struct PlayerView: View {
         _ outcome: PlayerInputOutcome,
         input: PlayerContractInput
     ) -> Bool {
+        applyPlayerInputOutcome(outcome, input: input, skipSeconds: nil)
+    }
+
+    /// `skipSeconds` is the distance a system skip command asked for; the
+    /// player's own controls leave it nil and move the button's distance.
+    @discardableResult
+    private func applyPlayerInputOutcome(
+        _ outcome: PlayerInputOutcome,
+        input: PlayerContractInput,
+        skipSeconds: Double?
+    ) -> Bool {
         #if os(tvOS)
         if input != .left && input != .right {
             timelineHold.cancel()
@@ -2160,8 +2172,9 @@ struct PlayerView: View {
             revealControls()
             return true
         case .skip:
-            if input == .skipBack { controller.skip(seconds: -10) }
-            if input == .skipForward { controller.skip(seconds: 10) }
+            let seconds = skipSeconds ?? RemoteSkipInterval.buttonSeconds
+            if input == .skipBack { controller.skip(seconds: -seconds) }
+            if input == .skipForward { controller.skip(seconds: seconds) }
             revealControls()
             return true
         case .preview:

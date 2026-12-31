@@ -10673,14 +10673,20 @@ final class PlayerController: ObservableObject {
     /// control centre are inputs like any other: without this they were a
     /// second answer to "what does skip do", and they answered it during a
     /// pending scrub, where the touch table says `ignore`.
+    /// The second argument is the distance a skip command asked for, in
+    /// seconds: the table decides whether a skip happens, the command how far.
     #if os(iOS)
-    var remoteInput: (@MainActor (PlayerContractInput) -> Bool)?
+    var remoteInput: (@MainActor (PlayerContractInput, Double?) -> Bool)?
     #endif
 
-    private func routeRemote(_ input: PlayerContractInput, otherwise fallback: () -> Void) {
+    private func routeRemote(
+        _ input: PlayerContractInput,
+        skipSeconds: Double? = nil,
+        otherwise fallback: () -> Void
+    ) {
         #if os(iOS)
         if let remoteInput {
-            _ = remoteInput(input)
+            _ = remoteInput(input, skipSeconds)
         } else {
             fallback()
         }
@@ -10702,8 +10708,8 @@ final class PlayerController: ObservableObject {
         commands.skipBackwardCommand.isEnabled = true
         commands.skipForwardCommand.isEnabled = true
         commands.changePlaybackPositionCommand.isEnabled = true
-        commands.skipBackwardCommand.preferredIntervals = [10]
-        commands.skipForwardCommand.preferredIntervals = [10]
+        commands.skipBackwardCommand.preferredIntervals = [NSNumber(value: RemoteSkipInterval.buttonSeconds)]
+        commands.skipForwardCommand.preferredIntervals = [NSNumber(value: RemoteSkipInterval.buttonSeconds)]
 
         remoteTargets.append((commands.playCommand, commands.playCommand.addTarget { [weak self] _ in
             guard let self, RemoteCommandOwner.shared.isCurrent(self.remoteOwnerToken) else {
@@ -10734,22 +10740,26 @@ final class PlayerController: ObservableObject {
             return .success
         }))
         remoteTargets.append((commands.skipBackwardCommand,
-                              commands.skipBackwardCommand.addTarget { [weak self] _ in
+                              commands.skipBackwardCommand.addTarget { [weak self] event in
             guard let self, RemoteCommandOwner.shared.isCurrent(self.remoteOwnerToken) else {
                 return .commandFailed
             }
+            // "Rewind 30 seconds" arrives as this command with its own
+            // interval; the preferred interval is only what a button sends.
+            let seconds = RemoteSkipInterval.seconds(requested: (event as? MPSkipIntervalCommandEvent)?.interval)
             Task { @MainActor in
-                self.routeRemote(.skipBack) { self.skip(seconds: -10) }
+                self.routeRemote(.skipBack, skipSeconds: seconds) { self.skip(seconds: -seconds) }
             }
             return .success
         }))
         remoteTargets.append((commands.skipForwardCommand,
-                              commands.skipForwardCommand.addTarget { [weak self] _ in
+                              commands.skipForwardCommand.addTarget { [weak self] event in
             guard let self, RemoteCommandOwner.shared.isCurrent(self.remoteOwnerToken) else {
                 return .commandFailed
             }
+            let seconds = RemoteSkipInterval.seconds(requested: (event as? MPSkipIntervalCommandEvent)?.interval)
             Task { @MainActor in
-                self.routeRemote(.skipForward) { self.skip(seconds: 10) }
+                self.routeRemote(.skipForward, skipSeconds: seconds) { self.skip(seconds: seconds) }
             }
             return .success
         }))
