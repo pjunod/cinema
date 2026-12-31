@@ -612,6 +612,8 @@ struct MarqueeTVShelf: View {
     let focus: FocusState<MarqueeCardFocus?>.Binding
     /// The card focus re-enters this row on, so a row restores its last card.
     let remembered: Int?
+    /// A library's row ends in a card that opens the library.
+    var seeAll: HomeShelf? = nil
 
     var body: some View {
         if !items.isEmpty {
@@ -639,6 +641,17 @@ struct MarqueeTVShelf: View {
                                     remoteNavigation.navigate(to: item.route)
                                 }
                             }
+                            if let seeAll {
+                                NavigationLink(value: seeAll.route) { MarqueeTVSeeAllCard(total: seeAll.total) }
+                                    .buttonStyle(MarqueeTVCardButtonStyle())
+                                    .focusEffectDisabled()
+                                    .focused(focus, equals: MarqueeCardFocus(shelf: shelf, item: MarqueeTVSeeAllCard.focusID))
+                                    .id(MarqueeTVSeeAllCard.focusID)
+                                    .accessibilityIdentifier("library-open-" + seeAll.seeAllKey)
+                                    .remoteControl(seeAll.seeAllKey, label: seeAll.title) {
+                                        remoteNavigation.navigate(to: seeAll.route)
+                                    }
+                            }
                         }
                         // Room for the focus ring, scale and shadow.
                         .padding(.vertical, 24)
@@ -658,6 +671,63 @@ struct MarqueeTVShelf: View {
             // focus enters from another row.
             .defaultFocus(focus, MarqueeCardFocus(shelf: shelf, item: remembered ?? items[0].id), priority: .userInitiated)
         }
+    }
+}
+
+/// The last card of a row that has more behind it.
+struct MarqueeTVSeeAllCard: View {
+    /// Its place in a row's focus, which no title's id takes.
+    static let focusID = -1
+    let total: Int?
+
+    var body: some View {
+        let width = MarqueeTVMetrics.posterWidth
+        VStack(alignment: .leading, spacing: 16) {
+            MarqueeTVArtwork(width: width, height: width * 1.5, radius: 8) {
+                Image(systemName: "chevron.right").font(.system(size: 48, weight: .semibold)).foregroundStyle(Palette.muted)
+                    .frame(width: width, height: width * 1.5)
+            }
+            MarqueeTVCardCopy(title: "See all", detail: total.map { "\($0) titles" } ?? "", width: width,
+                              titleSize: MarqueeTVMetrics.secondary)
+        }
+        .frame(width: width, alignment: .leading)
+    }
+}
+
+/// The Shortcuts row on Marquee and Encore television.
+struct MarqueeTVShortcutsShelf: View {
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    static let shelf = "shelf:shortcuts"
+    let tiles: [HomeTile]
+    let focus: FocusState<MarqueeCardFocus?>.Binding
+    let remembered: Int?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            Text("Shortcuts")
+                .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
+                .foregroundStyle(Palette.onBg)
+                .accessibilityAddTraits(.isHeader)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: MarqueeTVMetrics.cardSpacing) {
+                    ForEach(Array(tiles.enumerated()), id: \.element.id) { index, tile in
+                        let open = { openHomeTile(tile, navigation: navigation, encore: false, compact: false) }
+                        Button(action: open) { HomeTileLabel(tile: tile) }
+                            .buttonStyle(MarqueeTVPillButtonStyle(height: 112, cornerRadius: 14, restingFill: true))
+                            .focused(focus, equals: MarqueeCardFocus(shelf: Self.shelf, item: index))
+                            .id(index)
+                            .accessibilityIdentifier("home-shortcut-" + tile.key)
+                            .remoteControl("shortcut:" + tile.key, label: tile.title, activate: open)
+                    }
+                }
+                .padding(.vertical, 24)
+            }
+            .scrollClipDisabled()
+            .padding(.vertical, -24)
+        }
+        .focusSection()
+        .defaultFocus(focus, MarqueeCardFocus(shelf: Self.shelf, item: min(remembered ?? 0, max(0, tiles.count - 1))),
+                      priority: .userInitiated)
     }
 }
 

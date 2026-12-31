@@ -39,65 +39,6 @@ data class TagIdsBody(val tag_ids: List<Long>)
 @Serializable
 data class TagCreateBody(val name: String, val scope: String)
 
-@Serializable
-data class HomeLayoutEntry(
-    val key: String,
-    val kind: String = "builtin",
-    val row_id: Long? = null,
-)
-
-@Serializable
-data class HomeRow(
-    val title: String = "",
-    val total: Int = 0,
-    val items: List<Item> = emptyList(),
-)
-
-/** `GET home/rows`. */
-@Serializable
-data class HomeRows(
-    val layout: List<HomeLayoutEntry> = emptyList(),
-    val rows: Map<String, HomeRow> = emptyMap(),
-)
-
-/** One Home section, in drawing order. */
-sealed interface HomeSection {
-    data class BuiltIn(val key: String) : HomeSection
-    data class CustomRow(val id: Long, val row: HomeRow) : HomeSection
-}
-
-/**
- * The built-ins the app draws, in the server's `BUILTIN_HOME` order.
- * `binging` (the binge plans rail) draws nothing without a plan or invitation.
- */
-val DEFAULT_HOME_BUILTINS = listOf(
-    "continue_watching", "next_up", "binging", "watchlist", "favorites", "recently_added", "libraries",
-)
-
-/**
- * The Home sections to draw. No `home/rows` answer (404, error, not yet
- * arrived) gives exactly today's order. Otherwise the reader's `layout`
- * decides: built-ins the app does not draw (`coming_soon`, unknown keys) are
- * ignored, built-ins missing from the layout are hidden, and a row entry with
- * no matching `rows` object is dropped.
- */
-fun homeSections(homeRows: HomeRows?): List<HomeSection> {
-    if (homeRows == null) return DEFAULT_HOME_BUILTINS.map { HomeSection.BuiltIn(it) }
-    val seen = HashSet<String>()
-    return homeRows.layout.mapNotNull { entry ->
-        if (!seen.add(entry.key)) return@mapNotNull null
-        when {
-            entry.key.startsWith("row:") || entry.kind == "row" -> {
-                val id = entry.row_id ?: entry.key.removePrefix("row:").toLongOrNull()
-                    ?: return@mapNotNull null
-                homeRows.rows[id.toString()]?.let { HomeSection.CustomRow(id, it) }
-            }
-            entry.key in DEFAULT_HOME_BUILTINS -> HomeSection.BuiltIn(entry.key)
-            else -> null
-        }
-    }
-}
-
 /** Colour name to ARGB, per the contract. Unknown names read as slate. */
 fun tagColorArgb(name: String): Long = when (name) {
     "violet" -> 0xFFA78BFA

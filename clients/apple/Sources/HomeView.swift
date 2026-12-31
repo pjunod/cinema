@@ -372,6 +372,7 @@ private struct AppDestinations: ViewModifier {
                 case .sharedLibrary(let library, let parent, let title): SharedLibraryItemsView(library: library, parent: parent, title: title).remoteScope(RemoteNavigationCoordinator.routeScope(route))
                 case .sharedItem(let reference, let library): SharedLibraryDetailView(reference: reference, library: library).remoteScope(RemoteNavigationCoordinator.routeScope(route))
                 case .page(let tab): EncorePushedPage(tab: tab)
+                case .customRow(let id, let title): CustomRowGrid(rowId: id, title: title).remoteScope(RemoteNavigationCoordinator.routeScope(route))
                 }
             }
             .id(RemoteNavigationCoordinator.routeScope(route))
@@ -438,6 +439,7 @@ private struct HomeDashboard: View {
     /// The "Binging" rail and the join card its invitation cards open.
     @StateObject private var bingeHome = BingeHomeModel()
     @StateObject private var bingeDialogs = BingeDialogController()
+    @State private var customizing = false
 
     private var theaterFeature: TvTheaterFeature? {
         #if os(tvOS)
@@ -584,6 +586,7 @@ private struct HomeDashboard: View {
             await bingeHome.poll(api: { model.requireAPI() }, viewer: BingeViewer(id: model.userId))
         }
         // The rail opens no second join card until this re-read lands.
+        .customizeHomePresentation(isPresented: $customizing, model: model)
         .bingeDialogHost(bingeDialogs) { [bingeHome, model] _, outcome in
             switch outcome {
             case .done(let message): if let message { bingeHome.say(message, isError: false) }
@@ -626,7 +629,7 @@ private struct HomeDashboard: View {
         let rows = encoreRows
         if theaterFeature != nil || !rows.isEmpty {
             preparingFeature(EncoreTVHome(feature: theaterFeature, rows: rows, presentation: featurePresentation,
-                                          openBinge: openBingeCard) {
+                                          openBinge: openBingeCard, customize: { customizing = true }) {
                 if let error = model.homeError {
                     HomeRecoveryRow(error: error, scope: "home", returnFocus: theaterFeature == nil ? nil : "home-feature:play")
                 }
@@ -637,7 +640,8 @@ private struct HomeDashboard: View {
             EncoreTVMessage(symbol: model.homeError == nil ? "house" : "wifi.exclamationmark",
                             title: model.homeError == nil ? "Nothing here yet" : "Couldn't load Home",
                             detail: model.homeError ?? "Titles you start, new additions and upcoming releases will appear here.",
-                            button: model.homeError == nil ? "Refresh" : "Retry", key: "home:retry") {
+                            button: model.homeError == nil ? "Refresh" : "Retry", key: "home:retry",
+                            customize: CustomizeHomeButton { customizing = true }) {
                 Task { await model.loadHome() }
             }
         }
@@ -645,7 +649,7 @@ private struct HomeDashboard: View {
 
     /// Home's rows in the server's order, without the ones that hold nothing.
     private var encoreRows: [EncoreTVHomeRow] {
-        HomeSectionOrder.sections(rows: model.homeRows).compactMap { section -> EncoreTVHomeRow? in
+        model.homeSections.compactMap { section -> EncoreTVHomeRow? in
             switch section {
             case .continueWatching: return .init(id: "shelf:0", title: "Continue Watching", content: .landscape(continueWatchingItems))
             case .nextUp: return .init(id: "shelf:1", title: "Next Up", content: .landscape(model.hubs.nextUp ?? []))
@@ -657,6 +661,12 @@ private struct HomeDashboard: View {
                 return .init(id: "binge-rail", title: BingeCopy.text("rail.title"), content: .binging(bingeHome.cards, notice: bingeHome.notice))
             case .row(let id):
                 return model.homeRows?.rows[String(id)].map { .init(id: "row:\(id)", title: $0.title, content: .custom(rowId: id, $0)) }
+            case .library, .shared:
+                return model.homeShelf(section).map {
+                    .init(id: $0.id, title: $0.title, content: .library($0))
+                }
+            case .shortcuts:
+                return .init(id: "shelf:shortcuts", title: "Shortcuts", content: .shortcuts(model.homeTiles))
             }
         }
         .filter { !$0.focusIDs.isEmpty }
@@ -702,6 +712,14 @@ private struct HomeDashboard: View {
                 }
             }
             .padding(.bottom, 36)
+            #if os(iOS)
+            // An iPad under Encore has no header of its own for the button.
+            .overlay(alignment: .topTrailing) {
+                if model.layout == .encore && shelfStyle.wide {
+                    CustomizeHomeButton { customizing = true }.pageMargin().padding(.top, 8)
+                }
+            }
+            #endif
         }
         #if os(tvOS)
         // Marquee rows run past the safe area to the screen edge.
@@ -715,21 +733,38 @@ private struct HomeDashboard: View {
     private var remoteKeys: [String] {
         // Shelf ids are stable names, not positions: the list rows sit after
         // Next Up on screen but keep their own ids so Coming Soon stays shelf 3.
-        let visible = Set(HomeSectionOrder.sections(rows: model.homeRows))
-        let all: [(Int, HomeSection, [Item])] = [
-            (0, .continueWatching, model.layout == .encore ? continueWatchingItems
-                : HomeLayoutPolicy.continueWatchingShelfItems(model.hubs.continueWatching ?? [], layout: model.layout)),
-            (1, .nextUp, model.hubs.nextUp ?? []), (4, .watchlist, model.watchlist), (5, .favorites, model.favorites),
-            (2, .recentlyAdded, recentlyAddedItems)]
-        let shelves: [(Int, [Item])] = all.filter { visible.contains($0.1) }.map { ($0.0, $0.2) }
         var featureKeys = theaterFeature == nil ? [] : ["home-feature:play", "home-feature:details"]
         if encoreTelevision, (theaterFeature?.item.resumeMs ?? 0) > 0 { featureKeys.append("home-feature:restart") }
-        let keys = { (rows: [(Int, [Item])]) in rows.flatMap { index, items in items.map { "shelf:\(index):item:\($0.id)" } } }
-        // The Binging rail sits after Continue Watching and Next Up.
-        let binging = visible.contains(.binging) ? bingeHome.cards.map(BingeRail.key) : []
-        return featureKeys + (model.homeError == nil ? [] : ["home:retry"]) + keys(shelves.filter { $0.0 <= 1 })
-            + binging + keys(shelves.filter { $0.0 > 1 })
-            + (visible.contains(.comingSoon) ? model.comingSoon.filter { $0.itemId != nil }.map { "shelf:3:comingsoon:" + $0.id } : [])
+        let keys = { (shelf: String, items: [Item]) in items.map { "\(shelf):item:\($0.id)" } }
+        let rows: [String] = model.homeSections.flatMap { section -> [String] in
+            switch section {
+            case .continueWatching:
+                return keys("shelf:0", model.layout == .encore ? continueWatchingItems
+                    : HomeLayoutPolicy.continueWatchingShelfItems(model.hubs.continueWatching ?? [], layout: model.layout))
+            case .nextUp: return keys("shelf:1", model.hubs.nextUp ?? [])
+            case .watchlist: return keys("shelf:4", model.watchlist)
+            case .favorites: return keys("shelf:5", model.favorites)
+            case .recentlyAdded: return keys("shelf:2", recentlyAddedItems)
+            case .binging: return bingeHome.cards.map(BingeRail.key)
+            case .comingSoon: return model.comingSoon.filter { $0.itemId != nil }.map { "shelf:3:comingsoon:" + $0.id }
+            case .library, .shared:
+                guard let shelf = model.homeShelf(section) else { return [] }
+                // See all is the last card on Marquee television, and in the
+                // row's heading elsewhere.
+                return seeAllIsACard ? keys(shelf.id, shelf.items) + [shelf.seeAllKey]
+                    : [shelf.seeAllKey] + keys(shelf.id, shelf.items)
+            case .shortcuts: return model.homeTiles.map { "shortcut:" + $0.key }
+            case .row: return []
+            }
+        }
+        return featureKeys + (model.homeError == nil ? [] : ["home:retry"]) + rows
+    }
+    private var seeAllIsACard: Bool {
+        #if os(tvOS)
+        model.layout.isMarqueeFamily
+        #else
+        false
+        #endif
     }
     private var encoreTelevision: Bool {
         #if os(tvOS)
@@ -750,7 +785,7 @@ private struct HomeDashboard: View {
 
     @ViewBuilder private var homeHeader: some View {
         #if os(iOS)
-        if model.layout == .encore { EncorePhoneHomeHeader() } else { wordmarkHeader }
+        if model.layout == .encore { EncorePhoneHomeHeader { customizing = true } } else { wordmarkHeader }
         #else
         wordmarkHeader
         #endif
@@ -768,6 +803,8 @@ private struct HomeDashboard: View {
                     .foregroundColor(Palette.muted)
             }
             #if os(iOS)
+            CustomizeHomeButton { customizing = true }
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 10 }
             PhoneGearMenu().alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 10 }
             #endif
         }
@@ -801,24 +838,25 @@ private struct HomeDashboard: View {
 
         #if os(tvOS)
         if model.layout.isMarqueeFamily {
-            MarqueeTVHomeRows(sections: HomeSectionOrder.sections(rows: model.homeRows),
+            MarqueeTVHomeRows(sections: model.homeSections,
                               continueWatching: continueWatchingItems) { section in
                 homeSection(section)
             }
         } else {
-            ForEach(HomeSectionOrder.sections(rows: model.homeRows), id: \.self) { section in
+            ForEach(model.homeSections, id: \.self) { section in
                 homeSection(section)
             }
         }
         #else
-        ForEach(HomeSectionOrder.sections(rows: model.homeRows), id: \.self) { section in
+        ForEach(model.homeSections, id: \.self) { section in
             homeSection(section)
         }
         #endif
 
         if featured == nil,
            (model.hubs.nextUp ?? []).isEmpty,
-           model.comingSoon.isEmpty {
+           model.comingSoon.isEmpty,
+           !model.homeSections.contains(where: { model.homeShelf($0) != nil || $0 == .shortcuts }) {
             ContentUnavailableView(
                 "Nothing new yet",
                 systemImage: "house",
@@ -832,6 +870,13 @@ private struct HomeDashboard: View {
             .task(id: leavesEmptyHome) { if leavesEmptyHome { leaveRootPage?() } }
             #endif
         }
+        #if os(tvOS)
+        // Out of the way, after the last row.
+        CustomizeHomeButton { customizing = true }
+            .pageMargin()
+            .padding(.top, 24)
+            .tvNavigationFocusSection()
+        #endif
     }
 
     #if os(tvOS)
@@ -877,6 +922,14 @@ private struct HomeDashboard: View {
                 CustomRowRail(rowId: id, body_: body)
                     .id("row:\(id)")
             }
+        case .library, .shared:
+            if let shelf = model.homeShelf(section) {
+                MediaRow(title: shelf.title, remoteShelf: shelf.id, items: shelf.items,
+                         destination: shelf.collection, sharedLibrary: shelf.shared)
+                    .id(shelf.id)
+            }
+        case .shortcuts:
+            HomeShortcutsRow(tiles: model.homeTiles)
         }
     }
 
@@ -958,6 +1011,13 @@ private struct MarqueeTVHomeRows<Fallback: View>: View {
                     shelf("Favorites", "shelf:5", model.favorites)
                 case .recentlyAdded:
                     shelf("Recently Added", "shelf:2", model.hubs.recentlyAdded ?? [])
+                case .library, .shared:
+                    if let library = model.homeShelf(section) {
+                        shelf(library.title, library.id, library.items, seeAll: library)
+                    }
+                case .shortcuts:
+                    MarqueeTVShortcutsShelf(tiles: model.homeTiles, focus: $focus, remembered: remembered["shelf:shortcuts"])
+                        .id("shelf:shortcuts")
                 default:
                     fallback(section)
                 }
@@ -985,6 +1045,8 @@ private struct MarqueeTVHomeRows<Fallback: View>: View {
             case .watchlist: row = ("shelf:4", model.watchlist)
             case .favorites: row = ("shelf:5", model.favorites)
             case .recentlyAdded: row = ("shelf:2", model.hubs.recentlyAdded ?? [])
+            case .library, .shared: row = model.homeShelf(section).map { ($0.id, $0.items) }
+            case .shortcuts: return MarqueeCardFocus(shelf: "shelf:shortcuts", item: 0)
             default: row = nil
             }
             if let (shelf, items) = row, let first = items.first {
@@ -994,9 +1056,14 @@ private struct MarqueeTVHomeRows<Fallback: View>: View {
         return nil
     }
 
-    private func shelf(_ title: String, _ key: String, _ items: [Item], landscape: Bool = false) -> some View {
+    private func shelf(_ title: String, _ key: String, _ items: [Item], landscape: Bool = false,
+                       seeAll: HomeShelf? = nil) -> some View {
         MarqueeTVShelf(title: title, shelf: key, items: items, landscape: landscape,
-                       focus: $focus, remembered: remembered[key].flatMap { id in items.contains { $0.id == id } ? id : nil })
+                       focus: $focus,
+                       remembered: remembered[key].flatMap { id in
+                           items.contains { $0.id == id } || (seeAll != nil && id == MarqueeTVSeeAllCard.focusID) ? id : nil
+                       },
+                       seeAll: seeAll)
             .id(key)
     }
 }
@@ -1010,7 +1077,6 @@ enum HomeLayoutPolicy {
     #else
     static let topLevelTabs = ["Home", "Libraries", "Search", "Settings"]
     #endif
-    static let showsLibraryShelvesOnHome = false
 
     /// The shelf leaves out only what is drawn above it. Marquee's Home starts
     /// with Continue Watching and has no hero, so there the shelf holds it all.

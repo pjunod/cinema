@@ -2393,31 +2393,45 @@ async fn viewer_watched(
         _ => Err(missing()),
     }
 }
-/// B's own list of what this viewer is assigned. It carries nothing read from a
-/// Source, so B's current login, import and assignment authority decides it
-/// alone. Asking the Sources too made one that was away refuse the whole list.
-async fn viewer_assigned_libraries(
-    State(state): State<AppState>,
-    super::extract::AuthUser(user): super::extract::AuthUser,
-    super::extract::RawToken(token): super::extract::RawToken,
-) -> Result<Response, ApiError> {
+/// What this viewer is assigned, per active import, from B's own imports and
+/// assignments. Nothing is read from a Source, so B's current login, import
+/// and assignment authority decides it alone, and a Source that is away hides
+/// nothing. An import that assigns this viewer nothing is left out.
+pub(crate) async fn assigned_libraries(
+    state: &AppState,
+    user: i64,
+) -> Result<Vec<(plurx_core::sharing::ImportSummary, Vec<SourceId>)>, ApiError> {
     let imports = state.store.sharing_imports().await.map_err(unavailable)?;
-    let mut libraries = Vec::new();
-    let mut scopes = Vec::new();
+    let mut out = Vec::new();
     for import in imports.into_iter().filter(|i| i.state == "active") {
         let assigned = state
             .store
             .assigned_catalogue_libraries(
                 import.id,
-                user.id,
+                user,
                 import.lifecycle_generation,
                 import.assignment_generation,
             )
             .await
             .map_err(unavailable)?;
         if !assigned.is_empty() {
-            scopes.push(receiver_scope(&import, assigned.clone(), Vec::new(), Vec::new())?.scope);
+            out.push((import, assigned));
         }
+    }
+    Ok(out)
+}
+
+/// B's own list of what this viewer is assigned ([`assigned_libraries`]).
+/// Asking the Sources too made one that was away refuse the whole list.
+async fn viewer_assigned_libraries(
+    State(state): State<AppState>,
+    super::extract::AuthUser(user): super::extract::AuthUser,
+    super::extract::RawToken(token): super::extract::RawToken,
+) -> Result<Response, ApiError> {
+    let mut libraries = Vec::new();
+    let mut scopes = Vec::new();
+    for (import, assigned) in assigned_libraries(&state, user.id).await? {
+        scopes.push(receiver_scope(&import, assigned.clone(), Vec::new(), Vec::new())?.scope);
         for library in assigned {
             libraries.push(json!({"import_id":import.id,"server_id":import.source_server_id,"catalogue_epoch":import.catalogue_epoch,"library_id":library,"source_name":import.source_name,"availability":"unverified"}));
         }
