@@ -63,6 +63,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: EncoreShellMetrics.sidebarKey)
         UserDefaults.standard.removeObject(forKey: EncoreTouchSettingsView.categoryKey)
         UserDefaults.standard.removeObject(forKey: "plurx.channelsView")
+        UserDefaults.standard.removeObject(forKey: ViewerDestinationHost.olderContainerKey)
         LiveTvBrowseView.testingStart = nil
     }
 
@@ -191,12 +192,11 @@ final class EncoreTouchScreensTests: XCTestCase {
 
     private var channelsSize: CGSize? { isPad ? CGSize(width: 1280, height: 800) : nil }
 
-    /// The iPhone's page is Live TV's Channels; an iPad's is its own tab.
+    /// Live TV's Channels.
     private func showChannels(_ model: AppModel, size: CGSize? = nil) throws -> Screen {
         usedChannels = true
-        if isPad { return try show(.libraryChannels, model: model, size: size ?? channelsSize) }
         LiveTvBrowseView.testingStart = .channels
-        return try show(.liveTv, model: model, size: size)
+        return try show(.liveTv, model: model, size: size ?? channelsSize)
     }
 
     /// A page let go late would stop the shared channel under the next test.
@@ -221,38 +221,176 @@ final class EncoreTouchScreensTests: XCTestCase {
         try snapshot(screen, "channels")
         let page = controls(screen)
         XCTAssertNotNil(page["channels:new"], "New channel is there for everyone")
-        // Live TV's own views already say On now and Guide on a phone.
-        XCTAssertEqual(page["channels:channels-view-on-now"] != nil, isPad)
-        XCTAssertEqual(page["channels:channels-view-guide"] != nil, isPad)
+        // Live TV's own views already say On now and Guide.
+        XCTAssertNil(page["channels:channels-view-on-now"])
+        XCTAssertNil(page["channels:channels-view-guide"])
         XCTAssertEqual(page["channels:channel-watch"]?.label, "Watch")
         XCTAssertNotNil(page["channels:channel-from-start"])
         press("channels:channel-more", on: screen)
         wait("More opens") { screen.navigation.activeScope == EncoreChannelsState.panelScope && self.choices(screen).contains("Refresh channels") }
         XCTAssertTrue(choices(screen).isSuperset(of: ["Edit channel", "Open The Long Tide", "Remove from favorites", "Report a problem"]))
-        XCTAssertEqual(choices(screen).contains("Channel guide"), !isPad)
+        XCTAssertTrue(choices(screen).contains("Channel guide"))
         screen.window.rootViewController?.dismiss(animated: false)
         wait("More closes") { screen.navigation.activeScope != EncoreChannelsState.panelScope }
-        if isPad { press("channels:channels-view-guide", on: screen) } else { chooseFromMore("Channel guide", on: screen) }
+        chooseFromMore("Channel guide", on: screen)
         settle(3)
         try snapshot(screen, "channels-guide")
         XCTAssertEqual(UserDefaults.standard.string(forKey: "plurx.channelsView"), "guide")
-        if !isPad {
-            chooseFromMore("On now", on: screen)
-            wait("The list is back") { self.controls(screen)["channels:row:harbor"] != nil }
-            XCTAssertEqual(UserDefaults.standard.string(forKey: "plurx.channelsView"), "on_now")
-            // The phone's own Channels tab, and the page on its side.
-            screen.window.isHidden = true
-            UserDefaults.standard.removeObject(forKey: "plurx.channelsView")
-            let tab = try show(.libraryChannels, model: fixtureModel())
-            wait("The tab lists the channels") { self.controls(tab)["channels:row:harbor"] != nil }
-            XCTAssertNotNil(controls(tab)["channels:new"])
-            XCTAssertNotNil(controls(tab)["channels:channels-view-guide"], "The tab's switch is its only one")
-            settle(1.5)
-            try snapshot(tab, "channels-tab")
-            tab.window.frame = CGRect(x: 0, y: 0, width: 874, height: 402)
-            settle(2)
-            try snapshot(tab, "channels-sideways")
+        chooseFromMore("On now", on: screen)
+        wait("The list is back") { self.controls(screen)["channels:row:harbor"] != nil }
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "plurx.channelsView"), "on_now")
+        // The page the other way up.
+        screen.window.frame = isPad ? CGRect(origin: .zero, size: Self.portrait) : CGRect(x: 0, y: 0, width: 874, height: 402)
+        settle(2)
+        try snapshot(screen, isPad ? "channels-portrait" : "channels-sideways")
+    }
+
+    /// A server with channels and no Live TV has no page to keep them in.
+    func testChannelsKeepsItsOwnTabWithoutLiveTV() throws {
+        stopChannel()
+        _ = serveChannels()
+        usedChannels = true
+        let model = fixtureModel()
+        model.features = ServerFeatures(liveTv: false, recordings: false, sharedLibraries: true, libraryChannels: true)
+        let tab = try show(.libraryChannels, model: model, size: channelsSize)
+        XCTAssertEqual(tab.navigation.selectedTab, .libraryChannels)
+        wait("The tab lists the channels") { self.controls(tab)["channels:row:harbor"] != nil }
+        XCTAssertNotNil(controls(tab)["channels:new"])
+        XCTAssertNotNil(controls(tab)["channels:channels-view-guide"], "The tab's switch is its only one")
+        settle(1.5)
+        try snapshot(tab, "channels-tab")
+    }
+
+    /// Asked for from anywhere, Channels opens inside Live TV, in the
+    /// container iOS 17 uses as well.
+    func testChannelsAskedForAsATabOpensInsideLiveTV() throws {
+        for older in [false, true] {
+            UserDefaults.standard.set(older, forKey: ViewerDestinationHost.olderContainerKey)
+            stopChannel()
+            _ = serveChannels()
+            usedChannels = true
+            let screen = try show(model: fixtureModel(), size: channelsSize)
+            screen.navigation.selectedTab = .libraryChannels
+            wait("Live TV opens") { screen.navigation.selectedTab == .liveTv }
+            wait("It shows Channels") { self.controls(screen)["channels:row:harbor"] != nil }
+            XCTAssertNil(screen.navigation.requestedLiveView)
+            // Switched off on the server, the page goes and its channel with it.
+            watchHarbor(LibraryChannelPlayerController.shared.channels[0])
+            screen.model.features.libraryChannels = false
+            wait("The channel stops") { LibraryChannelPlayerController.shared.watching == nil }
+            XCTAssertEqual(screen.navigation.selectedTab, .liveTv)
+            leaveChannels()
         }
+    }
+
+    /// A title's Make channel opens the editor for that title whether or not
+    /// the Channels page has been opened before, and from a title over it.
+    func testMakeChannelOpensTheEditorForTheTitle() throws {
+        serveTitles()
+        for older in [false, true] {
+            for layout in [ViewerLayout.encore, .standard] {
+                for visited in [false, true] {
+                    let own: HomeTab = layout == .encore ? .liveTv : .libraryChannels
+                    for start in [HomeTab.home, own] {
+                        let what = "\(layout) from \(start), \(visited ? "visited" : "new"), \(older ? "older" : "current") container"
+                        UserDefaults.standard.set(older, forKey: ViewerDestinationHost.olderContainerKey)
+                        stopChannel()
+                        _ = serveChannels()
+                        usedChannels = true
+                        let model = fixtureModel()
+                        model.layout = layout
+                        let screen = try show(visited ? .home : start, model: model, path: visited ? [] : [.item(91)], size: channelsSize)
+                        if visited {
+                            screen.navigation.selectedTab = .libraryChannels
+                            wait("Channels opens: " + what) { screen.navigation.selectedTab == own }
+                            settle(1.5)
+                            screen.navigation.paths[start] = [.item(91)]
+                            screen.navigation.selectedTab = start
+                            settle(1.5)
+                        }
+                        XCTAssertNil(presented(over: screen), what)
+                        NotificationCenter.default.post(name: .makeLibraryChannelFromItem, object: nil,
+                                                        userInfo: ["itemId": 91, "kind": "movie", "title": "The Quiet Orbit"])
+                        wait("The editor opens: " + what) { self.presented(over: screen) != nil }
+                        XCTAssertEqual(screen.navigation.selectedTab, own, what)
+                        if layout == .encore { XCTAssertEqual(screen.navigation.paths[.liveTv] ?? [], [], what) }
+                        XCTAssertNil(screen.navigation.requestedChannelSeed, "Taken once: " + what)
+                        screen.window.rootViewController?.dismiss(animated: false)
+                        settle(1.5)
+                        XCTAssertNil(presented(over: screen), "It does not open again: " + what)
+                        leaveChannels()
+                        screen.window.isHidden = true
+                    }
+                }
+            }
+        }
+    }
+
+    private func presented(over screen: Screen) -> UIViewController? {
+        func find(_ controller: UIViewController) -> UIViewController? {
+            controller.presentedViewController ?? controller.children.lazy.compactMap(find).first
+        }
+        return screen.window.rootViewController.flatMap(find)
+    }
+
+    // MARK: Pausing while a channel is joined
+
+    /// The lock screen, Control Center and a pulled headphone plug do not wait
+    /// for the app's controls, so a pause of theirs may come during a join.
+    func testAPauseDuringAJoinHoldsWhenThePictureArrives() async throws {
+        let channel = serveChannels()[0]
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let occurrence = LibraryChannelOccurrence(cycle: 0, ordinal: 1)
+        let resolved = LibraryChannelResolved(
+            source: "local", channelId: "harbor", definitionRevision: 1, generationId: "g", occurrence: occurrence, serverNowMs: now,
+            startsAtMs: now - 60_000, endsAtMs: now + 3_600_000, itemId: 501, fileId: 501, positionMs: 60_000,
+            capabilities: LibraryChannelCapabilities(joinSchedule: true, watchFromStart: true, seekWhileFollowing: false, record: false))
+        serve(resolved, at: "/library-channels/harbor/resolve")
+        serve(Decision(fileId: 501, method: "direct_play", playUrl: "/file"), at: "/files/501/decision")
+        let controller = LibraryChannelPlayerController()
+        let model = fixtureModel()
+        await controller.load(model: model)
+        var tune: UInt64 = 1 // load() stopped once
+        func join(_ during: (LibraryChannelPlayerController) async -> Void) async {
+            tune += 1
+            serve(LibraryChannelSession(
+                playback: HlsStart(sessionId: "s\(tune)", playlistUrl: "/hls/s\(tune)/index.m3u8"),
+                libraryChannel: LibraryChannelPlaybackPurpose(channelId: "harbor", generationId: "g", cycle: 0, ordinal: 1, tuneSequence: tune,
+                                                              startsAtMs: resolved.startsAtMs, endsAtMs: resolved.endsAtMs)),
+                  at: "/library-channels/harbor/sessions")
+            let before = controller.player.currentItem
+            let joining = Task { await controller.tune(channel) }
+            for _ in 0..<10_000 where !controller.busy { await Task.yield() }
+            XCTAssertTrue(controller.busy, "The join is under way")
+            await during(controller)
+            await joining.value
+            XCTAssertNil(controller.problem)
+            XCTAssertFalse(controller.player.currentItem === before, "The new picture is up")
+        }
+        await join { _ in }
+        XCTAssertFalse(controller.paused, "A join plays")
+
+        await join { await $0.setPaused(true) }
+        XCTAssertTrue(controller.paused, "The pause waits for the picture")
+        XCTAssertEqual(controller.player.rate, 0)
+
+        await join { _ in }
+        XCTAssertFalse(controller.paused, "A pause from before ends with the picture it was on")
+
+        await join { $0.handleAudioSessionEvent(.routeChange(revokesIntent: true)) }
+        XCTAssertTrue(controller.paused, "Headphones pulled out")
+
+        await join { await $0.setPaused(true) }
+        XCTAssertTrue(controller.paused, "Pressed again while the old picture was still paused")
+
+        await join { await $0.setPaused(true); await $0.setPaused(false) }
+        XCTAssertFalse(controller.paused, "The last press counts")
+
+        await join { $0.handleAudioSessionEvent(.interruption(.suspend)) }
+        XCTAssertTrue(controller.systemPaused, "A call that came during the join")
+        XCTAssertEqual(controller.player.rate, 0, "has the sound until it ends")
+        XCTAssertFalse(controller.paused, "and the viewer paused nothing")
+        await controller.stop()
     }
 
     private func chooseFromMore(_ label: String, on screen: Screen) {
@@ -388,7 +526,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         press("channels:channel-watch", on: screen)
         wait("The failure is on the page") { self.controls(screen)["channels:channel-retry"] != nil }
         XCTAssertEqual(controls(screen)["channels:channel-open-title"]?.label, "Open The Long Tide")
-        XCTAssertEqual(controls(screen)["channels:channel-more"] != nil, !isPad, "The guide is still within reach")
+        XCTAssertNotNil(controls(screen)["channels:channel-more"], "The guide is still within reach")
         settle(1.5)
         XCTAssertTrue(hasAmberButton(screen), "Try again is the main action")
         try snapshot(screen, "states-channels-cannot-play")
