@@ -166,7 +166,12 @@ impl TranscodeManager {
         let encoder = Encoder::Software;
         let software_threads = crate::vodencode::frozen_software_threads(
             &Workload::of(file, target_height),
-            Self::num_from(&planning.settings, keys::SW_POOL_THREADS, default_threads),
+            Self::parse_num_setting(
+                planning
+                    .capacity
+                    .admission_value(&planning.settings, keys::SW_POOL_THREADS),
+                default_threads,
+            ),
         );
         let mut options = self.live_lookup_options(
             self.rate_control_snapshot(),

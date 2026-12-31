@@ -5095,19 +5095,13 @@ impl TranscodeManager {
                         decoder_threads: Some(crate::dv_segment::STREAMING_DECODER_THREADS) };
                     let admission_deadline = crate::media_pool::create_stage_deadline(crate::admission::QUEUE_WAIT);
                     let admission_deadline = processing_deadline.map_or(admission_deadline, |absolute| admission_deadline.min(absolute));
-                    let software_budget = self.software_budget().await;
+                    let limits = self.capacity_limits().await;
                     let bundle = crate::vodencode::admit_processed_trial(&self.admissions,
-                        self.max_hw_sessions().await, software_budget, &processed_resources,
+                        limits.hardware, limits.software, &processed_resources,
                         admission_deadline.into_std()).await
-                        .map_err(|unadmittable| {
-                            let message = if unadmittable {
-                                format!("DV processing needs {} CPU threads ({helper_threads} renderer, {} encoder) \
-                                     and this server's software encoder budget is {software_budget}",
-                                    processed_resources.cpu_threads, processed_resources.cpu_threads - helper_threads)
-                            } else {
-                                format!("DV processing needs a GPU slot and {} CPU threads that other work holds",
-                                    processed_resources.cpu_threads)
-                            };
+                        .map_err(|refusal| {
+                            let message = refusal.processed_message(&processed_resources, helper_threads,
+                                limits.software, limits.hardware_saved, limits.software_saved);
                             if processed_trial {
                                 vod_refusal_error("processed_worker_capacity", message)
                             } else {
