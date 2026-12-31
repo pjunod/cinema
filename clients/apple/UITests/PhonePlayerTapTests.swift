@@ -686,6 +686,72 @@ final class PhonePlayerTapTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [met], timeout: 10), .completed, "\(what): \(app.debugDescription)")
     }
 
+    /// Home's Shortcuts tiles are 16:9 cards as wide as a Continue watching
+    /// card, in both layouts a phone offers and in the light appearance
+    /// (docs/features/HOME-LIBRARY-PLACEMENT.md §2.1).
+    func testShortcutTilesAreTheSizeOfContinueWatchingCards() throws {
+        continueAfterFailure = false
+        let server = try TVNavigationServer(shortcutTiles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        XCUIDevice.shared.orientation = .portrait
+        var signedIn = false
+        for (layout, appearance) in [("standard", "dark"), ("standard", "light"), ("encore", "dark")] {
+            let app = XCUIApplication()
+            app.launchArguments = ["-plurx.layout", layout, "-plurx.appearance", appearance]
+            app.launch()
+            defer { app.terminate() }
+            if !signedIn {
+                signIn(app, origin: origin)
+                signedIn = true
+                // A device with password saving on offers to keep the fixture's
+                // password over the whole app. Decline, as a person would.
+                let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+                for offer in [system.buttons["Not Now"], app.buttons["Not Now"]] where offer.waitForExistence(timeout: 6) {
+                    offer.tap()
+                    break
+                }
+            }
+            let name = "phone-\(layout)-\(appearance)"
+            let tiles = ["library:1", "library:3", "dest:live_tv", "row:7"].map { app.buttons["home-shortcut-" + $0] }
+            for tile in tiles { XCTAssertTrue(tile.waitForExistence(timeout: 20), "\(name): \(app.debugDescription)") }
+            // Encore lifts the first title out of the row into its banner.
+            let card = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Winter Radio")).firstMatch
+            XCTAssertTrue(card.waitForExistence(timeout: 15), app.debugDescription)
+            // Let the previews and their artwork land.
+            RunLoop.main.run(until: Date().addingTimeInterval(3))
+            let size = tiles[0].frame.size
+            for tile in tiles {
+                XCTAssertEqual(tile.frame.height, tile.frame.width * 9 / 16, accuracy: 2, "\(name) 16:9: \(tile.frame)")
+                XCTAssertEqual(tile.frame.width, size.width, accuracy: 1, "\(name) width: \(tile.frame)")
+                XCTAssertEqual(tile.frame.height, size.height, accuracy: 1, "\(name) height: \(tile.frame)")
+            }
+            XCTAssertEqual(size.width, card.frame.width, accuracy: 2, "\(name): tile \(size), card \(card.frame)")
+            keepScreenshot(app, name)
+            // A slow, held drag moves the icon tile to the leading margin.
+            let from = app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: app.frame.maxX - 20, dy: tiles[0].frame.midY))
+            let margin = tiles[0].frame.minX
+            for _ in 0..<4 where !app.frame.contains(tiles[2].frame) {
+                let travel = min(tiles[2].frame.minX - margin, app.frame.width - 40)
+                from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: -travel, dy: 0)),
+                           withVelocity: .slow, thenHoldForDuration: 0.3)
+                RunLoop.main.run(until: Date().addingTimeInterval(1))
+            }
+            XCTAssertTrue(app.frame.contains(tiles[2].frame), "\(name): the icon tile scrolls into view \(tiles[2].frame)")
+            keepScreenshot(app, name + "-icon")
+            for _ in 0..<3 where !app.frame.contains(tiles[3].frame) {
+                let row = tiles[0].frame.midY
+                let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: app.frame.maxX - 30, dy: row))
+                let end = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 30, dy: row))
+                start.press(forDuration: 0.05, thenDragTo: end)
+                RunLoop.main.run(until: Date().addingTimeInterval(1))
+            }
+            XCTAssertTrue(app.frame.contains(tiles[3].frame), "\(name): the last tile scrolls into view \(tiles[3].frame)")
+            keepScreenshot(app, name + "-scrolled")
+        }
+    }
+
     private func launchEncore() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments += ["-plurx.layout", "encore", "-plurx.theme", "marquee"]

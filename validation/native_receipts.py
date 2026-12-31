@@ -145,9 +145,13 @@ BUILD_SPECS = {
     # navigation scheme's selected tests and the physical scheme's skipped
     # ones. No script, flag, package or outside path changes.
     # release: v0.13.0 changes only MARKETING_VERSION "0.12.0" -> "0.13.0".
-    'clients/apple/project.yml': '68841ffa5ba632ac33b12afa2c9362ee9b0c6da18f0d464e83a008f3efa1e850',
+    # The Shortcuts tile journeys add the in-tree class
+    # TVShortcutTilesNavigationTests to the navigation scheme's selected tests
+    # and the physical scheme's skipped ones, and its three cases to the
+    # runner's required list. No script, flag, package or outside path changes.
+    'clients/apple/project.yml': '51b0faaed5afa9587c68bc2d84261f2023efdf7b567a7242637ddeeb7fb920e5',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
-    'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
+    'scripts/apple-tv-navigation-test': 'fefeccaf78d89a07ea1b568f94a4099b1c50e3f3d4738a6481fffb6f90e65fdb',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
     # PR #1552: the tray build accepts --arch arm64 only (Intel Macs dropped).
     # The root layout cleanup reads the icons from docs/brand/export (was brand/).
@@ -196,7 +200,7 @@ def ci_producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "ece34384434006474d58518a9e47c0e199cc811c9305ec9e52bd0b2dc430c979"
+APPLE_PROJECT_SHAPE = "ad54070db8867cbd7573a23511844e41404985c230100e3b4c44b69945c354e1"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 

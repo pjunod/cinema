@@ -101,6 +101,9 @@ REQUIRED = [
     "TVFocusNavigationTests/testLibraryStartsOnATitleInRowsAndGrid",
     "TVFocusNavigationTests/testBackFromClearFiltersReachesTheToolbar",
     "TVFocusNavigationTests/testFocusedSettingsRowIsReadableInStandard",
+    "TVShortcutTilesNavigationTests/testStandardShortcutTilesFollowTheRemote",
+    "TVShortcutTilesNavigationTests/testEncoreShortcutTilesFollowTheRemote",
+    "TVShortcutTilesNavigationTests/testMarqueeShortcutTilesFollowTheRemote",
 ]
 
 

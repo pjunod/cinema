@@ -307,7 +307,8 @@ struct HomeTileCard: View {
                     .clipped()
             }
         }
-        .background(Palette.surfaceHi)
+        // The seam is a dark line in every appearance.
+        .background(Color.black)
         .accessibilityHidden(true)
     }
 }
