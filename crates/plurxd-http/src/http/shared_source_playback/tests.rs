@@ -2687,7 +2687,7 @@ async fn sharing_source_direct_status_retries_what_passes_and_retires_over_what_
     // next Status does. The owner's renewal tick ends the session, and Status
     // is then a retry until it settles. An answered Status, until its
     // connection has closed, cuts every connection of the session.
-    let _ticks = owned.actor.hold_direct_ticks_for_test().await;
+    let _ticks = owned.actor.hold_ticks_for_test().await;
     tokio::time::timeout(
         Duration::from_secs(20),
         owned.actor.responses_closed_for_test(),
