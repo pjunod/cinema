@@ -198,7 +198,7 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
         assertFocus(about, in: app, context: "Down opens shared About again", timeout: 10)
         remote.press(.menu)
         assertFocus(app.buttons["player-more"], in: app, context: "Back from shared About returns to More", timeout: 10)
-        XCTAssertFalse(words.exists, "About closes when focus leaves it")
+        waitUntil("About closes when focus leaves it", app: app, timeout: 5) { !words.exists }
 
         remote.press(.menu)
         waitUntil("Back hides the controls", app: app, timeout: 5) { !pause.exists }

@@ -94,7 +94,8 @@ struct EncoreSharedHeading: Equatable {
               let item = try? await client.detail(reference).item else { return facts }
         facts.isEpisode = item.kind == "episode"
         facts.year = item.year ?? year
-        facts.overview = item.overview ?? overview
+        // An empty answer is no synopsis: what the card had stays.
+        facts.overview = item.overview.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? overview
         facts.airDate = item.presentation?.airDate ?? airDate
         facts.season = item.seasonNumber ?? season
         facts.episode = item.episodeNumber ?? episode
@@ -880,6 +881,10 @@ struct EncoreSharedPlayerScreen: View {
         navigation.physicalInput()
         if kind == .subtitles { captions.refresh() }
         navigation.openModal(scope: scope + ":panel", opener: "player:" + kind.rawValue) { panel = nil }
+        #if os(iOS)
+        // A panel takes About's place, so the picture is back where it was.
+        aboutOpen = false
+        #endif
         panel = kind
         reveal()
     }

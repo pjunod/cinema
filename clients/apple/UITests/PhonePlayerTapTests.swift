@@ -520,6 +520,20 @@ final class PhonePlayerTapTests: XCTestCase {
         XCTAssertTrue(pause.isHittable, "The controls stay live above About")
         about.tap()
         expect("About closes", app) { !startOver.exists }
+        // A tap on the picture puts it away too, and a panel takes its place.
+        about.tap()
+        XCTAssertTrue(startOver.waitForExistence(timeout: 5), app.debugDescription)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
+        expect("A tap on the picture closes About", app) { !startOver.exists }
+        if !about.exists { app.tap() }
+        about.tap()
+        XCTAssertTrue(startOver.waitForExistence(timeout: 5), app.debugDescription)
+        app.buttons["player-more"].tap()
+        let moreRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'choice:'")).firstMatch
+        XCTAssertTrue(moreRow.waitForExistence(timeout: 10), app.debugDescription)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+        expect("More closes with About put away", app) { !moreRow.exists && !startOver.exists }
+        if !pause.exists { app.tap() }
         // Turning the phone keeps the player and its place.
         XCUIDevice.shared.orientation = .landscapeLeft
         Thread.sleep(forTimeInterval: 2)

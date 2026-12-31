@@ -362,6 +362,9 @@ final class EncoreSharedPlayerTests: XCTestCase {
         let film = EncoreSharedHeading(title: "The Long Tide", year: 2023, server: "Juniper")
         XCTAssertEqual(film.about(durationMs: 7_440_000), .init(title: "The Long Tide", facts: "2023 · 2 hr 4 min", synopsis: EncorePlayerAbout.missing))
         XCTAssertNil(EncoreSharedHeading(title: "Untitled", server: "Juniper").about(durationMs: 0).facts)
+        // The same film as an own title reads the same.
+        XCTAssertEqual(film.about(durationMs: 7_440_000),
+                       EncorePlayerAbout.text(title: "The Long Tide", subtitle: nil, airDate: nil, year: 2023, durationMs: 7_440_000, overview: nil))
     }
 
     func testTryAgainKeepsThePlaceAndTheChoicesInTheSameFileOnly() async throws {
