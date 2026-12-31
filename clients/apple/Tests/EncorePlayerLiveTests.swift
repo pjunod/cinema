@@ -484,10 +484,13 @@ final class EncoreSharedPlayerTests: XCTestCase {
     }
 
     /// The server stops sending: the player is left waiting for it.
-    private func goQuiet(_ playing: Playing) async throws {
+    private func goQuiet(_ playing: Playing, at watched: CMTime? = nil) async throws {
         let asset = AVURLAsset(url: URL(string: "silent://server/picture.mp4")!)
         asset.resourceLoader.setDelegate(silence, queue: DispatchQueue(label: "silent-server"))
-        playing.player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+        let item = AVPlayerItem(asset: asset)
+        // The clock stays where the picture stopped, as it does in a stream.
+        if let watched { item.seek(to: watched, completionHandler: nil) }
+        playing.player.replaceCurrentItem(with: item)
         playing.player.play()
         try await until("the player waits") { playing.player.timeControlStatus == .waitingToPlayAtSpecifiedRate }
     }
@@ -552,8 +555,10 @@ final class EncoreSharedPlayerTests: XCTestCase {
         try await card(playing)
     }
 
-    func testTryAgainAfterADropInTheMiddleStartsOnceAtTheSavedPlaceWithTheSameChoices() async throws {
-        let playing = try await playing()
+    /// The other server, answering again: each decision it is asked for is
+    /// counted, and refused while [refuses] says so.
+    private final class Answers { var decisions = 0; var refuses = false }
+    private func answerAgain(_ playing: Playing) throws -> Answers {
         let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
         let item = try JSONSerialization.jsonObject(with: encoder.encode(reference))
         let detail = try JSONSerialization.data(withJSONObject: [
@@ -571,14 +576,20 @@ final class EncoreSharedPlayerTests: XCTestCase {
             XCTAssertEqual(file, "5", "the same version")
             return playing.plan.subject.context
         }
-        var decisions: [String] = []
+        let answers = Answers()
         let decision = try decisionJSON(method: "transcode")
         SharedPlayerHTTP.respond = { request in
             let path = request.url?.path ?? ""
-            if path.hasSuffix("/decision") { decisions.append(request.url?.query ?? ""); return (200, decision) }
+            if path.hasSuffix("/decision") { answers.decisions += 1; return answers.refuses ? (503, Data()) : (200, decision) }
             if path.hasSuffix("/items/12") { return (200, detail) }
             return (204, Data())
         }
+        return answers
+    }
+
+    func testTryAgainAfterADropInTheMiddleStartsOnceAtTheSavedPlaceWithTheSameChoices() async throws {
+        let playing = try await playing()
+        let answers = try answerAgain(playing)
 
         try await goQuiet(playing)
         try await playing.looks.pass(60)
@@ -591,7 +602,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
 
         XCTAssertEqual(playing.looks.shown.dropFirst(shown).first, .starting, "the card goes")
         XCTAssertEqual(playing.again().count, 1)
-        XCTAssertEqual(decisions.count, 1)
+        XCTAssertEqual(answers.decisions, 1)
         let fresh = try XCTUnwrap(playing.again().first)
         XCTAssertEqual(fresh.subject.resumeMs, Int64(placeMs))
         XCTAssertEqual(fresh.request.start, Double(placeMs) / 1000)
@@ -600,6 +611,34 @@ final class EncoreSharedPlayerTests: XCTestCase {
         XCTAssertEqual(fresh.rawSubtitleIndex, 4)
         XCTAssertEqual(fresh.rawQuality, .p720)
         XCTAssertEqual(fresh.subject.asked, playing.plan.subject.asked)
+    }
+
+    /// The first Try again stops the old session, which leaves the player's
+    /// clock at nothing. The second still asks for where the viewer was.
+    func testASecondTryAgainKeepsThePlaceAndTheChoicesOfTheFirst() async throws {
+        let playing = try await playing()
+        let watched = 60_000
+        try await goQuiet(playing, at: CMTime(value: CMTimeValue(watched), timescale: 1000))
+        XCTAssertEqual(playing.player.currentTime().seconds, 60, accuracy: 1)
+        try await playing.looks.pass(60)
+        try await card(playing)
+
+        let answers = try answerAgain(playing)
+        answers.refuses = true
+        playing.looks.tryAgain()
+        try await until("the first is refused") { answers.decisions > 0 && playing.looks.shown.last == .failed }
+        XCTAssertTrue(playing.again().isEmpty)
+        try await playing.looks.pass(4)
+        try await card(playing)
+
+        answers.refuses = false
+        playing.looks.tryAgain()
+        try await until("a fresh start is handed on") { !playing.again().isEmpty }
+        let fresh = try XCTUnwrap(playing.again().first)
+        XCTAssertEqual(Double(fresh.subject.resumeMs), Double(placeMs + watched), accuracy: 5_000, "where the viewer was, not where the session began")
+        XCTAssertEqual(fresh.rawAudioIndex, 2)
+        XCTAssertEqual(fresh.rawSubtitleIndex, 4)
+        XCTAssertEqual(fresh.rawQuality, .p720)
     }
 
     func testAPressMadeWhileThePlayerIsBusyIsDoneWhenItIsNot() async {

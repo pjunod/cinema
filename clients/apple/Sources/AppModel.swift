@@ -128,7 +128,10 @@ final class AppModel: ObservableObject {
     }
     private var homeLoadOwner: HomeLoadOwner?
 
-    init(startServices: Bool = true, settings: SettingsStore = SettingsStore(),
+    /// `startServices` browses the LAN and restores the saved session. It has no
+    /// default: every browser resolves each server on the network in turn on the
+    /// queue all connections share, so tests that started one delayed each other.
+    init(startServices: Bool, settings: SettingsStore = SettingsStore(),
          makeAPI: @escaping (String) -> PlurxAPI = { PlurxAPI(origin: $0) },
          findSavedServers: (() async -> [DiscoveredServer])? = nil,
          resolveServer: ((DiscoveredServer) async throws -> String)? = nil,
@@ -1758,7 +1761,7 @@ final class AppModel: ObservableObject {
         let show = ancestors.dropLast().last
         let after = UpNextTarget.After(itemId: itemId, showId: show?.id,
                                        episode: BingeEpisodeRef(season: current.item.seasonNumber ?? 0,
-                                                                episode: current.item.episodeNumber ?? 0))
+                                                                episode: current.item.episodeNumber ?? 0), show: show)
         var next: Item?
 
         do {

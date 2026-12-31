@@ -804,6 +804,18 @@ private struct MediaShelf<Content: View>: View {
     }
 }
 
+/// The width of a heading leads to the one button in it.
+private struct TVHeadingFocusSection: ViewModifier {
+    let active: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        #if os(tvOS)
+        if active { content.focusSection() } else { content }
+        #else
+        content
+        #endif
+    }
+}
+
 struct MediaRow: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject private var remoteNavigation: RemoteNavigationCoordinator
@@ -828,6 +840,7 @@ struct MediaRow: View {
     private let rowPadding: CGFloat = 10
     #else
     @Environment(\.shelfStyle) private var shelfStyle
+    @Environment(\.pageMargin) private var railMargin
     private var headingGap: CGFloat { shelfStyle.headingGap }
     private var rowPadding: CGFloat { shelfStyle.rowPadding }
     #endif
@@ -865,6 +878,10 @@ struct MediaRow: View {
                 .frame(minHeight: shelfStyle.headingHeight)
                 #endif
                 .pageMargin()
+                // See All is a stop of its own between two rows. It sits beside
+                // the title, so without this Up and Down found it only from the
+                // cards right under or over it, and passed it from the others.
+                .modifier(TVHeadingFocusSection(active: seeAll != nil))
 
                 ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -910,9 +927,17 @@ struct MediaRow: View {
                             }
                         }
                     }
+                    #if os(iOS)
+                    .scrollTargetLayout(isEnabled: shelfStyle.wide)
+                    .padding(.horizontal, shelfStyle.wide ? 0 : railMargin)
+                    #else
                     .pageMargin()
-
+                    #endif
                 }
+                #if os(iOS)
+                .contentMargins(.horizontal, shelfStyle.wide ? railMargin : 0, for: .scrollContent)
+                .modifier(EncoreShelfSnap(enabled: shelfStyle.wide))
+                #endif
                 .encoreRail()
                 .onChange(of: remoteNavigation.focusRequestRevision) { _, _ in
                     guard let shelf = remoteShelf, let key = remoteNavigation.requestedFocus,

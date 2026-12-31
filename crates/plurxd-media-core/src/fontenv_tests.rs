@@ -1013,3 +1013,44 @@ async fn a_cancelled_capture_leaves_no_environment_behind() {
     );
     drop(resume);
 }
+
+/// Runs the real tools, except the one named, which is refused the way an
+/// owned executor refuses a spawn it cannot authorize.
+struct RefusingTool(&'static str);
+#[async_trait::async_trait]
+impl crate::ffmpeg::CommandOutput for RefusingTool {
+    async fn output(
+        &self,
+        mut command: tokio::process::Command,
+        _: usize,
+    ) -> Result<crate::ffmpeg::BoundedOutput, String> {
+        let program = PathBuf::from(command.as_std().get_program());
+        if program.file_name().is_some_and(|name| name == self.0) {
+            return Err("the spawn was refused".to_owned());
+        }
+        let output = command.output().await.map_err(|error| error.to_string())?;
+        Ok(crate::ffmpeg::BoundedOutput {
+            stdout: output.stdout,
+            stderr: output.stderr,
+        })
+    }
+}
+
+/// A refused burn is diagnosed from its log line, so the refusal names the
+/// tool or file that stopped it and why, not only that something did.
+#[tokio::test]
+async fn a_refused_font_attestation_names_the_step_and_its_cause() {
+    plurx_core::testfixtures::require_ffmpeg();
+    let fixture = fixture();
+    for tool in ["fc-list", "fc-conflist"] {
+        let error = EncodedEngine::capture_source(&RefusingTool(tool), Some(&fixture.runtime))
+            .await
+            .expect_err("an unattested font closure is refused");
+        assert!(
+            error.ends_with(&format!(
+                "could not be attested: {tool}: the spawn was refused"
+            )),
+            "{error}"
+        );
+    }
+}

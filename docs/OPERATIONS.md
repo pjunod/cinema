@@ -2582,17 +2582,17 @@ for the identified one-hour idle and sixty-second loaded receipt still owed.
 Since 2026-10-04 (#793) the observation feeds a clock guard. Settings →
 Cluster → Cluster settings → *Enforce clock guard* (the
 replicated setting `cluster.clock_guard_enforced`, default off) decides
-whether it refuses anything; each node re-reads the setting every 10
-seconds, and a node whose read fails keeps its current mode. **Off** (the
-default): every guarded decision is admitted and `/readyz` ignores the
-clock. **On**: session
+whether it refuses anything; each node re-reads it every 10 seconds and
+keeps its mode if the read fails. **Off**: every guarded decision is
+admitted and `/readyz` ignores the clock. **On**: session
 takeover, the expired-session scan and membership changes are refused while
 the clock roster is not fully observed or an offset is outside the 2,000 ms
 bound, and `/readyz` answers 503 `clock unbounded` after two consecutive
-violating rounds; startup is never refused. Fenced removal of the member that
-is down still works. Whether this switch stays awaits Paul's ruling; see the
-[enforcement plan](cluster/CLOCK-SKEW-ENFORCEMENT-IMPLEMENTATION.md)'s
-2026-10-04 note. These series say which mode a node is in and what it did:
+violating rounds. Fenced removal of the member that is down still works.
+Leave it on to add a voter: the joiner waits to be measured. That, and
+whether the switch stays (Paul's ruling), is in the
+[enforcement plan](cluster/CLOCK-SKEW-ENFORCEMENT-IMPLEMENTATION.md).
+These series say which mode a node is in and what it did:
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
@@ -3022,20 +3022,20 @@ before you restart the node.
 #### Daily cluster check
 
 1. Open **Settings → Cluster**, press **Refresh**, and read the server
-   verdict before reading individual ready badges.
+   verdict before the ready badges.
 2. Confirm the committed voter count and quorum, one leader and term, maximum
    apply lag of zero, and a fresh oldest sample.
 3. Confirm every voter reports an open, locked, error-free WAL whose durable
    index matches its last log index. Read any recorded unclean start or recovery
-   result; a recovered old event is evidence, while a current WAL error is a
-   blocker.
-4. Confirm recent snapshot build/install outcomes are successful when present.
-   "None observed" is not by itself corruption; pair it with Raft/WAL state and
-   the snapshot counters in `/metrics`.
-5. Confirm active owned media sessions and the proxy's direct-play connection
-   count are understood before maintenance.
+   result; a recovered old event is evidence, a current WAL error a blocker.
+4. Confirm recent snapshot builds and installs succeeded. "None observed" alone
+   is not corruption; check Raft/WAL state and the counters in `/metrics`.
+5. Check [**Database comparison**](cluster/REPLICA-CONTENT-CHECK.md#reports)
+   is recent and equal.
+6. Before maintenance, account for active owned media sessions and the proxy's
+   direct-play connections.
 
-Raw checks remain useful when the admin page cannot load:
+When the admin page cannot load:
 
 ```bash
 curl -fsS "$PLURX_NODE/healthz"
@@ -4968,14 +4968,15 @@ renditions, subtitle caches and live playback scratch: an absent row means
 50 GiB and zero refuses new cache writes. Per-title VOD admission still has
 its own eligibility threshold; it never grants additional physical capacity.
 
-**Turning a kind off.** Every node, on every pre-transcode loop tick, cancels
+**Turning a kind off.** Every node, once a minute, cancels
 up to 32 queued rows of each disabled kind without claiming them. Each is
 counted in `plurx_output_preparation_drained_total{kind}` and logged
 (`cancelled queued output preparation the output-preparation setting no longer admits`) with its job id. A row
 claimed meanwhile goes to `cancelling` and is settled by its executor's
 heartbeat, or by store upkeep at lease expiry. Activity shows them cancelled.
-Copies whose footprint is over `cache.max_gb` go too, as do rows on the old 2×
-cap (`plurx_output_preparation_{oversized,superseded}_copy_drained_total`).
+Copies whose footprint, and encodes whose 2× source, is over `cache.max_gb` go
+too, as do old 2×-cap copies (`plurx_output_preparation_*_drained_total`).
+`producer_pass` says why other rows stay queued.
 
 **Stop.** A running preparation publishes itself as the producer in Activity.
 Stop there cancels the job on the node that answers the request. It does not

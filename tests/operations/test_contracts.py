@@ -840,6 +840,8 @@ assert.equal(context.ACT_TIMER, null);
         tracked_dirty: bool = False,
         discovery_image: str | None = None,
         shared_image: str = "",
+        replace_exit: int = 0,
+        push_exit: int = 0,
     ) -> tuple[int, Path, Path, Path, Path, Path]:
         """Run a real rollout recipe with the checker and Docker stubbed."""
 
@@ -861,13 +863,13 @@ assert.equal(context.ACT_TIMER, null);
             'case "$*" in\n'
             '  *"shared-image turn"*|*"shared-image settle"*) ;;\n'
             '  *"shared-image pull"*) printf "%s" "${STUB_SHARED_IMAGE:-}" ;;\n'
-            f'  *"shared-image push"*) printf "%s" "$PLURX_IMAGE" > "{directory / "shared-image-push-ran"}" ;;\n'
+            f'  *"shared-image push"*) printf "%s" "$PLURX_IMAGE" > "{directory / "shared-image-push-ran"}"; exit {push_exit} ;;\n'
             f'  *docker-hardware*) printf "%s" "$3" > "{directory / 'hardware-output-path'}"; '
             f'echo docker-compose.yml; exit {hardware_exit} ;;\n'
             f'  *--emit-start-period*) printf derived > "{derive_marker}"; echo 2535s ;;\n'
             f'  *replace-server*) printf "%s" "$PLURX_HEALTH_START_PERIOD" > "{up_marker}"; '
             f'printf "%s" "$PLURX_IMAGE" > "{image_marker}"; '
-            f'printf "%s" "$*" > "{directory / "replace-arguments"}" ;;\n'
+            f'printf "%s" "$*" > "{directory / "replace-arguments"}"; exit {replace_exit} ;;\n'
             f'  *) printf "%s" "$PLURX_HEALTH_START_PERIOD" > "{proof_marker}"; exit {proof_exit} ;;\n'
             "esac\n",
             encoding="utf-8",
@@ -1036,9 +1038,15 @@ assert.equal(context.ACT_TIMER, null);
             rollout.index("docker compose build"),
             rollout.rindex("replace-server --no-build"),
         )
+        # Shared before the running server is asked: a refused replacement must
+        # not cost the next host a compile.
         self.assertLess(
-            rollout.rindex("replace-server --no-build"),
+            rollout.index("docker compose build"),
             rollout.index("shared-image push"),
+        )
+        self.assertLess(
+            rollout.index("shared-image push"),
+            rollout.rindex("replace-server --no-build"),
         )
         # Hosts started together go one at a time: the turn covers the lookup,
         # the build and the push, and a cluster member's return to health.
@@ -1070,6 +1078,25 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertNotEqual(code, 0)
         self.assertFalse(up_marker.exists())
+
+    def test_docker_up_shares_its_build_when_the_replacement_is_refused(self):
+        # The cluster refuses a replacement while another voter is down. The
+        # image is finished by then, and every other host needs the same one.
+        # A push that dies must not stop the replacement either.
+        for replace_exit, push_exit in ((0, 0), (1, 0), (0, 1)):
+            with self.subTest(replace_exit=replace_exit, push_exit=push_exit):
+                code, _, _, _, up_marker, _ = self._run_rollout_recipe(
+                    "docker-up",
+                    "replace-server --no-build",
+                    proof_exit=0,
+                    shared_image="share " + "a" * 40,
+                    replace_exit=replace_exit,
+                    push_exit=push_exit,
+                )
+                self.assertEqual(code, replace_exit)
+                self.assertTrue((up_marker.parent / "compose-build-ran").exists())
+                self.assertTrue(up_marker.exists())
+                self.assertTrue((up_marker.parent / "shared-image-push-ran").exists())
 
     def test_prebuilt_image_rollout_matching_revision_proves_then_replaces(self):
         commands = make_dry_run_commands("docker-image-up")
@@ -2571,7 +2598,7 @@ assert.equal(context.ACT_TIMER, null);
         measure = jobs["rust_coverage"]
         self.assertIn("runs-on: [ci-nonvoter-heavy-amd64]\n", measure)
         self.assertNotIn("    container:", measure)
-        self.assertIn("timeout-minutes: 240", measure)
+        self.assertIn("timeout-minutes: 180", measure)
         self.assertIn("needs.scope.outputs.measure_coverage == 'true'", measure)
         self.assertIn("scripts/unit-coverage --qualification", measure)
         # Coverage selects the cache on the host before launching the pinned image.
@@ -3626,7 +3653,7 @@ assert.equal(context.ACT_TIMER, null);
         # 13 snapshot-metrics regressions, plus the two snapshot-builder cleanup
         # contracts from the dead-Raft-core exit (10af9426b) and the two
         # generation-odd restore/install contracts from patch 27 (88b29a2fc).
-        self.assertIn("PLURX_EXPECT_TEST_COUNT=17", snapshot_metrics[0])
+        self.assertIn("PLURX_EXPECT_TEST_COUNT=18", snapshot_metrics[0])
         self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', workflow)
 
     def test_split_cluster_lanes_execute_and_propagate_the_exact_inventory(self):

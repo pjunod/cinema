@@ -1,5 +1,6 @@
 //! Process-local sharing transport. Saved enablement is never a readiness gate.
 use crate::clock::clock_ms;
+use crate::http::shared_receiver_refusal::{ReceiverSourceStartError, ReceiverStartReason};
 use crate::serving_fence::{SpanOutcome, UnknownSpan};
 use crate::state::AppState;
 use plurx_core::{
@@ -103,6 +104,12 @@ pub(crate) struct SharingManager {
     pub(crate) network_observation: Mutex<crate::sharing_network::NetworkObservation>,
     /// What the last cleanup pass could not finish.
     pub(crate) network_swept: Mutex<crate::sharing_network::Swept>,
+    /// The nodes with a recorded address that are missing from the roster, and
+    /// since when this process has seen that.
+    pub(crate) departed_since: Mutex<std::collections::BTreeMap<String, u64>>,
+    /// The departed nodes' addresses whose devices Tailscale still had, and
+    /// when it was asked.
+    pub(crate) departed_addresses: Mutex<Option<(Vec<String>, i64)>>,
     /// The designated key holder this node misses from the roster, and since
     /// when.
     pub(crate) network_holder_absent: Mutex<Option<(String, i64)>>,
@@ -259,26 +266,28 @@ impl SharingManager {
             ) -> Result<(), crate::sharing_client::PeerError>
             + Send,
         mut retrying: impl FnMut(crate::sharing_client::StartRetry) -> bool + Send,
-    ) -> Result<ReceiverSourceStartResult, crate::sharing_client::PeerError> {
+    ) -> Result<ReceiverSourceStartResult, ReceiverSourceStartError> {
         use crate::sharing_client::{PeerConnection, PeerError, StartRetry};
+        use ReceiverStartReason as Reason;
         let ReceiverSourceStartRequest {
             request_json,
             connection_lifetime,
             clock,
             rejoin_window,
         } = request;
-        let expected = receiver_source_request(intent, request_json)?;
+        let expected =
+            receiver_source_request(intent, request_json).map_err(|_| Reason::RecordInvalid)?;
         if owner.incarnation_id != intent.recipe.source_request_id.to_string()
             || owner.owner_node_id != state.node_id
         {
-            return Err(PeerError::Authentication);
+            return Err(Reason::BindingMismatch.into());
         }
         let import = state
             .store
             .sharing_import(intent.scope.import_id)
             .await
-            .map_err(|_| PeerError::Unavailable)?
-            .ok_or(PeerError::Unavailable)?;
+            .map_err(|_| Reason::StoreUnavailable)?
+            .ok_or(Reason::AuthorityAbsent)?;
         let summary = &import.summary;
         if summary.state != "active"
             || summary.source_server_id != intent.scope.source_server_id
@@ -289,16 +298,16 @@ impl SharingManager {
             || summary.claim_id != intent.scope.claim_id
             || summary.remote_grant_id != Some(intent.scope.remote_grant_id)
         {
-            return Err(PeerError::Authentication);
+            return Err(Reason::AuthorityAbsent.into());
         }
-        self.ensure_current(state, summary).await?;
+        self.current_import(state, summary).await?;
         let local = state
             .store
             .sharing_identity(clock_ms())
             .await
-            .map_err(|_| PeerError::Unavailable)?;
+            .map_err(|_| Reason::StoreUnavailable)?;
         let credential = ImportCredential::open(self, local.server_id, &import)
-            .map_err(|_| PeerError::Unavailable)?;
+            .map_err(|_| Reason::RecordInvalid)?;
         let source = plurx_core::sharing::SharingIdentity {
             server_id: expected.server_id,
             catalogue_epoch: expected.catalogue_epoch,
@@ -326,7 +335,7 @@ impl SharingManager {
             .verified_endpoint()
             .ok_or(PeerError::IdentityMismatch)?
             .clone();
-        retain_dispatch(&credential.credential, &viewer, &endpoint)?;
+        retain_dispatch(&credential.credential, &viewer, &endpoint).map_err(|_| Reason::Stopped)?;
         // Durable before the first Start byte: a crash after this point must
         // still be able to authenticate the owed End. Only the exact live
         // owner can record it; a refusal or an uncertain commit sends nothing.
@@ -338,13 +347,13 @@ impl SharingManager {
             &viewer,
             &endpoint,
         )
-        .map_err(|_| PeerError::Unavailable)?;
+        .map_err(|_| Reason::RecordInvalid)?;
         let authority = state
             .store
             .prepare_receiver_session_authority(intent.clone())
             .await
-            .map_err(|_| PeerError::Unavailable)?
-            .ok_or(PeerError::Authentication)?;
+            .map_err(|_| Reason::StoreUnavailable)?
+            .ok_or(Reason::AuthorityAbsent)?;
         let mut fresh_owner = owner.clone();
         fresh_owner.now_ms = clock_ms();
         fresh_owner.lease_expires_at_ms = fresh_owner.now_ms.saturating_add(30_000);
@@ -358,12 +367,12 @@ impl SharingManager {
                 },
             )
             .await
-            .map_err(|_| PeerError::Unavailable)?
+            .map_err(|_| Reason::StoreUnavailable)?
         {
             plurx_core::sharing_receiver_sessions::ReceiverSourceWrite::Applied
             | plurx_core::sharing_receiver_sessions::ReceiverSourceWrite::Replay => {}
             plurx_core::sharing_receiver_sessions::ReceiverSourceWrite::Refused => {
-                return Err(PeerError::Authentication);
+                return Err(Reason::WriteRefused.into());
             }
         }
         // One Start, re-posted with the same bytes on the same pinned
@@ -388,7 +397,7 @@ impl SharingManager {
                     let wait = Duration::from_secs(retry.retry_after_secs);
                     let window = window.ok_or(PeerError::Unavailable)?;
                     if !retrying(retry) || tokio::time::Instant::now() + wait >= window {
-                        return Err(error);
+                        return Err(error.into());
                     }
                     tokio::time::sleep(wait).await;
                     // A re-post is a new non-idempotent send (after `Busy`
@@ -403,7 +412,7 @@ impl SharingManager {
                     )
                     .await?;
                     if !retrying(retry) {
-                        return Err(error);
+                        return Err(error.into());
                     }
                 }
                 result => break result?,
@@ -435,15 +444,15 @@ impl SharingManager {
         owner: &plurx_core::sharing_receiver_sessions::ReceiverPendingRenewal,
         summary: &plurx_core::sharing::ImportSummary,
         dispatched: Option<(&str, &plurx_core::secrets::SealedSecret)>,
-    ) -> Result<String, crate::sharing_client::PeerError> {
-        use crate::sharing_client::PeerError;
+    ) -> Result<String, ReceiverSourceStartError> {
+        use ReceiverStartReason as Reason;
         if dispatched.is_some() {
             let current = state
                 .store
                 .sharing_import(intent.scope.import_id)
                 .await
-                .map_err(|_| PeerError::Unavailable)?
-                .ok_or(PeerError::Unavailable)?;
+                .map_err(|_| Reason::StoreUnavailable)?
+                .ok_or(Reason::AuthorityAbsent)?;
             if current.summary.state != "active"
                 || current.summary.source_server_id != summary.source_server_id
                 || current.summary.catalogue_epoch != summary.catalogue_epoch
@@ -451,16 +460,16 @@ impl SharingManager {
                 || current.summary.claim_id != summary.claim_id
                 || current.summary.remote_grant_id != summary.remote_grant_id
             {
-                return Err(PeerError::Authentication);
+                return Err(Reason::AuthorityAbsent.into());
             }
         }
-        self.ensure_current(state, summary).await?;
+        self.current_import(state, summary).await?;
         let authority = state
             .store
             .prepare_receiver_session_authority(intent.clone())
             .await
-            .map_err(|_| PeerError::Unavailable)?
-            .ok_or(PeerError::Authentication)?;
+            .map_err(|_| Reason::StoreUnavailable)?
+            .ok_or(Reason::AuthorityAbsent)?;
         let mut fresh_owner = owner.clone();
         fresh_owner.now_ms = clock_ms();
         fresh_owner.lease_expires_at_ms = fresh_owner.now_ms.saturating_add(30_000);
@@ -468,9 +477,9 @@ impl SharingManager {
             .store
             .renew_pending_receiver_session(&authority, &fresh_owner)
             .await
-            .map_err(|_| PeerError::Unavailable)?
+            .map_err(|_| Reason::StoreUnavailable)?
         {
-            return Err(PeerError::Authentication);
+            return Err(Reason::WriteRefused.into());
         }
         let viewer = state
             .store
@@ -480,11 +489,11 @@ impl SharingManager {
                 intent.user_id,
             )
             .await
-            .map_err(|_| PeerError::Unavailable)?
-            .ok_or(PeerError::Authentication)?;
+            .map_err(|_| Reason::StoreUnavailable)?
+            .ok_or(Reason::AuthorityAbsent)?;
         if let Some((sealed_viewer, envelope)) = dispatched {
             if viewer != sealed_viewer {
-                return Err(PeerError::Authentication);
+                return Err(Reason::BindingMismatch.into());
             }
             match state
                 .store
@@ -496,12 +505,12 @@ impl SharingManager {
                     },
                 )
                 .await
-                .map_err(|_| PeerError::Unavailable)?
+                .map_err(|_| Reason::StoreUnavailable)?
             {
                 plurx_core::sharing_receiver_sessions::ReceiverSourceWrite::Applied
                 | plurx_core::sharing_receiver_sessions::ReceiverSourceWrite::Replay => {}
                 plurx_core::sharing_receiver_sessions::ReceiverSourceWrite::Refused => {
-                    return Err(PeerError::Authentication);
+                    return Err(Reason::WriteRefused.into());
                 }
             }
         }
@@ -526,6 +535,8 @@ impl SharingManager {
             network_invite_lock: tokio::sync::Mutex::new(()),
             network_observation: Mutex::new(Default::default()),
             network_swept: Mutex::new(Default::default()),
+            departed_addresses: Mutex::new(None),
+            departed_since: Mutex::new(Default::default()),
             network_holder_absent: Default::default(),
             network_holder_status: tokio::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1246,6 +1257,34 @@ struct PeerEndpointManifest {
     revision: i64,
     endpoints: Vec<plurx_core::sharing::Endpoint>,
 }
+/// What a Source's address list means for an import that has one already.
+#[derive(Debug, PartialEq, Eq)]
+enum Adoption {
+    Newer,
+    /// The same revision, of which this Cinema was sent only the first
+    /// addresses before its update; now it takes the others too.
+    Rest,
+    Known,
+}
+impl PeerEndpointManifest {
+    fn adoption(&self, import: &plurx_core::sharing::ImportSummary) -> Adoption {
+        use plurx_core::sharing::OLDER_CINEMA_ENDPOINTS;
+        let Some(observed) = import.observed_endpoint_revision else {
+            return Adoption::Newer;
+        };
+        let first = self.endpoints.get(..OLDER_CINEMA_ENDPOINTS);
+        if self.revision > observed {
+            Adoption::Newer
+        } else if self.revision == observed
+            && self.endpoints.len() > OLDER_CINEMA_ENDPOINTS
+            && first == Some(import.endpoints.as_slice())
+        {
+            Adoption::Rest
+        } else {
+            Adoption::Known
+        }
+    }
+}
 impl SharingManager {
     /// The end outbox: tell the Source that an import deleted here has ended.
     /// A `disabled` import that still holds its grant id has not been
@@ -1396,7 +1435,7 @@ impl SharingManager {
         {
             tracing::debug!(import_id = %import.summary.id, code = crate::http::sharing::peer_error_code(&error), "a share's first viewer is not assigned yet; retrying");
         }
-        let manifest: PeerEndpointManifest = peer.endpoints(&credentials.credential).await?;
+        let mut manifest: PeerEndpointManifest = peer.endpoints(&credentials.credential).await?;
         if manifest.server_id != source.server_id
             || manifest.catalogue_epoch != source.catalogue_epoch
         {
@@ -1406,13 +1445,13 @@ impl SharingManager {
         if manifest.revision < 1 {
             return Err(PeerError::InvalidResponse);
         }
-        if import
-            .summary
-            .observed_endpoint_revision
-            .is_some_and(|revision| manifest.revision <= revision)
-        {
-            return Ok(());
-        }
+        manifest.endpoints =
+            crate::sharing_handoff::storable_endpoints(state, manifest.endpoints).await;
+        let revision = match manifest.adoption(&import.summary) {
+            Adoption::Newer => Some(manifest.revision),
+            Adoption::Rest => None,
+            Adoption::Known => return Ok(()),
+        };
         self.ensure_current(state, &import.summary).await?;
         let result = state
             .store
@@ -1420,7 +1459,7 @@ impl SharingManager {
                 import.summary.id,
                 import.summary.endpoint_generation,
                 manifest.endpoints,
-                Some(manifest.revision),
+                revision,
                 clock_ms(),
             )
             .await
@@ -1435,21 +1474,31 @@ impl SharingManager {
         state: &AppState,
         expected: &plurx_core::sharing::ImportSummary,
     ) -> Result<(), crate::sharing_client::PeerError> {
-        use crate::sharing_client::PeerError;
+        self.current_import(state, expected)
+            .await
+            .map_err(|_| crate::sharing_client::PeerError::Unavailable)
+    }
+    /// Whether sharing is on and this import is still the one `expected`
+    /// names, or which of this server's own checks says otherwise.
+    async fn current_import(
+        &self,
+        state: &AppState,
+        expected: &plurx_core::sharing::ImportSummary,
+    ) -> Result<(), ReceiverStartReason> {
         if !enabled(state.store.as_ref())
             .await
-            .map_err(|_| PeerError::Unavailable)?
+            .map_err(|_| ReceiverStartReason::StoreUnavailable)?
         {
-            return Err(PeerError::Unavailable);
+            return Err(ReceiverStartReason::AuthorityAbsent);
         }
         let current = tokio::time::timeout(
             Duration::from_secs(1),
             state.store.sharing_import(expected.id),
         )
         .await
-        .map_err(|_| PeerError::Unavailable)?
-        .map_err(|_| PeerError::Unavailable)?
-        .ok_or(PeerError::Unavailable)?;
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
+        .ok_or(ReceiverStartReason::AuthorityAbsent)?;
         if current.summary.lifecycle_generation != expected.lifecycle_generation
             || current.summary.endpoint_generation != expected.endpoint_generation
             || current.summary.claim_id != expected.claim_id
@@ -1458,7 +1507,7 @@ impl SharingManager {
                 "claiming" | "pending" | "active"
             )
         {
-            return Err(PeerError::Unavailable);
+            return Err(ReceiverStartReason::AuthorityAbsent);
         }
         Ok(())
     }
@@ -3568,6 +3617,46 @@ mod catalogue_cache_tests {
         assert!(cache.fresh(&key(2048), now).is_none());
         assert!(cache.entries.is_empty());
         assert_eq!(cache.bytes, 0);
+    }
+    #[test]
+    fn an_updated_cinema_takes_the_addresses_it_was_not_sent_before() {
+        use super::{Adoption, PeerEndpointManifest};
+        let endpoint = |last: u8| plurx_core::sharing::Endpoint {
+            ipv4: std::net::Ipv4Addr::new(100, 64, 0, last),
+            ipv6: None,
+            ts_fqdn: format!("node{last}.tail123.ts.net"),
+            port: 32443,
+            spki_sha256: format!("{last:x}").repeat(64),
+        };
+        let list = |count| (1..=count).map(endpoint).collect::<Vec<_>>();
+        let import = |observed, count| plurx_core::sharing::ImportSummary {
+            id: uuid::Uuid::new_v4(),
+            source_server_id: uuid::Uuid::new_v4(),
+            catalogue_epoch: uuid::Uuid::new_v4(),
+            source_name: "Fixture".into(),
+            claim_id: uuid::Uuid::new_v4(),
+            remote_grant_id: None,
+            state: "active".into(),
+            assignment_generation: 1,
+            lifecycle_generation: 1,
+            endpoint_generation: 1,
+            observed_endpoint_revision: observed,
+            endpoints: list(count),
+        };
+        let manifest = |count| PeerEndpointManifest {
+            server_id: uuid::Uuid::new_v4(),
+            catalogue_epoch: uuid::Uuid::new_v4(),
+            revision: 7,
+            endpoints: list(count),
+        };
+        assert_eq!(manifest(6).adoption(&import(None, 4)), Adoption::Newer);
+        assert_eq!(manifest(6).adoption(&import(Some(6), 4)), Adoption::Newer);
+        assert_eq!(manifest(6).adoption(&import(Some(7), 4)), Adoption::Rest);
+        assert_eq!(manifest(6).adoption(&import(Some(7), 6)), Adoption::Known);
+        // The administrator's own choice of addresses stays.
+        assert_eq!(manifest(6).adoption(&import(Some(7), 3)), Adoption::Known);
+        assert_eq!(manifest(4).adoption(&import(Some(7), 4)), Adoption::Known);
+        assert_eq!(manifest(6).adoption(&import(Some(8), 4)), Adoption::Known);
     }
     #[test]
     fn sharing_catalogue_cache_key_separates_full_authority_and_request() {

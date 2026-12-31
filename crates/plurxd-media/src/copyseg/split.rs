@@ -35,11 +35,20 @@ impl NativeSplitAuthor {
         init: Init,
         eac3_channels: Option<u16>,
     ) -> Result<Self, fmp4::Fmp4Error> {
+        Self::with_video_format(
+            init,
+            eac3_channels,
+            fmp4::video_splice::SpliceVideoFormat::new,
+        )
+    }
+
+    fn with_video_format(
+        init: Init,
+        eac3_channels: Option<u16>,
+        format: fn(&Init, u32) -> Result<fmp4::video_splice::SpliceVideoFormat, fmp4::Fmp4Error>,
+    ) -> Result<Self, fmp4::Fmp4Error> {
         let (tracks, audio_facts) = project_split_tracks(init, eac3_channels)?;
-        let video = std::sync::Arc::new(fmp4::video_splice::SpliceVideoFormat::new(
-            tracks.video_init(),
-            48_000,
-        )?);
+        let video = std::sync::Arc::new(format(tracks.video_init(), 48_000)?);
         Ok(Self {
             tracks,
             audio_facts,
@@ -163,6 +172,32 @@ impl RollingSplitAuthor {
         } else {
             NativeSplitAuthor::with_selected_audio(init, eac3_channels).map(Self::NativeFel)
         }
+    }
+
+    /// Author the pair a takeover has to reproduce. A session issued before
+    /// the shared picture constraints keeps the video init its viewer opened,
+    /// and only when that init is exactly the issued one.
+    pub fn new_for_issued(
+        init: Init,
+        unprocessed: bool,
+        eac3_channels: Option<u16>,
+        issued_video: Option<&str>,
+    ) -> Result<(NativeSplitInitIds, Self), fmp4::Fmp4Error> {
+        let author = Self::new(init.clone(), unprocessed, eac3_channels)?;
+        let ids = author.init_ids()?;
+        if unprocessed || issued_video.is_none_or(|issued| issued == ids.video) {
+            return Ok((ids, author));
+        }
+        let earlier = Self::NativeFel(NativeSplitAuthor::with_video_format(
+            init,
+            eac3_channels,
+            fmp4::video_splice::SpliceVideoFormat::with_ordinary_constraints,
+        )?);
+        let earlier_ids = earlier.init_ids()?;
+        if issued_video == Some(earlier_ids.video.as_str()) {
+            return Ok((earlier_ids, earlier));
+        }
+        Ok((ids, author))
     }
 
     pub fn new_unprocessed(

@@ -65,6 +65,13 @@ async fn encoded_preparation_consumer(with_live_pressure: bool) {
     let encoding = manager.resolve_encoded_output_test(&selected, &resolved_file).await.expect("actual resolver");
     selected.audio_delivery = encoding.options.audio.clone();
     assert!(selected.candidate_context.is_none());
+    // A reservation the budget can never hold is not queued, nor cut down to
+    // the whole budget, which would then have to be empty.
+    let mut tight = settings();
+    tight.output_budget_bytes = crate::vodserve::retained::encoded_output_cap(resolved_file.size).expect("cap") - 1;
+    assert!(manager.enqueue_encoded_output(&selected, &resolved_file, &tight, &encoding).await.expect("refusal").is_none());
+    assert!(store.list_jobs(JobQuery { node_id: None, state: None, kind: Some(JobKind::EncodedOutputPrepare),
+        after_id: None, limit: 10 }).await.expect("jobs").jobs.is_empty());
     manager.enqueue_encoded_output(&selected, &resolved_file, &settings(), &encoding).await.expect("queue");
     manager.enqueue_encoded_output(&selected, &resolved_file, &settings(), &encoding).await.expect("dedup");
     let jobs = store.list_jobs(JobQuery { node_id: None, state: None, kind: Some(JobKind::EncodedOutputPrepare),
@@ -80,7 +87,7 @@ async fn encoded_preparation_consumer(with_live_pressure: bool) {
     let active = crate::background_jobs::ActiveBackgroundJob::start(Arc::clone(&store), Arc::new(CopyPreparationAuthority),
         claimed.token.clone().expect("token"), tokio::time::Instant::now() + Duration::from_secs(45),
         JobKind::EncodedOutputPrepare).await.expect("owner");
-    let heavy = manager.admit_encoded_preparation().expect("existing heavy lane");
+    let heavy = manager.admit_encoded_preparation().await.expect("existing heavy lane");
     let observation = manager.copy_preparation_attachment_observation();
     assert!(manager.produce_encoded_output_job(&file, &claimed, active.fence(),
         Instant::now() + Duration::from_secs(40), observation).await.expect("actual encoded worker"));
@@ -335,6 +342,7 @@ async fn automatic_encoded_canonical_carrier_survives_claim_completion_and_new_a
     .expect("owner");
     let heavy = manager
         .admit_encoded_preparation()
+        .await
         .expect("existing heavy lane");
     let observation = manager.copy_preparation_attachment_observation();
     assert!(manager

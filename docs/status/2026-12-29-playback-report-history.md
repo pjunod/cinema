@@ -1,0 +1,1 @@
+- **2026-12-29 · Playback evidence in reports:** Claude, E-3BFA9A5F62, PR #3227. Viewer reports carry why playback stopped and recent refusals; an administrator can export earlier playback. Next: land, deploy. [Contract](../API.md#earlier-playback-on-this-server).

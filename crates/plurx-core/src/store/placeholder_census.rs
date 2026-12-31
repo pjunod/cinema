@@ -2387,10 +2387,13 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // 108 -> 109: analysis_history's CTE is now a censused helper, so its page
 // query is judged at all; before, the imported constant hid it. It prepares
 // ?1..?9 and binds exactly nine values in the following query_map call.
-// 109 -> 110: dv_conversion::dv_committed_cleanup_candidates prepares its keyset page
+// 109 -> 110: media::scan_show_candidates (series identity) prepares its
+// ?1..?4 SELECT, then binds exactly [library_id, series_tmdb, title, year] in
+// the following query_map call. The store contract runs it on both backends.
+// 110 -> 111: dv_conversion::dv_committed_cleanup_candidates prepares its keyset page
 // SELECT, then binds its cursor and limit in the following query_map call. The
 // store contract runs it on both backends.
-const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 110;
+const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 111;
 
 #[test]
 fn every_sqlite_placeholder_and_local_binding_arity_is_valid() {

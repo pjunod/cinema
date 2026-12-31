@@ -192,6 +192,10 @@ export_for_test_support! {
     }
 }
 
+/// A complete scan ruled out full-layer reconstruction. This also covers
+/// inconsistent layers, so clients cannot infer MEL from this code.
+pub const NO_FEL_CODE: &str = "dv_no_full_layer";
+
 pub fn vod_refusal(error: &str) -> Option<(&str, &str)> {
     let classified = error.strip_prefix(VOD_REFUSAL_PREFIX)?;
     let (code, message) = classified.split_once(": ")?;
@@ -199,6 +203,26 @@ pub fn vod_refusal(error: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((code, message))
+}
+
+/// Separates what a media tool's failure says from the tool's own log.
+const HELPER_LOG: &str = "; helper log: ";
+
+/// A media tool's failure with its own stderr. Those lines can name the
+/// server's executables, libraries and devices, so they are for the log;
+/// [`without_helper_log`] is what a viewer may read.
+pub fn with_helper_log(what: &str, log: Option<&str>) -> String {
+    match log {
+        Some(log) => format!("{what}{HELPER_LOG}{log}"),
+        None => what.to_owned(),
+    }
+}
+
+/// `reason` up to the tool log [`with_helper_log`] added, if any.
+pub fn without_helper_log(reason: &str) -> &str {
+    reason
+        .split_once(HELPER_LOG)
+        .map_or(reason, |(what, _)| what)
 }
 
 /// Process-private continuation data for a missing exact FEL quality receipt.

@@ -1,7 +1,7 @@
 # Vendored Hiqlite 0.14.0
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries forty-four patches for clustered deployments. An
+Apache-2.0. Plurx carries forty-five patches for clustered deployments. An
 upstream release can retire the fourteen generic bugs and the one dependency-only
 constraint. Twenty-nine patches encode Plurx policies.
 
@@ -55,6 +55,7 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 42 | A retained voter's stop does not wait behind its own client queue | plurx policy | — | Never; it corrects the retained-startup drain Plurx added. |
 | 43 | A node holds a committed entry its own storage refuses | generic bug | pending M6 | Upstream release never advances the applied index past an entry that failed for a node-local reason (full disk, I/O, memory, damaged file). |
 | 44 | A voter holding a refused entry reports it, campaigns last and can hand off | plurx policy | — | Never; Plurx moves leadership off a node whose storage refuses entries, and only this crate knows that it does. |
+| 45 | Read cut pinned at one log entry | plurx policy | — | Never; Plurx compares the contents of its replicas at one applied index. Retire it once upstream can hand out a read-only view of the database at a named entry. |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -837,12 +838,24 @@ patch description remains the historical/local contract; row 19 stays
   `src/store/mod.rs`, `src/store/state_machine/sqlite/state_machine.rs`,
   `src/store/state_machine/sqlite/writer.rs`, `src/helpers.rs`,
   `src/proposal_gate.rs`, `src/client/mgmt.rs`.
+- `NodeConfig::applied_cut_table` names one table. When the writer commits an
+  entry that inserted into it, it opens a read-only connection and its read
+  transaction before it takes the next request, and hands it to the receiver
+  from `Client::local_db_applied_cuts`. Every node applies the entry at the
+  same index, so the views of two nodes are comparable. Nothing is pinned
+  without a receiver, for a failed entry, or while an earlier cut is held. A
+  snapshot install and a shutdown raise the cut's stop flag. Snapshot builds
+  open their read mark through the same helper. The
+  `a_cut_is_the_database_at_its_own_entry` test covers it.
+  Files: `src/applied_cut.rs`, `src/applied_mark.rs`, `src/config.rs`,
+  `src/config_toml.rs`, `src/client/mgmt.rs`, `src/lib.rs`,
+  `src/store/mod.rs`, `src/store/state_machine/sqlite/writer.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
 upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34, 36, 41 and 43: the
 `generic bug` and `dependency-only` kinds) have met their drop conditions in
 releases Plurx has upgraded to. Second, none of the `plurx policy` rows
-(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39, 40, 42 and 44)
+(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39, 40, 42, 44 and 45)
 still needs a patch. Their drop condition is `Never` by design (ARCHITECTURE §7 decision 10), so no
 upstream release retires them on its own: a policy row leaves only when
 upstream offers a way to express it without patching this source, or when the

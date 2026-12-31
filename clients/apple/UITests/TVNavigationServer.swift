@@ -28,6 +28,8 @@ final class TVNavigationServer: @unchecked Sendable {
     private let titleLogo: Bool
     /// A Home with titles in progress, a season of episodes and real files.
     private let showcase: Bool
+    /// The showcase Home at the size of a real one: long rows, and several.
+    private let fullHome: Bool
     /// A lineup that looks like one: twelve stations with formats, synopses
     /// and programmes of different lengths. `news` is the one that tunes.
     private let liveLineup: Bool
@@ -62,7 +64,7 @@ final class TVNavigationServer: @unchecked Sendable {
     var requests: [String] { queue.sync { requestCounts.keys.sorted() } }
     func requestCount(_ path: String) -> Int { queue.sync { requestCounts[path, default: 0] } }
 
-    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, sharedFilms: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false, titleBackdrop: Bool = false, titleLogo: Bool = false, showcase: Bool = false, liveLineup: Bool = false, playableEpisode: Bool = false, channelLineup: ChannelLineup? = nil) throws {
+    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, sharedFilms: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false, titleBackdrop: Bool = false, titleLogo: Bool = false, showcase: Bool = false, fullHome: Bool = false, liveLineup: Bool = false, playableEpisode: Bool = false, channelLineup: ChannelLineup? = nil) throws {
         self.itemCount = itemCount
         self.includeShows = includeShows
         self.failSearch = failSearch
@@ -73,7 +75,8 @@ final class TVNavigationServer: @unchecked Sendable {
         self.guideChannelCount = guideChannelCount
         self.titleBackdrop = titleBackdrop
         self.titleLogo = titleLogo
-        self.showcase = showcase
+        self.showcase = showcase || fullHome
+        self.fullHome = fullHome
         self.liveLineup = liveLineup
         self.channelLineup = channelLineup
         self.playableEpisode = playableEpisode
@@ -532,8 +535,9 @@ final class TVNavigationServer: @unchecked Sendable {
         let season: [String: Any] = ["id": 700, "library_id": 2, "parent_id": 699, "kind": "season", "title": "Season 2", "season_number": 2,
                                      "child_count": Self.showcaseEpisodes.count]
         if channelLineup != nil { show["poster"] = "/api/v1/images/showcase-0-poster.png" }
-        if path == "/api/v1/shared/libraries" { return ["libraries": []] }
+        if path == "/api/v1/shared/libraries", !playableShared { return ["libraries": []] }
         if path == "/api/v1/items/704/scrobble" { return ["ok": true, "updated": 1] }
+        if fullHome, let body = fullHomeResponse(path) { return body }
         if path == "/api/v1/hubs" {
             return ["continue_watching": [showcaseEpisode(3)] + (0..<4).map(showcaseFilm),
                     "next_up": [], "recently_added": (0..<Self.showcaseRecent).map(showcaseFilm)]
@@ -557,6 +561,20 @@ final class TVNavigationServer: @unchecked Sendable {
         case 801..<(801 + Self.showcaseFilms.count):
             return ["item": showcaseFilm(id - 801), "files": showcaseFiles(id: id, durationMs: 6_900_000 + (id - 801) * 420_000)
                 .map { $0.merging(["available": channelLineup == nil || id != Self.lostItem]) { $1 } }]
+        default: return nil
+        }
+    }
+
+    private func fullHomeResponse(_ path: String) -> [String: Any]? {
+        let films = (0..<24).map(showcaseFilm)
+        switch path {
+        case "/api/v1/hubs": return ["continue_watching": [showcaseEpisode(3)] + films.prefix(19), "next_up": [], "recently_added": films]
+        case "/api/v1/lists/watchlist", "/api/v1/lists/favorites": return ["items": films]
+        case "/api/v1/home/rows":
+            let ids = 1...4
+            return ["layout": ["continue_watching", "watchlist", "favorites", "recently_added"].map { ["key": $0, "visible": true] }
+                        + ids.map { ["key": "row:\($0)", "visible": true] },
+                    "rows": Dictionary(uniqueKeysWithValues: ids.map { (String($0), ["title": "Collection \($0)", "total": 60, "items": films] as [String: Any]) })]
         default: return nil
         }
     }

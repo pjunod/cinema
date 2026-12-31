@@ -6,8 +6,12 @@
 //! node: `ready`, `downloading`, `failed` (with a reason), `unsupported`, or
 //! `unknown` when the node's observation is unavailable or predates
 //! self-install.
+//!
+//! A learner has no state here: it never runs AI subtitle work, so it is not a
+//! server that could become ready. Its worker still reports what the settings
+//! need, usually as `waiting_for_worker`, which on a voter is a passing wait.
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn rank(state: &str) -> u8 {
     match state {
@@ -73,9 +77,21 @@ fn node(row: &Value, hostnames: Option<&BTreeMap<String, String>>) -> Value {
 ///
 /// `hostnames` is the roster's machine names by node id, or `None` for a reader
 /// who may not see machine names; each `label` is then the node id.
-pub fn build(rows: &[Value], hostnames: Option<&BTreeMap<String, String>>) -> Value {
+///
+/// `learners` are the ids of the rows whose node is a learner; they are left
+/// out of both `nodes` and `summary`.
+pub fn build(
+    rows: &[Value],
+    learners: &BTreeSet<String>,
+    hostnames: Option<&BTreeMap<String, String>>,
+) -> Value {
     let nodes = rows
         .iter()
+        .filter(|row| {
+            row["node_id"]
+                .as_str()
+                .is_none_or(|node_id| !learners.contains(node_id))
+        })
         .map(|row| node(row, hostnames))
         .collect::<Vec<_>>();
     let count = |state: &str| nodes.iter().filter(|node| node["state"] == state).count();
@@ -117,7 +133,7 @@ mod tests {
             json!({"node_id":"f","label":"Old peer","observed_at_ms":1,"cores":2}),
             json!({"node_id":"g","label":"Nothing needed","observed_at_ms":1,"requirements":[]}),
         ];
-        let readiness = build(&rows, Some(&BTreeMap::new()));
+        let readiness = build(&rows, &BTreeSet::new(), Some(&BTreeMap::new()));
         let nodes = readiness["nodes"].as_array().expect("nodes");
         assert_eq!(nodes.len(), 7);
         for node in nodes {
@@ -175,7 +191,7 @@ mod tests {
             json!({"node_id":"c","label":"lab3","observed_at_ms":1,"requirements":[]}),
         ];
         let labels = |hostnames: Option<&BTreeMap<String, String>>| {
-            build(&rows, hostnames)["nodes"]
+            build(&rows, &BTreeSet::new(), hostnames)["nodes"]
                 .as_array()
                 .expect("nodes")
                 .iter()
@@ -188,5 +204,44 @@ mod tests {
         ]);
         assert_eq!(labels(Some(&roster)), ["lab1", "lab2", "lab3"]);
         assert_eq!(labels(None), ["a", "b", "c"]);
+    }
+
+    /// Settings said "Ready on 3 of 4 servers" for good: the fourth was a
+    /// learner, which never runs AI subtitle work and never installs a model.
+    /// A voter that reports the same wait, or no answer at all, still counts.
+    #[test]
+    fn a_learner_is_not_a_server_waiting_to_become_ready() {
+        let waiting = |node_id: &str| {
+            json!({"node_id":node_id,"observed_at_ms":1,"requirements":[
+                {"model_id":"small","state":"downloading","reason":"waiting_for_worker"}]})
+        };
+        let rows = vec![
+            json!({"node_id":"voter","observed_at_ms":1,"requirements":[
+                {"model_id":"small","state":"ready","reason":null,"tested_at_ms":1}]}),
+            waiting("learner"),
+            json!({"node_id":"silent-learner","observed_at_ms":null}),
+            waiting("paused-voter"),
+            json!({"node_id":"silent-voter","observed_at_ms":null}),
+        ];
+        let learners = BTreeSet::from(["learner".to_owned(), "silent-learner".to_owned()]);
+        let readiness = build(&rows, &learners, None);
+        let states = readiness["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .map(|node| (node["node_id"].as_str(), node["state"].as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states,
+            [
+                (Some("voter"), Some("ready")),
+                (Some("paused-voter"), Some("downloading")),
+                (Some("silent-voter"), Some("unknown")),
+            ]
+        );
+        assert_eq!(
+            readiness["summary"],
+            json!({"nodes":3,"ready":1,"downloading":1,"failed":0,"unsupported":0,"unknown":1})
+        );
     }
 }

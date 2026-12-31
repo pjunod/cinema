@@ -1,6 +1,6 @@
 # Sharing own node — Docker Cinema joins Tailscale itself, no host worker
 
-**Status:** Docker slices A–F implemented; direct macOS and Linux installs (section 5) implemented, not yet run against real Tailscale · **Updated:** 2026-12-24
+**Status:** Docker slices A–F implemented; direct macOS and Linux installs (section 5) shipped in 0.13.0, trials on a real Tailscale account still open · **Updated:** 2026-12-30
 
 Supersedes the Docker half of [host setup](SHARING-HOST-SETUP.md). Direct macOS
 and Linux installs may use either path ([section 5](#5-direct-macos-and-linux-installs)).
@@ -111,7 +111,7 @@ while running) and reports it in Settings; restore guidance says to stop the
 old one first.
 
 **Cluster.** One device per Docker node. This matches the existing contract: the
-manifest holds up to four endpoints, `select_devices` requires exactly one
+manifest holds one endpoint per serving node, `select_devices` requires exactly one
 non-external device per endpoint, and `issue_inner` creates one device invite per
 distinct FQDN. One shared node would need one node key in several processes,
 which Tailscale disconnects. The API key is sealed in one node's data
@@ -196,6 +196,32 @@ key's Tailscale user); it then keeps Tailscale's default key expiry until the
 holder can act for it. All of the cluster's devices must belong to the key's user and tailnet,
 which `select_devices` requires; a mismatch fails closed with
 `sharing_network_device_mismatch`. Recipients accept one share per serving node.
+
+The published list has no fixed length, and a new invitation shares the device
+of each address. When a node leaves the cluster, the holder deletes its device as above
+and then takes its address off the list, so the invitation is not refused. It removes an address only when the name is a
+Cinema device's (`cinema-<server>-<member>`), no committed member has it, and
+the complete listing of the key's own tailnet has no such device. The list
+is never emptied: a last old address goes once a member's is beside it.
+
+Each node also records the address it publishes in the replicated setting
+`sharing.endpoint.node.<node>`. Any other member takes the recorded address of a node
+that has been out of the roster for ten minutes off the list, whatever its name
+and whether or not its device still exists, so this covers a node on its host's
+own Tailscale. Once every member has a record, the holder's check above applies
+to every published name that is nobody's.
+
+Only message sizes bound the list (about a hundred addresses in an invitation).
+Releases before this one refuse more than four, so:
+
+- the list grows past four only once every member has an address record, which
+  only this release writes; until then a further node waits;
+- a cluster saves another Cinema's longer list, from an invitation or a
+  refresh, under the same condition, and its first four before that;
+- a recipient's request says that it reads any number
+  (`cinemashare-endpoints: all`); one that does not say so gets the first four;
+- an invitation for an older Cinema is created with `older_recipient: true` and
+  carries the first four. The recipient takes the others after its update.
 
 ### Cluster-wide account link (2026-12-23)
 
@@ -368,8 +394,8 @@ directory which process answers, and ends it if it is a `tailscaled`.
 4. The owner ends the old connection: the address is unpublished, Cinema's Serve
    rule is removed from the host, and the host device's shares end.
 
-A Cinema that already publishes four addresses cannot add the new one, so this
-server stays on the host's Tailscale. Until step 4 the owner can go back with
+While a server in the cluster runs an earlier release, a list of four addresses
+cannot take the new one, so this server stays on the host's Tailscale. Until step 4 the owner can go back with
 nothing lost. After it, going back needs a new device link for each share again.
 Going back is refused when the computer has no Tailscale installed, because
 nothing waits for the host to be ready as step 1 does for the node; a host that

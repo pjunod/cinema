@@ -739,8 +739,7 @@ async fn a_30_gib_copy_is_claimed_and_reserved_beside_retained_output() {
     capabilities.scratch_bytes = i64::MAX;
     match crate::background_jobs::claim_pretranscode(
         Arc::clone(&store), Arc::new(CopyPreparationAuthority), &manager, "test-local",
-        &[JobKind::CopyOutputPrepare], &capabilities, i64::MAX, remaining as i64, &[],
-    ).await.expect("claim pass") {
+        &[JobKind::CopyOutputPrepare], &capabilities, i64::MAX, remaining as i64, &[], &mut Default::default(),).await.expect("claim pass") {
         Some(crate::background_jobs::PreparationClaim::Copy(job, active, _)) => {
             assert_eq!(job.id, row.id);
             active.finish().await;
@@ -813,8 +812,7 @@ async fn claim_pretranscode_honors_allowed_kinds() {
         async move {
             crate::background_jobs::claim_pretranscode(
                 store, Arc::new(CopyPreparationAuthority), manager, "test-local",
-                allowed, &capabilities, i64::MAX, i64::MAX, &[],
-            ).await.expect("claim pass")
+                allowed, &capabilities, i64::MAX, i64::MAX, &[], &mut Default::default(),).await.expect("claim pass")
         }
     };
     assert!(claim(&[JobKind::TranscodePrepare]).await.is_none(),
@@ -822,8 +820,7 @@ async fn claim_pretranscode_honors_allowed_kinds() {
     // An output lane whose retained registry is full does not claim either.
     let full = crate::background_jobs::claim_pretranscode(
         Arc::clone(&store), Arc::new(CopyPreparationAuthority), &manager, "test-local",
-        &[JobKind::CopyOutputPrepare], &capabilities, i64::MAX, 0, &[],
-    ).await.expect("claim pass");
+        &[JobKind::CopyOutputPrepare], &capabilities, i64::MAX, 0, &[], &mut Default::default(),).await.expect("claim pass");
     assert!(full.is_none(), "output rows are bounded by the retained registry's remainder");
     match claim(&[JobKind::CopyOutputPrepare]).await {
         Some(crate::background_jobs::PreparationClaim::Copy(_, active, _)) => active.finish().await,
@@ -853,6 +850,7 @@ async fn the_claim_and_the_waiting_reason_share_one_capacity_rule() {
         let claim = crate::background_jobs::claim_pretranscode(
             Arc::clone(&store), Arc::new(CopyPreparationAuthority), &manager, "test-local",
             &[JobKind::CopyOutputPrepare], &capabilities, i64::MAX, capacity, &[],
+            &mut Default::default(),
         ).await.expect("claim pass");
         assert_eq!(claim.is_some(), fits, "scratch {scratch}, capacity {capacity}");
         if let Some(crate::background_jobs::PreparationClaim::Copy(_, active, _)) = claim {

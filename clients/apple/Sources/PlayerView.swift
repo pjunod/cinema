@@ -881,6 +881,7 @@ struct PlayerView: View {
     @EnvironmentObject private var remoteNavigation: RemoteNavigationCoordinator
     @EnvironmentObject private var remotePlayback: RemotePlaybackAdapter
     @State private var remoteOwner = UUID()
+    @State private var encoreBottomStrip: CGFloat = 0
     @State private var remoteTrackMenu: CinemaRemoteTrackKind?
     @State private var networkPreview = RemotePreviewOwnership()
     @Environment(\.dismiss) private var dismiss
@@ -907,6 +908,7 @@ struct PlayerView: View {
     var initialCapabilities: CapabilitySnapshot? = nil
     var returnToChannel: (() -> Void)? = nil
     var onPlayNext: ((PlayContext) -> Void)?
+    var onReturnToSeries: ((Int) -> Void)?
     /// Hands the owning detail screen the last on-screen position immediately.
     /// The server progress write is intentionally best-effort and asynchronous;
     /// without this handoff the still-present detail view keeps rendering the
@@ -998,7 +1000,8 @@ struct PlayerView: View {
                 presentationTargetChanged: { width, height in
                     controller.updatePresentationTarget(widthPx: width, heightPx: height)
                 },
-                captionClearance: playbackInfoCaptionClearance
+                captionClearance: playbackInfoCaptionClearance,
+                bottomChromeHeight: showStats || pictureInPicture.isActive ? 0 : encoreBottomStrip
             )
                 .ignoresSafeArea()
                 // The panel refits the picture by transform alone, so the
@@ -1123,10 +1126,8 @@ struct PlayerView: View {
                             guard let onPlayNext else { finishPlayback(); return }
                             finishPlayback(continuingPlayback: true) { onPlayNext(context) }
                         },
-                        onClose: {
-                            self.upNext = nil
-                            finishPlayback()
-                        }
+                        onClose: { finishPlayback() },
+                        onCancel: cancelUpNext
                     )
                     .id(upNext.item.id)
                 }
@@ -1138,14 +1139,17 @@ struct PlayerView: View {
             }
         }
         .marqueeDarkGround()
+        #if os(iOS)
+        .onPreferenceChange(EncoreBottomStripHeight.self) { encoreBottomStrip = $0 }
+        .modifier(EncoreSubtitlePresentation(presented: compactSubtitles, scope: remoteScope + ":tracks",
+                                             trackCount: controller.subtitles.count, choices: { panelChoices(.subtitles) },
+                                             onDismiss: finishTrackPanel))
+        #endif
         .diagnosticReportHost(owner: "player")
         .remoteScope(remoteScope)
         .background(RemoteOwnedPresentationProbe(navigation: remoteNavigation, token: remoteOwner, scope: remoteScope))
         .remoteRestricted(showStats)
-        .remoteChoicePresentation(isPresented: remotePanelOpen, scope: remoteScope + (remoteTrackMenu == nil ? ":more" : ":tracks"), backdrop: .video, onDismiss: {
-            if pendingCaptionTools { pendingCaptionTools = false; showingCaptionTools = true }
-            runAfterMore()
-        }) {
+        .remoteChoicePresentation(isPresented: remotePanelOpen, scope: remoteScope + (remoteTrackMenu == nil ? ":more" : ":tracks"), backdrop: .video, onDismiss: finishTrackPanel) {
             if let kind = remoteTrackMenu {
                 RemoteChoicePanel(scope: remoteScope + ":tracks", title: kind.rawValue.capitalized, choices: panelChoices(kind))
             }
@@ -1412,7 +1416,9 @@ struct PlayerView: View {
                         return
                     }
                     hideControls()
-                    upNext = next
+                    withAnimation(model.layout == .encore && !UIAccessibility.isReduceMotionEnabled ? .easeInOut(duration: 0.35) : nil) {
+                        upNext = next
+                    }
                 }
             }
         )
@@ -1750,6 +1756,11 @@ struct PlayerView: View {
         }
     }
 
+    private func cancelUpNext() {
+        if model.layout == .encore, let show = upNext?.showId, !lifecycle.isTearingDown { onReturnToSeries?(show) }
+        finishPlayback()
+    }
+
     private func teardownPlayback(deactivateAudioSession: Bool = true) {
         let stoppedAt = controller.positionForPlaybackStop()
         nextEpisodeTask?.cancel()
@@ -2053,7 +2064,7 @@ struct PlayerView: View {
         // The Up next card owns the ended player: Back leaves it (as Close),
         // and play/pause or a skip key never restarts the stream behind it.
         if upNext != nil {
-            if outcome == .exit || outcome == .returnBrowser { finishPlayback() }
+            if outcome == .exit || outcome == .returnBrowser { cancelUpNext() }
             return true
         }
         switch outcome {
@@ -2977,7 +2988,8 @@ struct PlayerView: View {
             id: "device-captions",
             label: session.selected ? "Stop device captions" : "Caption on this device",
             selected: session.selected,
-            detail: deviceCaptionDetail(session.support, language: session.language)
+            detail: deviceCaptionDetail(session.support, language: session.language),
+            staysOpen: !session.selected && session.language == nil
         ) {
             controller.selectDeviceCaptions()
         }]
@@ -3003,7 +3015,7 @@ struct PlayerView: View {
 
     private var aiSubtitleRemoteLanguageChoices: [RemoteChoice] {
         guard controller.progressiveCaptions.selected, controller.progressiveCaptions.aiRoute != "text" else { return [] }
-        let change = RemoteChoice(id: "ai-language", label: "Wrong language?", selected: false) {
+        let change = RemoteChoice(id: "ai-language", label: "Wrong language?", selected: false, staysOpen: true) {
             choosingAISpokenLanguage.toggle()
         }
         guard choosingAISpokenLanguage else { return [change] }
@@ -3038,9 +3050,22 @@ struct PlayerView: View {
             }
         }
     }
-    /// The side panel is open: a kind of track, or Encore's More.
+    private func finishTrackPanel() {
+        if pendingCaptionTools { pendingCaptionTools = false; showingCaptionTools = true }
+        runAfterMore()
+    }
+
+    private var compactSubtitles: Bool {
+        #if os(iOS)
+        model.layout == .encore && remoteTrackMenu == .subtitles && !showStats
+        #else
+        false
+        #endif
+    }
+
+    /// The system-presented panel is open.
     private var remotePanelOpen: Binding<Bool> {
-        Binding(get: { remoteTrackMenu != nil || encoreMoreOpen },
+        Binding(get: { (remoteTrackMenu != nil && !compactSubtitles) || encoreMoreOpen },
                 set: { if !$0 { remoteTrackMenu = nil; if encoreMoreOpen { tvMoreOpen = false } } })
     }
     private func openRemoteTracks(_ kind: CinemaRemoteTrackKind) {
@@ -3343,17 +3368,25 @@ private struct PlayerChrome: View {
         let position = Int(isScrubbing ? scrubMs : Double(controller.currentMs))
         let duration = controller.knownDurationMs
         return EncoreTouchChrome(
-            title: heading.title, line: heading.line, pills: EncorePlayerText.pills(playbackBadges),
+            title: heading.title, line: heading.line, pills: EncorePlayerText.pills(playbackBadges, source: controller.decision?.source),
+            sourceFormat: controller.decision?.source?.hdrFormat,
             method: .classify(controller.methodLabel), onMethod: toggleStats,
-            time: duration > 0 ? (formatTime(position), EncorePlayerText.remaining(positionMs: position, durationMs: duration)) : nil
+            time: duration > 0 ? (formatTime(position), EncorePlayerText.remaining(positionMs: position, durationMs: duration)) : nil,
+            subtitles: AnyView(EncoreSubtitleButton(value: encoreSubtitleValue) { openRemoteTracks(.subtitles) })
         ) {
             Button(action: closePlayer) { Image(systemName: "xmark") }
                 .buttonStyle(EncoreTouchRoundStyle(size: 44))
                 .accessibilityLabel("Close")
         } transport: {
-            skipBackButton.buttonStyle(EncoreTouchRoundStyle())
-            playPauseButton.buttonStyle(EncoreTouchRoundStyle(size: 72, primary: true))
-            skipForwardButton.buttonStyle(EncoreTouchRoundStyle())
+            if duration > 0 {
+                skipBack30Button.buttonStyle(EncoreTouchRoundStyle())
+                skipBackButton.buttonStyle(EncoreTouchRoundStyle())
+            }
+            playPauseButton.buttonStyle(EncoreTouchRoundStyle(size: 52, primary: true))
+            if duration > 0 {
+                skipForwardButton.buttonStyle(EncoreTouchRoundStyle())
+                skipForward30Button.buttonStyle(EncoreTouchRoundStyle())
+            }
         } marker: {
             if let marker = controller.offeredMarker { markerButton(marker) }
         } timeline: {
@@ -3363,14 +3396,18 @@ private struct PlayerChrome: View {
         }
     }
 
+    private var encoreSubtitleValue: String {
+        if controller.progressiveCaptions.selected { return "AI" }
+        if controller.deviceCaptions.selected { return "Device" }
+        guard let selected = controller.selectedSubtitle else { return "Off" }
+        return controller.subtitles.first { $0.index == selected }?.language?.uppercased() ?? "On"
+    }
+
     @ViewBuilder private var encoreTouchOptions: some View {
         if controller.audioTracks.count > 1 {
             Button { openRemoteTracks(.audio) } label: { Label("Audio", systemImage: "speaker.wave.2") }
                 .remoteControl("player:audio", label: "Audio") { openRemoteTracks(.audio) }
         }
-        Button { openRemoteTracks(.subtitles) } label: { Label("Subtitles", systemImage: "captions.bubble") }
-            .accessibilityIdentifier("player-subtitles")
-            .remoteControl("player:subtitles", label: "Subtitles") { openRemoteTracks(.subtitles) }
         Button(action: toggleStats) { Label("Info", systemImage: "info.circle") }
             .accessibilityLabel("Playback info")
             .accessibilityIdentifier("player-playback-info")
@@ -3608,7 +3645,7 @@ private struct PlayerChrome: View {
             #if os(tvOS)
             if encore {
                 HStack(spacing: 12) {
-                    MarqueePillRow(pills: EncorePlayerText.pills(badges), onScrim: true)
+                    MarqueePillRow(pills: EncorePlayerText.pills(badges, source: controller.decision?.source), sourceFormat: controller.decision?.source?.hdrFormat, onScrim: true)
                     if let pending { pendingEnhancementChip(pending) }
                 }
             } else {
@@ -4290,7 +4327,7 @@ struct PlayerTransportButton: View {
             }
             #else
             if encore {
-                Image(systemName: seek.seconds < 0 ? "gobackward.10" : "goforward.10")
+                Image(systemName: (seek.seconds < 0 ? "gobackward." : "goforward.") + seek.text)
             } else {
                 Self.seekArrows(count: seek.arrows, backward: seek.seconds < 0)
             }

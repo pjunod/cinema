@@ -390,6 +390,28 @@ fn a_skipped_upgrade_explains_only_its_own_generation_until_release_or_replaceme
     assert!(processing_skip(&session, &generation).is_none());
 }
 
+#[test]
+fn a_scan_without_full_layer_detail_has_a_distinct_status() {
+    let (_, session, generation) = waiting(94);
+    let (_, run) = take_on_first_frame(94, &session).expect("first frame");
+    let message = "No consistent full layer";
+    run.skipped(&crate::transcode::vod_refusal_error(
+        crate::transcode::NO_FEL_CODE,
+        message,
+    ));
+    drop(run);
+    let status = enhancement_status(&session, &generation).expect("scan result");
+    assert_eq!(status.stage, "declined");
+    assert_eq!(status.reason_code.as_deref(), Some("dv_no_full_layer"));
+    assert_eq!(status.reason.as_deref(), Some(message));
+    assert_eq!(
+        processing_skip(&session, &generation)
+            .expect("the scan explains the unused layer")
+            .reason,
+        message
+    );
+}
+
 /// An EL pairing refusal reaches the viewer's status typed: its own reason
 /// code and the readable sentence, not the generic decline.
 #[test]
@@ -458,6 +480,98 @@ fn a_pairing_refusal_declines_with_its_own_reason_code() {
         processing_skip(&session, &generation).map(|skip| skip.reason),
         status.reason
     );
+}
+
+/// An engine attestation's refusal names the font, rule or library file it
+/// stopped on. That is for the log: the viewer reads the sentence a refused
+/// start gives for the same code, in both places a reason is shown.
+#[test]
+fn an_unattested_engine_never_names_a_server_path_to_the_viewer() {
+    let refusal = crate::transcode::vod_refusal_error(
+        "vod_engine_unattested",
+        "Fontconfig rules and resolved font files could not be attested: \
+         /srv/fonts/Face.ttf changed while it was being attested",
+    );
+    let ApiError::Typed { message, .. } =
+        super::super::create::session_start_error(95, refusal.clone())
+    else {
+        panic!("not a typed refusal");
+    };
+    for (file, reason, shown) in [
+        (95, refusal.clone(), message.clone()),
+        (
+            96,
+            format!("processed window refused: {refusal}"),
+            format!("processed window refused: {message}"),
+        ),
+    ] {
+        let (_, session, generation) = waiting(file);
+        let (_, run) = take_on_first_frame(file, &session).expect("first frame");
+        run.skipped(&reason);
+        drop(run);
+        let status = enhancement_status(&session, &generation).expect("declined status");
+        assert_eq!(status.reason.as_deref(), Some(shown.as_str()));
+        let skip = processing_skip(&session, &generation).expect("skip reason");
+        assert_eq!(skip.reason, shown);
+    }
+}
+
+/// A failed encoder's or renderer's refusal carries the tool's own stderr, and
+/// an untagged system error can name the file it failed on. The viewer reads
+/// what failed and never a server path, whichever way the reason is tagged.
+#[test]
+fn a_failed_media_tool_never_shows_the_viewer_its_log_or_a_server_path() {
+    use crate::transcode::{vod_refusal_error, with_helper_log};
+    use plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE;
+    let log = Some("/opt/plurx/ffmpeg: error while loading shared libraries: libva.so.2");
+    let withheld = "this server could not prepare the enhanced stream; its log names the cause";
+    for (file, reason, shown) in [
+        (
+            97,
+            with_helper_log(
+                "processed window refused: DV encoder failed: exit status: 127",
+                log,
+            ),
+            "processed window refused: DV encoder failed: exit status: 127",
+        ),
+        (
+            98,
+            vod_refusal_error(
+                EL_PAIRING_REFUSAL_CODE,
+                with_helper_log("unmatched BL/EL PTS/duration at 24000/1001", log),
+            ),
+            "unmatched BL/EL PTS/duration at 24000/1001",
+        ),
+        (
+            99,
+            "processed window refused: No such file or directory (os error 2) at path \
+             \"/srv/cache/.tmpA1\""
+                .to_owned(),
+            withheld,
+        ),
+        (
+            101,
+            "the probe stopped at stream 0\n/srv/media/Film.mkv: denied".to_owned(),
+            withheld,
+        ),
+        (
+            100,
+            vod_refusal_error(
+                "vod_source_rescan_required",
+                "the source could not be held: opening /srv/media/Film.mkv: denied",
+            ),
+            withheld,
+        ),
+    ] {
+        let (_, session, generation) = waiting(file);
+        let (_, run) = take_on_first_frame(file, &session).expect("first frame");
+        run.skipped(&reason);
+        drop(run);
+        let status = enhancement_status(&session, &generation).expect("declined status");
+        assert_eq!(status.reason.as_deref(), Some(shown));
+        let skip = processing_skip(&session, &generation).expect("skip reason");
+        assert_eq!(skip.reason, shown);
+    }
 }
 
 #[test]

@@ -1,0 +1,17 @@
+# Full screen named the next channel while its buttons acted on the last one.
+[[fixes]]
+id = "android.encore-channel-controls-follow-change"
+commits = ["263590ce2d6f89300bef4ea25b21f5d77ead5e29"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/EncoreLibraryChannels.kt"
+source_anchor = "if (at.busy || (at.watching != null && at.watching.id != next.id)) tuning.tune(next, full = false) else tuning.arrived()"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTest.kt"
+test_anchor = "fun whileAChannelIsJoinedTheControlsAreAboutThatOne()"
+
+# A waiting channel step could start after another channel was chosen by name.
+[[fixes]]
+id = "apple.encore-channel-last-choice-starts"
+commits = ["fd14a88c6c3478d1acaae908734dde55fdd9f4f0", "b4497e9646ae9a77410ef65fb0a29506159259a5", "c7babd2b48ba86f07be9cf6460b3e9f120e14626"]
+source = "clients/apple/Sources/EncoreChannelsWatch.swift"
+source_anchor = "start(channel, turn: begin(channel), join: join)"
+test = "clients/apple/Tests/EncoreChannelsTests.swift"
+test_anchor = "func testAChannelChosenByNameReplacesAStepThatIsWaiting()"

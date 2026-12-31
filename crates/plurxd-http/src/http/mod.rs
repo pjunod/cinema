@@ -112,6 +112,7 @@ mod shared_receiver_fixture;
 pub(crate) mod shared_receiver_ingress;
 #[allow(dead_code)] // Owner remains unregistered until relay/control qualify.
 pub(crate) mod shared_receiver_playback;
+pub(crate) mod shared_receiver_refusal;
 pub(crate) mod shared_source_assets;
 pub(crate) mod shared_source_playback;
 pub(crate) mod shared_start_qualifier;
@@ -3747,7 +3748,7 @@ impl http_body::Body for RestartAdmissionBody {
     }
 }
 
-async fn mutable_media_serving_gate(
+pub(crate) async fn mutable_media_serving_gate(
     State(state): State<AppState>,
     request: Request<axum::body::Body>,
     next: Next,
@@ -3762,13 +3763,32 @@ async fn mutable_media_serving_gate(
         return serving_gate(&state, request, next).await;
     };
     let path = request.uri().path().to_owned();
-    hls::fence::observe_hls_session_response(state.cluster.authority(), route, &path, async {
-        if route.existing_session_read {
-            hls::fence::hold_for_outage_resolution(&state, None).await;
-        }
-        serving_gate(&state, request, next).await
-    })
-    .await
+    let method = request.method().clone();
+    let started = std::time::Instant::now();
+    let response =
+        hls::fence::observe_hls_session_response(state.cluster.authority(), route, &path, async {
+            if route.existing_session_read {
+                hls::fence::hold_for_outage_resolution(&state, None).await;
+            }
+            serving_gate(&state, request, next).await
+        })
+        .await;
+    if !(response.status().is_client_error() || response.status().is_server_error()) {
+        return response;
+    }
+    if let Some(session) = hls::fence::hls_session_id(&path) {
+        crate::telemetry::diagnostics(std::sync::Arc::clone(&state.store)).playback_refusal(
+            session,
+            method.as_str(),
+            response.status().as_u16(),
+            response
+                .extensions()
+                .get::<error::ApiErrorCode>()
+                .map(|code| code.code()),
+            started.elapsed(),
+        );
+    }
+    response
 }
 
 async fn serving_gate(

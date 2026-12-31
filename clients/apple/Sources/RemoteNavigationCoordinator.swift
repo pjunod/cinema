@@ -537,6 +537,22 @@ final class RemoteNavigationCoordinator: ObservableObject {
         requestFocus(key, force: true)
         return true
     }
+    /// A completed playback cover hands its presenter the series to display. Reuse a
+    /// series already in this tab's stack, or replace the episode that opened the cover.
+    func returnToSeries(_ id: Int, replacing opener: Int? = nil) {
+        var path = paths[selectedTab] ?? []
+        if let existing = path.lastIndex(of: .item(id)) {
+            path.removeSubrange(path.index(after: existing)..<path.endIndex)
+        } else {
+            if let opener, path.last == .item(opener) { path.removeLast() }
+            path.append(.item(id))
+        }
+        if path != paths[selectedTab] {
+            paths[selectedTab] = path
+            synchronizeRoute()
+        }
+    }
+
     func navigate(to route: Route) {
         paths[selectedTab, default: []].append(route)
         synchronizeRoute()

@@ -2524,7 +2524,13 @@ fn every_vod_ineligibility_reaches_the_wire_as_a_typed_refusal() {
             } => {
                 assert_eq!(actual_status, status, "{code}");
                 assert_eq!(actual_code, code, "{code}");
-                assert_eq!(message, "named reason", "{code}");
+                // An attestation's reason names server files, so it is logged
+                // and the client is told only what the code means.
+                assert_eq!(
+                    message == "named reason",
+                    code != "vod_engine_unattested",
+                    "{code}: {message}"
+                );
             }
             other => panic!("{code} was not typed: {other:?}"),
         }

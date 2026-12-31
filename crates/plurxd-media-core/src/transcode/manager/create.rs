@@ -2291,7 +2291,7 @@ impl TranscodeManager {
             };
         }
         let Some(bucket) = display.and_then(|display| display.hdr10_target_bucket()) else {
-            return Ok((None, Some("your display did not report a supported HDR peak (400–4999 nits), so the master grade is sent".into())));
+            return Ok((None, Some("your display did not report a supported HDR peak (400–5000 nits), so the master grade is sent".into())));
         };
         match DvDisplayTarget::for_title(
             bucket,
@@ -2597,9 +2597,10 @@ impl TranscodeManager {
             .as_deref()
             .is_some_and(plurx_core::scan::dv_title::title_scan_rules_out_fel)
         {
-            return Err(
-                "the complete-title scan found no full enhancement layer to reconstruct".into(),
-            );
+            return Err(super::vod_refusal_error(
+                super::NO_FEL_CODE,
+                "The scan found no consistent full enhancement layer to add picture detail.",
+            ));
         }
         let tools = crate::vodencode::dv_runtime::ToolSet::capture()
             .await?
@@ -2934,8 +2935,9 @@ impl TranscodeManager {
             crate::transcode::QualificationSlot,
             crate::dv_segment::RendererDecode,
         ),
-        String,
+        crate::source_probe::fel_qualification::AdmissionRefusal,
     > {
+        use crate::source_probe::fel_qualification::AdmissionRefusal;
         // NVIDIA can encode the composed picture while the helper decodes
         // in software. Charge that exact graph's decoder workers instead of
         // claiming an unproved NVDEC route or borrowing a GPU-decoded receipt.
@@ -2947,12 +2949,28 @@ impl TranscodeManager {
             ) + crate::source_probe::fel_qualification::CONSUMER_THREADS,
             decoder_threads: Some(crate::dv_segment::STREAMING_DECODER_THREADS),
         };
+        // The floor admission itself applies, beside the threads this job
+        // already holds: below that no wait would help.
+        let needed =
+            crate::vodencode::frozen_admission_floor(&resources, Some(1)) + admission.cpu_threads();
+        let budget = self.software_budget().await;
+        if needed > budget {
+            return Err(AdmissionRefusal::OverBudget(format!(
+                "it needs {needed} processor threads and this node allows {budget}"
+            )));
+        }
+        if self.max_hw_sessions().await == 0 {
+            return Err(AdmissionRefusal::OverBudget(
+                "this node allows no GPU sessions".into(),
+            ));
+        }
         let slot = self
             .try_qualification_slot(preempt)
-            .ok_or_else(Self::reconstruction_slot_busy)?;
+            .ok_or_else(|| AdmissionRefusal::Busy(Self::reconstruction_slot_busy()))?;
         drop(
             self.extend_fragment_admission(admission, &resources, Some(1))
-                .await?,
+                .await
+                .map_err(AdmissionRefusal::Busy)?,
         );
         Ok((slot, decode))
     }
@@ -3818,7 +3836,7 @@ impl TranscodeManager {
             context.display_target = display_target;
             context.display_target_note = display_target_note;
             context.dv_row_facts = dv_row_facts.clone();
-            context.catalog_query = original.catalog_query.clone();
+            context.catalog_query = Self::processed_trial_query(original, &trial);
             context.bind_canonical_caps(caps.clone());
             context.planning_binding = Some(binding);
             context.planning_snapshot = Some(Arc::new(planning));
@@ -5168,6 +5186,7 @@ impl TranscodeManager {
                         if pending_fel_qualification(&reason).is_some()
                             || Self::is_reconstruction_slot_busy(&reason)
                             || super::vod_refusal(&reason).is_some_and(|(code, _)| code == "processed_worker_capacity"
+                                || code == super::NO_FEL_CODE
                                 || code == plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE) { return Err(reason); }
                         return Err(format!("processed window refused: {reason}"));
                     }
@@ -7811,7 +7830,8 @@ impl TranscodeManager {
                         kind,
                         waited_ms,
                         elapsed_ms,
-                        "complete output preparation queued"
+                        queued = job.is_some(),
+                        "complete output preparation enqueue finished"
                     );
                     if let Some((job_id, created)) = job {
                         self.record_queued_output(&work.session_id, job_id, created)

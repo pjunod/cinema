@@ -3344,20 +3344,39 @@ async fn staged_successor_action(
     // A rolling successor is primed only on this node (`RollingRemoteOwner`),
     // and a deferred FEL stage is VOD, so only a local owner may carry one.
     let local = successor.owner_node_id == state.node_id && !remote_fel;
-    if !crate::media_sessions::staged_successor_recipe_is_valid(&recipe, local)
-        || recipe.incarnation_id != successor.incarnation_id
-        || successor.principal != recipe.principal
-        || recipe.request.playback_id != successor.playback_id
-        || start.session_id != successor.session_id
-        || start.media_origin_ms != Some(successor.media_origin_ms)
-        || !crate::playback_control::is_node_relative_playlist(
-            &start.playlist_url,
-            &successor.session_id,
-        )
-    {
+    let mismatch = [
+        (
+            "recipe",
+            crate::media_sessions::staged_successor_recipe_is_valid(&recipe, local),
+        ),
+        (
+            "incarnation",
+            recipe.incarnation_id == successor.incarnation_id,
+        ),
+        ("principal", successor.principal == recipe.principal),
+        (
+            "playback",
+            recipe.request.playback_id == successor.playback_id,
+        ),
+        ("session", start.session_id == successor.session_id),
+        (
+            "media_origin",
+            start.media_origin_ms == Some(successor.media_origin_ms),
+        ),
+        (
+            "playlist",
+            crate::playback_control::is_node_relative_playlist(
+                &start.playlist_url,
+                &successor.session_id,
+            ),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(check, holds)| (!holds).then_some(check));
+    if let Some(check) = mismatch {
         tracing::warn!(
             target: "plurxd::http::hls",
-            "staged media-session payload failed its identity checks"
+            check, "staged media-session payload failed its identity checks"
         );
         return Err(invalid());
     }
@@ -4546,7 +4565,8 @@ async fn control_local_with_observation(
                 | crate::playback_control::RenderState::Stalled
         );
     if incumbent_waiting {
-        // Cold and voluntary preparation must release spare capacity. A sealed,
+        // Cold and voluntary preparation must release spare capacity, except the
+        // viewer's own change while the incumbent has its media loaded. A sealed,
         // exact cached Auto recovery holds no encoder and may resolve this wait.
         // Its liveness/intent check never awaits. Unknown preserves only an
         // existing unexpired witness; it never mints or renews one. The
@@ -4640,7 +4660,10 @@ async fn control_local_with_observation(
     };
     // A cancelled intent is never a fresh preparation because the owner
     // restarted or its reporter sent another ordinary exchange.
-    let preparation_purpose = (!incumbent_waiting && !quality_intent_cancelled)
+    // During a wait, only the change that same wait keeps may start.
+    let change_may_start = !incumbent_waiting
+        || crate::playback_control::change_to_keep_through_wait(&request).is_some();
+    let preparation_purpose = (change_may_start && !quality_intent_cancelled)
         .then(|| {
             planned_relocation
                 .map(PreparationPurpose::PlannedRelocation)
@@ -4652,7 +4675,10 @@ async fn control_local_with_observation(
                         .filter(|_| !continuous_family_owns_quality(&recipe, &request.selection))
                 })
         })
-        .flatten();
+        .flatten()
+        .filter(|purpose| {
+            !incumbent_waiting || matches!(purpose, PreparationPurpose::SelectionChange)
+        });
     // Work this session will do once its own handoff settles. The client is
     // told `staging` below and keeps asking: `none` would end the change, and
     // the reopen some changes fall back to is refused until this same handoff

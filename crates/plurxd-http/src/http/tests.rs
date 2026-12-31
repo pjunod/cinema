@@ -16108,6 +16108,65 @@ async fn sharing_http_claim_approval_rotation_and_pending_catalogue_denial() {
             .0,
         StatusCode::OK
     );
+    // A list of any length: an older recipient refuses more than four, so it
+    // is sent the first ones; one that says it reads all of them gets all.
+    let manifest = state.store.sharing_endpoint_manifest().await;
+    let manifest = manifest.expect("read").expect("manifest");
+    let many: Vec<_> = (1..=6)
+        .map(|index| {
+            let mut endpoint = manifest.endpoints[0].clone();
+            endpoint.ts_fqdn = format!("node{index}.tail123.ts.net");
+            endpoint.ipv4 = std::net::Ipv4Addr::new(100, 64, 9, index);
+            endpoint.ipv6 = None;
+            endpoint
+        })
+        .collect();
+    let saved = call(
+        &app,
+        put(
+            "/api/v1/sharing/endpoints",
+            Some(&admin),
+            json!({"expected_revision":manifest.revision,"endpoints":many}),
+        ),
+    )
+    .await;
+    assert_eq!(saved.0, StatusCode::OK, "{}", saved.1);
+    let listed = |value: &serde_json::Value| value["endpoints"].as_array().map(Vec::len);
+    let older = call(&peer, peer_get("/sharing/v1/endpoints", &credential)).await;
+    assert_eq!(listed(&older.1), Some(4));
+    let mut request = peer_get("/sharing/v1/endpoints", &credential);
+    request.headers_mut().insert(
+        crate::sharing_client::ENDPOINTS_HEADER,
+        axum::http::HeaderValue::from_static(crate::sharing_client::ENDPOINTS_HEADER_VALUE),
+    );
+    let all = call(&peer, request).await;
+    assert_eq!(all.1["endpoints"], json!(many));
+    assert_eq!(all.1["revision"], older.1["revision"]);
+    for (older_recipient, count) in [(false, 6), (true, 4)] {
+        let created = call(
+            &app,
+            post(
+                "/api/v1/sharing/invitations",
+                Some(&admin),
+                json!({"library_ids":[seeded.lib.to_string()],"include_network":false,"older_recipient":older_recipient}),
+            ),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+        let text = created.1["invitation"].as_str().expect("invitation");
+        let read = plurx_core::sharing::ConnectionInvitation::parse(&Secret::from_cleartext(
+            text.to_owned(),
+        ))
+        .expect("readable invitation");
+        let read = Invitation::parse(&read.invitation).expect("readable invitation");
+        assert_eq!(read.endpoints.len(), count);
+        let path = format!(
+            "/api/v1/sharing/invitations/{}",
+            created.1["id"].as_str().expect("invitation ID")
+        );
+        let cancelled = call(&app, delete(&path, Some(&admin))).await;
+        assert_eq!(cancelled.0, StatusCode::OK);
+    }
     let replacement = plurx_core::sharing::new_secret().expect("replacement credential");
     let rotation = uuid::Uuid::new_v4();
     let request = Request::builder()

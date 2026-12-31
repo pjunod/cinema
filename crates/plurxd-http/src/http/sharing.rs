@@ -16,7 +16,10 @@ use serde_json::{json, Value};
 use std::{sync::LazyLock, time::Duration};
 use uuid::Uuid;
 
-const BODY_LIMIT: usize = 16 * 1024;
+/// Room for the longest invitation or address list.
+const BODY_LIMIT: usize = 128 * 1024;
+/// What another Cinema may send: a claim or a rotation, and never a list.
+const PEER_BODY_LIMIT: usize = 16 * 1024;
 /// Admin reads the sharing page needs from every node, whatever its role: the
 /// Tailscale account (from its key's holder), each node's own setup, and this
 /// node's own transport state, which is read from memory.
@@ -48,7 +51,10 @@ fn authority(_: StoreError) -> ApiError {
     }
 }
 async fn body<T: DeserializeOwned>(body: Body) -> Result<T, ApiError> {
-    let bytes = to_bytes(body, BODY_LIMIT).await.map_err(|_| invalid())?;
+    bounded_body(body, BODY_LIMIT).await
+}
+async fn bounded_body<T: DeserializeOwned>(body: Body, limit: usize) -> Result<T, ApiError> {
+    let bytes = to_bytes(body, limit).await.map_err(|_| invalid())?;
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 fn id(value: &str) -> Result<Uuid, ApiError> {
@@ -315,7 +321,7 @@ struct ClaimRequest {
     grant_credential: Secret,
 }
 async fn claim(State(state): State<AppState>, raw: Body) -> Result<Json<Value>, ApiError> {
-    let c: ClaimRequest = body(raw).await?;
+    let c: ClaimRequest = bounded_body(raw, PEER_BODY_LIMIT).await?;
     if c.recipient_name.len() > 128 || c.recipient_name.chars().any(char::is_control) {
         return Err(invalid());
     }
@@ -400,6 +406,18 @@ async fn end_grant(
         )),
     }
 }
+/// The addresses this recipient can read: one from before longer lists refuses
+/// a longer one as a whole, and with it the share's every refresh.
+fn readable_endpoints(mut endpoints: Vec<Endpoint>, headers: &HeaderMap) -> Vec<Endpoint> {
+    use crate::sharing_client::{ENDPOINTS_HEADER, ENDPOINTS_HEADER_VALUE};
+    let any = headers
+        .get(ENDPOINTS_HEADER)
+        .is_some_and(|value| value == ENDPOINTS_HEADER_VALUE);
+    if !any {
+        endpoints.truncate(plurx_core::sharing::OLDER_CINEMA_ENDPOINTS);
+    }
+    endpoints
+}
 async fn peer_manifest(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -435,7 +453,7 @@ async fn peer_manifest(
             )
         })?;
     Ok(Json(
-        json!({"server_id":identity.server_id,"catalogue_epoch":identity.catalogue_epoch,"revision":manifest.revision,"endpoints":manifest.endpoints}),
+        json!({"server_id":identity.server_id,"catalogue_epoch":identity.catalogue_epoch,"revision":manifest.revision,"endpoints":readable_endpoints(manifest.endpoints, &headers)}),
     ))
 }
 #[derive(Deserialize)]
@@ -467,7 +485,7 @@ async fn rotate(
             ))
         }
     };
-    let r: RotationRequest = body(raw).await?;
+    let r: RotationRequest = bounded_body(raw, PEER_BODY_LIMIT).await?;
     mutation(
         state
             .store
@@ -559,6 +577,18 @@ struct ManifestRequest {
     expected_revision: i64,
     endpoints: Vec<Endpoint>,
 }
+async fn every_member_reads(state: &AppState, endpoints: &[Endpoint]) -> Result<(), ApiError> {
+    if endpoints.len() > plurx_core::sharing::OLDER_CINEMA_ENDPOINTS
+        && !crate::sharing_handoff::every_member_records_its_address(state).await
+    {
+        return Err(ApiError::typed(
+            StatusCode::CONFLICT,
+            "sharing_cluster_outdated",
+            "A server in this cluster runs an older Cinema, which reads at most four addresses. Update it first.".to_owned(),
+        ));
+    }
+    Ok(())
+}
 async fn save_manifest(
     _admin: AdminUser,
     State(state): State<AppState>,
@@ -569,6 +599,7 @@ async fn save_manifest(
     if update.expected_revision < 0 {
         return Err(invalid());
     }
+    every_member_reads(&state, &update.endpoints).await?;
     mutation(
         state
             .store
@@ -584,6 +615,10 @@ struct InvitationRequest {
     ttl_seconds: Option<i64>,
     #[serde(default = "external_by_default")]
     include_network: bool,
+    /// The recipient runs a Cinema from before longer address lists, which
+    /// refuses an invitation with more: it carries only the first ones.
+    #[serde(default)]
+    older_recipient: bool,
 }
 fn external_by_default() -> bool {
     true
@@ -640,9 +675,12 @@ async fn invite(
         .map_err(authority)?
         .ok_or_else(|| failure(StatusCode::CONFLICT, "sharing_endpoints_unavailable"))?
         .endpoints;
-    let endpoints = crate::sharing_host::invitation_endpoints(&state, endpoints)
+    let mut endpoints = crate::sharing_host::invitation_endpoints(&state, endpoints)
         .await
         .map_err(authority)?;
+    if request.older_recipient {
+        endpoints.truncate(plurx_core::sharing::OLDER_CINEMA_ENDPOINTS);
+    }
     let invite = Invitation {
         identity,
         name: name(&state).await?,
@@ -945,6 +983,7 @@ async fn import_endpoints(
         return Err(invalid());
     }
     validate_endpoints(&request.endpoints).map_err(|_| invalid())?;
+    every_member_reads(&state, &request.endpoints).await?;
     let import_id = id(&value)?;
     let import = state
         .store
@@ -1071,7 +1110,8 @@ pub(crate) fn peer_error_code(error: &crate::sharing_client::PeerError) -> &'sta
         | PeerError::StartNotPrepared { .. }
         | PeerError::StartNotYet { .. }
         | PeerError::DolbyVisionUnsupported
-        | PeerError::SourceRefused { .. } => "sharing_peer_unavailable",
+        | PeerError::SourceRefused { .. }
+        | PeerError::SourceFailed { .. } => "sharing_peer_unavailable",
     }
 }
 fn peer_error(error: crate::sharing_client::PeerError) -> ApiError {
@@ -1187,6 +1227,9 @@ async fn verified_import(
         None,
     )
     .map_err(authority)?;
+    // Another member may finish the claim with the saved invitation.
+    invitation.endpoints =
+        crate::sharing_handoff::storable_endpoints(state, invitation.endpoints).await;
     let blob = invitation.encode().map_err(|_| invalid())?;
     let credential = state
         .sharing

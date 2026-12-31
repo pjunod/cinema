@@ -4923,6 +4923,28 @@ test("the maintenance card's rows are cluster-wide and carry the server's verdic
   assert.deepEqual(PANEL.clusterMaintenanceRows(env, single, null).map((row) => row.id), ["restart", "diagnostics"]);
 });
 
+test("the maintenance card says whether the nodes' databases are equal", () => {
+  const env = sandbox().env;
+  const cluster = labCluster();
+  const ops = operationStatus(cluster);
+  const row = () => PANEL.clusterMaintenanceRows(env, cluster, ops).find((each) => each.id === "replicas");
+  assert.equal(row(), undefined, "no check has run, or an older node answered");
+  ops.observed_at_unix_ms = Date.now();
+  ops.replica_check = { check_id: 3, requested_at_ms: ops.observed_at_unix_ms - 7_200_000, state: "complete",
+    applied_index: 9, compared_nodes: ["node-1", "node-2", "node-3"], missing_nodes: [], mismatches: [], undecided_tables: [] };
+  assert.equal(row().state, "All equal · 2h ago");
+  assert.equal(row().tone, "good");
+  ops.replica_check.mismatches = [{ node_id: "node-3", tables: [{ table: "files", rows: 4, expected_rows: 5 }] }];
+  ops.verdict.warnings = [{ code: "replica_rows_differ", node_id: "node-3", message: "differs in 1 table: files (4 rows, expected 5)" }];
+  assert.equal(row().state, "1 node differs · 2h ago");
+  assert.equal(row().tone, "warn");
+  assert.match(row().text, /<b>replica rows differ<\/b> on lab3: differs in 1 table: files/);
+  ops.replica_check.mismatches = [];
+  ops.replica_check.state = "incomplete";
+  ops.replica_check.missing_nodes = ["node-3"];
+  assert.equal(row().state, "Incomplete · 2h ago");
+});
+
 test("late readiness redraws only the chips and their text, never a switch", () => {
   const chips = new Map(), mores = new Map();
   const document = {

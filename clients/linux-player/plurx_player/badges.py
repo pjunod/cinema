@@ -26,6 +26,8 @@ mpv's user-data:
 """
 import re
 
+# The server's DISPLAY_TARGET_BUCKETS; a report naming any other peak is refused.
+HDR_DISPLAY_TARGETS = (400, 500, 600, 800, 1000, 1400, 1600, 2000, 2500, 3000, 4000, 5000)
 ENHANCEMENTS = ("FEL", "RPU", "DYN")
 # Sub-row labels of the server's two Playback info rows. The packaged player
 # cannot read tests/playback/playback-info-fields.json, so test_badges.py pins
@@ -93,7 +95,7 @@ def current_report(session):
     operations = report.get("applied_operations")
     if not isinstance(operations, list) or not 0 < len(operations) <= 16:
         return None, None
-    targets = (100,) if kind == "sdr" else (400, 600, 1000, 1600, 2000, 4000)
+    targets = (100,) if kind == "sdr" else HDR_DISPLAY_TARGETS
     for op in operations:
         if isinstance(op, str) and 0 < len(op) <= 64:
             continue

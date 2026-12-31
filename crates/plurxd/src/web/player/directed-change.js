@@ -967,6 +967,9 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
   const contract=vodClientContract();
   const body=Object.assign({},opts||{},
     {playback_id:PLAYBACK_ID,request_id:requestId||newRequestId(),source_telemetry:"film-v1"},contract.session);
+  // The picture a reopen for another audio output keeps. Never on the wire.
+  const playing=body.playing||null;
+  delete body.playing;
   // The capabilities the plan was derived from, on the request that acts on
   // it. Without this the server has only the body's echo of its own decision
   // to go on, and an echo cannot carry `convert_dolby_vision` — no client has
@@ -1062,18 +1065,30 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
   // item rather than reopening it.
   if(player&&qualityForce()==='auto'&&SERVER&&SERVER.playback_display_aware_auto
     &&SERVER.display_aware_auto_protocol==='route-v1'){
-    const id=body.candidate_id||player.abr&&player.abr.requestedCandidateId||player.qualityCandidateId;
+    // The intent below names the height: a body height can leave Auto's own
+    // policy, and here it is only the last one Auto settled on.
+    if(playing) delete body.height;
+    // A retained quality change carries its own row, so its own grade.
+    const retained=body.reopen_reason==='route'&&body.candidate_id
+      &&(player.qualityCandidates||[]).find(row=>row.id===body.candidate_id);
+    const hdr10=playing?playing.hdr10:retained?retained.grade==='hdr10':null;
+    if(hdr10!=null){ if(hdr10) body.hdr10=true; else delete body.hdr10; }
+    const id=body.candidate_id||!playing&&player.abr&&player.abr.requestedCandidateId||player.qualityCandidateId;
     const candidate=qualityCatalogSelectionCurrent(player)
       &&(player.qualityCandidates||[]).find(row=>row.id===id);
     const selection=playbackControlSelection(player);
     if(candidate&&((candidate.route==='encode')===!body.copy)
-      &&(body.height==null||body.height===candidate.target_height)){
+      &&(body.height==null||body.height===candidate.target_height)
+      &&(!playing||candidate.target_height===playing.height&&(candidate.grade==='hdr10')===playing.hdr10)
+      &&qualityCandidateNameable(player,candidate,body.caps?.audio_sinks)){
       selection.quality={mode:'auto',candidate_id:id,
         ...(candidate.route==='encode'?{height:candidate.target_height}:{})};
     }else{
       // A compatibility recovery may change route without choosing a catalog
       // recipe. Never let the incumbent's identity undo that explicit change.
-      selection.quality={mode:'auto',...(!body.copy&&body.height>0?{height:body.height}:{})};
+      // The server binds an unnamed copy to its own copy row.
+      const height=playing?playing.height:body.height;
+      selection.quality={mode:'auto',...(!body.copy&&height>0?{height}:{})};
     }
     body.quality_auto=true;
     body.intent=qualityMediaIntent(player,selection);
@@ -1308,6 +1323,8 @@ function attachSession(v, t, info, wantSec){
   // the server rows wait for this session's first answer.
   t.health=null; t.healthObservedAt=null; delete t.healthPollFailed;
   t.sessionId=info.session_id||null;
+  t.deliveredSelection={sessionId:t.sessionId,
+    selection:{height:info.height,dynamic_range:info.delivered_dynamic_range||null}};
   const installedAudio=t.sessionAudioClaims?.get(info);
   if(installedAudio&&t.capsSnapshot){
     t.capsSnapshot={...t.capsSnapshot,...installedAudio};
@@ -1336,7 +1353,7 @@ function attachSession(v, t, info, wantSec){
   t.qualityProtocol=info.display_aware_auto_protocol==='route-v1'?'route-v1':null;
   if(t.abr){
     t.abr.requestedCandidateId=t.qualityCandidateId;
-    t.abr.catalogSelectionKey=qualityCatalogSelectionKey(t);
+    installQualityCatalogContext(t);
   }
   if(info.prior_kbps>0) t.priorKbps=info.prior_kbps;
   // The one site every session passes through — transcode start, startCopyHls,

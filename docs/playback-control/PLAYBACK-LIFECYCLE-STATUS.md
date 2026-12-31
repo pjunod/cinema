@@ -296,7 +296,7 @@ no second review or re-review was requested.
 | Original overrode explicit codec/grade policy | the compound policy is resolved against source facts; matching sources may copy, required conversions transcode, and unsupported outputs receive a typed refusal |
 | planned-outage cancellation could cross the durable commit | the exact planned fence is retained with the successor and its operation guard is held from the current-token predicate through the Store pointer CAS |
 | reserve or actor-activation timeout could lose cleanup ownership | detached reservation and activation tasks transfer one cancellation-safe guard; a late answer without a receiver aborts the exact row, slot, and worker |
-| prepared work competed as foreground and ignored incumbent starvation | speculative admission uses only spare capacity, never registers ahead of foreground, and both an admission waiter and an accepted Waiting/Stalled exchange cancel the exact successor |
+| prepared work competed as foreground and ignored incumbent starvation | speculative admission uses only spare capacity, never registers ahead of foreground, and both an admission waiter and an accepted Waiting/Stalled exchange cancel the exact successor. A wait with more than 10 s of contiguous media loaded keeps the successor built for the manual quality that exchange names |
 | saving prepared handoff off left in-flight or staged work alive | the settings transition wakes current candidates, serializes the final setting read with reservation, and settles every unswitched registered successor before reopening |
 
 On Linux an ordinary software encoded rendition is a finite producer that

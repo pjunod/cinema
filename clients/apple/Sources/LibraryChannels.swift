@@ -570,7 +570,8 @@ final class LibraryChannelPlayerController: ObservableObject {
             #endif
             if let resolved,
                serverNowMs() >= resolved.endsAtMs {
-                await tune(channel)
+                // Another channel being joined is not given up for this one.
+                if !busy { await tune(channel) }
             } else {
                 paused = false
                 player.play()
@@ -910,6 +911,7 @@ struct LibraryChannelsView: View {
     @State private var creating = false
     @State private var creationSeed: LibraryChannelCreationSeed?
     @State private var personalPlayback: PlayContext?
+    @State private var seriesAfterPlayback: Int?
     @State private var returnChannel: LibraryChannel?
     @FocusState private var focusedProgrammeId: String?
     @State private var programmeDetails: LibraryChannelProgramme?
@@ -1042,6 +1044,13 @@ struct LibraryChannelsView: View {
             creating = true
         }
         .fullScreenCover(item: $personalPlayback, onDismiss: {
+            if let show = seriesAfterPlayback {
+                seriesAfterPlayback = nil
+                returnChannel = nil
+                returnsToFullscreen = false
+                channelNavigation.returnToSeries(show)
+                return
+            }
             if let channel = returnChannel {
                 returnChannel = nil
                 Task {
@@ -1062,7 +1071,7 @@ struct LibraryChannelsView: View {
                 durationMs: context.durationMs, title: context.title,
                 overview: context.overview, selection: .none,
                 returnToChannel: returnChannel == nil ? nil : { personalPlayback = nil },
-                onPlayNext: { personalPlayback = $0 }, onPlaybackStopped: { _ in }
+                onPlayNext: { personalPlayback = $0 }, onReturnToSeries: { seriesAfterPlayback = $0 }, onPlaybackStopped: { _ in }
             ).environmentObject(model)
         }
         .fullScreenCover(isPresented: $fullscreen) {
@@ -1505,7 +1514,7 @@ struct EncoreDeleteChannelButton: View {
     }
 }
 
-private struct LibraryChannelEditor: View {
+struct LibraryChannelEditor: View {
     @Environment(\.encoreLayout) private var encoreLayout
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -1514,7 +1523,13 @@ private struct LibraryChannelEditor: View {
     let seed: LibraryChannelCreationSeed?
     let saved: () -> Void
 
-    @State private var confirmingDelete = false
+    init(channel: LibraryChannel?, seed: LibraryChannelCreationSeed?, step: Int = 0, confirmingDelete: Bool = false, saved: @escaping () -> Void) {
+        self.channel = channel; self.seed = seed; self.saved = saved
+        _step = State(initialValue: step)
+        _confirmingDelete = State(initialValue: confirmingDelete)
+    }
+
+    @State private var confirmingDelete: Bool
     @State private var name = ""
     @State private var description = ""
     @State private var visibility: LibraryChannelVisibility = .personal
@@ -1553,7 +1568,7 @@ private struct LibraryChannelEditor: View {
     @State private var busy = false
     @State private var message: String?
     @State private var canShare = false
-    @State private var step = 0
+    @State private var step: Int
 
     private var editorForm: some View {
         Form {

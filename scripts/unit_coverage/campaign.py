@@ -20,7 +20,10 @@ import subprocess
 import tarfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from affected_core_replay import listed_names, prepare_selection
+import default_partition
+from validation.coverage_report import AUGMENTED_PART, PART_CORPUS, RESTART_PART, SHARING_PART
 
 RUST = '1.97.1'
 LLVM_COV = '0.9.1'
@@ -36,10 +39,6 @@ BASE_CORPUS = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
 QUALIFICATION_WORKSPACE = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
                            'augmented-remaining-integrations', 'vodencode-restart-check']
 QUALIFIED_ELSEWHERE = {'store_contract', 'schema_lineage_upgrade', 'cluster_activation', 'cluster_activity'}
-# Sharing sends a container's egress through its own node, so this daemon test
-# cannot pass in the campaign's Docker container. sharing-restart-native.yml
-# runs it in a VM on its own. It adds no coverage data, so coverage does not wait for it.
-QUALIFIED_NATIVELY = {'sharing_daemon_restart'}
 HERE = Path(__file__).resolve().parent
 AUGMENTED = (
     ('plurx-core', 'plurx_core', 'lib', 2),
@@ -218,8 +217,8 @@ def escrow_generated_outputs(root, archive, source_sha256, manifests, output, pr
     """Preserve known runtime outputs; never add source-verifier exceptions."""
     root, output, profiles, llvm = map(Path, (root, output, profiles, llvm))
     if (output.resolve().is_relative_to(root.resolve()) or profiles != output / 'profiles'
-            or profiles.is_symlink() or not profiles.is_dir() or len(manifests) != 2):
-        raise ValueError('runtime escrow needs the fresh outside-source cohort profile pool and two receipts')
+            or profiles.is_symlink() or not profiles.is_dir() or len(manifests) not in (1, 2)):
+        raise ValueError('runtime escrow needs the fresh outside-source cohort profile pool and its receipts')
     if digest(archive) != source_sha256:
         raise ValueError('runtime escrow archive digest mismatch')
     with tarfile.open(archive, 'r:*') as source:
@@ -432,6 +431,17 @@ class Campaign:
     @property
     def qualification(self):
         return getattr(self.args, 'qualification', False)
+
+    @property
+    def part(self):
+        """The share of the corpus this job measures, or None for all of it."""
+        return getattr(self.args, 'part', None)
+
+    def manifests(self):
+        paths = [self.output / 'objects-default/objects.json']
+        if self.part in (None, AUGMENTED_PART):
+            paths.append(self.output / 'expanded/objects/objects.json')
+        return paths
 
     def run(self, name, command, *, cwd=None, env=None, stdout=None, bound=10800, check=True):
         command = list(map(str, command))
@@ -702,6 +712,12 @@ class Campaign:
         for tag, binary, selected, cwd in runs:
             self.run(tag, [binary, *sorted(selected), '--exact', '--test-threads=1'], cwd=cwd, bound=300)
 
+    def failed_cases(self, tag):
+        """Libtest names a phase's log reports as failed; no other log text."""
+        with (self.output / 'logs' / (tag + '.log')).open(errors='replace') as log:
+            return {match[1] for line in log
+                    if (match := re.fullmatch(r'test ([\w:]+)(?: - should panic)? \.\.\. FAILED', line.strip()))}
+
     def sharing(self, metadata, receipt):
         if os.environ.get('PLURX_SHARING_FIXTURE_IP') != self.env['PLURX_SHARING_FIXTURE_IP']:
             raise ValueError('host wrapper must provide the declared CGNAT fixture endpoint')
@@ -715,11 +731,8 @@ class Campaign:
         failures = []
         harnesses = (
             ('sharing-plurxd', 'plurxd-http', 'plurxd_http', 'lib', ('sharing_',)),
-            ('sharing-sharing_daemon_restart', 'plurxd', 'sharing_daemon_restart', 'test', ()),
         )
         for tag, package, target, kind, filters in harnesses:
-            if self.qualification and target in QUALIFIED_NATIVELY:
-                continue
             binary = self.artifact(receipt, package, target, kind)
             names = self.names(tag, binary, directories[package], ignored=True, filters=filters)
             status = self.run(tag, [binary, '--ignored', '--exact', *sorted(names),
@@ -728,14 +741,7 @@ class Campaign:
             if status:
                 # Only campaign.log leaves the runner on failure. Include the
                 # selected libtest names, never fixture output or panic bodies.
-                failed = set()
-                with (self.output / 'logs' / (tag + '.log')).open(errors='replace') as log:
-                    for line in log:
-                        summary = line.strip()
-                        if summary.startswith('test ') and summary.endswith(' ... FAILED'):
-                            case = summary.removeprefix('test ').removesuffix(' ... FAILED')
-                            if case in names:
-                                failed.add(case)
+                failed = {case for case in self.failed_cases(tag) if case in names}
                 detail = ', '.join(sorted(failed)) or 'no failed case reported'
                 failures.append(f'{tag} exited {status}: {detail}')
         self.verify_normal_bins(receipt)
@@ -749,7 +755,7 @@ class Campaign:
         narrow = self.build_narrow(self.output / 'narrow') if self.qualification else None
         metadata, receipt = self.build(expanded, augmented=True)
         replay = prepare_selection(self.output, expanded, metadata, self.env, HERE / 'core_scope.json',
-                                   narrow=narrow)
+                                   narrow=narrow, default_elsewhere=self.part is not None)
         directories = self.test_env(metadata)
         # The default Docker bridge supplies this route without extra privileges.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -804,10 +810,28 @@ class Campaign:
 
     def escrow_runtime_outputs(self):
         return escrow_generated_outputs(self.root, self.args.source_archive,
-            self.args.source_sha256,
-            [self.output / 'objects-default/objects.json',
-             self.output / 'expanded/objects/objects.json'],
-            self.output, self.output / 'profiles', self.llvm, self.env)
+            self.args.source_sha256, self.manifests(), self.output, self.output / 'profiles', self.llvm, self.env)
+
+    def default_command(self):
+        return ['cargo', 'test', '--offline', '--workspace', '--tests', '--locked',
+                '--exclude', EXCLUDED, '--features', BASELINE_FEATURE, '--no-fail-fast']
+
+    def default_part(self):
+        """Run one official partition of the default suite through Cargo's runner."""
+        directory = self.output / 'default-part'
+        directory.mkdir()
+        targets = default_partition.compiled_targets(
+            (self.output / 'artifacts.jsonl').read_text(),
+            json.loads((self.output / 'metadata.json').read_text()))
+        write_json(directory / 'plan.json', {'partition': self.part, 'targets': targets})
+        runner = shlex.join([sys.executable, str(HERE / 'default_partition.py'), str(directory)])
+        status = self.run('default-tests-' + self.part, self.default_command(), check=False,
+                          env={**self.env, default_partition.official.workspace.RUNNER_VARIABLE: runner})
+        if status:
+            detail = ', '.join(sorted(self.failed_cases('default-tests-' + self.part))) or 'no failed case reported'
+            raise RuntimeError(f'default part {self.part} exited {status}: {detail}')
+        default_partition.use(directory)
+        return default_partition.receipt(self.part, targets)
 
     def collect(self):
         source = verify_source(self.root, self.args.source_archive,
@@ -823,17 +847,21 @@ class Campaign:
         self.verify_normal_bins(default_receipt)
         if not self.qualification:
             self.preflight(default_metadata, default_receipt)
-        self.sharing(default_metadata, default_receipt)
-        status = self.run('default-tests', ['cargo', 'test', '--offline', '--workspace', '--tests',
-                          '--locked', '--exclude', EXCLUDED, '--features', BASELINE_FEATURE,
-                          '--no-fail-fast'], bound=21600, check=False)
-        (self.output / 'test-exit-status.txt').write_text(str(status) + '\n')
-        if status:
-            raise RuntimeError('full default workspace suite failed')
-        if self.qualification:
+        if self.part in (None, SHARING_PART):
+            self.sharing(default_metadata, default_receipt)
+        default_outcomes = core_scope = None
+        if self.part is None:
+            status = self.run('default-tests', self.default_command(), bound=21600, check=False)
+            (self.output / 'test-exit-status.txt').write_text(str(status) + '\n')
+            if status:
+                raise RuntimeError('full default workspace suite failed')
+        elif self.part != AUGMENTED_PART:
+            default_outcomes = self.default_part()
+        if self.qualification and self.part in (None, RESTART_PART):
             self.run("qualification-vod-restart", ["make", "vodencode-restart-check", "CARGO=cargo"],
                      bound=1800)
-        expanded, core_scope = self.augmented()
+        if self.part in (None, AUGMENTED_PART):
+            _, core_scope = self.augmented()
         if self.args.native:
             self.native(default_metadata, default_receipt)
         self.escrow_runtime_outputs()
@@ -841,8 +869,7 @@ class Campaign:
                                self.args.source_commit, allow_generated_fixtures=True)
         write_json(self.output / 'source-post-verification.json', source)
         self.run('export', [sys.executable, HERE / 'exact_coverage.py', 'export',
-                 '--objects', self.output / 'objects-default/objects.json',
-                 '--objects', expanded / 'objects/objects.json',
+                 *(item for path in self.manifests() for item in ('--objects', path)),
                  '--profiles', self.output / 'profiles', '--llvm-profdata', self.llvm / 'llvm-profdata',
                  '--llvm-cov', self.llvm / 'llvm-cov', '--output', self.output / 'report',
                  *(['--lcov'] if self.qualification else [])])
@@ -856,18 +883,21 @@ class Campaign:
             lcov = self.output / 'coverage.lcov'
             shutil.copyfile(self.output / 'report/coverage.lcov', lcov)
             lcov_fields['profile_sha256'] = digest(lcov)
+        if self.part is not None:
+            lcov_fields.update(part=self.part, default_outcomes=default_outcomes)
         write_json(self.output / 'receipt.json', {
             'schema': 1, 'status': 'passed', **source, **lcov_fields,
             'measured_at_utc': datetime.now(timezone.utc).isoformat(),
             'source_epoch': self.args.source_epoch, 'toolchain': self.tools,
             'core_execution_scope': core_scope,
-            'corpus': QUALIFICATION_WORKSPACE if self.qualification else
+            'corpus': PART_CORPUS[self.part] if self.part is not None else
+                      QUALIFICATION_WORKSPACE if self.qualification else
                       BASE_CORPUS + (['native-software-12'] if self.args.native else []),
-            'left_to_native_workflow': sorted(QUALIFIED_NATIVELY) if self.qualification else [],
             'native_tests': [name for _, name, _ in NATIVE] if self.args.native else [],
             'line_coverage': lines, 'report_sha256': digest(self.output / 'cov.json'),
-            'object_manifests': ['objects-default/objects.json', 'expanded/objects/objects.json'],
-            'core_selection': 'expanded/core-replay-selection.json', 'phases': 'phases.json',
+            'object_manifests': [str(path.relative_to(self.output)) for path in self.manifests()],
+            'core_selection': 'expanded/core-replay-selection.json' if core_scope is not None else None,
+            'phases': 'phases.json',
             'runtime_escrow': 'runtime-escrow.json',
             'scope': 'Linux software coverage; no hardware, namespace-sandbox or formal qualification',
         })
@@ -885,7 +915,10 @@ def main(argv=None):
     corpus = parser.add_mutually_exclusive_group()
     corpus.add_argument('--native', action='store_true')
     corpus.add_argument('--qualification', action='store_true')
+    parser.add_argument('--part', choices=tuple(PART_CORPUS))
     args = parser.parse_args(argv)
+    if args.part is not None and not args.qualification:
+        parser.error('--part splits only a --qualification campaign')
     if not re.fullmatch('[0-9a-f]{64}', args.source_sha256) or not re.fullmatch('[0-9a-f]{40}', args.source_commit):
         parser.error('source SHA256 and commit must be full lowercase hexadecimal identities')
     if args.source_epoch < 0:

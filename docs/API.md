@@ -1777,17 +1777,21 @@ catalogue, user and file ID in this response is a decimal string so IDs above
 JavaScript's exact-integer range round-trip safely.
 
 Preview is catalogue-only and reports `file_availability: "not_checked"`.
-It selects the oldest `(added_at, id)` show, retains intact disjoint seasons,
-reattaches every file version for overlapping episodes, and discloses complete
-watch-state copies and survivor-wins conflicts. Different known series IDs,
-manual classification overrides, reading/reconciliation state, artwork work,
-channel generations or recipe selectors are blockers rather than inferred
-transfers.
+It keeps the show, season and episode rows carrying the complete known
+provider IDs, preferring the existing parent and oldest row among equally
+identified candidates. Disjoint episodes retain their IDs. Files retain
+their versions. For each viewer, the repair copies progress when the surviving episode has none.
+Different watch states for the same viewer on overlapping episodes block
+the repair, even with `accept_watch_conflicts`: both entries keep their own
+progress, and no merge is offered while they differ. Conflicting provider IDs, incompatible series years, episode
+number mismatches, unsupported references and unrelated releases block
+retirement. Flat aliases without a matching folder title require a common
+verified provider ID on every selected show. A filename or folder alone
+cannot authorize a repair across different directories.
 
-Plans live only on the origin node, are associated with the authenticated
-admin, expire after 15 minutes, and occupy one of eight bounded cache slots.
-Apply requires the returned 64-character fingerprint and
-`accept_watch_conflicts: true` when the preview lists conflicts. It acquires
+Plans live on the originating node, belong to the requesting administrator,
+expire after 15 minutes and occupy one of eight bounded cache slots.
+Apply requires the returned 64-character fingerprint. It acquires
 `scan:library:{id}`, compares the complete relevant preimage inside the fenced
 transaction, performs all moves/copies/deletions atomically, and recognizes an
 already-completed mapping after an uncertain response without repeating watch
@@ -3188,7 +3192,11 @@ for the title's quality measurement), `preparing` (the processed trial) or
 `declined`; staged is the `prepare` action and active is
 `effective_processing`, so neither repeats here. A staged successor the server
 takes back before the switch (its capacity was needed, or it expired) is
-reported as `declined` with its reason. `blocking` is
+reported as `declined` with its reason. The reason code `dv_no_full_layer`
+means a complete scan ruled out full-layer reconstruction. The web player
+shows the explanation in Playback info without a decline badge. The layer
+may be minimal or inconsistent. Only `el_kind: "mel"` confirms MEL.
+`blocking` is
 `{type: "job", kind, file_id, job_id?}` (the title scan, named for View job),
 `{type: "slot_trial"}` or `{type: "awaiting_first_frame"}`. It rides its own
 private header, so an older ingress drops it and the response is what it was.
@@ -3527,7 +3535,8 @@ The GET response's `readiness` is `{"nodes":[{"node_id","label","cores",
 node's worker observation is unavailable (`worker_observation_unavailable`) or
 does not report readiness (`readiness_unreported`). `tested_at_ms` is when the
 node last passed a needed model's test in its current boot; `gpu` is `null`
-for now. A node whose settings need nothing is `ready`.
+for now. A node whose settings need nothing is `ready`. A learner is left out:
+it runs no AI subtitle work.
 
 ### Text subtitle translation and shared captions
 
@@ -5048,6 +5057,16 @@ names the same node — otherwise two operators could concurrently prepare two
 different voters. The aggregator never proxies the mutation; it must be sent
 to the named node directly.
 
+`replica_check` is the latest comparison of the nodes' databases, absent
+before the first one: `{check_id, requested_at_ms, state, applied_index,
+compared_nodes[], missing_nodes[], mismatches[], undecided_tables[]}`. `state`
+is `running`, `complete` or `incomplete`. Each mismatch is `{node_id,
+check_id, tables[{table, rows, expected_rows}]}`; an older `check_id` means the
+node has not answered since; equal counts mean different content.
+Findings also appear as the warnings `replica_rows_differ`,
+`replica_rows_undecided` and `replica_check_incomplete`, never as blockers.
+The answer comes from this node's last look, up to 5 minutes old.
+
 **How to read it.** Start at `verdict`. `safe_to_restart_one: true` with a
 candidate and no blockers is the healthy shape; a `mixed_builds` warning
 beside it is expected during a rollout. Then read `nodes[]`: healthy is
@@ -5484,7 +5503,7 @@ including errors, carries `Cache-Control: no-store`.
 | DELETE | `/api/v1/sharing/own-node` | Admin. `404 sharing_own_node_absent` where Cinema has no device of its own; `409 sharing_own_node_enabled` while sharing uses it. Deletes Cinema's own Tailscale device with the saved API key where it can and wipes its sign-in state; returns `device_removed` (`false` when no key could delete it). |
 | GET / PUT | `/api/v1/sharing/network-authorization` | Inspect the Tailscale account link and its cleanup facts, or seal a verified user-owned Tailscale API key; never returns the key. In a cluster every member gives the same answer (`scope: "cluster"`), asked of the server that keeps the key (`holder_node_id`, `holder_reachable`, `holder_in_cluster`); `last_error` is why the last pass over ended shares did not finish, with the `last_error_status` and `last_error_message` Tailscale gave; `stranded` lists records Cinema cannot finish, each with a `reason`. GET also returns the key's `tailnet` and, every 30 s, whether each recent device share was `accepted` and `accepted_by` which login (`shares`, `observed_at_ms`, `observation_error`). |
 | DELETE | `/api/v1/sharing/network-authorization/stranded/{invitation}` | Admin. Discard Cinema's record of a share it cannot finish (`reason` `other_account`, `unknown_outcome` or `unreadable`); nothing is changed at Tailscale. `404 sharing_not_found`; `409 sharing_network_not_stranded` when Cinema can act on the record again; `503 sharing_network_holder_unreachable` when the server that keeps the key does not answer. |
-| GET | `/api/v1/sharing/nodes` | Admin. One row per cluster member, this server first: `node_id`, `name`, `is_self`, `reachable`, `holds_key`, `setup_state`, `tailscale_online` and its own Tailscale device (`tailscale`), each asked over the signed internal route. A standalone server returns its own row. |
+| GET | `/api/v1/sharing/nodes` | Admin. One row per cluster member, this server first: `node_id`, `name` (its hostname in the cluster roster, the server name only without one), `is_self`, `reachable`, `holds_key`, `setup_state`, `tailscale_online` and its own Tailscale device (`tailscale`), each asked over the signed internal route. A standalone server returns its own row. |
 | POST | `/api/v1/sharing/connection` | Inspect a combined invitation, return bounded Tailscale consent links, or probe pinned reachability with `probe: true`. With `accept: true`, sent only when an administrator chooses to import the invitation, also accept its Tailscale device shares with the saved API key. |
 | POST | `/api/v1/sharing/invitations` | Issue one expiring Cinema invitation including single-use Tailscale device shares for selected local movie/show libraries. `include_network: false` explicitly issues the legacy format for an existing private connection. The reply has `id`, `invitation`, `expires_at_ms` and, when it restores the same invitation exactly, `invitation_qr`: the packed text to draw as the QR code. |
 | GET | `/api/v1/sharing/invitations` | List this Source's open, unexpired invitations that nobody has used yet: `id`, `library_ids`, `created_at_ms`, `expires_at_ms`. Never returns the secret. |
@@ -5604,8 +5623,10 @@ removes.
 `ready` confirms local host
 configuration; peer access and two-home reachability still need pairing.
 Managed host reconciliation may CAS-update this node's observed address and
-certificate in the endpoint manifest. Other hosts, custom ports and an existing
-four-host selection are preserved. This never creates or approves an invitation.
+certificate in the endpoint manifest. Other hosts and custom ports are
+preserved. The list has no fixed length; `PUT /api/v1/sharing/endpoints` answers
+`409 sharing_cluster_outdated` for more than four while a server in the cluster
+runs a release that reads only four. This never creates or approves an invitation.
 Configuration does not prove reachability. See
 [Cinema address setup](OPERATIONS.md#sharing-cinema-addresses--set-up-before-creating-invitations)
 for the private Serve port and trusted pin source.
@@ -5965,7 +5986,8 @@ private/no-store; snapshot and provisioning request JSON is limited to 16 KiB.
 | Method and suffix | Authority and body | Result |
 |---|---|---|
 | `GET /capabilities` | Public; no report data | Version, snapshot window ceiling and non-secret configured support origin/readiness |
-| `POST /snapshots` | Current `AuthUser`; `incident_at_ms`, `window_ms` ≤600000, optional established `correlation`, optional admin-only `include_system` | 202 with opaque owner-bound job ID and fifteen-minute expiry |
+| `POST /history` | Current administrator only. Send UTC Unix milliseconds `from_ms` inclusive and `to_ms` exclusive, up to 30 minutes | 200 with `coverage` and typed events grouped by non-secret playback session label. Private, no-store. |
+| `POST /snapshots` | Current `AuthUser`; `incident_at_ms`, `window_ms` ≤600000, optional established `correlation` and up to seven `related` session labels, optional `include_terminal_cause`, optional admin-only `include_system` | 202 with opaque owner-bound job ID and fifteen-minute expiry |
 | `GET /snapshots/{id}` | Same user and password generation | Pending or bounded typed complete/partial/unavailable projection |
 | `DELETE /snapshots/{id}` | Same user and generation | Cancel and erase; 204 |
 | `POST /upload-grants` | Current `AuthUser`; canonical `report_id`, lowercase SHA-256 `sha256`, positive `length` ≤16 MiB, exact `privacy` booleans | Configured HTTPS `origin` and nested `grant` containing upload-only capability/expiry |
@@ -5973,6 +5995,49 @@ private/no-store; snapshot and provisioning request JSON is limited to 16 KiB.
 | `DELETE /enrollments` | Current `AuthUser`; same installation UUID | Revoke its current enrollment and descendants when support is reachable |
 
 Ordinary snapshots select only positively attributed events for that user.
+### Earlier playback on this server
+
+An administrator can search across accounts on the server receiving the
+request. Use the server that served the player. Search covers the last seven
+days within the configured playback telemetry retention. Zero retention
+disables writes and reads. A scan reads at most 2,000 rows and returns at most
+600 events. Only sessions observed in the interval qualify. Each can include
+two minutes of surrounding context on either side. Conflicting viewer IDs
+exclude a group. Device families are hints from client metadata.
+
+Coverage is `partial` for best-effort evidence, `overflow` at the scan or event
+bound, `empty` for no matches, `expired` before the retention floor and
+`disabled` when retention is off. Other nodes and dropped writes may leave
+gaps. An unavailable store returns 503. A viewer cannot use this operation.
+Server rows carry a closed request outcome or terminal cause linked by
+a digest. Earlier versions may have retained starts and stops alone.
+
+### Recent viewer snapshots
+
+A signed-in report can ask for the last eight distinct playback sessions in
+its capture, newest first. A reproduction uses the end of its frozen recording
+as the snapshot cutoff. The server window stays at ten minutes.
+The primary `correlation` is required when sending
+`related`. Each label is `s-` followed by 64 lowercase hexadecimal digits.
+The server checks each session separately against the viewer's retained route
+receipts, including after teardown. Missing sessions yield partial coverage
+when other sessions are available. An entirely unknown set yields unavailable
+context. Older servers that reject extra keys receive a single-session
+retry. Clients that send `include_terminal_cause: true` receive a closed
+`terminal_cause` fact on server producer terminal events. Earlier readers
+receive the existing state alone. The values distinguish `client_release`,
+`superseded`, `admin_stop`, `revoked`, `replaced`, `authority_fenced`,
+`control_expired`, `startup_expired`, `pause_expired` and `unknown`. A worker
+can observe producer cleanup and the durable session end separately. A 410
+alone establishes only that the request was refused.
+
+Server events include deduplicated route observations and failed HTTP requests
+on recognized HLS session routes. Refusals carry the session digest, playback
+route class, method, response status, typed error code and elapsed request
+time. Events are held in a bounded ten-minute memory buffer. A worker restart
+can remove evidence. Paths, query strings, raw session IDs, response bodies
+and free-form log lines are excluded.
+
 Only accepted server route receipts select workers; a client correlation label
 cannot establish ownership. The exact signed internal peer route is
 `POST /_internal/v1/diagnostic-snapshot`; it revalidates account generation

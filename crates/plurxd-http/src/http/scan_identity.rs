@@ -367,6 +367,7 @@ mod tests {
         let snapshot = IdentityRepairSnapshot {
             library_id: 9,
             library_kind: "shows".to_owned(),
+            library_anime: false,
             library_paths: r#"["/media"]"#.to_owned(),
             input_show_ids: vec![1, 2],
             items: Vec::new(),

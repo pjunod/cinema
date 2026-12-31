@@ -1156,6 +1156,16 @@
         text:ready?"Asks a caught-up follower to campaign. Raft still chooses the winner; writes pause briefly.":blocked(why),
         action:`<button class="ghost sm" ${ready?"":"disabled"} onclick="openElectionDialog()">Force election…</button>`});
     }
+    const check=ops&&!ops.unavailable&&ops.replica_check;
+    if(check){
+      const age=clusterOperationAge(Math.max(0,ops.observed_at_unix_ms-check.requested_at_ms));
+      const differ=(check.mismatches||[]).length, undecided=(check.undecided_tables||[]).length;
+      const findings=(verdict&&verdict.warnings||[]).filter(f=>String(f.code).startsWith("replica_"));
+      rows.push({id:"replicas",title:"Database comparison",line:"Compares every node's database once a day.",
+        tone:findings.length?"warn":check.state==="complete"?"good":"",signature:signature(findings),
+        state:check.state==="running"?"Comparing…":`${differ?`${differ} node${differ===1?"":"s"} differ${differ===1?"s":""}`:undecided?"Voters disagree":check.state==="complete"?"All equal":"Incomplete"} · ${age}`,
+        text:`${check.compared_nodes.length} node${check.compared_nodes.length===1?"":"s"} compared in the check started ${age}.`+findingList(findings),action:""});
+    }
     rows.push({id:"diagnostics",title:"Diagnostics",text:"Support bundle and roster snapshot for a report.",
       action:`<button class="ghost sm" onclick="downloadClusterSupportBundle(this)">Support bundle</button><button class="ghost sm" onclick="downloadClusterDiagnostics()">Roster snapshot</button>`});
     return rows;

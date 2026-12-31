@@ -539,6 +539,8 @@ impl FencedPublicationStore for HiqliteAuthStore {
                     watch.duration_ms,
                     i64::from(watch.watched),
                     watch.updated_at,
+                    watch.signal_phase,
+                    watch.signal_watched,
                 ))
             })
             .collect::<Result<Vec<_>, _>>()
@@ -576,7 +578,7 @@ impl FencedPublicationStore for HiqliteAuthStore {
              AND COALESCE((WITH requested(id) AS (SELECT value FROM json_each($3)), selected(id) AS ( \
                    SELECT id FROM requested UNION SELECT i.id FROM items i JOIN requested r ON i.parent_id=r.id \
                    UNION SELECT e.id FROM items e JOIN items s ON s.id=e.parent_id JOIN requested r ON s.parent_id=r.id) \
-                   SELECT json_group_array(row_json) FROM (SELECT json_array(user_id,item_id,position_ms,duration_ms,watched,updated_at) AS row_json \
+                   SELECT json_group_array(row_json) FROM (SELECT json_array(user_id,item_id,position_ms,duration_ms,watched,updated_at,signal_phase,signal_watched) AS row_json \
                    FROM watch_state WHERE item_id IN (SELECT id FROM selected) ORDER BY item_id,user_id)), '[]') = $6 \
              AND COALESCE((SELECT json_group_array(row_json) FROM ( \
                    SELECT DISTINCT json_array(f.path,show.id) AS row_json FROM files f INDEXED BY sqlite_autoindex_files_1 \
@@ -605,7 +607,8 @@ impl FencedPublicationStore for HiqliteAuthStore {
              AND NOT EXISTS (SELECT 1 FROM dvr_recordings WHERE item_id IN (SELECT value FROM json_each($12))) \
              {artwork_guard} \
              AND EXISTS (SELECT 1 FROM job_leases WHERE resource=$13 AND owner_node_id=$14 \
-                  AND fence=$15 AND revision=$16 AND expires_at_ms=$17) RETURNING id"
+                  AND fence=$15 AND revision=$16 AND expires_at_ms=$17) \
+             AND EXISTS (SELECT 1 FROM libraries WHERE id=$2 AND anime=$18) RETURNING id"
         );
         let mut statements = vec![(
             guard_sql,
@@ -626,7 +629,8 @@ impl FencedPublicationStore for HiqliteAuthStore {
                 lease.owner_node_id.as_str(),
                 lease_i64("fence", lease.fence)?,
                 lease_i64("revision", lease.revision)?,
-                lease.expires_at_unix_ms
+                lease.expires_at_unix_ms,
+                i64::from(snapshot.library_anime)
             ),
         )];
 

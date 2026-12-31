@@ -1,0 +1,64 @@
+# A copied or shared Playback info report named what the viewer was watching.
+[[fixes]]
+id = "web.playback-report-without-title"
+commits = ["a9be4a9f857544e0f500cf3647bc86a57067c736"]
+source = "crates/plurxd/src/web/player/stats.js"
+source_anchor = 'const lines=["Playback info",'
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "a copied report never names what is playing; the panel still does"
+
+[[fixes]]
+id = "apple.playback-report-without-title"
+commits = []
+supplements = "web.playback-report-without-title"
+source = "clients/apple/Sources/PlaybackInfoModel.swift"
+source_anchor = 'var lines = ["Playback info",'
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testTheSharedReportNeverNamesWhatIsPlaying()"
+
+# Android's report also gave the library file's name.
+[[fixes]]
+id = "android.playback-report-without-title-or-file"
+commits = []
+supplements = "web.playback-report-without-title"
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = 'private val REPORT_WITHHELD = setOf("source_file")'
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun theSharedReportNeverNamesWhatIsPlaying()"
+
+# So did the share sheet's subject.
+[[fixes]]
+id = "android.playback-share-subject-without-title"
+commits = []
+supplements = "web.playback-report-without-title"
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "putExtra(Intent.EXTRA_SUBJECT, PLAYBACK_INFO_REPORT_HEADING)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoShareTest.kt"
+test_anchor = "fun nothingHandedToAnotherAppNamesWhatIsPlaying()"
+
+# A downloaded subtitle's track name is the film's release name.
+[[fixes]]
+id = "web.playback-report-without-subtitle-release"
+commits = ["36f34ba1f8ecec307d074916a61290b77dd187d4"]
+source = "crates/plurxd/src/web/player/stats.js"
+source_anchor = "function playbackInfoReportSubtitle(value){"
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "a copied report leaves out a downloaded subtitle's release name; the panel keeps it"
+
+[[fixes]]
+id = "apple.playback-report-without-subtitle-release"
+commits = []
+supplements = "web.playback-report-without-subtitle-release"
+source = "clients/apple/Sources/PlaybackInfoModel.swift"
+source_anchor = "private static func reportedSubtitle(_ value: String) -> String {"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testTheSharedReportLeavesOutADownloadedSubtitlesReleaseName()"
+
+[[fixes]]
+id = "android.playback-report-without-subtitle-release"
+commits = []
+supplements = "web.playback-report-without-subtitle-release"
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "private fun reportedSubtitle(value: String): String ="
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun theSharedReportLeavesOutADownloadedSubtitlesReleaseName()"

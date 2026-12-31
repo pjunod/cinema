@@ -384,7 +384,8 @@ test("a refused cold start keeps its player identity and can close", async()=>{
 
 test("only an open same-title replacement inherits playback control ordering", async()=>{
   const decision={method:"remux",source:{video_codec:"hevc",duration_ms:600000},
-    delivery:{requires_hls:true},audio:[{index:0,codec:"truehd",default:true}],subtitles:[]};
+    delivery:{requires_hls:true},audio:[{index:0,codec:"truehd",default:true}],subtitles:[],
+    _capsSnapshot:{audio_sinks:[{codec:"aac",max_channels:8}]}};
   const cases=[
     {close:false,resumeMs:50000,expectedFloor:19},
     {close:true,resumeMs:50000,expectedFloor:0},
@@ -408,6 +409,9 @@ test("only an open same-title replacement inherits playback control ordering", a
     assert.equal(h.sessions.length,1);
     assert.equal(h.sessions[0].opts.start,resumeMs/1000);
     assert.equal(h.current().controlSequenceFloor,expectedFloor);
+    // Without this key the first create could never name its encode row.
+    assert.equal(h.current().abr.catalogAacClaimKey,
+      require("../../crates/plurxd/src/web/playback-policy.js").aacClaimKey(decision._capsSnapshot.audio_sinks));
     h.sessions[0].resolve({});
     await opening;
   }
@@ -8780,16 +8784,16 @@ function processedCatalogRefreshFixture(){
     qualityProtocol:"route-v1",qualityCandidateId:processed.id,qualityCandidates:[processed],
     curSub:-1,burnedSub:null,aoffset:0,audio:0,
     abr:{requestedCandidateId:processed.id,catalogSelectionKey:JSON.stringify([0,-1,null,0])}};
-  const h=new Function("PLAYER",[
+  const h=new Function("PLAYER","PlaybackPolicy",[
     "const SERVER={playback_display_aware_auto:true,display_aware_auto_protocol:'route-v1'};",
     "let answer={quality_candidates:PLAYER.qualityCandidates.map(row=>({...row,recipe_digest:[...row.recipe_digest]}))},quality='auto';",
     "function currentCapsDocument(){return {video:[],display:{}};}function selectedAudioIndex(p){return p.audio;}",
     "function playQuality(){return quality;}function qualityForce(){return quality;}function playbackFileContextForPlayer(){return {};}",
     "async function askDecision(){return answer;}function continuousQualityBoundCatalog(rows){return rows;}",
-    ...["qualityCatalogSelectionKey","qualityCatalogSelectionCurrent","playbackControlSelection",
+    ...["qualityCatalogSelectionKey","qualityCatalogSelectionCurrent","installQualityCatalogContext","playbackControlSelection",
       "candidateQualityContext","refreshQualityCandidates"].map(shippedSource),
     "return {player:PLAYER,answer,refresh:()=>refreshQualityCandidates(PLAYER),selection:()=>playbackControlSelection(PLAYER,true),setQuality:value=>quality=value};",
-  ].join("\n"))(player);
+  ].join("\n"))(player,require("../../crates/plurxd/src/web/playback-policy.js"));
   return {...h,processed};
 }
 

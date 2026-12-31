@@ -139,7 +139,7 @@ function effectiveHdrProcessing(report,generation,delivered){
     ||!report.applied_operations.every(op=>typeof op==='string'?op.length>0&&op.length<=64
       :op&&typeof op==='object'&&Object.keys(op).length===1
         &&op.DisplayTargetMapping&&Object.keys(op.DisplayTargetMapping).length===1
-        &&(sdr?[100]:[400,600,1000,1600,2000,4000]).includes(op.DisplayTargetMapping.nits))
+        &&(sdr?[100]:[400,500,600,800,1000,1400,1600,2000,2500,3000,4000,5000]).includes(op.DisplayTargetMapping.nits))
     ||sdr&&(!report.applied_operations.includes('Bt709Gamma24Conversion')||!report.applied_operations.some(op=>op?.DisplayTargetMapping?.nits===100))
     ||p81&&(!report.applied_operations.includes('LinearNlqResidual')||report.applied_operations.some(op=>op?.DisplayTargetMapping))) return null;
   return report;
@@ -278,6 +278,9 @@ function enhancementStagesHtml(status){
 let ENHANCEMENT_STAGES_OPEN=false;
 function playerEnhancementChip(p){
   const status=p&&p.enhancementStatus;
+  // The scan settled an optional layer check. Playback info carries the
+  // explanation. Keep the terminal status so a previous wait stays cleared.
+  if(status?.stage==="declined"&&status.reason_code==="dv_no_full_layer") return "";
   if(status?.stage==="declined"){
     const reason=status.reason||"The current picture will continue without this enhancement.";
     return `<details class="enh-stages"${ENHANCEMENT_STAGES_OPEN?" open":""} ontoggle="ENHANCEMENT_STAGES_OPEN=this.open"><summary class="vbadge enh" aria-label="Enhancement declined; show reason">Enhancement · declined</summary><div class="enh-pop"><p class="enh-reason">${esc(reason)}</p></div></details>`;

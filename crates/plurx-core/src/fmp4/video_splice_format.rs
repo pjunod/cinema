@@ -405,7 +405,15 @@ impl SpliceVideoFormat {
     /// Pin the public sample entry before exposing any segments. The ordinary
     /// rendition supplies its HEVC envelope and existing Dolby signaling.
     pub fn new(ordinary: &Init, timescale: u32) -> Result<Self, Fmp4Error> {
-        Self::with_range(ordinary, timescale, InBandVideoRange::Profile81)
+        Self::with_range(ordinary, timescale, InBandVideoRange::Profile81, true)
+    }
+
+    /// The Profile 8.1 init as servers published it before the shared picture
+    /// constraints: every constraint the ordinary copy declares. A takeover
+    /// must reproduce the init its viewer already opened; new sessions use
+    /// [`Self::new`].
+    pub fn with_ordinary_constraints(ordinary: &Init, timescale: u32) -> Result<Self, Fmp4Error> {
+        Self::with_range(ordinary, timescale, InBandVideoRange::Profile81, false)
     }
 
     /// Retain the ordinary clock and one HEV1 init for a clear HDR10 timeline.
@@ -420,6 +428,7 @@ impl SpliceVideoFormat {
             InBandVideoRange::Hdr10 {
                 ordinary: ordinary.clone(),
             },
+            false,
         )
     }
 
@@ -427,6 +436,7 @@ impl SpliceVideoFormat {
         ordinary: &Init,
         timescale: u32,
         range: InBandVideoRange,
+        shared_constraints: bool,
     ) -> Result<Self, Fmp4Error> {
         let (parameter_sets, location) = range.configuration(ordinary)?;
         check_parameter_links(parameter_sets)?;
@@ -451,6 +461,14 @@ impl SpliceVideoFormat {
         // Unknown segmentation, parallelism, and average/constant frame
         // rate apply to the public envelope. Keep the length and layer bits.
         let header = &mut init.bytes[location.payload.start..arrays];
+        // A UHD copy can promise non-packed pictures (B0) while the
+        // reconstructed x265 rendition signals only progressive, frame-only
+        // video (90). Publish only the shared guarantee before the first
+        // playlist. Keep the individual VPS/SPS and every admission check.
+        if shared_constraints {
+            const NON_PACKED_CONSTRAINT: u8 = 0x20;
+            header[6] &= !NON_PACKED_CONSTRAINT;
+        }
         header[13..16].copy_from_slice(&[0xf0, 0, 0xfc]);
         header[19..21].fill(0);
         header[21] &= 0x3f;
@@ -567,20 +585,52 @@ impl SpliceVideoFormat {
         let output_config = &self.init.bytes[public.payload.clone()];
         // The init must never claim constraints that the new stream lacks.
         // A producer may signal more restrictive capabilities in its own SPS.
-        if source_config[1] != output_config[1]
-            || output_config[2..12]
-                .iter()
-                .zip(&source_config[2..12])
-                .any(|(output, source)| output & !source != 0)
-            || source_config[12] > output_config[12]
-            || source_config[21] & 0x3f != output_config[21]
-            || hevc_hdr10_sample_entry_facts(producer)?
-                != hevc_hdr10_sample_entry_facts(&self.init)?
-            || dolby_vision_record(producer)? != dolby_vision_record(&self.init)?
+        if source_config[1] != output_config[1] {
+            return Err(unsupported(&format!(
+                "splice HEVC profile/tier byte differs: producer={:#04x} published={:#04x}",
+                source_config[1], output_config[1]
+            )));
+        }
+        for (index, (output, source)) in output_config[2..12]
+            .iter()
+            .zip(&source_config[2..12])
+            .enumerate()
         {
+            if output & !source != 0 {
+                return Err(unsupported(&format!(
+                    "splice producer lacks published HEVC flags at hvcC byte {}: producer={source:#04x} published={output:#04x}",
+                    index + 2
+                )));
+            }
+        }
+        if source_config[12] > output_config[12] {
+            return Err(unsupported(&format!(
+                "splice HEVC level exceeds the published limit: producer={} published={}",
+                source_config[12], output_config[12]
+            )));
+        }
+        if source_config[21] & 0x3f != output_config[21] {
             return Err(unsupported(
-                "splice producer changes the published video format",
+                "splice HEVC temporal layers or NAL length changed",
             ));
+        }
+        let source_facts = hevc_hdr10_sample_entry_facts(producer)?;
+        let output_facts = hevc_hdr10_sample_entry_facts(&self.init)?;
+        if source_facts != output_facts {
+            return Err(unsupported(&format!(
+                "splice HEVC sample entry differs: producer={source_facts:?} published={output_facts:?}"
+            )));
+        }
+        // Both records were validated as Profile 8.1 (or absent for HDR10).
+        // Do not include the raw record in a diagnostic.
+        let source_dv = dolby_vision_record(producer)?;
+        let output_dv = dolby_vision_record(&self.init)?;
+        if source_dv != output_dv {
+            return Err(unsupported(&format!(
+                "splice Dolby Vision record differs: producer level={:?} published level={:?}",
+                source_dv.map(|r| r.level),
+                output_dv.map(|r| r.level)
+            )));
         }
         if source_static_metadata(producer, &location)?
             .iter()
@@ -1656,6 +1706,69 @@ mod hdr10_sei_tests {
         assert!(format
             .fragment_at_copy_times(&ordinary, &fragment, &times, scale, 10_000, 9)
             .is_err());
+    }
+
+    #[test]
+    fn splice_publishes_only_shared_picture_constraints_before_the_first_window() {
+        let ordinary = copy_init();
+        let location = locate_configuring_hvcc(&ordinary.bytes)
+            .expect("parse")
+            .expect("hvcC");
+        let constraint = location.payload.start + 6;
+        assert_eq!(ordinary.bytes[constraint], 0xb0);
+        let format = SpliceVideoFormat::new(&ordinary, 48_000).expect("published format");
+        let public = locate_configuring_hvcc(&format.init().bytes)
+            .expect("parse output")
+            .expect("output hvcC");
+        assert_eq!(format.init().bytes[public.payload.start + 6], 0x90);
+        format.admit(&ordinary).expect("the original remains valid");
+        let mut producer = copy_init();
+        producer.bytes[constraint] = 0x90;
+        format.admit(&producer).expect("no non-packed promise");
+
+        // Missing either progressive source or frame-only is still unsafe.
+        for flags in [0x10, 0x80] {
+            producer.bytes[constraint] = flags;
+            let error = format
+                .admit(&producer)
+                .err()
+                .expect("missing required flag");
+            assert!(error.to_string().contains("hvcC byte 6"), "{error}");
+        }
+        assert_eq!(ordinary.bytes[constraint], 0xb0, "keep the input intact");
+
+        // A viewer who opened the earlier init keeps its declaration, and
+        // with it the earlier refusal of this producer.
+        let issued = SpliceVideoFormat::with_ordinary_constraints(&ordinary, 48_000)
+            .expect("previously published format");
+        assert_eq!(issued.init().bytes[public.payload.start + 6], 0xb0);
+        issued.admit(&ordinary).expect("the original still fits");
+        producer.bytes[constraint] = 0x90;
+        assert!(issued.admit(&producer).is_err());
+    }
+
+    #[test]
+    fn splice_rejection_distinguishes_level_from_dolby_vision_record() {
+        let ordinary = copy_init();
+        let format = SpliceVideoFormat::new(&ordinary, 48_000).expect("published format");
+        let mut producer = copy_init();
+        let location = locate_configuring_hvcc(&producer.bytes)
+            .expect("parse")
+            .expect("hvcC");
+        let level = location.payload.start + 12;
+        producer.bytes[level] = format.hevc_level_idc() + 1;
+        let error = format.admit(&producer).err().expect("higher level");
+        assert!(error.to_string().contains("HEVC level exceeds"), "{error}");
+
+        let mut producer = copy_init();
+        let other = DolbyVisionRecord::new(8, 7, false, true, true, 1).expect("another level");
+        set_dolby_vision_record(&mut producer, &other).expect("signal another level");
+        let error = format.admit(&producer).err().expect("different DV record");
+        assert!(
+            error.to_string().contains("Dolby Vision record differs"),
+            "{error}"
+        );
+        format.admit(&ordinary).expect("ordinary copy still fits");
     }
 
     #[test]

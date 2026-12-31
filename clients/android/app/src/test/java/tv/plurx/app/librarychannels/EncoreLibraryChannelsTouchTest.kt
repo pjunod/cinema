@@ -14,10 +14,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -120,6 +120,7 @@ class EncoreLibraryChannelsTouchTest {
     /** A server a start reaches, which never answers. */
     private fun server() = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PlurxApi::class.java)) { _, method, arguments ->
         if (method.name == "resolveLibraryChannel") did += "tune ${arguments[0]}"
+        if (method.name == "setLibraryChannelFavourite") did += "favorite ${arguments[0]} ${(arguments[1] as tv.plurx.app.data.LibraryChannelFavourite).favourite}"
         kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
     }
 
@@ -218,6 +219,19 @@ class EncoreLibraryChannelsTouchTest {
         assertTrue(shows("New channel"))
     }
 
+    @Test fun whileAChannelIsJoinedTheControlsAreAboutThatOne() {
+        open(playing)
+        rig.tap("Full screen")
+        rig.tap("More"); rig.tap("Next channel")
+        // Choosing one puts the panel away and leaves the controls.
+        assertTrue(shows("Saturday Matinee · Joining")); assertFalse(says("From start"))
+        rig.tap("Pause"); assertFalse(state.paused)
+        rig.tap("More"); rig.tap("Add to favorites")
+        assertEquals(listOf("tune b", "favorite b true"), did)
+        state = state.copy(watching = channels[1], busy = false); rig.settle()
+        assertTrue(shows("Saturday Matinee · On now")); assertTrue(says("From start"))
+    }
+
     /** A narrow phone upright: every control on one line, and what follows under what is on rather than in its way. */
     @Test @Config(qualifiers = "w360dp-h740dp-port-mdpi") fun fullScreenFitsAnUprightPhone() {
         open(playing)
@@ -235,7 +249,12 @@ class EncoreLibraryChannelsTouchTest {
         val made = mutableListOf<Int>()
         compose.setContent {
             Box(Modifier.padding(start = rail)) {
-                PictureOfThisSize { BoxWithConstraints { val width = constraints.maxWidth; remember { made += width } } }
+                PictureOfThisSize {
+                    BoxWithConstraints {
+                        val width = constraints.maxWidth
+                        DisposableEffect(Unit) { made += width; onDispose {} }
+                    }
+                }
             }
         }
         compose.waitForIdle()

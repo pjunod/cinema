@@ -1098,7 +1098,7 @@ async fn vod_segment_response_before(
         None => (None, None),
     };
     tokio::spawn(pump_local_media(
-        reader,
+        (reader, StorageRead::Ordinary),
         sender,
         pump_terminal,
         body_deadline,
@@ -1580,14 +1580,15 @@ async fn segment_local_answer(
     // Opening the range must finish inside the publication window; reads
     // behind the client run for the body's own lifetime, as for VOD.
     let body_deadline_std = Instant::now() + MAX_ADMITTED_MEDIA_BODY_LIFETIME;
+    let storage = StorageRead::for_segment(&opened.file);
+    let capacity = storage
+        .capacity()
+        .min(usize::try_from(opened_len).unwrap_or(usize::MAX));
     let reader = match tokio::time::timeout_at(
         tokio::time::Instant::from_std(publication_deadline),
-        opened.file.into_range_stream(
-            start,
-            end.saturating_add(1),
-            MEDIA_BODY_READ_BUFFER,
-            body_deadline_std,
-        ),
+        opened
+            .file
+            .into_range_stream(start, end.saturating_add(1), capacity, body_deadline_std),
     )
     .await
     {
@@ -1690,7 +1691,7 @@ async fn segment_local_answer(
         None => (None, None),
     };
     tokio::spawn(pump_local_media(
-        reader,
+        (reader, storage),
         sender,
         pump_terminal,
         body_deadline,

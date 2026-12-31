@@ -65,6 +65,7 @@ pub(crate) async fn start_raft_db(
     let applied_mark = crate::applied_mark::AppliedMark::with_deletes_only(
         &node_config.applied_mark_tables,
         &node_config.applied_mark_deletes_only,
+        node_config.applied_cut_table.as_deref(),
     );
     let state_machine_store = if staged_startup {
         let data_dir = node_config.data_dir.clone();

@@ -20,8 +20,9 @@ from .audio_route import NO_ROUTE
 from .api import ApiError, error_text
 from .mpv import CLOSED, MpvError, audio_driver_for
 from .speaker_atmos import SpeakerAtmos
-from .badges import NATIVE_MAPPER, video_facts
+from .badges import HDR_DISPLAY_TARGETS, NATIVE_MAPPER, video_facts
 from .output_chain import output_chain
+from .captions import CaptionFiles
 from .scrub import ScrubPreviews
 from .cinema import context as cinema_context, display_title, quality_choices
 from .title_controls import OUTPUT_SETTLE_S, TitleControls
@@ -51,6 +52,8 @@ CREATE_NOT_YET_CODES = frozenset({
     "media_session_overloaded",
     "quality_catalog_unavailable",
 })
+# A caption track still on its way after this long is mentioned to the viewer.
+CAPTION_NOTICE_S = 3
 
 
 class CreateLadder:
@@ -301,6 +304,10 @@ class Playback:
         self.hdr_base_filter = False
         self.title = TitleControls(self, handoff)
         self.scrub = ScrubPreviews(http, mpv, self.file_id, clock, self.log)
+        # Tracks this stream has already been given, was refused, or shows itself.
+        self.captions_settled = set()
+        self.captions_asked_at = None
+        self.captions = CaptionFiles(http, mpv, clock, self.log)
         self.awaiting_file = False
         self.changing = False
         self.chrome_error = None
@@ -620,7 +627,7 @@ class Playback:
             path = self.http.path_of(url)
             if urllib.parse.urlsplit(path).path == f"/api/v1/hls/{sid}/master.m3u8":
                 self.start_split_audio_probe(url, sid, path)
-        if (self.mode == "direct" or self.sidecar) and not self._auth_header:
+        if self.mode == "direct" and not self._auth_header:
             # Over the private IPC socket, never argv: `ps` shows argv to everyone.
             self.mpv.set("http-header-fields", [f"Authorization: Bearer {self.http.token}"])
             self._auth_header = True
@@ -799,6 +806,10 @@ class Playback:
         self.title.refresh = True
         self.awaiting_file = False
         self.title.attachments.clear()
+        # A new stream is a new chance for a track that failed on the last one.
+        self.captions_settled.clear()
+        self.captions.new_stream()
+        self.captions_asked_at = None
         self.select_tracks()
 
     def select_embedded(self, kind, index):
@@ -815,11 +826,13 @@ class Playback:
                 # each sidecar until the next file load, even across local picks.
                 attached = self.title.attachments
                 local = next((key for key, source in attached.items() if source == self.subtitle), None)
-                if local is None:
-                    self.mpv.command("sub-add", self.http.url(self.sidecar), "select", "plurx")
-                    local = self.mpv.get("sid")
-                    if type(local) is int:
-                        attached[local] = self.subtitle
+                if local is None and self.mode == "direct" and self.subtitle in embedded_ids(
+                        "sub", self.mpv.get("track-list", []), self.decision).values():
+                    # The original file has the track itself; nothing to wait for.
+                    self.select_embedded("sub", self.subtitle)
+                    self.captions_settled.add(self.subtitle)
+                elif local is None:
+                    self.attach_caption()
                 else:
                     self.mpv.set("sid", local)
                 self.mpv.set("sub-delay", -self.origin_ms / 1000)
@@ -838,6 +851,42 @@ class Playback:
                 return
             self.chrome_error = "Could not match the selected track in this stream"
             self.log(f"track selection failed: {error}")
+
+    def attach_caption(self):
+        """Give mpv the chosen text track once its file is here; until then the film plays on."""
+        if not self.sidecar or self.awaiting_file \
+                or "sub" in self.title.unmapped \
+                or self.subtitle in self.title.attachments.values() or self.subtitle in self.captions_settled:
+            return
+        local = self.captions.get(self.subtitle, self.sidecar)
+        if self.pending_quality is not None:
+            return  # A replacement stream is settled on its picture; captions never decide it.
+        if local is not None:
+            self.captions_settled.add(self.subtitle)
+            self.mpv.command("sub-add", local, "select", "plurx")
+            track = self.mpv.get("sid")
+            if type(track) is int:
+                self.title.attachments[track] = self.subtitle
+        elif self.subtitle in self.captions.refused:
+            self.captions_settled.add(self.subtitle)
+            self.chrome_error = "The chosen captions could not be loaded"
+            self.publish_chrome()
+        elif self.captions_asked_at is None:
+            self.captions_asked_at = self.clock()
+        elif 0 <= self.captions_asked_at <= self.clock() - CAPTION_NOTICE_S:
+            self.captions_asked_at = float("inf")  # told once for this stream
+            self.mpv.osd("The server is preparing the captions", int(self.timing.stop_osd_s * 1000))
+
+    def follow_caption(self):
+        try:
+            self.attach_caption()
+        except MpvError as error:
+            if self.mpv.closed:
+                return
+            self.captions_settled.add(self.subtitle)
+            self.log(f"captions: {error}")
+            self.chrome_error = "The chosen captions could not be loaded"
+            self.publish_chrome()
 
     def start_split_audio_probe(self, url, sid, path, retries=1):
         result = Future()
@@ -1046,6 +1095,20 @@ class Playback:
         self._route_seen, self._route_seen_at, self._route_caps = route, self.clock(), None
         return True
 
+    def adopt_shown_caption(self):
+        """Keep a text track mpv chose by itself from the original file.
+
+        A replacement stream's tracks are not matched to the file's, so what
+        the viewer is reading is lost unless it is named before the change.
+        """
+        if self.subtitle is not None or self.mode != "direct":
+            return
+        shown = self.mpv.get("sid")
+        source = embedded_ids("sub", self.mpv.get("track-list", []), self.decision).get(shown) \
+            if type(shown) is int else None
+        if any(t.get("index") == source and t.get("text") for t in self.decision.get("subtitles") or []):
+            self.subtitle = source
+
     def replace_session(self, *, quality=None, caps=None, route_key=None, tracks=None, updates=None,
                         reset_tracks=False, hdr_base=None, at_ms=None):
         """Admit a replacement at the current position while mpv keeps the incumbent.
@@ -1057,6 +1120,7 @@ class Playback:
             self.chrome_error = "Choose a library track or reset title choices before changing quality"
             self.publish_chrome()
             return
+        self.adopt_shown_caption()
         requested_position = at_ms if at_ms is not None else (self.position_ms() or 0)
         saved = {key: getattr(self, key) for key in (
             "quality", "caps", "decision", "delivery", "mode", "method", "sidecar", "burn", "notice",
@@ -1153,7 +1217,8 @@ class Playback:
             self.last_position_ms = position
             # The incumbent stays alive until the new picture restarts.
             # A prior text sidecar must not remain selected after replacement.
-            self.mpv.set("sid", "no")
+            # With none chosen, mpv picks for the new stream as it does at a start.
+            self.mpv.set("sid", "auto" if self.subtitle is None else "no")
             url = self.delivery.get("url") if replacement is None else replacement["playlist_url"]
             self.load(self.http.url(url), (position - self.origin_ms) / 1000)
             self.show_film_timeline()
@@ -1359,7 +1424,7 @@ class Playback:
         if not (sdr or hdr) or report.get("generation") != generation or type(report.get("fel_contributed")) is not bool \
                 or not isinstance(operations, list) or not 0 < len(operations) <= 16:
             return False
-        targets = [100] if sdr else [400, 600, 1000, 1600, 2000, 4000]
+        targets = (100,) if sdr else HDR_DISPLAY_TARGETS
         for op in operations:
             if isinstance(op, str) and 0 < len(op) <= 64:
                 continue
@@ -1668,6 +1733,7 @@ class Playback:
             self.title.restore()
             self.refresh_tone_mapping(start_probe=False)
             self.observe_split_audio()
+            self.follow_caption()
             self.scrub.observe()
             now = self.clock()
             if self.pending_quality is not None and now >= self.pending_quality["deadline"]:
