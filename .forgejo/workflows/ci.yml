@@ -919,7 +919,9 @@ jobs:
     runs-on: [ci-nonvoter-store]
     # A cold runner builds the command-profile dependency graph before the
     # three-voter proof. Persistent non-voter caches shorten later runs.
-    timeout-minutes: 40
+    # A warm run takes 26 to 32 minutes and a cold one 35. On a busy host the
+    # Hiqlite spike had not started at 40, with every contract passed (run 23039).
+    timeout-minutes: 60
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -1948,7 +1950,8 @@ jobs:
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.android_jvm == 'true')
     runs-on: [self-hosted, Linux, X64, lab, android-kvm]
-    timeout-minutes: 20
+    # The suite and lint take 16 to 17 minutes.
+    timeout-minutes: 35
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
