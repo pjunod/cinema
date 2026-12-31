@@ -77,6 +77,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -608,10 +609,11 @@ internal enum class EncoreOverlayPanel { Guide, More }
  * One control over the picture. [key] is its name to a companion remote, which
  * is not offered it without [remote]. Under a finger one may be a [round] mark
  * without words, [filled] white, or the first of those at the [end] of the row.
+ * One that is not [enabled] keeps its place, and focus, and does nothing.
  */
 internal class EncoreOverlayAction(
     val key: String, val label: String, val icon: ImageVector, val remote: Boolean = true,
-    val round: Boolean = false, val filled: Boolean = false, val end: Boolean = false, val act: () -> Unit,
+    val round: Boolean = false, val filled: Boolean = false, val end: Boolean = false, val enabled: Boolean = true, val act: () -> Unit,
 )
 
 /** Live TV's controls over its picture. */
@@ -737,7 +739,7 @@ internal fun EncorePictureOverlay(
             guide(Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(0.62f).padding(horizontal = edge).padding(bottom = if (exit == null) bottom else 0.dp))
             return@Box
         }
-        RemoteOrder(if (panel == null) actions.filter { it.remote }.map { "live-overlay:${it.key}" } else emptyList())
+        RemoteOrder(if (panel == null) actions.filter { it.remote && it.enabled }.map { "live-overlay:${it.key}" } else emptyList())
         // A phone held upright has room for neither: what follows across from the title, nor every control's words.
         val narrow = touch && LocalConfiguration.current.screenWidthDp < 480
         if (onBack != null) EncoreOverlayHeading(onBack, title, status, facts, airing.next, nextBelow = narrow, exit = exit)
@@ -770,7 +772,7 @@ internal fun EncorePictureOverlay(
                 }
             }
             if (actions.isEmpty()) return@Column
-            fun reach(action: EncoreOverlayAction, at: Modifier) = at.focusRequester(focusOf(action.key))
+            fun reach(action: EncoreOverlayAction, at: Modifier) = at.focusRequester(focusOf(action.key)).then(if (action.enabled) Modifier else Waiting)
             val buttons: @Composable () -> Unit = {
                 actions.forEach { action ->
                     androidx.compose.runtime.key(action.key) {
@@ -810,10 +812,13 @@ internal fun EncorePictureOverlay(
     if (panel == EncoreOverlayPanel.More) EncorePanel("More", listOf(EncorePanelTab("More", more)), onDismissMore)
 }
 
+/** A control that waits for the picture it is about. */
+private val Waiting = Modifier.alpha(0.5f).semantics { disabled() }
+
 /** What a companion remote can press. */
 @Composable
 private fun EncoreOverlayAction.offered(): Modifier =
-    if (remote) Modifier.remoteAction("live-overlay:$key", label) { act(); RemoteOutcome.Applied } else Modifier
+    if (remote && enabled) Modifier.remoteAction("live-overlay:$key", label) { act(); RemoteOutcome.Applied } else Modifier
 
 /** A control in words over a picture: white for the one that starts and stops it, dark for the rest. */
 @Composable
