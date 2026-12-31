@@ -3524,7 +3524,11 @@ impl TranscodeManager {
             && audio_offset_ms == 0
             && options.convert_dolby_vision
             && takeover.is_none();
-        let split_eac3_channels = audio_delivery.and_then(copyseg::selected_split_eac3_channels);
+        let split_audio = audio_delivery
+            .and_then(|delivery| {
+                copyseg::selected_split_audio(delivery, options.convert_dolby_vision)
+            })
+            .unwrap_or_default();
         #[cfg(target_os = "linux")]
         let requires_cra_proof = prepared_native_fel
             .as_ref()
@@ -3533,7 +3537,7 @@ impl TranscodeManager {
         let (warm_head, prepared_scratch) = if let Some(prepared) = prepared_native_fel {
             (prepared.head, Some(prepared.scratch))
         } else if native_split_requested
-            && split_eac3_channels.is_none()
+            && split_audio == copyseg::SplitAudioEncode::Aac
             && start_seconds == 0.0
             && recovery.is_some()
         {
@@ -4580,7 +4584,7 @@ impl TranscodeManager {
                         .or(audio_index)
                         .or_else(|| file.audio_streams.first().map(|stream| stream.index)),
                 )
-                .with_eac3_channels(split_eac3_channels)
+                .with_split_audio(split_audio)
                 .with_expected_layout(expected_layout.cloned());
                 let split = if options.convert_dolby_vision {
                     split
