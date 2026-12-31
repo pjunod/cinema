@@ -48,7 +48,7 @@ class HomeRefreshTest {
         assertTrue("arriving uses what sign-in loaded", rig.asked.none { it.first == "hubs" })
         minutes = 90
         leaveAndReturn()
-        compose.waitUntil(10_000) { rig.settle(); vm.home.value.hubs.continue_watching.single().watch?.position_ms == 90 * 60_000L }
+        compose.waitUntil(UI_WAIT_MS) { rig.settle(); vm.home.value.hubs.continue_watching.single().watch?.position_ms == 90 * 60_000L }
         assertEquals(1, rig.asked.count { it.first == "hubs" })
     }
 

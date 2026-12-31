@@ -98,7 +98,7 @@ class LibraryToolbarScreenTest {
     }
 
     private fun awaitTitles() {
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("Alpha 001").fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(UI_WAIT_MS) { compose.onAllNodesWithText("Alpha 001").fetchSemanticsNodes().isNotEmpty() }
         compose.waitForIdle()
     }
 

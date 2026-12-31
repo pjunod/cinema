@@ -282,7 +282,7 @@ class SharedTitlePageTest {
     private fun scrollsTo(text: String) = until("a row with $text") {
         try { compose.onNode(hasTestTag("encore-detail")).performScrollToNode(hasText(text, substring = true)); true } catch (_: AssertionError) { false }
     }
-    private fun until(what: String, condition: () -> Boolean) = try { compose.waitUntil(10_000) { rig.settle(); condition() } } catch (late: Throwable) { throw AssertionError("$what; asked $asked; shown ${words()}", late) }
+    private fun until(what: String, condition: () -> Boolean) = try { compose.waitUntil(UI_WAIT_MS) { rig.settle(); condition() } } catch (late: Throwable) { throw AssertionError("$what; asked $asked; shown ${words()}", late) }
 
     /** Set PLURX_SHARED_CAPTURE_DIR to keep a picture of the whole screen. */
     private fun keep(name: String) = System.getenv("PLURX_SHARED_CAPTURE_DIR")?.let { dir ->

@@ -84,7 +84,7 @@ class TabRootBackTest {
     }
 
     /** The view model's own work runs on the main looper, which the Compose rule does not drive. */
-    private fun settled(condition: () -> Boolean) = compose.waitUntil(10_000) {
+    private fun settled(condition: () -> Boolean) = compose.waitUntil(UI_WAIT_MS) {
         org.robolectric.shadows.ShadowLooper.idleMainLooper()
         condition()
     }
