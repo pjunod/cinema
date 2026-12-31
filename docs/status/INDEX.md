@@ -120,10 +120,3 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 | 2026-11-13 | Optional Curator household login | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | 2026-11-11 | Scan removed paths | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | 2026-11-15 | Source leases steps 2–4 | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
-| 2026-12-26 | Every node asked for the same DVR recording | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
-| 2026-12-25 | Upgrades through SQLite v158 and v175 | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
-| 2026-12-23 | Shared playback in Activity | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
-| 2026-12-25 | Start after a reboot renumbers the data disk | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
-| 2026-12-24 | Android Libraries tab as cards | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
-| 2026-12-24 | Android Skip Intro above the seek bar | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
-| 2026-12-23 | An install follows a server that is slow to start | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |

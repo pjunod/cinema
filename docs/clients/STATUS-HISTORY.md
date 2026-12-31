@@ -16,14 +16,6 @@ merged-pull-request rule it held in `STATUS.md`.
 
 - **2026-12-26 · TV focus faults the shared screens had:** Claude (E-0A5D704194). The eight focus leads and the Settings contrast lead were walked on an emulator and a simulator; what reproduced is fixed. Next: a pass on television hardware. [Results](../clients/MARQUEE-TV-FOCUS-MAPS.md#3-leads-checked-with-a-remote).
 
-## 2026-12-24 · Android Skip Intro above the seek bar
-
-- **2026-12-24 · Android Skip Intro above the seek bar:** Claude session (effort E-C36BC11BB8), in review on `claude/skip-intro-placement`. The button was drawn under the controls; it now has its own row and stays 5 s after they hide. Layout-tested, not yet on a device. Next: review, lane, land.
-
-## 2026-12-24 · Android Libraries tab as cards
-
-- **2026-12-24 · Android Libraries tab as cards:** Claude session (effort E-C36BC11BB8), in review on `claude/libraries-tab-redesign`. Each library is a card with size, new-this-week and artwork; television adds a Latest shelf. Layout-tested, not yet on a device. Next: lane, land.
-
 ## 2026-11-17 · Web prepared-switch ownership
 
 - **2026-11-17 · Web prepared-switch ownership:** owner GPT. New Moon's exposed

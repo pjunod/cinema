@@ -15,18 +15,6 @@ merged-pull-request rule it held in `STATUS.md`.
 
 - **2026-12-28 · A leader with a full disk hands over:** Claude (E-A7EC4CC907). A leader that cannot store a committed entry passes leadership to a healthy voter after 5 s, and entries behind it wait on disk instead of in memory. Landed 2026-12-29 in noirr/plurx#3174; nothing left to do. See [UNSTORABLE-ENTRIES.md](../cluster/UNSTORABLE-ENTRIES.md).
 
-## 2026-12-25 · Start after a reboot renumbers the data disk
-
-- **2026-12-25 · Start after a reboot renumbers the data disk:** Claude (E-2B93201A18). plurxd names its data filesystem by its own ID instead of the Linux device number. Next: land, then restore lab5's server. [Details](../performance/ADAPTIVE-RESOURCE-CUSTODY.md#backup-copies-and-moves).
-
-## 2026-12-25 · Upgrades through SQLite v158 and v175
-
-- **2026-12-25 · Upgrades through SQLite v158 and v175:** Claude (E-D07FD2B7C4). The one-time history trims ran with foreign keys off and orphaned the deleted requests' rows, so the server refused to start. They now run with foreign keys on. Next: land, then reinstall on the affected Mac.
-
-## 2026-12-23 · An install follows a server that is slow to start
-
-- **2026-12-23 · An install follows a server that is slow to start:** Claude session (effort E-7B3A50B4C3), in review on `claude/install-settles-recovery`. `make install-macos` on a Mac busy with CI ended in `recovery_required` and a recovery command although nothing had failed: the installer gave the new server a fixed 60 s to open its control socket, ordinary starts on that Mac take 25 to 59 s (25 installs, 2026-12-21..23), and the start of 2026-12-24 01:19Z took 127 s at a load average above 100. The controller's readiness wait and the install script's `/readyz` wait now follow the process that is still starting once those 60 s have passed, and end when it becomes ready, when it exits or is replaced, when it proves to be another build, or after ten minutes. The start permit lasts as long as that wait and the trays allow a restart as long. Covered by unit tests of the wait and four installer tests; not yet run on a Mac under that load. Adversarial review done and addressed. Next: the requested lane, land.
-
 ## 2026-11-18 · Settings → Cluster rebuilt
 
 - **2026-11-18 · Settings → Cluster rebuilt:** owner Claude, branch `claude/cluster-settings-layout`. Status strip, alert slot, nodes table with per-node drawers, one settings list with advisory readiness chips, ledger, Maintenance, Backup, log; no folds or tabs. PR #1798. ([operator docs](../OPERATIONS.md))
