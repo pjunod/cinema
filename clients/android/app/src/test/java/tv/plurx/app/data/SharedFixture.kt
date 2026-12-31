@@ -1,5 +1,6 @@
 package tv.plurx.app.data
 
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.serialization.json.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -21,9 +22,10 @@ internal class SharedFixture(itemId: String) {
     val base = "/api/v1/shared/imports/${reference.import_id}/files/${"L".repeat(236)}"
     val revision = "a".repeat(64)
     val file = "9223372036854775807"
-    /** Every request and renderer change, in the order it happened. */
-    val log = mutableListOf<String>()
-    val bodies = mutableListOf<Pair<String, String>>()
+    /** Every request and renderer change, in the order it happened. Requests arrive on network
+     * threads while the test reads, so these lists allow both at once. */
+    val log: MutableList<String> = CopyOnWriteArrayList()
+    val bodies: MutableList<Pair<String, String>> = CopyOnWriteArrayList()
     var starts = 0
     /** Answer for the n-th control exchange (1-based) given the request body. */
     var control: (Int, JsonObject) -> Pair<Int, String> = { _, body -> 200 to accepted(body) }
@@ -33,7 +35,7 @@ internal class SharedFixture(itemId: String) {
     /** Status of the n-th Start (1-based); [startReply] is its body. */
     var startStatus: (Int) -> Int = { 200 }
     /** Each Start's `X-Plurx-Startup-Remaining-Ms`, in order (null = not sent). */
-    val startClocks = mutableListOf<String?>()
+    val startClocks: MutableList<String?> = CopyOnWriteArrayList()
 
     fun login() { Session.origin = "https://b.test"; Session.token = "shared-bearer" }
     fun session(index: Int) = "aaaaaaaa-aaaa-4aaa-8aaa-%012d".format(index)
