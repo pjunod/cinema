@@ -654,6 +654,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     var panel by remember { mutableStateOf<PlayerControlId?>(null) }
     // The About shelf is open; a menu, to the input contract (EncorePlayerAbout.kt).
     var aboutOpen by remember { mutableStateOf(false) }
+    var aboutHeld by remember { mutableStateOf(false) }
     var lastInteraction by remember { mutableLongStateOf(0L) }
     var repeatCount by remember { mutableIntStateOf(0) }
     var lastFocused by remember { mutableStateOf(PlayerControlId.PlayPause) }
@@ -744,13 +745,15 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
         }
         return true
     }
-    fun route(input: PlayerContractInput) = apply(PlayerInputPolicy.route(inputs, inputState(), input), input)
+    // About is not in the way of a skip key (EncorePlayerAbout.routed).
+    fun inputState(input: PlayerContractInput): PlayerInputState = EncorePlayerAbout.routed(inputState(), aboutOpen && panel == null, input)
+    fun route(input: PlayerContractInput) = apply(PlayerInputPolicy.route(inputs, inputState(input), input), input)
     BackHandler { repeatCount = 0; route(PlayerContractInput.Back) }
 
     LaunchedEffect(surface, covered, ended) { while (true) { sample(); delay(500) } }
     LaunchedEffect(covered, ended) { if (covered || ended) { panel = null; pendingMs = null } }
-    LaunchedEffect(lastInteraction, playing, waiting, panel, aboutOpen, pendingMs, covered) {
-        if (idleHideArmed(playing && !waiting, panel != null || aboutOpen, pendingMs != null, covered || ended, docked = false)) {
+    LaunchedEffect(lastInteraction, playing, waiting, panel, aboutOpen, aboutHeld, pendingMs, covered) {
+        if (idleHideArmed(playing && !waiting, panel != null || aboutOpen || aboutHeld, pendingMs != null, covered || ended, docked = false)) {
             delay(PlayerInputPolicy.HIDE_AFTER_MS)
             route(PlayerContractInput.Idle)
         }
@@ -783,9 +786,14 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
 
     Box(
         Modifier.fillMaxSize().background(Color.Black).focusRequester(surfaceFocus).focusable()
-            .playerInputAdapter(inputs, ::inputState) { outcome, input, repeats -> repeatCount = repeats; apply(outcome, input) },
+            .playerInputAdapter(inputs, { inputState(it) }) { outcome, input, repeats -> repeatCount = repeats; apply(outcome, input) },
     ) {
-        NativeCaptionInsets(playerView, 0.dp, transportBounds.stripTop)
+        // About's words lift the picture with the controls, as in the library player.
+        val aboutLift = rememberEncoreAboutLift(
+            transportBounds, with(LocalDensity.current) { LocalWindowInfo.current.containerSize.let { DpSize(it.width.toDp(), it.height.toDp()) } },
+            rememberPictureAspect(surface), stays = inputs == PlayerInputSurface.TenFoot || covered || ended,
+        )
+        NativeCaptionInsets(playerView, 0.dp, { transportBounds.stripTop }) { aboutLift.value }
         HdrPicture(surface, shown = !covered)
         AndroidView(
             factory = { PlayerView(it).apply { useController = false; setShutterBackgroundColor(android.graphics.Color.BLACK); player = surface } },
@@ -795,7 +803,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
                 if (retired != null) controller.collectRetired(view.player)
                 view.keepScreenOn = playing && !dropped
             },
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.encoreAboutLift(aboutLift).fillMaxSize(),
         )
         if (!covered && captions.text.isNotEmpty()) Text(
             captions.text, color = Color.White, textAlign = TextAlign.Center, style = MaterialTheme.typography.headlineSmall,
@@ -841,7 +849,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             onScrub = { remoteClient?.physicalInput(); pendingMs = it.coerceIn(0L, clock.durationMs.coerceAtLeast(0L)) }, onScrubEnd = ::commit,
             onTracks = { panel = PlayerControlId.Tracks }, onAudio = { panel = PlayerControlId.Audio }, onQuality = { panel = PlayerControlId.Quality },
             onSettings = { panel = PlayerControlId.Settings }, onInfo = null, onPip = null,
-            about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { seekTo(0L) }, onTouched = ::poke),
+            about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { seekTo(0L) }, onTouched = ::poke, onHeld = { aboutHeld = it }),
         )
         // Something asked for was refused; what was playing still is.
         failure?.let { refused ->

@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -40,7 +41,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,8 +73,12 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import kotlin.math.abs
 import tv.plurx.app.ui.encoreFocusFill
 import tv.plurx.app.ui.encoreInk
@@ -98,6 +104,8 @@ internal class PlayerAbout(
     val onStartOver: () -> Unit,
     /** The viewer has a hand on the bar: keep the controls up. */
     val onTouched: () -> Unit,
+    /** A hand took hold of the bar or let it go: held, the controls wait as they do under an open shelf. */
+    val onHeld: (Boolean) -> Unit = {},
 )
 
 /** The words of the About shelf and sheet. */
@@ -114,6 +122,23 @@ internal object EncorePlayerAbout {
 
     /** A drag shorter than this, flick included, leaves the sheet where it was. */
     const val SETTLE_DP = 24f
+
+    /**
+     * The state an input is routed in. About is a menu to Back, to a touch on
+     * the picture, to the wait that hides the controls and to a television's
+     * directions. It is not in the way of a skip key: unlike the other menus
+     * it stays up as long as the viewer likes, and a seek leaves it up.
+     * [aboutMenu] is true when About is the only thing making [state] a menu.
+     */
+    fun routed(state: PlayerInputState, aboutMenu: Boolean, input: PlayerContractInput): PlayerInputState =
+        if (input == PlayerContractInput.SkipBack || input == PlayerContractInput.SkipForward) seeking(state, aboutMenu) else state
+
+    /** The state a seek from a skip key, the media session or a companion is taken in. */
+    fun seeking(state: PlayerInputState, aboutMenu: Boolean): PlayerInputState =
+        if (aboutMenu && state == PlayerInputState.Menu) PlayerInputState.Transport else state
+
+    /** What a television's handle says of an open shelf: its words take no focus, so the handle carries them. */
+    fun spoken(words: Words): String = listOfNotNull("Shown", words.title, words.facts, words.synopsis).joinToString(". ")
 
     /** [subtitle] is the player's own: an episode's show and number, nothing for a film. */
     fun text(title: String, subtitle: String?, releaseDate: String?, durationMs: Long, overview: String?): Words {
@@ -202,7 +227,7 @@ internal fun EncoreAboutShelf(
             val action = about.open && startOver
             // Left and Right stay on the shelf: only Up, Select and Back leave it.
             EncoreAboutHandle(
-                "About", onReturn, handle.focusProperties { left = FocusRequester.Cancel; if (!action) right = FocusRequester.Cancel }.testTag("player-about").semantics { stateDescription = if (about.open) "Shown" else "Hidden" },
+                "About", onReturn, handle.focusProperties { left = FocusRequester.Cancel; if (!action) right = FocusRequester.Cancel }.testTag("player-about").semantics { stateDescription = if (about.open) EncorePlayerAbout.spoken(words) else "Hidden" },
                 icon = if (about.open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
             )
             if (action) EncoreAboutHandle("Start over", about.onStartOver, beside.focusProperties { right = FocusRequester.Cancel }.testTag("player-about-start-over"))
@@ -256,7 +281,7 @@ internal object EncoreAboutSheetMetrics {
 @Composable
 internal fun EncoreAboutSheet(words: EncorePlayerAbout.Words, about: PlayerAbout, startOver: Boolean, bounds: EncoreTransportBounds? = null) {
     val onOpen by rememberUpdatedState(about.onOpen)
-    DisposableEffect(bounds) { onDispose { onOpen(false); bounds?.aboutRevealed = 0.dp } }
+    val onHeld by rememberUpdatedState(about.onHeld)
     val density = LocalDensity.current
     val compact = LocalConfiguration.current.screenHeightDp < 480
     // The words' own height, once they have been laid out.
@@ -266,12 +291,18 @@ internal fun EncoreAboutSheet(words: EncorePlayerAbout.Words, about: PlayerAbout
     // How far the hand has moved down the screen, while it is on the bar.
     var drag by remember { mutableStateOf<Float?>(null) }
     val decay = rememberSplineBasedDecay<Float>()
-    val shown by animateFloatAsState(
+    val revealed = animateFloatAsState(
         EncorePlayerAbout.revealed(about.open, drag ?: 0f, height),
         if (drag != null) snap() else spring(dampingRatio = 0.86f, stiffness = 400f), label = "player-about",
     )
-    // The player lifts the picture by as much of the words as is showing.
-    SideEffect { bounds?.aboutRevealed = shown.dp }
+    val shown by revealed
+    // The player lifts the picture by as much of the words as is showing, and
+    // reads it where it places the picture. Controls that go take the sheet
+    // with them: the next reveal starts closed.
+    DisposableEffect(bounds, revealed) {
+        bounds?.aboutRevealed = revealed
+        onDispose { onOpen(false); onHeld(false); if (bounds?.aboutRevealed === revealed) bounds.aboutRevealed = null }
+    }
     Column(Modifier.fillMaxWidth()) {
         Column(
             Modifier.fillMaxWidth().height(EncoreAboutBarHeight)
@@ -283,11 +314,12 @@ internal fun EncoreAboutSheet(words: EncorePlayerAbout.Words, about: PlayerAbout
                 .draggable(
                     rememberDraggableState { delta -> drag = (drag ?: 0f) + with(density) { delta.toDp().value }; about.onTouched() },
                     Orientation.Vertical,
-                    onDragStarted = { drag = 0f },
+                    onDragStarted = { drag = 0f; about.onHeld(true) },
                     onDragStopped = { velocity ->
                         val moved = drag ?: 0f
                         val carried = with(density) { (decay.calculateTargetValue(0f, velocity)).toDp().value }
                         drag = null
+                        about.onHeld(false)
                         about.onOpen(EncorePlayerAbout.settles(about.open, moved, moved + carried))
                         about.onTouched()
                     },
@@ -328,6 +360,46 @@ internal fun EncoreAboutSheet(words: EncorePlayerAbout.Words, about: PlayerAbout
             }
         }
     }
+}
+
+/**
+ * How far an Encore touch player's picture rises with About's words: into the
+ * empty window above it, under the heading, so the words cover no more of it.
+ * [stays] is a picture that is docked, fitted, covered or on a television.
+ * The answer is read where the picture is placed, not where the player is
+ * composed, so a drag moves the picture without recomposing the player.
+ */
+@Composable
+internal fun rememberEncoreAboutLift(bounds: EncoreTransportBounds, window: DpSize?, videoAspect: Float?, stays: Boolean): State<Dp> {
+    val size by rememberUpdatedState(window)
+    val aspect by rememberUpdatedState(videoAspect)
+    val still by rememberUpdatedState(stays)
+    val top by rememberUpdatedState(stageInsets.asPaddingValues().calculateTopPadding())
+    return remember(bounds) {
+        derivedStateOf {
+            val within = size
+            if (still || within == null) 0.dp
+            else EncoreAboutSheetMetrics.lift(bounds.aboutRevealed?.value ?: 0f, within.width.value, within.height.value, aspect, top.value + EncoreAboutSheetMetrics.HEADING).dp
+        }
+    }
+}
+
+/** The picture placed higher by [lift], the same size: the player is told nothing. */
+internal fun Modifier.encoreAboutLift(lift: State<Dp>): Modifier = offset { IntOffset(0, -lift.value.roundToPx()) }
+
+/** The picture's shape once the player has said its size; nothing before, and no guess. */
+@Composable
+internal fun rememberPictureAspect(player: Player?): Float? {
+    fun aspect(size: VideoSize?): Float? = size?.takeIf { it.width > 0 && it.height > 0 }?.let { it.width * it.pixelWidthHeightRatio / it.height }
+    var known by remember(player) { mutableStateOf(aspect(player?.videoSize)) }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) { aspect(videoSize)?.let { known = it } }
+        }
+        player?.addListener(listener)
+        onDispose { player?.removeListener(listener) }
+    }
+    return known
 }
 
 private val AboutStartOverTarget = 48.dp

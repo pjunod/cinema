@@ -29,35 +29,43 @@ internal class EncoreTransportBounds {
     var subtitleButton by mutableStateOf<Rect?>(null)
     var stripTop by mutableStateOf<Int?>(null)
     var stripHeight by mutableStateOf(0.dp)
-    /** How much of About's words is showing in the strip, for the player to lift the picture by. */
-    var aboutRevealed by mutableStateOf(0.dp)
+    /** How much of About's words is showing in the strip, in dp as it animates, for the player to lift the picture by. */
+    var aboutRevealed by mutableStateOf<State<Float>?>(null)
 }
 
 /** The bottom of Media3's subtitle surface can be well above the bottom of a letterboxed window. */
 internal fun captionOverlap(surfaceBottom: Int, stripTop: Int?): Int =
     stripTop?.let { (surfaceBottom - it).coerceAtLeast(0) } ?: 0
 
+/**
+ * [stripTop] and [lift] move on every frame of a drag on the About bar, so
+ * they are read as they change and the listener stays where it is.
+ */
 @OptIn(UnstableApi::class)
 @Composable
-internal fun NativeCaptionInsets(view: PlayerView?, end: Dp, stripTop: Int?, lift: Dp = 0.dp) {
+internal fun NativeCaptionInsets(view: PlayerView?, end: Dp, stripTop: () -> Int?, lift: () -> Dp = { 0.dp }) {
     val endPx = with(LocalDensity.current) { end.roundToPx() }
-    DisposableEffect(view, endPx, stripTop, lift) {
-        val subtitles = view?.subtitleView
+    val top by rememberUpdatedState(stripTop)
+    val lifted by rememberUpdatedState(lift)
+    LaunchedEffect(view, endPx) {
+        val subtitles = view?.subtitleView ?: return@LaunchedEffect
         val location = IntArray(2)
         fun update() {
-            if (subtitles == null) return
             subtitles.getLocationInWindow(location)
-            val bottom = captionOverlap(location[1] + subtitles.height, stripTop)
+            val bottom = captionOverlap(location[1] + subtitles.height, top())
             if (subtitles.paddingBottom != bottom || subtitles.paddingEnd != endPx)
                 subtitles.setPaddingRelative(0, 0, endPx, bottom)
         }
         val listener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> update() }
-        subtitles?.addOnLayoutChangeListener(listener)
-        update()
-        // A lifted picture moves without a layout of its own; read where it is once this frame has placed it.
+        // A lifted picture moves without a layout of its own; read where it is once the frame has placed it.
         val placed = Runnable { update() }
-        if (lift > 0.dp) subtitles?.post(placed)
-        onDispose { subtitles?.removeOnLayoutChangeListener(listener); subtitles?.removeCallbacks(placed) }
+        subtitles.addOnLayoutChangeListener(listener)
+        try {
+            snapshotFlow { top() to lifted() }.collect { (_, by) -> update(); if (by > 0.dp) subtitles.post(placed) }
+        } finally {
+            subtitles.removeOnLayoutChangeListener(listener)
+            subtitles.removeCallbacks(placed)
+        }
     }
 }
 

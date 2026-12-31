@@ -73,13 +73,36 @@ class EncorePlayerAboutTest {
         assertEquals(0f, lift(150f, 400f, 870f, null, 120f))
     }
 
-    @Test fun anOpenShelfIsAMenuToTheInputContract() {
-        // Back closes it and leaves the controls; waiting does not hide them under it.
+    @Test fun aboutIsAMenuToBackATouchAndTheWaitButNotToASkipKey() {
+        val menu = PlayerInputState.Menu
         for (surface in PlayerInputSurface.entries) {
-            assertEquals(PlayerInputOutcome.CloseMenu, PlayerInputPolicy.route(surface, PlayerInputState.Menu, PlayerContractInput.Back))
-            assertEquals(PlayerInputOutcome.CloseMenu, PlayerInputPolicy.route(surface, PlayerInputState.Menu, PlayerContractInput.TapSurface))
-            assertEquals(PlayerInputOutcome.Ignore, PlayerInputPolicy.route(surface, PlayerInputState.Menu, PlayerContractInput.Idle))
+            // Back and a touch on the picture close it and leave the controls; waiting does not hide them under it.
+            for (input in listOf(PlayerContractInput.Back, PlayerContractInput.TapSurface)) {
+                assertEquals(PlayerInputOutcome.CloseMenu, PlayerInputPolicy.route(surface, EncorePlayerAbout.routed(menu, aboutMenu = true, input), input))
+            }
+            assertEquals(PlayerInputOutcome.Ignore, PlayerInputPolicy.route(surface, EncorePlayerAbout.routed(menu, true, PlayerContractInput.Idle), PlayerContractInput.Idle))
+            // A skip key seeks as it does over the controls, About open or not.
+            for (input in listOf(PlayerContractInput.SkipBack, PlayerContractInput.SkipForward)) {
+                assertEquals(PlayerInputPolicy.route(surface, PlayerInputState.Transport, input), PlayerInputPolicy.route(surface, EncorePlayerAbout.routed(menu, true, input), input))
+                assertEquals(PlayerInputOutcome.Skip, PlayerInputPolicy.route(surface, EncorePlayerAbout.routed(menu, true, input), input))
+                // Another menu over the picture still takes it, and so does a failure.
+                assertEquals(menu, EncorePlayerAbout.routed(menu, aboutMenu = false, input))
+                assertEquals(PlayerInputState.Failed, EncorePlayerAbout.routed(PlayerInputState.Failed, true, input))
+            }
+            // A television's Left and Right stay on the shelf: they are not a seek.
+            for (input in listOf(PlayerContractInput.Left, PlayerContractInput.Right)) assertEquals(menu, EncorePlayerAbout.routed(menu, true, input))
         }
-        assertFalse(idleHideArmed(playing = true, panelOpen = true, previewing = false, failed = false, docked = false))
+        // A companion's seek is taken as a skip key's is.
+        assertEquals(PlayerInputState.Transport, EncorePlayerAbout.seeking(menu, aboutMenu = true))
+        assertEquals(menu, EncorePlayerAbout.seeking(menu, aboutMenu = false))
+        assertEquals(PlayerInputState.Info, EncorePlayerAbout.seeking(PlayerInputState.Info, true))
+    }
+
+    @Test fun aTelevisionsHandleSpeaksTheWordsItShows() {
+        assertEquals(
+            "Shown. The Crossing. Harbor Lights · S2 · E4. Mara takes the last boat.",
+            EncorePlayerAbout.spoken(EncorePlayerAbout.Words("The Crossing", "Harbor Lights · S2 · E4", "Mara takes the last boat.")),
+        )
+        assertEquals("Shown. Home video. ${EncorePlayerAbout.MISSING}", EncorePlayerAbout.spoken(EncorePlayerAbout.Words("Home video", null, EncorePlayerAbout.MISSING)))
     }
 }

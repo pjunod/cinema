@@ -47,7 +47,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -1063,9 +1062,15 @@ private fun PlayerContent(
             },
         )
     }
+    // The picture's shape for About's lift: the plan's or the player's, never the 16:9 guess above.
+    var pictureAspect by remember(plan) {
+        mutableStateOf(if ((plan.videoWidth ?: 0) > 0 && (plan.videoHeight ?: 0) > 0) (plan.videoWidth ?: 1).toFloat() / (plan.videoHeight ?: 1).toFloat() else null)
+    }
     var lastInteraction by remember { mutableLongStateOf(0L) }
     // Encore's About shelf is open; a menu, to the input contract (EncorePlayerAbout.kt).
     var aboutOpen by remember { mutableStateOf(false) }
+    // A hand holds the About bar mid-drag: the controls wait under it.
+    var aboutHeld by remember { mutableStateOf(false) }
     var lastAutoSkipped by remember(plan) { mutableLongStateOf(-1L) }
     var lastMarkerSkipEndMs by remember(plan) { mutableLongStateOf(-1L) }
     val markerOfferLedger = remember(controller, plan) { MarkerOfferLedger() }
@@ -1248,6 +1253,9 @@ private fun PlayerContent(
         timelineFocused -> PlayerInputState.Timeline
         else -> PlayerInputState.Transport
     }
+    // About is not in the way of a skip key or a companion's seek (EncorePlayerAbout.routed).
+    fun aboutMenu() = aboutOpen && panel == null
+    fun inputState(input: PlayerContractInput): PlayerInputState = EncorePlayerAbout.routed(inputState(), aboutMenu(), input)
 
     // Encore writes the pending upgrade among its facts, where nothing opens.
     val encoreTv = LocalEncoreTv.current
@@ -1489,7 +1497,7 @@ private fun PlayerContent(
             cancelNetworkPreview(); exitPlayback(PlaybackExitOrigin.RemoteStop); return RemoteOutcome.Applied
         }
         if (action.type == "seek_relative" || action.type == "seek_absolute") {
-            if (inputState() in setOf(PlayerInputState.Failed, PlayerInputState.Menu, PlayerInputState.Info)) return RemoteOutcome.Unsupported
+            if (EncorePlayerAbout.seeking(inputState(), aboutMenu()) in setOf(PlayerInputState.Failed, PlayerInputState.Menu, PlayerInputState.Info)) return RemoteOutcome.Unsupported
             if (pendingMs != null) applyOutcome(PlayerInputOutcome.Commit, PlayerContractInput.PlayPause)
             val destination = if (action.type == "seek_absolute") action.fields.getValue("position_ms").jsonPrimitive.long
                 else controller.realPosition() + action.fields.getValue("seconds").jsonPrimitive.long * 1000
@@ -1621,6 +1629,7 @@ private fun PlayerContent(
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     videoAspectRatio =
                         videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+                    pictureAspect = videoAspectRatio
                 }
             }
         }
@@ -1768,8 +1777,8 @@ private fun PlayerContent(
     LaunchedEffect(enhancementChip) {
         if (!enhancementChip && controlsVisible && lastFocusedControl == PlayerControlId.Enhancement) focus(PlayerControlId.PlayPause)
     }
-    LaunchedEffect(lastInteraction, isPlaying, panel, enhancementOpen, aboutOpen, pendingMs, blockingFault, stage.docked) {
-        if (idleHideArmed(isPlaying, panel != null || enhancementOpen || aboutOpen, pendingMs != null, blockingFault != null, stage.docked)) {
+    LaunchedEffect(lastInteraction, isPlaying, panel, enhancementOpen, aboutOpen, aboutHeld, pendingMs, blockingFault, stage.docked) {
+        if (idleHideArmed(isPlaying, panel != null || enhancementOpen || aboutOpen || aboutHeld, pendingMs != null, blockingFault != null, stage.docked)) {
             delay(PlayerInputPolicy.HIDE_AFTER_MS)
             applyOutcome(
                 PlayerInputPolicy.route(
@@ -1853,17 +1862,14 @@ private fun PlayerContent(
     val stageInsets = if (bedsideUp) androidx.compose.foundation.layout.PaddingValues() else stage.pictureInsets(stageNode?.height ?: 0.dp)
     val pictureInsets = combinedInsets(stageInsets, playbackInfoPictureInsets(infoOpen, infoSurface))
     val captionInsets = playbackInfoCaptionInsets(infoOpen, infoSurface)
-    // About's words push a phone's or a tablet's controls up. The picture goes
-    // with them into the empty window above it, under the heading, so the words
-    // cover no more of it. Its view is placed higher, the same size: the player
-    // is told nothing. A docked, fitted or television picture stays put.
-    val aboutLift = if (stage == PlayerStage.Overlay && stageNode != null && !television && !bedsideUp && !infoOpen && !isInPip && !plan.isAudioOnly) {
-        EncoreAboutSheetMetrics.lift(
-            encoreBounds.aboutRevealed.value, stageNode.width.value, stageNode.height.value, videoAspectRatio.takeIf { it > 0f },
-            top = stageEdges.calculateTopPadding().value + EncoreAboutSheetMetrics.HEADING,
-        ).dp
-    } else 0.dp
-    NativeCaptionInsets(playerView, captionInsets.calculateEndPadding(LayoutDirection.Ltr), encoreBounds.stripTop, aboutLift)
+    // About's words push a phone's or a tablet's controls up and the picture
+    // goes with them (EncorePlayerAbout.kt). A docked, fitted or television
+    // picture stays put, and so does one whose size nobody has said yet.
+    val aboutLift = rememberEncoreAboutLift(
+        encoreBounds, stageNode?.let { DpSize(it.width, it.height) }, pictureAspect,
+        stays = stage != PlayerStage.Overlay || television || bedsideUp || infoOpen || isInPip || plan.isAudioOnly,
+    )
+    NativeCaptionInsets(playerView, captionInsets.calculateEndPadding(LayoutDirection.Ltr), { encoreBounds.stripTop }) { aboutLift.value }
     // A progressive remux describes what it sends at /stream/{id}/status, keyed
     // to the id this player opened it with. Read while the panel or strip
     // shows, and only until the first description arrives: that assumes every
@@ -1919,7 +1925,7 @@ private fun PlayerContent(
             .focusRequester(surfaceFocusRequester)
             .focusable()
             .dockDimInput(dimmer)
-            .playerInputAdapter(surface = playerSurface, state = ::inputState) { outcome, input, repeats ->
+            .playerInputAdapter(surface = playerSurface, state = { inputState(it) }) { outcome, input, repeats ->
                 repeatCount = repeats
                 applyOutcome(outcome, input)
             },
@@ -1960,7 +1966,7 @@ private fun PlayerContent(
             },
             // The refit changes this view's size only; the player, its track
             // selection and its position are untouched (design §1, rule 6).
-            modifier = Modifier.offset(y = -aboutLift).fillMaxSize().padding(pictureInsets),
+            modifier = Modifier.encoreAboutLift(aboutLift).fillMaxSize().padding(pictureInsets),
         )
 
         SideEffect { deviceCaptions.setPictureInPicture(isInPip) }
@@ -1975,11 +1981,11 @@ private fun PlayerContent(
         }
         if (!isInPip) {
             // Picture subtitles are placed in the picture, so they rise with it.
-            Box(Modifier.offset(y = -aboutLift).fillMaxSize().padding(pictureInsets).padding(captionInsets)) {
+            Box(Modifier.encoreAboutLift(aboutLift).fillMaxSize().padding(pictureInsets).padding(captionInsets)) {
                 PGSBitmapOverlay(
                     frame = controller.pgsOverlayFrame,
                     videoAspectRatio = videoAspectRatio,
-                    transportHeight = (encoreBounds.stripHeight - aboutLift).coerceAtLeast(0.dp),
+                    transportHeight = { (encoreBounds.stripHeight - aboutLift.value).coerceAtLeast(0.dp) },
                 )
             }
         }
@@ -2139,7 +2145,7 @@ private fun PlayerContent(
                 markerAvailable = skipOffered,
                 onMarkerSlot = { markerSlot = it },
                 encoreBounds = encoreBounds,
-                about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { seekWithMarkerUndo(0L); poke() }, onTouched = ::poke),
+                about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { seekWithMarkerUndo(0L); poke() }, onTouched = ::poke, onHeld = { aboutHeld = it }),
                 lastFocusedControl = lastFocusedControl,
                 onControlFocused = { control ->
                     lastFocusedControl = control
@@ -2506,7 +2512,8 @@ internal fun PGSBitmapOverlay(
     frame: PGSOverlayFrame?,
     videoAspectRatio: Float,
     modifier: Modifier = Modifier,
-    transportHeight: Dp = 0.dp,
+    /** The strip's height over this overlay, read as the overlay is drawn: it moves with the About bar. */
+    transportHeight: () -> Dp = { 0.dp },
 ) {
     val composition = frame ?: return
     Canvas(
@@ -2532,7 +2539,8 @@ internal fun PGSBitmapOverlay(
             // Keep authored placement unless the actual control strip intersects the caption.
             val bottom = destinations.maxOfOrNull { it.y + it.height } ?: return@clipRect
             val top = destinations.minOf { it.y }
-            val lift = if (transportHeight > 0.dp) (bottom - (size.height - transportHeight.toPx())).coerceIn(0f, (top - video.y).coerceAtLeast(0f)) else 0f
+            val strip = transportHeight()
+            val lift = if (strip > 0.dp) (bottom - (size.height - strip.toPx())).coerceIn(0f, (top - video.y).coerceAtLeast(0f)) else 0f
             composition.objects.forEachIndexed { index, rendered ->
                 val destination = destinations[index]
                 drawImage(

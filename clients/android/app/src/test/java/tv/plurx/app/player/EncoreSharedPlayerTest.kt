@@ -100,8 +100,11 @@ class EncoreSharedPlayerTest {
     private var fault: PlaybackException? = null
     private var prepared = 0
     private val listeners = mutableListOf<Player.Listener>()
-    private fun screen(real: ExoPlayer) = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, arguments ->
+    private fun screen(real: ExoPlayer) = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ExoPlayer::class.java)) { self, method, arguments ->
         when (method.name) {
+            // The stand-in is one player to anything that remembers it by key.
+            "equals" -> self === arguments[0]
+            "hashCode" -> System.identityHashCode(self)
             "getPlaybackState" -> state
             "getPlayerError" -> fault
             "addListener" -> { listeners += arguments[0] as Player.Listener; null }
@@ -313,6 +316,56 @@ class EncoreSharedPlayerTest {
         assertEquals("Start over", rig.focused)
         assertEquals(emptyList<String>(), exits)
         assertFalse(stopped)
+    }
+
+    private fun seeksAsked() = f.bodies.count { (name, body) -> name.startsWith("control") && Regex("\"seek_target_ms\"\\s*:\\s*[1-9]").containsMatchIn(body) }
+
+    @Test fun aSkipKeySeeksUnderAnOpenAboutAndLeftAndRightDoNot() {
+        open()
+        rig.press(Key.DirectionRight, 3)
+        rig.press(Key.DirectionDown)
+        assertEquals("About", rig.focused)
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        // The handle speaks the words it shows: they take no focus of their own.
+        assertTrue(compose.onNodeWithTag("player-about").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription].startsWith("Shown. "))
+        val before = seeksAsked()
+        rig.press(Key.DirectionLeft); rig.press(Key.DirectionRight, 2); rig.press(Key.DirectionLeft)
+        repeat(3) { rig.settle() }
+        assertEquals("Left and Right stay on the shelf", before, seeksAsked())
+        assertEquals("About", rig.focused)
+        rig.press(Key.MediaFastForward)
+        until("the skip key's seek reaches the server") { seeksAsked() > before }
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        assertEquals("About", rig.focused)
+        rig.pressBack()
+        compose.onNodeWithTag("player-about-text").assertDoesNotExist()
+        assertTrue("Back closes About and keeps the controls", rig.shows("From Juniper"))
+    }
+
+    private fun pictureTop(): Int {
+        fun find(view: android.view.View): android.view.View? =
+            if (view is androidx.media3.ui.PlayerView) view else (view as? android.view.ViewGroup)?.let { group -> (0 until group.childCount).firstNotNullOfOrNull { find(group.getChildAt(it)) } }
+        val picture = compose.runOnIdle { find(compose.activity.window.decorView) } ?: error("no picture")
+        return IntArray(2).also(picture::getLocationInWindow)[1]
+    }
+
+    @Test @Config(qualifiers = "w412dp-h892dp-port-mdpi") fun anUprightPhonesPictureRisesWithAboutOnceItsSizeIsKnown() {
+        open(touch = true)
+        val rest = pictureTop()
+        rig.tap("About")
+        repeat(2) { rig.settle() }
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        assertEquals("a picture of no known size stays put", rest, pictureTop())
+        compose.runOnIdle { listeners.toList().forEach { it.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 1080)) } }
+        repeat(2) { rig.settle() }
+        val words = compose.onNodeWithTag("player-about-text").fetchSemanticsNode().boundsInRoot.height
+        val risen = rest - pictureTop()
+        assertTrue("a 16:9 picture rises with the words: $risen for $words", risen > 0 && risen >= words.toInt())
+        // Closed, the picture is back where it was.
+        compose.onRoot().performTouchInput { click(Offset(centerX, height * 0.2f)) }
+        repeat(2) { rig.settle() }
+        compose.onNodeWithTag("player-about-text").assertDoesNotExist()
+        assertEquals(rest, pictureTop())
     }
 
     @Test fun aTouchOnThePictureClosesAboutAndLeavesTheControls() {
