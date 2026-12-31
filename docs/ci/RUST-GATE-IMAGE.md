@@ -33,13 +33,38 @@ registry.
    after the build, failed or not, prints its jobs, peak memory (page cache
    included), OOM kills and memory stall time. Full CI (`ci.yml`) pins one job.
 5. **Type-checks once.** The fast gate runs `make fast-rust-gate`: format and
-   spike-lock checks, one all-target Clippy pass with `-D warnings`, and the
+   spike-lock checks, the standalone Clippy pass beside the macOS type-check
+   (6), the all-target workspace Clippy pass with `-D warnings`, and the
    vendored hiqlite Clippy. It used to run `cargo check --all-targets` first
    and then Clippy over the same targets; Clippy's driver is rustc plus lints,
    so the check pass compiled the workspace a second time for nothing. The
    effort and full CI lanes keep `make effort-rust-check` for their compile stage.
 6. **Type-checks the macOS binaries** with `scripts/check-macos-cross`
    ([MACOS-CROSS-CHECK.md](MACOS-CROSS-CHECK.md)), main fast lane only.
+
+## Two builds at once
+
+The standalone Clippy pass and the macOS type-check each compile the same chain
+of three large crates (`plurx-core`, `plurxd-media-core`, `plurxd-http`), one
+after another on one thread. Over ten gates on 2026-12-30 they took 308 s and
+302 s at the median, in turn, with two Cargo jobs and mostly one CPU busy.
+`scripts/run-together` runs them at the same time.
+
+- **Same memory rule.** The two share `CARGO_BUILD_JOBS`, so in the 16 GiB
+  container each gets one job: still two compilers at once. Where the budget is
+  one job, they run in turn.
+- **Both finish and report.** Each one's output is printed whole when it ends.
+  Either failure ends the gate before the workspace pass, as a failure of the
+  first pass already did.
+- **Separate target directories.** Cargo locks the host half of a target
+  directory even for another platform's build. `scripts/check-macos-cross`
+  therefore builds in `macos-cross/` inside the lane's target, where the cache
+  keeps, counts and prunes it with the rest, and `scripts/ci-source-times`
+  reads its fingerprints. The macOS dependencies were already separate from the
+  Linux ones; only proc macros and build scripts now exist twice.
+- **One cold build per cache disk.** The first gate on a disk builds the macOS
+  dependencies again in the new directory. The old `aarch64-apple-darwin/` stays
+  until the lane's target is pruned, and heads from before this change use it.
 
 ## Reusing a pass
 
@@ -55,7 +80,7 @@ unit stage's keys and receipt checks
   `clippy.toml`, `rust-toolchain.toml`, `.cargo/config.toml`, the Cargo cache
   action, and `main-fast-lane.yml` with the image digest) plus `GATE_INPUTS`:
   `Makefile`, `scripts/check-standalone-graph`, `scripts/check-macos-cross`,
-  `docker/Dockerfile.rust-gate`,
+  `scripts/run-together`, `docker/Dockerfile.rust-gate`,
   `tests/workspaces/**`, `tests/support/**`, `vendor/**` and the module itself.
 - **Lookup.** `fast Rust gate: reuse` runs in a light one-job VM before a compile
   VM is asked for. On a proved pass it checks formatting, names the earlier run in

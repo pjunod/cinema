@@ -2245,6 +2245,7 @@ paths = [
   "scripts/ci-buildkit-prune",
   "scripts/k08-build-measure",
   "scripts/check-macos-cross",
+  "scripts/run-together",
   "scripts/check-standalone-graph",
   "scripts/ci-require-disk",
   "scripts/ci-runner-cache-audit",

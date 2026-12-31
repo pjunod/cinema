@@ -1520,7 +1520,8 @@ def run_shard(plan_path, archive, index, threads):
 
 def run_shard_tests(plan, archive, index, count, threads, test_tmp, *, checked):
     require_test_disk(test_tmp)
-    bound_cpus()
+    # A CPU for every test thread: a development check has four of each.
+    bound_cpus(max(SHARD_CPUS, threads))
     outcomes = {}
     runs = []
     if plan["filters"]:

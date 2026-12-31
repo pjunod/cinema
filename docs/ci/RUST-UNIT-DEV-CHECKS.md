@@ -77,8 +77,8 @@ unchanged) takes the `units` branch instead of running a command:
    with nothing adopted, narrowed to the matching tests, in one shard, and
    states the archive's size and SHA-256 as the lane's plan does;
 3. runs it with `rust_units shard` in the lane shard's harness: the same image,
-   pinned nextest, `--profile ci`, on at most three CPUs with two test threads
-   (a lane shard runs three), an
+   pinned nextest, `--profile ci`, on four CPUs with four test threads
+   (a lane shard runs three on three; two here used about one CPU), an
    8 MiB stack, D-Bus, the FFmpeg action and frames with checkpoints. The
    job's tokens and the Cargo target directory are withheld from the tests;
 4. in workspace scope, `devcheck-receipts` publishes one receipt per crate, named

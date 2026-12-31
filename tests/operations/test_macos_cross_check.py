@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/check-macos-cross"
 LANE = ".forgejo/workflows/main-fast-lane.yml"
 IMAGE = ".forgejo/workflows/rust-gate-image.yml"
-STEP = "Type-check the macOS release binaries"
+STEP = "Run the Rust gate"
 TARGET = "aarch64-apple-darwin"
 
 FAKE_CARGO = """#!/bin/sh
@@ -29,6 +29,7 @@ set -eu
 printf '%s\\n' "$@" > "$RECORD/arguments"
 printf '%s\\n' "$CC_aarch64_apple_darwin" "$CXX_aarch64_apple_darwin" \\
     "$AR_aarch64_apple_darwin" "${SDKROOT:-}" >> "$RECORD/tools"
+printf '%s' "$CARGO_TARGET_DIR" > "$RECORD/target-dir"
 "$CC_aarch64_apple_darwin" -O0 -c input.c -o "$RECORD/object.o"
 "$CXX_aarch64_apple_darwin" -c input.cc -o "$RECORD/object2.o"
 "$AR_aarch64_apple_darwin" cq "$RECORD/libnative.a" "$RECORD/object.o"
@@ -72,12 +73,14 @@ class MacosCrossCheckTests(unittest.TestCase):
     def test_every_rust_pull_request_type_checks_the_macos_binaries(self):
         job = workflow_job_blocks(LANE)["rust_compile"]
         steps = workflow_step_blocks(job)
-        self.assertEqual(workflow_step_scalar(steps[STEP], "run"), "scripts/check-macos-cross")
+        self.assertEqual(workflow_step_scalar(steps[STEP], "run"), "make fast-rust-gate")
+        recipe = (ROOT / "Makefile").read_text(encoding="utf-8").split("\nfast-rust-gate:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("scripts/check-macos-cross", recipe)
         # Not optional: no condition of its own and no tolerated failure.
         self.assertNotIn("continue-on-error", steps[STEP])
         self.assertNotIn("        if:", steps[STEP])
         # A reusable pass is recorded only after this check has passed too.
-        self.assertLess(job.index("run: scripts/check-macos-cross\n"), job.index("- name: Record the pass for reuse\n"))
+        self.assertLess(job.index("run: make fast-rust-gate\n"), job.index("- name: Record the pass for reuse\n"))
         # The cheap gate runs it on Linux, on the diffs that select Rust.
         header = job.split("    steps:\n", 1)[0]
         self.assertIn("needs.scope.outputs.rust == 'true'", header)
@@ -85,7 +88,7 @@ class MacosCrossCheckTests(unittest.TestCase):
         self.assertNotIn("macOS", header)
         # A new image proves it can do this before a lane is pointed at it.
         probe = workflow_step_blocks(workflow_job_blocks(IMAGE)["probe"])
-        self.assertEqual(workflow_step_scalar(probe[STEP], "run"), "scripts/check-macos-cross")
+        self.assertEqual(workflow_step_scalar(probe[STEP], "run"), "make fast-rust-gate")
 
     def test_the_check_selects_what_the_macos_release_builds(self):
         root, result = self.run_script()
@@ -122,6 +125,13 @@ class MacosCrossCheckTests(unittest.TestCase):
         tools = (root / "tools").read_text().splitlines()
         self.assertEqual(len(tools), 8)
         self.assertEqual(tools[:4], tools[4:])
+
+    def test_it_builds_in_its_own_directory_inside_the_callers(self):
+        # In the caller's own, Cargo's lock would make it wait for the Clippy
+        # pass beside it; outside, the CI cache would neither keep nor prune it.
+        root, result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((root / "target-dir").read_text(), str(root / "target/macos-cross"))
 
     def test_a_compile_error_or_a_missing_target_fails(self):
         _, result = self.run_script(status=101)
