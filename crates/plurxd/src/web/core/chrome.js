@@ -4,8 +4,9 @@
 // section whose switch is off is not offered as a tab. Only the nav — the
 // routes stay reachable, so a deep link or bookmark to #/live-tv with Live TV
 // off still lands on that page's own disabled state. Sections without a
-// switch (Home, Activity, Settings, Libraries, Search) are always shown, and
-// so is everything while FEATURES is unknown (see loadFeatures()).
+// switch (Home, Libraries, Activity, Settings, Search) are always shown, and
+// so is everything while FEATURES is unknown (see loadFeatures()). "shared" is
+// not a nav item: it gates the Libraries page's "Shared with you" section.
 const NAV_FEATURES={"shared":"shared_libraries","live-tv":"live_tv","recordings":"recordings","library-channels":"library_channels"};
 // A layout change is presentation, not route disposal. Every chrome has the
 // same persistent shell/main seam; replace only the siblings around #main.
@@ -37,7 +38,7 @@ function featureVisible(tab){
 // ---- chrome ---------------------------------------------------------------
 function classicNavHtml(active){
   const link=(tab,href,label)=>featureVisible(tab)?`<a href="${href}" class="${active===tab?'active':''}">${label}</a>`:"";
-  return link("home","#/","Home")+link("shared","#/shared","Shared libraries")+link("live-tv","#/live-tv","Live TV")
+  return link("home","#/","Home")+link("libraries","#/libraries","Libraries")+link("live-tv","#/live-tv","Live TV")
     +link("recordings","#/recordings","Recordings")+link("library-channels","#/library-channels","Library channels")
     +link("activity","#/activity","Activity")+(ME&&ME.is_admin?link("settings","#/settings","Settings"):"");
 }

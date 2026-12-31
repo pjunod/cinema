@@ -131,7 +131,9 @@ pub struct ItemDto {
     /// and on the Home rows, and absent when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
-    /// Best (max) file height for the item, e.g. 2160 / 1080 / 720. Populated
+    /// Best standard height among the item's files: 2160, 1440, 1080, 720, 480,
+    /// or the short edge below that. Width counts, so a 3840x1600 film is 2160;
+    /// it is a size class to label, not a pixel count. Populated
     /// on library grids and playable season children so compact cards can show
     /// a resolution badge. `None` for shows and where unknown.
     #[serde(skip_serializing_if = "Option::is_none")]

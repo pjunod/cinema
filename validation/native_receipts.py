@@ -739,6 +739,12 @@ FIXTURE_TRANSITIONS = {
          '92651eb74d6cf48769e29b92d048747dbbc6e5eb80c3d3f655be071609a369d1'):
             {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'},
     },
+    # Only the named journey's setup changed: it waits for the Recordings page.
+    'clients/apple/UITests/TVDvrNavigationTests.swift': {
+        ('2bcb2447d383d603a06789a1d1ca1c51b032df084a695580a225b514f2fae3d6',
+         '7313596ee00e44aa7de3db8fa0407c9f0979a86cba89a08327eaa157b2e16761'):
+            {'TVDvrNavigationTests/testRuleOptionsTakeFocusFromAPressMadeWhileTheyOpen'},
+    },
 }
 # Reviewed schema-2 runner; changes require another explicit producer review.
 # The current producer selects the standard simulator for the active SDK.
