@@ -105,6 +105,8 @@ mod storage_evidence;
 mod topology;
 mod transport_recovery;
 mod transport_recovery_diagnostics;
+
+pub use transport_recovery::runtime_builder;
 mod write_load;
 pub use failure_drills::{
     validate_failure_drill_artifact, ClusterFailureDrillArtifact,
