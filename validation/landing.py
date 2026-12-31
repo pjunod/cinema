@@ -189,6 +189,16 @@ class Forge:
     def run(self, run_id: int) -> dict:
         return self._api().get(f"/actions/runs/{run_id}")
 
+    def lane_runs(self, head: str) -> list[dict]:
+        """Every run of the fast lane on `head`.
+
+        Not filtered by event: `event=pull_request` leaves out the runs a label
+        started, although each of those reads back as a `pull_request` run.
+        """
+
+        return self._api().pages("/actions/runs", {"workflow_id": LANE_WORKFLOW, "head_sha": head},
+                                 field="workflow_runs")
+
     def run_jobs(self, run_id: int) -> list[dict]:
         return self._api().pages(f"/actions/runs/{run_id}/jobs")
 
@@ -413,7 +423,11 @@ def missing_trailers(message: str, trailers: tuple[str, ...]) -> tuple[str, ...]
 
 
 def posted_by_actions(status: dict) -> bool:
-    """Whether the workflow engine posted this status, and not an account or a token of one."""
+    """Whether the workflow engine or a job's own token posted this status, and not an account.
+
+    The two look the same, and any pushed workflow has such a token, so this
+    alone proves nothing: `gate_state` also asks for the run.
+    """
 
     if "creator" not in status:
         return False
@@ -421,8 +435,8 @@ def posted_by_actions(status: dict) -> bool:
     return creator is None or (isinstance(creator, dict) and creator.get("id") == ACTIONS_USER_ID)
 
 
-def gate_state(statuses: list[dict]) -> tuple[str, str]:
-    """(state, where to look) of the promotion gate among a commit's statuses.
+def reported_gate(statuses: list[dict]) -> tuple[str, str]:
+    """(state, where to look) of the promotion gate as a commit's statuses tell it; see `gate_state`.
 
     "missing" when the lane never reported the gate for this commit.
     Any `success` on this exact head is the answer: one complete green
@@ -446,6 +460,69 @@ def gate_state(statuses: list[dict]) -> tuple[str, str]:
         gates = passed
     latest = max(gates, key=lambda status: (str(status.get("updated_at") or ""), status.get("id") or 0))
     return str(latest.get("status") or latest.get("state") or "missing"), str(latest.get("target_url") or "")
+
+
+def gate_state(forge, number: int, head: str, statuses: list[dict]) -> tuple[str, str]:
+    """`reported_gate`, whose `success` counts only with the lane run of #`number` that made it.
+
+    Without that run the state is "unverified", and the second value says why.
+    """
+
+    state, where = reported_gate(statuses)
+    if state != "success":
+        return state, where
+    why = _missing_gate_run(forge, number, head)
+    return ("unverified", why) if why else (state, where)
+
+
+def _missing_gate_run(forge, number: int, head: str) -> str | None:
+    """Why no requested lane run of #`number` on `head` has a green promotion gate; None when one has.
+
+    The runs are looked up by head. A status's `target_url` is whatever its
+    poster wrote, and the number in it is not the API's run id.
+    """
+
+    from validation.lane_request import requested
+    from validation.main_preflight_adoption import terminal_status
+    from validation.python_unit_receipts import NOT_ADOPTED
+
+    def need(condition, why: str) -> None:
+        if not condition:
+            raise BatchUnverified(why)
+
+    try:
+        runs = sorted(forge.lane_runs(head), key=lambda run: run["id"], reverse=True)
+    except (ForgeError, *NOT_ADOPTED) as error:
+        return f"the forge could not list the lane runs of {head}: {error}"
+    reasons = []
+    for run in runs:
+        run_id = run["id"]
+        try:
+            event = _lane_event(run, run_id, "head", head, need)
+            need(event.get("number") == number and (event.get("pull_request") or {}).get("number") == number,
+                 f"run {run_id} is not a run of #{number}")
+            need(requested(event), f"run {run_id} is not a requested lane")
+            gates = [job for job in forge.run_jobs(run_id) if job.get("name") == GATE_JOB]
+            need(len(gates) == 1, f"run {run_id} has {len(gates)} '{GATE_JOB}' jobs, not one")
+            need(gates[0].get("run_id") == run_id and terminal_status(gates[0]) == "success",
+                 f"run {run_id}'s '{GATE_JOB}' job is {terminal_status(gates[0])!r}")
+            return None
+        except BatchUnverified as why:
+            reasons.append(str(why))
+        except (ForgeError, *NOT_ADOPTED) as error:
+            reasons.append(f"run {run_id} could not be read ({error})")
+    return "; ".join(reasons) or f"{LANE_WORKFLOW} has no run on {head}"
+
+
+def _lane_event(run: dict, run_id: int, what: str, head: str, need) -> dict:
+    """The event of `run`, once it is `run_id`, a pull_request run of the fast lane on `head`."""
+
+    need(run.get("id") == run_id, f"run {run_id} reads back as {run.get('id')}")
+    need(run.get("workflow_id") == LANE_WORKFLOW,
+         f"run {run_id} is {run.get('workflow_id')!r}, not {LANE_WORKFLOW}")
+    need(run.get("event") == "pull_request", f"run {run_id} is a {run.get('event')!r} run, not pull_request")
+    need(run.get("commit_sha") == head, f"run {run_id} ran {run.get('commit_sha')}, not {what} {head}")
+    return json.loads(run["event_payload"])
 
 
 def _state(status: dict) -> str:
@@ -479,13 +556,7 @@ def verify_batch(forge, status: dict, head: str, root: Path) -> str:
          f"not {LANE_BOT}")
     try:
         run = forge.run(run_id)
-        need(run.get("id") == run_id, f"run {run_id} reads back as {run.get('id')}")
-        need(run.get("workflow_id") == LANE_WORKFLOW,
-             f"run {run_id} is {run.get('workflow_id')!r}, not {LANE_WORKFLOW}")
-        need(run.get("event") == "pull_request", f"run {run_id} is a {run.get('event')!r} run, not pull_request")
-        need(run.get("commit_sha") == batch_head,
-             f"run {run_id} ran {run.get('commit_sha')}, not batch head {batch_head}")
-        event = json.loads(run["event_payload"])
+        event = _lane_event(run, run_id, "batch head", batch_head, need)
         need(event.get("number") == pull_number and (event.get("pull_request") or {}).get("number") == pull_number,
              f"run {run_id} is not a run of #{pull_number}")
         need(terminal_status(run) == "success", f"run {run_id} concluded {terminal_status(run)!r}")
@@ -552,7 +623,7 @@ def require_green(forge, number: int, head: str, untested: str | None,
         return False
 
     statuses = forge.statuses(head)
-    state, url = gate_state(statuses)
+    state, url = gate_state(forge, number, head, statuses)
     if state == "success":
         return False
     batch = batch_pass(forge, statuses, head, root or REPO_ROOT, say)
@@ -563,6 +634,7 @@ def require_green(forge, number: int, head: str, untested: str | None,
         "missing": f"the lane has reported no '{GATE_CONTEXT}' status for it",
         "skipped": f"its '{GATE_CONTEXT}' was skipped (a draft or paperwork-only run), which is not a pass",
         "pending": f"its '{GATE_CONTEXT}' is still running",
+        "unverified": f"its '{GATE_CONTEXT}' reads success, but no requested run of the lane shows it",
     }.get(state, f"its '{GATE_CONTEXT}' is {state}")
     where = f" ({url})" if url else ""
     if untested:
