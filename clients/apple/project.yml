@@ -235,6 +235,8 @@ targets:
         buildPhase: resources
       - path: ../../tests/playback/player-input-contract.json
         buildPhase: resources
+      - path: ../../tests/playback/subtitle-replay-cases.json
+        buildPhase: resources
       - path: ../../tests/playback/playback-info-fields.json
         buildPhase: resources
       - path: ../../tests/playback/playback-surface-contract.json
@@ -279,6 +281,8 @@ targets:
         type: folder
         buildPhase: resources
       - path: ../../tests/playback/player-input-contract.json
+        buildPhase: resources
+      - path: ../../tests/playback/subtitle-replay-cases.json
         buildPhase: resources
       - path: ../../tests/playback/playback-info-fields.json
         buildPhase: resources

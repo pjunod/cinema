@@ -1,0 +1,224 @@
+{
+  "schema_version": 1,
+  "title": "Subtitle replay (\"What was that?\") — the cases every native client's replay logic must reproduce",
+  "documented_in": "docs/clients/SUBTITLE-REPLAY.md",
+  "constants": {
+    "replay_ms": 30000,
+    "max_snap_back_ms": 10000,
+    "min_position_ms": 1000,
+    "hold_ms": 500,
+    "chip_ms": 5000
+  },
+  "labels": {
+    "button": "What was that?",
+    "pill": {
+      "temporary": "Replaying · subtitles on",
+      "already_on": "Replaying",
+      "unavailable": "Replaying · no subtitles for this title"
+    }
+  },
+  "notes": [
+    "snap: the replay starts at position - replay_ms, clamped to 0. If a cue is on screen at that instant (start <= t < end) and began no more than max_snap_back_ms earlier, the replay starts at that cue's start instead, so it never opens mid-line. With no cue list, or no cue on screen, the start is unchanged.",
+    "pick: the track shown for a temporary replay. Forced tracks and tracks that can only be burned into the picture are never picked, because turning a burned track off again would reopen the stream in the middle of the film. Order: preferred language, then the audio language, then any; within a language a text track before a bitmap overlay; then the lowest index. A preferred language of \"off\" or \"\" means no preference.",
+    "session: begin() while idle records the origin (where the viewer was). begin() while active keeps the origin and the first subtitle decision and moves the start back again. position() ends the replay when playback crosses the origin from below: a sample at or past the origin counts only after a sample below it has been seen, so the stale position reported before the rewind lands cannot end the replay. Ending disables subtitles only if the replay enabled them and the viewer has not changed the subtitle selection since.",
+    "begin() below min_position_ms while idle does nothing: there is nothing to replay. While a replay is active it is honoured and rewinds to zero.",
+    "A subtitle change the viewer makes during a replay makes the selection theirs whatever the replay had decided: the state becomes already_on, nothing is disabled at the end, and asking again does not enable a track."
+  ],
+  "snap": [
+    {"name": "no cue list", "target_ms": 50000, "cues": null, "expect_ms": 50000},
+    {"name": "empty cue list", "target_ms": 50000, "cues": [], "expect_ms": 50000},
+    {"name": "between cues", "target_ms": 50000, "cues": [[40000, 43000], [52000, 55000]], "expect_ms": 50000},
+    {"name": "inside a cue", "target_ms": 50000, "cues": [[40000, 43000], [48500, 52000]], "expect_ms": 48500},
+    {"name": "exactly at a cue start", "target_ms": 48500, "cues": [[48500, 52000]], "expect_ms": 48500},
+    {"name": "at a cue end is outside it", "target_ms": 52000, "cues": [[48500, 52000]], "expect_ms": 52000},
+    {"name": "a cue that began too long ago", "target_ms": 50000, "cues": [[39000, 60000]], "expect_ms": 50000},
+    {"name": "a cue that began exactly max_snap_back ago", "target_ms": 50000, "cues": [[40000, 60000]], "expect_ms": 40000},
+    {"name": "overlapping cues take the earliest eligible start", "target_ms": 50000, "cues": [[47000, 51000], [49000, 53000]], "expect_ms": 47000},
+    {"name": "unsorted input", "target_ms": 50000, "cues": [[52000, 55000], [48500, 52000], [1000, 2000]], "expect_ms": 48500}
+  ],
+  "vtt": [
+    {"name": "hours and no hours, cue settings, identifiers",
+     "text": "WEBVTT\n\n1\n00:00:01.000 --> 00:00:03.500 line:90% align:center\nHello\n\n00:59.250 --> 01:02.000\nSecond line\nstill the second cue\n\n01:02:03.004 --> 01:02:05.000\nThird\n",
+     "expect": [[1000, 3500], [59250, 62000], [3723004, 3725000]]},
+    {"name": "NOTE and STYLE blocks, CRLF, a timestamp-looking line inside text is not a cue",
+     "text": "WEBVTT - title\r\n\r\nNOTE 00:00:01.000 --> 00:00:02.000\r\nnot a cue\r\n\r\nSTYLE\r\n::cue { color: white }\r\n\r\n00:00:10.000 --> 00:00:12.000\r\nReal cue\r\n",
+     "expect": [[10000, 12000]]},
+    {"name": "HLS timestamp map header and out-of-order cues come back sorted; malformed and empty cues are dropped",
+     "text": "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n00:00:20.000 --> 00:00:22.000\nB\n\n00:00:05.000 --> 00:00:07.000\nA\n\n00:00:30.000 --> 00:00:30.000\nempty\n\n00:00:xx.000 --> 00:00:41.000\nbad\n",
+     "expect": [[5000, 7000], [20000, 22000]]},
+    {"name": "not a WebVTT document", "text": "<html>nope</html>", "expect": []}
+  ],
+  "pick": [
+    {"name": "no tracks", "preferred": "eng", "audio": "eng", "tracks": [], "expect": null},
+    {"name": "preferred language wins over order", "preferred": "eng", "audio": "jpn",
+     "tracks": [{"index": 2, "language": "spa", "forced": false, "kind": "text"}, {"index": 3, "language": "eng", "forced": false, "kind": "text"}], "expect": 3},
+    {"name": "forced tracks are never picked", "preferred": "eng", "audio": "eng",
+     "tracks": [{"index": 2, "language": "eng", "forced": true, "kind": "text"}, {"index": 3, "language": "eng", "forced": false, "kind": "text"}], "expect": 3},
+    {"name": "only a forced track", "preferred": "eng", "audio": "eng",
+     "tracks": [{"index": 2, "language": "eng", "forced": true, "kind": "text"}], "expect": null},
+    {"name": "burn-only tracks are never picked", "preferred": "eng", "audio": "eng",
+     "tracks": [{"index": 2, "language": "eng", "forced": false, "kind": "burn"}, {"index": 3, "language": "spa", "forced": false, "kind": "text"}], "expect": 3},
+    {"name": "only a burn-only track", "preferred": "eng", "audio": "eng",
+     "tracks": [{"index": 2, "language": "eng", "forced": false, "kind": "burn"}], "expect": null},
+    {"name": "text before overlay in the same language", "preferred": "eng", "audio": "eng",
+     "tracks": [{"index": 2, "language": "eng", "forced": false, "kind": "overlay"}, {"index": 3, "language": "eng", "forced": false, "kind": "text"}], "expect": 3},
+    {"name": "preferred overlay before another language's text", "preferred": "eng", "audio": "jpn",
+     "tracks": [{"index": 2, "language": "jpn", "forced": false, "kind": "text"}, {"index": 3, "language": "eng", "forced": false, "kind": "overlay"}], "expect": 3},
+    {"name": "audio language when the preferred one is absent", "preferred": "fra", "audio": "jpn",
+     "tracks": [{"index": 2, "language": "spa", "forced": false, "kind": "text"}, {"index": 3, "language": "jpn", "forced": false, "kind": "text"}], "expect": 3},
+    {"name": "preference off falls to the audio language", "preferred": "off", "audio": "spa",
+     "tracks": [{"index": 2, "language": "eng", "forced": false, "kind": "text"}, {"index": 3, "language": "spa", "forced": false, "kind": "text"}], "expect": 3},
+    {"name": "nothing matches: first eligible text track", "preferred": "fra", "audio": null,
+     "tracks": [{"index": 4, "language": "spa", "forced": false, "kind": "overlay"}, {"index": 5, "language": "deu", "forced": false, "kind": "text"}, {"index": 6, "language": "ita", "forced": false, "kind": "text"}], "expect": 5},
+    {"name": "lowest index within a tie", "preferred": "eng", "audio": "eng",
+     "tracks": [{"index": 7, "language": "eng", "forced": false, "kind": "text"}, {"index": 3, "language": "eng", "forced": false, "kind": "text"}], "expect": 3},
+    {"name": "language match ignores case and a missing language", "preferred": "ENG", "audio": null,
+     "tracks": [{"index": 2, "language": null, "forced": false, "kind": "text"}, {"index": 3, "language": "eng", "forced": false, "kind": "text"}], "expect": 3}
+  ],
+  "sessions": [
+    {
+      "name": "subtitles off: enable, replay, disable at the origin",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": 3, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "temporary"}},
+        {"op": "position", "ms": 600000, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 570200, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 599900, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 600000, "expect": {"ended": true, "disable": true, "active": false}}
+      ]
+    },
+    {
+      "name": "subtitles already on: replay only, nothing to restore",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": true, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": null, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "already_on"}},
+        {"op": "position", "ms": 571000, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 600400, "expect": {"ended": true, "disable": false, "active": false}}
+      ]
+    },
+    {
+      "name": "no usable track: replay still happens",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": false, "candidate": null, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": null, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "unavailable"}},
+        {"op": "position", "ms": 571000, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 600100, "expect": {"ended": true, "disable": false, "active": false}}
+      ]
+    },
+    {
+      "name": "again during a replay: back another 30 s, same origin, no second enable",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": 3, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "temporary"}},
+        {"op": "position", "ms": 575000, "expect": {"ended": false, "disable": false}},
+        {"op": "begin", "position_ms": 575000, "captions_on": true, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 545000, "enable": null, "active": true, "origin_ms": 600000, "start_ms": 545000, "subtitles": "temporary"}},
+        {"op": "position", "ms": 575000, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 546000, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 600050, "expect": {"ended": true, "disable": true, "active": false}}
+      ]
+    },
+    {
+      "name": "again before the first rewind has landed keeps the first origin",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": 3, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "temporary"}},
+        {"op": "begin", "position_ms": 570000, "captions_on": true, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 540000, "enable": null, "active": true, "origin_ms": 600000, "start_ms": 540000, "subtitles": "temporary"}}
+      ]
+    },
+    {
+      "name": "the start snaps to the cue on screen",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": false, "candidate": 3, "cues": [[568200, 571000], [590000, 592000]],
+         "expect": {"seek_ms": 568200, "enable": 3, "active": true, "origin_ms": 600000, "start_ms": 568200, "subtitles": "temporary"}}
+      ]
+    },
+    {
+      "name": "near the start of the film the replay starts at zero",
+      "steps": [
+        {"op": "begin", "position_ms": 12000, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 0, "enable": 3, "active": true, "origin_ms": 12000, "start_ms": 0, "subtitles": "temporary"}},
+        {"op": "position", "ms": 300, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 12000, "expect": {"ended": true, "disable": true, "active": false}}
+      ]
+    },
+    {
+      "name": "nothing to replay in the first second",
+      "steps": [
+        {"op": "begin", "position_ms": 999, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": null, "enable": null, "active": false}}
+      ]
+    },
+    {
+      "name": "the viewer picks a subtitle during the replay: it is theirs, so it stays on",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": 3, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "temporary"}},
+        {"op": "position", "ms": 572000, "expect": {"ended": false, "disable": false}},
+        {"op": "user_subtitle_change", "expect": {"active": true, "subtitles": "already_on"}},
+        {"op": "position", "ms": 600000, "expect": {"ended": true, "disable": false, "active": false}}
+      ]
+    },
+    {
+      "name": "the viewer seeks past the origin: the replay ends there",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": 3, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "temporary"}},
+        {"op": "position", "ms": 571000, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 900000, "expect": {"ended": true, "disable": true, "active": false}}
+      ]
+    },
+    {
+      "name": "the viewer seeks further back: the replay continues to the origin",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": 3, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "temporary"}},
+        {"op": "position", "ms": 571000, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 300000, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 599999, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 600001, "expect": {"ended": true, "disable": true, "active": false}}
+      ]
+    },
+    {
+      "name": "no usable track, then the viewer turns captions on: theirs, and the pill stops saying none exist",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": false, "candidate": null, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": null, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "unavailable"}},
+        {"op": "user_subtitle_change", "expect": {"active": true, "subtitles": "already_on"}},
+        {"op": "position", "ms": 580000, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 600000, "expect": {"ended": true, "disable": false, "active": false}}
+      ]
+    },
+    {
+      "name": "the viewer turns the temporary subtitles off, then asks again: no track is enabled a second time",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": 3, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "temporary"}},
+        {"op": "position", "ms": 575000, "expect": {"ended": false, "disable": false}},
+        {"op": "user_subtitle_change", "expect": {"active": true, "subtitles": "already_on"}},
+        {"op": "begin", "position_ms": 580000, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 550000, "enable": null, "active": true, "origin_ms": 600000, "start_ms": 550000, "subtitles": "already_on"}}
+      ]
+    },
+    {
+      "name": "again within the first second of the film while active rewinds to zero",
+      "steps": [
+        {"op": "begin", "position_ms": 20000, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 0, "enable": 3, "active": true, "origin_ms": 20000, "start_ms": 0, "subtitles": "temporary"}},
+        {"op": "position", "ms": 400, "expect": {"ended": false, "disable": false}},
+        {"op": "begin", "position_ms": 400, "captions_on": true, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 0, "enable": null, "active": true, "origin_ms": 20000, "start_ms": 0, "subtitles": "temporary"}}
+      ]
+    },
+    {
+      "name": "reset drops the replay without an effect",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": 3, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "temporary"}},
+        {"op": "reset", "expect": {"active": false}},
+        {"op": "position", "ms": 700000, "expect": {"ended": false, "disable": false}}
+      ]
+    }
+  ]
+}
