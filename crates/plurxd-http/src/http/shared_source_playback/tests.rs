@@ -1069,6 +1069,10 @@ pub(super) async fn recover_held_bindings(
     restarted: &crate::state::AppState,
     within: std::time::Duration,
 ) -> bool {
+    assert!(
+        restarted.cluster.ingress_boot_watch().is_some(),
+        "without a watch the loop returns at once and proves nothing"
+    );
     let shutdown = tokio_util::sync::CancellationToken::new();
     let recovery = tokio::spawn(super::superseded::reconcile_loop(
         restarted.clone(),
@@ -1149,14 +1153,19 @@ async fn unassigned_claim_across_restart(case: OrphanedClaim) {
             .await
             .expect("an older member's maintenance");
     }
-    // The claiming process is still the published one: its claim stays.
+    // The claiming process is still the published one: its claim stays. The
+    // fixture's own State has no applied view, so its loop would never run.
+    let mut live = (*fixture.state).clone();
+    live.applied = fixture.selected.applied_view();
+    live.replace_membership(fixture.selected.membership_manager());
+    let membership = live.cluster.test_membership();
+    membership.set_ingress_custody_boot(Some(live.sharing.accepted_drivers.boot_id()));
+    membership
+        .publish_ingress_custody_boot()
+        .await
+        .expect("the live process's own boot");
     assert!(
-        !recover_held_bindings(
-            &fixture,
-            &fixture.state,
-            std::time::Duration::from_millis(500)
-        )
-        .await,
+        !recover_held_bindings(&fixture, &live, std::time::Duration::from_secs(1)).await,
         "a live process keeps its own claim"
     );
     if case == OrphanedClaim::OwnerRemoved {
@@ -1164,12 +1173,28 @@ async fn unassigned_claim_across_restart(case: OrphanedClaim) {
         // heartbeat wakes it.
         let removal = async {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            // This member never joined, so its row skips the join guards.
+            for label in ["principal", "catalogue", "purpose_keys"] {
+                client
+                    .execute(
+                        format!("DROP TRIGGER cluster_sharing_{label}_node_insert_guard"),
+                        hiqlite::params![],
+                    )
+                    .await
+                    .expect("fixture member admission");
+            }
             client.execute("INSERT INTO cluster_nodes(node_id,raft_id,raft_address,api_address,last_seen_at,removed_at) VALUES('departed',99,'departed:1','departed:2',1,2)", hiqlite::params![]).await.expect("removed member");
-            let membership = fixture.state.cluster.test_membership();
+            for guard in plurx_core::cluster::membership::sharing_member_admission_guard_schema() {
+                client
+                    .execute(guard, hiqlite::params![])
+                    .await
+                    .expect("restore member admission");
+            }
+            let membership = live.cluster.test_membership();
             membership.heartbeat().await.expect("next heartbeat");
         };
         let (released, ()) = tokio::join!(
-            recover_held_bindings(&fixture, &fixture.state, std::time::Duration::from_secs(8)),
+            recover_held_bindings(&fixture, &live, std::time::Duration::from_secs(8)),
             removal
         );
         assert!(released, "a remaining member releases the claim");

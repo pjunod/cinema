@@ -649,7 +649,7 @@ mod tests {
             .await
             .expect("open native store");
         let dead = SourceAuthority::Local(handle.source_authority.clone());
-        let node = handle.source_authority.node_id().to_owned();
+        let node = handle.source_authority.node_id.clone();
         let dead_boot = handle.source_authority.boot_id();
         let first = source_request(&handle).await;
         let named = |name: &str, boot: Uuid| {
@@ -765,7 +765,7 @@ mod tests {
             .await
             .expect("open native store");
         let dead = SourceAuthority::Local(handle.source_authority.clone());
-        let node = handle.source_authority.node_id().to_owned();
+        let node = handle.source_authority.node_id.clone();
         let mut intent = source_request(&handle).await;
         let SourceClaimOutcome::Acquired(binding) = handle
             .sqlite

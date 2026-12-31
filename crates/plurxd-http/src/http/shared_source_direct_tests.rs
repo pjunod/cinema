@@ -831,11 +831,12 @@ async fn direct_restart_without_request() {
         .expect("an older member's maintenance");
     let restarted = Box::pin(fixture.restarted_state()).await;
     let replacement = peer(&restarted, None).await;
+    let end_url = direct_url(replacement.address, &fixture, &session, "end");
     let end = |known: &Value| {
         actual_resource_request(
             replacement.address,
             true,
-            &direct_url(replacement.address, &fixture, &session, "end"),
+            &end_url,
             fixture.headers.clone(),
             serde_json::to_vec(known).expect("named Source lineage"),
         )
