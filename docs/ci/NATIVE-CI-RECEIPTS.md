@@ -99,8 +99,66 @@ blob identities, additions and removals. Reviewed build specifications define
 the dependency boundary; the Makefile's are pinned per rule
 ([RECIPE-PINS.md](RECIPE-PINS.md)). Unknown specifications or nonregular source entries
 withhold reuse until their dependency boundary is reviewed. Mobile closure
-includes the Apple project and its explicit external bundled resources;
+includes what the two apps are built from and what the journeys run on;
 desktop closure includes its package, build script and packaging inputs.
+
+### What makes one journey due again
+
+A whole-family adoption needs identical inputs. Without one, each journey's pass
+is judged alone (`case_input_compatibility`). A pass stays only if the change
+cannot reach that journey. The rules are in `validation/tv_journey_inputs.py`:
+
+| Change between the two commits | Journeys due |
+|---|---|
+| Unit tests and their fixtures, `clients/apple/README.md`, `ExportOptions.plist`, iPhone entitlements and icons | none: no Apple TV target builds them |
+| Swift code under `#if os(iOS)`, or comments | none: the Apple TV compiler never sees them |
+| A `Makefile` rule no protected recipe uses | none |
+| Names added to or removed from the runner's `REQUIRED` list | the added ones |
+| Inside one `TV…NavigationTests.swift` class | that class |
+| Any other Swift the Apple TV app, its Top Shelf or its UI tests compile | all |
+| `project.yml`, bundled resources, entitlements, the runner's code, the toolchain | all |
+
+- **The file list comes from target membership.** `tests/validation/test_tv_journey_inputs.py`
+  reads the targets in `project.yml` and fails when a file they build is not an
+  input, or when a file in `clients/apple` is in neither list. `project.yml`
+  itself is pinned, so a new source path stops reuse until it is reviewed.
+- **`validation/tvos_source_view.py` is not a Swift parser.** Where text could
+  be read two ways (a possible regular expression, an unusual string, a source
+  position such as `#line`), it refuses, and the whole file counts. On
+  2026-12-31 the whole Apple TV app was compiled to SIL from the original files
+  and from their views. The two differed only in per-compile identifiers and in
+  line numbers passed to assertions, crash messages and task debug names.
+- **A journey class is confined only if its file holds nothing else** and no
+  other UI-test file names it. An extension, a global or a changed import in
+  that file makes every journey due.
+
+### Why a change to shared app code reruns every journey
+
+The Apple TV app is one Swift module, and every screen is reachable from its
+root view. A map from source files to journeys would be a guess: a changed type,
+stored property, overload or protocol conformance can alter code in files nobody
+edited. The one approach that could prove more is to compare compiled code
+function by function and to record which functions each journey ran.
+
+It was measured on 2026-12-31 before anything was built. For 28 lane runs of
+2026-12-29 to 2026-12-31, the tested commit and its closest earlier tested
+commit were both compiled to SIL and compared symbol by symbol, ignoring line
+numbers:
+
+| What differed | Runs |
+|---|---|
+| Types, stored properties, tables, or functions added and removed | 24 |
+| Only the bodies of existing functions | 4 |
+
+One of those four also changed the journeys' shared base class, so at most three
+of 28 runs could have kept a pass. That would need instrumented builds, a
+compiled-code comparison to trust, and the assumption that a journey takes the
+same path next time. It was not built.
+
+These rules therefore save nothing for a commit that changes shared Apple TV
+code: replayed over the 29 full runs in that window, all 29 still run every
+journey. Of the 78 merges that touched `clients/apple` from 2026-12-18 to
+2026-12-31, five keep every journey: unit-test, contract and iPhone-only changes.
 
 Missing, expired, ambiguous, corrupt or incompatible evidence leaves builds
 and tests due. Current-run integrity failures fail the job. Artifact reads have byte,
