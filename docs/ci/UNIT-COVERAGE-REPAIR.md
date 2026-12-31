@@ -295,6 +295,19 @@ admission/lease fences, held Dolby Vision observation contracts, catalogue
 backfills, and durable media-release cleanup. Synthetic helper tests establish
 protocol behavior, never installed-model or hardware qualification.
 
+## Source copy and its owner
+
+The first campaign with the desktop-control suites failed 49 ownership tests.
+They build fixtures inside the source copy and refuse a directory whose parent
+neither root nor the test user owns. Tests run as root, but the runner user had
+extracted the copy. The campaign now gives the copy to root and checks every
+parent before it installs or compiles anything; cleanup restores the runner
+user.
+
+That campaign's other failures were not defects: the runner had killed the job
+at its three-hour limit and deleted the checkout, so later tests missed their
+fixtures, sources and working directory.
+
 ## Evidence
 
 Baseline: coverage run 6087, source `77e9858277813456bb94e855ec62ed3e9fd65af8`.
