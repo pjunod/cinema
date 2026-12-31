@@ -845,17 +845,17 @@ fn only_a_failed_recipe_costs_a_session_its_worker() {
 /// that may still be running does. Either way the reason keeps its kind.
 #[test]
 fn only_a_closed_refusal_lets_the_trial_ask_the_next_peer() {
-    use super::super::create::adaptive_retry::AdaptiveOriginFailure as Failure;
-    use crate::media_sessions::AdaptiveProcessedRefusal::{
-        AdmissionLimit, CleanupPending, RecipeUnverified,
+    use crate::media_sessions::{
+        ADAPTIVE_PROCESSED_CAPACITY_REFUSED as CAPACITY,
+        ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED as UNVERIFIED,
     };
     use std::ops::ControlFlow;
     let (_, session, incarnation) = waiting(75);
     let (_intent, run) = take_on_rendering(75, &session, &incarnation).expect("due");
-    let worker = uuid::Uuid::new_v4;
-    let ask = |failure| {
-        let worker = worker();
-        let (goes_on, refusal) = match after_peer_failure(&run, worker, failure) {
+    let ask = |code, settled| {
+        let worker = uuid::Uuid::new_v4();
+        let error = ApiError::typed(StatusCode::SERVICE_UNAVAILABLE, code, "refused");
+        let (goes_on, refusal) = match after_peer_failure(&run, worker, error, settled) {
             ControlFlow::Continue(refusal) => (true, refusal),
             ControlFlow::Break(refusal) => (false, refusal),
         };
@@ -867,34 +867,14 @@ fn only_a_closed_refusal_lets_the_trial_ask_the_next_peer() {
         )
     };
     // (next peer asked, admission reason, unverified reason, never asked again)
-    for (failure, expected) in [
-        (
-            Failure::SettledDeferredFelRefusal(AdmissionLimit.into_api_error()),
-            (true, true, false, false),
-        ),
-        (
-            Failure::SettledDeferredFelRefusal(RecipeUnverified.into_api_error()),
-            (true, false, true, true),
-        ),
-        (
-            Failure::Hold(RecipeUnverified.into_api_error()),
-            (false, false, true, true),
-        ),
-        (
-            Failure::Hold(AdmissionLimit.into_api_error()),
-            (false, true, false, false),
-        ),
-        (
-            Failure::Hold(CleanupPending.into_api_error()),
-            (false, false, true, false),
-        ),
-        (
-            Failure::NextWorker(AdmissionLimit.into_api_error()),
-            (false, true, false, false),
-        ),
-    ] {
-        assert_eq!(ask(failure), expected);
-    }
+    assert_eq!(ask(CAPACITY, true), (true, true, false, false));
+    assert_eq!(ask(UNVERIFIED, true), (true, false, true, true));
+    assert_eq!(ask(CAPACITY, false), (false, true, false, false));
+    assert_eq!(ask(UNVERIFIED, false), (false, false, true, true));
+    assert_eq!(
+        ask("processed_cleanup_pending", false),
+        (false, false, true, false)
+    );
 }
 
 /// Let the waiting upgrade look for room at the next exchange, whatever

@@ -2465,20 +2465,16 @@ fn refused_for_good(code: Option<&str>) -> bool {
 }
 
 /// Whether the next peer may be asked after `worker` failed. Only a refusal
-/// whose attempt is confirmed closed lets another worker start: until then
-/// this one may still hold capacity for the same viewer.
+/// whose attempt is confirmed closed (`settled`) lets another worker start:
+/// until then this one may still hold capacity for the same viewer.
 #[cfg(any(target_os = "linux", test))]
 fn after_peer_failure(
     run: &UpgradeRun,
     worker: uuid::Uuid,
-    failure: super::create::adaptive_retry::AdaptiveOriginFailure,
+    error: ApiError,
+    settled: bool,
 ) -> std::ops::ControlFlow<DeferredFelPeerFailure, DeferredFelPeerFailure> {
-    use super::create::adaptive_retry::AdaptiveOriginFailure as Failure;
     use std::ops::ControlFlow;
-    let (error, settled) = match failure {
-        Failure::SettledDeferredFelRefusal(error) => (error, true),
-        Failure::NextWorker(error) | Failure::Hold(error) => (error, false),
-    };
     if refused_for_good(error.code()) {
         run.refuse_worker(worker);
     }
@@ -2734,6 +2730,7 @@ async fn stage_remote_fel_after_capacity_refusal(
     if acquired != root_id {
         return Err("the deferred FEL root claim selected another incarnation".into());
     }
+    use super::create::adaptive_retry::AdaptiveOriginFailure;
 
     let mut context = None;
     let mut last_refusal = None;
@@ -2803,10 +2800,17 @@ async fn stage_remote_fel_after_capacity_refusal(
                 .await
                 .map_err(DeferredFelPeerFailure::Unverified);
             }
-            Err(failure) => match after_peer_failure(run, worker, failure) {
-                std::ops::ControlFlow::Continue(refusal) => last_refusal = Some(refusal),
-                std::ops::ControlFlow::Break(refusal) => return Err(refusal),
-            },
+            Err(failure) => {
+                let (error, settled) = match failure {
+                    AdaptiveOriginFailure::SettledDeferredFelRefusal(error) => (error, true),
+                    AdaptiveOriginFailure::NextWorker(error)
+                    | AdaptiveOriginFailure::Hold(error) => (error, false),
+                };
+                match after_peer_failure(run, worker, error, settled) {
+                    std::ops::ControlFlow::Continue(refusal) => last_refusal = Some(refusal),
+                    std::ops::ControlFlow::Break(refusal) => return Err(refusal),
+                }
+            }
         }
     }
     Err(last_refusal.unwrap_or_else(|| "deferred FEL worker quote is no longer current".into()))
