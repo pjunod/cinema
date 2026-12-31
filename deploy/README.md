@@ -484,9 +484,16 @@ Things to know:
   for itself. Without the setting nothing is printed and nothing changes.
 - **One build runs everywhere.** Every host then runs the image the first host
   built. To check a commit on one host first, deploy that host alone.
-- **Retention is yours.** Each shared commit adds one image per architecture.
-  Use your registry's retention or cleanup policy to remove old `build-*` tags,
-  for example keeping the last five.
+- **Hosts remove their old builds.** Once `make docker-up` sees plurxd
+  healthy, it removes `build-*` images that no container uses, keeping the five
+  this host tagged most recently. It counts the configured repository's path
+  (`you/plurxd`) under any registry address, so builds from a previous address
+  go too; an image with any other tag stays, so `docker tag` one to keep it.
+  The registry may no longer hold a removed build, so it may have been the last
+  copy.
+- **Registry retention is yours.** Each shared commit adds one image per
+  architecture. Use your registry's retention or cleanup policy to remove old
+  `build-*` tags, for example keeping the last five.
 
 Exported in the environment (it does not read `deploy/.env`),
 `PLURX_IMAGE_REPOSITORY` is also the repository `scripts/registry-push`

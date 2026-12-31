@@ -2034,9 +2034,10 @@ docker-startup-budget-check: # Prove the resolved Compose startup budget before 
 # checkout is dirty, or an overlay pins its own image (the Pi runtime).
 # `shared-image turn` first makes hosts started together go one after another,
 # so the later ones find that image, and `settle` holds a cluster member's turn
-# until it is healthy. `turn` gets the build's variables because the preferred
-# builder compiles in there while its claim settles; the build below then finds
-# every layer cached. No step can fail the deploy.
+# until it is healthy, then removes this host's old `build-` images. `turn` gets
+# the build's variables because the preferred builder compiles in there while its
+# claim settles; the build below then finds every layer cached. No step can fail
+# the deploy.
 .PHONY: docker-up
 docker-up: ## Build + (re)start Compose after its startup budget passes
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
