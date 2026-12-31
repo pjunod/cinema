@@ -1534,6 +1534,54 @@ fn constrained_avc_decision_does_not_admit_the_broader_profile() {
     assert_eq!(decide(&source), playback::PlaybackMethod::Transcode);
 }
 
+/// A film is copied only inside the size and rate the decoder claimed. A film
+/// whose size could not be measured keeps the plain verdict; one whose rate is
+/// unknown does not pass a decoder that limits it.
+#[test]
+fn hevc_decision_holds_the_source_to_the_decoder_size_and_rate() {
+    let caps = Caps {
+        caps_v2: Some(
+            serde_json::from_value(serde_json::json!({
+                "v": 2, "containers": ["mp4"], "transports": ["progressive"],
+                "video": [{"codec": "hevc", "profiles": ["main10"], "present": ["sdr"],
+                           "max_height": 2160, "max_width": 3840,
+                           "max_frame_rate": {"numerator": 60, "denominator": 1}}]
+            }))
+            .expect("valid HEVC decoder caps"),
+        ),
+        ..Default::default()
+    };
+    let decide = |width: Option<i64>, height: Option<i64>, rate: &str| {
+        let facts = plurx_core::transcode::DecodeFacts::from_ffprobe_json(
+            &serde_json::json!({"streams": [{"index": 0, "codec_type": "video",
+                "codec_name": "hevc", "profile": "Main 10", "width": width, "height": height,
+                "pix_fmt": "yuv420p10le", "avg_frame_rate": rate, "r_frame_rate": rate}]}),
+            plurx_core::transcode::DecodeSourceIdentity::from_sha256("a".repeat(64))
+                .expect("source identity"),
+        )
+        .expect("decode facts");
+        capability_verdict(
+            &hevc_file(None),
+            &caps,
+            playback::RenderCaps::proven(true),
+            NOW_MS,
+            Some(&facts),
+        )
+        .method
+    };
+    let transcode = playback::PlaybackMethod::Transcode;
+    // Below and at the limit.
+    assert_ne!(decide(Some(1920), Some(1080), "24000/1001"), transcode);
+    assert_ne!(decide(Some(3840), Some(2160), "60/1"), transcode);
+    // Above it, one axis at a time.
+    assert_eq!(decide(Some(4096), Some(2160), "24/1"), transcode);
+    assert_eq!(decide(Some(3840), Some(2400), "24/1"), transcode);
+    assert_eq!(decide(Some(3840), Some(2160), "120/1"), transcode);
+    // Unknown.
+    assert_ne!(decide(None, None, "24/1"), transcode);
+    assert_eq!(decide(Some(3840), Some(2160), "0/0"), transcode);
+}
+
 /// ffmpeg's `-progress` shares stderr with its diagnostics here, because
 /// stdout is the MP4. Telling them apart is the whole trick, and getting it
 /// wrong in either direction is silent: a misread error line vanishes from
