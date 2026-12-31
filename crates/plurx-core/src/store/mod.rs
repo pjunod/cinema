@@ -197,6 +197,7 @@ mod sqlite;
 mod telemetry;
 mod timeline_annotations;
 
+pub(crate) mod catalog_guard;
 // Only the replicated (hiqlite-store) install plans an object set.
 #[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) mod object_set;

@@ -850,6 +850,41 @@ fn d6_unknown_aspect_fallback_lands_below_the_starved_rung_instead_of_refusing()
         row(720, CandidateRoute::Encode),
         row(480, CandidateRoute::Encode),
     ];
+    // A reopen for another audio output keeps the picture: the asked height and
+    // grade, though the catalog lists SDR first and another height is proven.
+    let mut hdr = row(720, CandidateRoute::Encode);
+    hdr.grade = plurx_core::transcode::OutputGrade::Hdr10;
+    let mut graded = offered.clone();
+    graded.push(hdr);
+    let reopen = |reason, copy, height| CreateSession {
+        reopen_reason: reason,
+        copy: Some(copy),
+        height,
+        ..bare_create()
+    };
+    let route = Some(crate::transcode::ReopenReason::Route);
+    let kept = |body: CreateSession, hdr10| {
+        route_reopen_encode_candidate(&graded, &body, hdr10)
+            .map(|row| (row.target_height, row.grade))
+    };
+    use plurx_core::transcode::OutputGrade::{Hdr10, Sdr};
+    assert_eq!(kept(reopen(route, false, Some(720)), true), Some((720, Hdr10)));
+    assert_eq!(kept(reopen(route, false, Some(720)), false), Some((720, Sdr)));
+    assert_eq!(kept(reopen(route, false, Some(900)), false), None);
+    assert_eq!(kept(reopen(route, false, None), false), None);
+    // The intent alone names the height, and outranks an older body height.
+    for body_height in [None, Some(480)] {
+        let mut named = reopen(route, false, body_height);
+        named.intent = serde_json::from_value(serde_json::json!({
+            "lifetime_id":"viewer","recipe_revision":1,"destination_revision":1,
+            "transport_revision":1,"selection":{"quality":{"mode":"auto","height":720},
+            "codec":"auto","dynamic_range":"auto","audio_track":null,"audio_offset_ms":0,
+            "subtitles":{"mode":"off"}}}))
+        .expect("intent");
+        assert_eq!(kept(named, true), Some((720, Hdr10)));
+    }
+    assert_eq!(kept(reopen(route, true, Some(720)), false), None);
+    assert_eq!(kept(reopen(None, false, Some(720)), false), None);
     let mut stale_processed = row(1080, CandidateRoute::Encode);
     stale_processed.processed_dv = true;
     stale_processed.planned_codec = Some("hevc".into());

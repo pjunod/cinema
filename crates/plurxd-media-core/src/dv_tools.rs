@@ -107,7 +107,8 @@ pub(crate) const REFIT_SPARSE_SOURCES: &str =
 /// what the reconstruction exports changes, or when what it refuses changes:
 /// a title whose metadata the renderer refused stores that refusal
 /// (`FelVerdict::refused`), and only a bump measures it again once a
-/// `require_content` check or the RPU parser accepts more.
+/// `require_content` check or the RPU parser accepts more. The same holds for
+/// a title whose layers do not match, if the helper ever learns to pair them.
 /// [`FEL_RECONSTRUCTION_SOURCES`] makes any change to its sources fail a test
 /// until someone decides which.
 #[cfg(any(target_os = "linux", test))]
