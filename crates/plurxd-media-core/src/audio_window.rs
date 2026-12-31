@@ -263,6 +263,15 @@ pub async fn decode(
     let filter = placed_filter(window);
     let mut pcm = decode_with(decoder, source, source_path, window, &filter).await?;
     if pcm.is_empty() {
+        #[cfg(unix)]
+        {
+            use std::io::Seek as _;
+            // The descriptor may share its position with the first decode.
+            let mut source = source;
+            source
+                .rewind()
+                .map_err(|error| format!("audio window source: {error}"))?;
+        }
         let filter = silent_filter(window);
         pcm = decode_with(decoder, source, source_path, window, &filter).await?;
     }
@@ -279,13 +288,7 @@ async fn decode_with(
     let mut command = tokio::process::Command::new(decoder);
     #[cfg(unix)]
     {
-        use std::io::Seek as _;
         let _ = source_path;
-        // The descriptor may share its position with an earlier decode.
-        let mut source = source;
-        source
-            .rewind()
-            .map_err(|error| format!("audio window source: {error}"))?;
         command.args(arguments(window, filter, std::ffi::OsStr::new("/dev/fd/3")));
         crate::ffmpeg::inherit_file_descriptors(&mut command, &[(source, 3)]);
     }
