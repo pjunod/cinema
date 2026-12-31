@@ -74,6 +74,15 @@ async fn drive(
         if control.pause_budget_exhausted() {
             return Err(DecodeFactError::Deadline);
         }
+        // A finished stage that still has its reader hands it on. Stopping
+        // now would stop nothing and could throw the finished work away; the
+        // next stage looks for pressure before it reads.
+        if *completed.borrow()
+            && !slot_paused
+            && control.observation().phase == SourcePausePhase::Running
+        {
+            return Ok(());
+        }
         let pressure = match budget.as_ref() {
             Some(budget) => !budget
                 .source_may_continue()
@@ -158,6 +167,22 @@ mod tests {
         .await
         .expect("caller retains its existing driver");
         drop(quota);
+    }
+    /// A quota wait left behind must not stop a stage that already finished.
+    #[tokio::test]
+    async fn a_finished_stage_is_not_stopped() {
+        let control = SourcePauseController::new(Duration::from_secs(60));
+        let hold = control.finite_quota_wait();
+        let (finished, completion) = tokio::sync::watch::channel(true);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            drive(control.clone(), None, CancellationToken::new(), completion),
+        )
+        .await
+        .expect("nothing left to wait for")
+        .expect("the finished stage hands on its reader");
+        assert_eq!(control.observation().phase, SourcePausePhase::Running);
+        drop((hold, finished));
     }
     #[tokio::test]
     async fn finite_quota_only_hold_resumes_same_controller_without_a_new_owner() {

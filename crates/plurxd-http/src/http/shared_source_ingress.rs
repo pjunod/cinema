@@ -470,8 +470,11 @@ pub(super) async fn resolve_forward_route(
         // An affirmative no-claim result confers no ownership and leaves no
         // cleanup obligation here: every later operation, End included,
         // follows the durable route to the owner that did claim. So does the
-        // End of a Start that failed here before it could claim.
-        if !unassigned_retarget && !(ends_unpublished && entry.failed_before_claim()) {
+        // End of a Start that failed here before it could claim, and a Status
+        // that names a lineage this entry never published.
+        let elsewhere = path.ends_with("/end")
+            || (path.ends_with("/status") && !names_no_lineage(path, bytes)?);
+        if !unassigned_retarget && !(elsewhere && entry.failed_before_claim()) {
             return Ok(ForwardRoute::Local);
         }
     }
@@ -502,6 +505,11 @@ pub(super) async fn resolve_forward_route(
             return Err(SourceStartFailure::Conflict.response());
         }
         if route.owner_node_id == state.node_id {
+            return Ok(ForwardRoute::Local);
+        }
+        // A released binding answers its cleanup on any member, so that never
+        // depends on the owner still being here to ask.
+        if route.released && cleanup_legacy {
             return Ok(ForwardRoute::Local);
         }
         let principal = PlaybackPrincipal::sharing(route.grant_id, &route.viewer_key)
@@ -719,10 +727,14 @@ pub(super) async fn validate_retained_forward(
         Ok(retained) => retained,
         // Absent after a restart. End and cleanup-only Status alone may
         // reach the owner's handler, and only when the signed authority
-        // names this node under the exact boot the durable ledger routes to
-        // and that boot is superseded; the handler settles from those rows.
+        // names this node under the exact boot the durable ledger routes to,
+        // and that boot is superseded or the binding is already released
+        // (this process dropped its entry); the handler answers from those rows.
         Err(refused) => {
-            if cleanup && super::superseded::forwarded(state, wire).await.is_some() {
+            if cleanup
+                && (super::superseded::forwarded(state, wire).await.is_some()
+                    || super::superseded::forwarded_released(state, wire).await)
+            {
                 let input = input(path, bytes)?;
                 if input.reference != wire.reference || input.request_id != wire.request_id {
                     return Err(invalid());
@@ -1409,6 +1421,12 @@ fn designation_admits(designated_owner: Option<&str>, node_id: &str) -> bool {
     designated_owner.is_none_or(|owner| owner == node_id)
 }
 
+/// Every answer other than a location costs a Start one candidate, and losing
+/// them all refuses it. Each names its own gate here, once.
+fn not_a_candidate(state: &crate::state::AppState, wire: &FreshAuthority, gate: &'static str) {
+    tracing::info!(target: "plurx::sharing", gate, node_id = %state.node_id, file_id = %wire.reference.file_id.as_str(), request_id = %wire.request_id, "Source candidate withheld");
+}
+
 /// Read-only locality observation. The actual accepted driver owns the existing
 /// scanner-identity inspection even when the request waiter disconnects.
 pub(super) async fn source_forward_locality(
@@ -1423,6 +1441,7 @@ pub(super) async fn source_forward_locality(
             .expected_registry_boot
             .is_some_and(|boot| boot != state.sharing.accepted_drivers.boot_id())
     {
+        not_a_candidate(state, wire, "boot");
         return Err(unavailable());
     }
     let headers = SourceHeaders::verified_fresh(
@@ -1432,35 +1451,30 @@ pub(super) async fn source_forward_locality(
     );
     current_reference(state, &headers, &wire.reference)
         .await
-        .inspect_err(|_error| {
-            #[cfg(test)]
-            eprintln!("Source locate actual owner refused current reference");
-        })?;
-    #[cfg(test)]
-    eprintln!("Source locate actual owner current reference accepted");
+        .inspect_err(|_| not_a_candidate(state, wire, "current_reference"))?;
     state
         .cluster
         .source_members()
         .observe()
         .await
-        .map_err(|_error| {
-            #[cfg(test)]
-            eprintln!("Source locate actual owner member observation error");
+        .map_err(|_| {
+            not_a_candidate(state, wire, "member_observation");
             unavailable()
         })?
         .ok_or_else(|| {
-            #[cfg(test)]
-            eprintln!("Source locate actual owner member floor unavailable");
+            not_a_candidate(state, wire, "member_floor");
             unavailable()
         })?;
-    #[cfg(test)]
-    eprintln!("Source locate actual owner member floor accepted");
     if !state
         .store
         .source_copy_coordination_capable(&state.node_id)
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|_| {
+            not_a_candidate(state, wire, "copy_coordination_read");
+            unavailable()
+        })?
     {
+        not_a_candidate(state, wire, "copy_coordination");
         return Ok(None);
     }
     let designated_owner = state
@@ -1472,13 +1486,16 @@ pub(super) async fn source_forward_locality(
             &wire.reference.revision,
         )
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|_| {
+            not_a_candidate(state, wire, "designation_read");
+            unavailable()
+        })?;
     if !designation_admits(designated_owner.as_deref(), &state.node_id) {
+        tracing::info!(target: "plurx::sharing", gate = "designated_elsewhere", node_id = %state.node_id, designated_owner = ?designated_owner, file_id = %wire.reference.file_id.as_str(), request_id = %wire.request_id, "Source candidate withheld");
         return Ok(None);
     }
     if !state.cluster.admitting_new_media().await {
-        #[cfg(test)]
-        eprintln!("Source locate actual owner not serving media");
+        not_a_candidate(state, wire, "not_admitting_media");
         return Ok(None);
     }
     let file_id = wire
@@ -1491,12 +1508,19 @@ pub(super) async fn source_forward_locality(
         .store
         .playback_planning_snapshot(file_id, &crate::transcode::QUALITY_PLANNING_KEYS)
         .await
-        .map_err(|_| unavailable())?
-        .ok_or_else(unavailable)?;
+        .map_err(|_| {
+            not_a_candidate(state, wire, "file_read");
+            unavailable()
+        })?
+        .ok_or_else(|| {
+            not_a_candidate(state, wire, "file_missing");
+            unavailable()
+        })?;
     let file = snapshot.file;
     let size = file.size;
     let mtime = file.mtime;
-    let permit = placement_credit(&PLACEMENT_IO)?;
+    let permit = placement_credit(&PLACEMENT_IO)
+        .inspect_err(|_| not_a_candidate(state, wire, "placement_capacity"))?;
     let (result, reply) = tokio::sync::oneshot::channel();
     connection
         .monitor(async move {
@@ -1511,12 +1535,21 @@ pub(super) async fn source_forward_locality(
         .map_err(|_| unavailable())?;
     let filesystem = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), reply)
         .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())?;
+        .map_err(|_| {
+            not_a_candidate(state, wire, "file_inspection_deadline");
+            unavailable()
+        })?
+        .map_err(|_| {
+            not_a_candidate(state, wire, "file_inspection_stopped");
+            unavailable()
+        })?;
     let Some(filesystem) = filesystem else {
+        not_a_candidate(state, wire, "file_inspection");
         return Ok(None);
     };
-    current_reference(state, &headers, &wire.reference).await?;
+    current_reference(state, &headers, &wire.reference)
+        .await
+        .inspect_err(|_| not_a_candidate(state, wire, "current_reference_after_inspection"))?;
     Ok(Some(LocatedSource {
         size,
         mtime,

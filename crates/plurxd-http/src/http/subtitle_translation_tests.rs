@@ -2290,6 +2290,240 @@ async fn ai_audio_work_moves_off_a_learner_and_never_onto_one() {
     }
 }
 
+/// A live producer can be busy with other heavy work for hours. An idle node
+/// takes the longest-waiting finish from it, one per sweep, and leaves every
+/// finish that is recent, watched or running, or that it has no room for.
+#[tokio::test]
+async fn an_idle_node_takes_a_finish_that_waits_on_a_busy_peer() {
+    use crate::cluster::ClusterError;
+    use crate::subtitle_translation::{
+        manager, profile, Manager, TranslationOwners, TEST_WORKER_OBSERVATIONS,
+    };
+
+    /// The peer always answers as a fresh, accepting voter.
+    struct LiveVoter;
+    #[async_trait::async_trait]
+    impl TranslationOwners for LiveVoter {
+        async fn owner(
+            &self,
+            _: &str,
+        ) -> Result<Option<crate::subtitle_models::OwnerAvailability>, ClusterError> {
+            Ok(Some(crate::subtitle_models::OwnerAvailability {
+                accepting_work: true,
+                observed_at_ms: crate::clock::clock_ms(),
+            }))
+        }
+        async fn learner(&self, _: &str) -> Result<bool, ClusterError> {
+            Ok(false)
+        }
+    }
+    async fn create(
+        f: &Fixture,
+        language: &str,
+        node: &str,
+        minutes_ago: i64,
+        playback: &str,
+    ) -> Value {
+        let now = crate::clock::clock_ms() - minutes_ago * 60_000;
+        let created = f
+            .state
+            .store
+            .mutate_subtitle_translation(TranslationMutation {
+                user_id: f.admin.id,
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "a".repeat(64),
+                now_ms: now,
+                intent_expires_at_ms: now + 60_000,
+                action: TranslationAction::Create {
+                    source: SourceRevision {
+                        file_id: f.file.id,
+                        source_size: f.file.size,
+                        source_mtime: f.file.mtime,
+                    },
+                    profile: profile::default_profile(),
+                    audio_index: 0,
+                    spoken_language: language.into(),
+                    duration_ms: 61_000,
+                    target_node_id: node.into(),
+                    playback_id: playback.into(),
+                    position_ms: 0,
+                    playback_rate: 1.0,
+                    paused: false,
+                    finish: true,
+                    continuity_id: None,
+                },
+            })
+            .await
+            .expect("create a requested finish");
+        assert_eq!(created["outcome"], "accepted", "{created}");
+        created
+    }
+    async fn run_on_peer(f: &Fixture, job_id: &str) {
+        let job = f
+            .state
+            .store
+            .background_job(job_id)
+            .await
+            .expect("read the preparation")
+            .expect("preparation exists");
+        let now = crate::clock::clock_ms();
+        let claim = f
+            .state
+            .store
+            .claim_job(ClaimJob {
+                job_id: job.id,
+                expected_revision: job.revision,
+                node_id: "peer-node".into(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::SubtitleTranslationPrepare,
+                payload_version: 1,
+                now_ms: now,
+                dispatched_at_ms: now,
+            })
+            .await
+            .expect("claim on the peer");
+        assert!(
+            matches!(
+                claim,
+                plurx_core::store::background_jobs::ClaimOutcome::Claimed { .. }
+            ),
+            "{claim:?}"
+        );
+    }
+    /// One caption segment under the peer's node-local proof, with or without
+    /// the whole-file digest that lets another node adopt it.
+    fn publish_on_peer(f: &Fixture, id: &str, minutes_ago: i64, promoted: bool) {
+        let asset = hex::encode(Sha256::digest(id));
+        let at = crate::clock::clock_ms() - minutes_ago * 60_000;
+        let digest = promoted.then(|| "d".repeat(64));
+        let db =
+            rusqlite::Connection::open(f._root.path().join("store.db")).expect("fixture store");
+        db.execute(
+            "INSERT INTO subtitle_translation_assets(id,operation_id,file_id,source_json,source_sha256,source_proof_kind,promoted_sha256,profile_json,profile_id,audio_index,spoken_language,duration_ms,core_count,manifest_revision,created_at_ms,last_read_at_ms)
+ SELECT ?1,id,file_id,source_json,?1,'local',?2,profile_json,?1,audio_index,spoken_language,duration_ms,3,1,?3,?3 FROM subtitle_translation_operations WHERE id=?4",
+            rusqlite::params![asset, digest, at, id],
+        )
+        .expect("provisional asset");
+        db.execute(
+            "INSERT INTO subtitle_translation_segments(asset_id,core_index,segment_id,publication_id,digest,body,start_ms,end_ms,accepted_revision,created_at_ms) VALUES(?1,0,?1,?1,?1,'{}',0,1000,1,?2)",
+            rusqlite::params![asset, at],
+        )
+        .expect("published segment");
+        db.execute(
+            "UPDATE subtitle_translation_operations SET asset_id=?1 WHERE id=?2",
+            rusqlite::params![asset, id],
+        )
+        .expect("bind the asset");
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Waiting,
+        Recent,
+        Watched,
+        Running,
+        HeavyTurnTaken,
+        OwnWork,
+        Transferable,
+        Untransferable,
+        UntransferableForHours,
+    }
+    for case in [
+        Case::Waiting,
+        Case::Recent,
+        Case::Watched,
+        Case::Running,
+        Case::HeavyTurnTaken,
+        Case::OwnWork,
+        Case::Transferable,
+        Case::Untransferable,
+        Case::UntransferableForHours,
+    ] {
+        let f = fixture().await;
+        let age = match case {
+            Case::Recent => 29,
+            Case::UntransferableForHours => 122,
+            _ => 32,
+        };
+        let newer = create(&f, "fr", "peer-node", age - 1, "").await;
+        let older = create(&f, "de", "peer-node", age, "").await;
+        let mut held = None;
+        match case {
+            Case::Watched => {
+                for language in ["fr", "de"] {
+                    let playback = uuid::Uuid::new_v4().to_string();
+                    create(&f, language, "peer-node", 0, &playback).await;
+                }
+            }
+            Case::Running => {
+                let id = older["job_id"].as_str().expect("preparation ID");
+                run_on_peer(&f, id).await;
+            }
+            Case::HeavyTurnTaken => {
+                held = Some(
+                    f.state
+                        .transcode
+                        .background_heavy_gate()
+                        .try_acquire_owned()
+                        .expect("take this node's heavy turn"),
+                );
+            }
+            Case::OwnWork => {
+                create(&f, "es", &f.state.node_id, 0, "").await;
+            }
+            Case::Transferable | Case::Untransferable | Case::UntransferableForHours => {
+                for op in [&newer, &older] {
+                    let id = op["operation_id"].as_str().expect("operation ID");
+                    publish_on_peer(&f, id, age, case == Case::Transferable);
+                }
+            }
+            Case::Waiting | Case::Recent => {}
+        }
+        {
+            let inputs = Manager {
+                worker: crate::subtitle_translation_app::local_worker(&f.state),
+                owners: &LiveVoter,
+            };
+            let verified = vec![
+                json!({"eligible":true,"capabilities":[{"status":"verified","profile_id":profile::default_profile().id().expect("registered profile")}]}),
+            ];
+            TEST_WORKER_OBSERVATIONS
+                .scope(verified, manager::reconcile_peer_finishes(&inputs))
+                .await
+                .expect("finish recovery pass");
+        }
+        let mut producers = Vec::new();
+        for op in [&older, &newer] {
+            let row = f
+                .state
+                .store
+                .read_subtitle_translation(TranslationRead {
+                    user_id: f.admin.id,
+                    now_ms: crate::clock::clock_ms(),
+                    query: TranslationQuery::Operation {
+                        operation_id: op["operation_id"].as_str().expect("operation ID").into(),
+                    },
+                })
+                .await
+                .expect("read the producer")
+                .pop()
+                .expect("operation exists");
+            producers.push(row["target_node_id"].as_str().expect("producer").to_owned());
+        }
+        let here = f.state.node_id.as_str();
+        // A running finish is left alone, and the next one in line moves.
+        let expected = match case {
+            Case::Waiting | Case::Transferable | Case::UntransferableForHours => {
+                [here, "peer-node"]
+            }
+            Case::Running => ["peer-node", here],
+            _ => ["peer-node", "peer-node"],
+        };
+        assert_eq!(producers, expected, "{case:?}");
+        drop(held);
+    }
+}
+
 #[tokio::test]
 async fn scheduled_provider_search_and_cursor_respect_backoff_and_service_receipt_quota() {
     use crate::subtitle_translation::{profile, TEST_WORKER_OBSERVATIONS};

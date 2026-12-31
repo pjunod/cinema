@@ -2,12 +2,17 @@
 //!
 //! [`select`] names the obligations that were nothing but its processes,
 //! descriptors, tasks and memory. Such an obligation holds nothing any more, so
-//! this instance does not charge it, and the journal's producer check does not
-//! count it. This is a projection
-//! at startup, like the extinct rolling copy's: the journal row keeps its
-//! original, unsettled form, and every open derives the answer again from the
-//! recorded owners. No settlement is written, because an older release refuses a
+//! this instance does not charge it. Startup settles direct reads in the
+//! journal ([`close_previous`]), because
+//! every unsettled row counts toward the journal's limit and each crash leaves
+//! more of them. The settlement is an ordinary one: an older release refuses a
 //! journal with a proof that it does not know.
+//!
+//! No ordinary settlement fits a planning graph that a reboot ended, so its rows
+//! stay unsettled. For those this is a projection, like the extinct rolling
+//! copy's: every open derives the answer again from the recorded owners. The
+//! same holds for a direct read that the journal refused to settle. The
+//! journal's producer check counts none of these rows either.
 //!
 //! The caller proves which instances ended
 //! (`recovery::exited_previous_instances`): the daemon was PID 1 of a PID
@@ -25,10 +30,40 @@
 //!
 //! [`rebooted_producers`] names those of them whose processes a reboot ended:
 //! an encode or a copy that ran when the host went down. Its files outlive the
-//! reboot and stay charged and protected. Its processes do not, so it takes no
-//! producer slot, neither in the ledger nor in the journal's producer check.
+//! reboot. Startup removes them and settles the row if it can
+//! ([`super::container_exit`]); what it leaves stays charged and protected, but
+//! takes no producer slot, neither in the ledger nor in the journal's producer
+//! check. The caller first takes out each one whose output was written since
+//! this kernel started (`container_exit::may_still_write`): its boot id can have
+//! been a container manager's own, and its process may still run.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Why no process of an earlier instance is left.
+#[derive(Clone, Copy)]
+pub(super) enum Proof {
+    /// It ran on an earlier boot of this node.
+    Reboot,
+    /// It was the init of a PID namespace that has been destroyed.
+    PidNamespaceEnded,
+}
+
+impl Proof {
+    /// Part of the recorded request digest: never change these.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Reboot => "reboot",
+            Self::PidNamespaceEnded => "pid_namespace_ended",
+        }
+    }
+}
+
+/// One row to settle, whose it was and why it can be.
+pub(super) struct EndedRead {
+    pub(super) owner: Uuid,
+    pub(super) proof: Proof,
+    pub(super) closure: container_exit::Closure,
+}
 
 fn process_only(record: &ObligationRecord, owner: &OwnerIdentity, current: &OwnerIdentity) -> bool {
     let ObligationInventory::TypedV2 { manifest, .. } = &record.inventory else {
@@ -99,6 +134,180 @@ pub(super) fn select(
     // A read domain stays charged for as long as any source in it does.
     selected.retain(|id| !occupied.contains(id));
     selected
+}
+
+/// The settlements of all direct reads that [`select`] names, sources before
+/// the read domains that they name.
+pub(super) fn closures(
+    recovered: &RecoverySnapshot,
+    current: &OwnerIdentity,
+    ended: &BTreeSet<Uuid>,
+) -> Result<Vec<EndedRead>, CustodyError> {
+    let selected = select(recovered, current, ended);
+    let (mut sources, mut domains) = (Vec::new(), Vec::new());
+    for record in &recovered.obligations {
+        let ObligationInventory::TypedV2 { manifest, members } = &record.inventory else {
+            continue;
+        };
+        if !selected.contains(&record.obligation_id) {
+            continue;
+        }
+        let Ok(domain) = codec_v2::direct_daemon_scope(manifest) else {
+            continue;
+        };
+        let rebooted = recovered.owners.iter().any(|owner| {
+            owner.owner_id == record.owner_id
+                && planning_exit::earlier_boot_of_same_node(owner, current)
+        });
+        let read = EndedRead {
+            owner: record.owner_id,
+            // The only two that `recovery::exited_previous_instances` accepts.
+            proof: if rebooted {
+                Proof::Reboot
+            } else {
+                Proof::PidNamespaceEnded
+            },
+            closure: container_exit::Closure {
+                obligation: record.obligation_id,
+                graph: record.graph_id,
+                prior_sequence: record.sequence,
+                changes: vec![],
+                settlement: settlement(manifest, members)?,
+            },
+        };
+        if domain.is_some() {
+            sources.push(read);
+        } else {
+            domains.push(read);
+        }
+    }
+    sources.append(&mut domains);
+    Ok(sources)
+}
+
+/// The kernel closed every descriptor of the daemon when it ended, so a source
+/// that may have been opened is recorded as closed. The format has no other
+/// fact for it: `DomainExtinct` is refused for a direct source. For one,
+/// `ActualOwnedClose` therefore means that its descriptor no longer exists, not
+/// that it was seen open, and no validation may ask for an observation.
+fn settlement(
+    manifest: &codec_v2::Manifest,
+    members: &[TypedMemberRecord],
+) -> Result<codec_v2::Settlement, CustodyError> {
+    let operation_id = codec_v2::Id::new(Uuid::new_v4())?;
+    let ([planned], [member]) = (manifest.members.as_slice(), members) else {
+        return Err(codec::invalid());
+    };
+    let fact = match planned {
+        codec_v2::MemberPlan::DirectSourceV1 { source, .. } => {
+            let never_armed = member.phase == "planned";
+            let close = |copy| {
+                if never_armed {
+                    codec_v2::CopyClosed::ProvenNeverAcquired { copy, operation_id }
+                } else {
+                    codec_v2::CopyClosed::ActualOwnedClose { copy, operation_id }
+                }
+            };
+            codec_v2::ClosedFact::DirectSourceV1 {
+                holder_id: source.holder_id,
+                copies: source.planned_copies.iter().cloned().map(close).collect(),
+            }
+        }
+        codec_v2::MemberPlan::DirectReadDomainV1 { domain, .. } => {
+            codec_v2::ClosedFact::DirectReadDomainV1 {
+                domain_id: domain.domain_id,
+                close_operation_id: operation_id,
+            }
+        }
+        _ => return Err(codec::invalid()),
+    };
+    Ok(codec_v2::Settlement {
+        version: 2,
+        owner_id: manifest.owner_id,
+        graph_id: manifest.graph_id,
+        operation_id,
+        members: vec![codec_v2::MemberDisposition::Closed {
+            member_id: codec_v2::Id::new(planned.member_id())?,
+            fact,
+        }],
+    })
+}
+
+/// Settle the direct reads of every earlier instance that is proven to have
+/// ended. Runs after [`super::direct_exit::close_previous`] registered the
+/// current owner, under the same held installation lock.
+#[cfg(target_os = "linux")]
+pub(super) fn close_previous(
+    storage: &mut storage::Storage,
+    options: &OpenOptions,
+    snapshot: RecoverySnapshot,
+) -> Result<RecoverySnapshot, CustodyError> {
+    close_proven(
+        storage,
+        options.owner.owner_id,
+        snapshot,
+        |tx, recovered| {
+            let ended = recovery::exited_previous_instances(options, tx)?;
+            closures(recovered, &options.owner, &ended)
+        },
+    )
+}
+
+/// A refusal does not stop the start: it leaves the rows as they were.
+pub(super) fn close_proven(
+    storage: &mut storage::Storage,
+    current: Uuid,
+    snapshot: RecoverySnapshot,
+    ended: impl FnOnce(&rusqlite::Connection, &RecoverySnapshot) -> Result<Vec<EndedRead>, CustodyError>,
+) -> Result<RecoverySnapshot, CustodyError> {
+    let left = snapshot.obligations.iter().any(|record| {
+        record.owner_id != current
+            && matches!(&record.inventory, ObligationInventory::TypedV2 { manifest, .. }
+                if codec_v2::direct_daemon_scope(manifest).is_ok())
+    });
+    if !left {
+        return Ok(snapshot);
+    }
+    match transaction::ended_processes::close(storage, current, ended) {
+        Ok(reads) if reads.is_empty() => return Ok(snapshot),
+        Ok(reads) => log_settled(&reads),
+        // They are not charged in any case, and the next start tries again.
+        Err(error) => {
+            tracing::warn!(
+                target: "plurxd::resource_runtime",
+                %error,
+                "the journal did not settle the direct reads of ended runs; they still take journal rows"
+            );
+        }
+    }
+    // This also settles whether an uncertain commit happened. If the journal
+    // cannot be read any more, no charge is certain and no daemon may start.
+    transaction::snapshot(&storage.connection, &storage.witness)
+}
+
+/// One line for each ended run, which names at most this many of its rows.
+const LOGGED_OBLIGATIONS: usize = 16;
+
+fn log_settled(reads: &[EndedRead]) {
+    let mut runs = BTreeMap::<Uuid, Vec<&EndedRead>>::new();
+    for read in reads {
+        runs.entry(read.owner).or_default().push(read);
+    }
+    for (previous_owner, reads) in runs {
+        let obligations: Vec<_> = reads
+            .iter()
+            .take(LOGGED_OBLIGATIONS)
+            .map(|read| read.closure.obligation.to_string())
+            .collect();
+        tracing::info!(
+            target: "plurxd::resource_runtime",
+            %previous_owner,
+            proof = reads[0].proof.name(),
+            rows = reads.len(),
+            ?obligations,
+            "settled the direct reads of an ended run"
+        );
+    }
 }
 
 /// Every member is a local process, or something that a local process or the
@@ -173,4 +382,4 @@ pub(super) fn rebooted_producers(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -137,6 +137,11 @@ pub enum TranslationQuery {
         core_index: i64,
     },
     /// Durable finishes on peers, including operations with no live viewer.
+    /// Requested finishes that other nodes hold. `waiting_since_ms` is when
+    /// the finish last gained a caption segment or a new producer, or null
+    /// while a viewer watches it. Job restarts do not count: a finish that
+    /// keeps yielding its turn gains nothing. `untransferable` marks captions
+    /// proved only by their producer's own boot: a new producer discards them.
     PeerFinishes {
         local_node_id: String,
     },
@@ -506,7 +511,11 @@ pub(super) async fn read<T: QueueSql>(
             }
             body["node_id"] = local_node_id.into();
             format!(
-                r#"SELECT json_object('operation_id',op.id,'requested_by',finish.requested_by) AS result_json
+                r#"SELECT json_object('operation_id',op.id,'requested_by',finish.requested_by,
+ 'waiting_since_ms',CASE WHEN EXISTS(SELECT 1 FROM subtitle_translation_demands d WHERE d.operation_id=op.id AND d.operation_epoch=op.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms')) THEN NULL
+ ELSE max(op.created_at_ms,COALESCE((SELECT created_at_ms FROM background_jobs WHERE id=op.preparation_job_id),0),
+ COALESCE((SELECT max(s.created_at_ms) FROM subtitle_translation_segments s WHERE s.asset_id=op.asset_id),0)) END,
+ 'untransferable',json(CASE WHEN EXISTS(SELECT 1 FROM subtitle_translation_assets a JOIN subtitle_translation_segments s ON s.asset_id=a.id WHERE a.id=op.asset_id AND a.source_proof_kind='local' AND a.promoted_sha256 IS NULL) THEN 'true' ELSE 'false' END)) AS result_json
  FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id
  WHERE op.target_node_id!=json_extract($1,'$.node_id') AND op.stopped=0 AND op.state NOT IN ('failed','complete')
  AND {FINISH_HAS_SLOT} ORDER BY op.id LIMIT 16"#

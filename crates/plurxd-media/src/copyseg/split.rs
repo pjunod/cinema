@@ -2,7 +2,10 @@
 
 #[cfg(target_os = "linux")]
 use super::native_fel_windows;
-use super::{project_split_tracks, RollingSplitMedia, SplitAudioFacts, UnprocessedSplitAuthor};
+use super::{
+    project_split_tracks, RollingSplitMedia, SplitAudioEncode, SplitAudioFacts,
+    UnprocessedSplitAuthor,
+};
 use plurx_core::fmp4::{self, Init};
 
 /// Project the existing copy mux, keeping the copy child's audio clock
@@ -28,26 +31,22 @@ pub struct NativeSplitSegment {
 
 impl NativeSplitAuthor {
     pub fn new(init: Init) -> Result<Self, fmp4::Fmp4Error> {
-        Self::with_selected_audio(init, None)
+        Self::with_selected_audio(init, SplitAudioEncode::Aac)
     }
 
     pub fn with_selected_audio(
         init: Init,
-        eac3_channels: Option<u16>,
+        audio: SplitAudioEncode,
     ) -> Result<Self, fmp4::Fmp4Error> {
-        Self::with_video_format(
-            init,
-            eac3_channels,
-            fmp4::video_splice::SpliceVideoFormat::new,
-        )
+        Self::with_video_format(init, audio, fmp4::video_splice::SpliceVideoFormat::new)
     }
 
     fn with_video_format(
         init: Init,
-        eac3_channels: Option<u16>,
+        audio: SplitAudioEncode,
         format: fn(&Init, u32) -> Result<fmp4::video_splice::SpliceVideoFormat, fmp4::Fmp4Error>,
     ) -> Result<Self, fmp4::Fmp4Error> {
-        let (tracks, audio_facts) = project_split_tracks(init, eac3_channels)?;
+        let (tracks, audio_facts) = project_split_tracks(init, audio)?;
         let video = std::sync::Arc::new(format(tracks.video_init(), 48_000)?);
         Ok(Self {
             tracks,
@@ -165,12 +164,12 @@ impl RollingSplitAuthor {
     pub fn new(
         init: Init,
         unprocessed: bool,
-        eac3_channels: Option<u16>,
+        audio: SplitAudioEncode,
     ) -> Result<Self, fmp4::Fmp4Error> {
         if unprocessed {
-            Self::new_unprocessed(init, eac3_channels, false)
+            Self::new_unprocessed(init, audio, false)
         } else {
-            NativeSplitAuthor::with_selected_audio(init, eac3_channels).map(Self::NativeFel)
+            NativeSplitAuthor::with_selected_audio(init, audio).map(Self::NativeFel)
         }
     }
 
@@ -180,17 +179,17 @@ impl RollingSplitAuthor {
     pub fn new_for_issued(
         init: Init,
         unprocessed: bool,
-        eac3_channels: Option<u16>,
+        audio: SplitAudioEncode,
         issued_video: Option<&str>,
     ) -> Result<(NativeSplitInitIds, Self), fmp4::Fmp4Error> {
-        let author = Self::new(init.clone(), unprocessed, eac3_channels)?;
+        let author = Self::new(init.clone(), unprocessed, audio)?;
         let ids = author.init_ids()?;
         if unprocessed || issued_video.is_none_or(|issued| issued == ids.video) {
             return Ok((ids, author));
         }
         let earlier = Self::NativeFel(NativeSplitAuthor::with_video_format(
             init,
-            eac3_channels,
+            audio,
             fmp4::video_splice::SpliceVideoFormat::with_ordinary_constraints,
         )?);
         let earlier_ids = earlier.init_ids()?;
@@ -202,10 +201,10 @@ impl RollingSplitAuthor {
 
     pub fn new_unprocessed(
         init: Init,
-        eac3_channels: Option<u16>,
+        audio: SplitAudioEncode,
         in_band_hdr10: bool,
     ) -> Result<Self, fmp4::Fmp4Error> {
-        UnprocessedSplitAuthor::new(init, eac3_channels, in_band_hdr10).map(Self::Unprocessed)
+        UnprocessedSplitAuthor::new(init, audio, in_band_hdr10).map(Self::Unprocessed)
     }
 
     pub fn inits(&self) -> (&Init, &Init, SplitAudioFacts) {
