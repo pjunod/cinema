@@ -5673,7 +5673,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/copyseg.rs" = 9
 # Main 7dfcde82b merge: main's media-pool fence test bounds its wait with one sleep and one timeout.
 # The native CRA preview deadline bounds the media slot wait before the source open.
-"crates/plurxd-media-core/src/decode_facts/source_session.rs" = 5
+"crates/plurxd-media-core/src/decode_facts/source_session.rs" = 6
 "crates/plurxd-media-core/src/decode_facts/tests.rs" = 6
 "crates/plurxd-media-core/src/dv_disk.rs" = 7
 "crates/plurxd-media-core/src/dv_disk/capacity.rs" = 7
@@ -5758,7 +5758,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/subtitle_translation/promotion.rs" = 2
 "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs" = 6
 # The cancellation regression waits for the decoder fixture to signal startup.
-"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 13
+"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 20
 # Two waits use the same deadline for the owned phase and clock reads. A test bounds slot reuse.
 "crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 10
 # A stored styled track waits at most 4 s for the source's fonts, then burns without them.

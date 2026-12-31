@@ -3425,7 +3425,7 @@ mod tests {
     /// A decoder that says it started, works for two seconds and says so.
     /// Returns its path and the file it writes one line to per start.
     #[cfg(target_os = "linux")]
-    fn slow_decoder(root: &Path) -> (String, PathBuf) {
+    fn slow_decoder(root: &Path) -> (String, std::path::PathBuf) {
         let program = root.join("decoder");
         let starts = root.join("starts");
         crate::write_test_executable(
@@ -3442,7 +3442,7 @@ mod tests {
     /// Someone watching the job's own title, so both need one disk.
     #[cfg(target_os = "linux")]
     async fn start_watching(
-        store: &Arc<dyn Store>,
+        store: &Arc<dyn plurx_core::store::Store>,
         job: &str,
     ) -> plurx_core::store::background_jobs_resources::ForegroundSourceToken {
         use plurx_core::store::background_jobs_resources::{
@@ -3453,7 +3453,7 @@ mod tests {
             .await
             .expect("read job")
             .expect("job");
-        let JobPayload::FragmentIndexBuild {
+        let plurx_core::store::background_jobs::JobPayload::FragmentIndexBuild {
             file_id,
             source_size,
             source_mtime,
@@ -3513,7 +3513,7 @@ mod tests {
     /// The job gave its disk reader back, which it does only once its child is
     /// proved stopped.
     #[cfg(target_os = "linux")]
-    async fn until_reader_given_back(store: &Arc<dyn Store>) {
+    async fn until_reader_given_back(store: &Arc<dyn plurx_core::store::Store>) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let holders = store
