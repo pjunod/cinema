@@ -1909,6 +1909,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/continuous-media-worker.test.js
 	@node --test tests/web/hitch-lifecycle.test.js
 	@node --test tests/web/section-nav.test.js
+	@node --test tests/web/refused-change-surface.test.js
 
 ##@ Packaging and containers
 
