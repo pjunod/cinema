@@ -8,14 +8,6 @@ test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioSinkPolicyTes
 test_anchor = "fun aRefusedBitstreamCostsTheSoundFormatAndNotThePicture()"
 
 [[fixes]]
-id = "android.route-read-after-hls-attach"
-commits = ["63c83cc96ab67274bfd14745c139dcf468ad0b9e"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "display mode switched for the start drops HDMI"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/RefusedCreateIncumbentTest.kt"
-test_anchor = "fun aRouteThatChangedBeforeTheSessionArrivedIsReadOnceItHas()"
-
-[[fixes]]
 id = "android.busy-server-keeps-the-ordinary-start"
 commits = ["6d21f752ebc73af5ebfa2f19d62e872d3db80e08"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/ContinuousEnrollment.kt"
