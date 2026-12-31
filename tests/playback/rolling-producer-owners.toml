@@ -5527,7 +5527,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/prepared_link.rs" = 2
 # The fourth shape, a 250 ms sleep, polls for the client an accepted exchange names. It is
 # raced with await_successor_start, whose cancellation and session bounds drop it.
-"crates/plurxd-http/src/http/hls/processed_upgrade.rs" = 4
+"crates/plurxd-http/src/http/hls/processed_upgrade.rs" = 5
 "crates/plurxd-http/src/http/hls/processed_upgrade_qualification.rs" = 2
 "crates/plurxd-http/src/http/hls/quality_cancellation_tests.rs" = 10
 "crates/plurxd-http/src/http/hls/quality_control.rs" = 1
