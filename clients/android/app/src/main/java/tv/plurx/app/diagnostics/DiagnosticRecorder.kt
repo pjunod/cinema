@@ -21,6 +21,7 @@ internal data class DiagnosticEvent(val run_id: String, val sequence: String, va
         require(utc.length == 20 && Instant.parse(utc).toString() == utc && elapsed_ms in 0..604800000)
         require(domain in DiagnosticFields.domains && kind in DiagnosticFields.kinds && facts.size <= 16)
         require(facts.all { (key, value) -> value is JsonPrimitive && DiagnosticFields.allowed(key, value) })
+        require("terminal_cause" !in facts || (domain == "producer" && kind == "terminal"))
         require("code" !in facts || DiagnosticFields.mayCarryCode(domain, kind, facts))
     }.isSuccess
 }
@@ -34,6 +35,7 @@ internal object DiagnosticFields {
     private val range = setOf("unknown","sdr","hdr10","hlg","dv")
     private val failures = DiagnosticWire.reasons + setOf("network","tls","dns","connect","authentication","http","decode","delivery","process_exit","browser_network")
     private val enums = mapOf(
+        "terminal_cause" to setOf("client_release","superseded","admin_stop","revoked","replaced","authority_fenced","control_expired","startup_expired","pause_expired","unknown"),
         "source_codec" to codec, "delivered_codec" to codec, "render_codec" to codec, "audio_codec" to codec,
         "source_range" to range, "delivered_range" to range, "render_range" to range,
         "mode" to setOf("unknown","direct","remux","transcode"), "failure" to failures, "reason" to failures,
@@ -124,7 +126,10 @@ internal class DiagnosticRecorder(
         if (!lock.tryLock()) { contention.updateAndGet { if (it == Long.MAX_VALUE) it else it + 1 }; return false }
         try {
             if (!history() && reproduction == null || auth != null && auth != generation || sequence == ULong.MAX_VALUE) return false
-            val kept = facts.filter { (key, value) -> DiagnosticFields.allowed(key, value) }
+            val kept = facts.filter { (key, value) ->
+                (key != "terminal_cause" || (domain == "producer" && kind == "terminal")) &&
+                    DiagnosticFields.allowed(key, value)
+            }
             val event = DiagnosticEvent(run, (++sequence).toString(), DiagnosticFields.utc(), (monotonic() - started).coerceIn(0,604800000), domain, kind,
                 JsonObject(if (DiagnosticFields.mayCarryCode(domain, kind, kept)) kept else kept - "code"))
             append(event)

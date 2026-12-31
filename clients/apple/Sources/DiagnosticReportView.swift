@@ -84,14 +84,7 @@ final class DiagnosticReportModel: ObservableObject {
         let client = DiagnosticTransport(scope: capture.namespace); transport = client
         operation = Task {
             var collected = value
-            do {
-                let projection = try await client.snapshot(capture)
-                collected.serverEvents = projection.events ?? []; collected.serverComponents = projection.components ?? []
-                if let n = UInt64(projection.dropped_events ?? "0"), n > 0,
-                   let index = collected.serverComponents.firstIndex(where: { $0.name == "server" }) { collected.serverComponents[index].state = "partial"; collected.serverComponents[index].reason = "overflow" }
-            } catch {
-                collected.serverComponents = [DiagnosticReport.Component(name: "server", state: "unavailable", reason: capture.namespace == "anonymous" ? "context_unavailable" : "connection_failed")]
-            }
+            await collectServer(client, into: &collected)
             guard !Task.isCancelled, Session.shared.playbackAuthorization.generation == capture.generation, draft?.id == value.id else { return }
             if let origin = try? await client.supportOrigin() { destination = origin }
             guard !Task.isCancelled, draft?.id == value.id else { return }
@@ -300,9 +293,26 @@ final class DiagnosticReportModel: ObservableObject {
             self?.message = "Checks saved alongside the original incident. No media transfer was requested; unavailable phases are explicit."
         }
     }
+    private func collectServer(_ client: DiagnosticTransport, into collected: inout DiagnosticStore.Draft) async {
+        let capture = collected.capture
+        do {
+            let projection = try await client.snapshot(capture)
+            collected.serverEvents = projection.events ?? []; collected.serverComponents = projection.components ?? []
+            if let n = UInt64(projection.dropped_events ?? "0"), n > 0,
+               let index = collected.serverComponents.firstIndex(where: { $0.name == "server" }) { collected.serverComponents[index].state = "partial"; collected.serverComponents[index].reason = "overflow" }
+        } catch {
+            collected.serverEvents = []
+            collected.serverComponents = [DiagnosticReport.Component(name: "server", state: "unavailable", reason: capture.namespace == "anonymous" ? "context_unavailable" : "connection_failed")]
+        }
+    }
     func stopReproduction() {
-        stopLocalExport()
-        if let capture = DiagnosticRecorder.shared.stopReproduction() { draft?.capture = capture; message = "Reproduction stopped and frozen locally." }
+        guard !busy, let capture = DiagnosticRecorder.shared.stopReproduction(),
+              draft?.id == capture.id, draft?.consented == false else { return }
+        draft?.capture = capture
+        perform { [weak self] client, value in
+            await self?.collectServer(client, into: &value)
+            self?.message = "Reproduction stopped. Review the evidence before saving."
+        }
     }
     func deleteLocal(_ row: DiagnosticStore.Draft) {
         stopLocalExport()
@@ -535,7 +545,7 @@ struct DiagnosticReportView: View {
                             Button("Stop local download") { reports.stopLocalExport() }.accessibilityIdentifier("diagnostics-stop-export")
                         }
                         #endif
-                        if DiagnosticRecorder.shared.recording { Button("Stop reproduction recording") { reports.stopReproduction() } }
+                        if DiagnosticRecorder.shared.recording { Button("Stop reproduction recording") { reports.stopReproduction() }.disabled(reports.busy) }
                         else { Button("Record reproduction (five minutes)") { reports.startReproduction() }.disabled(draft.consented || reports.busy) }
                         Button("Check this Cinema connection (15 seconds)") { reports.checks() }.disabled(draft.consented || reports.busy)
                         Button("Collect administrator system snapshot") { reports.systemSnapshot() }.disabled(draft.consented || reports.busy)

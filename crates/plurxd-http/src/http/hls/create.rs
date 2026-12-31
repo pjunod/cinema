@@ -9580,6 +9580,24 @@ pub(super) fn exact_release_class(route: &MediaSessionRoute) -> crate::transcode
     crate::transcode::ReleaseClass::from_transport(transport.as_deref())
 }
 
+/// What a client may read for a classified refusal. What the local indexer
+/// found can carry source paths and ffmpeg's stderr, and an engine attestation
+/// names the server's own files and tools: the client is told what the code
+/// means and nothing of the server's log. The caller logs `message`.
+pub(super) fn public_refusal_message<'a>(code: &str, message: &'a str) -> &'a str {
+    match code {
+        "vod_index_unavailable" => {
+            "this title has no fragment index on this node and will not get one \
+             until its source changes; play it through another engine"
+        }
+        "vod_engine_unattested" => {
+            "this server could not verify the media tools and fonts this start \
+             needs; try again"
+        }
+        _ => message,
+    }
+}
+
 pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
     if crate::transcode::is_catalog_input_error(&error) {
         return ApiError::typed(
@@ -9662,21 +9680,8 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
                 retry_after_seconds: crate::transcode::REPLACEMENT_WAIT_RETRY_AFTER_SECS,
             };
         }
-        // What the local indexer found can carry source paths and ffmpeg's
-        // stderr, and an engine attestation names the server's own files and
-        // tools. The WARN above keeps it; the client is told what the code
-        // means and nothing of the server's log.
-        let reason = match code {
-            "vod_index_unavailable" => {
-                "this title has no fragment index on this node and will not get one \
-                 until its source changes; play it through another engine"
-            }
-            "vod_engine_unattested" => {
-                "this server could not verify the media tools and fonts this start \
-                 needs; try again"
-            }
-            _ => reason,
-        };
+        // The WARN above keeps the refusal's own words.
+        let reason = public_refusal_message(code, reason);
         let (status, code) = match code {
             "vod_disabled" => (StatusCode::SERVICE_UNAVAILABLE, "vod_disabled"),
             "vod_index_pending" => (StatusCode::SERVICE_UNAVAILABLE, "vod_index_pending"),
