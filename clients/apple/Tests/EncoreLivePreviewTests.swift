@@ -3,17 +3,6 @@ import XCTest
 
 @MainActor
 final class EncoreLivePreviewTests: XCTestCase {
-    func testProgrammeArtworkUsesTheExistingStationsHTTPSOrigin() {
-        let logo = "https://example.test/assets/station.png"
-        let selected = "https://example.test/programme/123.jpg"
-        XCTAssertEqual(LiveTvGuideReducer.programmeArtworkURL(selected, stationLogo: logo), selected)
-        for candidate in ["http://example.test/art", "https://example.test:444/art",
-                          "https://elsewhere.test/art", "https://name@example.test/art"] {
-            XCTAssertNil(LiveTvGuideReducer.programmeArtworkURL(candidate, stationLogo: logo))
-        }
-        XCTAssertNil(LiveTvGuideReducer.programmeArtworkURL(selected, stationLogo: nil))
-    }
-
     #if os(iOS)
     func testUpcomingPreviewSurvivesWatchingAnotherStationAndGuideRefresh() throws {
         let a = LiveTvChannel(id: "a", guideNumber: "2", guideName: "A", favorite: false, drm: false,

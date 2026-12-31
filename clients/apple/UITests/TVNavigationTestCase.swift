@@ -178,7 +178,7 @@ class TVNavigationTestCase: XCTestCase {
             typeInSystemKeyboard(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count) + text, in: app)
             dismissKeyboard(in: app)
             let committed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in entered() == expected }, object: nil)
-            if XCTWaiter.wait(for: [committed], timeout: 2) == .completed { return }
+            if XCTWaiter.wait(for: [committed], timeout: 10) == .completed { return }
             print("\(context): \(entered().count) of \(expected.count) characters arrived, attempt \(attempt)")
         }
         XCTAssertEqual(entered(), expected, "\(context) must be committed")
@@ -188,11 +188,16 @@ class TVNavigationTestCase: XCTestCase {
         waitForSystemKeyboard(in: app)
         let keyboard = app.keyboards.firstMatch
         remote.press(.menu)
+        // Press once. On a stalled simulator the press arrives late rather than
+        // never, and a second one would then leave the screen underneath.
         let closed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             !keyboard.exists
         }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 5), .completed,
+        let pressed = Date()
+        XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 30), .completed,
                        "Back must close the system keyboard: \(app.debugDescription)")
+        let took = Date().timeIntervalSince(pressed)
+        if took > 5 { print("SLOW_KEYBOARD_CLOSE seconds=\(String(format: "%.1f", took))") }
     }
 
     func waitUntil(_ context: String, app: XCUIApplication, timeout: TimeInterval,

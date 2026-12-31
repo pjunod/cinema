@@ -4,8 +4,11 @@ import tv.plurx.app.data.Item
 import tv.plurx.app.data.SharedLibraryAssignment
 import tv.plurx.app.data.SharedLibraryClient
 import tv.plurx.app.data.SharedLibraryRow
+import tv.plurx.app.data.SharedName
 import tv.plurx.app.data.asItem
+import tv.plurx.app.data.sharedKey
 import tv.plurx.app.data.sharedServerName
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -129,6 +132,84 @@ private fun offlineShelves(source: String, assigned: List<SharedLibraryAssignmen
     if (named.isNotEmpty()) return named.map { it.with(items = emptyList(), offline = true) }
     val name = sharedServerName(assigned.first().source_name)
     return listOf(SharedShelf("shared:$source", name, name, "", null, offline = true))
+}
+
+/**
+ * What Home holds of other servers, by layout key: each wanted library as far
+ * as its server has named it, and the first page of those Home draws as rows.
+ */
+class HomeShared internal constructor(
+    internal val libraries: Map<String, SharedLibraryRow> = emptyMap(),
+    internal val items: Map<String, List<Item>> = emptyMap(),
+    /** Wanted libraries whose server did not answer for them. */
+    internal val away: Set<String> = emptySet(),
+) {
+    internal val names: Map<String, SharedName>
+        get() = libraries.mapValues { (_, row) -> SharedName(row.name, row.sourceName) }
+}
+
+/**
+ * The [wanted] shared libraries (all of them when null) with the first page of
+ * each of [rows], published as each server answers. A library whose server has
+ * not said its name has a blank one; a row whose page cannot be read has no
+ * titles, so Home leaves it out. Throws when this server cannot say which
+ * libraries are shared with the viewer, after publishing no titles.
+ */
+internal suspend fun readHomeShared(
+    client: SharedLibraryClient,
+    wanted: Set<String>?,
+    rows: Set<String>,
+    previous: HomeShared,
+    publish: (HomeShared) -> Unit,
+) = coroutineScope {
+    val assigned = try {
+        client.assignments()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failed: Exception) {
+        client.requireCurrent()
+        publish(HomeShared(previous.libraries, away = wanted.orEmpty() + previous.libraries.keys))
+        throw failed
+    }
+    fun keyOf(assignment: SharedLibraryAssignment) = sharedKey(assignment.import_id, assignment.library_id)
+    val asked = assigned.filter { wanted == null || keyOf(it) in wanted }
+    val libraries = LinkedHashMap<String, SharedLibraryRow>()
+    val items = LinkedHashMap<String, List<Item>>()
+    val away = LinkedHashSet<String>()
+    asked.forEach { assignment ->
+        val key = keyOf(assignment)
+        val held = previous.libraries[key]?.takeIf { it.identity == assignment.identity }
+        libraries[key] = held ?: SharedLibraryRow(assignment.identity, "", assignment.source_name, "")
+        // Titles stay only while this refresh is in flight; its server's failure takes them.
+        if (held != null && key in rows) previous.items[key]?.let { items[key] = it }
+    }
+    fun send() {
+        client.requireCurrent()
+        publish(HomeShared(LinkedHashMap(libraries), LinkedHashMap(items), LinkedHashSet(away)))
+    }
+    send()
+    asked.groupBy { it.identity.sourceId }.values.forEach { source ->
+        launch {
+            // A server is asked about all of its libraries at once.
+            val every = assigned.filter { it.identity.sourceId == source.first().identity.sourceId }
+            val named = catchingUnlessCancelled { client.libraries(every) }.getOrNull()
+            source.forEach { assignment ->
+                val key = keyOf(assignment)
+                val row = named?.firstOrNull { it.identity == assignment.identity }
+                if (row == null) {
+                    items.remove(key)
+                    away.add(key)
+                    return@forEach
+                }
+                libraries[key] = row
+                if (key !in rows) return@forEach
+                val page = catchingUnlessCancelled { client.page(row.identity).items.map { it.asItem(row.sourceName) } }.getOrNull()
+                if (page == null) items.remove(key) else items[key] = page
+                send()
+            }
+            send()
+        }
+    }
 }
 
 /** What the shared libraries have answered for [query] so far. */

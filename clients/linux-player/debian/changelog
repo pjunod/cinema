@@ -1,3 +1,17 @@
+plurx-player (0.5.18-1) stonking; urgency=medium
+
+  * Stop asking mpv every second which display it is on. While the desktop
+    was stalled, that question stopped the sound from being refilled.
+  * Keep playing after a quality change with captions on. The player
+    fetches the captions itself and waits while the server prepares them.
+  * Show pictures over the seek bar while dragging, when the server has
+    made them, and let the bar be dragged again on mpv 0.39 and later.
+  * Show Atmos and DTS:X marks from the server's reading of the file, not
+    from the track's title.
+  * Offer HDR display peaks of 500, 800, 1400, 2500, 3000 and 5000 nits.
+
+ -- Claude <noreply@anthropic.com>  Thu, 31 Dec 2026 21:42:24 +0000
+
 plurx-player (0.5.17-1) stonking; urgency=medium
 
   * Keep separate title choices for a TV connected directly and the same

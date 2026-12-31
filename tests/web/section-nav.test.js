@@ -27,7 +27,7 @@ function constant(name) {
   return shell.slice(start + 1, shell.indexOf(";\n", start) + 1);
 }
 
-const GATED = ["#/shared", "#/live-tv", "#/recordings", "#/library-channels"];
+const GATED = ["#/live-tv", "#/recordings", "#/library-channels"];
 const ALL_OFF = {live_tv: false, recordings: false, shared_libraries: false, library_channels: false};
 
 function harness(features, {admin = true, hash = "#/", nodes = {}, api} = {}) {
@@ -86,12 +86,14 @@ test("every layout drops switched-off sections and keeps the always-on ones", ()
   assert.match(off.classic, /href="#\/settings"/);
   assert.match(off.theater, /href="#\/settings"/);
   // The catalog tab bar's Libraries and Search are panels, not sections.
+  // Libraries lists this server's own, so no switch takes it away.
+  for (const layout of ["classic", "catalogSidebar", "theater"]) assert.match(off[layout], /href="#\/libraries"/, layout);
   assert.match(off.catalogTabs, /data-tab="libs"/);
   assert.match(off.catalogTabs, /data-tab="search"/);
 });
 
 test("each switch hides only its own section", () => {
-  const pairs = {live_tv: "#/live-tv", recordings: "#/recordings", shared_libraries: "#/shared", library_channels: "#/library-channels"};
+  const pairs = {live_tv: "#/live-tv", recordings: "#/recordings", shared_libraries: null, library_channels: "#/library-channels"};
   for (const [key, hidden] of Object.entries(pairs)) {
     const features = {live_tv: true, recordings: true, shared_libraries: true, library_channels: true, [key]: false};
     for (const [layout, html] of Object.entries(navsOf(harness(features).context))) {
@@ -105,7 +107,7 @@ test("each switch hides only its own section", () => {
 });
 
 test("an unknown or all-on answer keeps the shipped nav markup", () => {
-  const expected = `<a href="#/" class="active">Home</a><a href="#/shared" class="">Shared libraries</a><a href="#/live-tv" class="">Live TV</a><a href="#/recordings" class="">Recordings</a><a href="#/library-channels" class="">Library channels</a><a href="#/activity" class="">Activity</a><a href="#/settings" class="">Settings</a>`;
+  const expected = `<a href="#/" class="active">Home</a><a href="#/libraries" class="">Libraries</a><a href="#/live-tv" class="">Live TV</a><a href="#/recordings" class="">Recordings</a><a href="#/library-channels" class="">Library channels</a><a href="#/activity" class="">Activity</a><a href="#/settings" class="">Settings</a>`;
   assert.equal(harness(null).context.classicNavHtml("home"), expected);
   assert.equal(harness({live_tv: true, recordings: true, shared_libraries: true, library_channels: true}).context.classicNavHtml("home"), expected);
   assert.equal(harness(null, {admin: false}).context.classicNavHtml("live-tv").includes("Settings"), false);
