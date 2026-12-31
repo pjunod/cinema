@@ -41,9 +41,11 @@ use crate::transport_recovery_diagnostics::{
 /// campaign. Version 3 adds hiqlite's Raft stream ledger to every sample
 /// (stream sockets, stream tasks, streams in use) and each node's leader role
 /// at its baseline and sample, which the exact per-cycle checks read (role
-/// report version 2 carries the same campaign).
-pub const TRANSPORT_RECOVERY_ARTIFACT_SCHEMA_VERSION: u32 = 3;
-pub const TRANSPORT_RECOVERY_ROLE_REPORT_SCHEMA_VERSION: u32 = 2;
+/// report version 2 carries the same campaign). Version 4 (role report 3)
+/// records [`BLOCKING_THREAD_KEEP_ALIVE`]: thread counts taken under another
+/// keep-alive mean something else and cannot be judged by the same rule.
+pub const TRANSPORT_RECOVERY_ARTIFACT_SCHEMA_VERSION: u32 = 4;
+pub const TRANSPORT_RECOVERY_ROLE_REPORT_SCHEMA_VERSION: u32 = 3;
 pub const TRANSPORT_RECOVERY_CYCLES_PER_ROLE: u32 = 20;
 pub const TRANSPORT_RECOVERY_SMALL_IMAGE_BYTES: u64 = 88_559_616;
 pub const TRANSPORT_RECOVERY_LARGE_IMAGE_BYTES: u64 = 177_119_232;
@@ -91,13 +93,29 @@ const RESOURCE_BASELINE_WARMUP_CYCLES: u32 = 1;
 /// leaked every recovery shows as +10 at the floor and one every third as +3;
 /// one every fourth or slower hides inside the allowance.
 const THREAD_ENVELOPE_ALLOWANCE: u64 = 2;
-/// The largest thread rise read as a pool that filled during the opening half
-/// and then stopped ([`thread_pool_filled_before_closing`]). Node 1 went
-/// 19 -> 22 by cycle 7 on CI run 19856 and 17 -> 20 by cycle 9 on run 19982,
-/// and did not move again; smaller plateaus of the same shape are in passing
-/// runs. Which pool holds the threads was not measured: the campaign records
-/// counts, not names. Past this many, a rise that stopped is still a leak.
-const THREAD_POOL_FILL_LIMIT: u64 = 4;
+/// How long an idle blocking thread lives in this harness's processes.
+///
+/// Tokio's default is 10 s, and each new task wakes one idle thread and
+/// restarts its wait. Small steady work can therefore keep every thread alive,
+/// so in a node that is not restarted a stall that once needed more threads
+/// keeps the count up for the rest of the campaign. That fits CI runs 19856,
+/// 19982 and 22800, which recorded counts but not what the threads were doing.
+/// At 250 ms, idle threads are gone between two resource samples, which must
+/// agree. The count is then the threads in use and the few that just finished,
+/// and a thread a recovery leaves blocked is not hidden among idle ones.
+/// plurxd keeps the default; only how often idle threads are replaced differs.
+const BLOCKING_THREAD_KEEP_ALIVE: Duration = Duration::from_millis(250);
+
+/// The runtime every process of this harness runs on.
+pub fn runtime_builder() -> tokio::runtime::Builder {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
+        .worker_threads(RUNTIME_WORKERS)
+        .thread_keep_alive(BLOCKING_THREAD_KEEP_ALIVE)
+        .enable_all();
+    builder
+}
+const RUNTIME_WORKERS: usize = 4;
 const SOCKET_ENVELOPE_ALLOWANCE: u64 = 0;
 const OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE: u64 = 0;
 /// Raft streams a live client holds may not rise between samples taken in
@@ -234,6 +252,7 @@ pub struct TransportRecoveryRoleReport {
     pub resource_envelope_asserted: bool,
     pub snapshot_policy: RecoverySnapshotPolicy,
     pub transport: RecoveryTransportContract,
+    pub resource_blocking_thread_keep_alive_millis: u64,
     pub resource_thread_envelope_allowance: u64,
     pub resource_socket_envelope_allowance: u64,
     pub resource_owned_async_task_envelope_allowance: u64,
@@ -504,6 +523,7 @@ pub struct ClusterTransportRecoveryArtifact {
     pub finished_at_unix_ms: i64,
     pub snapshot_policy: RecoverySnapshotPolicy,
     pub transport: RecoveryTransportContract,
+    pub resource_blocking_thread_keep_alive_millis: u64,
     pub resource_thread_envelope_allowance: u64,
     pub resource_socket_envelope_allowance: u64,
     pub resource_owned_async_task_envelope_allowance: u64,
@@ -1114,6 +1134,9 @@ async fn run_transport_recovery_role_monitored(
                 resource_envelope_asserted: envelope_is_asserted(&campaign.resource_envelopes),
                 snapshot_policy: fixed_snapshot_policy(),
                 transport: fixed_transport_contract(),
+                resource_blocking_thread_keep_alive_millis: duration_millis(
+                    BLOCKING_THREAD_KEEP_ALIVE,
+                ),
                 resource_thread_envelope_allowance: THREAD_ENVELOPE_ALLOWANCE,
                 resource_socket_envelope_allowance: SOCKET_ENVELOPE_ALLOWANCE,
                 resource_owned_async_task_envelope_allowance: OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE,
@@ -3123,29 +3146,6 @@ fn upward_trend_is_significant(series: &[u64]) -> bool {
     at_most_observed * 2 * RESOURCE_LEAK_SIGNIFICANCE_DENOMINATOR < orderings
 }
 
-/// Whether a thread rise is a pool that filled and stopped rather than a leak.
-///
-/// The trend and step tests ask whether the cycles are exchangeable, and a
-/// pool that only ever grows to its peak is not, though it leaks nothing. A
-/// leak has no last cycle, so the rise is a filled pool only when the closing
-/// half does not move at all, sits at a count the opening half had already
-/// reached, and is at most [`THREAD_POOL_FILL_LIMIT`] above the opening floor.
-/// A thread leaked every few recoveries moves the closing half; a step after
-/// the opening half is above everything it showed; a large one-time leak is
-/// past the limit. What this gives up is any leak that totals three or four
-/// threads and stops by the end of the opening half, in one step or several:
-/// it is the same series as a filled pool.
-fn thread_pool_filled_before_closing(opening: &[u64], closing: &[u64]) -> bool {
-    let (Some(floor), Some(peak), Some(level)) =
-        (opening.iter().min(), opening.iter().max(), closing.first())
-    else {
-        return false;
-    };
-    closing.iter().all(|sample| sample == level)
-        && level <= peak
-        && level.saturating_sub(*floor) <= THREAD_POOL_FILL_LIMIT
-}
-
 /// Whether `series`, in cycle order, steps up: from some cycle on, every
 /// sample sits above every earlier one by a margin that is improbable for an
 /// exchangeable series, at a significance below half of
@@ -3399,8 +3399,7 @@ struct ResourceEnvelopeVerdict {
     /// Thread envelope rises whose series also rises across the campaign or
     /// steps up. Any entry fails an asserted campaign.
     leaks: Vec<String>,
-    /// Thread envelope rises with no significant trend or step, or from a
-    /// pool that filled in the opening half and stopped: jitter.
+    /// Thread envelope rises with no significant trend or step: jitter.
     /// Printed, never failed.
     rises_within_noise: Vec<String>,
     /// A node sampled in a role it did not have at the baseline: its first
@@ -3541,15 +3540,7 @@ fn resource_envelope_verdict(
                 .filter_map(|cycle| cycle.node_resources.get(position))
                 .map(|record| pick(&record.post_quiescence))
                 .collect::<Vec<_>>();
-            let opening_samples = ordered
-                .iter()
-                .filter(|cycle| cycle.cycle <= envelopes.opening_window_last_cycle)
-                .count()
-                .min(series.len());
-            let (opening, closing) = series.split_at(opening_samples);
-            let shape = if thread_pool_filled_before_closing(opening, closing) {
-                None
-            } else if upward_trend_is_significant(&series) {
+            let shape = if upward_trend_is_significant(&series) {
                 Some("rose across the campaign")
             } else if step_separation_is_significant(&series) {
                 Some("stepped above every earlier cycle")
@@ -4575,6 +4566,8 @@ pub fn validate_transport_recovery_artifact(
         || !artifact.transport.tls_enabled
         || !artifact.transport.separate_node_processes
         || !artifact.transport.separate_writer_process
+        || artifact.resource_blocking_thread_keep_alive_millis
+            != duration_millis(BLOCKING_THREAD_KEEP_ALIVE)
         || artifact.resource_thread_envelope_allowance != THREAD_ENVELOPE_ALLOWANCE
         || artifact.resource_socket_envelope_allowance != SOCKET_ENVELOPE_ALLOWANCE
         || artifact.resource_owned_async_task_envelope_allowance
@@ -4651,6 +4644,8 @@ pub fn validate_transport_recovery_role_report(report: &TransportRecoveryRoleRep
         || report.resource_envelope_asserted != expected_assertion
         || report.snapshot_policy != fixed_snapshot_policy()
         || report.transport != fixed_transport_contract()
+        || report.resource_blocking_thread_keep_alive_millis
+            != duration_millis(BLOCKING_THREAD_KEEP_ALIVE)
         || report.resource_thread_envelope_allowance != THREAD_ENVELOPE_ALLOWANCE
         || report.resource_socket_envelope_allowance != SOCKET_ENVELOPE_ALLOWANCE
         || report.resource_owned_async_task_envelope_allowance
@@ -4717,6 +4712,8 @@ pub fn assemble_transport_recovery_reports(plan: RecoveryAssemblePlan) -> Result
         || learner.campaign.cycles_required != TRANSPORT_RECOVERY_CYCLES_PER_ROLE
         || voter.snapshot_policy != learner.snapshot_policy
         || voter.transport != learner.transport
+        || voter.resource_blocking_thread_keep_alive_millis
+            != learner.resource_blocking_thread_keep_alive_millis
         || voter.resource_thread_envelope_allowance != learner.resource_thread_envelope_allowance
         || voter.resource_socket_envelope_allowance != learner.resource_socket_envelope_allowance
         || voter.resource_owned_async_task_envelope_allowance
@@ -4735,6 +4732,8 @@ pub fn assemble_transport_recovery_reports(plan: RecoveryAssemblePlan) -> Result
         finished_at_unix_ms: voter.finished_at_unix_ms.max(learner.finished_at_unix_ms),
         snapshot_policy: voter.snapshot_policy,
         transport: voter.transport,
+        resource_blocking_thread_keep_alive_millis: voter
+            .resource_blocking_thread_keep_alive_millis,
         resource_thread_envelope_allowance: voter.resource_thread_envelope_allowance,
         resource_socket_envelope_allowance: voter.resource_socket_envelope_allowance,
         resource_owned_async_task_envelope_allowance: voter
