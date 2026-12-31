@@ -2992,6 +2992,8 @@ pub(super) enum PreparationStageRefusal {
     PrimeFailed,
     PrimeNotReady,
     FelRunwayUnavailable,
+    /// The runway was missed because the viewer paused or sought.
+    FelViewerMoved,
     ActivationRefused,
     ActivationError,
     ActivationTaskClosed,
@@ -4013,7 +4015,8 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             });
         if let Some(head_start_ms) = private_runway_head_start {
             use super::processed_upgrade::{
-                fel_minimum_runway, fel_offer_interval, SUCCESSOR_MAX_HEAD_START_MS,
+                fel_minimum_runway, fel_offer_interval, viewer_sought_forward,
+                SUCCESSOR_MAX_HEAD_START_MS, VIEWER_MOVED,
             };
 
             let runway = tokio::select! {
@@ -4034,16 +4037,26 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     PreparationStageRefusal::FelRunwayUnavailable,
                 );
             };
+            let mut seen: Option<(i64, Instant)> = None;
+            let mut sought = false;
             let fill = async {
                 loop {
                     let viewer = state
                         .transcode
                         .session_playhead_estimate_ms(session_id)
                         .await;
-                    if viewer.is_some_and(|ms| {
-                        ms > resume_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS)
-                    }) {
-                        return Err("viewer_passed_switch");
+                    if let Some(now) = viewer {
+                        sought |= seen.is_some_and(|(then, at)| {
+                            viewer_sought_forward(then, now, at.elapsed())
+                        });
+                        seen = Some((now, Instant::now()));
+                        if now > resume_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS) {
+                            return Err(if sought {
+                                VIEWER_MOVED
+                            } else {
+                                "viewer_passed_switch"
+                            });
+                        }
                     }
                     let offer =
                         viewer.and_then(|ms| fel_offer_interval(ms, resume_ms, head_start_ms));
@@ -4069,6 +4082,12 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     PreparationStageCancellation::PrimeReadiness,
                 );
             };
+            // The switch is seconds ahead of a playing viewer. One who has still
+            // not reached it when the budget ends paused, or sought back.
+            let ready = ready.map_err(|cause| match seen {
+                Some((viewer, _)) if cause == "deadline" && viewer < resume_ms => VIEWER_MOVED,
+                _ => cause,
+            });
             if let Err(cause) = ready {
                 let layout = runway.layout_name().await;
                 tracing::info!(target: "plurxd::http::hls",
@@ -4077,7 +4096,11 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     "FEL successor runway not ready");
                 return PreparationStageOutcome::refused(
                     session_id,
-                    PreparationStageRefusal::FelRunwayUnavailable,
+                    if cause == VIEWER_MOVED {
+                        PreparationStageRefusal::FelViewerMoved
+                    } else {
+                        PreparationStageRefusal::FelRunwayUnavailable
+                    },
                 );
             }
         }

@@ -403,7 +403,7 @@ async fn an_upgrade_started_before_the_first_exchange_leaves_the_runway_lead() {
 }
 
 /// The exchange that names the client also decides whether its runway may be
-/// rendered now. Staging's budget is fixed and its refusal final, so a paused
+/// rendered now. Staging's budget is fixed, so a paused
 /// viewer, a far one and a client that never waits keep the ordinary wait.
 #[tokio::test]
 async fn a_client_named_after_the_trial_starts_its_runway_only_while_playing_toward_it() {

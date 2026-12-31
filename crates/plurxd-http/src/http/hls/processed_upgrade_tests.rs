@@ -779,6 +779,52 @@ fn an_upgrade_displaced_by_another_preparation_waits_for_the_free_slot() {
     assert!(!is_waiting(&session) && !is_running(&session));
 }
 
+/// A pause or a seek away from the prepared switch is not a verdict: the
+/// upgrade waits for playback again. A renderer that was too slow is one.
+#[test]
+fn a_viewer_who_left_the_prepared_switch_is_offered_another() {
+    use super::super::preparation::{PreparationStageOutcome, PreparationStageRefusal};
+    let moved = PreparationStageOutcome::Refused(PreparationStageRefusal::FelViewerMoved);
+    let (_, session, incarnation) = waiting(73);
+    for _ in 0..MAX_VIEWER_MOVES {
+        let (intent, run) = take_on_rendering(73, &session, &incarnation).expect("playing");
+        let outcome = run.finish_staging(moved);
+        assert_eq!(finish_upgrade_run(intent, run, outcome), "displaced");
+        assert!(is_waiting(&session));
+        assert!(processing_skip(&session, &incarnation).is_none());
+    }
+    // Each attempt costs a trial, so they end.
+    let (intent, run) = take_on_rendering(73, &session, &incarnation).expect("the last attempt");
+    let outcome = run.finish_staging(moved);
+    assert_eq!(finish_upgrade_run(intent, run, outcome), "not_staged");
+    assert!(processing_skip(&session, &incarnation).is_some());
+
+    let (_, session, incarnation) = waiting(74);
+    let (intent, run) = take_on_rendering(74, &session, &incarnation).expect("playing");
+    let outcome = run.finish_staging(PreparationStageOutcome::Refused(
+        PreparationStageRefusal::FelRunwayUnavailable,
+    ));
+    assert_eq!(finish_upgrade_run(intent, run, outcome), "not_staged");
+    assert!(!is_waiting(&session));
+}
+
+#[test]
+fn only_a_jump_faster_than_playback_is_a_seek() {
+    use super::viewer_sought_forward;
+    let poll = std::time::Duration::from_millis(250);
+    assert!(!viewer_sought_forward(10_000, 10_250, poll));
+    assert!(!viewer_sought_forward(10_000, 10_500, poll), "double speed");
+    assert!(!viewer_sought_forward(10_000, 11_500, poll), "a correction");
+    assert!(!viewer_sought_forward(10_000, 9_000, poll), "backward");
+    assert!(viewer_sought_forward(10_000, 20_000, poll));
+    // A slow poll is elapsed playback, not a seek.
+    assert!(!viewer_sought_forward(
+        10_000,
+        15_000,
+        std::time::Duration::from_secs(5)
+    ));
+}
+
 #[test]
 fn only_a_store_that_did_not_answer_is_a_planning_store_outage() {
     use crate::transcode::{
@@ -970,6 +1016,12 @@ fn an_upgrade_started_before_the_client_is_named_leaves_the_runway_lead() {
         false
     ));
     assert!(!leaves_private_runway_lead(None, Vod, true, true));
+    assert!(!leaves_private_runway_lead(
+        Some(ClientPlatform::Web),
+        Vod,
+        true,
+        true
+    ));
     assert!(!leaves_private_runway_lead(None, Live, true, false));
     assert!(!leaves_private_runway_lead(None, Vod, false, false));
 }
