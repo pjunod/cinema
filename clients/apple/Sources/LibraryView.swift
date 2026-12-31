@@ -523,7 +523,6 @@ struct LibraryView: View {
                         }
                         }
                     }
-                    .id(LibraryScrollTarget.row(group.id))
                     #if os(iOS)
                     // The first row intersecting the viewport owns the pinned
                     // index. At the end the last row may never reach the top.
@@ -538,6 +537,9 @@ struct LibraryView: View {
                         if active, selectedGroup != group.id { selectedGroup = group.id }
                     }
                     #endif
+                    // Outermost: a lazy stack finds a row it has not built yet
+                    // only by the ID on the outside of it.
+                    .id(LibraryScrollTarget.row(group.id))
                 }
             }
         } else {

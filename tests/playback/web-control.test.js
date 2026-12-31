@@ -384,7 +384,8 @@ test("a refused cold start keeps its player identity and can close", async()=>{
 
 test("only an open same-title replacement inherits playback control ordering", async()=>{
   const decision={method:"remux",source:{video_codec:"hevc",duration_ms:600000},
-    delivery:{requires_hls:true},audio:[{index:0,codec:"truehd",default:true}],subtitles:[]};
+    delivery:{requires_hls:true},audio:[{index:0,codec:"truehd",default:true}],subtitles:[],
+    _capsSnapshot:{audio_sinks:[{codec:"aac",max_channels:8}]}};
   const cases=[
     {close:false,resumeMs:50000,expectedFloor:19},
     {close:true,resumeMs:50000,expectedFloor:0},
@@ -408,6 +409,9 @@ test("only an open same-title replacement inherits playback control ordering", a
     assert.equal(h.sessions.length,1);
     assert.equal(h.sessions[0].opts.start,resumeMs/1000);
     assert.equal(h.current().controlSequenceFloor,expectedFloor);
+    // Without this key the first create could never name its encode row.
+    assert.equal(h.current().abr.catalogAacClaimKey,
+      require("../../crates/plurxd/src/web/playback-policy.js").aacClaimKey(decision._capsSnapshot.audio_sinks));
     h.sessions[0].resolve({});
     await opening;
   }
