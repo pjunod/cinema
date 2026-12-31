@@ -614,6 +614,16 @@ async fn complete_startup_observation(
     // the promotion, so only its answer says whether there is evidence to
     // wait for.
     startup_clock_advisory(&guard, "observation");
+    // A leader that stopped after committing this node's last membership
+    // change left the intent that freezes its roster row. A learner intent
+    // also blocks the promotion below, so settle before asking for the vote.
+    let settle_intent = || async {
+        membership
+            .settle_own_membership_intent(deadline)
+            .await
+            .map_err(|error| StoreError::Database(format!("startup membership intent: {error}")))
+    };
+    settle_intent().await?;
     if role == ClusterRole::Voter {
         promote_once_clock_is_measured(deadline, || {
             client.promote_after_clock_observation(deadline)
@@ -635,6 +645,8 @@ async fn complete_startup_observation(
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // The vote can have arrived from the leader after the first check.
+        settle_intent().await?;
         // Promotion changes the roster identity; report the evidence again.
         startup_clock_advisory(&guard, "promotion");
     }

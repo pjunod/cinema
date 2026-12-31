@@ -360,11 +360,24 @@ serialises a targeted job against its own library's scan.
 
 **Limits.** No model or configuration byte changes, and no TLC run is
 claimed for these sources. Pins are refreshed by whole file; their
-`review_basis` notes name the behaviour each changed anchor gained.
+`review_basis` notes ([now in reviews/HISTORY.md](reviews/HISTORY.md)) name
+the behaviour each changed anchor gained.
 Progress for a targeted request is not proved: operation progress has no
 claim-refused transition and its `Admission` premise describes only
 `library-work-v1`. It rests on a running scan of its own library finishing,
 the premise the models state for a domain peer.
+
+## Title demand page's work filter — scoped author audit on 2026-12-31
+
+Claude (`claude-opus-5-6`, the author of the change; effort E-8B95758775)
+reviewed `BackgroundJobStore` and its shared adapter.
+`dv_title_demands_through` takes the kind of title work to list, a first scan
+or a re-evaluation, and its callers pass it. The method is a read that pages
+maintenance demands. It does not claim, renew, fence, retry or publish a job,
+and the claim still decides who runs one. The retry guard for a removed
+server, in the same adapter, is a different method; neither reads or writes
+what the other does. The model and its configurations are unchanged. This is
+a source review, not execution evidence.
 
 ## Pipeline v2 targeted-scan sidecar — scoped author audit on 2026-11-08
 

@@ -105,7 +105,7 @@ class ItemFocusReturnTest {
     private fun useKeys() { input.requestInputMode(InputMode.Keyboard) }
 
     private fun waitFor(text: String) {
-        compose.waitUntil(10_000) { ShadowLooper.idleMainLooper(); compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(UI_WAIT_MS) { ShadowLooper.idleMainLooper(); compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
         settle()
     }
 
@@ -146,7 +146,7 @@ class ItemFocusReturnTest {
         val hasSixthRow = SemanticsMatcher("group F at index 5") {
             it.config.getOrNull(SemanticsProperties.IndexForKey)?.invoke("F") == 5
         }
-        compose.waitUntil(10_000) {
+        compose.waitUntil(UI_WAIT_MS) {
             ShadowLooper.idleMainLooper()
             compose.onAllNodes(rows and hasSixthRow).fetchSemanticsNodes().isNotEmpty()
         }
@@ -167,7 +167,7 @@ class ItemFocusReturnTest {
         tv.plurx.app.data.offline.OfflineDownloads.initialize(app)
         tv.plurx.app.data.offline.OfflineBooks.initialize(app)
         val vm = AppViewModel(app)
-        compose.waitUntil(10_000) { ShadowLooper.idleMainLooper(); vm.phase.value != Phase.Loading }
+        compose.waitUntil(UI_WAIT_MS) { ShadowLooper.idleMainLooper(); vm.phase.value != Phase.Loading }
         val api = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(tv.plurx.app.data.PlurxApi::class.java)) { _, method, _ -> answer(method.name) }
         AppViewModel::class.java.getDeclaredField("api").apply { isAccessible = true }.set(vm, api)
         return vm

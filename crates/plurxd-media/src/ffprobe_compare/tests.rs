@@ -1198,3 +1198,44 @@ fn held_probe_comparison_accepts_measured_ffprobe_defaults_but_not_nondefaults()
         );
     }
 }
+
+/// A start error is withheld from the client when it names a server file. The
+/// differences this comparison renders are safe to show, so each is recognised,
+/// and a pathname built from the same words is not.
+#[test]
+fn only_a_rendered_probe_difference_is_recognised_as_one() {
+    let document = |width: u32, title: &str, language: &str| {
+        serde_json::json!({
+            "streams": [{
+                "index": 0,
+                "width": width,
+                "surprise": title,
+                "tags": { "title": title, "language": language },
+            }],
+        })
+        .to_string()
+    };
+    let comparison =
+        super::compare_probe_documents(&document(1920, "a", "eng"), &document(1280, "b", "fra"))
+            .expect("comparison");
+    assert!(!comparison.differences.is_empty());
+    let rendered = comparison.rendered_differences();
+    for (difference, shown) in comparison.differences.iter().zip(rendered.split(", ")) {
+        assert_eq!(
+            super::leading_rendered_probe_path(shown),
+            Some(difference.path.len()),
+            "{shown}"
+        );
+    }
+    for other in [
+        "/srv/media/Film.mkv value",
+        "/streams/0/Film.mkv value",
+        "/original/300 Rise.mkv: denied",
+        "/programs/24 Season 1/e1.mkv: denied",
+        "/streams//width value",
+        "/streams/0/width",
+        "width value",
+    ] {
+        assert_eq!(super::leading_rendered_probe_path(other), None, "{other}");
+    }
+}

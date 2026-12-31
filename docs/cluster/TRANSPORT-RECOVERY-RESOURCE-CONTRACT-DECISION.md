@@ -88,23 +88,43 @@ recomputing the halves knows which number the closing ceiling is.
 | owned async tasks | **0** | same shape, same reasoning, same boundary |
 | threads | **2** | §2.3 and §5.3: threads jitter with no recovery in flight, and the floor is not seen on every cycle; two is the widest measured swing. A thread leaked every recovery is +10 at the floor; one every third recovery lifts the closing floor by three and is caught; **one every fourth recovery or slower hides** inside the allowance at both edges. The per-cycle check could not see a leak that slow either, because it never finished a campaign |
 
-**A filled pool is not a leak (runs 19856 and 19982).** Node 1 went 19 -> 22
-threads by cycle 7 and 17 -> 20 by cycle 9, then did not move again. Smaller
-plateaus of the same shape are in passing runs. The trend test calls any such
-series growth, although a leak has no last cycle. A thread rise is therefore
-printed rather than failed when the closing half does not move at all, sits at
-a count the opening half had reached, and is at most four
-(`THREAD_POOL_FILL_LIMIT`) above the opening floor. A thread leaked every third
-recovery or faster still moves the closing half and fails, as do a later step
-and a larger jump.
+**Idle threads are not counted (runs 19856, 19982, 22800 and 23039).** Several
+campaigns gained three or four threads and then stopped. The threads that can
+grow in a node are Tokio's blocking pool. Tokio keeps an idle blocking thread
+for 10 s, and every small task wakes one idle thread and restarts its wait.
+Steady work can therefore hold the count at an earlier peak, and a stall on a
+busy host raises that peak. That was first read from Tokio's source; the
+campaigns before and after the change support it. The stall was not measured.
 
-- **Blind spot:** a leak totalling three or four threads that stops by cycle
-  10, in one step or several, now passes.
-- **Still fails:** a pool that gains three threads after cycle 10. Run 19973
-  gained one at cycle 17, so a late fill is possible.
-- **Not measured:** which pool holds the threads. The likely one is Tokio's
-  blocking pool, but the campaign records counts, not thread names. Recording
-  names would settle it and could replace this rule.
+| campaign | idle threads kept | leader (node 1) | node 2 | node 3 | node 4 (restarted) |
+|---|---|---|---|---|---|
+| 23039 learner, failed on node 2 | 10 s | 16–18 | 10–14 | 10–13 | 11–12 |
+| 23064 voter, passed | 10 s | 17–18 | 10–13 | 10–13 | 11–13 |
+| 23064 learner, passed | 10 s | 16–19 | 11–12 | 12 | 11–14 |
+| 23100 voter, passed | 250 ms | 13 | 10 | 10 | 10–11 |
+| 23100 learner, passed | 250 ms | 13–16 | 10 | 10–11 | 10–11 |
+
+**How to read it:** thread counts over the baseline and all twenty cycles. The
+keep-alive ends only blocking threads that are idle in Tokio's pool. A thread
+that is blocked or still working outlives it. With it short, node 2 stays at 10
+in every sample, the lowest count run 23039 recorded for it, so the three or
+four threads above 10 were most likely idle, not leaked. Passing campaigns
+carried them too. The runs are of different commits on a shared fleet, not a
+controlled pair, and run 23039 did not record what its threads were doing, so
+a thread blocked in that run alone is not ruled out.
+
+- **The change:** the harness's processes keep an idle blocking thread for
+  250 ms (`BLOCKING_THREAD_KEEP_ALIVE`), far less than the 3 s between the two
+  resource samples that must agree. The count is then the threads in use and
+  the few that just finished. The value is in the evidence (schema version 4,
+  role report 3) and is pinned like the allowances.
+- **Withdrawn:** the rule that passed a rise of up to four threads that stopped
+  by cycle 10. A leak of three or four threads that stops now fails again.
+- **Differs from production:** plurxd keeps Tokio's 10 s. Only how often idle
+  threads are replaced differs, and the campaign does not measure that.
+- **Still hidden:** a leak of one thread every fourth recovery or slower, inside
+  the allowance. Thread names are still not recorded; Tokio gives its workers
+  and blocking threads the same one, so names would not tell them apart.
 
 These replace `THREAD_MARGIN` / `SOCKET_MARGIN` / `OWNED_ASYNC_TASK_MARGIN`
 as `THREAD_ENVELOPE_ALLOWANCE` / `SOCKET_ENVELOPE_ALLOWANCE` /

@@ -33,6 +33,9 @@ server AI subtitles remain available as before.
 2. It transcribes each window on the device and places the words on the film
    clock: the window's first sample is its `from_ms`. The delivery's audio
    offset moves the captions with the sound.
+   Some files stamp their sound a few milliseconds early in coarse clock steps
+   (DTS in Matroska); such stamps do not cut the sound. A real gap is kept as
+   silence, so later words stay in place.
 3. It stays up to 90 seconds ahead of the playhead (45 when the device is hot
    or in Low Power Mode, none when the thermal state is critical), with two
    seconds of overlap between windows. A seek outside the transcribed range

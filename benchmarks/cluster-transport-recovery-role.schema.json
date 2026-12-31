@@ -17,6 +17,7 @@
     "resource_envelope_asserted",
     "snapshot_policy",
     "transport",
+    "resource_blocking_thread_keep_alive_millis",
     "resource_thread_envelope_allowance",
     "resource_socket_envelope_allowance",
     "resource_owned_async_task_envelope_allowance",
@@ -25,7 +26,7 @@
     "campaign"
   ],
   "properties": {
-    "schema_version": { "const": 2 },
+    "schema_version": { "const": 3 },
     "kind": { "const": "transport_recovery_role" },
     "execution_id": {
       "type": "string",
@@ -52,6 +53,7 @@
     "resource_envelope_asserted": { "type": "boolean" },
     "snapshot_policy": { "$ref": "#/$defs/snapshotPolicy" },
     "transport": { "$ref": "#/$defs/transport" },
+    "resource_blocking_thread_keep_alive_millis": { "const": 250 },
     "resource_thread_envelope_allowance": { "const": 2 },
     "resource_socket_envelope_allowance": { "const": 0 },
     "resource_owned_async_task_envelope_allowance": { "const": 0 },
