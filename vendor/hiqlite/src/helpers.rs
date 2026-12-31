@@ -159,6 +159,43 @@ pub async fn change_membership(
     }
 }
 
+/// Plurx patch 47: propose the uniform half of a promotion whose joint half is
+/// already applied. Call it under `raft_lock`, with `node_id` in the last voter
+/// set of that joint configuration.
+///
+/// It redeems no admission. The joint entry spent the one this vote needed, and
+/// leaving the joint configuration gives no node a vote it does not have.
+pub(crate) async fn finish_promotion(
+    state: &Arc<AppState>,
+    raft_type: &RaftType,
+    node_id: u64,
+) -> Result<(), Error> {
+    info!("Finishing the interrupted {raft_type:?} promotion of Node {node_id}");
+    // A delta, so OpenRaft works out the target from its own last voter set.
+    let promoted = ChangeMembers::AddVoterIds(BTreeSet::from([node_id]));
+    match raft_type {
+        #[cfg(feature = "sqlite")]
+        RaftType::Sqlite => {
+            let membership = state.raft_db.proposals.try_membership_permit()?;
+            state
+                .raft_db
+                .change_membership(promoted, true, membership)
+                .await?;
+            Ok(())
+        }
+        #[cfg(feature = "cache")]
+        RaftType::Cache => {
+            state
+                .raft_cache
+                .raft
+                .change_membership(promoted, true)
+                .await?;
+            Ok(())
+        }
+        RaftType::Unknown => panic!("neither `sqlite` nor `cache` feature enabled"),
+    }
+}
+
 pub(crate) fn membership_is_applied(metrics: &RaftMetrics<u64, Node>) -> bool {
     metrics.running_state.is_ok()
         && metrics
