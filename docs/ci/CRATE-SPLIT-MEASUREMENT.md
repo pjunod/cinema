@@ -34,8 +34,8 @@ start.
 | `plurxd-http` tests | 321 s | | 1.1 | 10.5 GiB |
 
 Each compiler uses about one core, so two jobs use about two. The build stayed
-at 2.0 cores for its first 900 s and dropped only while the last test binaries
-were linked.
+at 2.0 cores for its first 900 s and fell to between 1.2 and 1.5 for the rest,
+when only small test binaries were left.
 
 ## The stop rule and its result
 
