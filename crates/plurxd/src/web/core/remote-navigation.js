@@ -69,6 +69,24 @@ const CinemaRemote=(()=>{
       focused_id:blocked||!offered?null:focused,focused_label:blocked||!offered?null:boundedLabel(entry?.label),
       text_nonce:blocked?null:scope?.text?.nonce||null};
   }
+  // The sticky or fixed part of the page that holds el but not other.
+  function pinned(el,other=null){
+    for(let at=el;at&&!at.contains(other);at=at.parentElement)
+      if(/^(sticky|fixed)$/.test(window.getComputedStyle(at).position)) return at;
+    return null;
+  }
+  // scrollIntoView does not know about bars: it leaves an element that is
+  // under one where it is. Scroll it clear.
+  function uncover(el){
+    const box=el.getBoundingClientRect();
+    for(const y of [box.top+1,box.bottom-1]){
+      const hit=document.elementFromPoint(box.left+box.width/2,y),bar=hit&&pinned(hit,el)?.getBoundingClientRect();
+      if(!bar||bar.height>window.innerHeight/2) continue;
+      const below=bar.top<window.innerHeight/2;
+      window.scrollBy({top:below?box.top-bar.bottom-8:box.bottom-bar.top+8,behavior:"instant"});
+      return;
+    }
+  }
   function focus(entry){
     if(!visible(entry?.element)) return "unavailable";
     focusChanged(entry.id);
@@ -76,6 +94,7 @@ const CinemaRemote=(()=>{
     if(!entry.element.hasAttribute("tabindex")&&!/^(A|BUTTON|INPUT|SELECT)$/.test(entry.element.tagName)) entry.element.tabIndex=0;
     entry.element.focus({preventScroll:true});
     entry.element.scrollIntoView({block:"nearest",inline:"nearest"});
+    uncover(entry.element);
     return "applied";
   }
   function navigate(direction){
@@ -90,7 +109,13 @@ const CinemaRemote=(()=>{
       const across=direction==="left"||direction==="right"?Math.abs(dy):Math.abs(dx);
       return {entry,along,score:along+across*3};
     }).filter(item=>item.along>1).sort((a,b)=>a.score-b.score||a.entry.id.localeCompare(b.entry.id));
-    if(ranked.length) return focus(ranked[0].entry);
+    if(ranked.length){
+      // Rows scroll away under a pinned bar, so a bar can be nearer than the
+      // next row. Up and Down leave the rows only when none is left that way.
+      const inRows=(direction==="up"||direction==="down")&&!pinned(current.element);
+      const rows=inRows?ranked.find(item=>!pinned(item.entry.element)):null;
+      return focus((rows||ranked[0]).entry);
+    }
     if(scope.nextPage&&(direction==="down"||direction==="right")) return scope.nextPage();
     return "applied";
   }
