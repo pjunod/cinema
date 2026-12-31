@@ -3220,7 +3220,12 @@ for the title's quality measurement), `preparing` (the processed trial) or
 `declined`; staged is the `prepare` action and active is
 `effective_processing`, so neither repeats here. A staged successor the server
 takes back before the switch (its capacity was needed, or it expired) is
-reported as `declined` with its reason. The reason code `dv_no_full_layer`
+reported as `declined` with its reason. The reason code `capacity_busy`, sent
+only with `preparing`, means the upgrade is waiting: neither this server nor a
+peer has room for it now. It is retried while the session plays, `reason` says
+what is busy, and there is no `processing_skip` meanwhile, because nothing has
+been refused for this play. A client that keeps the last stage when a response
+omits it must drop this one. The reason code `dv_no_full_layer`
 means a complete scan ruled out full-layer reconstruction. The web player
 shows the explanation in Playback info without a decline badge. The layer
 may be minimal or inconsistent. Only `el_kind: "mel"` confirms MEL.
@@ -3228,7 +3233,7 @@ may be minimal or inconsistent. Only `el_kind: "mel"` confirms MEL.
 `{type: "job", kind, file_id, job_id?}` (the title scan, named for View job),
 `{type: "slot_trial"}` or `{type: "awaiting_first_frame"}`. It rides its own
 private header, so an older ingress drops it and the response is what it was.
-`processing_skip` is unchanged and still carries the reason text.
+`processing_skip` is otherwise unchanged and still carries the reason text.
 
 The request reports what the client is doing — `demand` (`active` · `hold` ·
 `end`), `position_ms`, `buffered_from_ms` (absent means *no contiguity

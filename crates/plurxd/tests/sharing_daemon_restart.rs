@@ -34,10 +34,16 @@ struct Daemon {
 impl Daemon {
     fn spawn(program: PathBuf, config: PathBuf, log: PathBuf, port: u16) -> Self {
         let output = File::create(&log).expect("daemon log");
+        let tools = config.with_file_name("tools");
         let child = Command::new(&program)
             .args(["--config", config.to_str().expect("config path"), "run"])
             .env("NO_COLOR", "1")
             .env("PLURX_NODE_HOSTNAME", format!("sharing-restart-{port}"))
+            .env("PLURX_FFMPEG", tools.join("ffmpeg"))
+            .env("PLURX_FFPROBE", tools.join("ffprobe"))
+            // The data directory, as an installed service: a debug daemon
+            // refuses to start a named media tool outside its own folders.
+            .current_dir(config.with_extension(""))
             .stdin(Stdio::null())
             .stderr(output.try_clone().expect("stderr log"))
             .stdout(output)
@@ -114,19 +120,29 @@ fn built_plurxd() -> PathBuf {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_plurxd").into())
         .into()
 }
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).expect("stand-in program");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .expect("executable stand-in");
+}
+/// Media tools for both daemons that refuse every request, as on a server whose
+/// FFmpeg is broken. Sharing uses neither. With the real ones each start first
+/// measures the machine's encoders, decoders and a 4K tone map before it is
+/// ready.
+fn media_tools(directory: &Path) {
+    std::fs::create_dir(directory).expect("media tool directory");
+    for tool in ["ffmpeg", "ffprobe"] {
+        script(&directory.join(tool), "#!/bin/sh\nexit 1\n");
+    }
+}
 /// An installed Cinema: `plurxd` with Tailscale programs beside it. `tailscale`
 /// reports a joined node with its Serve rule in place. `tailscaled` becomes this
 /// test binary running [`own_node_stand_in_process`]. Its copy has the name that
 /// `plurxd` looks for when it stops a node left by a killed daemon, which can
 /// happen on macOS; on Linux the node dies with its daemon.
 fn install(directory: &Path, source_tls: u16) -> PathBuf {
-    let script = |name: &str, body: String| {
-        use std::os::unix::fs::PermissionsExt;
-        let path = directory.join(name);
-        std::fs::write(&path, body).expect("stand-in program");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-            .expect("executable stand-in");
-    };
+    let script = |name: &str, body: String| script(&directory.join(name), &body);
     std::fs::create_dir_all(directory.join("node")).expect("program directory");
     let program = directory.join("plurxd");
     let built = built_plurxd();
@@ -237,7 +253,7 @@ async fn own_node_stand_in_process() {
     }
 }
 async fn ready(client: &Client, daemon: &mut Daemon) {
-    // An unoptimised daemon took 27 to 42 s to start on an ordinary runner.
+    // Creating an unoptimised daemon's Store took 24 s on a loaded runner.
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         daemon.assert_running();
@@ -605,6 +621,7 @@ async fn sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_r
     // Installed before any child starts, so none can inherit a program that is
     // still open for writing.
     let program = install(&root.path().join("program"), source_tls);
+    media_tools(&root.path().join("tools"));
     let mut source = Daemon::spawn(
         built_plurxd(),
         source_config,

@@ -31,6 +31,33 @@ macro_rules! membership_params {
     ($($value:expr),* $(,)?) => { vec![$(crate::Param::from($value)),*] };
 }
 
+/// Asks only that a membership already in place be proved and its intent
+/// released. The repeat of a lost request carries it, so that a member removed
+/// in the meantime is not proposed again. Checked under `raft_lock`.
+pub const HEADER_NAME_RECONCILE_MEMBERSHIP: &str = "X-RECONCILE-MEMBERSHIP";
+
+async fn refuse_reconciling_absent_member(
+    state: &AppStateExt,
+    raft_type: &RaftType,
+    headers: &HeaderMap,
+    node: &Node,
+    voter: bool,
+) -> Result<(), Error> {
+    if !headers.contains_key(HEADER_NAME_RECONCILE_MEMBERSHIP) {
+        return Ok(());
+    }
+    let metrics = helpers::get_raft_metrics(state, raft_type).await;
+    let members = &metrics.membership_config;
+    if members.membership().get_node(&node.id) == Some(node)
+        && (!voter || members.voter_ids().any(|id| id == node.id))
+    {
+        return Ok(());
+    }
+    Err(Error::Config(
+        "the membership to reconcile is not in place".into(),
+    ))
+}
+
 /// A committed SQL intent freezes the admission evidence until a separate
 /// committed membership entry reaches the requested outcome. Errors deliberately
 /// retain the intent; elapsed time is never evidence that an ambiguous Raft
@@ -369,6 +396,7 @@ pub(crate) async fn add_learner(
     info!("{:?} requests to be added as {:?} Learner", node, raft_type);
     let lock = state.raft_lock.lock().await;
     are_we_leader(&state, &raft_type).await?;
+    refuse_reconciling_absent_member(&state, &raft_type, &headers, &node, false).await?;
     #[cfg(feature = "sqlite")]
     let sharing_intent = sharing_membership_claim(&state, &raft_type, &node, "learner").await?;
     let nid = node.id;
@@ -437,12 +465,12 @@ pub(crate) async fn become_member(
 
     let lock = state.raft_lock.lock().await;
     are_we_leader(&state, &raft_type).await?;
-    #[cfg(feature = "sqlite")]
     let node = Node {
         id: payload.node_id,
         addr_api: payload.addr_api.clone(),
         addr_raft: payload.addr_raft.clone(),
     };
+    refuse_reconciling_absent_member(&state, &raft_type, &headers, &node, true).await?;
     info!("{:?} Node membership request: {:?}", raft_type, payload);
 
     let mut metrics = helpers::get_raft_metrics(&state, &raft_type).await;
