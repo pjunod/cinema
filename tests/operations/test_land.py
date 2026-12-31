@@ -1389,7 +1389,7 @@ class FamilyCase(LandFixture):
 
     def test_a_family_pass_never_hides_a_failed_gate_of_its_own(self):
         forge = self.family_forge(gate={"status": "failure"})
-        forge.member_statuses.append({"id": 40, "context": GATE, "status": "failure"})
+        forge.member_statuses.append({"id": 40, "context": GATE, "status": "failure", "creator": None})
         self.assertIn("is failure", self.refused(forge))
 
 
