@@ -130,20 +130,21 @@ pub(crate) fn native_adaptive_layout_guard() -> String {
 }
 
 fn layout_schema_guard(local: bool, require_catalogue_key: bool) -> String {
-    let mut guards = candidate_statements()
+    // `(type, name, sql)` of every object that must match exactly, compared
+    // with the catalog in one pass at the end.
+    let object = |statement: &str| {
+        let words = statement.split_whitespace().collect::<Vec<_>>();
+        (
+            words[1].to_ascii_lowercase(),
+            words[2].to_owned(),
+            statement.to_owned(),
+        )
+    };
+    let mut objects = candidate_statements()
         .iter()
-        .map(|statement| {
-            let words = statement.split_whitespace().collect::<Vec<_>>();
-            let kind = words[1].to_ascii_lowercase();
-            let name = words[2];
-            format!(
-                "EXISTS(SELECT 1 FROM sqlite_master WHERE type={} AND name={} AND sql={})",
-                quote(&kind),
-                quote(name),
-                quote(statement)
-            )
-        })
+        .map(|statement| object(statement))
         .collect::<Vec<_>>();
+    let mut guards = Vec::new();
     for statement in super::sharing_catalogue_source::candidate_statements()
         .into_iter()
         .chain(super::sharing_catalogue_source::candidate_item_identity_statements())
@@ -155,14 +156,7 @@ fn layout_schema_guard(local: bool, require_catalogue_key: bool) -> String {
         let Some(start) = statement.find("CREATE ") else {
             continue;
         };
-        let statement = statement[start..].trim().trim_end_matches(';');
-        let words = statement.split_whitespace().collect::<Vec<_>>();
-        guards.push(format!(
-            "EXISTS(SELECT 1 FROM sqlite_master WHERE type={} AND name={} AND sql={})",
-            quote(&words[1].to_ascii_lowercase()),
-            quote(words[2]),
-            quote(statement)
-        ));
+        objects.push(object(statement[start..].trim().trim_end_matches(';')));
     }
     for table in [
         "media_session_requests",
@@ -186,11 +180,7 @@ fn layout_schema_guard(local: bool, require_catalogue_key: bool) -> String {
             })
             .expect("frozen candidate table");
         let renamed = original.replacen(&marker, &format!("CREATE TABLE \"{table}\" ("), 1);
-        guards.push(format!(
-            "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name={} AND sql={})",
-            quote(table),
-            quote(&renamed)
-        ));
+        objects.push(("table".into(), table.into(), renamed));
     }
     let mut required = vec![
         "settings",
@@ -215,11 +205,7 @@ fn layout_schema_guard(local: bool, require_catalogue_key: bool) -> String {
                 NATIVE_DISPATCH_GUARD_SCHEMA,
             ),
         ] {
-            guards.push(format!(
-                "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name={} AND sql={})",
-                quote(name),
-                quote(ddl)
-            ));
+            objects.push(("table".into(), name.into(), ddl.into()));
         }
     } else {
         required.extend([
@@ -254,6 +240,7 @@ fn layout_schema_guard(local: bool, require_catalogue_key: bool) -> String {
     ] {
         guards.push(format!("EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='owner_key' AND type='TEXT' AND \"notnull\"=1 AND pk=1) AND EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='{second}' AND pk=2)"));
     }
+    guards.push(super::catalog_guard::typed_objects(&objects));
     guards.join(" AND ")
 }
 
