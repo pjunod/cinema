@@ -275,6 +275,11 @@ const _: () = assert!(migration_is(
     QUEUE_UPKEEP_VERSION,
     super::background_queue_upkeep::SCHEMA
 ));
+const ANALYSIS_READY_INTEREST_VERSION: i64 = 181;
+const _: () = assert!(migration_is(
+    ANALYSIS_READY_INTEREST_VERSION,
+    super::analysis_ready_interest::SCHEMA
+));
 const _: () = assert!(migration_is(
     super::reader_turns::SQLITE_INTRODUCED_SCHEMA,
     super::reader_turns::SCHEMA
@@ -1655,7 +1660,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::reader_turns::SCHEMA,
     // v180: the queue maintenance write visits only the rows a reader found.
     super::background_queue_upkeep::SCHEMA,
-    // v181: what the deletion of a film leaves of its unfinished Dolby Vision
+    // v181: a request answered by another job leaves the build it waits for.
+    super::analysis_ready_interest::SCHEMA,
+    // v182: what the deletion of a film leaves of its unfinished Dolby Vision
     // conversion, so that a film which is away from its path is put back.
     super::dv_lost_conversions::SCHEMA,
 ];

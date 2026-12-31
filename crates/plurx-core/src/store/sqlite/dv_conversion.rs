@@ -2020,7 +2020,10 @@ mod tests {
             // v180 adds the queue upkeep command. The shared history sweep v3
             // rewind drops it after the lost conversions.
             "CREATE TABLE queue_upkeep_commands",
-            // v181 adds the empty table of lost conversions and its triggers.
+            // v181 adds one trigger. The shared rewind drops it after
+            // the lost conversions.
+            "CREATE TRIGGER analysis_ready_settles_build_interest",
+            // v182 adds the empty table of lost conversions and its triggers.
             // The shared history sweep v3 rewind drops them first of all.
             "CREATE TABLE dv_lost_conversions",
         ];

@@ -74,7 +74,7 @@ END;
 "#;
 
 /// The SQLite schema version whose migration creates the table.
-pub const SQLITE_INTRODUCED_SCHEMA: i64 = 181;
+pub const SQLITE_INTRODUCED_SCHEMA: i64 = 182;
 
 pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name GLOB 'dv_lost_conversions*' AND sql IS NOT NULL ORDER BY name";
 

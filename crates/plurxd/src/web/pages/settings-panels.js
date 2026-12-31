@@ -612,6 +612,8 @@ function libRow(l,status,dv){
         <button class="ghost sm" onclick="scanLib(${l.id})">Scan</button>
         ${l.kind==="recordings"?"":`<button type="button" class="ghost sm" onclick="openAddLibraryFile(this)"
           data-library-id="${esc(l.id_text??l.id)}">Add File</button>`}
+        ${l.kind==="shows"?`<button type="button" class="ghost sm" onclick="openDuplicateShows(this)"
+          data-library-id="${esc(l.id_text??l.id)}" title="List shows that look like one series split into several entries">Find duplicates</button>`:""}
         <button class="ghost sm" onclick="refreshLib(${l.id})"${provider?"":' disabled title="This kind of library has no metadata provider"'} title="Re-fetch all metadata & artwork (incl. season posters)">Refresh art</button>
         <button class="ghost sm" aria-expanded="${open?"true":"false"}"${open?` aria-controls="libdrawer-${l.id}"`:""} onclick="openLibDrawer(${l.id})">Configure ${open?"⌃":"⌄"}</button></div></td></tr>${open?libDrawerHtml(l,dv):""}`;
 }

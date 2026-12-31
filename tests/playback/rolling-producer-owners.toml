@@ -3243,6 +3243,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # AI subtitle promotion hash gives way (E-26E588CD7F): test only, in subtitle_translation/runtime_tests.rs: +1 spawned hash that its test awaits: 0 -> 1.
 # Series names of shared episodes: http/shared_library/tests.rs +1, test-only: the Source fixture's
 # task in the two-server series-name test.
+# Duplicate-show finder (#3291): one awaited spawn_blocking groups catalogue rows
+# already read into memory. It holds no process, source or file, and ends by itself.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 9
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3383,6 +3385,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # The fixture runs the superseded direct-source reconciler.
 "crates/plurxd-http/src/http/remote/tests.rs" = 3
 "crates/plurxd-http/src/http/scan.rs" = 3
+"crates/plurxd-http/src/http/scan_identity.rs" = 1
 "crates/plurxd-http/src/http/scrub_previews.rs" = 1
 "crates/plurxd-http/src/http/shared_artwork.rs" = 4
 # Fixture-only server for authorized finite and growing split child
