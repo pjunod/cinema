@@ -1,9 +1,11 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
-from subprocess import CalledProcessError
+from subprocess import PIPE, CalledProcessError, run
 from unittest.mock import Mock, patch
 
 from validation import workspace_rust_partitions as release
@@ -157,33 +159,39 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
     def test_daemon_shard_requires_real_exact_libtest_outcomes(self):
         name = release.DAEMON_PARTITIONS[0]
         cases = self.daemon_cases(name)
-        expected_panic = next(case for case, outcome in cases["outcomes"].items() if outcome == "ok")
-        rows = [
-            f"test {case}{' - should panic' if case == expected_panic else ''} ... {outcome}\n"
-            for case, outcome in reversed(list(cases["outcomes"].items()))
-        ]
-        executable = "/test-daemon"
+        rows = [f"{outcome}{': no, not here' if outcome == 'ignored' else ''} {case}\n"
+                for case, outcome in reversed(list(cases["outcomes"].items()))]
+        passed = next(row for row in rows if row.startswith("ok "))
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
-            with patch.object(release, "OUTPUT", output), \
-                    patch.object(release.workspace, "list_body") as list_body, \
-                    patch.object(release.subprocess, "Popen") as spawn, \
-                    patch("builtins.print"):
-                process = spawn.return_value.__enter__.return_value
-                process.wait.return_value = 0
-                inventories = [set(cases["inventory"]), set(cases["ignored"]), set(cases["outcomes"])]
-                for invalid in ([], rows[:-1], rows[:-1] + rows[:1]):
-                    process.stdout = invalid
-                    list_body.side_effect = inventories
-                    with self.assertRaisesRegex(RuntimeError, "libtest outcomes"):
-                        release.run_daemon_shard(executable, name, {})
-                    self.assertFalse(output.joinpath("daemon-cases.json").exists())
-                process.stdout = rows
-                list_body.side_effect = inventories
-                release.run_daemon_shard(executable, name, {})
-                self.assertEqual(json.loads(output.joinpath("daemon-cases.json").read_text()), cases)
-                self.assertEqual(spawn.call_args.args[0],
-                                 [executable, "--exact", *cases["outcomes"], "--format=pretty"])
+            executable = output / "daemon"
+            inventories = [set(cases["inventory"]), set(cases["ignored"]), set(cases["outcomes"])]
+
+            def shard(log):
+                # A test that ran itself in a child: its outcome is in the
+                # shared output twice, and in the log file once.
+                outcome = f"test {passed.split()[1]} ... ok"
+                executable.write_text("#!/bin/sh\nfor log; do :; done\n"
+                                      f"echo '{outcome}'; echo '{outcome}'\n"
+                                      + (f"cat > \"$log\" <<'EOF'\n{''.join(log)}EOF\n" if log is not None else ""))
+                executable.chmod(0o755)
+                with patch.object(release, "OUTPUT", output), \
+                        patch.object(release.workspace, "list_body", side_effect=inventories), \
+                        patch.object(release.subprocess, "run", side_effect=partial(run, stdout=PIPE)) as spawn, \
+                        patch("builtins.print"):
+                    release.run_daemon_shard(str(executable), name, {"PATH": os.defpath})
+                return spawn.call_args.args[0]
+
+            failed = [passed.replace("ok ", "failed ", 1)]
+            for invalid in (None, [], rows[:-1], rows + rows[:1], rows[:-1] + rows[:1],
+                            [row for row in rows if row != passed] + failed):
+                with self.assertRaisesRegex(RuntimeError, "libtest outcomes"):
+                    shard(invalid)
+                self.assertFalse(output.joinpath("daemon-cases.json").exists())
+            command = shard(rows)
+            self.assertEqual(json.loads(output.joinpath("daemon-cases.json").read_text()), cases)
+            self.assertEqual(command, [str(executable), "--exact", *cases["outcomes"], "--format=pretty",
+                                       "--logfile", str(output / "daemon-libtest.log")])
 
     def test_discovery_and_execution_respect_disabled_binary_harness(self):
         # Cargo --bins explicitly opts the daemon stub back in despite test=false.
@@ -281,6 +289,22 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
             if name in release.DAEMON_PARTITIONS:
                 expected_receipt["daemon_cases"] = self.daemon_cases(name)
             self.assertEqual(receipt, expected_receipt)
+
+    def test_scratch_leaves_room_for_a_daemon_socket_in_the_ci_checkout(self):
+        # crates/plurxd/tests/sharing_daemon_restart.rs refuses a longer path.
+        socket = "/xxxx/r/sharing-node/tailscaled.sock"
+        output = Path("/workspace/noirr/plurx") / release.OUTPUT.relative_to(release.workspace.ROOT)
+        with tempfile.TemporaryDirectory() as temp:
+            for name in release.PARTITIONS:
+                with self.subTest(name), \
+                        patch.object(release, "identity", return_value={}), \
+                        patch.object(release, "OUTPUT", Path(temp) / name), \
+                        patch.object(release, "require_custody_filesystem",
+                                     side_effect=InterruptedError) as filesystem:
+                    with self.assertRaises(InterruptedError):
+                        release.run_partition(name)
+                    scratch = output / Path(filesystem.call_args.args[0]).name
+                    self.assertLessEqual(len(f"{scratch}{socket}"), 103)
 
     def test_unsupported_checkout_scratch_fails_before_cargo_and_cleans_up(self):
         with tempfile.TemporaryDirectory() as temp:

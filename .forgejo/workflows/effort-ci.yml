@@ -358,7 +358,7 @@ jobs:
     name: effort Apple compile
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.apple == 'true' || needs.scope.outputs.desktop_macos == 'true')
-    runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.2]
+    runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.3]
     timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
@@ -371,8 +371,8 @@ jobs:
         run: |
           xcode_version="$(xcodebuild -version)"
           printf '%s\n' "$xcode_version"
-          grep -Fxq "Xcode 27.2" <<< "$xcode_version"
-          grep -Fxq "Build version 27B52" <<< "$xcode_version"
+          grep -Fxq "Xcode 27.3" <<< "$xcode_version"
+          grep -Fxq "Build version 27C47" <<< "$xcode_version"
           xcrun --find swift
       - name: Compile native macOS server tray
         if: needs.scope.outputs.desktop_macos == 'true'
@@ -380,7 +380,7 @@ jobs:
       - name: Verify the pinned mobile Apple toolchain
         if: needs.scope.outputs.apple == 'true'
         run: |
-          test "$(xcodegen --version)" = "Version: 2.46.0"
+          test "$(xcodegen --version)" = "Version: 2.49.0"
       - name: Compile iOS and tvOS without running simulator tests
         if: needs.scope.outputs.apple == 'true'
         run: make apple-build

@@ -403,7 +403,7 @@ async fn an_upgrade_started_before_the_first_exchange_leaves_the_runway_lead() {
 }
 
 /// The exchange that names the client also decides whether its runway may be
-/// rendered now. Staging's budget is fixed and its refusal final, so a paused
+/// rendered now. Staging's budget is fixed, so a paused
 /// viewer, a far one and a client that never waits keep the ordinary wait.
 #[tokio::test]
 async fn a_client_named_after_the_trial_starts_its_runway_only_while_playing_toward_it() {
@@ -413,7 +413,8 @@ async fn a_client_named_after_the_trial_starts_its_runway_only_while_playing_tow
     for (case, platform, (demand, render_state), floor_ms, starts) in [
         ("apple", ClientPlatform::Apple, playing, 40_000, true),
         ("android", ClientPlatform::Android, playing, 40_000, true),
-        ("web", ClientPlatform::Web, playing, 40_000, false),
+        ("web", ClientPlatform::Web, playing, 40_000, true),
+        ("linux", ClientPlatform::Linux, playing, 40_000, false),
         ("paused", ClientPlatform::Apple, paused, 40_000, false),
         ("far", ClientPlatform::Apple, playing, 90_000, false),
     ] {
@@ -724,13 +725,19 @@ async fn auto_fel_refusal_reports_when_peer_selection_never_started() {
         },
     )
     .await;
-    assert_eq!(outcome, "declined");
-    let skip = super::processed_upgrade::processing_skip(&session_id, &route.incarnation_id)
-        .expect("the current ordinary generation has the viewer-safe reason");
+    assert_eq!(outcome, "capacity_busy");
     assert_eq!(
-        skip.reason,
+        super::processed_upgrade::finish_upgrade_run(intent, run, outcome),
+        "displaced"
+    );
+    assert!(super::processed_upgrade::is_waiting(&session_id));
+    let status =
+        super::processed_upgrade::enhancement_status(&session_id, &route.incarnation_id)
+            .expect("the current ordinary generation has the viewer-safe reason");
+    assert_eq!(
+        status.reason.expect("reason"),
         format!(
-            "{local_reason}. No same-quality peer was checked under the original preparation deadline."
+            "{local_reason}. No eligible peer advertised same-quality FEL preparation."
         )
     );
     assert_eq!(
@@ -1355,6 +1362,346 @@ async fn a_trial_refused_by_its_own_incumbent_is_retried_with_that_permit() {
     assert_eq!(admissions.snapshot().reservations, 0, "the reservation was consumed");
 }
 
+/// Capacity another play holds is the node's state, so the upgrade waits; a
+/// bundle larger than the node's whole budget can never be admitted, so it
+/// is declined. Both refusals carry the same capacity code.
+#[tokio::test]
+async fn held_capacity_leaves_the_upgrade_waiting_and_a_small_budget_declines_it() {
+    use crate::admission::{Admissions, Priority, TranscodeResourceEstimate};
+    let trial = TranscodeResourceEstimate { hardware_slot: true, cpu_threads: 10, decoder_threads: Some(1) };
+    for (budget, expected, completed) in [(11, "capacity_busy", "displaced"), (8, "declined", "declined")] {
+        let dir = crate::test_tempdir().expect("state dir");
+        let playback = unique_playback_id("upgrade-held-capacity");
+        let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+        let (intent, run, _) = upgrade_after_playing_to(&fixture, &session_id, &route, 600_000).await;
+        assert!(!intent.auto_policy, "no peer is asked");
+        let admissions = Admissions::new();
+        let _other_play = admissions
+            .try_admit_bundle(2, budget, &TranscodeResourceEstimate {
+                hardware_slot: false, cpu_threads: 3, decoder_threads: None }, Priority::Live)
+            .expect("another play");
+        let outcome = super::processed_upgrade::run_upgrade_with_incumbent(
+            &fixture.state,
+            &intent,
+            &run,
+            |_request, _recovery| {
+                let admissions = admissions.clone();
+                async move {
+                    crate::vodencode::admit_processed_trial(&admissions, 2, budget, &trial,
+                        std::time::Instant::now() + std::time::Duration::from_secs(1)).await
+                        .map(|_| None)
+                        .map_err(|_| crate::transcode::vod_refusal_error(
+                            crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED,
+                            "the threads are not available"))
+                }
+            },
+            // This viewer's own stream cannot free enough.
+            |_incarnation, _needed| std::future::ready(None),
+        )
+        .await;
+        assert_eq!(outcome, expected, "budget {budget}");
+        assert_eq!(super::processed_upgrade::finish_upgrade_run(intent, run, outcome), completed);
+        assert_eq!(super::processed_upgrade::is_waiting(&session_id), budget == 11);
+        let status = super::processed_upgrade::enhancement_status(&session_id, &route.incarnation_id)
+            .expect("the viewer reads why");
+        assert_eq!(status.stage, if budget == 11 { "preparing" } else { "declined" });
+        assert_eq!(status.reason.as_deref(), Some("the threads are not available"));
+        super::processed_upgrade::cancel_for_session(&session_id);
+    }
+}
+
+/// A node whose CPU threads another play holds, and what its Automatic FEL
+/// upgrade needs: the real pool, limits and admission, with no renderer.
+struct FullNode {
+    fixture: HlsDeliveryFixture,
+    session: String,
+    route: MediaSessionRoute,
+    user_id: i64,
+    other_play: Option<crate::admission::TranscodePermit>,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    /// Where each local trial was positioned.
+    trials: std::sync::Arc<std::sync::Mutex<Vec<f64>>>,
+    /// How long this node takes to refuse a trial.
+    refusal_takes: std::time::Duration,
+}
+
+impl FullNode {
+    const TRIAL: crate::admission::TranscodeResourceEstimate =
+        crate::admission::TranscodeResourceEstimate {
+            hardware_slot: true, cpu_threads: 9, decoder_threads: Some(1) };
+
+    async fn new(dir: &std::path::Path, name: &str) -> Self {
+        use plurx_core::store::keys;
+        let playback = unique_playback_id(name);
+        let (fixture, session, route) = staging_fixture_for_playback(dir, &playback).await;
+        for (key, value) in [(keys::SW_POOL_THREADS, "11"), (keys::MAX_HW_SESSIONS, "2")] {
+            fixture.store.put_setting(key, value).await.expect("limit");
+        }
+        let other_play = fixture.state.transcode.admissions()
+            .try_admit_bundle(2, 11, &crate::admission::TranscodeResourceEstimate {
+                hardware_slot: true, cpu_threads: 6, decoder_threads: None },
+                crate::admission::Priority::Live)
+            .expect("another play");
+        let user_id = route.principal.local_user_id().expect("a local viewer");
+        Self { fixture, session, route, user_id, other_play: Some(other_play),
+            asked: Default::default(), trials: Default::default(),
+            refusal_takes: std::time::Duration::ZERO }
+    }
+
+    async fn advertise(&self, node: &str, worker: uuid::Uuid, threads_used: u32) {
+        let mut peer = crate::media_pool::local_snapshot(
+            &crate::media_pool::MediaPoolDeps::from(&self.fixture.state)).await;
+        peer.node_id = node.into();
+        peer.encoders = vec![serde_json::from_value(serde_json::json!({
+            "family": "vaapi", "max_target_height": 2160, "decoders": ["hevc"]}))
+            .expect("encoder offer")];
+        peer.adaptive_fel_stage = true;
+        peer.background_active = false;
+        (peer.hardware_slots_used, peer.hardware_slots_max) = (0, 2);
+        (peer.software_threads_used, peer.software_threads_max) = (threads_used, 12);
+        peer.adaptive_worker_quote = Some(crate::media_pool::AdaptiveWorkerQuote {
+            version: 1, owner_id: worker, serving_generation: 1 });
+        self.fixture.state.media_pool.cache_snapshot_for_test(peer).await;
+    }
+
+    /// One rendering exchange of the session, run to its end. `None` when it
+    /// took no upgrade.
+    async fn exchange(&self, answer: super::processed_upgrade::tests::PeerAnswer)
+        -> Option<&'static str> {
+        let (mut intent, run) = super::processed_upgrade::take_on_rendering(
+            self.user_id, &self.session, &self.route.incarnation_id)?;
+        intent.auto_policy = true;
+        let state = &self.fixture.state;
+        let outcome = super::processed_upgrade::run_upgrade_with_peers(state, &intent, &run,
+                |request, _recovery| {
+                    self.trials.lock().expect("trials").push(request.start_seconds);
+                    async move {
+                        tokio::time::sleep(self.refusal_takes).await;
+                        // The admission `prepare_processed_upgrade` calls.
+                        state.transcode.admit_processed_bundle(&Self::TRIAL, 4, true,
+                            std::time::Instant::now() + std::time::Duration::from_secs(1)).await?;
+                        Err("the test stops after admission".to_owned())
+                    }
+                }, &super::processed_upgrade::tests::AnsweringPeers { answer, asked: &self.asked }).await;
+        if outcome == "staged" {
+            // The successor the peer step's answer stands for.
+            let (successor, _, _) =
+                registered_preparation(&self.fixture, &self.session, &self.route).await;
+            super::preparation::mark_test_preparation_processed_upgrade(&successor.incarnation_id);
+        }
+        let _ = super::processed_upgrade::finish_upgrade_run(intent, run, outcome);
+        Some(outcome)
+    }
+
+    async fn play_to(&self, position_ms: i64) -> crate::playback_control::ControlRequestV1 {
+        // Registers the waiting upgrade; the run it takes is put back.
+        let (intent, run, control) =
+            upgrade_after_playing_to(&self.fixture, &self.session, &self.route, position_ms).await;
+        assert_eq!(super::processed_upgrade::finish_upgrade_run(intent, run, "cancelled"),
+            "displaced");
+        control
+    }
+
+    fn reason_code(&self) -> Option<String> {
+        super::processed_upgrade::enhancement_status(&self.session, &self.route.incarnation_id)
+            .and_then(|status| status.reason_code)
+    }
+
+    fn look_again(&self) {
+        super::processed_upgrade::tests::make_look_due(&self.session);
+    }
+
+    fn asked(&self) -> Vec<Vec<String>> {
+        self.asked.lock().expect("asked").clone()
+    }
+
+    fn local_trials(&self) -> usize {
+        self.trials.lock().expect("trials").len()
+    }
+}
+
+/// The node is out of threads. The upgrade waits while every peer is busy,
+/// spends no second trial on that, and goes to the peer that becomes free;
+/// the viewer's status follows.
+#[tokio::test]
+async fn a_free_peer_takes_the_upgrade_a_full_node_was_waiting_with() {
+    use super::processed_upgrade::tests::PeerAnswer;
+    let dir = crate::test_tempdir().expect("state dir");
+    let node = FullNode::new(dir.path(), "full-node-takeover").await;
+    let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    node.advertise("a-peer", first, 8).await;
+    node.play_to(30_000).await;
+    assert_eq!(node.exchange(PeerAnswer::Staged).await, Some("capacity_busy"));
+    assert_eq!((node.local_trials(), node.asked().len()), (1, 0), "a busy peer is not asked");
+    assert_eq!(node.reason_code().as_deref(), Some("capacity_busy"));
+    assert_eq!(node.exchange(PeerAnswer::Staged).await, None, "not due yet");
+
+    node.look_again();
+    assert_eq!(node.exchange(PeerAnswer::Staged).await, Some("capacity_busy"));
+    assert_eq!((node.local_trials(), node.asked().len()), (1, 0), "a look costs no trial");
+
+    // The free peer is asked, though the busy one sorts before it by name.
+    node.advertise("b-peer", second, 0).await;
+    node.look_again();
+    assert_eq!(node.exchange(PeerAnswer::Staged).await, Some("staged"));
+    assert_eq!(node.asked(), [["b-peer"]]);
+    assert_eq!(node.local_trials(), 1, "the full node does not try itself again");
+    assert!(super::processed_upgrade::enhancement_status(
+        &node.session, &node.route.incarnation_id).is_none(), "the wait's reason is gone");
+    super::processed_upgrade::cancel_for_session(&node.session);
+}
+
+/// Busy, then free: the node itself takes the upgrade once the other play
+/// ends, at the position the viewer has moved to meanwhile.
+#[tokio::test]
+async fn a_node_that_frees_up_tries_the_upgrade_where_the_viewer_now_is() {
+    use super::processed_upgrade::tests::PeerAnswer;
+    let dir = crate::test_tempdir().expect("state dir");
+    let mut node = FullNode::new(dir.path(), "full-node-frees").await;
+    let mut seek = node.play_to(30_000).await;
+    assert_eq!(node.exchange(PeerAnswer::Staged).await, Some("capacity_busy"));
+
+    // The viewer seeks during the wait.
+    seek.sequence += 1;
+    seek.position_ms = 1_200_000;
+    seek.buffered_from_ms = Some(1_198_000);
+    seek.buffered_through_ms = 1_220_000;
+    pace_control_exchanges().await;
+    let (status, body) = control_body(control_local_inner(&node.fixture.state, &node.route, seek,
+        unix_ms().saturating_add(4_000)).await).await;
+    assert_eq!(status, StatusCode::OK, "the seek's exchange: {body}");
+    assert_eq!(node.reason_code().as_deref(), Some("capacity_busy"), "the seek keeps the wait");
+
+    drop(node.other_play.take());
+    node.look_again();
+    assert_eq!(node.exchange(PeerAnswer::Staged).await, Some("declined"),
+        "admitted, then the test's own stop");
+    let trials = node.trials.lock().expect("trials").clone();
+    assert_eq!(trials.len(), 2);
+    assert!(trials[0] < 100.0 && trials[1] >= 1_200.0, "{trials:?}");
+    assert!(node.asked().is_empty());
+}
+
+/// A peer that did not produce the recipe is asked once more, after the
+/// longest spacing, and then not again by this session. The wait goes on for
+/// this node and the other peers.
+#[tokio::test]
+async fn a_peer_that_could_not_verify_the_recipe_gets_one_more_try() {
+    use super::processed_upgrade::tests::{time_passes, PeerAnswer};
+    let dir = crate::test_tempdir().expect("state dir");
+    let node = FullNode::new(dir.path(), "full-node-unverified").await;
+    let long = std::time::Duration::from_secs(300);
+    node.advertise("a-peer", uuid::Uuid::new_v4(), 0).await;
+    node.play_to(30_000).await;
+    let refuse = || node.exchange(PeerAnswer::RecipeUnverified);
+    assert_eq!(refuse().await, Some("capacity_busy"));
+    node.look_again();
+    assert_eq!(refuse().await, Some("capacity_busy"));
+    assert_eq!(node.asked(), [["a-peer"]], "not on the next look");
+    time_passes(&node.session, long);
+    assert_eq!(refuse().await, Some("capacity_busy"));
+    assert_eq!(node.asked(), [["a-peer"], ["a-peer"]], "a slow cold trial is not final");
+    time_passes(&node.session, long);
+    assert_eq!(refuse().await, Some("capacity_busy"));
+    assert_eq!(node.asked().len(), 2, "a second one is");
+    // Another peer, and the same one restarted as another worker.
+    node.advertise("b-peer", uuid::Uuid::new_v4(), 0).await;
+    node.look_again();
+    assert_eq!(refuse().await, Some("capacity_busy"));
+    node.advertise("a-peer", uuid::Uuid::new_v4(), 0).await;
+    node.look_again();
+    assert_eq!(refuse().await, Some("capacity_busy"));
+    assert_eq!(node.asked()[2..], [["b-peer"], ["a-peer"]]);
+    super::processed_upgrade::cancel_for_session(&node.session);
+}
+
+/// A peer that refuses what it advertises is asked at a growing spacing, also
+/// when it was busy in between.
+#[tokio::test]
+async fn a_peer_that_refuses_its_advertised_room_is_not_asked_on_every_look() {
+    use super::processed_upgrade::tests::PeerAnswer;
+    let dir = crate::test_tempdir().expect("state dir");
+    let node = FullNode::new(dir.path(), "full-node-flapping").await;
+    let worker = uuid::Uuid::new_v4();
+    node.play_to(30_000).await;
+    let mut asked = Vec::new();
+    for look in 0..9 {
+        node.advertise("a-peer", worker, if look % 2 == 0 { 0 } else { 8 }).await;
+        assert_eq!(node.exchange(PeerAnswer::Refused).await, Some("capacity_busy"));
+        asked.push(node.asked().len());
+        node.look_again();
+    }
+    // Free at 0, 30, 60, 90 and 120 s; asked at 0, 30, 60 and 120 s.
+    assert_eq!(asked, [1, 1, 2, 2, 3, 3, 3, 3, 4]);
+    super::processed_upgrade::cancel_for_session(&node.session);
+}
+
+/// A slow refusal here must not cost the peer its trial: the peer is asked on
+/// the next look, with a budget of its own.
+#[tokio::test]
+async fn a_slow_local_refusal_leaves_the_peer_to_the_next_look() {
+    use super::processed_upgrade::tests::PeerAnswer;
+    let dir = crate::test_tempdir().expect("state dir");
+    let mut node = FullNode::new(dir.path(), "full-node-slow").await;
+    node.refusal_takes = std::time::Duration::from_millis(2_100);
+    node.advertise("a-peer", uuid::Uuid::new_v4(), 0).await;
+    node.play_to(30_000).await;
+    assert_eq!(node.exchange(PeerAnswer::Staged).await, Some("capacity_busy"));
+    assert_eq!((node.local_trials(), node.asked().len()), (1, 0));
+    node.look_again();
+    assert_eq!(node.exchange(PeerAnswer::Staged).await, Some("staged"));
+    assert_eq!((node.local_trials(), node.asked().len()), (1, 1));
+    super::processed_upgrade::cancel_for_session(&node.session);
+}
+
+/// An attempt that was not confirmed closed may still hold a peer's capacity,
+/// so no peer is asked until its request expires. This node still is.
+#[tokio::test]
+async fn an_unconfirmed_peer_attempt_blocks_the_next_one_until_it_expires() {
+    use super::processed_upgrade::tests::{time_passes, PeerAnswer};
+    let dir = crate::test_tempdir().expect("state dir");
+    let node = FullNode::new(dir.path(), "full-node-held").await;
+    node.advertise("a-peer", uuid::Uuid::new_v4(), 0).await;
+    node.play_to(30_000).await;
+    let open = PeerAnswer::LeftOpen(node.route.principal.clone());
+    assert_eq!(node.exchange(open.clone()).await, Some("capacity_busy"));
+    node.look_again();
+    assert_eq!(node.exchange(open.clone()).await, Some("capacity_busy"));
+    assert_eq!(node.asked().len(), 1, "the earlier attempt may still be running");
+    // The attempt's own deadline is not yet the end of its cleanup.
+    time_passes(&node.session, std::time::Duration::from_secs(60));
+    assert_eq!(node.exchange(open.clone()).await, Some("capacity_busy"));
+    assert_eq!(node.asked().len(), 1, "the worker may still be cleaning up");
+    time_passes(&node.session, std::time::Duration::from_secs(30));
+    assert_eq!(node.exchange(open).await, Some("capacity_busy"));
+    assert_eq!(node.asked().len(), 2);
+    super::processed_upgrade::cancel_for_session(&node.session);
+}
+
+/// The two refusals no released permit answers, through the node's own
+/// limits and the admission the create path calls: the trial's scope reaches
+/// it, and the upgrade is declined instead of waiting for good.
+#[tokio::test]
+async fn limits_that_can_never_admit_the_trial_decline_the_upgrade() {
+    use plurx_core::store::keys;
+    use super::processed_upgrade::tests::PeerAnswer;
+    for (key, value, said) in [
+        (keys::MAX_HW_SESSIONS, "0", "hardware transcode limit is 0"),
+        (keys::SW_POOL_THREADS, "8", "software encoder budget is 8"),
+    ] {
+        let dir = crate::test_tempdir().expect("state dir");
+        let node = FullNode::new(dir.path(), "never-fits").await;
+        node.fixture.store.put_setting(key, value).await.expect("limit");
+        node.play_to(30_000).await;
+        assert_eq!(node.exchange(PeerAnswer::Staged).await, Some("declined"), "{key}");
+        assert!(!super::processed_upgrade::is_waiting(&node.session));
+        let status = super::processed_upgrade::enhancement_status(
+            &node.session, &node.route.incarnation_id).expect("declined");
+        assert_eq!(status.stage, "declined");
+        assert!(status.reason.is_some_and(|reason| reason.contains(said)), "{key}");
+    }
+}
+
 /// A claim that closes during the retried trial (a seek past the incumbent's
 /// runway) drops the trial at once, so its capacity goes back now rather than
 /// at the trial's own deadline.
@@ -1617,6 +1964,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
             dolby_vision_profile: profile81.then_some(8),
             fel: Some(true),
             may_wait_for_private_runway: false,
+            viewer: None,
         }),
         None,
     )
@@ -1996,6 +2344,7 @@ async fn staging_a_processing_delivery_registers_an_upgrade_successor() {
             dolby_vision_profile: None,
             fel: None,
             may_wait_for_private_runway: false,
+            viewer: None,
         }),
         None,
     );

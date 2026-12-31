@@ -2427,7 +2427,7 @@ pub(crate) fn settle_retired_engine_request_sql() -> String {
 
 /// Terminal codes that say newer demand replaced the request, so running it
 /// again can only end the same way.
-const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
+pub(crate) const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
     "'pipeline_superseded', 'publication_superseded', 'source_superseded', 'source_changed', \
      'source_deleted'";
 

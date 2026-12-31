@@ -633,6 +633,15 @@ async fn trial_policy_retry_holds_cleanup_debt_and_requires_exact_original_close
         .expect("row");
     assert_eq!(status.attempts[0].phase, AttemptPhase::Cleanup);
     assert!(!policy_refusal_cleanup_confirmed(&status, &first));
+    assert!(
+        !crate::http::hls::processed_upgrade::peer_request_closed(
+            state,
+            &first.binding.key,
+            &first.binding.principal
+        )
+        .await,
+        "a waiting upgrade asks no other peer while this one is in Cleanup"
+    );
     assert_eq!(status.binding, original_binding);
 }
 
@@ -741,6 +750,15 @@ async fn trial_policy_retry_waits_for_original_join_and_close_within_same_cutoff
             AdaptiveOriginFailure::Hold(_)
         ));
     }
+    assert!(
+        crate::http::hls::processed_upgrade::peer_request_closed(
+            state,
+            &first.binding.key,
+            &first.binding.principal
+        )
+        .await,
+        "a waiting upgrade may ask again once every attempt is Closed"
+    );
     assert_eq!(status.binding, original_binding);
     assert!(next_claim_slot(Some(&status), "next-worker")
         .expect("next slot")

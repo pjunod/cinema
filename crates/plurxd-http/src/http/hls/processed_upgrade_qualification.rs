@@ -17,11 +17,35 @@ pub(super) struct AwaitingQualification {
     pub(super) recorded: std::time::Instant,
     pub(super) cancelled: tokio_util::sync::CancellationToken,
     presented_at: std::time::Instant,
+    memory: SharedCapacityMemory,
     selection: Option<ClientSelection>,
     checking: Option<u64>,
     /// When this viewer's live demand on its title's scan was last renewed.
     #[cfg(target_os = "linux")]
     demand_renewed: Option<std::time::Instant>,
+}
+
+/// What the viewer reads once a wait has lasted [`RETENTION`].
+pub(super) const EXPIRED: &str =
+    "the qualification wait expired; this session keeps its ordinary picture";
+
+impl AwaitingQualification {
+    pub(super) fn expired(&self) -> bool {
+        self.recorded.elapsed() >= RETENTION
+    }
+
+    /// The entry that ends this wait and tells its viewer `reason`.
+    pub(super) fn end(&self, reason: &str) -> Entry {
+        self.cancelled.cancel();
+        Entry::Skipped {
+            playback_id: self.intent.playback_id.clone(),
+            report: ProcessingSkip {
+                generation: self.intent.incarnation_id.clone(),
+                reason: reason.into(),
+            },
+            recorded: std::time::Instant::now(),
+        }
+    }
 }
 
 /// How long a waiting viewer's live demand on its title's scan lasts, and how
@@ -145,6 +169,7 @@ pub(super) fn retain(
             recorded: std::time::Instant::now(),
             cancelled: run.cancelled.clone(),
             presented_at: run.presented_at,
+            memory: Arc::clone(&run.memory),
             selection: None,
             checking: None,
             #[cfg(target_os = "linux")]
@@ -171,6 +196,7 @@ struct Check {
     wait: PendingFelQualification,
     cancelled: tokio_util::sync::CancellationToken,
     presented_at: std::time::Instant,
+    memory: SharedCapacityMemory,
 }
 
 fn same_accepted_selection(before: &ClientSelection, after: &ClientSelection, target: u32) -> bool {
@@ -202,8 +228,8 @@ impl Check {
         if wait.intent.incarnation_id != generation {
             return None;
         }
-        let reason = if wait.recorded.elapsed() >= RETENTION {
-            Some("the qualification wait expired; this session keeps its ordinary picture")
+        let reason = if wait.expired() {
+            Some(EXPIRED)
         } else if wait.selection.as_ref().is_some_and(|held| {
             !same_accepted_selection(
                 held,
@@ -219,20 +245,8 @@ impl Check {
             None
         };
         if let Some(reason) = reason {
-            wait.cancelled.cancel();
-            let playback_id = wait.intent.playback_id.clone();
-            let generation = wait.intent.incarnation_id.clone();
-            entries.insert(
-                session.to_owned(),
-                Entry::Skipped {
-                    playback_id,
-                    report: ProcessingSkip {
-                        generation,
-                        reason: reason.into(),
-                    },
-                    recorded: std::time::Instant::now(),
-                },
-            );
+            let ended = wait.end(reason);
+            entries.insert(session.to_owned(), ended);
             return None;
         }
         if !eligible || wait.checking.is_some() || wait.cancelled.is_cancelled() {
@@ -248,6 +262,7 @@ impl Check {
             wait: wait.wait.clone(),
             cancelled: wait.cancelled.clone(),
             presented_at: wait.presented_at,
+            memory: Arc::clone(&wait.memory),
         })
     }
 
@@ -310,6 +325,7 @@ impl Check {
                 claim: self.claim,
                 cancelled: self.cancelled.clone(),
                 report: Some(report),
+                capacity: None,
             },
         );
         Some((
@@ -320,6 +336,8 @@ impl Check {
                 cancelled: self.cancelled.clone(),
                 presented_at: self.presented_at,
                 expected_owner_epoch: Some(owner_epoch),
+                memory: Arc::clone(&self.memory),
+                viewer_moves: 0,
             },
         ))
     }

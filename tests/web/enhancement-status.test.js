@@ -104,6 +104,24 @@ test("an omitted accepted stage can retire an expired wait before preparation",(
   }
 });
 
+test("a wait for capacity reads as preparing with its reason and ends without a stale chip",()=>{
+  const c=ctx();
+  const reason="other work holds this server's capacity";
+  const wait=c.enhancementStatusFromWire({generation:GEN,stage:"preparing",reason_code:"capacity_busy",reason},GEN);
+  const chip=c.playerEnhancementChip({enhancementStatus:wait});
+  assert.match(chip,/Enhancement · preparing/);
+  assert.ok(chip.includes(reason));
+  // The server sends no processing_skip with it, so nothing says "not used".
+  const enhancement={active:["DYN"],details:[{badge:"FEL",active:false,text:"FEL: not used for this play"}]};
+  assert.doesNotMatch(c.enhancementWithProcessingSkip(enhancement,null,GEN).details[0].text,/—/);
+  // A trial that starts replaces the reason; a wait that ended is retired.
+  const trial=c.enhancementStatusFromWire({generation:GEN,stage:"preparing",blocking:{type:"slot_trial"}},GEN);
+  assert.doesNotMatch(c.playerEnhancementChip({enhancementStatus:c.nextEnhancementStatus(wait,trial,null,true,true)}),/enh-reason/);
+  assert.equal(c.nextEnhancementStatus(wait,null,null,true),wait,"a failed exchange proves nothing");
+  assert.equal(c.nextEnhancementStatus(wait,null,null,true,true),null);
+  assert.equal(c.nextEnhancementStatus(trial,null,null,true,true),trial);
+});
+
 test("clearing a predecessor's report keeps the chip during an owned enhancement switch",()=>{
   const c=ctx();
   const status=c.enhancementStatusFromWire({generation:GEN,stage:"preparing"},GEN);

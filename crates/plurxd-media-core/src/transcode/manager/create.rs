@@ -73,11 +73,11 @@ async fn read_fel_identity_file(path: &std::path::Path) -> Result<String, String
 #[cfg(target_os = "linux")]
 fn may_prefer_prepared_native_fel(req: &SessionRequest) -> bool {
     req.start_seconds == 0.0
-        && req
-            .audio_delivery
-            .as_ref()
-            .and_then(crate::copyseg::selected_split_eac3_channels)
-            .is_none()
+        // The prepared head carries AAC.
+        && req.audio_delivery.as_ref().is_none_or(|delivery| {
+            crate::copyseg::selected_split_audio(delivery, true)
+                == Some(crate::copyseg::SplitAudioEncode::Aac)
+        })
         && may_start_native_fel(req)
 }
 
@@ -116,7 +116,7 @@ fn native_fel_start_preference(
 
 #[cfg(target_os = "linux")]
 fn may_start_native_fel(req: &SessionRequest) -> bool {
-    use plurx_core::playback::{audio::AudioAction, candidate::CandidateRoute};
+    use plurx_core::playback::candidate::CandidateRoute;
 
     req.native_fel_split_requested()
         && req.presentation == Presentation::Vod
@@ -140,10 +140,10 @@ fn may_start_native_fel(req: &SessionRequest) -> bool {
                 dual_layer_as_copied: false
             }
         )
-        && req.audio_delivery.as_ref().is_none_or(|delivery| {
-            matches!(&delivery.action, AudioAction::Encode { codec, .. } if codec == "aac")
-                || crate::copyseg::selected_split_eac3_channels(delivery).is_some()
-        })
+        && req
+            .audio_delivery
+            .as_ref()
+            .is_none_or(|delivery| crate::copyseg::selected_split_audio(delivery, true).is_some())
         && req.candidate_context.as_ref().is_some_and(|context| {
             context.retained_output.is_none()
                 && context.selected_candidate.identity_matches()
@@ -1300,6 +1300,24 @@ impl TranscodeManager {
                         Some(VerdictState::Current(verdict)) if !verdict.admitted
                     )
             });
+        // One player keeps its sound through the splice. A soundtrack the
+        // splice cannot carry sends the title to a player replacement instead,
+        // so say so where that choice is made.
+        #[cfg(target_os = "linux")]
+        if let Some(delivery) = req.audio_delivery.as_ref().filter(|delivery| {
+            takeover.is_none()
+                && req.native_fel_split_requested()
+                && crate::copyseg::selected_split_audio(delivery, true).is_none()
+                && planned_source
+                    .is_some_and(|source| source.file.dolby_vision.el_present == Some(true))
+        }) {
+            tracing::info!(
+                target: "plurxd::transcode",
+                file_id = req.file_id,
+                audio = delivery.codec().unwrap_or("source copy"),
+                "native FEL splice cannot carry this soundtrack; using an ordinary start"
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         let initial_native_fel = false;
         #[cfg(target_os = "linux")]
@@ -3091,10 +3109,76 @@ impl TranscodeManager {
         self.processed_reconstruction_slots.available_permits() == 0 && qualification.is_none()
     }
 
+    /// The refusal another play's hold on that slot is answered with, read
+    /// before a trial is spent on it.
+    #[cfg(target_os = "linux")]
+    pub fn reconstruction_slot_refusal(&self) -> Option<String> {
+        self.reconstruction_slot_held_by_play()
+            .then(Self::reconstruction_slot_busy)
+    }
+
     /// Whether a refusal is exactly [`Self::reconstruction_slot_busy`].
     #[cfg(target_os = "linux")]
     pub fn is_reconstruction_slot_busy(reason: &str) -> bool {
         reason == Self::reconstruction_slot_busy()
+    }
+
+    /// Admit one processed preparation's bundle under this node's current
+    /// limits. Runs on the caller's task, whose
+    /// [`crate::vodencode::PROCESSED_TRIAL_ADMISSION`] scope learns what was
+    /// asked for and whether it could ever be granted.
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
+    pub async fn admit_processed_bundle(
+        &self,
+        resources: &crate::admission::TranscodeResourceEstimate,
+        renderer_threads: usize,
+        processed_trial: bool,
+        deadline: std::time::Instant,
+    ) -> Result<crate::admission::TranscodePermit, String> {
+        let limits = self.capacity_limits().await;
+        crate::vodencode::admit_processed_trial(
+            &self.admissions,
+            limits.hardware,
+            limits.software,
+            resources,
+            deadline,
+        )
+        .await
+        .map_err(|refusal| {
+            let message = refusal.processed_message(resources, renderer_threads, limits);
+            if processed_trial {
+                vod_refusal_error("processed_worker_capacity", message)
+            } else {
+                message
+            }
+        })
+    }
+
+    /// Whether `wanted` could be admitted here now, counting what this
+    /// session's own encoded stream could give back. Reads the pools and
+    /// their limits only: a yes is not a permit, and a no means a trial would
+    /// be refused.
+    pub async fn processed_trial_may_fit(
+        &self,
+        session_id: &str,
+        wanted: &crate::admission::TranscodeResourceEstimate,
+    ) -> bool {
+        let own = self.vod.held_encode_resources(session_id).await.unwrap_or(
+            crate::admission::TranscodeResourceEstimate {
+                hardware_slot: false,
+                cpu_threads: 0,
+                decoder_threads: None,
+            },
+        );
+        let limits = self.capacity_limits().await;
+        // Background work yields to a trial, so what it holds is not a no.
+        self.admissions.background_is_active()
+            || self.admissions.live_fits_after_release(
+                limits.hardware,
+                limits.software,
+                wanted,
+                &own,
+            )
     }
 
     /// Why a second live FEL reconstruction on this worker was declined.
@@ -5095,18 +5179,8 @@ impl TranscodeManager {
                         decoder_threads: Some(crate::dv_segment::STREAMING_DECODER_THREADS) };
                     let admission_deadline = crate::media_pool::create_stage_deadline(crate::admission::QUEUE_WAIT);
                     let admission_deadline = processing_deadline.map_or(admission_deadline, |absolute| admission_deadline.min(absolute));
-                    let limits = self.capacity_limits().await;
-                    let bundle = crate::vodencode::admit_processed_trial(&self.admissions,
-                        limits.hardware, limits.software, &processed_resources,
-                        admission_deadline.into_std()).await
-                        .map_err(|refusal| {
-                            let message = refusal.processed_message(&processed_resources, helper_threads, limits);
-                            if processed_trial {
-                                vod_refusal_error("processed_worker_capacity", message)
-                            } else {
-                                message
-                            }
-                        })?;
+                    let bundle = self.admit_processed_bundle(&processed_resources, helper_threads,
+                        processed_trial, admission_deadline.into_std()).await?;
                     let segment_plan = grid.plan(file.duration_ms.ok_or("held source duration unavailable")?, 0);
                     let at = ((req.start_seconds.max(0.0) * f64::from(grid.numerator)) as u64
                         / grid.segment_ticks()).min(segment_plan.entries.len().saturating_sub(1) as u64) as usize;

@@ -40,10 +40,10 @@
 # registration. The roster records placement; it does not activate a daemon.
 #
 # Runner names carry their host: `gha-<host>-<role>-<NN>`. Host names here
-# are the fleet's neutral names (`lab1`…`lab6`, `media1`, `media2`, `maca`, `macb`); the
-# ansible inventory maps each one to the machine it runs on, and the runners
-# are registered under these names. The spare laptops `x1e`, `x1c` and
-# `intelmac` carry those names on the machines themselves.
+# are the fleet's neutral names (`lab1`…`lab6`, `media1`, `media2`, `maca`,
+# `macb`, `m5`); the ansible inventory maps each one to the machine it runs on,
+# and the runners are registered under these names. The spare laptops `x1e`,
+# `x1c` and `intelmac` carry those names on the machines themselves.
 
 version = 1
 
@@ -443,8 +443,9 @@ labels = ["lab", "general", "high-cpu", "baremetal", "ubuntu-26.04"]
 
 # --- maca / macb: laptops, non-voters -----------------------------------------
 # Apple CI uses the M4 Air (`maca`) as primary and the M3 Max Pro (`macb`)
-# as standby; deploy/apple-runner controls eligibility during outages. The two
-# ARM package registrations use Lima guests registered by hand.
+# as standby, both still on Xcode 27.2; deploy/apple-runner controls eligibility
+# during outages. The two ARM package registrations use Lima guests registered
+# by hand.
 # Their Forgejo roles are separate: `maca` serves release-arm64 only; `macb`
 # supplies ci-arm64. The release guest has no qualified CI fallback role.
 [[runners]]
@@ -460,6 +461,20 @@ host = "macb"
 os = "macOS"
 arch = "ARM64"
 labels = ["lab", "apple", "xcode-27", "backup", "xcode-27.2"]
+
+# --- m5: the operator's workstation, a non-voter ------------------------------
+# It is the first carrier of `xcode-27.3`; `maca` and `macb` above move to that
+# label, and drop `xcode-27.2`, when each is upgraded (docs/ci/
+# APPLE-RUNNER-FAILOVER.md). The runner has its own non-admin account and
+# capacity one. The operator switches it on for a backlog, so offline is its
+# normal state. It is neither `primary` nor `backup`: the standby controller
+# does not manage it.
+[[runners]]
+name = "gha-m5-apple-01"
+host = "m5"
+os = "macOS"
+arch = "ARM64"
+labels = ["lab", "apple", "xcode-27", "xcode-27.3"]
 
 # Repository-scoped Forgejo signing registration, provisioned 2026-11-03.
 # The signing user's separate LaunchAgent and private config are documented

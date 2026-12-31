@@ -44,7 +44,7 @@ const MAX_BLOCK: u64 = 8 * 1024 * 1024;
 const MAX_ATTACHMENTS: u64 = 64 * 1024 * 1024;
 /// Text tracks are kilobytes and a film's PGS track tens of megabytes; past
 /// this the subset is not the cheap answer it exists to be.
-const MAX_SUBSET_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_SUBSET_BYTES: usize = 128 * 1024 * 1024;
 const MAX_REFERENCES: usize = 500_000;
 const MAX_TOP_LEVEL_WALK: usize = 64;
 const ELEMENT_HEADER_READ: usize = 16;

@@ -5406,6 +5406,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # same background_work_loop join, and await_preparation_claim polls Stop and the output switch each second in
 # the claim's own select, so the poll ends with the claim. Neither owns a task, process or permit. The other
 # +14 are test-only bounds and polls in output_preparation_drain_tests.rs and output_preparation_turn.rs.
+# Idle takeover of a finish that waits on a busy peer: subtitle_translation/manager.rs
+# 9 -> 10 (one four-second deadline on the takeover).
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5538,7 +5540,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/prepared_link.rs" = 2
 # The fourth shape, a 250 ms sleep, polls for the client an accepted exchange names. It is
 # raced with await_successor_start, whose cancellation and session bounds drop it.
-"crates/plurxd-http/src/http/hls/processed_upgrade.rs" = 4
+"crates/plurxd-http/src/http/hls/processed_upgrade.rs" = 5
 "crates/plurxd-http/src/http/hls/processed_upgrade_qualification.rs" = 2
 "crates/plurxd-http/src/http/hls/quality_cancellation_tests.rs" = 10
 "crates/plurxd-http/src/http/hls/quality_control.rs" = 1
@@ -5563,7 +5565,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Split negotiation bounds the existing quorum capability observation
 # inside the public start deadline.
 # The sixteenth bounds the wait for a client named after the trial; test-only.
-"crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 16
+# The seventeenth delays one fake trial, so its refusal comes late; test-only.
+"crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 17
 "crates/plurxd-http/src/http/hls/tests/relayed_read_hold.rs" = 5
 "crates/plurxd-http/src/http/hls/tests/route_view.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 13
@@ -5769,7 +5772,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/subtitle_text_translation/manager.rs" = 1
 "crates/plurxd-media-core/src/subtitle_text_translation/mod.rs" = 2
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 12
-"crates/plurxd-media-core/src/subtitle_translation/manager.rs" = 9
+"crates/plurxd-media-core/src/subtitle_translation/manager.rs" = 10
 "crates/plurxd-media-core/src/subtitle_translation/mod.rs" = 3
 "crates/plurxd-media-core/src/subtitle_translation/promotion.rs" = 2
 "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs" = 6
@@ -5883,7 +5886,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/tests/chunk_01.rs" = 6
 # The existing opening-observation deadline follows its bounded parser.
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 22
-"crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 47
+# The opening-file space test bounds two waits, for the start to settle and for the
+# viewer's wake (+2). Test-only; each is awaited in place and owns no task.
+"crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 49
 "crates/plurxd-media-core/src/vod/tests/copied_audio.rs" = 2
 "crates/plurxd-media-core/src/vod/tests/copy_preparation.rs" = 16
 "crates/plurxd-media-core/src/vod/tests/encoded_preparation.rs" = 1
@@ -8215,6 +8220,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # (no-progress timeout, job retained by ReapedChild through cancellation). Tests:
 # one mkfifo, and two vodgen.rs test-only ffprobe/ffmpeg checks of the output.
 # AI caption windows late in a film (E-26E588CD7F): test only, +1 ffmpeg command each in subtitle_translation/runtime.rs (10 -> 11) and audio_window.rs (1 -> 2), run and awaited under the bounded runner.
+# Device captions from films with rounded timestamps: test only, +1 ffmpeg command in plurxd-media-core audio_window.rs (2 -> 3), the tone fixture, run and awaited under the bounded runner.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 9
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -8267,7 +8273,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # its own tests; the production child runs under the bounded owner.
 # Promotion union: final count is measured after architectural conflict resolution.
 "crates/plurxd-http/src/telemetry/tests.rs" = 1
-"crates/plurxd-media-core/src/audio_window.rs" = 2
+"crates/plurxd-media-core/src/audio_window.rs" = 3
 "crates/plurxd-media-core/src/chapter_markers.rs" = 1
 "crates/plurxd-media-core/src/copy_analysis/gap_fill_tests.rs" = 3
 "crates/plurxd-media-core/src/copy_analysis/packet_work.rs" = 1
@@ -8533,7 +8539,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/hls/tests/chunk_02.rs" = 18
 "crates/plurxd-http/src/http/hls/tests/chunk_03.rs" = 17
 "crates/plurxd-http/src/http/hls/tests/chunk_04.rs" = 1
-"crates/plurxd-http/src/http/hls/tests/chunk_05.rs" = 21
+"crates/plurxd-http/src/http/hls/tests/chunk_05.rs" = 22
 "crates/plurxd-http/src/http/hls/tests/chunk_06.rs" = 14
 "crates/plurxd-http/src/http/hls/tests/relayed_read_hold.rs" = 2
 "crates/plurxd-http/src/http/hls/tests/route_view.rs" = 1
