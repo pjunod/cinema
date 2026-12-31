@@ -1485,7 +1485,7 @@ class CompileWorkflowContractTests(unittest.TestCase):
                     re.search(r"NEXTEST_SHA256: [0-9a-f]{64}", self.lane).group(0),
                     'RUST_MIN_STACK: "8388608"', "PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe",
                     "python3 -m validation.rust_units shard --archive target/rust-units/archive.tar.zst "
-                    "--index 1 --threads 4",
+                    "--index 1 --threads 2",
                     "--workspace-remap . --profile ci --run-ignored all --message-format json",
                     # The shard refuses a plan that does not state its archive.
                     "--listing target/rust-units/listing.json --archive target/rust-units/archive.tar.zst"):
@@ -2972,20 +2972,11 @@ class TestDiskTests(unittest.TestCase):
                 "crates": {"app": {"remaining": ["app t::a"], "serial": ["app s::c"]}}}
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(ru, "STATE", Path(directory)), \
                 mock.patch.object(ru, "EXTRACT", Path(directory, "extract")), \
-                mock.patch.object(ru, "require_test_disk"), mock.patch.object(ru, "bound_cpus") as bound, \
+                mock.patch.object(ru, "require_test_disk"), mock.patch.object(ru, "bound_cpus"), \
                 mock.patch.object(ru, "run_nextest", return_value=(0, {})) as nextest, \
                 mock.patch("sys.stdout", io.StringIO()):
             ru.run_shard_tests(plan, "archive.tar.zst", 1, 3, 2, Path(directory), checked="d" * 64)
             receipt = json.loads(Path(directory, "shard", "receipt.json").read_text())
-        bound.assert_called_once_with(ru.SHARD_CPUS)
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(ru, "STATE", Path(directory)), \
-                mock.patch.object(ru, "EXTRACT", Path(directory, "extract")), \
-                mock.patch.object(ru, "require_test_disk"), mock.patch.object(ru, "bound_cpus") as bound, \
-                mock.patch.object(ru, "run_nextest", return_value=(0, {})), \
-                mock.patch("sys.stdout", io.StringIO()):
-            ru.run_shard_tests(plan, "archive.tar.zst", 1, 1, 4, Path(directory), checked="d" * 64)
-        # A development check's fourth thread gets a CPU of its own.
-        bound.assert_called_once_with(4)
         # The receipt names the digest run_shard checked, for the verdict to hold to its plan.
         self.assertEqual(receipt["archive"], "d" * 64)
         partition, serial = [call.args[0] for call in nextest.call_args_list]

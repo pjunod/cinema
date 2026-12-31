@@ -191,16 +191,6 @@ class SourceTimes(unittest.TestCase):
         self.assert_starts_over("built on since")
         self.assertTrue(all(self.times()[name] > first[name] for name in first))
 
-    def test_a_build_in_the_nested_macos_target_voids_it_too(self) -> None:
-        # scripts/check-macos-cross: <target>/macos-cross/<triple>/<profile>.
-        unit = self.target / "macos-cross/aarch64-apple-darwin/debug/.fingerprint/a-0123"
-        unit.mkdir(parents=True)
-        first = self.start_job()
-        self.assertEqual(first, self.start_job())
-        (unit / "lib-a").write_text("built without the script\n")
-        after = self.start_job()
-        self.assertTrue(all(after[name] > first[name] for name in first))
-
     def test_a_revert_that_keeps_the_modification_time_is_dropped(self) -> None:
         self.start_job()
         self.job += 1

@@ -52,15 +52,17 @@ after another on one thread. Over ten gates on 2026-12-30 they took 308 s and
 
 - **Same memory rule.** The two share `CARGO_BUILD_JOBS`, so in the 16 GiB
   container each gets one job: still two compilers at once. Where the budget is
-  one job, they run in turn.
+  one job, or is not a positive number, they run in turn.
 - **Both finish and report.** Each one's output is printed whole when it ends.
-  Either failure ends the gate before the workspace pass, as a failure of the
+  Until then a line each minute names what still runs. Either failure ends the gate before the workspace pass, as a failure of the
   first pass already did.
 - **Separate target directories.** Cargo locks the host half of a target
   directory even for another platform's build. `scripts/check-macos-cross`
   therefore builds in `macos-cross/` inside the lane's target, where the cache
-  keeps, counts and prunes it with the rest, and `scripts/ci-source-times`
-  reads its fingerprints. The macOS dependencies were already separate from the
+  keeps, counts and prunes it with the rest. The link `macos-cross-units`
+  shows its fingerprints to `scripts/ci-source-times` at the depth that script
+  already reads, so heads from before and after this change can share a cache
+  disk without voiding each other's source times. The macOS dependencies were already separate from the
   Linux ones; only proc macros and build scripts now exist twice.
 - **One cold build per cache disk.** The first gate on a disk builds the macOS
   dependencies again in the new directory. The old `aarch64-apple-darwin/` stays

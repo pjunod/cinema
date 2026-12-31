@@ -5,16 +5,19 @@
 
 Every command runs to its end whatever the others do. Each one's output is
 held back and printed in one piece when that command ends, so two compilers'
-errors never mix. The last lines name every command's result; the exit status
-is 1 when any failed.
+errors never mix. Until then one line a minute names what still runs. The last
+lines name every command's result; the exit status is 1 when any failed.
 
 SIGINT, SIGTERM or SIGHUP stops every command with all of its children, prints
-what each had written so far, and exits with 128 plus the signal's number.
+what each had written so far, and exits with 128 plus the signal's number. If
+this script itself fails, because it cannot start a command or nobody reads
+its output any more, it stops them all the same.
 
 CARGO_BUILD_JOBS, where it is set, is how many compilers fit this machine's
 memory (scripts/ci-cargo-jobs), and it is a budget for all the commands
 together: each gets an equal share. When it is smaller than the number of
-commands they run one after the other instead, still all of them.
+commands they run one after the other instead, still all of them. A value that
+is not a positive whole number counts as one job.
 
 Cargo locks its target directory for a whole build, so commands that share one
 would only take turns. Give each its own.
@@ -23,6 +26,7 @@ would only take turns. Give each its own.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -31,6 +35,7 @@ import time
 
 POLL_SECONDS = 0.1
 STOP_SECONDS = 10
+WAITING_SECONDS = 60
 
 
 class Command:
@@ -47,6 +52,9 @@ class Command:
         self.process = subprocess.Popen(["/bin/sh", "-c", self.line], stdin=subprocess.DEVNULL, stdout=self.output,
                                         stderr=subprocess.STDOUT, env=environment, start_new_session=True)
 
+    def seconds(self) -> str:
+        return f"{time.monotonic() - self.started:.0f} s"
+
     def signal_all(self, number: int) -> None:
         try:
             os.killpg(self.process.pid, number)
@@ -54,7 +62,7 @@ class Command:
             pass
 
     def report(self, result: str) -> None:
-        self.result = f"{result} after {time.monotonic() - self.started:.0f} s"
+        self.result = f"{result} after {self.seconds()}"
         say(f"==> {self.name}: {self.result}\n    {self.line}")
         self.output.seek(0)
         data = self.output.read()
@@ -67,6 +75,7 @@ def say(text: str) -> None:
 
 
 def stop(running: list[Command]) -> None:
+    """End every process of these commands. Prints nothing, so a closed stdout cannot cut it short."""
     for command in running:
         command.signal_all(signal.SIGTERM)
     deadline = time.monotonic() + STOP_SECONDS
@@ -76,6 +85,28 @@ def stop(running: list[Command]) -> None:
         # Also after the shell is gone: a child of it may have ignored SIGTERM.
         command.signal_all(signal.SIGKILL)
         command.process.wait()
+
+
+def run(commands: list[Command], width: int, environment: dict[str, str], caught: list[int]) -> None:
+    waiting, running = list(commands), []
+    try:
+        told = time.monotonic()
+        while (waiting or running) and not caught:
+            while waiting and len(running) < width:
+                waiting[0].start(environment)
+                running.append(waiting.pop(0))
+            time.sleep(POLL_SECONDS)
+            for command in [c for c in running if c.process.poll() is not None]:
+                running.remove(command)
+                status = command.process.returncode
+                command.report("passed" if status == 0 else f"FAILED with status {status}")
+            if running and time.monotonic() - told >= WAITING_SECONDS:
+                told = time.monotonic()
+                say("==> still running: " + ", ".join(f"{c.name} ({c.seconds()})" for c in running))
+    finally:
+        # Empty unless a signal or an error ended the loop.
+        stop(running)
+    for command in running:
         command.report("stopped")
 
 
@@ -89,29 +120,20 @@ def main(arguments: list[str]) -> int:
         signal.signal(number, lambda received, _frame: caught.append(received))
 
     environment = dict(os.environ)
-    budget = environment.get("CARGO_BUILD_JOBS", "")
+    budget = environment.get("CARGO_BUILD_JOBS")
     width = len(commands)
-    if budget.isdecimal():
-        if int(budget) < len(commands):
+    if budget is not None:
+        jobs = int(budget) if re.fullmatch(r"0*[1-9][0-9]{0,5}", budget) else 1
+        if jobs < len(commands):
             width = 1
         else:
-            environment["CARGO_BUILD_JOBS"] = str(int(budget) // len(commands))
+            jobs //= len(commands)
+        environment["CARGO_BUILD_JOBS"] = str(jobs)
     say(f"==> {', '.join(c.name for c in commands)}: "
         + ("one after the other" if width == 1 else "at the same time")
-        + f", CARGO_BUILD_JOBS={environment.get('CARGO_BUILD_JOBS') or 'unset'} each; output follows as each ends")
+        + f", CARGO_BUILD_JOBS={environment.get('CARGO_BUILD_JOBS', 'unset')} each; output follows as each ends")
 
-    waiting, running = list(commands), []
-    while (waiting or running) and not caught:
-        while waiting and len(running) < width:
-            running.append(waiting.pop(0))
-            running[-1].start(environment)
-        time.sleep(POLL_SECONDS)
-        for command in [c for c in running if c.process.poll() is not None]:
-            running.remove(command)
-            status = command.process.returncode
-            command.report("passed" if status == 0 else f"FAILED with status {status}")
-    if caught:
-        stop(running)
+    run(commands, width, environment, caught)
     for command in commands:
         say(f"==> {command.name}: {command.result}")
     if caught:

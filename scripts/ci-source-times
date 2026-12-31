@@ -174,9 +174,7 @@ def fingerprints(target: Path) -> list[int]:
     """
     count = 0
     newest = 0
-    # Host builds, cross builds, and the cross builds of a target directory kept
-    # inside this one (scripts/check-macos-cross).
-    stores = [store for depth in ("*", "*/*", "*/*/*") for store in target.glob(f"{depth}/.fingerprint")]
+    stores = [*target.glob("*/.fingerprint"), *target.glob("*/*/.fingerprint")]
     for store_dir in stores:
         with os.scandir(store_dir) as units:
             for unit in units:

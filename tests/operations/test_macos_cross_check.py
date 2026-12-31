@@ -8,6 +8,7 @@ step that closes that gap to the build the release actually makes.
 from __future__ import annotations
 
 import os
+import runpy
 import shlex
 import subprocess
 import tempfile
@@ -132,6 +133,20 @@ class MacosCrossCheckTests(unittest.TestCase):
         root, result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((root / "target-dir").read_text(), str(root / "target/macos-cross"))
+
+    def test_the_cache_sees_its_builds_as_heads_before_it_do(self):
+        # scripts/ci-source-times searches two levels. Unseen, a build here by a
+        # job that never sealed would leave stale macOS crates looking fresh.
+        root, result = self.run_script(runs=2)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = root / "target"
+        fingerprints = runpy.run_path(str(ROOT / "scripts/ci-source-times"))["fingerprints"]
+        self.assertEqual(fingerprints(target)[0], 0)
+        for layout in ("debug", f"{TARGET}/debug"):
+            unit = target / "macos-cross" / layout / ".fingerprint/a-0123"
+            unit.mkdir(parents=True)
+            (unit / "lib-a").touch()
+        self.assertEqual(fingerprints(target)[0], 2)
 
     def test_a_compile_error_or_a_missing_target_fails(self):
         _, result = self.run_script(status=101)

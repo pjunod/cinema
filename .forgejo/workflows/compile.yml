@@ -340,9 +340,6 @@ jobs:
             --listing target/rust-units/listing.json --archive target/rust-units/archive.tar.zst \
             "${matching[@]}"
       # Exits nonzero only when the tests could not run; failures go into the receipts.
-      # One thread for each of this container's four CPUs. Two threads, the lane
-      # shard's number when this step was written, used about one CPU: most tests
-      # wait on the disk, not on the processor.
       - name: Run the named tests
         id: units-run
         if: ${{ inputs.units != '' }}
@@ -350,7 +347,7 @@ jobs:
           PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe
         run: |
           env -u CARGO_TARGET_DIR -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN \
-            python3 -m validation.rust_units shard --archive target/rust-units/archive.tar.zst --index 1 --threads 4
+            python3 -m validation.rust_units shard --archive target/rust-units/archive.tar.zst --index 1 --threads 2
       - name: Write the development check's crate receipts
         id: units
         if: ${{ inputs.units != '' && steps.units-run.outcome == 'success' }}

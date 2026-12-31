@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -100,15 +102,77 @@ class RunTogether(unittest.TestCase):
     def test_it_refuses_a_name_without_a_command(self) -> None:
         self.assertEqual(self.run_script("one", "true", "two").returncode, 2)
 
-    def test_the_fast_gate_pairs_the_two_single_threaded_builds(self) -> None:
-        recipe = (ROOT / "Makefile").read_text(encoding="utf-8").split("\nfast-rust-gate:", 1)[1].split("\n\n", 1)[0]
-        pair, rest = recipe.split("scripts/run-together", 1)[1].split("scripts/check-macos-cross\"\n", 1)
-        self.assertIn("clippy --locked -p plurxd --all-targets -- -D warnings", pair)
-        # A failed pair ends the recipe, so nothing may excuse it.
-        self.assertNotIn("-scripts/run-together", recipe)
-        self.assertNotIn("|| true", recipe)
-        # The workspace pass has the machine, and all its jobs, to itself.
-        self.assertIn("clippy --workspace", rest)
+    def patched(self, patch: str, *arguments: str, **options) -> subprocess.Popen:
+        """The script in a process of its own, with `patch` run on its module `m` first."""
+        code = ("import sys, types\nm = types.ModuleType('run_together')\n"
+                f"exec(compile(open({str(SCRIPT)!r}).read(), 'run-together', 'exec'), m.__dict__)\n"
+                f"{patch}\nsys.exit(m.main(sys.argv[1:]))")
+        return subprocess.Popen([sys.executable, "-c", code, *arguments], cwd=self.dir,
+                                env=self.environment("2"), text=True, **options)
+
+    def assert_nothing_writes(self, name: str) -> None:
+        size = (self.dir / name).stat().st_size
+        time.sleep(0.4)
+        self.assertEqual((self.dir / name).stat().st_size, size)
+
+    TICK = "(trap '' TERM; while :; do echo t >> ticks; sleep 0.05; done) & wait"
+
+    def test_a_command_that_cannot_start_leaves_no_orphan(self) -> None:
+        patch = ("import time\nstart = m.Command.start\n"
+                 "def broken(self, environment):\n"
+                 "    if self.name == 'two':\n"
+                 "        time.sleep(0.5)\n"
+                 "        raise OSError('no more processes')\n"
+                 "    start(self, environment)\n"
+                 "m.Command.start = broken\nm.STOP_SECONDS = 1")
+        process = self.patched(patch, "one", self.TICK, "two", "true", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        _, errors = process.communicate(timeout=30)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("no more processes", errors)
+        self.assert_nothing_writes("ticks")
+
+    def test_a_closed_output_pipe_leaves_no_orphan(self) -> None:
+        # The first report finds nobody reading, while the other still runs.
+        process = self.patched("m.STOP_SECONDS = 1", "one", "sleep 0.5", "two", self.TICK,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        process.stdout.readline()
+        process.stdout.close()
+        self.assertNotEqual(process.wait(timeout=30), 0)
+        self.assert_nothing_writes("ticks")
+
+    def test_it_says_what_still_runs_while_it_waits(self) -> None:
+        process = self.patched("m.WAITING_SECONDS = 0.3", "quick", "true", "slow", "sleep 1.2", stdout=subprocess.PIPE)
+        output, _ = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0)
+        self.assertRegex(output, r"(?m)^==> still running: slow \(\d+ s\)$")
+        self.assertIn("WAITING_SECONDS = 60\n", SCRIPT.read_text(encoding="utf-8"))
+
+    def test_a_budget_that_is_no_positive_number_runs_them_in_turn_with_one_job(self) -> None:
+        for jobs in ("0", "-1", "", "two", "1.5", "+4", "4 "):
+            with self.subTest(jobs=jobs):
+                result = self.run_script("one", "echo jobs=$CARGO_BUILD_JOBS", "two", "echo jobs=$CARGO_BUILD_JOBS",
+                                         jobs=jobs)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn("one after the other", result.stdout)
+                self.assertEqual(result.stdout.count("jobs=1\n"), 2)
+
+    def test_the_fast_gate_is_exactly_these_commands(self) -> None:
+        # Exact, so neither an excuse (`|| :`, `; true`, a leading `-`) nor a
+        # command only named in an echo can pass for the check.
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        rules = re.findall(r"(?m)^fast-rust-gate:.*\n(?:\t.*\n)*", makefile)
+        self.assertEqual(len(rules), 1)
+        header, *recipe = rules[0].replace("\\\n", "").splitlines()
+        self.assertEqual(header.split("#")[0].split(),
+                         ["fast-rust-gate:", "fmt-check", "spike-lock-check", "standalone-graph-check"])
+        self.assertEqual([" ".join(line.split()) for line in recipe], [
+            'scripts/run-together "standalone Clippy" "$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings" '
+            '"macOS type-check" "CARGO=\'$(CARGO)\' scripts/check-macos-cross"',
+            "$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster-integration-tests -- -D warnings",
+            "$(MAKE) hiqlite-vendor-clippy",
+        ])
+        # Nor may make be told to ignore errors.
+        self.assertNotRegex(makefile, r"(?m)^\.IGNORE\b|^\s*MAKEFLAGS\b")
 
 
 if __name__ == "__main__":
