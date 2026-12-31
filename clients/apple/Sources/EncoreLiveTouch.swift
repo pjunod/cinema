@@ -10,10 +10,25 @@ enum EncoreLiveTouchMetrics {
     static let radius: CGFloat = 14
     /// What an expanded guide leaves of the picture: a strip that keeps playing.
     static let strip = CGSize(width: 142, height: 80)
-    /// Narrower than this, a list beside the picture leaves neither room.
-    static let splitMinimumWidth: CGFloat = 850
+    /// The phone's row of buttons, a symbol over a word in each.
+    static let stackedHeight: CGFloat = 56
+    static let stackedGap: CGFloat = 6
+    static let stackedPadding: CGFloat = 2
+    static let stackedFont: CGFloat = 13
+    /// How far a word may shrink before the symbols stand alone.
+    static let stackedScale: CGFloat = 0.8
 
-    static func split(width: CGFloat) -> Bool { width >= splitMinimumWidth }
+    /// What each of `count` buttons sharing `width` has for its word.
+    static func stackedRoom(in width: CGFloat, count: Int) -> CGFloat {
+        (width - stackedGap * CGFloat(count - 1)) / CGFloat(count) - 2 * stackedPadding
+    }
+
+    static func stackedWordsFit(_ words: [String], in width: CGFloat, bold: Bool = false) -> Bool {
+        let font = UIFont.systemFont(ofSize: stackedFont * stackedScale, weight: bold ? .heavy : .semibold)
+        let widest = words.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+        // Text rounds its own size up.
+        return widest + 1 <= stackedRoom(in: width, count: words.count)
+    }
 
     /// A wide page has the programme beside its picture, a tall one beneath it.
     static func beside(_ page: CGSize) -> Bool { page.width > page.height }
@@ -210,8 +225,12 @@ struct EncoreLiveTouchSegmentStyle: ButtonStyle {
 struct EncoreLiveTouchActionStyle: ButtonStyle {
     var primary = false
     var stacked = false
+    /// Stacked: the word under the symbol, which leaves its height without it.
+    var words = true
     /// One of a row of buttons that share its width, however many there are.
     var fill = false
+    /// Ends a name that is too long for the place instead of running over it.
+    var truncates = false
     /// The glyph alone, for the controls everyone knows.
     var round = false
     var height: CGFloat = 48
@@ -220,8 +239,8 @@ struct EncoreLiveTouchActionStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         Group {
             if stacked {
-                configuration.label.labelStyle(EncoreStackedLabelStyle())
-                    .frame(maxWidth: .infinity, minHeight: 56)
+                configuration.label.labelStyle(EncoreStackedLabelStyle(words: words))
+                    .frame(maxWidth: .infinity, minHeight: EncoreLiveTouchMetrics.stackedHeight)
             } else if round {
                 configuration.label.labelStyle(.iconOnly)
                     .font(.system(size: 17, weight: .semibold))
@@ -229,7 +248,7 @@ struct EncoreLiveTouchActionStyle: ButtonStyle {
             } else {
                 configuration.label
                     .font(.system(size: 16, weight: .semibold)).lineLimit(1).minimumScaleFactor(fill ? 0.75 : 1)
-                    .fixedSize(horizontal: !fill, vertical: true)
+                    .fixedSize(horizontal: !fill && !truncates, vertical: true)
                     .padding(.horizontal, fill ? 6 : 17).frame(minWidth: 48, maxWidth: fill ? .infinity : nil, minHeight: height)
             }
         }
@@ -242,12 +261,16 @@ struct EncoreLiveTouchActionStyle: ButtonStyle {
 }
 
 private struct EncoreStackedLabelStyle: LabelStyle {
+    let words: Bool
     func makeBody(configuration: Configuration) -> some View {
         VStack(spacing: 5) {
             configuration.icon.font(.system(size: 17, weight: .semibold)).frame(height: 20)
-            configuration.title.font(.system(size: 13, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+            if words {
+                configuration.title.font(.system(size: EncoreLiveTouchMetrics.stackedFont, weight: .semibold)).lineLimit(1)
+                    .minimumScaleFactor(EncoreLiveTouchMetrics.stackedScale)
+            }
         }
-        .padding(.horizontal, 4)
+        .padding(.horizontal, EncoreLiveTouchMetrics.stackedPadding)
     }
 }
 
@@ -361,56 +384,6 @@ struct EncoreLiveTouchRow: View {
     @ViewBuilder private var marks: some View {
         if model.favourite { Image(systemName: "star.fill").font(.system(size: 11)).foregroundStyle(Palette.muted).accessibilityLabel("Favorite") }
         if model.locked { Image(systemName: "lock").font(.system(size: 11)).foregroundStyle(Palette.muted).accessibilityHidden(true) }
-    }
-}
-
-/// The programmes after this one, as equal cards.
-struct EncoreLiveUpNext: View {
-    let programmes: [LiveTvProgramme]
-    /// Lines under a rule, one below the other, instead of cards side by side.
-    var stacked = false
-    let open: (LiveTvProgramme) -> Void
-    var body: some View {
-        if stacked { lines } else { cards }
-    }
-
-    private var lines: some View {
-        VStack(spacing: 0) {
-            ForEach(programmes) { programme in
-                Divider().overlay(Palette.outline)
-                Button { open(programme) } label: {
-                    HStack(spacing: 16) {
-                        Text(liveTvTime(programme.start)).font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.muted)
-                            .frame(width: 72, alignment: .leading)
-                        Text(programme.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.onBg)
-                        Spacer(minLength: 0)
-                    }
-                    .lineLimit(1)
-                    .frame(minHeight: 48)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    private var cards: some View {
-        HStack(spacing: 12) {
-            ForEach(programmes) { programme in
-                Button { open(programme) } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(liveTvTime(programme.start)).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.muted)
-                        Text(programme.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.onBg)
-                    }
-                    .lineLimit(1)
-                    .padding(.horizontal, 16)
-                    .frame(maxWidth: .infinity, minHeight: 66, alignment: .leading)
-                    .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Palette.outline, lineWidth: 1) }
-                }
-                .buttonStyle(.plain)
-            }
-        }
     }
 }
 #endif

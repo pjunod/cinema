@@ -232,17 +232,12 @@ final class EncoreChannelsState: ObservableObject {
     @Published var heldChannelId: String?
     /// The channel a viewer asked for, until its picture is up or it failed.
     @Published private(set) var joining: LibraryChannel?
+    #if os(iOS)
     /// What the viewer last stopped, until something plays again.
     @Published private(set) var stopped: (channelId: String, at: Int)?
-    #if os(iOS)
-    /// A programme that is not on now, read in the place of what is.
+    /// A programme the viewer opened that is not on now. The page decides
+    /// where it is read.
     @Published var reading: LibraryChannelProgramme?
-
-    /// Shows a programme beside the picture, or in a panel where the page has
-    /// no column for it.
-    func read(_ programme: LibraryChannelProgramme, onPage: Bool, navigation: RemoteNavigationCoordinator) {
-        if onPage { reading = programme } else { open(.later(programme), navigation: navigation) }
-    }
     #endif
     let titles = EncoreChannelTitles()
     let schedule = EncoreChannelsSchedule()
@@ -289,7 +284,9 @@ final class EncoreChannelsState: ObservableObject {
         let before = controller.player.currentItem
         let programme = Self.onNow(channel, in: controller.programmes, nowMs: Self.nowMs())
         joining = channel
+        #if os(iOS)
         stopped = nil
+        #endif
         await controller.tune(channel)
         if mine == attempt { joining = nil }
         guard mine == attempt, !controller.busy else { return }
@@ -313,7 +310,13 @@ final class EncoreChannelsState: ObservableObject {
     }
 
     /// Another join is under way, so the last failure is over.
-    func joinStarted(_ busy: Bool) { if busy && joining == nil { failure = nil; stopped = nil } }
+    func joinStarted(_ busy: Bool) {
+        guard busy, joining == nil else { return }
+        failure = nil
+        #if os(iOS)
+        stopped = nil
+        #endif
+    }
 
     /// `EncoreChannelText.note` for the channel being watched.
     func note(controller: LibraryChannelPlayerController, nowMs: Int64) -> String? {
@@ -323,6 +326,7 @@ final class EncoreChannelsState: ObservableObject {
                                       channel: channel?.name ?? "", next: next.map { (title: name($0), atMs: $0.startsAtMs) })
     }
 
+    #if os(iOS)
     /// The viewer's Stop. The page then says what was stopped and when.
     func stopWatching(controller: LibraryChannelPlayerController, at now: Int = Int(Date().timeIntervalSince1970)) async {
         if let channel = joining ?? controller.watching {
@@ -331,6 +335,7 @@ final class EncoreChannelsState: ObservableObject {
         }
         await stop(controller: controller)
     }
+    #endif
 
     func stop(controller: LibraryChannelPlayerController) async {
         attempt &+= 1

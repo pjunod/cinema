@@ -628,7 +628,7 @@ final class LibraryChannelPlayerController: ObservableObject {
         player.pause()
         playbackControl.end()
         player.replaceCurrentItem(with: nil)
-        if let sessionId, let model { await model.endHlsSession(sessionId) }
+        let ended = sessionId
         sessionId = nil
         watching = nil
         resolved = nil
@@ -643,6 +643,9 @@ final class LibraryChannelPlayerController: ObservableObject {
             options: .notifyOthersOnDeactivation
         )
         #endif
+        // Last, with nothing written after it: a join asked for while the
+        // server answers has the player to itself.
+        if let ended, let model { await model.endHlsSession(ended) }
     }
 
     private func startAudioSessionObservation() {
@@ -1102,9 +1105,21 @@ struct LibraryChannelsView: View {
                     if let next = afterFullscreen { afterFullscreen = nil; next() } else { encoreReturn += 1 }
                     #else
                     if let next = afterFullscreen { afterFullscreen = nil; next() }
+                    // Still wanted, so it was not closed: its page was taken
+                    // away under it, and nothing is left to stop the channel.
+                    else if fullscreen { Task { await encore.stop(controller: controller) } }
                     #endif
                 }
                 .diagnosticReportHost(owner: "channel-player")
+                #if os(iOS)
+                // Channels switched off on the server. A tab that goes keeps
+                // its page for as long as full screen covers it.
+                .onChange(of: model.features.libraryChannels) { _, offered in
+                    guard !offered else { return }
+                    fullscreen = false
+                    Task { await encore.stop(controller: controller) }
+                }
+                #endif
 
         }
         .onAppear { channelNavigation.setOrder(scope: "library-channels", keys: encoreLayout ? [] : ["channel:layout"], columns: 1) }

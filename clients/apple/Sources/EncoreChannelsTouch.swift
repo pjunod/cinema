@@ -10,14 +10,16 @@ struct EncoreChannelMenu {
     var channel: LibraryChannel
     /// It is the one playing.
     var watching = false
+    /// It is on its way to the picture.
+    var joining = false
     var joinable = false
     /// The name of what is on it, where that can be opened.
     var onNow: String? = nil
     /// What is on can be played from its beginning.
     var startsOver = true
     var fullscreen = false
-    /// A phone has no room for the heading's star, nor always for New channel.
-    var phone = false
+    /// The page draws no heading, so nor its star, nor always New channel.
+    var unheaded = false
     var favouritesOnly = false
     var muted = false
     var pictureInPicture = false
@@ -50,18 +52,18 @@ struct EncoreChannelMenu {
         if watching {
             add("mute", muted ? "Unmute" : "Mute", section: section, actions.mute)
             if pictureInPicture { add("pip", "Picture in picture", section: section, actions.pictureInPicture) }
-        } else if joinable {
+        } else if joinable, !joining {
             add("watch", "Watch", section: section, actions.watch)
         }
         if joinable, startsOver, let onNow { add("from-start", "Watch from start", detail: onNow, section: section, actions.fromStart) }
         add("favorite", channel.favourite ? "Remove from favorites" : "Add to favorites", section: section, actions.favourite)
         if let onNow { add("open", "Open \(onNow)", section: section, actions.open) }
         if channel.canEdit == true { add("edit", "Edit channel", section: section, actions.edit) }
-        if watching { add("stop", "Stop watching", section: section, actions.stop) }
+        if watching || joining { add("stop", "Stop watching", section: section, actions.stop) }
         list += subtitles
         if !fullscreen {
             if let guideOpen { add("guide", guideOpen ? "On now" : "Channel guide", section: "Channel list", actions.toggleGuide) }
-            if phone {
+            if unheaded {
                 add("favorites-only", favouritesOnly ? "Show every channel" : "Favorites only", section: "Channel list", actions.favouritesOnly)
                 add("new", "New channel", section: "Channel list", actions.newChannel)
             }
@@ -103,9 +105,9 @@ struct EncoreChannelTouchPlayer {
 func encoreChannelControls(id: String, remote: String, state: EncoreChannelsState, controller: LibraryChannelPlayerController,
                            captions: LiveTvCaptions, player: EncoreChannelTouchPlayer, nowMs: Int64,
                            openCaptions: @escaping () -> Void, fullScreen: @escaping () -> Void, more: EncoreTouchControl) -> EncoreTouchControls {
-    func control(_ name: String, _ label: String, _ symbol: String, hint: String? = nil, waiting: Bool = false,
+    func control(_ name: String, _ label: String, short: String? = nil, _ symbol: String, hint: String? = nil, waiting: Bool = false,
                  action: @escaping () -> Void) -> EncoreTouchControl {
-        EncoreTouchControl(label: label, symbol: symbol, id: id + name, hint: hint, remote: .init(key: remote + name, managesFocus: false),
+        EncoreTouchControl(label: label, short: short, symbol: symbol, id: id + name, hint: hint, remote: .init(key: remote + name, managesFocus: false),
                            waiting: waiting, action: action)
     }
     let paused = controller.paused || controller.systemPaused
@@ -116,7 +118,7 @@ func encoreChannelControls(id: String, remote: String, state: EncoreChannelsStat
         fromStart = control("from-start", "From start", "arrow.counterclockwise", waiting: controller.busy) { player.watchFromStart(programme, channel) }
     }
     return EncoreTouchControls(
-        pause: control("play", paused ? "Resume live" : "Pause", paused ? "play.fill" : "pause.fill", waiting: controller.busy) {
+        pause: control("play", paused ? "Resume live" : "Pause", short: paused ? "Resume" : nil, paused ? "play.fill" : "pause.fill", waiting: controller.busy) {
             Task { await controller.togglePause() }
         },
         stop: control("stop", "Stop", "stop.fill", hint: "Ends the channel") { Task { await state.stopWatching(controller: controller) } },
@@ -157,6 +159,7 @@ struct EncoreChannelsTouchPage: View {
     /// Live TV's own choice: one preference for the device.
     @AppStorage(EncoreLiveGuideSize.expandedKey) private var expanded = false
     @State private var now = EncoreChannelsState.nowMs()
+    @State private var pageSize = CGSize.zero
     @State private var menuChannel: String?
     @State private var afterPanel: (() -> Void)?
     private let tick = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
@@ -192,6 +195,18 @@ struct EncoreChannelsTouchPage: View {
     /// The page keeps the picture's place from the press that starts a channel.
     private var holdsPicture: Bool { current != nil || controller.busy }
 
+    /// A phone on its side, and an iPad's window with no more height than that.
+    private func isSideways(_ page: CGSize) -> Bool {
+        holdsPicture && EncoreLiveTouchMetrics.beside(page) && (!wide || EncoreLiveTouchMetrics.low(page))
+    }
+    /// The heading holds the star; without it, More offers what the star does.
+    private var headed: Bool { wide && !isSideways(pageSize) }
+    private func content(of page: CGSize) -> CGSize { CGSize(width: page.width - 2 * EncoreMetrics.widePageMargin, height: page.height) }
+    /// A programme is read beside the picture where there is a column for it.
+    private var readsBeside: Bool { headed && holdsPicture && !expanded && EncoreLiveTouchMetrics.beside(content(of: pageSize)) }
+    /// Full screen with nothing in it and nothing on its way.
+    private var emptyFullScreen: Bool { fullscreen && controller.watching == nil && state.joining == nil }
+
     private func onNow(_ channel: LibraryChannel) -> LibraryChannelProgramme? {
         EncoreChannelsState.onNow(channel, in: controller.programmes, nowMs: now)
     }
@@ -204,22 +219,28 @@ struct EncoreChannelsTouchPage: View {
         GeometryReader { geometry in
             Group {
                 if phase != .ready { notReady(width: geometry.size.width) }
-                else if holdsPicture, EncoreLiveTouchMetrics.beside(geometry.size), !wide || EncoreLiveTouchMetrics.low(geometry.size) {
-                    sideways(in: geometry.size)
-                }
+                else if isSideways(geometry.size) { sideways(in: geometry.size) }
                 else if wide { tablet(in: geometry.size) }
                 else { phone(low: EncoreLiveTouchMetrics.low(geometry.size)) }
             }
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
+            .onChange(of: geometry.size, initial: true) { _, size in pageSize = size }
         }
         .background(Palette.bg)
         .onReceive(tick) { _ in now = EncoreChannelsState.nowMs() }
-        .onChange(of: controller.watching?.id) { _, id in
-            now = EncoreChannelsState.nowMs()
-            if id == nil { fullscreen = false }
-        }
+        .onChange(of: controller.watching?.id) { _, _ in now = EncoreChannelsState.nowMs() }
+        .onChange(of: emptyFullScreen, initial: true) { _, empty in if empty { fullscreen = false } }
         .onChange(of: controller.programmes) { _, _ in now = EncoreChannelsState.nowMs() }
         .onChange(of: current?.id) { _, _ in state.reading = nil }
+        .onChange(of: state.reading) { _, programme in
+            guard let programme, !readsBeside else { return }
+            state.reading = nil
+            open(.later(programme))
+        }
+        .onChange(of: readsBeside) { _, beside in if !beside { state.reading = nil } }
+        .onChange(of: controller.channels.map(\.id)) { _, ids in
+            if let reading = state.reading, !ids.contains(reading.channelId) { state.reading = nil }
+        }
         .onChange(of: failure) { _, failure in if failure != nil { fullscreen = false } }
         .onChange(of: controller.problem) { _, problem in state.adoptFailedJoin(problem, controller: controller) }
         .onChange(of: controller.busy) { _, busy in state.joinStarted(busy) }
@@ -255,17 +276,12 @@ struct EncoreChannelsTouchPage: View {
     }
 
     private func tablet(in size: CGSize) -> some View {
-        let page = CGSize(width: size.width - 2 * EncoreMetrics.widePageMargin, height: size.height)
-        // A programme is read beside the picture where there is a column for it.
-        let reads = holdsPicture && !expanded && EncoreLiveTouchMetrics.beside(page)
-        return VStack(spacing: 20) {
+        VStack(spacing: 20) {
             heading(width: size.width)
             VStack(spacing: 16) {
-                if holdsPicture { stage(in: page, reading: reads ? state.reading : nil) } else { nothingPlaying }
+                if holdsPicture { stage(in: content(of: size), reading: readsBeside ? state.reading : nil) } else { nothingPlaying }
                 if guideOpen {
-                    EncoreTouchPanel(title: "Guide", size: self.size) { guideTools(hours: true) } content: {
-                        guide { state.read($0, onPage: reads, navigation: navigation) }
-                    }
+                    EncoreTouchPanel(title: "Guide", size: self.size) { guideTools(hours: true) } content: { guide }
                 } else {
                     EncoreTouchPanel(title: "On now", size: self.size) {
                         Text(liveTvTime(Int(now / 1_000))).font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.muted)
@@ -292,7 +308,7 @@ struct EncoreChannelsTouchPage: View {
         if guideOpen {
             VStack(alignment: .leading, spacing: 4) {
                 EncoreLiveGuideBar(title: nil, size: size) { guideTools(hours: false); phoneTools(sized: size != nil) }.pageMargin()
-                guide { open(.later($0)) }.padding(.leading, EncoreMetrics.pageMargin)
+                guide.padding(.leading, EncoreMetrics.pageMargin)
             }
         } else {
             VStack(spacing: 0) {
@@ -360,6 +376,8 @@ struct EncoreChannelsTouchPage: View {
         let playing = playing(strip: strip)
         return EncoreTouchPhonePicture(
             strip: strip, caption: failure != nil && !strip ? nil : (playing.title, playing.stripLine), badge: badge, captionId: "channel-caption",
+            // A failure's reason is all the strip has to say.
+            wraps: failure != nil,
             openFullScreen: enterFullScreen
         ) { surface(strip: strip) } actions: { actions(.phone) }
     }
@@ -417,7 +435,7 @@ struct EncoreChannelsTouchPage: View {
                     open: { player.openTitle(programme.itemId) })) { choice in
                     EncoreTouchControl(label: choice.label, symbol: choice.id == "open" ? "info.circle" : "play.fill", id: "channel-later-" + choice.id,
                                        remote: remote("later-" + choice.id), action: choice.choose)
-                        .button(EncoreLiveTouchActionStyle(height: 44))
+                        .button(EncoreLiveTouchActionStyle(truncates: true, height: 44))
                 }
             } extra: {
                 if let overview = title?.item.overview {
@@ -471,23 +489,33 @@ struct EncoreChannelsTouchPage: View {
     /// The playing channel's, or what can be done about one that would not play.
     @ViewBuilder private func actions(_ place: EncoreTouchPlace) -> some View {
         if let failure {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { failureActions(failure, place) }
-                if place != .strip { VStack(alignment: .leading, spacing: 8) { failureActions(failure, place) } }
+            let retry = control("channel-retry", "Try again", "arrow.clockwise") { Task { await state.watch(failure.channel, controller: controller) } }
+                .button(EncoreLiveTouchActionStyle(primary: true))
+            let open = failure.itemId.map { itemId in
+                control("channel-open-title", "Open \(failure.title)", "info.circle") { player.openTitle(itemId) }
+            }
+            switch place {
+            case .phone:
+                let more = more.button(EncoreLiveTouchActionStyle(round: true))
+                let open = open?.button(EncoreLiveTouchActionStyle(fill: true))
+                ViewThatFits(in: .horizontal) {
+                    // The name takes what is left, if that is enough to say anything.
+                    HStack(spacing: 8) { retry; open.frame(idealWidth: 120); more }
+                    VStack(spacing: 8) { HStack { retry; Spacer(minLength: 8); more }; open }
+                }
+            case .strip:
+                // The reason beside it needs room as well.
+                HStack(spacing: 8) { retry; open?.button(EncoreLiveTouchActionStyle(fill: true)).frame(maxWidth: 220) }
+            case .beside, .under:
+                let open = open?.button(EncoreLiveTouchActionStyle(truncates: true))
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { retry; open }
+                    VStack(alignment: .leading, spacing: 8) { retry; open }
+                }
             }
         } else {
             EncoreTouchActions(controls: controls, place: place)
         }
-    }
-
-    @ViewBuilder private func failureActions(_ failure: EncoreChannelsState.Failure, _ place: EncoreTouchPlace) -> some View {
-        control("channel-retry", "Try again", "arrow.clockwise") { Task { await state.watch(failure.channel, controller: controller) } }
-            .button(EncoreLiveTouchActionStyle(primary: true))
-        if let itemId = failure.itemId {
-            control("channel-open-title", "Open \(failure.title)", "info.circle") { player.openTitle(itemId) }
-                .button(EncoreLiveTouchActionStyle(fill: place == .phone))
-        }
-        if place == .phone { more.button(EncoreLiveTouchActionStyle(round: true)) }
     }
 
     private func enterFullScreen() { if controller.watching != nil, failure == nil { fullscreen = true } }
@@ -579,9 +607,9 @@ struct EncoreChannelsTouchPage: View {
         EncoreChannelsTouchGuideTools(state: state, controller: controller, nowMs: now, hours: hours)
     }
 
-    @ViewBuilder private func guide(openLater: @escaping (LibraryChannelProgramme) -> Void) -> some View {
+    @ViewBuilder private var guide: some View {
         if channels.isEmpty { noFavourites } else {
-            EncoreChannelsTouchGuide(state: state, controller: controller, nowMs: now, watch: watch, openLater: openLater)
+            EncoreChannelsTouchGuide(state: state, controller: controller, nowMs: now, watch: watch, openLater: { state.reading = $0 })
         }
     }
 
@@ -650,8 +678,9 @@ struct EncoreChannelsTouchPage: View {
     private func menu(_ channel: LibraryChannel, after: @escaping (@escaping () -> Void) -> Void = { $0() }) -> [RemoteChoice] {
         let programme = programme(channel)
         let watching = controller.watching?.id == channel.id
-        return EncoreChannelMenu(channel: channel, watching: watching, joinable: status(channel).joinable, onNow: programme.map(state.name),
-                                 startsOver: !controller.busy && (!watching || controller.resolved?.capabilities.watchFromStart != false), phone: !wide,
+        return EncoreChannelMenu(channel: channel, watching: watching, joining: state.joining?.id == channel.id,
+                                 joinable: status(channel).joinable, onNow: programme.map(state.name),
+                                 startsOver: !controller.busy && (!watching || controller.resolved?.capabilities.watchFromStart != false), unheaded: !headed,
                                  favouritesOnly: state.favouritesOnly, muted: player.muted, pictureInPicture: pictureInPicture.isSupported,
                                  guideOpen: embedded ? guideOpen : nil)
             .choices(.init(
@@ -826,7 +855,11 @@ struct EncoreChannelTouchFullScreen: View {
             PlayerSurface(player: controller.player, pictureInPicture: pictureInPicture, pgsOverlay: nil, allowsPictureInPicture: true)
                 .ignoresSafeArea()
             if guideOpen { EncoreTouchGuideTopBar(exit: exit, stop: controls.stop) }
-            else if controlsVisible, let channel { chrome(channel, programme: programme) }
+            else if let channel { if controlsVisible { chrome(channel, programme: programme) } }
+            else {
+                exit.button(EncoreTouchPillStyle()).padding(.horizontal, 16).padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
             if guideOpen {
                 EncoreTouchGuideOverPicture(remote: remote("hide-guide"), hide: { showGuide(false) }) {
                     EncoreChannelsTouchGuideTools(state: state, controller: controller, nowMs: now, hours: true)
@@ -848,7 +881,7 @@ struct EncoreChannelTouchFullScreen: View {
         .animation(.easeOut(duration: 0.25), value: guideOpen)
         .accessibilityIdentifier("channel-player")
         .onReceive(tick) { _ in now = EncoreChannelsState.nowMs() }
-        .onChange(of: controller.watching?.id) { _, id in now = EncoreChannelsState.nowMs(); if id == nil { close() } }
+        .onChange(of: controller.watching?.id) { _, _ in now = EncoreChannelsState.nowMs() }
         .onChange(of: controller.paused) { _, _ in generation &+= 1 }
         .onChange(of: controller.busy) { _, _ in generation &+= 1 }
         .onChange(of: controller.playbackError) { _, error in if error != nil { close() } }

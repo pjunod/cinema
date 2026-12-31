@@ -14,6 +14,8 @@ struct EncoreTouchControl {
     }
 
     let label: String
+    /// Drawn under a stacked button's symbol where the label is too long for it.
+    var short: String? = nil
     let symbol: String
     var id: String? = nil
     var hint: String? = nil
@@ -24,19 +26,31 @@ struct EncoreTouchControl {
     var waiting = false
     let action: () -> Void
 
-    func button<Style: ButtonStyle>(_ style: Style) -> some View {
-        Button(action: action) { Label(label, systemImage: symbol) }
+    var stackedLabel: String { short ?? label }
+
+    func button<Style: ButtonStyle>(_ style: Style, stacked: Bool = false) -> some View {
+        Button(action: action) { Label(stacked ? stackedLabel : label, systemImage: symbol) }
             .buttonStyle(style)
             .disabled(!enabled || waiting)
             // The page's buttons dim themselves; those over a picture do not.
             .opacity(waiting && !(style is EncoreLiveTouchActionStyle) ? 0.45 : 1)
-            .accessibilityHint(hint ?? "")
-            .accessibilityIdentifier(id ?? "")
+            .accessibilityLabel(label)
+            .accessibilityNamed(id, hint: hint)
             .remoteControl(remote, label: label, enabled: !waiting, activate: action)
     }
 }
 
 extension View {
+    /// Sets only what there is: an empty identifier or hint is still one.
+    @ViewBuilder func accessibilityNamed(_ id: String?, hint: String? = nil) -> some View {
+        switch (id, hint) {
+        case (let id?, let hint?): accessibilityIdentifier(id).accessibilityHint(hint)
+        case (let id?, nil): accessibilityIdentifier(id)
+        case (nil, let hint?): accessibilityHint(hint)
+        case (nil, nil): self
+        }
+    }
+
     /// Registers with the companion remote only what has a key there.
     @ViewBuilder func remoteControl(_ remote: EncoreTouchControl.Remote?, label: String, enabled: Bool = true,
                                     activate: @escaping () -> Void) -> some View {
@@ -101,14 +115,7 @@ struct EncoreTouchActions: View {
                 }
             }
         case .phone:
-            let style = EncoreLiveTouchActionStyle(stacked: true)
-            HStack(spacing: 8) {
-                controls.pause.button(style)
-                controls.stop.button(style)
-                controls.mute.button(style)
-                controls.fullScreen.button(style)
-                controls.more.button(style)
-            }
+            EncoreTouchStackedRow(controls: [controls.pause, controls.stop, controls.mute, controls.fullScreen, controls.more])
         }
     }
 
@@ -127,6 +134,25 @@ struct EncoreTouchActions: View {
         controls.stop.button(EncoreLiveTouchActionStyle())
         controls.mute.button(EncoreLiveTouchActionStyle(round: true))
         controls.captions?.button(EncoreLiveTouchActionStyle(round: true))
+    }
+}
+
+/// Equal buttons, each symbol over its word. A word is whole or not there: where
+/// one of them does not fit, they are all symbols.
+struct EncoreTouchStackedRow: View {
+    let controls: [EncoreTouchControl]
+    @Environment(\.legibilityWeight) private var legibilityWeight
+
+    var body: some View {
+        GeometryReader { row in
+            let words = EncoreLiveTouchMetrics.stackedWordsFit(controls.map(\.stackedLabel), in: row.size.width, bold: legibilityWeight == .bold)
+            HStack(spacing: EncoreLiveTouchMetrics.stackedGap) {
+                ForEach(controls.indices, id: \.self) { index in
+                    controls[index].button(EncoreLiveTouchActionStyle(stacked: true, words: words), stacked: true)
+                }
+            }
+        }
+        .frame(height: EncoreLiveTouchMetrics.stackedHeight)
     }
 }
 
@@ -215,7 +241,7 @@ struct EncoreTouchReading<Actions: View, Extra: View>: View {
                 Button(back.label, action: back.action)
                     .font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.tint).buttonStyle(.plain)
                     .frame(minHeight: 44).contentShape(Rectangle())
-                    .accessibilityIdentifier(back.id ?? "")
+                    .accessibilityNamed(back.id)
                     .remoteControl(back.remote, label: back.label, activate: back.action)
             }
             Text(title).font(.system(size: 26, weight: .bold)).foregroundStyle(Palette.onBg).lineLimit(2)
@@ -320,6 +346,8 @@ struct EncoreTouchPhonePicture<Surface: View, Actions: View>: View {
     let caption: (title: String, line: String)?
     let badge: EncoreLiveTouchBadge?
     var captionId: String? = nil
+    /// The strip's line may take the rows it needs.
+    var wraps = false
     let openFullScreen: () -> Void
     @ViewBuilder let surface: Surface
     @ViewBuilder let actions: Actions
@@ -340,10 +368,11 @@ struct EncoreTouchPhonePicture<Surface: View, Actions: View>: View {
                 if let caption {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(caption.title).font(.system(size: 22, weight: .bold)).lineLimit(1).minimumScaleFactor(0.7)
-                        Text(caption.line).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                        Text(caption.line).font(.system(size: 14, weight: .medium)).lineLimit(strip && wraps ? nil : 1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier(captionId ?? "")
+                    .accessibilityNamed(captionId)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, strip ? 0 : EncoreMetrics.pageMargin).padding(.top, strip ? 0 : 40).padding(.bottom, strip ? 0 : 12)
                     .background { if !strip { LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom) } }
@@ -432,7 +461,7 @@ struct EncoreTouchFavouritesButton: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Favorites only")
         .accessibilityAddTraits(on ? .isSelected : [])
-        .accessibilityIdentifier(id ?? "")
+        .accessibilityNamed(id)
     }
 }
 

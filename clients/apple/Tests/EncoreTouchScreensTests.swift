@@ -8,13 +8,29 @@ import AVFoundation
 /// Answers by path: `/items/70` serves the item. Everything else is 404.
 private final class EncoreTouchHTTP: URLProtocol {
     static var routes: [String: Data] = [:]
-    /// The path the server takes its time over: nothing answers it.
-    static var silent: String?
+    /// The paths the server takes its time over: nothing answers them until released.
+    static var silent: Set<String> = []
+    private static var held: [(path: String, thread: Thread, request: EncoreTouchHTTP)] = []
+    static func isHeld(_ path: String) -> Bool { held.contains { $0.path.hasSuffix(path) } }
+    static func release(_ path: String) {
+        silent.remove(path)
+        let answered = held.filter { $0.path.hasSuffix(path) }
+        held.removeAll { $0.path.hasSuffix(path) }
+        for one in answered { one.request.perform(#selector(answer), on: one.thread, with: nil, waitUntilDone: false) }
+    }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let path = request.url?.path ?? ""
-        if let silent = Self.silent, path.hasSuffix(silent) { return }
+        if Self.silent.contains(where: path.hasSuffix) {
+            let thread = Thread.current
+            DispatchQueue.main.async { Self.held.append((path, thread, self)) }
+            return
+        }
+        answer()
+    }
+    @objc private func answer() {
+        let path = request.url?.path ?? ""
         let body = Self.routes.first { path.hasSuffix($0.key) }?.value
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: body == nil ? 404 : 200, httpVersion: nil,
                                                               headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
@@ -61,7 +77,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         windows.forEach { $0.isHidden = true }
         windows = []
         EncoreTouchHTTP.routes = [:]
-        EncoreTouchHTTP.silent = nil
+        EncoreTouchHTTP.silent = []
         Session.shared.setCredentials(origin: "", token: nil)
         suites.forEach { UserDefaults.standard.removePersistentDomain(forName: $0) }
         UserDefaults.standard.set(savedTheme, forKey: "plurx.theme")
@@ -477,6 +493,14 @@ final class EncoreTouchScreensTests: XCTestCase {
         settle(2)
     }
 
+    /// One picture is on the screen, it has room, and it is the player's.
+    private func assertPicture(_ screen: Screen, _ what: String) {
+        let pictures = videos(screen).compactMap { $0 as? PlayerSurfaceView }
+        XCTAssertEqual(pictures.count, 1, what)
+        XCTAssertTrue(pictures.first?.playerLayer.player === LibraryChannelPlayerController.shared.player, what)
+        XCTAssertGreaterThan(pictures.first?.bounds.width ?? 0, 100, what)
+    }
+
     private func videos(_ screen: Screen) -> [UIView] {
         func visit(_ view: UIView) -> [UIView] { (view.layer.sublayers?.contains { $0 is AVPlayerLayer } == true || view.layer is AVPlayerLayer ? [view] : []) + view.subviews.flatMap(visit) }
         return visit(screen.window)
@@ -550,7 +574,7 @@ final class EncoreTouchScreensTests: XCTestCase {
     func testTheControlsWaitWhileAChannelIsJoined() throws {
         stopChannel()
         _ = serveChannels()
-        EncoreTouchHTTP.silent = "/resolve"
+        EncoreTouchHTTP.silent = ["/resolve"]
         let screen = try showChannels(fixtureModel())
         press("channels:row:northfield", on: screen)
         wait("The join is under way") { LibraryChannelPlayerController.shared.busy }
@@ -633,9 +657,11 @@ final class EncoreTouchScreensTests: XCTestCase {
         let screen = try show(AnyView(page.remoteScope(navigation.activeScope).encoreEnvironment(true).environmentObject(model).environmentObject(navigation)),
                               model: model, navigation: navigation, size: channelsSize)
         wait("The channel is on the page") { self.controls(screen)["channels:channel-stop"] != nil }
-        state.read(later, onPage: isPad, navigation: navigation)
+        // Where the guide leaves it; the page decides how it is read.
+        state.reading = later
         guard isPad else {
             wait("The panel opens") { self.choices(screen).contains("Play now") }
+            XCTAssertNil(state.reading)
             return stopChannel()
         }
         wait("It is read on the page") { self.controls(screen)["channels:later-play"]?.label == "Play now" }
@@ -646,7 +672,203 @@ final class EncoreTouchScreensTests: XCTestCase {
         press("channels:show-playing", on: screen)
         wait("What is playing is back") { self.controls(screen)["channels:later-play"] == nil }
         XCTAssertNotNil(controller.watching)
+
+        // A channel deleted on the server takes the programme being read with it.
+        state.reading = EncoreChannelsState.next(channels[2], in: controller.programmes, afterMs: EncoreChannelsState.nowMs())
+        wait("Another channel's programme is read") { self.controls(screen)["channels:later-play"] != nil }
+        serve(channels.filter { $0.id != "northfield" }, at: "/library-channels")
+        Task { await controller.refresh() }
+        wait("What is playing is back by itself") { state.reading == nil && self.controls(screen)["channels:later-play"] == nil }
+
+        // An upright page has no column for it.
+        state.reading = later
+        wait("Read again") { self.controls(screen)["channels:later-play"] != nil }
+        turn(screen)
+        XCTAssertNil(state.reading)
+        state.reading = later
+        wait("A panel opens instead") { navigation.activeScope == EncoreChannelsState.panelScope }
         stopChannel()
+    }
+
+    // MARK: What a review found
+
+    /// Full screen > From start > back > Stop, before the channel is joined
+    /// again: nothing was watched and nothing is, and full screen still goes.
+    func testStoppingAJoinInFullScreenClosesIt() throws {
+        let screen = try showPlaying()
+        press("channels:channel-full", on: screen)
+        wait("Full screen opens") { self.controls(screen)["channels:player-from-start"] != nil }
+        settle(1.5)
+        let cover = screen.window.rootViewController?.presentedViewController
+        EncoreTouchHTTP.silent = ["/resolve"]
+        press("channels:player-from-start", on: screen)
+        wait("The title's player replaces it", timeout: 60) { self.presented(over: screen).map { $0 !== cover } ?? false }
+        wait("The channel is let go") { LibraryChannelPlayerController.shared.watching == nil }
+        settle(2)
+        screen.window.rootViewController?.dismiss(animated: false)
+        wait("Full screen is back, joining", timeout: 60) { self.controls(screen)["channels:player-stop"] != nil }
+        XCTAssertTrue(LibraryChannelPlayerController.shared.busy)
+        XCTAssertNil(LibraryChannelPlayerController.shared.watching)
+        XCTAssertEqual(controls(screen)["channels:player-close"]?.label, "Exit full screen")
+        settle(1)
+        press("channels:player-stop", on: screen)
+        wait("Full screen closes") { self.presented(over: screen) == nil }
+        wait("The page says what was stopped") { self.controls(screen)["channels:channel-watch"]?.label == "Watch Harbor Nights again" }
+    }
+
+    /// The page can be taken away under full screen: signed out, or the
+    /// server's channels switched off. Neither leaves a player behind.
+    func testFullScreenGoesWithItsPage() throws {
+        for liveTv in [true, false] {
+            for signsOut in [false, true] {
+                let what = (liveTv ? "in Live TV, " : "own tab, ") + (signsOut ? "signed out" : "switched off")
+                stopChannel()
+                let channels = serveChannels(), model = fixtureModel(), navigation = RemoteNavigationCoordinator()
+                usedChannels = true
+                if !liveTv { model.features = ServerFeatures(liveTv: false, recordings: false, sharedLibraries: true, libraryChannels: true) }
+                LiveTvBrowseView.testingStart = .channels
+                let home = SignedIn(model: model) {
+                    HomeView(initialTab: liveTv ? .liveTv : .libraryChannels).environmentObject(model).environmentObject(navigation)
+                        .environmentObject(RemotePlaybackAdapter()).environmentObject(RemoteClientModel()).environmentObject(InvitationClientModel())
+                }
+                let screen = try show(AnyView(home), model: model, navigation: navigation, size: channelsSize)
+                wait("Listed: " + what) { self.controls(screen)["channels:row:harbor"] != nil }
+                watchHarbor(channels[0])
+                press("channels:channel-full", on: screen)
+                wait("Full screen opens: " + what) { self.controls(screen)["channels:player-stop"] != nil }
+                settle(1.5)
+                if signsOut { model.phase = .needLogin } else { model.features.libraryChannels = false }
+                wait("Full screen goes: " + what) { self.presented(over: screen) == nil }
+                wait("The channel stops: " + what) { LibraryChannelPlayerController.shared.watching == nil }
+                leaveChannels()
+                screen.window.isHidden = true
+            }
+        }
+    }
+
+    private struct SignedIn<Home: View>: View {
+        @ObservedObject var model: AppModel
+        @ViewBuilder let home: Home
+        var body: some View { if model.phase == .ready { home } else { Color.black } }
+    }
+
+    /// Under a phone's picture a button's word is whole or not there.
+    func testTheRowsWordsAreWholeOrAllSymbols() throws {
+        let widest = ["Resume", "Stop", "Unmute", "Full screen", "More"]
+        func fits(_ width: CGFloat, bold: Bool = false) -> Bool {
+            EncoreLiveTouchMetrics.stackedWordsFit(widest, in: width - 2 * EncoreMetrics.pageMargin, bold: bold)
+        }
+        for width in [375, 390, 402, 440] as [CGFloat] { XCTAssertTrue(fits(width), "Upright, \(width)") }
+        XCTAssertFalse(fits(293), "Sideways")
+
+        func row(_ words: [String], width: CGFloat) throws -> Data {
+            let row = EncoreTouchStackedRow(controls: zip(words, ["play.fill", "stop.fill", "speaker.slash", "arrow.up", "ellipsis"]).map {
+                EncoreTouchControl(label: $0, symbol: $1) {}
+            }).frame(width: width - 2 * EncoreMetrics.pageMargin)
+            let renderer = ImageRenderer(content: row)
+            renderer.scale = 2
+            let image = try XCTUnwrap(renderer.uiImage)
+            XCTAssertEqual(image.size.height, EncoreLiveTouchMetrics.stackedHeight, "The same height with or without words")
+            return try XCTUnwrap(image.pngData())
+        }
+        let others = ["Resume", "Halt", "Unmute", "Full screen", "More"]
+        XCTAssertNotEqual(try row(widest, width: 375), try row(others, width: 375), "Upright the words are drawn")
+        XCTAssertEqual(try row(widest, width: 293), try row(others, width: 293), "Sideways there is not a word")
+    }
+
+    /// The button is short; what is read out and what the remote shows are not.
+    func testAPausedChannelsButtonSaysResume() throws {
+        let state = EncoreChannelsState(), captions = LiveTvCaptions(), channel = serveChannels()[0]
+        let controller = LibraryChannelPlayerController.testingAttached(to: channel)
+        controller.handleAudioSessionEvent(.routeChange(revokesIntent: true))
+        let player = EncoreChannelTouchPlayer(pictureInPicture: PictureInPictureController(), captions: captions, muted: false, toggleMute: {},
+                                              watchFromStart: { _, _ in }, openTitle: { _ in }, edit: { _ in })
+        let more = EncoreTouchControl(label: "More", symbol: "ellipsis") {}
+        let pause = encoreChannelControls(id: "", remote: "", state: state, controller: controller, captions: captions, player: player, nowMs: 0,
+                                          openCaptions: {}, fullScreen: {}, more: more).pause
+        XCTAssertEqual(pause.stackedLabel, "Resume")
+        XCTAssertEqual(pause.label, "Resume live")
+    }
+
+    /// A Max phone on its side is as wide as an iPad but draws no heading, so
+    /// no star: More has what the star does.
+    func testMoreOffersFavoritesOnlyWhereThereIsNoStar() throws {
+        let screen = try showPlaying()
+        func offered() -> Bool {
+            press("channels:channel-more", on: screen)
+            wait("More opens") { self.choices(screen).contains("Refresh channels") }
+            let offered = choices(screen).contains("Favorites only")
+            screen.window.rootViewController?.dismiss(animated: false)
+            wait("More closes") { screen.navigation.activeScope != EncoreChannelsState.panelScope }
+            settle(0.5)
+            return offered
+        }
+        XCTAssertEqual(offered(), !isPad, "An iPad's heading has the star")
+        screen.window.rootViewController?.traitOverrides.horizontalSizeClass = .regular
+        screen.window.frame = CGRect(x: 0, y: 0, width: 956, height: 440)
+        settle(2)
+        XCTAssertTrue(offered(), "Wide and low")
+        try snapshot(screen, "channels-playing-low")
+        stopChannel()
+    }
+
+    /// Stop has let go before the server answers, so nothing it does later can
+    /// touch the channel asked for in the meantime.
+    func testAJoinDuringAStopIsNotTheStopsToEnd() async throws {
+        let channels = serveChannels(), now = Int64(Date().timeIntervalSince1970 * 1_000)
+        serve(LibraryChannelResolved(
+            source: "local", channelId: "harbor", definitionRevision: 1, generationId: "g",
+            occurrence: LibraryChannelOccurrence(cycle: 0, ordinal: 1), serverNowMs: now, startsAtMs: now - 60_000, endsAtMs: now + 3_600_000,
+            itemId: 501, fileId: 501, positionMs: 60_000,
+            capabilities: LibraryChannelCapabilities(joinSchedule: true, watchFromStart: true, seekWhileFollowing: false, record: false)),
+              at: "/library-channels/harbor/resolve")
+        serve(Decision(fileId: 501, method: "direct_play", playUrl: "/file"), at: "/files/501/decision")
+        serve(LibraryChannelSession(
+            playback: HlsStart(sessionId: "s2", playlistUrl: "/hls/s2/index.m3u8"),
+            libraryChannel: LibraryChannelPlaybackPurpose(channelId: "harbor", generationId: "g", cycle: 0, ordinal: 1, tuneSequence: 2,
+                                                          startsAtMs: now - 60_000, endsAtMs: now + 3_600_000)), at: "/library-channels/harbor/sessions")
+        func until(_ what: String, _ ready: () -> Bool) async {
+            for _ in 0..<3_000 where !ready() { try? await Task.sleep(nanoseconds: 10_000_000) }
+            XCTAssertTrue(ready(), what)
+        }
+        let controller = LibraryChannelPlayerController(), state = EncoreChannelsState(), model = fixtureModel()
+        await controller.load(model: model) // stops once
+        await state.watch(channels[0], controller: controller)
+        XCTAssertEqual(controller.watching?.id, "harbor")
+
+        // A second Stop while another channel was on its way over this one.
+        EncoreTouchHTTP.silent = ["/hls/s2", "/northfield/resolve"]
+        let replaced = Task { await state.watch(channels[2], controller: controller) }
+        await until("Another is being joined") { EncoreTouchHTTP.isHeld("/northfield/resolve") }
+        let first = Task { await state.stopWatching(controller: controller) }
+        await until("The server is told") { EncoreTouchHTTP.isHeld("/hls/s2") }
+        XCTAssertNil(controller.watching, "Let go at once")
+        XCTAssertEqual(state.stopped?.channelId, "northfield")
+        let second = Task { await state.stopWatching(controller: controller) }
+        await second.value
+        XCTAssertEqual(state.stopped?.channelId, "northfield", "Still what the viewer stopped")
+
+        let again = Task { await state.watch(channels[2], controller: controller) }
+        await until("It is being joined again") { controller.busy }
+        EncoreTouchHTTP.release("/hls/s2")
+        await first.value
+        XCTAssertTrue(controller.busy, "The join is still under way")
+        XCTAssertEqual(state.joining?.id, "northfield")
+        EncoreTouchHTTP.release("/northfield/resolve")
+        await again.value
+        await replaced.value
+        await controller.stop()
+    }
+
+    /// A stopped channel that is deleted is not offered again.
+    func testADeletedChannelIsNotOfferedAgain() throws {
+        let screen = try showPlaying()
+        press("channels:channel-stop", on: screen)
+        wait("It is offered again") { self.controls(screen)["channels:channel-watch"]?.label == "Watch Harbor Nights again" }
+        serve(serveChannels().filter { $0.id != "harbor" }, at: "/library-channels")
+        Task { await LibraryChannelPlayerController.shared.refresh() }
+        wait("Another is offered") { self.controls(screen)["channels:channel-watch"]?.label == "Watch Northfield Day" }
+        XCTAssertNotNil(controls(screen)["channels:channel-more"])
     }
 
     /// A Max phone turned on its side reads as a wide window, and an iPad's
@@ -663,6 +885,7 @@ final class EncoreTouchScreensTests: XCTestCase {
             screen.window.rootViewController?.traitOverrides.horizontalSizeClass = width
             settle(1.5)
             XCTAssertNotNil(LibraryChannelPlayerController.shared.watching, "width class \(width.rawValue)")
+            assertPicture(screen, "width class \(width.rawValue)")
         }
         press("channels:channel-full", on: screen)
         wait("Full screen opens") { self.controls(screen)["channels:player-play"] != nil }
@@ -670,6 +893,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         settle(1.5)
         XCTAssertNotNil(LibraryChannelPlayerController.shared.watching)
         XCTAssertNotNil(screen.window.rootViewController?.presentedViewController, "Full screen stays")
+        assertPicture(screen, "full screen")
         stopChannel()
     }
 
@@ -728,6 +952,35 @@ final class EncoreTouchScreensTests: XCTestCase {
         settle(1.5)
         XCTAssertTrue(hasAmberButton(screen), "Try again is the main action")
         try snapshot(screen, "states-channels-cannot-play")
+    }
+
+    /// A long name ends inside its button; the whole of it is still read out.
+    func testALongNameStaysInsideItsButton() throws {
+        stopChannel()
+        _ = serveChannels(broken: true)
+        let long = "The Extraordinarily Long Journey of the Very Last Lighthouse Keeper on the Northern Harbor Wall"
+        var file = Self.file(501)
+        file.available = false
+        serve(ItemDetail(item: Self.film(501, long, 2024, 2160), files: [file]), at: "/items/501")
+        let screen = try showChannels(fixtureModel())
+        wait("The title is read") { self.controls(screen)["channels:channel-watch"] != nil }
+        settle(2)
+        press("channels:channel-watch", on: screen)
+        for (size, name) in [("Expand list", "long-name"), ("Show picture", "long-name-expanded")] {
+            wait("The failure is on the page, " + name) {
+                self.controls(screen)["channels:channel-open-title"]?.label == "Open " + long && self.controls(screen)["channels:guide-size"]?.label == size
+            }
+            settle(1.5)
+            for key in ["channels:channel-retry", "channels:channel-open-title"] {
+                let frame = try XCTUnwrap(controls(screen)[key]).frame
+                XCTAssertGreaterThan(frame.width, 44, key + name)
+                XCTAssertGreaterThanOrEqual(frame.minX, 16, key + name)
+                XCTAssertLessThanOrEqual(frame.maxX, screen.window.bounds.width - 16, key + name)
+                XCTAssertTrue(isClear(leftOf: frame, on: screen), key + name)
+            }
+            try snapshot(screen, "states-channels-" + name)
+            if size == "Expand list" { press("channels:guide-size", on: screen) }
+        }
     }
 
     /// The server stops answering with nothing read. The players are shared, so
@@ -802,19 +1055,7 @@ final class EncoreTouchScreensTests: XCTestCase {
     /// A filled amber button: 24 rows on end with 40 points of amber in each.
     /// Progress lines and tinted words are far thinner.
     private func hasAmberButton(_ screen: Screen) -> Bool {
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.preferredRange = .standard
-        let window = screen.window
-        let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
-            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
-        }
-        guard let source = image.cgImage else { return false }
-        let width = source.width, height = source.height
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?
-            .draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let (pixels, width, height) = pixels(screen) else { return false }
         var rows = 0
         for y in 0..<height {
             var amber = 0
@@ -826,6 +1067,35 @@ final class EncoreTouchScreensTests: XCTestCase {
             if rows >= 24 { return true }
         }
         return false
+    }
+
+    /// Nothing is drawn just outside a button: a word too long for one runs
+    /// over both its ends, and its frame does not say so.
+    private func isClear(leftOf frame: CGRect, on screen: Screen) -> Bool {
+        guard let (pixels, width, _) = pixels(screen) else { return false }
+        var seen: [Int] = []
+        for y in Int(frame.midY) - 8...Int(frame.midY) + 8 {
+            for x in Int(frame.minX) - 6..<Int(frame.minX) - 2 { seen.append(Int(pixels[(y * width + x) * 4])) }
+        }
+        return (seen.max() ?? 255) - (seen.min() ?? 0) < 16
+    }
+
+    /// The window at one pixel a point.
+    private func pixels(_ screen: Screen) -> (pixels: [UInt8], width: Int, height: Int)? {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        let window = screen.window
+        let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        guard let source = image.cgImage else { return nil }
+        let width = source.width, height = source.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?
+            .draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return (pixels, width, height)
     }
 
     private func snapshot(_ screen: Screen, _ name: String) throws {
