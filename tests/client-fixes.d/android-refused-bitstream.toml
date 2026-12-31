@@ -1,0 +1,16 @@
+# A bitstream the output advertises and refuses to play (AM9 Pro and receivers).
+[[fixes]]
+id = "android.refused-bitstream-converts-sound"
+commits = ["63c83cc96ab67274bfd14745c139dcf468ad0b9e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackPolicy.kt"
+source_anchor = "bitstreamRefused: () -> Boolean"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioSinkPolicyTest.kt"
+test_anchor = "fun aRefusedBitstreamCostsTheSoundFormatAndNotThePicture()"
+
+[[fixes]]
+id = "android.route-read-after-hls-attach"
+commits = ["63c83cc96ab67274bfd14745c139dcf468ad0b9e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "display mode switched for the start drops HDMI"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RefusedCreateIncumbentTest.kt"
+test_anchor = "fun aRouteThatChangedBeforeTheSessionArrivedIsReadOnceItHas()"
