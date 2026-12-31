@@ -3194,7 +3194,9 @@ pub(crate) async fn materialize_loop(state: AppState) {
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+mod tests;
+#[cfg(test)]
+pub(super) use tests::write_test_image;
 
 #[cfg(test)]
 mod reconciliation_scope_tests;

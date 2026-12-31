@@ -781,7 +781,7 @@ async fn sharing_source_answers_the_viewer_who_ordered_a_poster_with_that_poster
     let _serial = BODY_FIXTURES.lock().await;
     let _art_serial = super::super::shared_artwork::ART_FIXTURES.lock().await;
     let (fixture, key, resource) = art_fixture().await;
-    super::super::images::tests::write_test_image(
+    super::super::images::write_test_image(
         &fixture.state.artwork_dir.join("fixture.png"),
         "color=c=blue:s=640x960",
         &["-frames:v", "1"],
