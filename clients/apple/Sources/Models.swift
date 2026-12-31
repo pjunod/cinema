@@ -524,6 +524,16 @@ enum PosterSize: String, CaseIterable, Identifiable {
 /// One browse destination. In category mode this merges several shares (and,
 /// once Phase 4 lands, their replicated cluster storage) into one Movies or TV
 /// grid while retaining each item's library provenance.
+/// `GET /api/v1/home/previews`.
+struct HomePreviews: Decodable {
+    struct Preview: Decodable {
+        let library: Library
+        var items: [Item] = []
+        var total = 0
+    }
+    var libraries: [Preview] = []
+}
+
 struct LibraryCollection: Identifiable, Hashable {
     let id: String
     let title: String

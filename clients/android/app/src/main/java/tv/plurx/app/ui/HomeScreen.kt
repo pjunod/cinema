@@ -4,6 +4,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import tv.plurx.app.ui.components.TvTextButton
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.runtime.key
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -66,11 +71,13 @@ import tv.plurx.app.data.BingeCopy
 import tv.plurx.app.data.Features
 import tv.plurx.app.data.HomeSection
 import tv.plurx.app.data.homeSections
-import tv.plurx.app.data.HomeGrouping
+import tv.plurx.app.data.SHORTCUTS_KEY
+import tv.plurx.app.data.ShortcutTarget
+import tv.plurx.app.data.fromSource
+import tv.plurx.app.data.shortcutTiles
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.Library
 import tv.plurx.app.data.ThemeId
-import tv.plurx.app.ui.components.ChoicePicker
 import tv.plurx.app.ui.components.LoadingBox
 import tv.plurx.app.ui.components.MediaFactChip
 import tv.plurx.app.ui.components.MediaRow
@@ -83,19 +90,14 @@ import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.components.imageUrl
 import tv.plurx.app.ui.components.itemResolutionFact
 import tv.plurx.app.ui.theme.Accent
+import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.Palette
 import tv.plurx.app.ui.theme.VideoChrome
 import tv.plurx.app.remote.*
 
-/** The "Group by" picker's place in the vertical D-pad chain. */
-private const val GROUPING_KEY = "grouping"
-
-private data class HomeCollection(
-    val title: String,
-    val libraries: List<Library>,
-    val items: List<Item>,
-)
+/** The Customize Home button's place at the end of a television page. */
+private const val CUSTOMIZE_KEY = "customize"
 
 
 /** The optional sections Home links to from its header, each behind a server switch. */
@@ -122,6 +124,7 @@ internal fun homeHeaderRemoteKeys(features: Features): List<String> = buildList 
     val sections = homeHeaderSections(features)
     add("home:search")
     if (HomeHeaderSection.LiveTv in sections) add("home:live")
+    add("home:customize")
     if (HomeHeaderSection.SharedLibraries in sections) add("home:shared")
 }
 
@@ -141,6 +144,8 @@ fun HomeScreen(
     onOpenLibraryChannels: () -> Unit = {},
     onOpenSharedLibraries: () -> Unit = {},
     onOpenRow: (id: Long, title: String) -> Unit = { _, _ -> },
+    /** Opens another server's library by its route (`sharedLibraryRoute`). */
+    onOpenSharedLibrary: (route: String) -> Unit = {},
 ) {
     val state by vm.home.collectAsStateWithLifecycle()
     val preferences by vm.preferences.collectAsStateWithLifecycle()
@@ -149,12 +154,14 @@ fun HomeScreen(
     // Marquee's shell carries the destinations this header would repeat
     // (search, settings, Live TV, recordings, channels, shared libraries).
     //
+    var customizing by rememberSaveable { mutableStateOf(false) }
+    if (customizing) CustomizeHome(vm) { customizing = false }
     // Marquee TV focus map (design reference §3):
     //   default  → first card of the first visible shelf (Continue watching
     //              when the server's Home order puts it first), once per visit
     //   Up       → previous shelf (its View all, then its cards); from the
     //              first shelf, the top tab pill on the selected tab
-    //   Down     → next shelf; the Group by picker is one stop in the chain
+    //   Down     → next shelf; Customize Home is the stop after the last
     //   Left/Right → within a shelf; each shelf restores its last card
     //   Back     → the NavHost (Home is a root, so Back leaves the app)
     val marquee = preferences.layout.marqueeFamily
@@ -206,6 +213,7 @@ fun HomeScreen(
             onOpenRecordings = onOpenRecordings,
             onOpenLibraryChannels = onOpenLibraryChannels,
             features = features,
+            onCustomize = { customizing = true },
         )
 
         if (!meridian && !marquee && HomeHeaderSection.SharedLibraries in homeHeaderSections(features)) SharedLibrariesEntry(onOpenSharedLibraries)
@@ -224,7 +232,6 @@ fun HomeScreen(
                 Text(state.error!!, color = Muted)
             }
             else -> {
-                val collections = homeCollections(state.libraries, state.libraryItems, preferences.homeGrouping)
                 // Other servers' titles join Encore's row. Arriving after the page
                 // was drawn, they neither take the featured place from the title
                 // already under the viewer nor move the row the remote is in.
@@ -234,11 +241,30 @@ fun HomeScreen(
                 SideEffect { if (shared.any { it.isNotEmpty() }) sharedShown = true }
                 val inProgress = mergeContinueWatching(state.hubs.continue_watching, shared)
                 // Every vertical stop on this page, in the order a D-pad walks
-                // them. The "Group by" picker is one of them: it used to sit
-                // between the hub shelves and the library shelves while their
-                // up/down pointed straight past it at each other, so the only
-                // way to change the grouping was to have a touchscreen.
-                val sections = remember(state.homeRows) { homeSections(state.homeRows) }
+                // them.
+                val sections = remember(state.homeRows, state.libraries, state.homeRowsFailed) {
+                    homeSections(state.homeRows, state.libraries, state.homeRowsFailed)
+                }
+                val libraryById = state.libraries.associateBy { it.id }
+                val tiles = sections.filterIsInstance<HomeSection.Shortcuts>().firstOrNull()
+                    ?.let { shortcutTiles(it.tiles, state.libraries, state.homeShared.names, features) }.orEmpty()
+                // A shared library's row is its server's first page; none while that server is away.
+                fun sharedItems(key: String): List<Item> =
+                    if (features.shared_libraries) state.homeShared.items[key].orEmpty() else emptyList()
+                // The header's button is Standard's. Elsewhere a television ends
+                // its page with one, and touch puts it at the top.
+                val standard = !meridian && !marquee
+                val customizeAtEnd = !standard && formFactor == FormFactor.Television
+                fun openShortcut(target: ShortcutTarget) {
+                    when (target) {
+                        is ShortcutTarget.LocalLibrary -> onOpenCollection(target.library.name, listOf(target.library))
+                        is ShortcutTarget.Shared -> state.homeShared.libraries[target.key]?.let { onOpenSharedLibrary(sharedLibraryRoute(it)) }
+                        ShortcutTarget.LiveTv -> onOpenLiveTv()
+                        ShortcutTarget.Recordings -> onOpenRecordings()
+                        ShortcutTarget.Channels -> onOpenLibraryChannels()
+                        is ShortcutTarget.Row -> onOpenRow(target.id, target.title)
+                    }
+                }
                 val builtIns = sections.filterIsInstance<HomeSection.BuiltIn>().map { it.key }.toSet()
                 var featured by remember { mutableStateOf<Long?>(null) }
                 val feature = if (!stills) null else {
@@ -257,6 +283,9 @@ fun HomeScreen(
                     sections.forEach { section ->
                         when (section) {
                             is HomeSection.CustomRow -> if (section.row.items.isNotEmpty()) add("custom-${section.id}")
+                            is HomeSection.LibraryRow -> if (section.libraryId in libraryById && !state.libraryItems[section.libraryId].isNullOrEmpty()) add("library-${section.libraryId}")
+                            is HomeSection.SharedRow -> if (sharedItems(section.key).isNotEmpty()) add(section.key)
+                            is HomeSection.Shortcuts -> if (tiles.isNotEmpty()) add(SHORTCUTS_KEY)
                             is HomeSection.BuiltIn -> when (section.key) {
                                 "continue_watching" -> if (continueShelfItems.isNotEmpty()) add("continue")
                                 "next_up" -> if (state.hubs.next_up.isNotEmpty()) add("next")
@@ -264,20 +293,32 @@ fun HomeScreen(
                                 "watchlist" -> if (state.watchlist.isNotEmpty()) add("watchlist")
                                 "favorites" -> if (state.favorites.isNotEmpty()) add("favorites")
                                 "recently_added" -> if (state.hubs.recently_added.isNotEmpty()) add("recent")
-                                "libraries" -> {
-                                    if (state.libraries.isNotEmpty() && !touch) add(GROUPING_KEY)
-                                    collections.filter { it.items.isNotEmpty() }.forEach { add("collection-${it.title}") }
-                                }
                             }
                         }
                     }
+                    if (customizeAtEnd) add(CUSTOMIZE_KEY)
                 }
                 RemoteOrder(buildList {
+                    if (!standard && !customizeAtEnd) add("home:customize")
                     if (stills) { if (feature != null) listOfNotNull(FEATURE_PLAY, FEATURE_DETAILS, FEATURE_START_OVER.takeUnless { touch }).forEach { add("home:feature:$it") } }
                     else if (meridian) addAll(listOf("meridian:feature:play", "meridian:feature:details")) else if (!marquee) addAll(homeHeaderRemoteKeys(features))
                     sections.forEach { section ->
                         when (section) {
                             is HomeSection.CustomRow -> section.row.items.forEach { add("row:custom-" + section.id + ":item:" + it.id) }
+                            is HomeSection.LibraryRow -> {
+                                val items = state.libraryItems[section.libraryId].orEmpty()
+                                if (items.isNotEmpty()) {
+                                    val key = "row:collection:" + section.libraryId
+                                    add("$key:all"); items.forEach { add("$key:item:" + it.id) }
+                                }
+                            }
+                            is HomeSection.SharedRow -> sharedItems(section.key).let { items ->
+                                if (items.isNotEmpty()) {
+                                    val key = "row:collection:" + section.key
+                                    add("$key:all"); items.forEach { add("$key:item:" + it.id) }
+                                }
+                            }
+                            is HomeSection.Shortcuts -> tiles.forEach { add(shortcutRemoteKey(it)) }
                             is HomeSection.BuiltIn -> when (section.key) {
                                 "continue_watching" -> continueShelfItems.forEach { add(sharedContinueKey(it) ?: ("row:Continue watching:item:" + it.id)) }
                                 "next_up" -> state.hubs.next_up.forEach { add("row:Next up:item:" + it.id) }
@@ -285,16 +326,10 @@ fun HomeScreen(
                                 "watchlist" -> state.watchlist.forEach { add("row:Watchlist:item:" + it.id) }
                                 "favorites" -> state.favorites.forEach { add("row:Favorites:item:" + it.id) }
                                 "recently_added" -> state.hubs.recently_added.forEach { add("row:Recently added:item:" + it.id) }
-                                "libraries" -> {
-                                    if (!touch) add("choice:Group by")
-                                    collections.forEach { collection ->
-                                        val key = "collection:" + collection.libraries.joinToString(",") { it.id.toString() }
-                                        add("row:" + key + ":all"); collection.items.forEach { add("row:" + key + ":item:" + it.id) }
-                                    }
-                                }
                             }
                         }
                     }
+                    if (customizeAtEnd) add("home:customize")
                 }.distinct().take(16384))
                 val shelfFocus = remember(visibleShelfKeys) {
                     visibleShelfKeys.associateWith { FocusRequester() }
@@ -302,15 +337,18 @@ fun HomeScreen(
                 // Home arrived with focus nowhere: the first D-pad press was
                 // spent finding a starting point rather than moving from one.
                 // The first VISIBLE shelf, so this can never aim at a
-                // requester whose row was not composed — and once, because
+                // requester whose row was not composed — the button that ends
+                // the page only when there is nothing else — and once, because
                 // loadHome() runs on every return from the player and a hub
                 // gaining a row would otherwise yank focus back to the top.
                 val fallbackFocus = remember { FocusRequester() }
                 val featureFocus = remember { FocusRequester() }
                 var claimedInitialFocus by rememberSaveable { mutableStateOf(false) }
+                val firstShelf = visibleShelfKeys.firstOrNull { it != CUSTOMIZE_KEY }
+                    ?: CUSTOMIZE_KEY.takeIf { it in visibleShelfKeys && state.hubsLanded && !state.loading }
                 RequestInitialFocus(
-                    if (meridian) featureFocus else shelfFocus[visibleShelfKeys.firstOrNull()] ?: fallbackFocus,
-                    enabled = theater == null && !claimedInitialFocus && visibleShelfKeys.isNotEmpty(),
+                    if (meridian) featureFocus else shelfFocus[firstShelf] ?: fallbackFocus,
+                    enabled = theater == null && !claimedInitialFocus && firstShelf != null,
                     onFocusRequested = { claimedInitialFocus = true },
                 )
                 fun previousShelf(key: String): FocusRequester? {
@@ -336,16 +374,13 @@ fun HomeScreen(
                 // that rescue never runs.
                 //
                 // The alternative — drop the explicit chain and let spatial
-                // search do the vertical walk — loses the "Group by" picker:
-                // it is right-aligned, so from a card on the left of a shelf
-                // the beam heuristic prefers the full-width shelf below it and
-                // steps straight past. §7.1 asks for the picker to be
-                // reachable, so the chain stays and the container stops being
-                // lazy.
+                // search do the vertical walk — steps past any narrow stop that
+                // is not under the focused card. So the chain stays and the
+                // container stops being lazy.
                 //
-                // The cost is bounded: this list holds three hub shelves, the
-                // picker, and one shelf per library (or per library *kind*,
-                // which is a handful) — and each shelf is still a `LazyRow`, so
+                // The cost is bounded: this list holds the hub shelves and one
+                // shelf per library the reader placed as a row — and each shelf
+                // is still a `LazyRow`, so
                 // per-shelf composition stays bounded by screen width rather
                 // than by the 24 items it was handed. If a library count ever
                 // reaches the dozens this needs revisiting.
@@ -357,7 +392,59 @@ fun HomeScreen(
                 }
                 val shelves: @Composable () -> Unit = {
                     sections.forEach { section ->
-                        when (section) {
+                        key(section.key) { when (section) {
+                            is HomeSection.Shortcuts -> if (tiles.isNotEmpty()) {
+                                Shelf(SHORTCUTS_KEY) {
+                                    ShortcutRow(
+                                        tiles,
+                                        rowFocusRequester = shelfFocus[SHORTCUTS_KEY],
+                                        previousRowFocusRequester = previousShelf(SHORTCUTS_KEY),
+                                        nextRowFocusRequester = nextShelf(SHORTCUTS_KEY),
+                                        onOpen = ::openShortcut,
+                                    )
+                                }
+                            }
+                            is HomeSection.LibraryRow -> libraryById[section.libraryId]?.let { library ->
+                                val rowKey = "library-${library.id}"
+                                val items = state.libraryItems[library.id].orEmpty()
+                                Shelf(rowKey) {
+                                MediaRow(
+                                    title = library.name,
+                                    remoteKey = "collection:${library.id}",
+                                    items = items,
+                                    posterWidth = posterWidth,
+                                    onViewAll = { onOpenCollection(library.name, listOf(library)) },
+                                    cardModifier = held(rowKey, library.name, items),
+                                    revealItem = theater?.reveal(rowKey),
+                                    rowFocusRequester = shelfFocus[rowKey],
+                                    previousRowFocusRequester = previousShelf(rowKey),
+                                    nextRowFocusRequester = nextShelf(rowKey),
+                                    onOpen = { onOpenItem(it.id) },
+                                )
+                                }
+                            }
+                            is HomeSection.SharedRow -> state.homeShared.libraries[section.key]?.let { library ->
+                                val items = sharedItems(section.key)
+                                val from = fromSource(library.sourceName)
+                                val title = library.name.ifBlank { from.removePrefix("From ") }
+                                Shelf(section.key) {
+                                MediaRow(
+                                    title = title,
+                                    note = from,
+                                    remoteKey = "collection:" + section.key,
+                                    items = items,
+                                    posterWidth = posterWidth,
+                                    markShared = true,
+                                    onViewAll = { onOpenSharedLibrary(sharedLibraryRoute(library)) },
+                                    cardModifier = held(section.key, title, items),
+                                    revealItem = theater?.reveal(section.key),
+                                    rowFocusRequester = shelfFocus[section.key],
+                                    previousRowFocusRequester = previousShelf(section.key),
+                                    nextRowFocusRequester = nextShelf(section.key),
+                                    onOpen = { onOpenItem(it.id) },
+                                )
+                                }
+                            }
                             is HomeSection.CustomRow -> {
                                 val rowKey = "custom-${section.id}"
                                 Shelf(rowKey) {
@@ -481,56 +568,22 @@ fun HomeScreen(
                     )
                     }
                                 }
-                                "libraries" -> {
-                    // Encore keeps this choice in Settings alone, off the television.
-                    if (state.libraries.isNotEmpty() && !touch) {
-                        Shelf(GROUPING_KEY) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = side, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.End,
-                        ) {
-                            ChoicePicker(
-                                label = "Group by",
-                                value = preferences.homeGrouping,
-                                options = HomeGrouping.entries,
-                                optionLabel = { it.label },
-                                onSelect = vm::setHomeGrouping,
-                                compact = theater != null,
-                                modifier = Modifier
-                                    .then(if (theater != null) Modifier else Modifier.fillMaxWidth(if (formFactor == FormFactor.Compact) 1f else .32f))
-                                    .then(
-                                        shelfFocus[GROUPING_KEY]
-                                            ?.let { Modifier.focusRequester(it) } ?: Modifier,
-                                    )
-                                    .focusProperties {
-                                        previousShelf(GROUPING_KEY)?.let { up = it }
-                                        nextShelf(GROUPING_KEY)?.let { down = it }
-                                    },
-                            )
-                        }
-                        }
+                                else -> Unit
+                            }
+                        } }
                     }
 
-                    collections.forEach { collection ->
-                        val key = "collection-${collection.title}"
-                        Shelf(key) {
-                        MediaRow(
-                            title = collection.title,
-                            remoteKey = "collection:" + collection.libraries.joinToString(",") { it.id.toString() },
-                            items = collection.items,
-                            posterWidth = posterWidth,
-                            onViewAll = { onOpenCollection(collection.title, collection.libraries) },
-                            cardModifier = held(key, collection.title, collection.items),
-                            revealItem = theater?.reveal(key),
-                            rowFocusRequester = shelfFocus[key],
-                            previousRowFocusRequester = previousShelf(key),
-                            nextRowFocusRequester = nextShelf(key),
-                            onOpen = { onOpenItem(it.id) },
-                        )
-                        }
-                    }
-                                }
-                                else -> Unit
+                    if (customizeAtEnd) Shelf(CUSTOMIZE_KEY) {
+                        Box(Modifier.fillMaxWidth().padding(horizontal = side, vertical = 12.dp)) {
+                            TvTextButton(
+                                onClick = { customizing = true },
+                                modifier = (shelfFocus[CUSTOMIZE_KEY]?.let { Modifier.focusRequester(it) } ?: Modifier)
+                                    .focusProperties { previousShelf(CUSTOMIZE_KEY)?.let { up = it } }
+                                    .remoteAction("home:customize", "Customize Home") { customizing = true; RemoteOutcome.Applied },
+                            ) {
+                                Icon(Icons.Filled.Tune, contentDescription = null, tint = Muted)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Customize Home")
                             }
                         }
                     }
@@ -551,15 +604,17 @@ fun HomeScreen(
                         feature = feature,
                         shelves = shelfFocus,
                         arrivalIds = when (opened) {
-                            null, GROUPING_KEY -> emptyList()
+                            null, SHORTCUTS_KEY, CUSTOMIZE_KEY -> emptyList()
                             "continue" -> continueShelfItems
                             "next" -> state.hubs.next_up
                             "binging" -> state.binging?.let { binging -> binging.cards.mapNotNull { binging.shows[it.show] } }.orEmpty()
                             "watchlist" -> state.watchlist
                             "favorites" -> state.favorites
                             "recent" -> state.hubs.recently_added
-                            else -> collections.firstOrNull { "collection-${it.title}" == opened }?.items
-                                ?: sections.filterIsInstance<HomeSection.CustomRow>().firstOrNull { "custom-${it.id}" == opened }?.row?.items.orEmpty()
+                            else -> sections.filterIsInstance<HomeSection.LibraryRow>().firstOrNull { "library-${it.libraryId}" == opened }
+                                ?.let { state.libraryItems[it.libraryId] }
+                                ?: sections.filterIsInstance<HomeSection.CustomRow>().firstOrNull { "custom-${it.id}" == opened }?.row?.items
+                                ?: sharedItems(opened)
                         }.map { it.id },
                         facts = vm::titleFacts,
                         onPlay = { startOver -> feature?.let { if (startOver) onStartOverFeatured(it.item.id) else onPlayFeatured(it.item.id) } },
@@ -567,11 +622,19 @@ fun HomeScreen(
                         content = shelves,
                     )
                 } else if (touch) EncoreTouchHome(refreshing = state.loading, onRefresh = vm::loadHome) {
-                    feature?.let {
+                    // Over the featured picture's corner; on its own line without one.
+                    if (feature == null) CustomizeHomeLine(side) { customizing = true }
+                    else Box {
                         EncoreTouchFeature(
-                            it, onPlay = { onPlayFeatured(it.item.id) }, onDetails = { onOpenItem(it.item.id) },
+                            feature, onPlay = { onPlayFeatured(feature.item.id) }, onDetails = { onOpenItem(feature.item.id) },
                             facts = vm::titleFacts,
                         )
+                        CustomizeHomeButton(
+                            Modifier.align(Alignment.TopEnd)
+                                .then(if (formFactor == FormFactor.Expanded) Modifier.statusBarsPadding() else Modifier)
+                                .padding(end = side + 4.dp, top = 4.dp)
+                                .background(Bg.copy(alpha = 0.7f), CircleShape),
+                        ) { customizing = true }
                     }
                     shelves()
                 } else Column(
@@ -579,6 +642,7 @@ fun HomeScreen(
                         .verticalScroll(rememberScrollState())
                         .padding(bottom = 32.dp + LocalShellInsets.current.bottom)
                 ) {
+                    if (!standard && !customizeAtEnd) CustomizeHomeLine(side) { customizing = true }
                     if (meridian || formFactor == FormFactor.Compact) {
                         ((state.hubs.continue_watching.takeIf { "continue_watching" in builtIns })?.firstOrNull() ?: (state.hubs.recently_added.takeIf { "recently_added" in builtIns })?.firstOrNull())?.let { featured ->
                             if (meridian) MeridianFeature(featured, side, featureFocus = featureFocus, onPlay = { onPlayFeatured(featured.id) }, onDetails = { onOpenItem(featured.id) })
@@ -589,6 +653,24 @@ fun HomeScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CustomizeHomeButton(modifier: Modifier = Modifier, onClick: () -> Unit) {
+    TvIconButton(
+        onClick = onClick,
+        modifier = modifier.remoteAction("home:customize", "Customize Home") { onClick(); RemoteOutcome.Applied },
+    ) {
+        Icon(Icons.Filled.Tune, contentDescription = "Customize Home", tint = Muted)
+    }
+}
+
+/** The button on a line of its own, at the trailing edge: touch layouts without a header. */
+@Composable
+private fun CustomizeHomeLine(side: Dp, onClick: () -> Unit) {
+    Box(Modifier.fillMaxWidth().padding(horizontal = side - 8.dp), contentAlignment = Alignment.CenterEnd) {
+        CustomizeHomeButton(onClick = onClick)
     }
 }
 
@@ -731,6 +813,7 @@ internal fun HomeTopBar(
     onOpenRecordings: () -> Unit = {},
     onOpenLibraryChannels: () -> Unit = {},
     features: Features = Features(),
+    onCustomize: () -> Unit = {},
 ) {
     val brand: @Composable () -> Unit = {
         Text(
@@ -777,6 +860,7 @@ internal fun HomeTopBar(
                 Icon(Icons.Filled.VideoLibrary, contentDescription = "Library channels", tint = Muted)
             }
         }
+        CustomizeHomeButton(onClick = onCustomize)
         if (formFactor != FormFactor.Television) {
             TvIconButton(onClick = onOpenDownloads) {
                 Icon(Icons.Filled.Download, contentDescription = "Downloads", tint = Muted)
@@ -802,42 +886,6 @@ internal fun HomeTopBar(
             brand(); Box(Modifier.weight(1f)); user(); actions()
         }
     }
-}
-
-private fun homeCollections(
-    libraries: List<Library>,
-    items: Map<Long, List<Item>>,
-    grouping: HomeGrouping,
-): List<HomeCollection> {
-    if (grouping == HomeGrouping.Library) {
-        return libraries.map { lib -> HomeCollection(lib.name, listOf(lib), items[lib.id].orEmpty()) }
-    }
-    return libraries
-        .groupBy { it.kind }
-        .entries
-        .sortedWith(compareBy({ libraryKindOrder(it.key) }, { it.key }))
-        .map { (kind, libs) ->
-            val title = when (kind) {
-                "movie", "movies" -> "Movies"
-                "show", "shows" -> "TV shows"
-                "book", "books" -> "Books"
-                "home" -> "Home videos"
-                else -> kind.replaceFirstChar { it.uppercase() }
-            }
-            HomeCollection(
-                title = title,
-                libraries = libs,
-                items = libs.flatMap { items[it.id].orEmpty() }.distinctBy { it.id }.take(24),
-            )
-        }
-}
-
-private fun libraryKindOrder(kind: String): Int = when (kind) {
-    "movie", "movies" -> 0
-    "show", "shows" -> 1
-    "book", "books" -> 2
-    "home" -> 3
-    else -> Int.MAX_VALUE
 }
 
 /**

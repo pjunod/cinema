@@ -4,6 +4,8 @@
 mod cache_preparation;
 #[path = "dv_visits.rs"]
 mod dv_visits;
+#[path = "fragment_delivery.rs"]
+mod fragment_delivery;
 #[path = "state/identity_repair.rs"]
 pub mod identity_repair;
 #[path = "library_work.rs"]
@@ -12495,6 +12497,26 @@ impl JobManager {
         Box::pin(self.run_cluster_fragment_index_job(transcode, job, worker, fence, admission))
     }
 
+    async fn settle_fragment_delivery(
+        &self,
+        fence: &crate::background_jobs::JobFence,
+        job: &plurx_core::store::ClusterFragmentIndexJob,
+        waiting_code: &str,
+        next: fragment_delivery::AfterRepair,
+        retry_at_ms: i64,
+    ) -> bool {
+        match next {
+            fragment_delivery::AfterRepair::Wait { until_ms } => {
+                self.yield_fragment_index_job(fence, job, waiting_code, until_ms)
+                    .await
+            }
+            fragment_delivery::AfterRepair::Charge { code } => {
+                self.fail_fragment_index_job(fence, job, code, true, retry_at_ms)
+                    .await
+            }
+        }
+    }
+
     async fn run_cluster_fragment_index_job(
         self: Arc<Self>,
         transcode: Arc<TranscodeManager>,
@@ -12541,7 +12563,22 @@ impl JobManager {
         if let Some(artifact) = &published {
             let hydrated = tokio::select! {
                 result = crate::fragment_index_cluster::hydrate_for_job(self.store.as_ref(), self.peer_calls.as_ref(), self.directory.as_ref(),
-                    &node_id, &worker.cache_root, artifact) => matches!(result, Ok(Some(_))),
+                    &node_id, &worker.cache_root, artifact) => match result {
+                        Ok(index) => index.is_some(),
+                        Err(error) => {
+                            tracing::warn!(cache_key = job.cache_key, %error, "fragment-index copy failed on this node");
+                            // A build goes on to read the source instead.
+                            if !job.target_node_id.is_empty() {
+                                let now = clock_ms();
+                                self.settle_fragment_delivery(&fence, &job, "artifact_delivery_failed",
+                                    fragment_delivery::after_own_failure(job.fence, job.created_at_ms, now),
+                                    // A node back after days away still gets over an hour.
+                                    now.saturating_add(fragment_delivery::OWN_FAILURE_POLL_MS)).await;
+                                return false;
+                            }
+                            false
+                        }
+                    },
                 () = lost.cancelled() => false,
             };
             if hydrated {
@@ -12580,42 +12617,32 @@ impl JobManager {
                         now_ms: now,
                     })
                     .await;
-                let waiting = match repair {
-                    Ok(
-                        EnqueueOutcome::Accepted { .. }
-                        | EnqueueOutcome::QueueFull
-                        | EnqueueOutcome::JobCancelling { .. },
-                    ) => true,
-                    Ok(EnqueueOutcome::Existing {
-                        job_id,
-                        cancelled: false,
-                        ..
-                    }) => self
-                        .store
-                        .background_job(&job_id)
-                        .await
-                        .map(|row| {
-                            row.is_some_and(|job| {
-                                matches!(job.state, JobState::Queued | JobState::Running)
-                            })
-                        })
-                        .unwrap_or(true),
+                let repair = match repair {
+                    Ok(outcome) => outcome,
                     Err(error) => {
                         tracing::debug!(%error, "fragment repair admission unavailable");
-                        true
+                        EnqueueOutcome::QueueFull
                     }
-                    _ => false,
                 };
-                if waiting {
-                    self.yield_fragment_index_job(
-                        &fence,
-                        &job,
-                        "awaiting_artifact_repair",
-                        now.saturating_add(30_000),
-                    )
-                    .await;
-                    return false;
-                }
+                let prior = match &repair {
+                    EnqueueOutcome::Existing { job_id, .. } => self
+                        .store
+                        .background_job(job_id)
+                        .await
+                        .map(|row| row.map(|job| job.state))
+                        // An unreadable repair is taken as still running.
+                        .unwrap_or(Some(JobState::Running)),
+                    _ => None,
+                };
+                self.settle_fragment_delivery(
+                    &fence,
+                    &job,
+                    "awaiting_artifact_repair",
+                    fragment_delivery::after_repair(&repair, prior, job.created_at_ms, now),
+                    now.saturating_add(retry_ms),
+                )
+                .await;
+                return false;
             }
             self.fail_fragment_index_job(
                 &fence,

@@ -692,6 +692,54 @@ struct RemoteChoiceFocusReadiness: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: Controller, context: Context) { uiViewController.ready = ready }
 }
 
+#if os(tvOS)
+/// Moves native focus into a cover that opened without it. A remote press that
+/// is waiting when the cover finishes opening is handled first: it moves focus
+/// on the page behind, and UIKit drops its own move into the cover. Focus then
+/// stays on the covered page, and the remote drives what nobody can see.
+struct RemoteCoverFocusOwner: UIViewControllerRepresentable {
+    final class Controller: UIViewController {
+        private var observer: NSObjectProtocol?
+        override func loadView() { view = UIView(); view.backgroundColor = .clear; view.isUserInteractionEnabled = false }
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            guard observer == nil else { return }
+            observer = NotificationCenter.default.addObserver(
+                forName: UIFocusSystem.didUpdateNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                // Ask once this update is over, not from inside its report.
+                DispatchQueue.main.async { self?.reclaimFocus() }
+            }
+            // A waiting press that moves nothing reports no update to act on.
+            DispatchQueue.main.async { [weak self] in self?.reclaimFocus() }
+        }
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
+        }
+        /// Only focus on the presenting page is taken back. A keyboard, an
+        /// alert or a sheet opened from the cover keeps the focus it was given.
+        private func reclaimFocus() {
+            guard observer != nil else { return }
+            var cover: UIViewController = self
+            while let parent = cover.parent { cover = parent }
+            guard let page = cover.presentingViewController, !cover.isBeingDismissed,
+                  cover.presentedViewController == nil,
+                  let focused = UIFocusSystem.focusSystem(for: cover)?.focusedItem,
+                  page.contains(focused), !cover.contains(focused) else { return }
+            // UIKit ignores a request from an environment that does not hold
+            // focus, so the cover cannot ask. The page can, and UIKit resolves
+            // its preferred focus to the cover it is presenting.
+            page.setNeedsFocusUpdate()
+            page.updateFocusIfNeeded()
+        }
+    }
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) {}
+}
+#endif
+
 /// An explicit owner marker authorizes only its actual UIKit presentation
 /// chain. An unrelated sheet inside that cover is still blocked by the root.
 struct RemoteOwnedPresentationProbe: UIViewRepresentable {
@@ -782,6 +830,7 @@ private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
             }
             .presentationBackground(.clear)
             .background(RemoteOwnedPresentationProbe(navigation: navigation, token: token, scope: scope))
+            .background(RemoteCoverFocusOwner().allowsHitTesting(false).accessibilityHidden(true))
             .interactiveDismissDisabled()
             .remotePhysicalDirections()
             .onAppear { presentedScope = scope; modalIdentity = navigation.ownedModalIdentity }

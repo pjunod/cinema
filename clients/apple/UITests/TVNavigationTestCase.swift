@@ -93,7 +93,9 @@ class TVNavigationTestCase: XCTestCase {
         remote.press(.select)
         typeInSystemKeyboard(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count) + origin, in: app)
         dismissKeyboard(in: app)
-        XCTAssertEqual(app.textFields.firstMatch.value as? String, origin, "The fixture address must be committed")
+        waitUntil("The fixture address must be committed", app: app, timeout: 10) {
+            app.textFields.firstMatch.value as? String == origin
+        }
         let connect = app.buttons["Connect"]
         reachForSetup(connect, in: app, limit: 8)
         assertFocus(connect, in: app, context: "Connect to fixture server")
@@ -170,11 +172,16 @@ class TVNavigationTestCase: XCTestCase {
         waitForSystemKeyboard(in: app)
         let keyboard = app.keyboards.firstMatch
         remote.press(.menu)
+        // Press once. On a stalled simulator the press arrives late rather than
+        // never, and a second one would then leave the screen underneath.
         let closed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             !keyboard.exists
         }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 5), .completed,
+        let pressed = Date()
+        XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 30), .completed,
                        "Back must close the system keyboard: \(app.debugDescription)")
+        let took = Date().timeIntervalSince(pressed)
+        if took > 5 { print("SLOW_KEYBOARD_CLOSE seconds=\(String(format: "%.1f", took))") }
     }
 
     func waitUntil(_ context: String, app: XCUIApplication, timeout: TimeInterval,
