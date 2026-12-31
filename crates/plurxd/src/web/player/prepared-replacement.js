@@ -55,6 +55,8 @@ const PREPARED_SOUND_ATTEMPTS=3;
 const PREPARED_SOUND_STEADY_MS=400;
 const PREPARED_SOUND_STEADY_DRIFT_MS=10;
 const PREPARED_SOUND_SETTLE_MS=1500;
+// iOS reports a written volume back at first and reverts it from a later task.
+const PREPARED_SOUND_VOLUME_HOLD_MS=100;
 const PREPARED_CHASE_LEAD_MS=3000;
 // A seek can leave one decoded frame from the old position in the callback
 // queue. Prove the successor advances monotonically before it takes the
@@ -1243,8 +1245,9 @@ function commitPreparedReplacement(p,state){
   const wanted=preparedLocalPositionMs(filmMs,state.mediaOriginMs)/1000;
   const drift=Math.abs((spare.currentTime||0)-wanted)*1000;
   // Already on the incumbent's second: nothing to wait for, and the exposure
-  // is the same synchronous block it has always been.
-  if(drift<=preparedClockAlignmentSlackMs(p)) return exposePreparedReplacementAtFrame(p,state,v,spare);
+  // is the same synchronous block it has always been. A native successor whose
+  // sound can start early still takes that start, or the swap would pause.
+  if(!(!state.hls&&preparedSoundWanted(v,spare))&&drift<=preparedClockAlignmentSlackMs(p)) return exposePreparedReplacementAtFrame(p,state,v,spare);
   // Otherwise finish aligning BEFORE the successor is seen or heard. The
   // corrective seek used to be the line above, with nothing between it and the
   // element swap; a seek is asynchronous, so the successor had nothing decoded
@@ -1325,47 +1328,58 @@ async function alignPreparedReplacement(p,state,v,spare){
 // Incumbent-relative buffer_ready can leave less than a second past the
 // successor itself (the Safari replay had only 496ms). Pause and warm it.
 async function alignNativePreparedReplacement(p,state,v,spare,live){
-  let sounding=startPreparedSound(v,spare), soundLeadMs=PREPARED_SOUND_START_MS;
+  const wantsSound=preparedSoundWanted(v,spare);
+  // A mute change empties a held WebKit player's buffer. Wait, within a seek's
+  // bound, until the incumbent's range is back with this much to aim into.
+  const refilled=async(roomMs,extraMs)=>{
+    const until=performance.now()+PREPARED_ALIGN_SEEK_MS;
+    while(live()&&!v.paused&&!v.seeking&&p.wantsPlayback!==false&&performance.now()<until
+      &&!preparedForwardAim(p,state,v,spare,roomMs,extraMs)) await preparedAlignPause(state,20);
+  };
+  let sounding=wantsSound&&preparedSoundRoom(p,state,v)
+    // Too thin a buffer is known before anything about the player changes.
+    &&!!preparedForwardAim(p,state,v,spare,(PREPARED_SOUND_START_MS+100)*Number(v.playbackRate),
+      PREPARED_SOUND_SETTLE_MS*Number(v.playbackRate))
+    &&await startPreparedSound(state,v,spare);
+  if(!live()) return false;
+  let soundLeadMs=PREPARED_SOUND_START_MS, resilenced=false;
   state.soundTried=sounding;
+  const drift=()=>spare.currentTime*1000-preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs);
+  // Already aligned, and its sound cannot start early: today's immediate proof.
+  if(wantsSound&&!sounding&&!spare.paused&&!spare.seeking&&Math.abs(drift())<=preparedClockAlignmentSlackMs(p))
+    return exposePreparedReplacementAtFrame(p,state,v,spare);
   // Today's silent start: the fallback wherever sound cannot start early.
-  const silence=()=>{
-    sounding=false;
+  // It aims afresh, with room to load what muting emptied.
+  const silence=async()=>{
+    sounding=false;resilenced=true;
     try{ spare.pause(); }catch(e){}
     spare.muted=true;
     try{ spare.volume=v.volume; }catch(e){}
+    await refilled(PREPARED_BUFFER_LEAD_MS/2*Number(v.playbackRate),0);
+    state.soundTried=false;
   };
+  if(sounding){
+    await refilled((soundLeadMs+100)*Number(v.playbackRate),PREPARED_SOUND_SETTLE_MS*Number(v.playbackRate));
+    if(!live()) return false;
+  }
   for(let attempt=1;;attempt++){
-    const target=preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs)/1000;
     const rate=Number(v.playbackRate);
-    // A sounding start needs room ahead of the incumbent for its lead.
-    const roomMs=sounding?(soundLeadMs+100)*rate:0;
+    // A sounding start needs room ahead of the incumbent for its lead; one
+    // made silent again needs room to refill.
+    const roomMs=sounding?(soundLeadMs+100)*rate:resilenced?PREPARED_BUFFER_LEAD_MS/2*rate:0;
     let deadlineAtMs=Infinity;
-    if((target-spare.currentTime)*1000+roomMs>preparedClockAlignmentSlackMs(p)){
+    if(roomMs-drift()>preparedClockAlignmentSlackMs(p)){
       const startedAt=performance.now();
       if(!live()) return false;
       if(v.paused||v.seeking||p.wantsPlayback===false||!Number.isFinite(rate)||!(rate>0)){
         failPreparedReplacement(p,state,"native forward alignment: viewer-intent","intent_changed");return false;
       }
-      // Only the range containing the incumbent can supply this aim. Keep
-      // the existing post-seek runway through the advancing-frame proof,
-      // plus landing/poll tolerance. Those frames consume media time at every
-      // playback rate; a later disjoint range is not buffered evidence here.
-      const reserve=(PREPARED_BUFFER_LEAD_MS/2+(sounding?PREPARED_SOUND_SETTLE_MS*rate:0)
-        +(PREPARED_MONOTONIC_FRAME_STEPS+2)*preparedClockAlignmentSlackMs(p))/1000;
-      let wanted=null;
-      try{
-        for(let i=0;i<spare.buffered.length;i++){
-          if(spare.buffered.start(i)<=target&&spare.buffered.end(i)>=target){
-            const lead=Math.min(PREPARED_CHASE_LEAD_MS/1000,spare.buffered.end(i)-target-reserve);
-            if(lead*1000>preparedClockAlignmentSlackMs(p)+roomMs) wanted=target+lead;
-            break;
-          }
-        }
-      }catch(e){}
-      if(wanted==null){
-        if(sounding){ silence();continue; }
+      const aim=preparedForwardAim(p,state,v,spare,sounding?roomMs:0,sounding?PREPARED_SOUND_SETTLE_MS*rate:0);
+      if(!aim){
+        if(sounding){ await silence();if(!live()) return false;continue; }
         failPreparedReplacement(p,state,"native forward alignment has insufficient contiguous buffer","alignment_buffer");return false;
       }
+      const {wanted,target}=aim;
       deadlineAtMs=startedAt+(wanted-target)*1000/rate+PREPARED_ALIGN_SEEK_MS;
       try{ spare.pause(); }catch(e){ failPreparedReplacement(p,state,"could not pause native successor","alignment_hold");return false; }
       const landed=await preparedAlignSeek(spare,wanted);
@@ -1379,16 +1393,16 @@ async function alignNativePreparedReplacement(p,state,v,spare,live){
           `landed_ms=${Math.round(spare.currentTime*1000)} seeking=${spare.seeking} ready_state=${spare.readyState}`},playbackContext()));
       if(!landed){ failPreparedReplacement(p,state,"native forward alignment seek timed out","alignment_seek");return false; }
     }
-    const held=await holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs,sounding?soundLeadMs:0);
+    const held=await holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs,sounding?soundLeadMs:null);
     if(!live()) return false;
-    if(held==="sound-missed"){ silence();continue; }
+    if(held==="sound-missed"){ await silence();if(!live()) return false;continue; }
     if(!held) return false;
     let started;
     try{
       spare.playbackRate=v.playbackRate;
       started=spare.play();
     }catch(e){
-      if(sounding){ silence();continue; }
+      if(sounding){ await silence();if(!live()) return false;continue; }
       failPreparedReplacement(p,state,"native successor could not resume","resume_failed"); return false;
     }
     if(!sounding){
@@ -1408,19 +1422,65 @@ async function alignNativePreparedReplacement(p,state,v,spare,live){
     // The frame proof allows one frame. Without a known cadence, assume film's.
     if(sound.reason==="steady"&&Math.abs(sound.driftMs)<=Math.min(1000/24,preparedClockAlignmentSlackMs(p)))
       return exposePreparedReplacementAtFrame(p,state,v,spare);
-    if(sound.reason!=="steady"||attempt>=PREPARED_SOUND_ATTEMPTS) silence();
-    else if(Math.abs(sound.driftMs)>PREPARED_SOUND_STEP_MS)
+    if(sound.reason!=="steady"||attempt>=PREPARED_SOUND_ATTEMPTS||!preparedSoundRoom(p,state,v)){
+      await silence();if(!live()) return false;
+    }else if(Math.abs(sound.driftMs/rate)>PREPARED_SOUND_STEP_MS)
       soundLeadMs=Math.min(PREPARED_SOUND_START_MAX_MS,Math.max(0,soundLeadMs-sound.driftMs/rate));
   }
 }
-// Whether the hidden successor can start its sound now, inaudibly. A muted or
-// silent viewer has no sound to start. iOS ignores `volume`, so the readback
-// decides: unmuting there would play both soundtracks aloud.
-function startPreparedSound(v,spare){
-  if(v.muted||!(v.volume>PREPARED_SOUND_VOLUME)) return false;
+// A fixed point ahead of the incumbent, inside the one buffered range that
+// contains it. Keep the existing post-seek runway through the advancing-frame
+// proof, plus landing/poll tolerance. Those frames consume media time at every
+// playback rate; a later disjoint range is not buffered evidence here.
+function preparedForwardAim(p,state,v,spare,roomMs,extraMs){
+  const target=preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs)/1000;
+  const slackMs=preparedClockAlignmentSlackMs(p);
+  const reserve=(PREPARED_BUFFER_LEAD_MS/2+extraMs+(PREPARED_MONOTONIC_FRAME_STEPS+2)*slackMs)/1000;
   try{
+    for(let i=0;i<spare.buffered.length;i++){
+      if(spare.buffered.start(i)<=target&&spare.buffered.end(i)>=target){
+        const lead=Math.min(PREPARED_CHASE_LEAD_MS/1000,spare.buffered.end(i)-target-reserve);
+        return lead*1000>slackMs+roomMs?{wanted:target+lead,target}:null;
+      }
+    }
+  }catch(e){}
+  return null;
+}
+// Owned like every other wait here, so supersede and teardown cancel it.
+function preparedAlignPause(state,ms){
+  return new Promise((resolve)=>{
+    state.exposeFrameTimer=setTimeout(()=>{ state.exposeFrameTimer=null;resolve(); },ms);
+  });
+}
+// A muted or silent viewer has no sound to start.
+function preparedSoundWanted(v,spare){
+  return !v.muted&&v.volume>PREPARED_SOUND_VOLUME&&typeof spare.volume==="number";
+}
+// A sounding start is worth trying only while the silent one would still fit
+// after it: in the incumbent's runway and before the preparation deadline.
+function preparedSoundRoom(p,state,v){
+  const rate=Number(v.playbackRate);
+  if(!(rate>0)) return false;
+  const aims=2*PREPARED_CHASE_LEAD_MS;
+  if(bufferRunway(v)*1000<aims+PREPARED_SOUND_SETTLE_MS*rate+PREPARED_BUFFER_LEAD_MS) return false;
+  const d=state.deadline;
+  return !d||d.atElapsed-d.clock.sample()>=
+    aims/rate+PREPARED_SOUND_SETTLE_MS+PREPARED_ALIGN_SEEK_MS+PREPARED_FRAME_PROOF_MS;
+}
+// Whether the hidden successor can start its sound now, inaudibly. iOS keeps a
+// page from setting `volume`; unmuting there would play both soundtracks
+// aloud. WebKit names that state, and the volume must also still hold after
+// the task that would revert it.
+async function startPreparedSound(state,v,spare){
+  if(!preparedSoundWanted(v,spare)) return false;
+  const quiet=()=>spare.volume<=PREPARED_SOUND_VOLUME*2;
+  try{
+    try{ if(spare.matches(":volume-locked")) return false; }catch(e){ /* not WebKit */ }
     spare.volume=PREPARED_SOUND_VOLUME;
-    if(!(spare.volume<=PREPARED_SOUND_VOLUME*2)){ spare.volume=v.volume;return false; }
+    if(quiet()) await preparedAlignPause(state,PREPARED_SOUND_VOLUME_HOLD_MS);
+    if(!quiet()||!preparedSoundWanted(v,spare)||state.state!=="committing"){
+      spare.volume=v.volume;return false;
+    }
     spare.muted=false;
     return true;
   }catch(e){ spare.muted=true;return false; }
@@ -1447,7 +1507,7 @@ function settlePreparedSound(p,state,v,spare,started,live){
       driftMs=spare.currentTime*1000-preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs);
       if(spare.paused||steadyFrom==null||Math.abs(driftMs-steadyFrom)>PREPARED_SOUND_STEADY_DRIFT_MS){
         steadyFrom=driftMs;steadyAt=now;
-      }else if(now-steadyAt>=PREPARED_SOUND_STEADY_MS){ finish("steady");return; }
+      }else if(now-steadyAt>=PREPARED_SOUND_STEADY_MS&&preparedAlignedBuffered(spare)){ finish("steady");return; }
       if(now-startedAt>=PREPARED_SOUND_SETTLE_MS){ finish("unsteady");return; }
       state.exposeFrameTimer=setTimeout(check,20);
     };
@@ -1458,12 +1518,13 @@ function settlePreparedSound(p,state,v,spare,started,live){
 // A bounded rendezvous, driven by the incumbent rather than the paused spare.
 // Reuse the exposure timer/listener ownership so supersede and teardown cancel
 // the wait. No seek, element swap, or audio transfer occurs during the hold.
-function holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs=Infinity,soundLeadMs=0){
+function holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs=Infinity,soundLeadMs=null){
   return new Promise((resolve)=>{
     const live=()=>PLAYER===p&&preparedState(p)===state
       &&document.getElementById("video")===v&&preparedVideoElement()===spare
       &&playbackOwnsAttachedMedia(p);
     const rate=Number(v.playbackRate), startedAt=performance.now();
+    const sounding=soundLeadMs!=null;
     let settled=false;
     const finish=(ok,reason)=>{
       if(settled) return;
@@ -1471,8 +1532,8 @@ function holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs=Infinity,sound
       if(state.exposeFrameTimer!=null){ clearTimeout(state.exposeFrameTimer); state.exposeFrameTimer=null; }
       detachPreparedOverlapListeners(state);
       // Missing an early sound start costs only the early start: the caller
-      // resumes silently, under the same bounds.
-      if(!ok&&soundLeadMs>0&&live()&&["successor not ready at rendezvous","deadline",
+      // aims again and resumes silently.
+      if(!ok&&sounding&&live()&&["successor not ready at rendezvous","deadline",
         "incumbent passed held position"].includes(reason)){ resolve("sound-missed");return; }
       if(!ok&&live()) failPreparedReplacement(p,state,`native alignment hold: ${reason}`,
         reason==="viewer-intent"?"intent_changed":reason==="insufficient incumbent runway"?"incumbent_pressure":
@@ -1525,14 +1586,14 @@ function holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs=Infinity,sound
         // A paused WebKit player keeps only its current segment and loads the
         // rest once it runs. An inaudible early start needs just that start;
         // the frame proof still asks for the whole lead before the swap.
-        const buffered=soundLeadMs>0?preparedAlignedBuffered(spare,0,soundLeadMs+100)
+        const buffered=sounding?preparedAlignedBuffered(spare,0,soundLeadMs+100)
           :preparedAlignedBuffered(spare);
         // WebKit empties a held player's buffer when its sound is turned on or
         // off, then refills it. The rendezvous still requires it full.
         if(warmed&&!buffered&&!state.soundTried){ finish(false,"successor lost held buffer");return; }
         warmed=buffered;
         const target=preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs)/1000;
-        const resumeAt=held-soundLeadMs*rate/1000;
+        const resumeAt=held-(sounding?soundLeadMs*rate/1000:0);
         if(target>=resumeAt){
           // A late sounding start is measured and corrected; only the picture's
           // own position is a missed rendezvous.

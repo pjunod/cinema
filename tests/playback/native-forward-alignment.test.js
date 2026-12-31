@@ -38,11 +38,24 @@ function harness({origin=0,rate=1,latency=97,warmAfter=150,landingOffset=0,
   }});
   // WebKit holds a player's clock while its sound output starts, whether that
   // is at an audible play or at a later unmute.
-  let stalledUntil=0;
+  let stalledUntil=0,unmutes=0;
   if(sound){
     incumbent.volume=0.8;incumbent.muted=!!sound.viewerMuted;
     let volume=1;
-    Object.defineProperty(spare,"volume",{get:()=>volume,set(value){if(!sound.fixedVolume)volume=value;}});
+    Object.defineProperty(spare,"volume",{get:()=>volume,set(value){
+      const before=volume;if(!sound.fixedVolume)volume=value;
+      // iOS reports the write, then takes it back from a later task.
+      if(sound.lateRevert)timer(()=>{volume=before;},0);
+    }});
+    // A mute change makes WebKit drop the buffer and load it again.
+    let muted=true;
+    Object.defineProperty(spare,"muted",{get:()=>muted,set(value){
+      if(value===muted)return;
+      muted=value;if(!value)unmutes++;
+      if(sound.refillMs==null)return;
+      const kept=spare.buffered.length?spare.buffered:ranges(buffer);spare.buffered=ranges([]);spare.readyState=2;
+      timer(()=>{spare.buffered=kept;if(!spare.seeking)spare.readyState=4;},sound.refillMs);
+    }});
     const play=spare.play;
     spare.play=function(){
       if(spare.muted||!(volume>0)){stalledUntil=now;return play.call(spare);}
@@ -89,7 +102,7 @@ function harness({origin=0,rate=1,latency=97,warmAfter=150,landingOffset=0,
     incumbent.currentTime+=drift;frame(incumbent,100);
   }
   return {ctx,player,state,incumbent,spare,timers,seeks,failed,exposed,logs,start,advance,until,prove,
-    now:()=>now,settled:()=>settled,result:()=>result,runway:value=>{runway=value;},
+    unmutes:()=>unmutes,now:()=>now,settled:()=>settled,result:()=>result,runway:value=>{runway=value;},
     detach(){attached=false;},supersede(){player.prepared={sessionId:"new"};},
     teardown(){ctx.freePreparedReplacement(player,state);},
     position(value){sparePosition=value;}};
@@ -231,8 +244,7 @@ test("an optional newly published segment can extend buffer while native alignme
 const soundOf=h=>({muted:h.spare.muted,volume:h.spare.volume});
 const DEEP=[[1890,1950]];
 test("a native successor starts its sound inaudibly before the swap and on the incumbent's frame",async()=>{
-  const h=harness({buffer:DEEP,sound:{startMs:300}});h.start();await flush();
-  assert.equal(h.spare.paused,true);
+  const h=harness({buffer:DEEP,sound:{startMs:300}});h.start();
   await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,9000);
   assert.equal(h.failed.length,0);
   assert.deepEqual(soundOf(h),{muted:false,volume:0.001});
@@ -265,12 +277,63 @@ for(const [name,sound] of [["a start-up time that keeps changing",{startMs:[600,
     await h.prove();assert.equal(h.exposed.length,1);assert.equal(h.incumbent.muted,false);
   });
 for(const [name,sound] of [["a player whose volume cannot be set",{fixedVolume:true,startMs:300}],
+  ["an iPhone, which takes a volume back after reporting it",{lateRevert:true,startMs:300}],
   ["a muted viewer",{viewerMuted:true,startMs:300}]])
   test(`${name} never has its hidden successor unmuted`,async()=>{
-    const h=harness({buffer:DEEP,sound});let unmuted=false;
-    let muted=true;Object.defineProperty(h.spare,"muted",{get:()=>muted,set(value){muted=value;unmuted||=!value;}});
+    const h=harness({buffer:DEEP,sound});
     h.start();await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,9000);
-    assert.equal(h.failed.length,0);assert.equal(unmuted,false);
+    assert.equal(h.failed.length,0);assert.equal(h.unmutes(),0);
+  });
+for(const refillMs of [100,350,500])
+  for(const [name,sound] of [["refused",{refused:true}],["never within a frame",{startMs:[242,242,242]}],
+    ["on time",{startMs:300}]])
+    test(`a sound start ${name} survives a ${refillMs} ms refill after each mute change`,async()=>{
+      const h=harness({buffer:DEEP,sound:{...sound,refillMs}});h.start();
+      await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,20000);
+      assert.equal(h.failed.length,0,h.failed.join());assert.equal(h.spare.muted,name!=="on time");
+      await h.prove();assert.equal(h.exposed.length,1);
+    });
+test("a short incumbent runway takes the silent start at once",async()=>{
+  const h=harness({buffer:DEEP,sound:{startMs:300}});h.runway(8);h.start();
+  await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,9000);
+  assert.equal(h.failed.length,0);assert.equal(h.unmutes(),0);
+});
+test("a preparation deadline too close for a second try takes the silent start at once",async()=>{
+  const h=harness({buffer:DEEP,sound:{startMs:300}});
+  h.state.deadline={atElapsed:8000,clock:{elapsed:0,sample:()=>h.now()}};h.start();
+  await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,9000);
+  assert.equal(h.failed.length,0);assert.equal(h.unmutes(),0);
+});
+test("runway spent by a missed start is not spent again on another",async()=>{
+  const h=harness({buffer:DEEP,sound:{startMs:[242,300]}});h.start();
+  await h.until(()=>h.state.overlapPhase==="native-sound-start",9000);h.runway(7);
+  await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,9000);
+  assert.equal(h.failed.length,0);assert.equal(h.spare.muted,true);
+});
+test("a steady sound start waits for the buffer the frame proof requires",async()=>{
+  const h=harness({buffer:DEEP,sound:{startMs:300}});h.start();
+  await h.until(()=>h.state.overlapPhase==="native-sound-start",9000);
+  h.spare.buffered=ranges([[1890,h.spare.currentTime+1.3]]);
+  await h.advance(900);assert.equal(h.state.overlapPhase,"native-sound-start");
+  h.spare.buffered=ranges(DEEP);
+  await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,9000);
+  assert.equal(h.failed.length,0);assert.equal(h.spare.muted,false);
+  await h.prove();assert.equal(h.exposed.length,1);
+});
+test("a start one audio block off at double speed is not taken for an unusual one",async()=>{
+  const h=harness({buffer:DEEP,rate:2,sound:{startMs:[242,300]}});h.start();
+  await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,14000);
+  assert.equal(h.failed.length,0);assert.equal(h.spare.muted,false);
+  assert.equal(h.logs.filter(row=>row.detail==="align_sound").every(row=>/lead_ms=300 /.test(row.message)),true);
+});
+for(const [name,sound,early] of [["starts its sound early",{startMs:300},true],
+  ["whose volume cannot be set is proved at once",{fixedVolume:true},false]])
+  test(`a successor already on the incumbent's frame ${name}`,async()=>{
+    const h=harness({buffer:DEEP,sound});h.position(1911.813);h.state.state="staging";
+    h.ctx.PLAYER.media=null;h.ctx.commitPreparedReplacement(h.player,h.state);await flush();
+    if(!early){assert.equal(h.state.overlapPhase,"video");assert.equal(h.seeks.length,0);assert.equal(h.spare.pauseCalls,0);return;}
+    await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,9000);
+    assert.equal(h.failed.length,0);assert.equal(h.spare.muted,false);assert.equal(h.spare.volume,0.001);
   });
 test("too little buffer for an early sound start still allows the silent one",async()=>{
   const h=harness({sound:{startMs:300}});h.start();
@@ -291,11 +354,11 @@ test("a held player keeping under a second of buffer still starts its sound earl
   await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,9000);
   assert.equal(h.failed.length,0);assert.deepEqual(soundOf(h),{muted:false,volume:0.001});
 });
-test("a buffer still empty at the early start resumes silently on the same rendezvous",async()=>{
+test("a buffer still empty at the early start aims again and resumes silently",async()=>{
   const h=harness({buffer:DEEP,sound:{startMs:300}});h.start();await h.advance(300);
   h.spare.buffered=ranges([]);await h.until(()=>h.spare.muted,9000);h.spare.buffered=ranges(DEEP);
   await h.until(()=>h.state.overlapPhase==="video"||h.failed.length,9000);
-  assert.equal(h.failed.length,0);assert.equal(h.seeks.length,1);
+  assert.equal(h.failed.length,0);assert.equal(h.seeks.length,2,"a fresh aim leaves time to refill");
   await h.prove();assert.equal(h.exposed.length,1);
 });
 for(const mutation of ["pause","seek","intent","supersede","detach","teardown"])
