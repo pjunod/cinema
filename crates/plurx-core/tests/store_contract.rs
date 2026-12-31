@@ -578,6 +578,7 @@ const MEDIA_METHODS: &[&str] = &[
     "find_book",
     "find_show",
     "scan_show_candidates",
+    "show_identity_evidence",
     "find_shows_by_directory",
     "find_season",
     "find_episode",
@@ -24581,7 +24582,11 @@ fn contract_inventory_matches_every_store_method() {
     // No new trait or supertrait of `Store`.
     // 728 -> 729: scan_show_candidates resolves library-scoped provider matches and
     // ambiguous titles in scan_identity_directory_contract on both backends.
-    assert_eq!(declared.len(), 729, "review the Store method count");
+    // 729 -> 730: `show_identity_evidence` reads one library's shows, their provider
+    // IDs and file paths for the duplicate-show finder. Named in MEDIA_METHODS,
+    // covered on both backends by scan_identity_repair_contract. No new trait or
+    // supertrait of `Store`.
+    assert_eq!(declared.len(), 730, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -37809,6 +37814,36 @@ async fn scan_identity_repair_contract() {
             ".1080p",
         )
         .await;
+        let evidence = store
+            .show_identity_evidence(library.id)
+            .await
+            .expect("duplicate-show evidence");
+        assert_eq!(
+            evidence
+                .files
+                .iter()
+                .filter(|file| file.show_id == fourth.0)
+                .map(|file| (file.episode_id, file.path.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                fourth.2,
+                "/contract/repair/Other Synthetic/Season 1/Other Synthetic.S01E01.1080p.mkv"
+            )],
+            "{backend}: each file names its owning show and episode"
+        );
+        let groups = plurx_core::store::find_duplicate_shows(evidence, &library.paths);
+        assert!(
+            groups
+                .iter()
+                .any(|group| group.show_ids() == [third.0, fourth.0]),
+            "{backend}: the split pair is found: {groups:?}"
+        );
+        assert!(
+            groups
+                .iter()
+                .all(|group| !group.show_ids().contains(&first.0)),
+            "{backend}: a repaired show is no longer a duplicate"
+        );
         let stale_snapshot = store
             .identity_repair_snapshot(library.id, &[third.0, fourth.0])
             .await

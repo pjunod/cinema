@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-26, Cinema has 530 routes declared by the ordinary listener's
+As of 2026-12-30, Cinema has 531 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 530 routes across the registered routers.
+plurx has 531 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -1376,6 +1376,7 @@ position through their session instead.
 | POST | `/api/v1/libraries/{id}/scan` | admin | Starts a background scan |
 | POST | `/api/v1/libraries/{id}/files` | admin | Index one existing server-side file under this library |
 | GET | `/api/v1/libraries/{id}/files/requests/{request_id}` | admin | Read the result of an Add File request |
+| GET | `/api/v1/libraries/{id}/identity-repairs/duplicates` | admin | Lists shows that look like one series, and whether each group can be combined (§6.6) |
 | POST | `/api/v1/libraries/{id}/identity-repairs/preview` | admin | Builds one bounded, catalogue-only duplicate-show repair preview |
 | GET | `/api/v1/libraries/{id}/identity-repairs/{plan_id}` | admin who created the preview | Reads the node-local preview/apply status |
 | POST | `/api/v1/libraries/{id}/identity-repairs/{plan_id}/apply` | admin who created the preview | Applies the exact fingerprinted plan under the library scan lease |
@@ -1775,6 +1776,20 @@ decimal strings, verifies that they form one complete exact-directory owner
 set in one Shows library, and returns a deterministic mapping. Every new
 catalogue, user and file ID in this response is a decimal string so IDs above
 JavaScript's exact-integer range round-trip safely.
+
+`GET …/identity-repairs/duplicates?limit=10&after=…` finds the groups to
+preview. It reads the catalogue, not the disk, and changes nothing. A group
+is either shows whose files share one series folder (`reason: "folder"`), or
+shows with the same TMDB or IMDb ID that are not already such a group
+(`"provider"`). A library root, or a folder of loose files that no show's name
+matches, is not a series folder. Each group has `show_ids`, `shows` (title,
+year, IDs, `folders`, `episodes`, `files`), a `status` of `ready` or
+`blocked`, and `blockers` (`code`, first `detail`, `count`) from the same
+planner a preview uses. Two are added by the list: `loose_in_library_root`,
+and `changed_while_checking` when the shows kept changing during the check.
+`limit` is clamped to `1..=25`, and a slow store may end a page sooner; `next`
+is the `after` value of the following page, or null. The web app shows this under
+**Settings › Libraries › Find duplicates**.
 
 Preview is catalogue-only and reports `file_availability: "not_checked"`.
 It keeps the show, season and episode rows carrying the complete known

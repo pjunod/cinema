@@ -18,10 +18,11 @@ use super::{
     ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, DvPacketSampleCandidate,
     IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
     IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ProgressRails,
-    ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome,
-    StoredAudioStreams, WatchStore, WatchSummary, IDENTITY_REPAIR_EPISODES_MAX,
-    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
-    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
+    ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, ShowFile,
+    ShowIdentity, ShowIdentityEvidence, StoredAudioStreams, WatchStore, WatchSummary,
+    IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX,
+    IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX,
+    TOP_LEVEL_ITEM_PREDICATE,
 };
 use crate::domain::DolbyVisionFacts;
 use crate::domain::{
@@ -190,6 +191,32 @@ impl From<&mut Row<'_>> for IdentityRepairWatchRow {
             signal_phase: row.get("signal_phase"),
             signal_watched: row.get("signal_watched"),
         }
+    }
+}
+
+struct ShowIdentityRow(ShowIdentity);
+
+impl From<&mut Row<'_>> for ShowIdentityRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self(ShowIdentity {
+            id: row.get("id"),
+            title: row.get("title"),
+            year: row.get("year"),
+            tmdb_id: row.get("tmdb_id"),
+            imdb_id: row.get("imdb_id"),
+        })
+    }
+}
+
+struct ShowFileRow(ShowFile);
+
+impl From<&mut Row<'_>> for ShowFileRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self(ShowFile {
+            show_id: row.get("show_id"),
+            episode_id: row.get("episode_id"),
+            path: row.get("path"),
+        })
     }
 }
 
@@ -1788,6 +1815,37 @@ const DV_PACKET_SAMPLE_PROMOTION: &str = "UPDATE files SET probe_json = CASE $1 
 
 #[async_trait]
 impl MediaStore for HiqliteAuthStore {
+    async fn show_identity_evidence(
+        &self,
+        library_id: i64,
+    ) -> Result<ShowIdentityEvidence, StoreError> {
+        let shows = self
+            .client()
+            .query_map::<ShowIdentityRow, _>(
+                "show_identity_evidence",
+                "SELECT id, title, year, tmdb_id, imdb_id FROM items WHERE library_id = $1 AND kind = 'show' ORDER BY id",
+                params!(library_id),
+            )
+            .await
+            .map_err(database_error)?;
+        let files = self
+            .client()
+            .query_map::<ShowFileRow, _>(
+                "show_identity_evidence",
+                "SELECT season.parent_id AS show_id, episode.id AS episode_id, f.path AS path \
+                 FROM files f JOIN items episode ON episode.id = f.item_id AND episode.kind = 'episode' \
+                 JOIN items season ON season.id = episode.parent_id AND season.kind = 'season' \
+                 WHERE episode.library_id = $1 AND season.parent_id IS NOT NULL ORDER BY f.id",
+                params!(library_id),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(ShowIdentityEvidence {
+            shows: shows.into_iter().map(|row| row.0).collect(),
+            files: files.into_iter().map(|row| row.0).collect(),
+        })
+    }
+
     async fn identity_repair_snapshot(
         &self,
         library_id: i64,

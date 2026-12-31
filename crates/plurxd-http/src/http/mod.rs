@@ -473,6 +473,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/libraries/{id}/dv-conversion"
         | "/api/v1/libraries/{id}/dv-conversions"
         | "/api/v1/libraries/{id}/root-identity/reset"
+        | "/api/v1/libraries/{id}/identity-repairs/duplicates"
         | "/api/v1/libraries/{id}/identity-repairs/preview"
         | "/api/v1/libraries/{id}/identity-repairs/{plan_id}"
         | "/api/v1/libraries/{id}/identity-repairs/{plan_id}/apply"
@@ -2316,6 +2317,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/libraries/{id}/files/requests/{request_id}",
             get(scan::add_file_status),
+        )
+        .route(
+            "/libraries/{id}/identity-repairs/duplicates",
+            get(scan_identity::duplicates),
         )
         .route(
             "/libraries/{id}/identity-repairs/preview",

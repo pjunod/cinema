@@ -576,6 +576,7 @@ paths = [
   "crates/plurx-core/src/store/mod.rs",
   "crates/plurx-core/src/store/adaptive_resource_attempts.rs",
   "crates/plurx-core/src/store/adaptive_resource_attempts/**",
+  "crates/plurx-core/src/store/duplicate_shows.rs",
   "crates/plurx-core/src/store/scan_identity_repair.rs",
   "crates/plurx-core/src/store/dv_conversion.rs",
   "crates/plurx-core/src/store/hiqlite_dv_conversion.rs",
