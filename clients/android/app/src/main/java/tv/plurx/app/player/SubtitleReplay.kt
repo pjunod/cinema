@@ -185,6 +185,14 @@ internal fun subtitleReplayPosition(state: SubtitleReplayState?, ms: Long): Subt
 internal fun subtitleReplayUserChangedSubtitles(state: SubtitleReplayState?): SubtitleReplayState? =
     state?.copy(subtitles = SubtitleReplaySubtitles.AlreadyOn)
 
+/** The player could not turn the picked track on: the replay goes on without subtitles, and says so. */
+internal fun subtitleReplayEnableFailed(state: SubtitleReplayState?): SubtitleReplayState? =
+    if (state?.subtitles == SubtitleReplaySubtitles.Temporary) {
+        state.copy(subtitles = SubtitleReplaySubtitles.Unavailable)
+    } else {
+        state
+    }
+
 internal fun subtitleReplayPillLabel(state: SubtitleReplayState?): String? = when (state?.subtitles) {
     null -> null
     SubtitleReplaySubtitles.Temporary -> SUBTITLE_REPLAY_PILL_TEMPORARY

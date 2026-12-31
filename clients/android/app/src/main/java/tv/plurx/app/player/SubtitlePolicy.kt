@@ -232,6 +232,21 @@ internal fun subtitleRoute(
 }
 
 /**
+ * Where the track a subtitle replay turned on by itself goes off to.
+ *
+ * [off] is the ordinary route to Off, which from a rendition session is the
+ * plan's own stream: a reopen in the middle of the film, for a track the viewer
+ * never chose. The session keeps its renditions instead, unselected, as
+ * [SubtitleReadiness.Instant] opens it, and the next replay finds them there.
+ */
+internal fun subtitleReplayOffRoute(off: SubtitleRoute, current: SubtitleDelivery): SubtitleRoute = when (current) {
+    SubtitleDelivery.NativeSession -> SubtitleRoute(current, reopen = false)
+    // Instant's Off is a rendition session, which this stream is not.
+    SubtitleDelivery.Plan, SubtitleDelivery.BitmapOverlay -> SubtitleRoute(SubtitleDelivery.Plan, reopen = false)
+    SubtitleDelivery.Burn -> off
+}
+
+/**
  * Position of [index] in the HLS master's rendition order, or null when the
  * track is not advertised there at all. The server publishes native tracks
  * only and preserves source order, so filtering the menu's list the same way

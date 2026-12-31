@@ -110,6 +110,7 @@ class SubtitleReplayTest {
                     actual["ended"] = result.ended
                     actual["disable"] = result.disableSubtitles
                 }
+                "enable_failed" -> state = subtitleReplayEnableFailed(state)
                 "user_subtitle_change" -> state = subtitleReplayUserChangedSubtitles(state)
                 "reset" -> state = null
                 else -> fail("$at: unknown op")

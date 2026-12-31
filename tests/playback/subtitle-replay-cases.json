@@ -22,6 +22,7 @@
     "pick: the track shown for a temporary replay. Forced tracks and tracks that can only be burned into the picture are never picked, because turning a burned track off again would reopen the stream in the middle of the film. Order: preferred language, then the audio language, then any; within a language a text track before a bitmap overlay; then the lowest index. A preferred language of \"off\" or \"\" means no preference.",
     "session: begin() while idle records the origin (where the viewer was). begin() while active keeps the origin and the first subtitle decision and moves the start back again. position() ends the replay when playback crosses the origin from below: a sample at or past the origin counts only after a sample below it has been seen, so the stale position reported before the rewind lands cannot end the replay. Ending disables subtitles only if the replay enabled them and the viewer has not changed the subtitle selection since.",
     "begin() below min_position_ms while idle does nothing: there is nothing to replay. While a replay is active it is honoured and rewinds to zero.",
+    "enable_failed: the player could not turn the picked track on (the existing subtitle path refused it). A temporary replay becomes unavailable, so the pill says so and nothing is disabled at the end; any other state is unchanged.",
     "A subtitle change the viewer makes during a replay makes the selection theirs whatever the replay had decided: the state becomes already_on, nothing is disabled at the end, and asking again does not enable a track."
   ],
   "snap": [
@@ -209,6 +210,24 @@
         {"op": "position", "ms": 400, "expect": {"ended": false, "disable": false}},
         {"op": "begin", "position_ms": 400, "captions_on": true, "candidate": 3, "cues": null,
          "expect": {"seek_ms": 0, "enable": null, "active": true, "origin_ms": 20000, "start_ms": 0, "subtitles": "temporary"}}
+      ]
+    },
+    {
+      "name": "the picked track could not be turned on: the replay goes on without subtitles and says so",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": false, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": 3, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "temporary"}},
+        {"op": "enable_failed", "expect": {"active": true, "subtitles": "unavailable"}},
+        {"op": "position", "ms": 571000, "expect": {"ended": false, "disable": false}},
+        {"op": "position", "ms": 600000, "expect": {"ended": true, "disable": false, "active": false}}
+      ]
+    },
+    {
+      "name": "enable_failed does not touch subtitles the viewer already had on",
+      "steps": [
+        {"op": "begin", "position_ms": 600000, "captions_on": true, "candidate": 3, "cues": null,
+         "expect": {"seek_ms": 570000, "enable": null, "active": true, "origin_ms": 600000, "start_ms": 570000, "subtitles": "already_on"}},
+        {"op": "enable_failed", "expect": {"active": true, "subtitles": "already_on"}}
       ]
     },
     {

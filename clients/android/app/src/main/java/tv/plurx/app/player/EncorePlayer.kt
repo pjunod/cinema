@@ -194,6 +194,8 @@ internal fun EncorePlayerChrome(
     from: String? = null,
     markerAvailable: Boolean,
     onMarkerSlot: (Rect) -> Unit,
+    /** The hint after a skip back, in the skip offer's row; never with an offer. */
+    replayHint: Boolean = false,
     timeline: @Composable () -> Unit,
     buttons: @Composable () -> Unit,
     /** The About shelf is open: the controls have risen over a deeper shade. */
@@ -211,11 +213,12 @@ internal fun EncorePlayerChrome(
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = EncoreTvEdge).padding(bottom = EncoreTvBottom + 3.dp)) {
             // The skip offer's own row, and its place when it is made with the controls hidden (see Controls).
             val density = LocalDensity.current
-            if (durationMs > 0L || markerAvailable) Spacer(
-                Modifier.fillMaxWidth().height(if (markerAvailable) MarkerChipHeight else 0.dp)
+            if (durationMs > 0L || markerAvailable) Box(
+                Modifier.fillMaxWidth().height(if (markerAvailable || replayHint) MarkerChipHeight else 0.dp)
                     .onGloballyPositioned { if (durationMs > 0L) onMarkerSlot(markerSlotAbove(it.positionInRoot(), it.size, with(density) { MarkerChipHeight.toPx() })) }
                     .testTag("marker-slot"),
-            )
+                contentAlignment = Alignment.CenterEnd,
+            ) { if (replayHint) ReplayHint() }
             timeline()
             Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 buttons()
@@ -739,7 +742,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             PlayerInputOutcome.ToggleChrome -> if (controlsVisible) controlsVisible = false else { poke(); focusOn(lastFocused) }
             // No other server sends skip markers, so nothing is above the timeline.
             PlayerInputOutcome.FocusMarkerOrIgnore -> Unit
-            // SUBTITLE-REPLAY: applied in the view-integration change
+            // SUBTITLE-REPLAY: not built for this player yet (docs/clients/SUBTITLE-REPLAY.md §5)
             PlayerInputOutcome.Replay -> return false
             PlayerInputOutcome.FocusRow, PlayerInputOutcome.Activate -> { poke(); return false }
             PlayerInputOutcome.MenuFocus -> return false
