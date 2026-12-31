@@ -1178,10 +1178,31 @@ class OldBuildCase(unittest.TestCase):
 
     def test_cleanup_stops_at_its_time_budget(self):
         self.history()
-        ticks = iter([0.0, 0.0, 0.0, self.script.CLEANUP_BUDGET + 1.0])
+        # The start, four looks at Docker, then one image removed in time.
+        ticks = iter([0.0] * 7 + [self.script.CLEANUP_BUDGET + 1.0])
         self.settle(clock=lambda: next(ticks))
         self.assertEqual(self.daemon.removed(), [build_tag("a")])
         self.assertIn("2 old build tags are left", self.notes[0])
+
+    def test_a_slow_docker_uses_up_the_budget_before_anything_is_removed(self):
+        for variant in ("standalone", "cluster"):
+            with self.subTest(variant=variant):
+                self.daemon.images.clear()
+                self.history()
+                self.daemon.calls, self.notes[:] = [], []
+                now, seconds, answer = [0.0], [], self.script.run
+
+                def slow(*args, timeout=60, **kwargs):
+                    if args[:2] in (("docker", "image"), ("docker", "container")):
+                        seconds.append(timeout)
+                        now[0] += timeout
+                    return answer(*args, timeout=timeout, **kwargs)
+
+                with mock.patch.object(self.script, "run", slow):
+                    self.settle(variant, clock=lambda: now[0])
+                self.assertEqual(seconds, [30, 30])
+                self.assertLessEqual(now[0], self.script.CLEANUP_BUDGET)
+                self.assertEqual(self.daemon.removed(), [])
 
     def test_a_docker_that_cannot_answer_removes_nothing(self):
         for command in ("image ls", "container ls", "container inspect", "image inspect"):
