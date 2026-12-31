@@ -181,6 +181,7 @@ fn artifact() -> ClusterTransportRecoveryArtifact {
             separate_node_processes: true,
             separate_writer_process: true,
         },
+        resource_blocking_thread_keep_alive_millis: duration_millis(BLOCKING_THREAD_KEEP_ALIVE),
         resource_thread_envelope_allowance: THREAD_ENVELOPE_ALLOWANCE,
         resource_socket_envelope_allowance: SOCKET_ENVELOPE_ALLOWANCE,
         resource_owned_async_task_envelope_allowance: OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE,
@@ -206,6 +207,7 @@ fn role_report(role: RecoveryRole, cycles_required: u32) -> TransportRecoveryRol
         resource_envelope_asserted: envelope_is_asserted(&campaign.resource_envelopes),
         snapshot_policy: fixed_snapshot_policy(),
         transport: fixed_transport_contract(),
+        resource_blocking_thread_keep_alive_millis: duration_millis(BLOCKING_THREAD_KEEP_ALIVE),
         resource_thread_envelope_allowance: THREAD_ENVELOPE_ALLOWANCE,
         resource_socket_envelope_allowance: SOCKET_ENVELOPE_ALLOWANCE,
         resource_owned_async_task_envelope_allowance: OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE,
@@ -473,6 +475,9 @@ fn role_report_refuses_identity_contract_and_cycle_drift() {
             value.scope = RecoveryRoleReportScope::QualificationRole
         },
         |value: &mut TransportRecoveryRoleReport| value.resource_envelope_asserted = true,
+        |value: &mut TransportRecoveryRoleReport| {
+            value.resource_blocking_thread_keep_alive_millis = 10_000
+        },
         |value: &mut TransportRecoveryRoleReport| value.transport.separate_writer_process = false,
         |value: &mut TransportRecoveryRoleReport| value.campaign.cycles[0].cycle = 2,
     ] {
@@ -1444,63 +1449,43 @@ fn a_warmup_step_that_plateaus_is_not_growth() {
     );
 }
 
-/// Node 1 of the voter campaigns on runs 19856 and 19982, sample for sample:
-/// three threads gained in the opening half, then no movement for the rest of
-/// the campaign. Growth that goes on, a step after the opening half, and a
-/// one-time jump too large for a pool each still fail.
+/// Idle blocking threads are gone before a sample, so a rise that stops is
+/// threads still in use. These series, sample for sample, are from campaigns
+/// that kept idle threads for 10 s; seen now, each is a leak.
 #[test]
-fn a_thread_pool_that_fills_in_the_opening_half_is_not_a_leak() {
+fn a_thread_rise_that_stops_is_still_a_leak() {
     let check = |series: &dyn Fn(u32) -> u64| {
         let mut value = artifact();
+        value
+            .voter
+            .cycles
+            .iter_mut()
+            .for_each(|cycle| cycle.node_resources[0].baseline = counts(series(0), 8, 10));
         with_node_series(&mut value.voter, 0, |cycle| counts(series(cycle), 8, 10));
         validate_transport_recovery_artifact(&value)
     };
-    let run_19856 = |cycle: u32| if cycle < 7 { 19 } else { 22 };
-    let run_19982 = |cycle: u32| match cycle {
-        1..=3 => 17,
-        4..=8 => 19,
-        _ => 20,
-    };
-    // Run 19982's learner campaign, whose node 1 did the same.
-    let run_19982_learner = |cycle: u32| match cycle {
-        1..=2 => 15,
-        3..=8 => 16,
-        _ => 18,
-    };
-    check(&run_19982_learner).expect("run 19982's learner filled its pool by cycle 9");
-    check(&run_19856).expect("run 19856 filled its pool by cycle 7");
-    check(&run_19982).expect("run 19982 filled its pool by cycle 9");
-    check(&|cycle| {
-        if cycle < 7 {
-            19
-        } else {
-            19 + THREAD_POOL_FILL_LIMIT
-        }
-    })
-    .expect("at the pool limit");
-
     for (leak, series) in [
         (
-            "a step past the pool limit",
-            &(|cycle: u32| {
-                if cycle < 7 {
-                    19
-                } else {
-                    20 + THREAD_POOL_FILL_LIMIT
-                }
-            }) as &dyn Fn(u32) -> u64,
+            "run 19856's voter",
+            &(|cycle: u32| if cycle < 7 { 19_u64 } else { 22 }) as &dyn Fn(u32) -> u64,
         ),
-        ("one more thread in the last cycle", &|cycle| {
-            run_19982(cycle) + u64::from(cycle == 20)
+        ("run 19982's voter", &|cycle| match cycle {
+            0..=3 => 17_u64,
+            4..=8 => 19,
+            _ => 20,
         }),
-        ("a step in the closing half", &|cycle| {
-            if cycle <= 10 {
-                17
-            } else {
-                20
-            }
+        ("run 22800's voter", &|cycle| match cycle {
+            0..=5 => 12_u64,
+            6..=7 => 13,
+            8..=10 => 14,
+            _ => 15,
         }),
-        ("one thread every recovery", &|cycle| 17 + u64::from(cycle)),
+        ("run 22800's learner", &|cycle| match cycle {
+            0 | 4 => 13_u64,
+            1..=3 => 11,
+            5..=17 => 14,
+            _ => 18,
+        }),
         ("one thread every third recovery", &|cycle| {
             17 + u64::from(cycle / 3)
         }),
@@ -1511,6 +1496,68 @@ fn a_thread_pool_that_fills_in_the_opening_half_is_not_a_leak() {
             "{leak}: {error:#}"
         );
     }
+}
+
+/// What the sample relies on, on the runtime `main` uses: a burst's idle
+/// threads are gone within one sample interval although small tasks keep
+/// arriving, and a blocked one stays.
+#[test]
+fn idle_blocking_threads_exit_before_a_sample_and_a_blocked_one_does_not() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Barrier,
+    };
+    const BURST: usize = 6;
+    const HELD: usize = RUNTIME_WORKERS + 1;
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let (started, highest, stopped) = (Arc::clone(&live), Arc::clone(&peak), Arc::clone(&live));
+    let runtime = runtime_builder()
+        .on_thread_start(move || {
+            let now = started.fetch_add(1, Ordering::SeqCst) + 1;
+            highest.fetch_max(now, Ordering::SeqCst);
+        })
+        .on_thread_stop(move || {
+            stopped.fetch_sub(1, Ordering::SeqCst);
+        })
+        .build()
+        .expect("runtime");
+    let (release, blocked) = mpsc::channel::<()>();
+    runtime.block_on(async {
+        let stuck = tokio::task::spawn_blocking(move || {
+            let _ = blocked.recv();
+        });
+        let together = Arc::new(Barrier::new(BURST));
+        let burst = (0..BURST)
+            .map(|_| {
+                let together = Arc::clone(&together);
+                tokio::task::spawn_blocking(move || {
+                    together.wait();
+                })
+            })
+            .collect::<Vec<_>>();
+        for task in burst {
+            task.await.expect("burst task");
+        }
+        // Small steady work, as the campaign's nodes do between recoveries.
+        let settle = tokio::time::Instant::now() + RESOURCE_SAMPLE_INTERVAL;
+        while tokio::time::Instant::now() < settle {
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("small task");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(peak.load(Ordering::SeqCst) >= HELD + BURST);
+        // The workers and the blocked thread stay. The steady work keeps up to
+        // three more, or none when a busy host delays it.
+        let settled = live.load(Ordering::SeqCst);
+        assert!(
+            (HELD..=HELD + 3).contains(&settled),
+            "{settled} threads after a burst"
+        );
+        release.send(()).expect("release the blocked task");
+        stuck.await.expect("blocked task");
+    });
 }
 
 /// The other measured shape: thread counts wander a couple either side
