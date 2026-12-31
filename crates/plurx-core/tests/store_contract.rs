@@ -578,6 +578,7 @@ const MEDIA_METHODS: &[&str] = &[
     "find_book",
     "find_show",
     "scan_show_candidates",
+    "show_identity_evidence",
     "find_shows_by_directory",
     "find_season",
     "find_episode",
@@ -24581,7 +24582,11 @@ fn contract_inventory_matches_every_store_method() {
     // No new trait or supertrait of `Store`.
     // 728 -> 729: scan_show_candidates resolves library-scoped provider matches and
     // ambiguous titles in scan_identity_directory_contract on both backends.
-    assert_eq!(declared.len(), 729, "review the Store method count");
+    // 729 -> 730: `show_identity_evidence` reads one library's shows, their provider
+    // IDs and file paths for the duplicate-show finder. Named in MEDIA_METHODS,
+    // covered on both backends by scan_identity_repair_contract. No new trait or
+    // supertrait of `Store`.
+    assert_eq!(declared.len(), 730, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
