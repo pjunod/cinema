@@ -200,6 +200,16 @@ impl SealedReadCeiling {
     }
 }
 
+/// Whether a read served from one input failed, asked after the input itself
+/// has moved into its child's custody.
+pub(crate) struct ServedReads(Arc<std::sync::atomic::AtomicBool>);
+impl ServedReads {
+    /// See [`SourceInput::source_read_failed`].
+    pub(crate) fn failed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// One-way allowance for ONE already-authorized primary Input operation.
 /// This token cannot reset a census ceiling or address any other Input URL.
 #[derive(Clone)]
@@ -404,7 +414,7 @@ struct InputState {
     /// A served read failed (EIO, a changed source, a revoked budget). The
     /// consumer saw truncated input, so what it concluded is not a verdict
     /// on the file.
-    read_failed: std::sync::atomic::AtomicBool,
+    read_failed: Arc<std::sync::atomic::AtomicBool>,
     /// The failure was the storage itself: `read_at` returned an error (EIO)
     /// or the object ended early. Unlike a revoked budget, an exhausted pause
     /// or a closed service, retrying the same bytes may fail the same way.
@@ -560,7 +570,7 @@ impl SourceInput {
             seek_bootstrap: std::sync::OnceLock::new(),
             source_bytes: std::sync::atomic::AtomicU64::new(0),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
-            read_failed: std::sync::atomic::AtomicBool::new(false),
+            read_failed: Arc::default(),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
             read_ceiling_exhausted: Arc::default(),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
@@ -629,7 +639,7 @@ impl SourceInput {
             seek_bootstrap: std::sync::OnceLock::new(),
             source_bytes: std::sync::atomic::AtomicU64::new(0),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
-            read_failed: std::sync::atomic::AtomicBool::new(false),
+            read_failed: Arc::default(),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
             read_ceiling_exhausted: Arc::default(),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
@@ -686,7 +696,7 @@ impl SourceInput {
             seek_bootstrap: std::sync::OnceLock::new(),
             source_bytes: std::sync::atomic::AtomicU64::new(0),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
-            read_failed: std::sync::atomic::AtomicBool::new(false),
+            read_failed: Arc::default(),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
             read_ceiling_exhausted: Arc::default(),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
@@ -944,6 +954,10 @@ impl SourceInput {
         self.state
             .read_failed
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// The same answer, for a caller that gives the input away.
+    pub(crate) fn served_reads(&self) -> ServedReads {
+        ServedReads(Arc::clone(&self.state.read_failed))
     }
     /// Whether a failed read was the storage itself (see `physical_read_failed`).
     pub(crate) fn source_physical_read_failed(&self) -> bool {

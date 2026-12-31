@@ -12,6 +12,9 @@ those documents said through build 78, verbatim.
 [F+ fitting controls and playback mapping](1565-fel-refit-controls.md) records
 the Developer section and attached-generation playback information.
 
+[Include recent playback retries in an issue report](1066-remote-playback-report.md)
+covers server evidence after a reconnect.
+
 ## Add a fragment
 
 Name the file after the **issue**, never the build:
