@@ -105,13 +105,15 @@ class LibraryChannelPlayer private constructor(context: Context) {
                 if (playbackState != Player.STATE_ENDED) return
                 val current = mutableState.value
                 val channel = current.watching ?: return
+                // Another channel is being joined; this one's end changes nothing.
+                if (current.busy) return
                 if ((current.resolved?.ends_at_ms ?: 0) > serverNowMs()) {
                     mutableState.value = current.copy(
                         message = "This programme ended early. Waiting for its scheduled boundary.",
                         problem = ChannelProblem(ChannelProblem.Kind.EndedEarly, channel),
                     )
                 } else {
-                    tune(channel)
+                    rejoin(channel)
                 }
             }
 
@@ -155,6 +157,8 @@ class LibraryChannelPlayer private constructor(context: Context) {
                 mutableState.value = mutableState.value.copy(
                     channels = channels,
                     programmes = guide,
+                    // The one being watched is the list's too: its favorite changes while it plays.
+                    watching = mutableState.value.watching?.let { was -> channels.firstOrNull { it.id == was.id } ?: was },
                     message = if (mutableState.value.watching != null) mutableState.value.message
                     else if (channels.isEmpty()) "No Library channels yet. An administrator can make the first one."
                     else scheduledChannels(channels.size),
@@ -186,12 +190,12 @@ class LibraryChannelPlayer private constructor(context: Context) {
         return rows.sortedWith(compareBy<LibraryChannelProgramme> { it.starts_at_ms }.thenBy { it.channel_id })
     }
 
-    fun tune(channel: LibraryChannel) {
-        tune(channel, retryOccurrenceChange = true)
-    }
+    fun tune(channel: LibraryChannel) { if (channel.enabled) rejoin(channel) }
+
+    /** The channel being watched may have been switched off since; the server then says so. */
+    private fun rejoin(channel: LibraryChannel) = tune(channel, retryOccurrenceChange = true)
 
     private fun tune(channel: LibraryChannel, retryOccurrenceChange: Boolean) {
-        if (!channel.enabled) return
         val client = api ?: return
         tuneSequence += 1
         val expected = tuneSequence
@@ -242,7 +246,8 @@ class LibraryChannelPlayer private constructor(context: Context) {
                         it.cycle == resolved.occurrence.cycle && it.ordinal == resolved.occurrence.ordinal
                 }?.title ?: channel.name
                 mutableState.value = mutableState.value.copy(
-                    watching = channel,
+                    // The list may have been read again since the start was asked for.
+                    watching = mutableState.value.channels.firstOrNull { it.id == channel.id } ?: channel,
                     resolved = resolved,
                     title = title,
                     busy = false,
@@ -291,7 +296,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
         val channel = current.watching ?: return
         if (current.paused) {
             if ((current.resolved?.ends_at_ms ?: Long.MAX_VALUE) <= serverNowMs()) {
-                tune(channel)
+                if (!current.busy) rejoin(channel)
             } else {
                 player.play()
                 mutableState.value = current.copy(
@@ -388,7 +393,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
                     message = "The programme changed while paused. Resume to rejoin live.",
                     problem = ChannelProblem(ChannelProblem.Kind.MovedOnWhilePaused, channel),
                 )
-            } else tune(channel)
+            } else rejoin(channel)
         }
     }
 
@@ -413,7 +418,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
                 recordServerClock(fresh.server_now_ms, started)
                 val current = mutableState.value.resolved
                 if (current == null || current.generation_id != fresh.generation_id || current.occurrence != fresh.occurrence) {
-                    tune(channel)
+                    rejoin(channel)
                     return@launch
                 }
                 mutableState.value = mutableState.value.copy(resolved = fresh)
