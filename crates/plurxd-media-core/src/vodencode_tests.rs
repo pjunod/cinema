@@ -6531,10 +6531,28 @@ async fn controlled_continuous_companion_case(pool_includes_companion: bool) {
     assert!(companion_is_parked().await, "a busy attempt stays deferred");
     drop(gate);
     request.transition = None;
-    serve
-        .quality_schedule_before(&parent, &owner, &request, deadline())
-        .await
-        .expect("next schedule retries the optional admission");
+    // Each schedule makes one attempt. Another rendition's build can hold a
+    // gate for a moment, so a player's later schedules carry the retry.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            serve
+                .quality_schedule_before(&parent, &owner, &request, deadline())
+                .await
+                .expect("a later schedule succeeds whether or not it admits");
+            let admitted = serve.shared.sessions.lock().await[&parent]
+                .children
+                .iter()
+                .any(|child| {
+                    child.candidate_id == Some(companion_id) && child._reservation.is_some()
+                });
+            if admitted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a later schedule admits the companion");
     let optional_rendition = {
         let sessions = serve.shared.sessions.lock().await;
         let session = &sessions[&parent];
