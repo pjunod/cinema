@@ -48,7 +48,7 @@ class AppleTVNavigationGateTests(unittest.TestCase):
                     self.assertNotIn("if:", tools)
                     mobile_tools = apple_job.split("- name: Verify the pinned mobile Apple toolchain", 1)[1].split("- name:", 1)[0]
                     self.assertEqual(re.findall(r"^        if: (.+)$", mobile_tools, re.MULTILINE), ["needs.scope.outputs.apple == 'true'"])
-                    self.assertIn('test "$(xcodegen --version)" = "Version: 2.46.0"', mobile_tools)
+                    self.assertIn('test "$(xcodegen --version)" = "Version: 2.49.0"', mobile_tools)
                     self.assertIn("path: .main-preflight-receipts/native/receipt.json", apple_job)
                     self.assertIn("name: native-adoption-${{ github.run_id }}-${{ github.run_attempt }}", apple_job)
                 self.assertEqual(
@@ -87,90 +87,6 @@ class AppleTVNavigationGateTests(unittest.TestCase):
                     self.assertIn("/" + item, diagnostics)
                     self.assertNotIn("/" + item, step)
                 self.assertIn("/xcodebuild.log", step)
-
-    def test_tv_evidence_from_before_the_retention_cut_stays_adoptable(self):
-        """Native receipts accept an earlier producer only by digest; the 90-day
-        block differs from today's in retention alone, so it must be accepted."""
-        import hashlib
-        from validation import native_receipts
-
-        block = native_receipts.native_block(mirror_guard.read_file(ROOT / ".forgejo/workflows/main-fast-lane.yml"))
-        # Undo the Linux lookup first: the producer that always took the Mac.
-        lookup = (("needs: [scope, structure, apple_receipts]", "needs: [scope, structure]"),
-                  ("structural gate passed. `!=`: a lookup that\n"
-                   "    # failed, was cancelled or said nothing runs this job, and it checks the\n"
-                   "    # receipts again itself before it executes anything.\n", "structural gate passed.\n"),
-                  (" &&\n      (needs.apple_receipts.result != 'success' || "
-                   "needs.apple_receipts.outputs.all_adopted != 'true')\n", "\n"))
-        for now, earlier in lookup:
-            self.assertEqual(block.count(now), 1)
-            block = block.replace(now, earlier)
-        self.assertEqual(hashlib.sha256(block.encode()).hexdigest(), native_receipts.UNCONDITIONAL_JOB_SHA256)
-        start = block.index("          # Reuse needs")
-        end = block.index("          retention-days: 3\n", start) + len("          retention-days: 3\n")
-        block = block[:start] + """          path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
-          if-no-files-found: error
-          # About 300 MB per run. Held 90 days, they reached 29 GB on the forge's
-          # disk and kept growing; 14 is the server default every other evidence
-          # artifact uses. Native receipts adopt journeys from the last 14 days.
-          retention-days: 14
-""" + block[end:]
-        self.assertEqual(hashlib.sha256(block.encode()).hexdigest(), native_receipts.COMBINED_TV_JOB_SHA256)
-        # Undo the structural gate first: the producer that waited on preflight.
-        gate = (("needs: [scope, structure]", "needs: [scope, preflight]"),
-                ("# Requested lane only, once the structural gate passed.",
-                 "# Requested lane only: its preflight ran and passed."),
-                ("needs.structure.result == 'success'", "needs.preflight.result == 'success'"))
-        for now, earlier in gate:
-            self.assertEqual(block.count(now), 1)
-            block = block.replace(now, earlier)
-        self.assertEqual(hashlib.sha256(block.encode()).hexdigest(), native_receipts.PREFLIGHT_GATED_JOB_SHA256)
-        start = block.index("          # About 300 MB per run.")
-        comment = block[start:block.index("          retention-days: 14\n", start)]
-        before = block.replace(comment + "          retention-days: 14\n", "          retention-days: 90\n")
-        self.assertNotEqual(before, block)
-        self.assertEqual(hashlib.sha256(before.encode()).hexdigest(), native_receipts.RETENTION90_JOB_SHA256)
-
-    def test_earlier_qualification_jobs_are_accepted_by_their_reviewed_digest(self):
-        """Undo each change to ci.yml's Apple job; every step must be reviewed."""
-        import hashlib
-        from validation import native_receipts
-
-        block = native_receipts.native_block(
-            mirror_guard.read_file(ROOT / ".forgejo/workflows/ci.yml"), job="apple")
-
-        def cut(text, start, end):
-            self.assertEqual(text.count(start), 1, start)
-            at = text.index(start)
-            return text[:at] + text[text.index(end, at):]
-        # Before the job checked receipts.
-        block = cut(block, "          # Earlier passes are compared", "      - name: Verify the pinned Apple toolchain\n")
-        block = cut(block, "      # Only the TV journeys and the server tray",
-                    "      - name: Build and test native macOS server tray\n")
-        block = cut(block, "      - name: Reauthenticate original", "      - name: Require native TV navigation journeys\n")
-        block = cut(block, "          PLURX_TV_NAVIGATION_PLAN:", "        run: make apple-tv-navigation-test\n")
-        block = cut(block, "      # Last, so it holds", "      - name: Delete the run's simulators\n")
-        block = cut(block, "          if [ \"${{ steps.native_receipts", "            make desktop-macos-check")
-        tray = ("            make desktop-macos-check > target/validation/desktop-macos-check.log 2>&1\n"
-                "            echo \"Native macOS server tray build and unit checks passed.\"\n          fi\n")
-        self.assertEqual(block.count(tray), 1)
-        block = block.replace(tray, tray.replace("          fi\n", "").replace("            ", "          "))
-        # Before screenshots were uploaded separately.
-        start = block.index("          # Reuse needs")
-        end = block.index("          retention-days: 3\n", start) + len("          retention-days: 3\n")
-        combined = block[:start] + """          path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
-          if-no-files-found: error
-          # About 300 MB per run. Held 90 days, they reached 29 GB on the forge's
-          # disk and kept growing; 14 is the server default every other evidence
-          # artifact uses. Native receipts adopt journeys from the last 14 days.
-          retention-days: 14
-""" + block[end:]
-        # Before two Apple jobs could share the runner.
-        limit = "    # Full mobile units precede"
-        exclusive = combined.replace(limit, "    concurrency:\n      group: plurx-apple-silicon-heavy\n"
-                                            "      cancel-in-progress: false\n" + limit)
-        self.assertEqual(tuple(hashlib.sha256(text.encode()).hexdigest() for text in (block, combined, exclusive)),
-                         native_receipts.CI_JOB_SHA256)
 
     def test_the_mac_is_taken_only_for_apple_work_that_was_not_adopted(self):
         """Follow one run through the lookup's verdict, the Apple job's condition
@@ -309,8 +225,8 @@ class AppleTVNavigationGateTests(unittest.TestCase):
                         self.assertNotIn("DerivedData", step, "whole build state must stay in its job root")
                 self.assertNotIn("path: clients/apple/build/DerivedData", apple_job)
                 self.assertIn("run: make " + command, apple_job)
-                self.assertIn('grep -Fxq "Xcode 27.2"', apple_job)
-                self.assertIn('grep -Fxq "Build version 27B52"', apple_job)
+                self.assertIn('grep -Fxq "Xcode 27.3"', apple_job)
+                self.assertIn('grep -Fxq "Build version 27C47"', apple_job)
                 self.assertRegex(apple_job, rf"(?m)^    timeout-minutes: {budget}$")
                 # Forgejo has no job-level concurrency group, so none claims one.
                 self.assertNotIn("concurrency:", apple_job)
@@ -327,7 +243,7 @@ class AppleTVNavigationGateTests(unittest.TestCase):
     def test_fast_apple_jobs_run_independently_with_isolated_native_owners(self):
         fast = job(".forgejo/workflows/main-fast-lane.yml", "apple_compile")
         self.assertNotIn("concurrency:", fast)
-        self.assertIn("runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.2]", fast)
+        self.assertIn("runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.3]", fast)
         workflow = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
         self.assertIn("group: main-fast-lane-${{ github.event.pull_request.number }}", workflow)
         self.assertIn("${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json", fast)

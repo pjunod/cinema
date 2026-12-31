@@ -10,7 +10,7 @@ from validation import selected_formal_preflight as formal
 
 class SelectedApplePreflightTests(unittest.TestCase):
     def profile_log(self, ipad_status='skipped'):
-        top = ['Xcode 27.2', 'Build version 27B52']
+        top = ['Xcode 27.3', 'Build version 27C47']
         top = ['', *top]
         blocks = []
         device = {'iphone': ('iPhone', 'iOS', 'A'), 'ipad': ('iPad', 'iOS', 'B'),

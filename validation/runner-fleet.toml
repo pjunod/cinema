@@ -460,14 +460,14 @@ name = "gha-maca-apple-01"
 host = "maca"
 os = "macOS"
 arch = "ARM64"
-labels = ["lab", "apple", "xcode-27", "primary", "xcode-27.2"]
+labels = ["lab", "apple", "xcode-27", "primary", "xcode-27.3"]
 
 [[runners]]
 name = "gha-macb-apple-01"
 host = "macb"
 os = "macOS"
 arch = "ARM64"
-labels = ["lab", "apple", "xcode-27", "backup", "xcode-27.2"]
+labels = ["lab", "apple", "xcode-27", "backup", "xcode-27.3"]
 
 # Repository-scoped Forgejo signing registration, provisioned 2026-11-03.
 # The signing user's separate LaunchAgent and private config are documented
