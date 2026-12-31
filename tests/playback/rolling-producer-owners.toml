@@ -5883,7 +5883,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/tests/chunk_01.rs" = 6
 # The existing opening-observation deadline follows its bounded parser.
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 22
-"crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 47
+# The opening-file space test bounds two waits, for the start to settle and for the
+# viewer's wake (+2). Test-only; each is awaited in place and owns no task.
+"crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 49
 "crates/plurxd-media-core/src/vod/tests/copied_audio.rs" = 2
 "crates/plurxd-media-core/src/vod/tests/copy_preparation.rs" = 16
 "crates/plurxd-media-core/src/vod/tests/encoded_preparation.rs" = 1
