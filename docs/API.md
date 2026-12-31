@@ -3966,7 +3966,8 @@ Every route here is admin.
 | GET | `/api/v1/dv-conversions` | Fleet progress and recovery guards, or a per-file ledger page |
 
 Mode is exactly three literals: **`off`** (the default — queueing is refused
-with 409 and the message *"library Dolby Vision conversion mode is Off"*),
+with 409 and the message *"library Dolby Vision conversion mode is Off"*, and
+[a finished conversion waits](#held-and-ended-conversions)),
 **`manual`** (only when an operator asks), **`auto`** (the daemon queues
 eligible files itself). Anything else is a 400 naming all three.
 
@@ -3981,13 +3982,120 @@ Ledger rows carry a state of `queued` · `running` · `verified` · `committed` 
 `failed`, plus `el_type`, `original_path`, byte counts before and after, the
 error, timestamps, and an optional recovery guard.
 
+### Held and ended conversions
+
+A `queued` or `running` row whose `error` starts with "Not started" waits
+without any work or space spent on it. Before a conversion begins, an empty file
+is moved from the film's folder into a directory and back. If the filesystem
+refuses renames that never replace a file, as the Linux NFS client is expected
+to, and also the links that can stand in for them, the result could not be
+published, so nothing starts. Each node asks a refusing filesystem again after an hour, or after its restart, and the
+conversion starts by itself once the move works. Until then nothing is written
+in the library, and such a film does not take the turn of another. A check that
+failed for another reason also waits, with that reason, and is repeated after the
+same growing pauses as below. A good answer is not asked for again until the
+conversion starts.
+
+A `verified` row has a finished replacement that is not committed yet. While
+something holds it, its `error` says what, and where the original film is if
+that is not at its own path. Each node looks again by itself. While the film or
+the original is not in its place, or may not be, it does so in every pass.
+Otherwise it looks three times and then after pauses that grow from two minutes
+to an hour. These end a pause, at the next pass:
+
+- a plain look at the film's path finds nothing, or another file, size or time.
+  Over NFS an old answer can hide that; the pause then runs on
+- the row's state, queue time or converted size changes, also by a retry
+- the film's path, size or time in the catalogue changes
+- the library's mode changes between `off` and another one
+- the setting to keep originals changes
+- the server restarts
+
+A new F+ fit or a repair of the working directory does not end it. Until the
+replacement takes the film's place, these are decided again:
+
+- **The library is `off`:** the row and its working directory stay, and it
+  continues when the mode is `manual` or `auto`. Off does not abandon it.
+- **The filesystem refuses renames that never replace a file, and links too:**
+  publishing there is not supported. The film stays as it is, and a replacement finished
+  earlier stays in its working directory and uses its space. It is asked again
+  as above, and neither is read.
+- **The replacement could not take the film's place:** the film is put back in
+  the same pass. It is not moved again for an hour, and then only after the
+  replacement alone has made that move to a hidden name and back; a refused
+  trial starts another hour. If the film cannot be put back, it stays in the
+  working directory, the row names the path, and each later look tries. A node whose
+  own mount refuses the move cannot put it back.
+- **The replacement disappeared:** the film is put back if it was moved aside,
+  and the row becomes `failed`.
+- **The film changed** (other bytes, size or modification time, or the file is
+  gone): the row becomes `failed` with the reason and its working directory is
+  removed, but not while no film is at the path. Storage that cannot be read, or
+  a lost lease, only holds the row.
+- **The F+ fit or helper of an FEL film is no longer current:** it also becomes
+  `failed`, because the replacement carries the older fit. Retry it.
+- **Keep original:** the original is kept if the setting was on when the
+  conversion ran or is on now. Turning it off later does not delete the original
+  of an earlier conversion. A conversion finished by a build that did not yet
+  record that it can publish keeps its original whatever the setting says. An
+  older build ignores that record, and removes it if it rewrites the manifest,
+  so a mixed cluster errs towards keeping.
+
+Where an NFS client refuses only the renames, films are moved by links: a film
+gets its new name first, and its old one is kept in the working directory until
+the conversion has ended. The original is then always kept, because without the
+rename an original is never deleted. If the setting is off, the `error` of the
+`committed` row says so. If a node with the rename has begun a publication that
+deletes the original, other nodes leave it alone. If a newer film that somebody
+put there during a move cannot be put back, nothing is published, and the row
+names the file. A film that its user deletes is not put back; an original that
+is then only in the working directory stays there, and a row that has not been
+committed names it. If the folder cannot be asked, the row says where the original was last
+seen. To read a folder afresh there, a node first makes and deletes an empty
+file `.plurx-renewal-…` in it, also in the film's own. If a node stops in
+between, the file stays until this code next lists that folder, which may never
+happen; it can be deleted by hand. Upgrade every node first: an older one deletes
+the names kept aside. `scripts/dv-nfs-lab.py` tests this by hand on a real server
+and clients, also for a film whose library is removed in between.
+
+A stop between moving the film aside and publishing its replacement leaves no
+film at the path. The next pass moves it back first, then decides as above.
+
+Once the replacement has taken the film's place, the publication finishes or is
+rolled back under its recorded choice, also while the library is `off`. If the
+published replacement fails its check before the deletion of the original has
+begun, the original is restored, and its catalogue row describes it again before
+the conversion becomes `failed`. If somebody has put another film at the path
+instead, the conversion becomes `failed` and that film and any original stay as
+they are. A film that cannot be read only holds the row.
+
+After the commit, each node looks at the folder until nothing of the conversion
+is left there, and then not again before its restart, unless the film's path or
+the row's times change. What cannot be removed it tries again after growing pauses
+of up to a day. A missing film whose working directory is still there ends the
+pause, or a change of the row's path or times. A recovery guard whose row is gone
+pauses in the same way, until its own state changes.
+
+Where renames are refused, the working directory of an ended conversion cannot
+be removed automatically, but its large files are. Nothing is deleted anywhere
+while the original is in the working directory, its record says that it may be,
+or no film is at the path.
+
+If a film leaves the library while its conversion is unfinished, a film that is
+in the working directory goes back to its path if that is empty, and the
+directory is removed. Nothing is replaced. An empty or unreadable folder may
+only be unmounted, so it is tried again.
+
 `GET /api/v1/dv-conversions` has two shapes. With `?file_ids=` (comma
 separated, at most **256** ids and 6 KiB of raw input, each malformed token
 its own 400) it returns per-file ledger rows and eligibility. Without it,
 optionally narrowed by `?library_id=`, it returns tool `capabilities`, every
 library's mode, the `keep_original` and `parallel` settings, `progress`
 (`eligible`, `queued`, `running`, `verified`, `committed`, `failed`),
-`progress_by_library`, and `recovery_guards`. Progress and guards are read in
+`progress_by_library`, `recovery_guards`, and `lost_conversions`: the `path`
+and `reason` of at most 64 unfinished conversions whose film was deleted from
+the library and whose files could not be settled. `lost_conversions_truncated`
+says that there are more. Progress and guards are read in
 one join so the counts and the page come from a coherent snapshot, and
 `orphans_truncated` makes a large orphan set visible as a count even when the
 page is capped at 256.

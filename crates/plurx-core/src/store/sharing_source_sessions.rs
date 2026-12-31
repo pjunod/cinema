@@ -613,6 +613,11 @@ async fn authorized<T: Backend>(
 /// Offline nodes and expired leases never establish physical stop. Locate and
 /// the first-claim CAS use the identical predicate.
 ///
+/// File work blocks only once started: claiming a job or beginning an analysis
+/// phase is what takes Source custody. Work still waiting to be claimed (a
+/// queued job, or a request queued or submitted to one) holds no reader and can
+/// wait for days, so it must not keep a file on a node that has left.
+///
 /// Released bindings are retained for good, so no clause may walk a file's
 /// history. A held peer is found by reservation; every other obligation is
 /// found from its own table, which holds only recent work, and joined to its
@@ -631,9 +636,9 @@ fn designation_retirable(d: &str) -> String {
  AND NOT EXISTS(SELECT 1 FROM media_session_preparations preparation CROSS JOIN sharing_source_session_bindings peer ON peer.incarnation_id=preparation.staged_incarnation_id WHERE {same})
  AND NOT EXISTS(SELECT 1 FROM media_playback_pointers pointer CROSS JOIN sharing_source_session_bindings peer ON peer.incarnation_id=pointer.current_incarnation_id WHERE {same})
  AND NOT EXISTS(SELECT 1 FROM library_channel_session_recipes recipe CROSS JOIN sharing_source_session_bindings peer ON peer.incarnation_id=recipe.incarnation_id WHERE {same})
- AND NOT EXISTS(SELECT 1 FROM analysis_requests analysis WHERE analysis.file_id=CAST({d}.file_id AS INTEGER) AND analysis.state IN('queued','running','submitted'))
+ AND NOT EXISTS(SELECT 1 FROM analysis_requests analysis WHERE analysis.file_id=CAST({d}.file_id AS INTEGER) AND analysis.state='running')
  AND NOT EXISTS(SELECT 1 FROM analysis_coordination_roles role WHERE role.file_id=CAST({d}.file_id AS INTEGER) AND role.active_custody_id IS NOT NULL)
- AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=+CAST({d}.file_id AS INTEGER) AND job.state IN('queued','running','cancelling'))
+ AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=+CAST({d}.file_id AS INTEGER) AND job.state IN('running','cancelling'))
  AND NOT EXISTS(SELECT 1 FROM source_leases custody JOIN analysis_requests analysis ON custody.owner_kind='analysis' AND custody.work_id=analysis.request_id WHERE analysis.file_id=CAST({d}.file_id AS INTEGER))
  AND NOT EXISTS(SELECT 1 FROM source_leases custody JOIN background_jobs job ON custody.owner_kind='job' AND custody.work_id=job.id WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=CAST({d}.file_id AS INTEGER))")
 }

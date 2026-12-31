@@ -5253,14 +5253,21 @@
       "archive_origin": "direct pinned public archive"
     },
     "fdk-aac": {
-      "kind": "release-archive",
-      "url": "https://gitlab.freedesktop.org/wtaymans/fdk-aac-stripped/-/archive/stripped5/fdk-aac-stripped-stripped5.tar.gz",
+      "kind": "git",
+      "url": "https://gitlab.freedesktop.org/wtaymans/fdk-aac-stripped/-/archive/9896ddc0d08bb3f764f01d5e372bec1c068ad8f5/fdk-aac-stripped-9896ddc0d08bb3f764f01d5e372bec1c068ad8f5.tar.gz",
       "ref": "stripped5",
-      "commit": null,
-      "archive": "fdk-aac-stripped-stripped5.tar.gz",
-      "archive_sha256": "58d0b300fea4e98806119f3e6f3534ec1e026570aff66bbd5072412b66f14c83",
+      "commit": "9896ddc0d08bb3f764f01d5e372bec1c068ad8f5",
+      "archive": "fdk-aac-stripped-9896ddc0d08bb3f764f01d5e372bec1c068ad8f5.tar.gz",
+      "archive_sha256": "f0e5ab990c5d4bbd098ecaa46c30fae8a84b57553adb82d85b058b9e067f66a7",
+      "source_tree_sha256": "477d02fcb62316bc25740217bf2d9ff313ebd996f32f7e6f99e76490c2ede9c6",
+      "historical_archive_equivalence": {
+        "archive_sha256": "58d0b300fea4e98806119f3e6f3534ec1e026570aff66bbd5072412b66f14c83",
+        "normalized_tree_sha256": "477d02fcb62316bc25740217bf2d9ff313ebd996f32f7e6f99e76490c2ede9c6",
+        "comparison": "regularbytes+executablebit and symlinktarget; striprootprefix; ignore compression/order/mtime/uid/groupwrite metadata",
+        "files": 284
+      },
       "license_members": [
-        "fdk-aac-stripped-stripped5/NOTICE"
+        "fdk-aac-stripped-9896ddc0d08bb3f764f01d5e372bec1c068ad8f5/NOTICE"
       ],
       "configure_flags": [
         "--enable-libfdk-aac"
@@ -5271,32 +5278,32 @@
       },
       "files": {
         "include/fdk-aac/aacdecoder_lib.h": {
-          "member": "fdk-aac-stripped-stripped5/libAACdec/include/aacdecoder_lib.h",
+          "member": "fdk-aac-stripped-9896ddc0d08bb3f764f01d5e372bec1c068ad8f5/libAACdec/include/aacdecoder_lib.h",
           "sha256": "0c13c094ca7c3756e6c0c9d0872d1fb72ad869bd770e998813fa35103db75725"
         },
         "include/fdk-aac/aacenc_lib.h": {
-          "member": "fdk-aac-stripped-stripped5/libAACenc/include/aacenc_lib.h",
+          "member": "fdk-aac-stripped-9896ddc0d08bb3f764f01d5e372bec1c068ad8f5/libAACenc/include/aacenc_lib.h",
           "sha256": "0f3851fcfb35808fe585541b610d057726767e3d7ec9c7eb1c9c061f2dfcc067"
         },
         "include/fdk-aac/FDK_audio.h": {
-          "member": "fdk-aac-stripped-stripped5/libSYS/include/FDK_audio.h",
+          "member": "fdk-aac-stripped-9896ddc0d08bb3f764f01d5e372bec1c068ad8f5/libSYS/include/FDK_audio.h",
           "sha256": "956ecbfc03c77b43100640c09fadb846d6d03bf13c94bce3693af8cf0dcfd9b8"
         },
         "include/fdk-aac/genericStds.h": {
-          "member": "fdk-aac-stripped-stripped5/libSYS/include/genericStds.h",
+          "member": "fdk-aac-stripped-9896ddc0d08bb3f764f01d5e372bec1c068ad8f5/libSYS/include/genericStds.h",
           "sha256": "cd8d8fae2a8546850a4765511cab97a12f45fb4fbe8fe8a8502ceaf0688ecfeb"
         },
         "include/fdk-aac/machine_type.h": {
-          "member": "fdk-aac-stripped-stripped5/libSYS/include/machine_type.h",
+          "member": "fdk-aac-stripped-9896ddc0d08bb3f764f01d5e372bec1c068ad8f5/libSYS/include/machine_type.h",
           "sha256": "3997ac1dbdc9c6efc4ce1225345415bff10298cc5282a8f9b604de288ceee147"
         },
         "include/fdk-aac/syslib_channelMapDescr.h": {
-          "member": "fdk-aac-stripped-stripped5/libSYS/include/syslib_channelMapDescr.h",
+          "member": "fdk-aac-stripped-9896ddc0d08bb3f764f01d5e372bec1c068ad8f5/libSYS/include/syslib_channelMapDescr.h",
           "sha256": "d2a7cfd231346ba58b3b967956ef43d3076227df7224c046ccf4eb143da048c4"
         }
       },
       "generator": {
-        "source_root": "fdk-aac-stripped-stripped5",
+        "source_root": "fdk-aac-stripped-9896ddc0d08bb3f764f01d5e372bec1c068ad8f5",
         "commands": [
           {
             "cwd": "source",

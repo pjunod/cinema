@@ -2613,6 +2613,7 @@ impl Shared {
             closed: AtomicBool::new(false),
             warned_admission: AtomicBool::new(false),
             permit_wait_logged: AtomicBool::new(false),
+            space_hold_since: StdMutex::new(None),
             handoff: StdMutex::new(None),
             handoff_expiry_armed: AtomicBool::new(false),
             demand_since: StdMutex::new(DemandTable::legacy()),
@@ -3164,7 +3165,22 @@ impl Shared {
     /// A blocked reader can free ordinary working-set space owned by other
     /// renditions. The caller never waits for donor locks with its own held.
     pub(super) fn reclaim_working_set(self: &Arc<Self>, requester: &str, release_limit: u64) {
-        self.request_working_set(requester, release_limit, None);
+        self.request_working_set(requester, release_limit, None, None);
+    }
+
+    /// A player waiting for the init is blocked as surely as one waiting for
+    /// a segment, but holds no wait-pool entry for the sweep to find.
+    pub(super) fn reclaim_for_opening(
+        self: &Arc<Self>,
+        requester: &Arc<Rendition>,
+        release_limit: u64,
+    ) {
+        self.request_working_set(
+            &requester.key,
+            release_limit,
+            None,
+            Some(Arc::downgrade(requester)),
+        );
     }
 
     /// A viewer whose ahead-fill met the budget can free what nobody is
@@ -3179,6 +3195,7 @@ impl Shared {
             &requester.key,
             release_limit,
             Some(Arc::downgrade(requester)),
+            None,
         );
     }
 
@@ -3187,6 +3204,7 @@ impl Shared {
         requester: &str,
         release_limit: u64,
         ahead: Option<Weak<Rendition>>,
+        opening: Option<Weak<Rendition>>,
     ) {
         if self.working_set.load(Relaxed) <= release_limit {
             return;
@@ -3200,6 +3218,7 @@ impl Shared {
             .or_insert_with(|| WorkingSetRequest {
                 release_limit,
                 ahead: ahead.clone(),
+                opening: opening.clone(),
             });
         request.release_limit = release_limit;
         // Whether a reader is blocked is read when the sweep runs. A blocked
@@ -3207,6 +3226,9 @@ impl Shared {
         // has gone by then; the newest rendition under this key counts.
         if ahead.is_some() {
             request.ahead = ahead;
+        }
+        if opening.is_some() {
+            request.opening = opening;
         }
         let Ok(reclaim) = Arc::clone(&self.working_set_reclaim).try_lock_owned() else {
             return;
@@ -3237,7 +3259,7 @@ impl Shared {
         let release_limit = || {
             requests
                 .iter()
-                .filter(|(key, _)| self.pool.blocked_on(key).is_some())
+                .filter(|(key, request)| request.is_blocked(&self.pool, key))
                 .map(|(_, request)| request.release_limit)
                 .min()
         };
@@ -3247,7 +3269,7 @@ impl Shared {
             requests
                 .iter()
                 .filter(|(key, request)| {
-                    self.pool.blocked_on(key).is_some() || request.fills_ahead()
+                    request.is_blocked(&self.pool, key) || request.fills_ahead()
                 })
                 .map(|(_, request)| request.release_limit)
                 .min()
@@ -3271,7 +3293,9 @@ impl Shared {
         donors.sort_unstable_by_key(|(since, _)| (since.is_none(), *since));
         let before = self.working_set.load(Relaxed);
         let waiting_requester = |donor: &Rendition| {
-            requests.contains_key(&donor.key) && self.pool.blocked_on(&donor.key).is_some()
+            requests
+                .get(&donor.key)
+                .is_some_and(|request| request.is_blocked(&self.pool, &donor.key))
         };
         for (_, donor) in donors.iter().take_while(|(since, _)| since.is_some()) {
             if !dormant_limit().is_some_and(|limit| self.working_set.load(Relaxed) > limit) {

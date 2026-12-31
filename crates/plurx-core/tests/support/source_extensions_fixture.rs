@@ -1498,6 +1498,29 @@ fn rewind_device_sign_ins_to_v175(conn: &rusqlite::Connection) {
     .expect("remove device sign-ins");
 }
 
+/// Remove the v182 table of lost conversions and its triggers. A record
+/// cannot be rewound, so the fixture must hold none.
+fn rewind_empty_dv_lost_conversions_to_v181(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("lost conversion ordinal");
+    if version != 182 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM dv_lost_conversions", [], |r| r.get(0))
+        .expect("lost conversion inventory");
+    assert_eq!(rows, 0, "a film that is away cannot be forgotten");
+    conn.execute_batch(
+        "DROP TRIGGER dv_lost_conversions_library_delete; \
+         DROP TRIGGER dv_lost_conversions_item_delete; \
+         DROP TRIGGER dv_lost_conversions_file_delete; \
+         DROP TABLE dv_lost_conversions; \
+         PRAGMA user_version=181;",
+    )
+    .expect("remove lost conversions");
+}
+
 /// Step the v174 watch-signal object set (version 3) back: its insert and
 /// update triggers go and the marker returns to version 2. The version-2
 /// bodies are not restored, because every caller continues past v171, whose
@@ -2191,6 +2214,7 @@ fn rewind_reader_turns_to_v178(conn: &rusqlite::Connection) {
 /// Step v175 (terminal history sweep version 3) back to the version-2
 /// trigger and marker. Requests and the cursor stay.
 fn rewind_history_sweep_v3_to_v174(conn: &rusqlite::Connection) {
+    rewind_empty_dv_lost_conversions_to_v181(conn);
     rewind_queue_upkeep_to_v179(conn);
     rewind_reader_turns_to_v178(conn);
     rewind_empty_engine_receipts_to_v177(conn);
@@ -2395,8 +2419,10 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: queue upkeep (v180), reader turns (v179),
-    // speech engine receipts (v178), device sign-ins and their nearby opt-ins
+    // Rewind appended extensions in reverse order: the lost Dolby Vision
+    // conversions (v182), the answered request trigger (v181), queue upkeep
+    // (v180), reader turns (v179), speech engine receipts (v178), device
+    // sign-ins and their nearby opt-ins
     // (v177, v176), terminal history sweep version 3 (v175), binge and watch
     // signals (v174 through v169), the queue maintenance indexes (v168),
     // unconfirmed bindings (v167), the DV

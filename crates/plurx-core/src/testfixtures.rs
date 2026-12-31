@@ -543,26 +543,40 @@ pub fn source_audio_evidence(
 
 /// Keep the authored HDR10 video and mux a six-channel 48 kHz E-AC-3 encode.
 pub fn rolling_hdr10_with_eac3() -> Vec<u8> {
+    rolling_hdr10_with_sound("cl=5.1", &["-c:a", "eac3", "-b:a", "640k"])
+}
+
+/// The same video with the lossless rank's own 7.1 FLAC arguments. The decoded
+/// sample format, not those arguments, decides the encoded depth.
+pub fn rolling_hdr10_with_flac(sample_format: &str) -> Vec<u8> {
+    rolling_hdr10_with_sound(
+        &format!("cl=7.1,aformat=sample_fmts={sample_format}"),
+        &[
+            "-c:a",
+            "flac",
+            "-ac",
+            "8",
+            "-channel_layout:a",
+            "7.1",
+            "-bits_per_raw_sample:a",
+            "24",
+            "-frame_size:a",
+            "4096",
+        ],
+    )
+}
+
+fn rolling_hdr10_with_sound(silence: &str, encode: &[&str]) -> Vec<u8> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/dv-runtime/rolling-hdr10-with-aac.mp4");
     run(Command::new(ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
         .arg(source)
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!("anullsrc=r=48000:{silence}"))
+        .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"])
+        .args(encode)
         .args([
-            "-f",
-            "lavfi",
-            "-i",
-            "anullsrc=r=48000:cl=5.1",
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "eac3",
-            "-b:a",
-            "640k",
             "-ar",
             "48000",
             "-shortest",

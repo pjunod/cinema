@@ -1266,22 +1266,33 @@ struct WorkingSetRequest {
     release_limit: u64,
     /// Set once the viewer's ahead-fill met the budget with no reader blocked.
     ahead: Option<Weak<Rendition>>,
+    /// Set once a player waiting for the rendition's init met the budget.
+    opening: Option<Weak<Rendition>>,
 }
 
 impl WorkingSetRequest {
+    /// Whether a viewer is still stopped until this rendition gets space: on
+    /// a segment GET, or on the init that precedes every segment.
+    fn is_blocked(&self, pool: &crate::waitpool::WaitPool, key: &str) -> bool {
+        pool.blocked_on(key).is_some()
+            || Self::watched(self.opening.as_ref())
+                .is_some_and(|rendition| rendition.opening_wait())
+    }
+
     /// Whether an ahead-fill request still has a viewer to fill for.
     fn fills_ahead(&self) -> bool {
-        self.ahead
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .is_some_and(|rendition| {
-                !rendition.closed.load(Acquire)
-                    && rendition
-                        .dormant_since
-                        .lock()
-                        .expect("dormant lock")
-                        .is_none()
-            })
+        Self::watched(self.ahead.as_ref()).is_some()
+    }
+
+    fn watched(rendition: Option<&Weak<Rendition>>) -> Option<Arc<Rendition>> {
+        rendition.and_then(Weak::upgrade).filter(|rendition| {
+            !rendition.closed.load(Acquire)
+                && rendition
+                    .dormant_since
+                    .lock()
+                    .expect("dormant lock")
+                    .is_none()
+        })
     }
 }
 

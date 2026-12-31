@@ -109,6 +109,33 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
     eac3.split_audio = false;
     assert!(!may_start_native_fel(&eac3), "explicit muxed retry");
 
+    // Safari's lossless claim resolves TrueHD and DTS-HD MA to these encodes.
+    let mut lossless = eac3.clone();
+    lossless.split_audio = true;
+    let mut encode = |codec: &str, channels, layout: &str, sample_rate| {
+        lossless
+            .audio_delivery
+            .as_mut()
+            .expect("selected encode")
+            .action = AudioAction::Encode {
+            codec: codec.to_owned(),
+            channels,
+            layout: Some(layout.to_owned()),
+            bitrate_kbps: 9_216,
+            sample_rate,
+        };
+        (
+            may_start_native_fel(&lossless),
+            may_prefer_prepared_native_fel(&lossless),
+        )
+    };
+    assert_eq!(encode("flac", 8, "7.1", 48_000), (true, false));
+    assert_eq!(encode("flac", 6, "5.1(side)", 48_000), (true, false));
+    assert_eq!(encode("flac", 2, "stereo", 48_000), (false, false));
+    assert_eq!(encode("flac", 8, "7.1", 96_000), (false, false));
+    assert_eq!(encode("alac", 6, "5.1", 48_000), (false, false));
+    assert_eq!(encode("pcm_s24le", 12, "7.1.4", 48_000), (false, false));
+
     let exclusions: [fn(&mut SessionRequest); 8] = [
         |req| req.vod_only = true,
         |req| req.passive_vod = true,
