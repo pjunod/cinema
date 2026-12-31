@@ -7489,6 +7489,8 @@ pub enum DecodeFactError {
     Cancelled,
     Read(String),
     OversizedOutput,
+    /// The exit code and FFprobe's own stderr, which is shown as the tool's log
+    /// ([`crate::process::with_helper_log`]): it is not for a viewer.
     Failed(Option<i32>, String),
     InvalidJson(String),
     InvalidFacts(String),
@@ -7544,7 +7546,8 @@ impl std::fmt::Display for DecodeFactError {
             Self::Read(error) => write!(formatter, "reading bound FFprobe output: {error}"),
             Self::OversizedOutput => formatter.write_str("bound FFprobe output exceeded its limit"),
             Self::Failed(code, reason) => {
-                write!(formatter, "bound FFprobe failed ({code:?}): {reason}")
+                let what = format!("bound FFprobe failed ({code:?})");
+                formatter.write_str(&crate::process::with_helper_log(&what, Some(reason)))
             }
             Self::InvalidJson(error) => write!(formatter, "parsing bound FFprobe JSON: {error}"),
             Self::InvalidFacts(error) => {
