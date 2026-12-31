@@ -7,7 +7,7 @@
 //
 // What this file deliberately does NOT contain: a card renderer, a rail
 // renderer, a grid renderer, an escape function or a fetch. Home is composed
-// out of card()/rail()/grid()/comingCard()/installBannerHtml()/groupToggleHtml()
+// out of card()/rail()/grid()/comingCard()/installBannerHtml()
 // exactly as classicHomeBody() composes it — the difference between the two
 // layouts is which of those go in which order and what CSS does to them. A
 // second card function is how five layouts become five apps, which is the one
@@ -61,8 +61,7 @@ function catalogLibGlyph(kind, anime){
 // — render the container, fill it when the answer exists, be safe to run twice.
 //
 // Two sources, best first:
-//   CATALOG_NAV    the home page model, which carries names, hrefs AND counts,
-//               already grouped the way the user chose (category or share).
+//   CATALOG_NAV    the home page model, which carries names, hrefs AND counts.
 //   LIBS_CACHE  whatever a previously-visited item/library/category page left
 //               behind. Names and hrefs, no counts. Read directly and never
 //               through libsCached(), which fetches when cold.
@@ -77,19 +76,14 @@ let CATALOG_NAV=null;
 function catalogNavFromHome(p){
   const byId={};
   for(const l of (p.libs||[])) byId[String(l.id)]={kind:l.kind, anime:!!l.anime};
-  // Section keys are library ids under "share" grouping and category keys
-  // under "category" grouping; the lookup covers the first and the fallthrough
-  // to s.key covers the second.
-  const secs=(p.sections||[]).map(s=>{
-    const lib=byId[String(s.key)];
-    return {name:s.name, href:s.href, count:s.total,
-            glyph:catalogLibGlyph(lib?lib.kind:s.key, lib?lib.anime:false)};
-  });
   // An empty array is an answer ("this server has no libraries"), not a miss,
   // so it is stored as one — otherwise the stale LIBS_CACHE fallback below
   // would resurrect libraries the user just deleted.
-  CATALOG_NAV = secs.length ? secs : (p.libs||[]).map(l=>({
-    name:l.name, href:`#/library/${l.id}`, count:null, glyph:catalogLibGlyph(l.kind, l.anime)}));
+  CATALOG_NAV=(p.sections||[]).map(s=>{
+    const lib=byId[s.key];
+    return {name:s.name, href:s.href, count:s.total,
+            glyph:catalogLibGlyph(lib?lib.kind:"", lib?lib.anime:false)};
+  });
 }
 function catalogNavItems(){
   if(CATALOG_NAV) return CATALOG_NAV;
@@ -161,8 +155,8 @@ function catalogWireOnce(){
 // whether it is visible, so a resized window changes shape without a
 // re-render. Two of the four tabs are routes; these are the other two.
 //
-// "Libraries" has no route to point at — there is no #/libraries index — so it
-// reveals the sidebar's own library list as a full-screen sheet. Full screen
+// "Libraries" reveals the sidebar's own library list (and the link to the
+// Libraries page) as a full-screen sheet. Full screen
 // rather than a drawer because a drawer has an "outside" to mis-tap on a phone,
 // and it reuses the same nav element rather than a phone-only copy of it.
 // Nothing has to close the sheet on navigation: routing repaints the chrome
@@ -203,8 +197,8 @@ function catalogTabsHtml(active, homeOn){
     ?`\n    <a href="#/${id}" data-tab="${id}"${on(active===id)}>${catalogIcon(icon)}<span>${label}</span></a>`:"";
   return `<nav class="px-tabs" aria-label="Sections">
     <a href="#/" data-tab="home"${on(homeOn)}>${catalogIcon("home")}<span>Home</span></a>${tab("library-channels","film","Channels")}${tab("recordings","act","Recordings")}
-    <button type="button" data-tab="libs" class="px-tab" aria-expanded="false" aria-controls="pxnav" onclick="catalogToggleLibs(event)">${catalogIcon("stack")}<span>Libraries</span></button>
-    <button type="button" data-tab="search" class="px-tab" onclick="catalogFocusSearch(event)">${catalogIcon("search")}<span>Search</span></button>${tab("shared","stack","Shared")}
+    <button type="button" data-tab="libs"${on(active==="libraries")} aria-expanded="false" aria-controls="pxnav" onclick="catalogToggleLibs(event)">${catalogIcon("stack")}<span>Libraries</span></button>
+    <button type="button" data-tab="search" class="px-tab" onclick="catalogFocusSearch(event)">${catalogIcon("search")}<span>Search</span></button>
     <a href="#/activity" data-tab="activity"${on(active==="activity")}>${catalogIcon("act")}<span>Activity</span></a>
   </nav>`;
 }
@@ -214,7 +208,7 @@ function catalogMainNavHtml(active, homeOn){
   const link=(on,href,icon,label)=>`\n           <a href="${href}" class="${on?"on":""}"${on?' aria-current="page"':""}>${catalogIcon(icon)}<span class="px-lbl">${label}</span></a>`;
   const section=(id,icon,label)=>featureVisible(id)?link(active===id,"#/"+id,icon,label):"";
   return link(homeOn,"#/","home","Home")+section("live-tv","tv","Live TV")+section("recordings","act","Recordings")
-    +section("library-channels","film","Library channels")+section("shared","stack","Shared libraries")+"\n         ";
+    +section("library-channels","film","Library channels")+section("libraries","stack","Libraries")+"\n         ";
 }
 // Home means the home page, not "any route that called layoutChrome('home')".
 function catalogHomeOn(active){
@@ -325,38 +319,18 @@ function catalogHomeBody(p){
   // cold-paint gap on the home route.
   catalogNavFromHome(p);
   catalogFillNav();
-
-  const hub=k=>(p.hubs&&p.hubs[k])||[];
-  // Shelves, Coming soon and custom rows come from homeRegions() in the
-  // reader's chosen order (CUSTOM-TAGS-PLAN.md §2.2); previews stay per layout.
-  let previews="";
-  if(p.previewsPending){
-    previews+=`<div class="empty">Loading library previews…</div>`;
-  }else if(p.previewsError){
-    previews+=`<div class="empty">Library previews are unavailable right now.</div>`;
-  }else if(p.libs.length){
-    previews+=groupToggleHtml(p.group);
-    for(const s of p.sections){
-      const total=s.total==null?"":`<span class="px-n">${esc(String(s.total))}</span>`;
-      // rail() interpolates its heading as HTML (classic passes plain text),
-      // which is what lets the "see all" link ride in the heading instead of
-      // needing a second rail function. Both interpolations are esc()'d.
-      const head=`${esc(s.name)}<a class="px-seeall" href="${esc(s.href)}">See all${total}</a>`;
-      // Two cases still take a grid. An empty section, because rail() on an
-      // empty row renders a heading over nothing while grid([]) renders the
-      // "Nothing here yet." card the rest of the app uses; and any section
-      // holding photos, because grid() is what populates PHOTO_SET and without
-      // it the lightbox opens on one picture and cannot page to the next.
-      const photos=s.items.some(i=>i.kind==="photo");
-      previews += (!s.items.length||photos)
-        ? `<h2 class="section">${head}</h2>${grid(s.items)}`
-        : rail(head, s.items.map(i=>card(i)).join(""));
-      if(s.unavailable) previews+=`<div class="hint">Some library previews are unavailable right now.</div>`;
-    }
-  }else{
-    previews+=`<div class="empty">No libraries yet.${ME&&ME.is_admin?' Add one in <a href="#/settings/libraries">Settings</a>.':""}</div>`;
-  }
-  return homeRegions(p,previews);
+  return homeRegions(p,catalogLibraryRow);
+}
+function catalogLibraryRow(s){
+  const total=s.total==null?"":`<span class="px-n">${esc(String(s.total))}</span>`;
+  // rail() interpolates its heading as HTML (classic passes plain text),
+  // which is what lets the "see all" link ride in the heading instead of
+  // needing a second rail function.
+  const head=`${s.title}<a class="px-seeall" href="${esc(s.href)}">See all${total}</a>`;
+  // A library holding photos still takes a grid: grid() is what populates
+  // PHOTO_SET, and without it the lightbox opens on one picture and cannot
+  // page to the next.
+  return s.photos?`<h2 class="section">${head}</h2>${s.wall()}`:rail(head,s.cards());
 }
 LAYOUTS.catalog={name:"Catalog", surfaces:["desktop","mobile","tv"], chrome:catalogChrome, views:{home:catalogHomeBody}};
 // applyLayout() ran in the <head>, where the registry holds classic and

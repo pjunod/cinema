@@ -2776,6 +2776,32 @@ impl ClusterFragmentIndexStore for SqliteStore {
         .await
     }
 
+    async fn owed_cluster_fragment_index_copies(
+        &self,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        use crate::store::fragment_index_cluster::{
+            FRAGMENT_DELIVERY_HOLD_MS, OWED_FRAGMENT_COPIES,
+        };
+        let node_id = node_id.to_owned();
+        self.with_conn(move |conn| {
+            let mut statement = conn.prepare(OWED_FRAGMENT_COPIES)?;
+            let keys = statement
+                .query_map(
+                    params![
+                        node_id,
+                        now_ms,
+                        now_ms.saturating_sub(FRAGMENT_DELIVERY_HOLD_MS)
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<Result<Vec<String>, _>>()?;
+            Ok(keys)
+        })
+        .await
+    }
+
     async fn prune_cluster_fragment_indexes(
         &self,
         older_than_ms: i64,

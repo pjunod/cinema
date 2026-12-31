@@ -7,6 +7,8 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -605,6 +607,82 @@ class ItemPinMappingTests(unittest.TestCase):
             code, report = run(True)
             self.assertEqual((code, report["written"]), (2, False))
             self.assertIn("exactly once", report["failures"][0])
+
+
+class ReviewRecordTests(unittest.TestCase):
+    """Each review is its own file, so branches that record one do not conflict."""
+
+    PACKAGES = ("durable-jobs", "operation-progress", "worker-refinement")
+
+    def test_a_review_in_the_mapping_is_refused(self) -> None:
+        for package in self.PACKAGES:
+            mapping = json.loads((ROOT / f"formal/{package}/mapping.json").read_text(encoding="utf-8"))
+            for holder in (mapping, mapping.setdefault("source_mapping", {})):
+                holder["review_basis"] = "Reviewed."
+                drift, _ = formal.mapping_inputs(mapping, package)
+                del holder["review_basis"]
+                self.assertTrue(any(f"formal/{package}/reviews/" in item for item in drift), (package, drift))
+
+    def test_review_files_are_dated(self) -> None:
+        for package in self.PACKAGES:
+            for path in (ROOT / f"formal/{package}/reviews").glob("[!.]*"):
+                with self.subTest(path=path.relative_to(ROOT).as_posix()):
+                    if path.name != "HISTORY.md":
+                        self.assertRegex(path.name, r"\A20\d\d-[01]\d-[0-3]\d-[a-z0-9][a-z0-9-]*\.md\Z")
+                    self.assertTrue(path.read_text(encoding="utf-8").startswith("# "))
+
+    def merge(self, package: str, rows: tuple[int, int]) -> tuple[int, list[str], list[dict]]:
+        """Two branches each re-pin one row and add a review; merge the second into the first."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            environment |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+            def git(*arguments: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *arguments],
+                    cwd=root, env=environment, capture_output=True, text=True, timeout=30, check=False)
+
+            def done(*arguments: str) -> str:
+                result = git(*arguments)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+
+            folder = root / "formal" / package
+            mapping_path = folder / "mapping.json"
+            folder.mkdir(parents=True)
+            original = (ROOT / f"formal/{package}/mapping.json").read_text(encoding="utf-8")
+            mapping_path.write_text(original, encoding="utf-8")
+            done("init", "-q")
+            done("add", "-A")
+            done("commit", "-qm", "base")
+            base = done("rev-parse", "HEAD").strip()
+            for name, index in zip(("first", "second"), rows):
+                done("checkout", "-qb", name, base)
+                mapping = json.loads(original)
+                mapping["source_mapping"]["tables"][index]["item_sha256"] = formal.text_sha256(name)
+                formal._write_json(mapping_path, mapping)
+                (folder / "reviews").mkdir(exist_ok=True)
+                (folder / f"reviews/2026-12-31-{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+                done("add", "-A")
+                done("commit", "-qm", name)
+            done("checkout", "-q", "first")
+            status = git("merge", "-q", "--no-edit", "second").returncode
+            reviews = sorted(path.name for path in (folder / "reviews").iterdir())
+            tables = json.loads(mapping_path.read_text(encoding="utf-8"))["source_mapping"]["tables"] if status == 0 else []
+            return status, reviews, tables
+
+    def test_two_branches_that_each_add_a_review_merge_cleanly(self) -> None:
+        for package in ("durable-jobs", "operation-progress"):
+            with self.subTest(package=package):
+                status, reviews, tables = self.merge(package, (3, 4))  # Neighbouring rows, the closest two can be.
+                self.assertEqual(status, 0)
+                self.assertEqual(reviews, ["2026-12-31-first.md", "2026-12-31-second.md"])
+                self.assertEqual([tables[index]["item_sha256"] for index in (3, 4)],
+                                 [formal.text_sha256("first"), formal.text_sha256("second")])
+
+    def test_two_branches_that_repin_the_same_item_still_conflict(self) -> None:
+        self.assertNotEqual(self.merge("durable-jobs", (3, 3))[0], 0)
 
 
 if __name__ == "__main__":

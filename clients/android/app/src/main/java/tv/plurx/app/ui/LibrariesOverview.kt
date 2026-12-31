@@ -138,7 +138,7 @@ internal fun lastOpenedIds(source: String?): Set<Long> =
 internal fun defaultLibraryIndex(libraries: List<Library>, lastOpened: Set<Long>): Int =
     libraries.indexOfFirst { it.id in lastOpened }.coerceAtLeast(0)
 
-private fun libraryIcon(kind: String): ImageVector = when (kind) {
+internal fun libraryIcon(kind: String): ImageVector = when (kind) {
     "movie", "movies" -> Icons.Filled.Movie
     "show", "shows" -> Icons.Filled.Tv
     "music" -> Icons.Filled.MusicNote

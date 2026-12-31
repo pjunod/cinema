@@ -1,0 +1,8 @@
+# A press waiting when a cover finishes opening left focus on the page behind.
+[[fixes]]
+id = "apple.tvos-cover-reclaims-focus-from-the-page"
+commits = ["f21e6d88b44f73ef2796dde465f4c0c313897833"]
+source = "clients/apple/Sources/RemoteNavigationViews.swift"
+source_anchor = "page.setNeedsFocusUpdate()"
+test = "clients/apple/UITests/TVDvrNavigationTests.swift"
+test_anchor = "func testRuleOptionsTakeFocusFromAPressMadeWhileTheyOpen() throws"

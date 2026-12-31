@@ -65,7 +65,10 @@ only what this hardware genuinely can't play.
 - **Add a server by scanning the QR code** the web sign-in screen shows, for
   the networks Bonjour cannot cross. The code carries the server address
   only — you still sign in inside the app.
-- **Home** with Continue Watching / Next Up / Recently Added and your libraries.
+- **Home** in the order the server holds, the same as the web: Continue Watching,
+  Next Up, Recently Added, a poster row for each library placed as a row, and a
+  Shortcuts row. **Customize Home** edits it on iPhone, iPad and Apple TV
+  ([contract](../../docs/features/HOME-LIBRARY-PLACEMENT.md)).
 - **Browse** libraries as a poster grid; open show → season → episode.
 - **Detail** pages with backdrop, overview, Resume / Start-over.
 - **App-managed offline viewing on iPhone and iPad.** Download queues are
@@ -168,9 +171,11 @@ only what this hardware genuinely can't play.
 ## Requirements
 
 - **Xcode 26+** for App Store uploads; the deployment target remains iOS 17 /
-  tvOS 17.
+  tvOS 17. CI builds and tests with exactly **Xcode 27.3** (build `27C47`) and
+  its iOS 27.3 and tvOS 27.3 simulators; use the same to reproduce a CI result.
 - [**XcodeGen**](https://github.com/yonaskolb/XcodeGen) to generate the project:
-  `brew install xcodegen`.
+  `brew install xcodegen`. CI requires exactly **2.49.0**, and Homebrew installs
+  its newest version, so check `xcodegen --version`.
 - An Apple Developer account for signing (free personal team is fine for
   sideloading to your own devices).
 - A reachable plurx server (default port `32400`). Because home servers are

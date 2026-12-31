@@ -177,7 +177,7 @@ class EncoreSharedHomeTest {
         companionHomeOf()
         servers["Juniper"].continuing = listOf(lowWater("Harbor Lights", watchedAt = 500))
         compose.runOnIdle { vm.sharedTitleStopped(tv.plurx.app.player.SharedPlayerController(compose.activity, vm)) }
-        compose.waitUntil(10_000) {
+        compose.waitUntil(UI_WAIT_MS) {
             org.robolectric.shadows.ShadowLooper.idleMainLooper()
             tide.watch?.updated_at == 500L
         }
@@ -211,7 +211,7 @@ class EncoreSharedHomeTest {
         companionHome()
         servers["Juniper"].continuing = listOf(SharedServers.Title("2", "Night Ferry", watchedAt = 500))
         compose.runOnIdle { vm.sharedTitleStopped(tv.plurx.app.player.SharedPlayerController(compose.activity, vm)) }
-        compose.waitUntil(10_000) {
+        compose.waitUntil(UI_WAIT_MS) {
             org.robolectric.shadows.ShadowLooper.idleMainLooper()
             vm.home.value.sharedContinue.values.flatten().map { it.title } == listOf("Night Ferry")
         }
@@ -233,7 +233,7 @@ class EncoreSharedHomeTest {
     @Test fun aMarkedSharedTitleLeavesTheRowAndFocusStaysWhereItWas() {
         companionHome()
         vm.loadSharedShelves()
-        compose.waitUntil(10_000) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); vm.home.value.sharedShelves.values.flatten().size == 2 }
+        compose.waitUntil(UI_WAIT_MS) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); vm.home.value.sharedShelves.values.flatten().size == 2 }
         rig.press(Key.DirectionDown)
         rig.press(Key.DirectionRight)
         val focused = rig.focused
@@ -241,7 +241,7 @@ class EncoreSharedHomeTest {
         val marked = tide
         servers["Juniper"].total = 311
         runBlocking { vm.markWatched(marked, true) }
-        compose.waitUntil(10_000) {
+        compose.waitUntil(UI_WAIT_MS) {
             org.robolectric.shadows.ShadowLooper.idleMainLooper()
             vm.home.value.sharedContinue.values.flatten().isEmpty() && vm.home.value.sharedShelves.values.flatten().first().total == 311
         }

@@ -94,7 +94,7 @@ def verify(forge, root: Path, sha: str) -> dict[str, str]:
         raise EvidenceRefused(
             f"#{number}'s head {reported[:12] or 'unknown'} is not the landing's second parent {head[:12]}"
         )
-    state, url = gate_state(forge.statuses(head))
+    state, url = gate_state(forge, number, head, forge.statuses(head))
     if state != "success":
         raise EvidenceRefused(
             f"#{number} head {head[:12]}: '{GATE_CONTEXT}' is {state}, not success"

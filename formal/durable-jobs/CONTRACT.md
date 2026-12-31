@@ -360,7 +360,8 @@ serialises a targeted job against its own library's scan.
 
 **Limits.** No model or configuration byte changes, and no TLC run is
 claimed for these sources. Pins are refreshed by whole file; their
-`review_basis` notes name the behaviour each changed anchor gained.
+`review_basis` notes ([now in reviews/HISTORY.md](reviews/HISTORY.md)) name
+the behaviour each changed anchor gained.
 Progress for a targeted request is not proved: operation progress has no
 claim-refused transition and its `Admission` premise describes only
 `library-work-v1`. It rests on a running scan of its own library finishing,

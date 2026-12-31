@@ -278,7 +278,7 @@ class SharedTitlePageTest {
 
     /** Lets calls in flight come back. */
     private fun awaits(text: String) = until(text) { rig.shows(text) }
-    private fun until(what: String, condition: () -> Boolean) = try { compose.waitUntil(10_000) { rig.settle(); condition() } } catch (late: Throwable) { throw AssertionError("$what; asked $asked; shown ${words()}", late) }
+    private fun until(what: String, condition: () -> Boolean) = try { compose.waitUntil(UI_WAIT_MS) { rig.settle(); condition() } } catch (late: Throwable) { throw AssertionError("$what; asked $asked; shown ${words()}", late) }
 
     /** Set PLURX_SHARED_CAPTURE_DIR to keep a picture of the whole screen. */
     private fun keep(name: String) = System.getenv("PLURX_SHARED_CAPTURE_DIR")?.let { dir ->

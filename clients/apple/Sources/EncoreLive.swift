@@ -32,6 +32,8 @@ enum EncoreLiveText {
     }
     /// `7:00 PM – 8:00 PM`
     static func times(_ start: Int, _ end: Int) -> String { "\(liveTvTime(start)) – \(liveTvTime(end))" }
+    /// `4 Harbor One`
+    static func station(_ channel: LiveTvChannel) -> String { channel.guideNumber + " " + channel.guideName }
     /// `Harbor One · 7:00 PM – 8:00 PM`
     static func line(_ channel: LiveTvChannel, _ programme: LiveTvProgramme?) -> String {
         [channel.guideName, programme.map { times($0.start, $0.end) }].compactMap { $0 }.joined(separator: " · ")
