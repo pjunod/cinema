@@ -2565,13 +2565,15 @@ impl SharingManager {
     }
 
     /// The peer dial for an artwork read already authorized by
-    /// [`Self::artwork_authority`].
-    pub async fn fetch_artwork(
+    /// [`Self::artwork_authority`]. `room` reserves the bytes of the picture
+    /// once the Source has it ([`crate::sharing_client::PeerConnection::artwork`]).
+    pub async fn fetch_artwork<T>(
         &self,
         state: &AppState,
         reference: &plurx_core::sharing_artwork::ReceiverArtReference,
         import: &plurx_core::sharing::StoredImport,
-    ) -> Result<crate::sharing_client::PeerArtwork, crate::sharing_client::PeerError> {
+        room: impl std::future::Future<Output = T>,
+    ) -> Result<(crate::sharing_client::PeerArtwork, T), crate::sharing_client::PeerError> {
         use crate::sharing_client::{PeerConnection, PeerError};
         tokio::time::timeout(Duration::from_secs(5), async {
             let summary = &import.summary;
@@ -2590,7 +2592,7 @@ impl SharingManager {
             let (mut peer, _) =
                 PeerConnection::verified(self, &summary.endpoints, &expected).await?;
             self.ensure_current(state, summary).await?;
-            peer.artwork(&credentials.credential, &reference.source)
+            peer.artwork(&credentials.credential, &reference.source, room)
                 .await
         })
         .await

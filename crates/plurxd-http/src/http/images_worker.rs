@@ -1036,7 +1036,10 @@ async fn pass(
         }
         match run_first(state, boot, &authority, jobs, wanted).await? {
             Ran::NothingHere => {}
-            Ran::NotAdmitted => return Ok(false),
+            Ran::NotAdmitted if wanted => return Ok(false),
+            // A scan can keep verification waiting for hours; the posters on
+            // the next page do not wait with it.
+            Ran::NotAdmitted => {}
             Ran::Settled(published) => {
                 *cursor = None;
                 return Ok(published);

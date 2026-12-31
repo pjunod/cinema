@@ -662,12 +662,15 @@ impl PeerConnection {
         .map_err(|_| PeerError::Unavailable)?
     }
     /// Only this closed binary operation has the artwork response budget.
-    /// Caller owns the byte reservation before any frame is collected.
-    pub async fn artwork(
+    /// `room` is awaited once the Source has answered with a picture and before
+    /// any frame is collected: the caller reserves the bytes there. A Source
+    /// may take seconds to make the picture, and nothing is reserved meanwhile.
+    pub async fn artwork<T>(
         &mut self,
         credential: &Secret,
         resource: &plurx_core::sharing_artwork::SourceArtResource,
-    ) -> Result<PeerArtwork, PeerError> {
+        room: impl std::future::Future<Output = T>,
+    ) -> Result<(PeerArtwork, T), PeerError> {
         use sha2::{Digest, Sha256};
         tokio::time::timeout(Duration::from_secs(5), async {
             let expected = resource
@@ -758,6 +761,7 @@ impl PeerConnection {
                 .and_then(|value| value.to_str().ok())
                 .filter(|value| valid_poster_revision(value))
                 .map(str::to_owned);
+            let room = room.await;
             let mut body = response.into_body();
             let mut bytes = Vec::with_capacity(len);
             while let Some(frame) = body.frame().await {
@@ -774,12 +778,13 @@ impl PeerConnection {
             if bytes.len() != len || <[u8; 32]>::from(Sha256::digest(&bytes)) != digest {
                 return Err(PeerError::InvalidResponse);
             }
-            Ok(PeerArtwork {
+            let picture = PeerArtwork {
                 bytes: axum::body::Bytes::from(bytes),
                 digest,
                 mime,
                 poster_revision,
-            })
+            };
+            Ok((picture, room))
         })
         .await
         .map_err(|_| PeerError::Unavailable)?
@@ -1326,7 +1331,11 @@ mod tests {
         .await;
         for _ in 0..2 {
             assert!(matches!(
-                peer.artwork(&credential, &resource).await,
+                // Waiting for a picture that is not made yet reserves nothing.
+                peer.artwork(&credential, &resource, async {
+                    panic!("no picture, no bytes to reserve")
+                })
+                .await as Result<(PeerArtwork, ()), _>,
                 Err(PeerError::Busy {
                     retry_after_secs: 3
                 })
@@ -1454,6 +1463,7 @@ mod tests {
                 .artwork(
                     &plurx_core::sharing::new_secret().expect("credential"),
                     &resource,
+                    std::future::ready(()),
                 )
                 .await;
             assert_eq!(result.is_ok(), case == 0, "closed binary case {case}");

@@ -1077,6 +1077,9 @@ pub struct TranscodeManager {
     /// that has `background_heavy`: one for an opened video's seek bar, one
     /// for artwork ([`Self::PICTURES_BESIDE`]).
     pictures_beside: Arc<tokio::sync::Semaphore>,
+    /// Held from taking such a place to taking its thread, so the places held
+    /// say how many threads pictures have.
+    pictures_admission: std::sync::Mutex<()>,
     /// Jobs that got `background_heavy` and wait for those pictures to leave.
     pictures_asked_aside: tokio::sync::watch::Sender<usize>,
     /// When a text translation a viewer is watching last asked for a slice.

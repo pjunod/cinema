@@ -842,15 +842,18 @@ async fn sharing_artwork_blocked_http1_http2_bytes_own_their_lease_without_a_mon
             panic!("current source artwork snapshot absent");
         };
         assert_eq!(snapshot.filename(), "fixture.png");
-        let asset = super::super::images::shared_artwork_asset(
-            &fixture.state,
-            &snapshot,
-            &secret_hash(SecretDomain::Grant, &fixture.secret),
-            super::super::shared_artwork::ArtBodyLease::source(false).expect("lease"),
-        )
-        .await
-        .expect("opened image")
-        .expect("original exists");
+        let super::super::images::SharedArtwork::Ready(asset) =
+            super::super::images::shared_artwork_asset(
+                &fixture.state,
+                &snapshot,
+                &secret_hash(SecretDomain::Grant, &fixture.secret),
+                super::super::shared_artwork::ArtBodyLease::source(false).expect("lease"),
+            )
+            .await
+            .expect("opened image")
+        else {
+            panic!("original exists");
+        };
         assert!(asset.still_current().await);
         drop(asset);
         assert!(

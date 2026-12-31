@@ -414,6 +414,7 @@ impl TranscodeManager {
             playback_qualification_waiters: tokio::sync::watch::Sender::new(0),
             progressive_speech_waiters: tokio::sync::watch::Sender::new(0),
             pictures_beside: Arc::new(tokio::sync::Semaphore::new(Self::PICTURES_BESIDE)),
+            pictures_admission: std::sync::Mutex::new(()),
             pictures_asked_aside: tokio::sync::watch::Sender::new(0),
             viewer_text_asked: tokio::sync::watch::Sender::new(None),
             offline_waiting: AtomicBool::new(false),
@@ -2161,6 +2162,7 @@ impl TranscodeManager {
         let restart_admission = self.serving_authority.try_restart_admission().await?;
         let hardware_max = self.max_hw_sessions().await;
         let software_budget = self.software_budget().await;
+        let _admitting = self.pictures_admission.lock().expect("picture admission");
         let beside = Arc::clone(&self.pictures_beside).try_acquire_owned().ok()?;
         let (turn, beside) = match heavy {
             Some(heavy) => (heavy, Some(beside)),
@@ -2201,6 +2203,7 @@ impl TranscodeManager {
         let restart_admission = self.serving_authority.try_restart_admission().await?;
         let hardware_max = self.max_hw_sessions().await;
         let software_budget = self.software_budget().await;
+        let _admitting = self.pictures_admission.lock().expect("picture admission");
         let beside = Arc::clone(&self.pictures_beside).try_acquire_owned().ok()?;
         if !self.only_pictures_accompany() || self.wanted_scrub_previews_must_wait() {
             return None;

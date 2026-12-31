@@ -22,6 +22,10 @@ static SOURCE_BYTES: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(BYTE_KIB)));
 static RECEIVER_OPERATIONS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(4)));
+/// Pictures this receiver is asking Sources for. A Source may need seconds to
+/// make one, so asking holds none of the capacity that serves pictures which
+/// are already here.
+static RECEIVER_FETCHES: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(16)));
 static RECEIVER_BYTES: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(BYTE_KIB)));
 /// Owned by the response Bytes and any still-running blocking read or disk
@@ -46,37 +50,37 @@ impl ArtBodyLease {
         SOURCE_BYTES
             .clone()
             .try_acquire_many_owned(OBJECT_KIB as u32)
-            .map_err(|_| {
-                super::error::ApiError::typed(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "sharing_art_capacity",
-                    "sharing art capacity",
-                )
-            })
+            .map_err(|_| art_capacity())
     }
     pub(super) fn receiver() -> Result<Arc<Self>, super::error::ApiError> {
         Self::acquire(&RECEIVER_OPERATIONS, &RECEIVER_BYTES, OBJECT_KIB * 2)
+    }
+    /// The same capacity for a picture that a Source is ready to send, behind
+    /// whoever has it. The caller bounds the wait.
+    async fn receiver_turn() -> Result<Arc<Self>, tokio::sync::AcquireError> {
+        let operation = RECEIVER_OPERATIONS.clone().acquire_owned().await?;
+        let bytes = RECEIVER_BYTES
+            .clone()
+            .acquire_many_owned(OBJECT_KIB as u32 * 2)
+            .await?;
+        Ok(Arc::new(Self {
+            _operation: operation,
+            bytes: Mutex::new(bytes),
+        }))
     }
     fn acquire(
         operations: &Arc<Semaphore>,
         bytes: &Arc<Semaphore>,
         kib: usize,
     ) -> Result<Arc<Self>, super::error::ApiError> {
-        let capacity = || {
-            super::error::ApiError::typed(
-                StatusCode::TOO_MANY_REQUESTS,
-                "sharing_art_capacity",
-                "sharing art capacity",
-            )
-        };
         let operation = operations
             .clone()
             .try_acquire_owned()
-            .map_err(|_| capacity())?;
+            .map_err(|_| art_capacity())?;
         let bytes = bytes
             .clone()
             .try_acquire_many_owned(kib as u32)
-            .map_err(|_| capacity())?;
+            .map_err(|_| art_capacity())?;
         Ok(Arc::new(Self {
             _operation: operation,
             bytes: Mutex::new(bytes),
@@ -105,6 +109,13 @@ impl ArtBodyLease {
         }
         Ok(())
     }
+}
+fn art_capacity() -> super::error::ApiError {
+    super::error::ApiError::typed(
+        StatusCode::TOO_MANY_REQUESTS,
+        "sharing_art_capacity",
+        "sharing art capacity",
+    )
 }
 /// How long a client is told to wait for a derivative the Source has queued
 /// but not rendered. The durable artwork queue exposes no per-job completion
@@ -240,7 +251,7 @@ pub(super) async fn source(
     if raw.as_deref().is_some_and(|q| !q.is_empty()) {
         return Err(fail(StatusCode::BAD_REQUEST, "sharing_invalid_request"));
     }
-    // Set while the only thing missing is the variant this node is making.
+    // Set once the only thing missing is the variant this node is making.
     let rendering = std::sync::atomic::AtomicBool::new(false);
     tokio::time::timeout(SOURCE_BUDGET,async {
         if !crate::sharing::enabled(state.store.as_ref()).await.map_err(|_| unavailable())? {return Err(missing());}
@@ -259,12 +270,18 @@ pub(super) async fn source(
         let mut landings=state.artwork_fetch.landings();
         let (asset,lease)=loop {
             let lease=ArtBodyLease::source(reference.variant!=ArtVariant::Original)?;
-            if let Some(asset)=super::images::shared_artwork_asset(&state,&selection,&hash,lease.clone()).await? {break (asset,lease);}
-            if reference.variant==ArtVariant::Original {return Err(missing());}
+            let ordered=match super::images::shared_artwork_asset(&state,&selection,&hash,lease.clone()).await? {
+                super::images::SharedArtwork::Ready(asset) => break (*asset,lease),
+                super::images::SharedArtwork::Absent if reference.variant==ArtVariant::Original => return Err(missing()),
+                super::images::SharedArtwork::Absent => return Err(variant_busy()),
+                super::images::SharedArtwork::Ordered(spec) => spec,
+            };
             drop(lease);
             rendering.store(true,std::sync::atomic::Ordering::Relaxed);
-            landings.changed().await.map_err(|_| unavailable())?;
-            rendering.store(false,std::sync::atomic::Ordering::Relaxed);
+            // Other posters land too; only this one is worth reading again.
+            while !super::images::shared_variant_landed(&state,&ordered).await {
+                landings.changed().await.map_err(|_| unavailable())?;
+            }
         };
         let current=state.store.source_art_snapshot(&hash,grant,&reference).await.map_err(|_| unavailable())?;
         if !matches!(current,SourceArtRead::Authorized(ref snapshot) if selection.same_selection(snapshot)) || !asset.still_current().await
@@ -324,7 +341,6 @@ pub(super) async fn receiver(
         let reference = key
             .verify_art(&resource, import_id, user.id, clock_ms())
             .map_err(|_| missing())?;
-        let lease = ArtBodyLease::receiver()?;
         // Authority first, with no peer call: the snapshot below may be served
         // only to a request that passes every check a live read would.
         let import = state
@@ -333,8 +349,7 @@ pub(super) async fn receiver(
             .await
             .map_err(peer_refusal)?;
         let summary = import.summary.clone();
-        let (asset, from_peer) =
-            receiver_artwork_asset(&state, &reference, &import, lease.clone()).await?;
+        let (asset, from_peer, lease) = receiver_artwork_asset(&state, &reference, &import).await?;
         key.verify_art(&resource, import_id, user.id, clock_ms())
             .map_err(|_| missing())?;
         let mut proof = Response::new(Body::empty());
@@ -660,10 +675,14 @@ async fn read_stored_poster(
 ) -> Option<crate::sharing_client::PeerArtwork> {
     let source = reference.source.reference_unverified().ok()?;
     let slot = poster_slot(reference, &source)?;
+    // A link from a newer catalogue read than the one that named this revision
+    // may be for newer artwork: another node of this cluster can have made
+    // that read. Then only the Source knows.
     let revision = ADVERTISED
         .lock()
         .expect("advertised posters")
-        .get(&slot)?
+        .get(&slot)
+        .filter(|poster| poster.expires_at_ms >= source.expires_at_ms)?
         .revision
         .clone();
     let name = stored_poster_name(&slot, &revision);
@@ -700,23 +719,26 @@ async fn receiver_artwork_asset(
     state: &AppState,
     reference: &plurx_core::sharing_artwork::ReceiverArtReference,
     import: &plurx_core::sharing::StoredImport,
-    lease: Arc<ArtBodyLease>,
-) -> Result<(crate::sharing_client::PeerArtwork, bool), super::error::ApiError> {
+) -> Result<(crate::sharing_client::PeerArtwork, bool, Arc<ArtBodyLease>), super::error::ApiError> {
+    let lease = ArtBodyLease::receiver()?;
     let held = match read_stored_poster(state, reference, lease.clone()).await {
         Some(poster) => Some(poster),
-        None => read_disk_snapshot(state, reference, lease).await,
+        None => read_disk_snapshot(state, reference, lease.clone()).await,
     };
-    match held {
-        Some(asset) => Ok((asset, false)),
-        None => Ok((
-            state
-                .sharing
-                .fetch_artwork(state, reference, import)
-                .await
-                .map_err(peer_refusal)?,
-            true,
-        )),
+    if let Some(asset) = held {
+        return Ok((asset, false, lease));
     }
+    drop(lease);
+    let _asking = RECEIVER_FETCHES
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| art_capacity())?;
+    let (asset, lease) = state
+        .sharing
+        .fetch_artwork(state, reference, import, ArtBodyLease::receiver_turn())
+        .await
+        .map_err(peer_refusal)?;
+    Ok((asset, true, lease.map_err(|_| unavailable())?))
 }
 
 /// One file of the receiver's artwork cache, with the digest of what it holds.
@@ -1467,18 +1489,13 @@ mod tests {
         // fixture, even though verified local bytes are available.
         assert!(state
             .sharing
-            .fetch_artwork(state, &reference, &import)
+            .fetch_artwork(state, &reference, &import, std::future::ready(()))
             .await
             .is_err());
         for _ in 0..2 {
-            let (held, from_peer) = receiver_artwork_asset(
-                state,
-                &reference,
-                &import,
-                ArtBodyLease::receiver().expect("permit"),
-            )
-            .await
-            .expect("served from the snapshot without dialing the unavailable Source");
+            let (held, from_peer, _lease) = receiver_artwork_asset(state, &reference, &import)
+                .await
+                .expect("served from the snapshot without dialing the unavailable Source");
             assert!(!from_peer, "the receiver uses its verified local bytes");
             assert_eq!(held.bytes, bytes);
             assert_eq!(held.digest, asset.digest);
@@ -1569,15 +1586,7 @@ mod tests {
         .expect("the first view stores it");
         let view = |reference: ReceiverArtReference| {
             let import = &import;
-            async move {
-                receiver_artwork_asset(
-                    state,
-                    &reference,
-                    import,
-                    ArtBodyLease::receiver().expect("permit"),
-                )
-                .await
-            }
+            async move { receiver_artwork_asset(state, &reference, import).await }
         };
         let restart = || {
             ADVERTISED.lock().expect("advertised").clear();
@@ -1586,12 +1595,16 @@ mod tests {
         let later = fixture.reference(now + 60_000);
         let mut other_viewer = later.clone();
         other_viewer.user_id += 1;
+        assert!(
+            view(later.clone()).await.is_err(),
+            "a newer catalogue read, made by another node, may name newer artwork"
+        );
         for (reference, restarted) in [(&later, false), (&later, true), (&other_viewer, false)] {
             if restarted {
                 restart();
             }
             advertise_poster(reference, &shown);
-            let (held, from_peer) = view(reference.clone()).await.expect("held here");
+            let (held, from_peer, _lease) = view(reference.clone()).await.expect("held here");
             assert!(!from_peer, "restarted={restarted}: fetched again");
             assert_eq!(held.bytes, bytes);
             assert_eq!(held.mime, "image/jpeg");
