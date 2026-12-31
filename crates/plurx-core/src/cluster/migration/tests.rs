@@ -6453,6 +6453,114 @@ async fn learner_join_observation_fixture() {
     source.shutdown().await.expect("drain the source voter");
 }
 
+/// A leader can commit a membership change and die, or lose its caller, before
+/// it releases the intent that froze the target's roster rows. The member then
+/// holds its vote and can write no heartbeat, so every later start failed.
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn a_restarted_voter_has_the_leader_release_its_leftover_membership_intent() {
+    startup_observer::run_plural_fixture(
+        "leftover-membership-intent",
+        leftover_membership_intent_fixture,
+    );
+}
+
+#[cfg(feature = "hiqlite-store")]
+async fn leftover_membership_intent_fixture() {
+    install_default_crypto_provider();
+    let observed = startup_observer::MeasuredPeers::default();
+    let source_dir = tempfile::tempdir().expect("source data dir");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("join coordinator listener");
+    let coordinator_addr = listener.local_addr().expect("coordinator address");
+    let mut source_config = membership_test_config(source_dir.path());
+    source_config.server.bind = coordinator_addr;
+    source_config.cluster.join_url = format!("http://{coordinator_addr}");
+    drop(SqliteStore::open(&source_dir.path().join(SQLITE_FILENAME)).expect("source SQLite"));
+    let source = observed
+        .select(&source_config, None)
+        .await
+        .expect("source voter");
+    let source_client = source.local_client().expect("source client");
+    let coordinator = source.membership_manager();
+    let app = Router::new()
+        .route("/api/v1/cluster/join/redeem", post(redeem_join_for_test))
+        .route(
+            "/api/v1/cluster/join/finalize",
+            post(finalize_join_for_test),
+        )
+        .with_state(coordinator.clone())
+        .merge(startup_observer::MeasuredPeers::route(coordinator.clone()));
+    let http_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve join coordinator");
+    });
+    let issued = coordinator
+        .issue_token(Duration::from_secs(120))
+        .await
+        .expect("issue join token");
+    let joining_dir = tempfile::tempdir().expect("joining data dir");
+    let mut joining_config = membership_test_config(joining_dir.path());
+    let joining_http = owned_http_origin(&mut joining_config);
+    joining_config.cluster.join_token_file = joining_dir.path().join("join.token");
+    std::fs::write(&joining_config.cluster.join_token_file, &issued.token).expect("token file");
+    let mut joined = observed
+        .select(&joining_config, Some(&joining_http))
+        .await
+        .expect("join the second voter");
+    for sql in crate::cluster::membership::sharing_member_admission_guard_schema() {
+        source_client
+            .execute(sql, hiqlite::params!())
+            .await
+            .expect("install the sharing membership guards");
+    }
+
+    // The join left its vote behind; a learner intent is what a leader lost
+    // between the two halves of the same join leaves.
+    for operation in ["voter", "learner"] {
+        let changed = source_client
+            .execute(
+                "INSERT INTO cluster_sharing_membership_intents\
+                 (raft_id,node_id,attempt_id,operation,api_address,raft_address,claimed_at) \
+                 SELECT raft_id,node_id,'lost-leader',$1,api_address,raft_address,1 \
+                 FROM cluster_nodes WHERE raft_id=$2",
+                hiqlite::params!(
+                    operation,
+                    i64::try_from(joined.identity.raft_id).expect("Raft id")
+                ),
+            )
+            .await
+            .expect("leave the intent of a committed membership change");
+        assert_eq!(changed, 1);
+        joined.shutdown().await.expect("stop the second voter");
+        observed.stop_node(&joined.identity.node_id).await;
+        // The stopped node holds its data-directory lock until it is dropped.
+        drop(joined);
+        joined = observed
+            .select(&joining_config, Some(&joining_http))
+            .await
+            .unwrap_or_else(|error| panic!("restart with a leftover {operation} intent: {error}"));
+        assert_eq!(
+            source_client
+                .query_consistent(
+                    "SELECT 1 FROM cluster_sharing_membership_intents",
+                    hiqlite::params!(),
+                )
+                .await
+                .expect("remaining intents")
+                .len(),
+            0,
+            "the leader proved the {operation} outcome and released its intent"
+        );
+    }
+
+    http_task.abort();
+    joined.shutdown().await.expect("drain the second voter");
+    source.shutdown().await.expect("drain the source voter");
+}
+
 /// A learner never proposes a replicated schema migration.
 ///
 /// The boot path picks how to open the store from the role this node was
