@@ -82,6 +82,11 @@ pub const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// without it prints the same bytes (compared on two real titles' windows).
 /// Re-pinned for terminal drift diagnosis. A rejected picture can change
 /// the refusal class, while completed statistics and rendered output stay identical.
+/// Not bumped when the helpers' FFmpeg began to accept RPU padding it used to
+/// drop. Completed fits print the same lines, but a title already stored as
+/// refused for "fresh decoder-attached RPU required" keeps that refusal until
+/// its file changes or this version is bumped, which decodes every title in
+/// full. The owner's library held no refused title (0 of 41) on 2026-12-30.
 #[cfg(test)]
 pub(crate) const REFIT_MODE_SOURCES: &str =
     "3f98d2927bd1f3691eb4605dd8f74825c9ebbe765fef54d1df213437923e04d8";
@@ -112,7 +117,7 @@ pub(crate) const REFIT_SPARSE_SOURCES: &str =
 /// [`FEL_RECONSTRUCTION_SOURCES`] makes any change to its sources fail a test
 /// until someone decides which.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v4";
+pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v5";
 
 /// The reviewed FEL reconstruction's identity, whichever bundle carries it:
 /// what a reader with no captured tool set (the Picture row) keys a stored
@@ -158,9 +163,13 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// measured again. Re-pinned within v4 for faster MMR chroma, shared terms and
 /// then the tiled passes: the integers are the same (`run_fel_compose_parity.py`
 /// on an Apple and an Intel GPU: 188 pictures equal, 12 refused by both).
+/// Bumped to v5 because the helpers' FFmpeg refuses less metadata: it takes a
+/// whole zero byte before the RPU CRC and zeros after a CM v2.9 terminator.
+/// Pictures it already accepted render as before, but a title refused for such
+/// padding is measured again only on a bump, so every title is.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "7c6cbe1d6e1ca0eff03610f6b3979d621062a7f9fc7b08682f770c96b2142c05";
+    "7272a9bdffe200b39b485656cdee89deadd02fe6b370c8aa6955e967b6ea24b4";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
@@ -170,7 +179,7 @@ pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
 /// waits for an executable no node has. [`TITLE_SCANNER_SOURCE_HISTORY`]
 /// holds one reviewed source hash per generation, so re-pinning the sources
 /// forces the advance.
-pub const TITLE_SCANNER_GENERATION: i64 = 4;
+pub const TITLE_SCANNER_GENERATION: i64 = 5;
 
 /// Title scanner digests whose settled verdicts the scanner built from this
 /// tree reproduces exactly. Title demand holding a complete aggregate such a
@@ -198,6 +207,16 @@ pub(crate) const TITLE_SCANNER_PREDECESSORS: &[&str] = &[
     // built in each dependency image held the same `scan_title` bytes
     // (`84523fa5…` on amd64), so the digest is unchanged and binding at
     // generation 4 keeps each title's revision without a reread.
+    //
+    // Generation 5 lists the amd64 scanner of generation 4 (executable
+    // `84523fa5…`, the one in every server build from 2026-12-20). The
+    // helpers' FFmpeg gained two RPU padding fixes, which changes the linked
+    // bytes but no result: `scan_title` only demuxes with FFmpeg and parses
+    // RPUs with libdovi, which is unchanged. Built in the old and new
+    // dependency images, both scanners printed the same bytes for 35 clips,
+    // every padding sample included. The arm64 and macOS scanners were not
+    // compared, so titles they bound are read again.
+    "2669236e2468864c0ba522719a68aad22f1df1d81694f0c2d185512271df42a6",
 ];
 /// [`TITLE_SCANNER_PREDECESSORS`] as the store's carry-forward takes it. Every
 /// caller that may rotate a title to this scanner carries these first.
@@ -233,6 +252,10 @@ pub(crate) const TITLE_SCANNER_SOURCE_HISTORY: &[&str] = &[
     // for libplacebo; the scanner's own bytes are unchanged (see the
     // predecessor list).
     "8a9596976141eb839fe88d3badc30006bbd1656f31091eeff38ae6f9593a0e5a",
+    // Generation 5: the helpers' FFmpeg takes two upstream RPU padding fixes;
+    // the scanner's own sources and results are unchanged (see the
+    // predecessor list).
+    "27edb2d82017f70171cdf0d0e5d7577ae93ac3cc69c0a9153ba040fd9d81dfb9",
 ];
 
 #[cfg(any(test, feature = "test-support"))]
