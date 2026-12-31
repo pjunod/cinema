@@ -86,6 +86,7 @@ class SettingsStore(private val context: Context) {
         val BEDSIDE_ON_TENT = booleanPreferencesKey("bedside_on_tent")
         val NEARBY_SIGN_IN = booleanPreferencesKey("nearby_sign_in")
         val NEARBY_SIGN_IN_MUTED_UNTIL = longPreferencesKey("nearby_sign_in_muted_until")
+        val SETUP_CHECK_RESULTS = stringPreferencesKey("setup_check_results")
     }
 
     val flow: Flow<Saved> = context.dataStore.data.map { p ->
@@ -253,6 +254,13 @@ class SettingsStore(private val context: Context) {
 
     suspend fun saveLiveTvLayout(storage: String) {
         context.dataStore.edit { it[Keys.LIVE_TV_LAYOUT] = storage }
+    }
+
+    /** The answers given to Setup check. They describe this device and its room, so no profile owns them and they are sent nowhere. */
+    val setupCheckResults: Flow<String?> = context.dataStore.data.map { it[Keys.SETUP_CHECK_RESULTS] }
+
+    suspend fun changeSetupCheckResults(change: (String?) -> String) {
+        context.dataStore.edit { it[Keys.SETUP_CHECK_RESULTS] = change(it[Keys.SETUP_CHECK_RESULTS]) }
     }
 
     /** What [profile] searched for and found on this device, the latest first. A query is one line. */

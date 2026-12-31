@@ -879,6 +879,9 @@ Session kinds: **D** Direct play: the file is sent as stored. **R** Direct strea
 - **Not the offline reader, the lightbox, or the connect dialog.** They
   have their own key maps; the audit lists their gaps (§3.3 items 9–10)
   and the plan's M5 picks them up after the players agree.
+- **Not seeking in a Setup check clip.** Android's Settings → Help → Setup
+  check routes its clips by these tables, but a clip has no timeline and only
+  a whole one can be answered, so `skip` is taken and does nothing.
 - **Not a spatial-navigation engine for the web.** TV browsers get the
   `ten-foot` table applied to the *focused* timeline and the existing
   Tab order; arrows moving focus between buttons on a TV browser is a
