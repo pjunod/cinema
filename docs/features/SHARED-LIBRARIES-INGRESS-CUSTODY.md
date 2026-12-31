@@ -209,9 +209,11 @@ a day.
 - While the binding is held, both rows stay whatever their age. The guarded
   release reads them, so deleting either would leave the slot held forever.
 - After release, the binding answers alone. A late End gets the same settled
-  receipt from the owner, in any boot, or from any member once the owner's
-  process is gone, with or without the request row. A late Start is refused
-  as retired.
+  receipt from any member, in any boot, with or without the request row. A
+  late Start is refused as retired.
+- So an owner may never hear that End. A failed Start whose release it could
+  not confirm keeps one of its 8 registry slots; when they are full, the next
+  Start retries those releases first.
 - With the request row gone, the published session and control epoch cannot be
   checked. The incarnation, which only the Source mints, must still match, and
   the receipt echoes the rest. A different incarnation is a conflict.

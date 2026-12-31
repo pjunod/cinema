@@ -530,8 +530,10 @@ fn occupancy(local: bool) -> String {
  pending AS(SELECT count(*) AS grant_starts FROM sharing_source_session_bindings WHERE share_grant_id=$5 AND reservation_state='held' AND start_resolved_at_ms IS NULL AND {active_binding})")
 }
 
+/// Every sharing row that is or can become an obligation has its binding.
+/// A settled request is neither, so its history is not read here.
 fn coherent_bindings() -> &'static str {
-    "NOT EXISTS(SELECT 1 FROM media_session_requests r LEFT JOIN sharing_source_session_bindings b ON b.incarnation_id=r.incarnation_id WHERE r.principal_kind='sharing' AND (b.incarnation_id IS NULL OR b.owner_key<>r.owner_key OR b.share_grant_id<>r.share_grant_id OR b.share_viewer_key<>r.share_viewer_key OR b.request_id<>r.request_id OR b.request_fingerprint<>r.request_fingerprint OR b.playback_id<>r.playback_id))
+    "NOT EXISTS(SELECT 1 FROM media_session_requests r LEFT JOIN sharing_source_session_bindings b ON b.incarnation_id=r.incarnation_id WHERE r.principal_kind='sharing' AND r.state='starting' AND (b.incarnation_id IS NULL OR b.owner_key<>r.owner_key OR b.share_grant_id<>r.share_grant_id OR b.share_viewer_key<>r.share_viewer_key OR b.request_id<>r.request_id OR b.request_fingerprint<>r.request_fingerprint OR b.playback_id<>r.playback_id))
  AND NOT EXISTS(SELECT 1 FROM media_sessions s LEFT JOIN sharing_source_session_bindings b ON b.incarnation_id=s.incarnation_id WHERE s.principal_kind='sharing' AND (b.incarnation_id IS NULL OR b.owner_key<>s.owner_key OR b.share_grant_id<>s.share_grant_id OR b.share_viewer_key<>s.share_viewer_key OR b.request_fingerprint<>s.request_fingerprint OR b.playback_id<>s.playback_id))
  AND NOT EXISTS(SELECT 1 FROM media_session_preparations p LEFT JOIN sharing_source_session_bindings b ON b.incarnation_id=p.staged_incarnation_id WHERE p.principal_kind='sharing' AND (b.incarnation_id IS NULL OR b.owner_key<>p.owner_key OR b.share_grant_id<>p.share_grant_id OR b.share_viewer_key<>p.share_viewer_key OR b.playback_id<>p.playback_id))"
 }

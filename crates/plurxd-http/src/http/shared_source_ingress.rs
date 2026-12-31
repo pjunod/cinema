@@ -470,8 +470,11 @@ pub(super) async fn resolve_forward_route(
         // An affirmative no-claim result confers no ownership and leaves no
         // cleanup obligation here: every later operation, End included,
         // follows the durable route to the owner that did claim. So does the
-        // End of a Start that failed here before it could claim.
-        if !unassigned_retarget && !(path.ends_with("/end") && entry.failed_before_claim()) {
+        // End of a Start that failed here before it could claim, and a Status
+        // that names a lineage this entry never published.
+        let elsewhere = path.ends_with("/end")
+            || (path.ends_with("/status") && !names_no_lineage(path, bytes)?);
+        if !unassigned_retarget && !(elsewhere && entry.failed_before_claim()) {
             return Ok(ForwardRoute::Local);
         }
     }
@@ -504,17 +507,9 @@ pub(super) async fn resolve_forward_route(
         if route.owner_node_id == state.node_id {
             return Ok(ForwardRoute::Local);
         }
-        // A released binding answers its cleanup on any member, so that does
-        // not depend on the owner still being here to ask. A process that is
-        // still here is asked: it may hold an entry this End lets it drop.
-        if route.released
-            && cleanup_legacy
-            && !state
-                .store
-                .source_copy_coordination_boot_capable(&route.owner_node_id, route.registry_boot_id)
-                .await
-                .map_err(|_| unavailable())?
-        {
+        // A released binding answers its cleanup on any member, so that never
+        // depends on the owner still being here to ask.
+        if route.released && cleanup_legacy {
             return Ok(ForwardRoute::Local);
         }
         let principal = PlaybackPrincipal::sharing(route.grant_id, &route.viewer_key)

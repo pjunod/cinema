@@ -1022,6 +1022,20 @@ async fn sharing_source_http_uninvoked_g0_cleanup_retains_failed_release_and_ret
         )
         .await
         .expect("restore cleanup");
+    // Nobody asks this process for that End again. A registry with a free
+    // slot leaves the release owed; a full one collects it for the next Start.
+    let registry = &fixture.state.source_http_starts;
+    registry.settle_owed(&fixture.state).await;
+    assert!(!entry.actual_finished());
+    let fill = |slots: usize| {
+        let mut entries = registry.entries.lock().expect("registry slots");
+        entries.resize(slots, std::sync::Arc::clone(&entry));
+    };
+    fill(REGISTRY_SLOTS);
+    registry.settle_owed(&fixture.state).await;
+    fill(1);
+    assert!(entry.actual_finished());
+    assert_eq!(fixture.held_source_bindings().await, 0);
     let recovered = entry.end(std::sync::Arc::clone(&fixture.state));
     let receipt = recovered
         .wait(Instant::now() + Duration::from_secs(2))
@@ -6006,6 +6020,29 @@ async fn actual_source_http_end() {
             .expect("other lineage");
         assert_eq!(refused.status(), StatusCode::CONFLICT, "request row {row}");
     }
+    // Any other member answers it too, without asking the owner.
+    let mut other = (*fixture.state).clone();
+    other.node_id = "another-member".into();
+    let path = operation
+        .split_once("/sharing/")
+        .map(|(_, path)| format!("/sharing/{path}/end"))
+        .expect("operation path");
+    let headers = forwarding::SourceHeaders::from(fixture.headers.clone());
+    let body = axum::body::Bytes::from(known_body.clone());
+    let body = ingress::receiver_effective_body(&other, &headers, &path, &body)
+        .await
+        .expect("the recipe an ingress routes");
+    let route = resolve_forward_route(
+        &other,
+        &headers,
+        &path,
+        &body,
+        &crate::SharingConnectionCancellation::new(),
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("another member's route");
+    assert!(matches!(route, forwarding::ForwardRoute::Local));
     let mut wrong_headers = fixture.headers.clone();
     wrong_headers.insert(
         "cinemashare-viewer",

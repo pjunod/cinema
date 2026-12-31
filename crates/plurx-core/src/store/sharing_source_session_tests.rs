@@ -2392,6 +2392,7 @@ async fn sharing_source_paths_never_scan_released_history() {
                     && [
                         "peer",
                         "old",
+                        "r",
                         "b",
                         "c",
                         "recent",

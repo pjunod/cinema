@@ -339,7 +339,33 @@ enum SourceStartFailure {
     /// Only the Store's exact atomic no-claim proof constructs this result.
     RetargetUnassigned,
 }
+/// Starts one process may own at once.
+const REGISTRY_SLOTS: usize = 8;
 impl SourceStartRegistry {
+    /// Retry the releases that failed Starts still owe, when they are about to
+    /// refuse a new one. The supervisor tries each once, and its End may have
+    /// been answered from the released binding without coming here.
+    async fn settle_owed(&self, state: &crate::state::AppState) {
+        let owed: Vec<_> = {
+            let entries = self.entries.lock().expect("Source HTTP starts");
+            if entries.len() < REGISTRY_SLOTS {
+                return;
+            }
+            entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        *entry.result.lock().expect("Source HTTP outcome"),
+                        Some(Err(_))
+                    ) && !entry.actual_finished()
+                })
+                .cloned()
+                .collect()
+        };
+        for entry in owed {
+            let _ = entry.release_uninvoked(state).await;
+        }
+    }
     // This object is installed on one actual manager. No global pointer map,
     // rotating credential hash or user-supplied authority keys a retained task.
     fn register(
@@ -392,7 +418,7 @@ impl SourceStartRegistry {
             entry.remember_authenticated_hash(authenticated_hash)?;
             return Ok((std::sync::Arc::clone(entry), false));
         }
-        if entries.len() >= 8 {
+        if entries.len() >= REGISTRY_SLOTS {
             return Err(SourceStartFailure::Capacity);
         }
         let entry = std::sync::Arc::new(SourceStartEntry {
@@ -2358,6 +2384,10 @@ async fn start(
     let target = input.reference.clone();
     receiver_presentation::require_receiver_for_start(&input, &headers)
         .map_err(refusal("receiver_presentation"))?;
+    // Bounded by the client's clock; a cleanup it cuts short stays owed.
+    let _ = clock
+        .answer(state.source_http_starts.settle_owed(&state))
+        .await;
     let (entry, new) = state
         .source_http_starts
         .register(grant, &viewer, &input, &authenticated_hash)
