@@ -422,6 +422,8 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     // so a guarded stream has none to write.
     let mut entry_sets: Option<(Init, fmp4::HevcActiveSets)> = None;
     let mut converter: Option<crate::vod_generation::conversion::Converter> = None;
+    // The track table and NAL length size the layer drop reads samples with.
+    let mut layer_drop: Option<(Vec<fmp4::Track>, u32, u8)> = None;
     let mut warned_memory = false;
 
     loop {
@@ -534,6 +536,13 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                         ));
                     }
                     let video_timescale = init_video.timescale;
+                    if video.drops_dolby_vision_after_mux(source) {
+                        layer_drop = Some((
+                            init.tracks.clone(),
+                            init_video.id,
+                            init_video.nal_length_size,
+                        ));
+                    }
                     // FFmpeg 8 repeats one decoder configuration as a second
                     // sample description (see the fmp4 function). Collapse it
                     // here, before the converter and the record removal read
@@ -638,6 +647,30 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                     pending_init = Some((init, policy));
                 }
                 Unit::Fragment(mut fragment) => {
+                    // First, so everything after it sees the stream FFmpeg's
+                    // strip filter would have written.
+                    if let Some((tracks, track, nal_length_size)) = layer_drop.as_ref() {
+                        if let Err(error) = fmp4::drop_dolby_vision_layers(
+                            &mut fragment,
+                            tracks,
+                            *track,
+                            *nal_length_size,
+                        ) {
+                            return match error {
+                                // The retry this permits is FFmpeg's own HLS
+                                // writer, which still strips with its filter.
+                                fmp4::Fmp4Error::Unsupported(reason) => Outcome::Unsupported(
+                                    format!("dropping the Dolby Vision layers: {reason}"),
+                                ),
+                                error => Outcome::ReaderFailed {
+                                    reason: format!("dropping the Dolby Vision layers: {error}"),
+                                    counts: segmenter
+                                        .as_ref()
+                                        .map_or_else(SegmentCounts::default, Segmenter::counts),
+                                },
+                            };
+                        }
+                    }
                     if let Some((init, _)) = pending_init.as_ref() {
                         if let Err(reason) = sink.observe_first_fragment(init, &fragment).await {
                             return Outcome::ReaderFailed {

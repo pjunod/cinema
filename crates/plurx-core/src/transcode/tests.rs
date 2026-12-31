@@ -3390,3 +3390,50 @@ fn a_dvb_subtitle_burn_composites_its_bitmaps_on_an_sdr_delivery() {
         cue.last()
     );
 }
+
+/// FFmpeg's parsing filters make its MOV muxer delete in-band parameter sets
+/// under an `hvc1` tag, so a rolling pipe carries none for a Dolby Vision
+/// strip. The writers with no reader after them still strip in FFmpeg.
+#[test]
+fn a_rolling_pipe_leaves_the_dolby_vision_strip_to_its_reader() {
+    let media = file(Some("dolby_vision"));
+    let video = CopyVideoOptions::new(true, false)
+        .with_parameter_set_retention(true)
+        .with_dolby_vision_dropped_after_mux(true);
+    let filter = |args: &[String]| {
+        let at = args.iter().position(|arg| arg == "-bsf:v").expect("filter");
+        args[at + 1].clone()
+    };
+    let pipe = rolling_copy_pipe_args(&media, 0.0, None, false, Pacing::unpaced(), video, None);
+    assert_eq!(filter(&pipe), "null");
+    assert!(pipe.iter().all(|arg| !arg.starts_with("--plurx-")));
+    assert!(video.leaves_a_stale_dolby_vision_record(&media));
+
+    let strip = "dovi_rpu=strip=1,filter_units=remove_types=62-63";
+    let hls =
+        hls_copy_args_with_dolby_vision(&media, 0.0, None, false, Pacing::unpaced(), video, "out");
+    assert_eq!(filter(&hls), strip);
+    assert_eq!(
+        filter(&copy_index_output_args(&media, video, "pipe:1")),
+        strip
+    );
+    assert_eq!(
+        indexed_copy_video_args(&media, video),
+        indexed_copy_video_args(&media, video.with_dolby_vision_dropped_after_mux(false)),
+        "the index keeps its identity"
+    );
+
+    // Anything that is not a plain strip keeps the filter it had.
+    for other in [
+        video.with_parameter_set_retention(false),
+        video.with_parameter_set_promotion(true),
+        video.with_dolby_vision_conversion(true),
+    ] {
+        assert!(!other.drops_dolby_vision_after_mux(&media));
+        assert_eq!(
+            copy_video_args(&media, other),
+            copy_video_args(&media, other.with_dolby_vision_dropped_after_mux(false))
+        );
+    }
+    assert!(!video.drops_dolby_vision_after_mux(&file(Some("hdr10"))));
+}

@@ -2168,6 +2168,50 @@ where
     rewrite_timed_video_samples(fragment, tracks, video_track, |sample, _| rewrite(sample))
 }
 
+/// Drop the Dolby Vision RPU and enhancement-layer units (HEVC types 62 and
+/// 63) from one fragment. Every other unit keeps its bytes and its order, the
+/// in-band parameter sets included.
+///
+/// This is `dovi_rpu=strip=1,filter_units=remove_types=62-63` without the
+/// parse FFmpeg does for it. A sample whose lengths do not add up, or that
+/// holds nothing else, is refused rather than passed on.
+pub fn drop_dolby_vision_layers(
+    fragment: &mut Fragment,
+    tracks: &[Track],
+    video_track: u32,
+    nal_length_size: u8,
+) -> Result<bool, Fmp4Error> {
+    let prefix = usize::from(nal_length_size);
+    if !(1..=4).contains(&prefix) {
+        return malformed("an HEVC track without a usable NAL length size");
+    }
+    rewrite_video_samples(fragment, tracks, video_track, |sample| {
+        let mut kept = Vec::with_capacity(sample.len());
+        let mut rest = sample;
+        while !rest.is_empty() {
+            let Some((length, body)) = rest.split_at_checked(prefix) else {
+                return malformed("an HEVC sample ends inside a NAL length");
+            };
+            let length = length
+                .iter()
+                .fold(0usize, |value, byte| (value << 8) | usize::from(*byte));
+            let Some(nal) = body.get(..length) else {
+                return malformed("an HEVC NAL unit runs past its sample");
+            };
+            if !matches!(hevc_nal_type(nal), Some(62 | 63)) {
+                kept.extend_from_slice(&rest[..prefix + length]);
+            }
+            rest = &body[length..];
+        }
+        if kept.is_empty() && !sample.is_empty() {
+            return Err(Fmp4Error::Unsupported(
+                "an HEVC sample holds only Dolby Vision layers".into(),
+            ));
+        }
+        Ok(kept)
+    })
+}
+
 /// When one video sample presents, in its track's timescale: the fragment's
 /// `tfdt`, plus the durations of the samples before it in the fragment's
 /// runs, plus its own composition offset. Nothing else contributes, so a
