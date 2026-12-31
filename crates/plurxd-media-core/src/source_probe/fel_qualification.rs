@@ -16,6 +16,7 @@ mod child_group;
 use crate::dv_segment::RendererDecode;
 use plurx_core::process::{source_lifetime::ArgumentProfile, ChildWork};
 use plurx_core::transcode::dv_fel_qualification::{self as q, Lattice, WindowScore};
+use plurx_core::transcode::dv_processing::DV_HELPER_EXIT_EL_PAIRING;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -292,7 +293,9 @@ pub(crate) struct Measurement {
     /// The renderer refused the title's Dolby Vision content on a window
     /// ([`RENDERER_CONTENT_REFUSALS`]): the route could not serve it either,
     /// so measuring stops and the title stores a refusal with this reason.
-    pub(crate) refused: Option<&'static str>,
+    /// Or a pairing refusal: a window's layers do not match, and playback would
+    /// break there, so the whole title keeps the plain conversion.
+    pub(crate) refused: Option<String>,
 }
 
 /// Why a sample window has no score.
@@ -301,6 +304,13 @@ pub(crate) enum WindowError {
     /// The renderer refused this title's content: a fact about the source,
     /// the reconstruction and its recipe, not about this attempt.
     Refused(&'static str),
+    /// The window's base and enhancement layers do not match. The renderer
+    /// can refuse one start in a title whose whole-title pass paired; playback
+    /// starts its windows the same way, so it would break there too.
+    Unpaired,
+    /// The renderer itself gave up on the window. Usually this attempt's
+    /// trouble, but a window that holds a lost base picture ends the same way.
+    Renderer(String),
     Failed(String),
 }
 
@@ -362,13 +372,22 @@ pub(crate) const RENDERER_CONTENT_REFUSALS: &[&str] = &[
 ];
 const RPU_PARSER_REFUSAL: &str = "RPU parser rejected input";
 
+/// Whether the renderer, the group's first child, exited with `code`.
+fn renderer_exited(status: Option<&std::io::Result<std::process::ExitStatus>>, code: i32) -> bool {
+    status.is_some_and(|status| {
+        status
+            .as_ref()
+            .is_ok_and(|status| status.code() == Some(code))
+    })
+}
+
 /// The content refusal the renderer reported, if it exited 1 and its last
 /// refusal line names one exactly.
 fn renderer_content_refusal(
     status: Option<&std::io::Result<std::process::ExitStatus>>,
     helper_log: &str,
 ) -> Option<&'static str> {
-    if !status.is_some_and(|status| status.as_ref().is_ok_and(|status| status.code() == Some(1))) {
+    if !renderer_exited(status, 1) {
         return None;
     }
     let line = helper_log
@@ -385,20 +404,58 @@ fn renderer_content_refusal(
         .find(|known| *known == reason)
 }
 
+/// What a window's failed render says, from the renderer's own exit.
+fn window_error(
+    status: Option<&std::io::Result<std::process::ExitStatus>>,
+    helper_log: &str,
+    failure: String,
+) -> WindowError {
+    if let Some(reason) = renderer_content_refusal(status, helper_log) {
+        WindowError::Refused(reason)
+    } else if renderer_exited(status, DV_HELPER_EXIT_EL_PAIRING) {
+        WindowError::Unpaired
+    } else if renderer_exited(status, 1) {
+        WindowError::Renderer(failure)
+    } else {
+        WindowError::Failed(failure)
+    }
+}
+
 /// Measure up to `count` lit windows: each slot's primary position, or its
 /// alternate when the primary's reference is dark (a fade, a title card).
 /// Fewer than `count` windows come back when both are dark. A window whose
-/// content the renderer refuses ends the measurement with that refusal.
+/// content the renderer refuses, or whose layers do not match, ends the
+/// measurement with that refusal.
 pub(crate) async fn measure(sample: &Sample<'_>, count: usize) -> Result<Measurement, String> {
+    measure_with(sample.duration_ms, count, |at_ms| {
+        measure_window(sample, at_ms)
+    })
+    .await
+}
+
+/// One window's score and its served and EL-dropped deltas; `None` when dark.
+type Window = Option<(WindowScore, Vec<f64>, Vec<f64>)>;
+
+/// [`measure`] over any window renderer.
+async fn measure_with<W, F>(
+    duration_ms: i64,
+    count: usize,
+    mut window: W,
+) -> Result<Measurement, String>
+where
+    W: FnMut(i64) -> F,
+    F: std::future::Future<Output = Result<Window, WindowError>>,
+{
     let mut measurement = Measurement {
         windows: Vec::with_capacity(count),
         served: Vec::new(),
         dropped: Vec::new(),
         refused: None,
     };
-    for positions in q::sample_positions(sample.duration_ms, count) {
-        for at_ms in positions {
-            match measure_window(sample, at_ms).await {
+    let slots = q::sample_positions(duration_ms, count);
+    for positions in &slots {
+        for &at_ms in positions {
+            match window(at_ms).await {
                 Ok(Some((score, served, dropped))) => {
                     measurement.served.extend_from_slice(&served);
                     measurement.dropped.extend_from_slice(&dropped);
@@ -409,14 +466,31 @@ pub(crate) async fn measure(sample: &Sample<'_>, count: usize) -> Result<Measure
                 Err(WindowError::Refused(reason)) => {
                     tracing::info!(target: "plurxd::dv", at_ms, reason,
                         "the FEL renderer refused this title's content");
-                    measurement.refused = Some(reason);
+                    measurement.refused = Some(reason.to_owned());
                     return Ok(measurement);
                 }
+                Err(WindowError::Unpaired) => {
+                    measurement.refused = Some(unpaired_at(at_ms));
+                    return Ok(measurement);
+                }
+                Err(WindowError::Renderer(error)) => {
+                    // The layers usually stay apart after a lost base picture,
+                    // so the next position tells that from a failed attempt.
+                    let next = slots.iter().flatten().copied().find(|next| *next > at_ms);
+                    if let Some(next) = next {
+                        measurement.refused = match window(next).await {
+                            Err(WindowError::Unpaired) => Some(unpaired_at(next)),
+                            Err(WindowError::Refused(reason)) => Some(reason.to_owned()),
+                            _ => None,
+                        };
+                        if measurement.refused.is_some() {
+                            return Ok(measurement);
+                        }
+                    }
+                    return Err(format!("window at {at_ms} ms of {duration_ms}: {error}"));
+                }
                 Err(WindowError::Failed(error)) => {
-                    return Err(format!(
-                        "window at {at_ms} ms of {}: {error}",
-                        sample.duration_ms
-                    ))
+                    return Err(format!("window at {at_ms} ms of {duration_ms}: {error}"))
                 }
             }
         }
@@ -424,12 +498,18 @@ pub(crate) async fn measure(sample: &Sample<'_>, count: usize) -> Result<Measure
     Ok(measurement)
 }
 
+/// The title's stored refusal when its layers do not match at `at_ms`.
+fn unpaired_at(at_ms: i64) -> String {
+    tracing::info!(target: "plurxd::dv", at_ms, "the title's layers do not match");
+    plurx_core::transcode::dv_processing::el_pairing_refusal(&format!(
+        "checked at {} s",
+        at_ms / 1000
+    ))
+}
+
 /// One window's score and active-picture deltas; `None` when its reference
 /// has no lit picture to measure.
-async fn measure_window(
-    sample: &Sample<'_>,
-    at_ms: i64,
-) -> Result<Option<(WindowScore, Vec<f64>, Vec<f64>)>, WindowError> {
+async fn measure_window(sample: &Sample<'_>, at_ms: i64) -> Result<Window, WindowError> {
     let window = sample.clock.window_at(at_ms)?;
     let scratch = tempfile::Builder::new()
         .prefix("dv-fel-qualify-")
@@ -910,16 +990,14 @@ async fn render_owned(
             .unwrap_or_default();
         // The helper is the group's first child (`ChildGroup::start` holds
         // it, the consumer is added after it, and `close` reaps in order).
-        if let Some(reason) = renderer_content_refusal(statuses.first(), &helper_log) {
-            return Err(WindowError::Refused(reason));
-        }
-        return Err(WindowError::Failed(stage_failure(
+        let failure = stage_failure(
             &format!("FEL qualification render {mode} {export}"),
             lattices.as_ref().err().map(String::as_str),
             &statuses,
             &helper_log,
             &diagnostic,
-        )));
+        );
+        return Err(window_error(statuses.first(), &helper_log, failure));
     }
     Ok(lattices?)
 }
@@ -1630,7 +1708,7 @@ async fn qualify_with_mode(
         return Err("the renderer, encoder or source changed during FEL qualification".into());
     }
     let now = super::now_ms();
-    let verdict = if let Some(reason) = measured.refused {
+    let verdict = if let Some(reason) = &measured.refused {
         q::FelVerdict::renderer_refused(identity, file.size, file.mtime, now, reason)
     } else if measured.windows.is_empty() {
         q::FelVerdict::unmeasurable(identity, file.size, file.mtime, now)
@@ -1743,6 +1821,134 @@ mod tests {
                 "{log:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_renderers_exit_says_what_a_failed_window_means() {
+        type Status = std::io::Result<std::process::ExitStatus>;
+        fn error(status: Option<&Status>, log: &str) -> WindowError {
+            window_error(status, log, "failure".into())
+        }
+        assert!(matches!(error(Some(&exited(4)), ""), WindowError::Unpaired));
+        assert!(matches!(
+            error(Some(&exited(1)), "Probe failed: fresh P7 FEL profile\n"),
+            WindowError::Refused("fresh P7 FEL profile")
+        ));
+        assert!(matches!(
+            error(Some(&exited(1)), "Probe failed: actual split PTS\n"),
+            WindowError::Renderer(_)
+        ));
+        // A kill, another exit, a failed consumer or an unreaped child says
+        // nothing about the source.
+        use std::os::unix::process::ExitStatusExt;
+        let killed = Ok(std::process::ExitStatus::from_raw(9));
+        let unreaped = Err(std::io::Error::other("wait failed"));
+        for status in [
+            Some(&killed),
+            Some(&unreaped),
+            Some(&exited(0)),
+            Some(&exited(3)),
+            None,
+        ] {
+            assert!(
+                matches!(error(status, ""), WindowError::Failed(_)),
+                "{status:?}"
+            );
+        }
+    }
+
+    /// Sample a title of 9000 ms, whose slots are 1000 ms apart, with `answer`
+    /// in place of the renderer (`Ok(lit)`): the positions rendered, and the
+    /// measurement.
+    async fn sampled(
+        answer: impl Fn(i64) -> Result<bool, WindowError>,
+    ) -> (Vec<i64>, Result<Measurement, String>) {
+        let mut asked = Vec::new();
+        let measured = measure_with(9_000, q::WINDOWS, |at_ms| {
+            asked.push(at_ms);
+            std::future::ready(answer(at_ms).map(|lit| {
+                let score = WindowScore {
+                    start_ms: at_ms,
+                    served_mean: 1.0,
+                    served_p99: 1.0,
+                    dropped_mean: 2.0,
+                    dropped_p99: 2.0,
+                    samples: 1,
+                };
+                lit.then(|| (score, vec![1.0], vec![2.0]))
+            }))
+        })
+        .await;
+        (asked, measured)
+    }
+
+    #[tokio::test]
+    async fn one_window_whose_layers_do_not_match_settles_the_title() {
+        let refused = |measured: Result<Measurement, String>| measured.expect("settled").refused;
+        let undecodable = || Err(WindowError::Renderer("exit 1".into()));
+
+        // A healthy title renders the same eight positions as ever.
+        let (asked, measured) = sampled(|_| Ok(true)).await;
+        assert_eq!(asked, (1..=8).map(|slot| slot * 1000).collect::<Vec<_>>());
+        let measured = measured.expect("healthy");
+        assert_eq!(measured.windows.len(), q::WINDOWS);
+        assert!(measured.refused.is_none());
+
+        // The layers part between two samples, after enough matching windows
+        // to judge the title: it is refused all the same, and at once.
+        let (asked, measured) = sampled(|at_ms| {
+            if at_ms < 7_000 {
+                Ok(true)
+            } else {
+                Err(WindowError::Unpaired)
+            }
+        })
+        .await;
+        assert_eq!(asked.len(), 7);
+        assert_eq!(
+            refused(measured).as_deref(),
+            Some("dv_el_pairing_refused: checked at 7 s")
+        );
+
+        // A sample holds the lost picture itself: the next position settles
+        // it, also in the last slot, whose alternate comes after it.
+        for (gap, asked_to) in [(3_000, 3_500), (8_000, 8_500)] {
+            let (asked, measured) = sampled(|at_ms| match at_ms {
+                at_ms if at_ms < gap => Ok(true),
+                at_ms if at_ms == gap => undecodable(),
+                _ => Err(WindowError::Unpaired),
+            })
+            .await;
+            assert_eq!(asked.last(), Some(&asked_to));
+            assert!(refused(measured).is_some());
+        }
+
+        // So does a content refusal there.
+        let (_, measured) = sampled(|at_ms| {
+            if at_ms == 1_000 {
+                undecodable()
+            } else {
+                Err(WindowError::Refused("fresh P7 FEL profile"))
+            }
+        })
+        .await;
+        assert_eq!(refused(measured).as_deref(), Some("fresh P7 FEL profile"));
+
+        // The next window is fine, so the first one was a failed attempt,
+        // which is tried again. Other failures render nothing more.
+        let (asked, measured) = sampled(|at_ms| {
+            if at_ms == 3_000 {
+                undecodable()
+            } else {
+                Ok(true)
+            }
+        })
+        .await;
+        assert_eq!(asked, [1_000, 2_000, 3_000, 3_500]);
+        assert!(measured.is_err_and(|error| error.contains("exit 1")));
+        let (asked, measured) = sampled(|_| Err(WindowError::Failed("killed".into()))).await;
+        assert_eq!(asked, [1_000]);
+        assert!(measured.is_err());
     }
 
     /// The renderer's literal `require_content` messages, each call's last
@@ -2864,15 +3070,45 @@ mod tests {
                 windows: Vec::new(),
                 served: Vec::new(),
                 dropped: Vec::new(),
-                refused: Some("fresh P7 FEL profile"),
+                refused: Some("fresh P7 FEL profile".to_owned()),
             })
         })
+    }
+
+    fn unpaired_measurement<'a>(
+        _sample: &'a Sample<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Measurement, String>> + Send + 'a>>
+    {
+        Box::pin(measure_with(9_000, q::WINDOWS, |_| {
+            std::future::ready(Err(WindowError::Unpaired))
+        }))
     }
 
     /// 7049: the renderer refuses the title's metadata on a window. The
     /// title stores a refusal naming the reason and is not measured again.
     #[tokio::test]
     async fn a_renderer_content_refusal_is_stored_and_not_measured_again() {
+        let verdict = refusal_is_stored_and_not_measured_again(refused_measurement).await;
+        assert_eq!(verdict.refused.as_deref(), Some("fresh P7 FEL profile"));
+        assert!(
+            verdict.refusal().contains("(fresh P7 FEL profile)"),
+            "{}",
+            verdict.refusal()
+        );
+    }
+
+    /// 5557: a lost base picture leaves the enhancement layer one picture
+    /// late. The title used to fail every measurement and be tried again.
+    #[tokio::test]
+    async fn a_pairing_refusal_is_stored_and_not_measured_again() {
+        let verdict = refusal_is_stored_and_not_measured_again(unpaired_measurement).await;
+        assert_eq!(
+            verdict.outcome(),
+            q::FelOutcome::Refused(q::FelRefusal::LayersDoNotMatch)
+        );
+    }
+
+    async fn refusal_is_stored_and_not_measured_again(measurer: Measurer) -> q::FelVerdict {
         let dir = crate::test_tempdir().expect("scratch");
         let (state, file, document) = qualification_fixture(dir.path()).await;
         let admission = Arc::new(
@@ -2898,7 +3134,7 @@ mod tests {
             &renderer,
             &admission,
             &token,
-            refused_measurement,
+            measurer,
         )
         .await
         .expect("qualified");
@@ -2907,12 +3143,6 @@ mod tests {
         };
         assert!(!verdict.admitted);
         assert!(verdict.windows.is_empty());
-        assert_eq!(verdict.refused.as_deref(), Some("fresh P7 FEL profile"));
-        assert!(
-            verdict.refusal().contains("(fresh P7 FEL profile)"),
-            "{}",
-            verdict.refusal()
-        );
         let stored = state
             .store
             .get_file_probe_json(file.id)
@@ -2931,6 +3161,7 @@ mod tests {
         .await
         .expect("not due");
         assert!(matches!(again, Qualification::NotDue), "{again:?}");
+        verdict
     }
 
     #[tokio::test]

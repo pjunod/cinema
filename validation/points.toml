@@ -705,6 +705,7 @@ paths = [
   "crates/plurx-core/src/store/hiqlite_import.rs",
   "crates/plurx-core/src/store/offload.rs",
   "crates/plurx-core/src/store/binge.rs",
+  "crates/plurx-core/src/store/catalog_guard.rs",
   "crates/plurx-core/src/store/object_set.rs",
   "crates/plurx-core/src/store/sqlite/mod.rs",
   # K-05 section 3.9: poisoned-connection recovery and the boot integrity
@@ -2372,6 +2373,7 @@ paths = [
   "crates/plurx-core/src/store/sharing_receiver_sessions.rs",
   "crates/plurx-core/tests/store_contract/sharing_receiver_sessions.rs",
   "crates/plurx-core/src/sharing_source_sessions.rs",
+  "crates/plurx-core/src/store/catalog_guard.rs",
   "crates/plurx-core/src/store/sharing_source_sessions.rs",
   "crates/plurx-core/src/store/sharing_source_layout.rs",
   "crates/plurx-core/src/store/sharing_source_ingress_custody.rs",
