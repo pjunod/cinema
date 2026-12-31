@@ -35,6 +35,12 @@ tar -xzf "$archive" -C "$root/sources"
 # Only the helper's pinned static decoder needs this multi-slice CRA seek fix.
 # Strict decoding and the helper's complete requested-picture checks remain.
 patch --fuzz=0 --directory="$root/sources/FFmpeg-$ffmpeg_revision" -p1 < "$source_dir/hevc-rasl-frame-thread.patch"
+# FFmpeg's own 5e95a3ddfb and 22b96de803, which this pin predates. It dropped an
+# RPU with one whole zero byte before the CRC when the payload is already
+# aligned, and a CM v2.9 RPU with zeros after its terminator. FFmpeg 8.1.3
+# carries the second; scripts/linux-video-ffmpeg-patches adds the first there.
+patch --fuzz=0 --directory="$root/sources/FFmpeg-$ffmpeg_revision" -p1 < "$source_dir/dovi-full-alignment-byte.patch"
+patch --fuzz=0 --directory="$root/sources/FFmpeg-$ffmpeg_revision" -p1 < "$source_dir/dovi-strip-zero-padding.patch"
 cargo rustc --locked --release --jobs "$jobs" --manifest-path "$dovi/Cargo.toml" \
     -p dolby_vision --features dolby_vision/capi --crate-type staticlib
 cp "$dovi/target/release/libdolby_vision.a" "$root/lib/libdovi.a"

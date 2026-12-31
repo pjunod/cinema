@@ -295,6 +295,15 @@
       "reason": "Census reads real source/allowlist even with synthetic substitutions."
     },
     {
+      "id_prefix": "operations:test_dv_nfs_lab.",
+      "inputs": [
+        "scripts/dv-nfs-lab.py",
+        "scripts/dv-nfs-lab.example.json",
+        "crates/plurxd-media-core/src/dv_disk/nfs_lab.rs"
+      ],
+      "reason": "Imports the lab script and reads its example and the test it starts; no host is contacted."
+    },
+    {
       "id_prefix": "operations:test_hiqlite_patch_ledger.",
       "inputs": [
         "validation/__init__.py",

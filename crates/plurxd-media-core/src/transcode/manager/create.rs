@@ -2291,7 +2291,7 @@ impl TranscodeManager {
             };
         }
         let Some(bucket) = display.and_then(|display| display.hdr10_target_bucket()) else {
-            return Ok((None, Some("your display did not report a supported HDR peak (400–4999 nits), so the master grade is sent".into())));
+            return Ok((None, Some("your display did not report a supported HDR peak (400–5000 nits), so the master grade is sent".into())));
         };
         match DvDisplayTarget::for_title(
             bucket,

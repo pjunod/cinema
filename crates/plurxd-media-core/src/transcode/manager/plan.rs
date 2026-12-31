@@ -638,7 +638,7 @@ impl TranscodeManager {
                 )
                 .await
                 .map(Some)
-                .map_err(|error| crate::transcode::errors::held_probe_refusal(&error))
+                .map_err(|error| held_source_unverified(&error))
         }
     }
 

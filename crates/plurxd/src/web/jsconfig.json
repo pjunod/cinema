@@ -122,6 +122,7 @@
     "pages/activity-starts.js",
     "curator-login.js",
     "pages/curation.js",
+    "pages/duplicate-shows.js",
     "pages/binge-model.js",
     "pages/binge.js",
     "player/up-next.js",

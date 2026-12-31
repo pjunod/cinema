@@ -36,7 +36,8 @@ static inline bool dv_target_uint(const char *text, unsigned *value) {
 }
 static inline bool dv_target_policy(const char *policy, const char *floor,
                                     const char *peak) {
-  static const unsigned buckets[] = {100, 400, 600, 1000, 1600, 2000, 4000};
+  // 100 (SDR), then DISPLAY_TARGET_BUCKETS of display_target.rs: a target missing here is refused.
+  static const unsigned buckets[] = {100, 400, 500, 600, 800, 1000, 1400, 1600, 2000, 2500, 3000, 4000, 5000};
   for (unsigned i = 0; i < sizeof(buckets) / sizeof(*buckets); i++) {
     char expected[48];
     if (buckets[i] == 100) snprintf(expected, sizeof(expected), "bt709-gamma24-target-100");

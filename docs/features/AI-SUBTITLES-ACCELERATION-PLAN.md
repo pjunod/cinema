@@ -643,6 +643,17 @@ file limit and the shader cache were checked on Iris Xe through a harness
   resampler now runs with the window's begin as zero. With the new filter,
   windows between 18 and 90 minutes of five real TrueHD films decode in full on
   a Mac; not measured on the cluster.
+- **Captions started over whenever another title filled its buffer.** On
+  2026-12-30, while one title was direct-played from the same disk, the first
+  caption of two others took 132 s and 189 s, although their last preparation
+  took 4.1 s and 8.8 s. A third was claimed at least 13 times in 73 s without
+  a caption. Playback asks for the disk every few seconds, and each time the
+  decoder was ended and the job began again. The decoder is now stopped in
+  place, gives its disk reader back, and goes on once playback has read and a
+  reader is free, as the strict probe already did (`read_between_playback`).
+  A read stopped for two minutes in all still starts over, because the node's
+  one viewer lane waits meanwhile. Linux only; other hosts still start over.
+  Not yet measured on the cluster.
 - **Some DTS titles were refused** (`source_clock_unsupported`) although nothing
   was missing from their audio. Their millisecond timestamps sit up to 77
   samples (4.8 ms) from the sample count without drifting, against an allowance

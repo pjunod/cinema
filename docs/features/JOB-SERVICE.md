@@ -233,7 +233,9 @@ the group's failed count, so it is not in Needs attention or *Failed, by
 cause*; the single Retry answers `409`, **Retry all** and `analysis/reopen`
 skip it, and its row offers no Retry. It stays in the job list among the
 failed rows, marked `settled` and shown as Settled, and in the analysis
-history: `unsupported` under its own disposition, a shortfall as expected. The verdict is about one
+history: `unsupported` under its own disposition, a shortfall as expected.
+A build that ended `publication_superseded` is settled the same way: a requested
+rebuild replaced the index it was making, and that index serves the file. The verdict is about one
 revision of the file: a changed file is a new revision under a new key, and
 discovery gives it new work. No step of a copy
 coordinator ends `unsupported`, so that code on one is not a verdict and a

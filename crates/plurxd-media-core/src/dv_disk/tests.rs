@@ -92,15 +92,19 @@ async fn recover_published(
     .await
 }
 
-async fn cleanup_after_commit(file: &MediaFile) {
-    super::cleanup_after_commit(file, TEST_NODE_ID, &CancellationToken::new()).await;
+async fn cleanup_after_commit(file: &MediaFile) -> bool {
+    super::cleanup_after_commit(file, &CancellationToken::new())
+        .await
+        .expect("cleanup")
 }
 
 async fn reconcile_cleanup_quarantine(
     paths: &ConversionPaths,
     file: &MediaFile,
 ) -> Result<(), String> {
-    super::reconcile_cleanup_quarantine(paths, file, &CancellationToken::new()).await
+    super::reconcile_cleanup_quarantine(paths, file, &CancellationToken::new())
+        .await
+        .map(|_| ())
 }
 
 async fn remove_flat_tree_expected(
@@ -113,7 +117,7 @@ async fn remove_flat_tree_expected(
         .await
 }
 
-fn media_file(path: PathBuf) -> MediaFile {
+pub(super) fn media_file(path: PathBuf) -> MediaFile {
     let metadata = std::fs::metadata(&path).expect("source metadata");
     MediaFile {
         audio_equivalence: Vec::new(),
@@ -256,6 +260,7 @@ async fn real_fel_fit_is_written_and_read_back() {
     let table = RefitCurveTable {
         title,
         superseded_at_ms: None,
+        created_at_ms: 0,
         scenes,
     };
     let tools = DvDiskTools::new(ffmpeg, dovi, mkvmerge);
@@ -987,12 +992,17 @@ async fn successor_worker_finishes_a_crash_in_the_private_delete_anchor() {
         .await
         .expect("private anchor");
     let slot = private_delete_slot("victim.mkv", PrivateDeleteKind::File);
-    assert!(
-        rename_expected_noreplace_between(&parent, "victim.mkv", &expected, &anchor, &slot,)
-            .await
-            .expect("simulate worker A crash after private move")
-            .is_some()
-    );
+    assert!(rename_expected_noreplace_between(
+        &parent,
+        "victim.mkv",
+        &expected,
+        &anchor,
+        &slot,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("simulate worker A crash after private move")
+    .is_some());
 
     unlink_expected_child(&parent, "victim.mkv", &expected)
         .await
@@ -1028,6 +1038,7 @@ async fn identity_conditioned_rename_preserves_a_swapped_source() {
         &expected,
         &parent,
         "destination.mkv",
+        &CancellationToken::new(),
     )
     .await
     .expect_err("swapped source refused")
@@ -1072,6 +1083,7 @@ async fn post_rename_reopen_failure_restores_and_syncs_the_source() {
         &expected,
         &parent,
         "destination.mkv",
+        &CancellationToken::new(),
     )
     .await
     .expect_err("injected reopen failure");
@@ -1120,6 +1132,7 @@ async fn post_rename_reopen_failure_preserves_a_blocking_source_winner() {
         &expected,
         &parent,
         "destination.mkv",
+        &CancellationToken::new(),
     )
     .await
     .expect_err("blocked compensation refused");
@@ -1326,11 +1339,16 @@ async fn full_hash_cancellation_interrupts_a_blocked_reader() {
 #[tokio::test]
 async fn timed_out_blocking_hash_keeps_the_bounded_worker_charged() {
     let state = Arc::new(HashWorkerState::new());
+    let in_a_second = || tokio::time::Instant::now() + Duration::from_secs(1);
     let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let worker_release = Arc::clone(&release);
     let loss = CancellationToken::new();
+    let worker = acquire_hash_worker(&state, &loss, in_a_second(), "blocked regular file")
+        .await
+        .expect("a free worker");
     let error = run_bounded_hash_job(
         Arc::clone(&state),
+        worker,
         &loss,
         tokio::time::Instant::now() + Duration::from_millis(30),
         "blocked regular file",
@@ -1340,25 +1358,16 @@ async fn timed_out_blocking_hash_keeps_the_bounded_worker_charged() {
             while !*released {
                 released = wake.wait(released).expect("release wait");
             }
-            Ok(MediaContentIdentity {
-                size: 0,
-                sha256: String::new(),
-            })
+            Ok(())
         },
     )
     .await
     .expect_err("blocked job must time out");
     assert!(error.contains("remains charged"));
 
-    let retry = run_bounded_hash_job(
-        Arc::clone(&state),
-        &loss,
-        tokio::time::Instant::now() + Duration::from_secs(1),
-        "retry",
-        || unreachable!("residual worker must reject before spawning"),
-    )
-    .await
-    .expect_err("retry must be visibly suppressed");
+    let retry = acquire_hash_worker(&state, &loss, in_a_second(), "retry")
+        .await
+        .expect_err("retry must be visibly suppressed");
     assert!(retry.contains("still occupying the bounded hash worker"));
 
     let (lock, wake) = &*release;
@@ -1404,14 +1413,19 @@ async fn delayed_hash_job_owns_its_descriptor_before_path_and_fd_reuse() {
         reused.push(std::fs::File::open(&path).expect("reused descriptor"));
     }
 
-    let identity = hash_regular_file_exact_blocking(
-        owned,
-        b"manifest-bound bytes".len() as u64,
-        &CancellationToken::new(),
-        std::time::Instant::now() + Duration::from_secs(5),
-        "delayed owned descriptor",
-    )
-    .expect("owned descriptor still hashes the manifest object");
+    let never = CancellationToken::new();
+    let stop = WorkerStop::new(never.clone());
+    let step = PartialHash::new(owned, b"manifest-bound bytes".len() as u64)
+        .run(
+            &stop,
+            &never,
+            std::time::Instant::now() + Duration::from_secs(5),
+            "delayed owned descriptor",
+        )
+        .expect("owned descriptor still hashes the manifest object");
+    let HashStep::Finished(identity) = step else {
+        panic!("nothing asked the hash to stop");
+    };
     assert_eq!(identity.size, b"manifest-bound bytes".len() as u64);
     assert_eq!(
         identity.sha256,
@@ -2382,7 +2396,7 @@ async fn orphan_guard_cleanup_converges_through_guard_then_scratch() {
             .state,
         RecoveryGuardWitnessState::GuardAttested
     );
-    remove_orphan_recovery_scratch(file.id, source_path, &intent.guard_id, &loss)
+    remove_orphan_recovery_scratch(file.id, source_path, &intent.guard_id, TEST_NODE_ID, &loss)
         .await
         .expect("remove orphan scratch");
     assert!(!path_entry_exists(&paths.directory)
@@ -2470,7 +2484,7 @@ async fn orphan_guard_cleanup_converges_when_intent_precedes_proof_creation() {
         b"original profile seven"
     );
 
-    remove_orphan_recovery_scratch(file.id, source_path, &intent.guard_id, &loss)
+    remove_orphan_recovery_scratch(file.id, source_path, &intent.guard_id, TEST_NODE_ID, &loss)
         .await
         .expect("remove unmaterialized orphan scratch");
     assert!(!path_entry_exists(&paths.directory)
@@ -2526,6 +2540,7 @@ async fn assert_unmaterialized_guard_preserves_original_child(original_child: &s
         &scratch.owner.source.local.identity,
         &scratch.directory,
         original_child,
+        &CancellationToken::new(),
     )
     .await
     .expect("stage original-bearing child")
@@ -2683,6 +2698,7 @@ async fn orphan_guard_cleanup_recovers_a_crash_inside_the_private_anchor() {
         &guard,
         &anchor,
         &slot,
+        &CancellationToken::new(),
     )
     .await
     .expect("simulate crash after guard enters anchor")
@@ -2779,6 +2795,7 @@ async fn orphan_scratch_cleanup_recovers_a_crash_inside_the_private_anchor() {
         file.id,
         source.to_str().expect("utf8 source"),
         &intent.guard_id,
+        TEST_NODE_ID,
         &loss,
     )
     .await
@@ -2863,7 +2880,7 @@ async fn orphan_scratch_cleanup_recovers_a_crash_after_owner_quarantine() {
         .await
         .expect("durable owner quarantine");
 
-    remove_orphan_recovery_scratch(file.id, source_path, &intent.guard_id, &loss)
+    remove_orphan_recovery_scratch(file.id, source_path, &intent.guard_id, TEST_NODE_ID, &loss)
         .await
         .expect("recover marker and remove scratch");
     assert!(!path_entry_exists(&cleanup_path)
@@ -3363,7 +3380,7 @@ async fn lease_loss_after_cleanup_intent_cannot_mutate_successor_cleanup() {
         action: Box::new(move || hook_loss.cancel()),
     });
 
-    let error = remove_owned_scratch(&paths, &file, None, &stale_loss)
+    let error = remove_owned_scratch(&paths, &file, None, false, &stale_loss)
         .await
         .expect_err("stale cleanup must stop after intent");
     assert!(error.contains("lease was lost before cleanup quarantine rename"));
@@ -3381,7 +3398,7 @@ async fn lease_loss_after_cleanup_intent_cannot_mutate_successor_cleanup() {
     .expect("stale intent is durable"));
 
     let successor_loss = CancellationToken::new();
-    remove_owned_scratch(&paths, &file, None, &successor_loss)
+    remove_owned_scratch(&paths, &file, None, false, &successor_loss)
         .await
         .expect("successor reconciles and cleans");
     assert!(!path_entry_exists(&paths.directory)
@@ -3528,11 +3545,69 @@ async fn committed_cleanup_reconciles_a_quarantine_without_active_scratch() {
         .await
         .expect("active absent"));
 
-    cleanup_after_commit(&file).await;
+    assert!(cleanup_after_commit(&file).await);
 
     assert!(!path_entry_exists(&root.path().join(&paths.cleanup_name))
         .await
         .expect("quarantine removed"));
+}
+
+/// Only this ends the looks at a committed conversion.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_cleanup_is_proven_by_the_names_beside_its_film() {
+    let root = crate::test_tempdir().expect("library");
+    let source = root.path().join("movie.mkv");
+    tokio::fs::write(&source, b"film").await.expect("film");
+    let file = media_file(source.clone());
+    let paths = ConversionPaths::for_file(&file).expect("paths");
+    let own = &paths.directory_name;
+    let id = uuid::Uuid::new_v4();
+    for on_nfs in [false, true] {
+        let _links = on_nfs.then(|| LinkingFilesystem::below(root.path()));
+        assert!(cleanup_after_commit(&file).await, "nothing is left");
+        for (name, is_left) in [
+            (own.clone(), true),
+            (format!("{own}.cleanup.{id}"), true),
+            (format!("{own}.cleanup.{id}.removing"), true),
+            (format!(".plurx-delete-{own}.cleanup.{id}"), true),
+            (format!("{own}.cleanup-state"), true),
+            (format!("{own}.rehearsal"), true),
+            // Of another conversion, and what tried how films move.
+            (format!("{own}0"), false),
+            (format!("{own}.probe"), false),
+        ] {
+            let left = root.path().join(&name);
+            tokio::fs::write(&left, b"").await.expect("left");
+            let proven = super::cleanup_after_commit(&file, &CancellationToken::new()).await;
+            assert_eq!(proven.is_err(), is_left, "{on_nfs} {name}: {proven:?}");
+            tokio::fs::remove_file(&left).await.expect("removed");
+        }
+        // As where the library is not mounted.
+        tokio::fs::remove_file(&source).await.expect("no film");
+        super::cleanup_after_commit(&file, &CancellationToken::new())
+            .await
+            .expect_err("an empty folder proves nothing");
+        tokio::fs::write(&source, b"film").await.expect("film");
+    }
+}
+
+/// What another node left, and this client's cache does not have.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_cleanup_is_not_proven_by_an_outdated_listing() {
+    let root = crate::test_tempdir().expect("library");
+    let source = root.path().join("movie.mkv");
+    tokio::fs::write(&source, b"film").await.expect("film");
+    let file = media_file(source);
+    let paths = ConversionPaths::for_file(&file).expect("paths");
+    let links = LinkingFilesystem::below(root.path());
+    let left = root.path().join(&paths.cleanup_state_name);
+    tokio::fs::write(&left, b"").await.expect("left");
+    links.remember_until_own_change(&left, None);
+    super::cleanup_after_commit(&file, &CancellationToken::new())
+        .await
+        .expect_err("the new listing has it");
 }
 
 #[tokio::test]
@@ -3557,7 +3632,8 @@ async fn committed_cleanup_lease_loss_preserves_all_recovery_artifacts() {
     drop(context);
     let loss = CancellationToken::new();
     loss.cancel();
-    super::cleanup_after_commit(&file, TEST_NODE_ID, &loss).await;
+    let done = super::cleanup_after_commit(&file, &loss).await;
+    assert_eq!(done, Ok(false), "its guard keeps the scratch");
     assert!(path_entry_exists(&paths.staged_original)
         .await
         .expect("staged original preserved"));
@@ -3659,4 +3735,164 @@ async fn a_missing_tool_is_named_before_queue_work_can_start() {
         .unavailable_reason()
         .expect("reason")
         .contains("dovi_tool"));
+}
+
+/// The original of a deleted film cannot be moved. It is read in full once,
+/// however often its move is tried.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lost_film_that_cannot_be_moved_is_read_only_once() {
+    let root = crate::test_tempdir().expect("library");
+    let source = root.path().join("movie.mkv");
+    std::fs::write(&source, b"profile seven").expect("source");
+    let file = media_file(source.clone());
+    let paths = ConversionPaths::for_file(&file).expect("paths");
+    prepare_fresh_directory(&paths, &file)
+        .await
+        .expect("scratch");
+    bind_test_replacement(&paths, &file, b"profile eight", true).await;
+    std::fs::rename(&source, &paths.staged_original).expect("staged");
+    let library = [root.path().to_path_buf()];
+    let settle = |away: Option<AwayOriginal>| {
+        let (source, library) = (&source, &library);
+        async move {
+            reset_hash_passes();
+            let lost = LostConversion {
+                file_id: file.id,
+                source_path: source,
+                library_paths: library,
+                is_live: false,
+                has_guard: false,
+                away: away.as_ref(),
+            };
+            let loss = CancellationToken::new();
+            let settled = settle_lost_conversion(&lost, "another node", &loss).await;
+            (settled, hash_roles().len())
+        }
+    };
+    let refused = RefusedExclusiveRenames::below(root.path());
+    let (settled, hashes) = settle(None).await;
+    let away = settled.expect_err("refused").away;
+    assert!(away.is_some(), "it is known to be the film");
+    assert_eq!(hashes, 1);
+    let (settled, hashes) = settle(away.clone()).await;
+    assert_eq!(settled.expect_err("refused").away, away);
+    assert_eq!(hashes, 0);
+
+    // What is known of one file says nothing of another.
+    std::fs::rename(&paths.staged_original, root.path().join("held")).expect("held");
+    std::fs::write(&paths.staged_original, b"another film!").expect("another");
+    let (settled, hashes) = settle(away.clone()).await;
+    assert_eq!(settled.expect_err("another film").away, None);
+    assert_eq!(hashes, 1);
+    std::fs::rename(root.path().join("held"), &paths.staged_original).expect("the film");
+
+    drop(refused);
+    settle(away).await.0.expect("settled");
+    assert_eq!(std::fs::read(&source).expect("back"), b"profile seven");
+    assert!(!paths.directory.exists());
+}
+
+/// The client still remembers the newer film that its user has moved away since.
+/// Linux then says that the name is taken, before NFS is asked. The server has
+/// nothing there, so the lost film goes back at the first try.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_film_returns_to_a_path_where_only_the_client_has_another_film() {
+    for is_there in [false, true] {
+        let root = crate::test_tempdir().expect("library");
+        let source = root.path().join("movie.mkv");
+        std::fs::write(&source, b"profile seven").expect("source");
+        let file = media_file(source.clone());
+        let paths = ConversionPaths::for_file(&file).expect("paths");
+        prepare_fresh_directory(&paths, &file)
+            .await
+            .expect("scratch");
+        bind_test_replacement(&paths, &file, b"profile eight", true).await;
+        std::fs::rename(&source, &paths.staged_original).expect("staged");
+        let newer = root.path().join("moved away.mkv");
+        std::fs::write(&newer, b"a newer film").expect("newer film");
+        let _refused = RefusedExclusiveRenames::below(root.path());
+        let links = LinkingFilesystem::below(root.path());
+        links.remember_until_own_change(&source, Some(&newer));
+        if is_there {
+            // It comes back once the path was seen to be empty.
+            let (newer, source) = (newer.clone(), source.clone());
+            links.meanwhile(0, move || {
+                std::fs::rename(newer, source).expect("moved back");
+            });
+        }
+        let library = [root.path().to_path_buf()];
+        let lost = LostConversion {
+            file_id: file.id,
+            source_path: &source,
+            library_paths: &library,
+            is_live: false,
+            has_guard: false,
+            away: None,
+        };
+        let settled =
+            settle_lost_conversion(&lost, "another node", &CancellationToken::new()).await;
+        if is_there {
+            assert!(links.happened());
+            assert_eq!(settled.expect_err("the path is taken").away, None);
+            assert_eq!(std::fs::read(&source).expect("newer film"), b"a newer film");
+            assert!(paths.staged_original.exists());
+        } else {
+            settled.expect("settled");
+            assert_eq!(std::fs::read(&source).expect("back"), b"profile seven");
+            assert_eq!(std::fs::read(&newer).expect("newer film"), b"a newer film");
+            assert!(!paths.directory.exists());
+        }
+    }
+}
+
+/// The library shows the original again while its hidden names are looked at:
+/// another node, which does not know yet that it lost its lease, rolled back.
+/// Its user has not deleted it, so the record must not end with them.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_film_that_comes_back_meanwhile_was_not_deleted_by_its_user() {
+    let root = crate::test_tempdir().expect("library");
+    let source = root.path().join("movie.mkv");
+    std::fs::write(&source, b"profile seven").expect("source");
+    let file = media_file(source.clone());
+    let paths = ConversionPaths::for_file(&file).expect("paths");
+    prepare_fresh_directory(&paths, &file)
+        .await
+        .expect("scratch");
+    bind_test_replacement(&paths, &file, b"profile eight", true).await;
+    let settled = |name| paths.directory.join(format!(".plurx-settled-film-{name}"));
+    std::fs::rename(&source, settled("a")).expect("the original");
+    std::fs::rename(&paths.replacement, &source).expect("published");
+    std::fs::hard_link(&source, settled("b")).expect("the converted film");
+
+    let _refused = RefusedExclusiveRenames::below(root.path());
+    let links = LinkingFilesystem::below(root.path());
+    let (path, original, renamed) = (source.clone(), settled("a"), settled("c"));
+    links.meanwhile(0, move || {
+        std::fs::remove_file(&path).expect("taken from the path");
+        std::fs::hard_link(&original, &path).expect("rolled back");
+        // The settling node may look at this name before or after now.
+        std::fs::rename(&original, &renamed).expect("settled anew");
+    });
+    let library = [root.path().to_path_buf()];
+    let lost = LostConversion {
+        file_id: file.id,
+        source_path: &source,
+        library_paths: &library,
+        is_live: false,
+        has_guard: false,
+        away: None,
+    };
+    let loss = CancellationToken::new();
+    settle_lost_conversion(&lost, TEST_NODE_ID, &loss)
+        .await
+        .expect_err("not settled while its names change");
+    assert!(links.happened());
+    settle_lost_conversion(&lost, TEST_NODE_ID, &loss)
+        .await
+        .expect("settled");
+    assert_eq!(std::fs::read(&source).expect("film"), b"profile seven");
+    assert!(!paths.directory.exists());
 }

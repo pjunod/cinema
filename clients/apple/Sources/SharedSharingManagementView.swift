@@ -18,6 +18,7 @@ struct SharedSharingManagementView: View {
     @State private var nextExport: String?
     @State private var exportCursors: Set<String> = []
     @State private var selected: Set<String> = []
+    @State private var olderRecipient = false
     @State private var invitationId: String?
     @State private var busy = false
     @State private var message = ""
@@ -191,12 +192,17 @@ struct SharedSharingManagementView: View {
             Button(confirmation?.action ?? "Confirm", role: .destructive) { if let action = confirmation { confirmation = nil; Task { await confirmed(action) } } }
         } message: { Text(confirmation?.consequence ?? "") }
     }
+    private var offersOlderRecipient: Bool { (manifest?.endpoints.count ?? 0) > 4 }
     @ViewBuilder private var inviteContent: some View {
         Text("Choose the libraries to share. Nothing is shared until you approve the other server's pairing code.").font(.caption).foregroundStyle(Palette.muted)
         ForEach(libraries) { library in
             Toggle(library.name, isOn: Binding(get: { selected.contains(library.sourceId) }, set: { value in
                 if value { selected.insert(library.sourceId) } else { selected.remove(library.sourceId) }; secrets.edit()
             }))
+        }
+        if offersOlderRecipient {
+            Toggle("The other Cinema is an older version", isOn: $olderRecipient)
+            Text("Older versions refuse an invitation with more than four servers. Turn this on only if they can’t open the invitation: it then names four of this Cinema’s \(manifest?.endpoints.count ?? 0).").font(.caption).foregroundStyle(Palette.muted)
         }
         Button("Create a one-day invitation") { Task { await invite() } }.disabled(busy || selected.isEmpty)
         if invitationId != nil, !enteredInvitation.isEmpty {
@@ -358,7 +364,7 @@ struct SharedSharingManagementView: View {
         guard let request = secrets.snapshot() else { return }; busy = true; defer { busy = false }
         let selection = Array(selected).sorted()
         do {
-            let client = try SharedSharingManagementClient(); let result = try await client.invite(libraries: selection); try client.requireCurrent()
+            let client = try SharedSharingManagementClient(); let result = try await client.invite(libraries: selection, olderRecipient: offersOlderRecipient && olderRecipient); try client.requireCurrent()
             invitationId = result.id
             guard secrets.accepts(request.revision) else { message = "The invitation was created, but something else changed here first. Refresh before doing anything more."; return }
             secrets.edit(invitation: result.invitation, packedQR: result.invitationQr); showingOlderQR = false; invitationId = result.id
@@ -586,7 +592,7 @@ private struct SharedSharingEndpointEditor: View {
                     Text(row.sourceName); Text("\(row.sourceServerId) · \(row.catalogueEpoch)").font(.caption)
                     Text("Current endpoint generation \(source?.endpointGeneration ?? row.endpointGeneration)").font(.caption)
                 }
-                Text("Enter one to four private Tailnet endpoints. Each pin is the exact 64-character lowercase SHA-256 SPKI fingerprint.").font(.caption)
+                Text("Enter one or more private Tailnet endpoints. Each pin is the exact 64-character lowercase SHA-256 SPKI fingerprint.").font(.caption)
                 ForEach($fields) { $field in
                     Section("Endpoint") {
                         endpointField("Tailnet IPv4 (100.64.0.0/10)", text: $field.ipv4)
@@ -598,7 +604,7 @@ private struct SharedSharingEndpointEditor: View {
                         Button("Remove endpoint", role: .destructive) { fields.removeAll { $0.id == field.id }; edited() }.disabled(busy || saved || !readCurrent || fields.count <= 1)
                     }
                 }
-                Button("Add endpoint") { fields.append(SharedSharingEndpointFields()); edited() }.disabled(busy || saved || !readCurrent || fields.count >= 4)
+                Button("Add endpoint") { fields.append(SharedSharingEndpointFields()); edited() }.disabled(busy || saved || !readCurrent)
                 Toggle("I explicitly checked and confirm the exact TLS pins shown above.", isOn: Binding(get: { confirmPins }, set: { confirmPins = $0; authority.edit() })).disabled(busy || saved || !readCurrent)
                 if !needsPinConfirmation { Text("These pins match the current Source pins; a new-pin confirmation is not required.").font(.caption) }
                 Button("Save endpoints") { Task { await save() } }.disabled(busy || saved || !readCurrent || (needsPinConfirmation && !confirmPins))
