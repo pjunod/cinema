@@ -234,6 +234,26 @@ async fn source_copy_actor_serves_a_cold_hdr10_hevc_title_as_hdr10_bytes() {
     .await;
 }
 
+/// A renewal tick due just after the source file is replaced sees the change
+/// first and ends the session, as it should. The fixture's checks of the
+/// request boundary hold the ticks off, however late they run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_copy_actor_refuses_a_replaced_file_itself_while_renewal_ticks_are_held() {
+    Box::pin(source_copy_preadmission_fixture(
+        SOURCE_FIXTURE_COPY_TICKS_DUE,
+    ))
+    .await;
+}
+
+/// The same for an encode, whose owner renews in its own loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_encoded_actor_refuses_a_replaced_file_itself_while_renewal_ticks_are_held() {
+    Box::pin(source_copy_preadmission_fixture(
+        SOURCE_FIXTURE_ENCODED_TICKS_DUE,
+    ))
+    .await;
+}
+
 #[derive(Clone, Copy)]
 enum SourceFixtureVideo {
     H264,
@@ -261,6 +281,11 @@ enum SourceFixtureVideo {
 /// encode: a Source copy never becomes a VOD rendition.
 const SOURCE_FIXTURE_COPY: u8 = 5;
 const SOURCE_FIXTURE_COPY_DENIED: u8 = 3;
+/// `SOURCE_FIXTURE_COPY`, with renewal ticks due between the source file's
+/// replacement and the checks that follow it.
+const SOURCE_FIXTURE_COPY_TICKS_DUE: u8 = 72;
+/// The same ticks, due on an encode's owner.
+const SOURCE_FIXTURE_ENCODED_TICKS_DUE: u8 = 73;
 /// The actor mode that pauses a Source's own Profile 5 pixel-proof child.
 const SOURCE_FIXTURE_PROFILE5_PROOF: u8 = 66;
 const SOURCE_FIXTURE_PROCESSED_SETTLEMENT: u8 = 67;
@@ -326,6 +351,8 @@ fn source_fixture_native(mode: u8) -> bool {
                 | SOURCE_FIXTURE_PROCESSED_SETTLEMENT
                 | SOURCE_FIXTURE_PROCESSED_DEADLINE
                 | SOURCE_FIXTURE_PROCESSED_ADMIN_STOP
+                | SOURCE_FIXTURE_COPY_TICKS_DUE
+                | SOURCE_FIXTURE_ENCODED_TICKS_DUE
         )
 }
 
@@ -354,15 +381,51 @@ fn empty_hevc_configuration(path: &std::path::Path) {
 fn source_fixture_encoded(mode: u8) -> bool {
     !matches!(
         mode,
-        SOURCE_FIXTURE_COPY | SOURCE_FIXTURE_COPY_DENIED | SOURCE_FIXTURE_PROCESSED_ADMIN_STOP
+        SOURCE_FIXTURE_COPY
+            | SOURCE_FIXTURE_COPY_DENIED
+            | SOURCE_FIXTURE_COPY_TICKS_DUE
+            | SOURCE_FIXTURE_PROCESSED_ADMIN_STOP
     )
+}
+
+/// An encode still publishing after its source file changes fails over it and
+/// ends the session: let it publish its last segment before changing the file.
+async fn await_last_encoded_segment(actor: &SourceViewerActor) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let opened = actor
+        .open_resource(
+            &SharingHlsResource::parse("index.m3u8").expect("typed playlist"),
+            deadline,
+        )
+        .await
+        .expect("encoded playlist");
+    let (payload, _playlist_guard) = opened.into_parts();
+    let SourceResourcePayload::Playlist(bytes) = payload else {
+        panic!("encoded playlist bytes")
+    };
+    let last = std::str::from_utf8(&bytes)
+        .expect("playlist text")
+        .lines()
+        .rfind(|line| line.contains(".m4s") && !line.starts_with('#'))
+        .expect("encoded playlist names its segments");
+    let segment = actor
+        .open_resource(
+            &SharingHlsResource::parse(last).expect("typed last segment"),
+            deadline,
+        )
+        .await
+        .expect("the encode publishes its last segment");
+    drop(segment);
 }
 
 /// The presentation this mode's receiver asks for.
 fn source_fixture_presentation(
     mode: u8,
 ) -> crate::transcode::source_playback::SourceCopyPresentation {
-    if matches!(mode, SOURCE_FIXTURE_COPY | SOURCE_FIXTURE_COPY_DENIED) {
+    if matches!(
+        mode,
+        SOURCE_FIXTURE_COPY | SOURCE_FIXTURE_COPY_DENIED | SOURCE_FIXTURE_COPY_TICKS_DUE
+    ) {
         crate::transcode::source_playback::SourceCopyPresentation::BoundedRange
     } else {
         crate::transcode::source_playback::SourceCopyPresentation::FullVod
@@ -513,7 +576,10 @@ async fn source_copy_preadmission_fixture_with_video(
         // Plain software encodes, which a Linux node plans in this runtime.
         || matches!(
             mode,
-            2 | 4 | SOURCE_FIXTURE_PROCESSED_SETTLEMENT | SOURCE_FIXTURE_PROCESSED_DEADLINE
+            2 | 4
+                | SOURCE_FIXTURE_PROCESSED_SETTLEMENT
+                | SOURCE_FIXTURE_PROCESSED_DEADLINE
+                | SOURCE_FIXTURE_ENCODED_TICKS_DUE
         ) {
         Some(
             crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
@@ -2044,6 +2110,9 @@ async fn source_actual_actor(
                 .await
                 .expect("native subtitle work cannot gate publication");
             assert_eq!(manager.source_native_hooks_for_test().spawned_pid(), 0);
+            // What the parked request does with the change is checked here, so no
+            // renewal tick may see it first and end the session.
+            let _ticks = actor.hold_ticks_for_test().await;
             let pause = stage_pause.take().expect("native operation hook");
             let owned = actor.clone();
             let call = tokio::spawn(Box::pin(async move {
@@ -2547,7 +2616,7 @@ async fn source_actual_actor(
             .assert_closed_parent_settlements();
     }
 
-    if mode == SOURCE_FIXTURE_COPY {
+    if matches!(mode, SOURCE_FIXTURE_COPY | SOURCE_FIXTURE_COPY_TICKS_DUE) {
         let file = state
             .store
             .get_file(1)
@@ -3121,6 +3190,9 @@ async fn source_actual_actor(
             ingress_monitor.join().await;
             return;
         }
+        // What the parked request does with the change is checked here, so no
+        // renewal tick may see it first and end the session.
+        let _ticks = actor.hold_ticks_for_test().await;
         let pause = actor.pause_source_status_for_test(matches!(mode, 39 | 41));
         let owned = actor.clone();
         let call = tokio::spawn(Box::pin(async move {
@@ -3229,11 +3301,17 @@ async fn source_actual_actor(
         })).expect("actual legacy no-intent Source seek");
         let control_deadline = || Instant::now() + Duration::from_secs(10);
         if (32..=35).contains(&mode) {
+            if mode == 35 {
+                await_last_encoded_segment(&actor).await;
+            }
             let baseline = manager
                 .source_vod_for_test()
                 .source_control_observation_for_test(&response.session_id)
                 .await
                 .expect("actual before-control activity");
+            // What the parked request does with the change is checked here, so no
+            // renewal tick may see it first and end the session.
+            let _ticks = actor.hold_ticks_for_test().await;
             let pause = actor.pause_source_control_for_test(matches!(mode, 32 | 33));
             let owned = actor.clone();
             let called = request.clone();
@@ -3822,6 +3900,13 @@ async fn source_actual_actor(
         .await
         .expect("stored actual file")
         .expect("file");
+    if source_fixture_encoded(mode) {
+        await_last_encoded_segment(&actor).await;
+    }
+    // The owner's renewal tick watches the same file. One landing after the
+    // replacement ends the session and releases its row, which would answer
+    // for the request boundary checked here.
+    let ticks = actor.hold_ticks_for_test().await;
     let original = file.path.with_extension("held-source-original");
     tokio::fs::rename(&file.path, &original)
         .await
@@ -3832,6 +3917,15 @@ async fn source_actual_actor(
     tokio::fs::copy(&original, &file.path)
         .await
         .expect("actual Source replacement");
+    if matches!(
+        mode,
+        SOURCE_FIXTURE_COPY_TICKS_DUE | SOURCE_FIXTURE_ENCODED_TICKS_DUE
+    ) {
+        // The second tick beginning means the first ran to its end.
+        tokio::time::timeout(Duration::from_secs(30), actor.ticks_for_test(2))
+            .await
+            .expect("held renewal ticks still come round");
+    }
     assert!(
         actor
             .current_source_owner_for_test(&assignment)
@@ -3839,10 +3933,15 @@ async fn source_actual_actor(
             .is_ok(),
         "stored authority can lag the physical object"
     );
+    assert!(
+        !actor.retirement_requested_for_test(),
+        "the refusal below is the physical boundary's, not a retired owner's"
+    );
     assert!(matches!(actor.open_resource(&SharingHlsResource::parse("index.m3u8").expect("typed actual cached playlist"), Instant::now() + Duration::from_secs(5)).await, Err(crate::transcode::source_actor::LiveRefusal { error: SourceWorkerError::Unavailable, .. })), "Source physical boundary must refuse a changed or linked path despite stored authorization");
     tokio::time::timeout(Duration::from_secs(1), init_guard.cancelled())
         .await
         .expect("actual retained Body fence refuses physical Source drift");
+    drop(ticks);
     state
         .store
         .put_setting(keys::SHARING_ENABLED, "false")
