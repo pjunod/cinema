@@ -56,5 +56,41 @@ final class TVDvrNavigationTests: TVNavigationTestCase {
         XCTAssertTrue(channel.label.contains("12.1"), channel.label)
         XCTAssertEqual(server.requestCount("POST /api/v1/dvr/recordings"), 0, "Choosing a channel must not schedule a recording")
     }
+
+    /// A press that is waiting when the panel finishes opening must not leave
+    /// focus on the page behind it. The losing moment is a few hundredths of a
+    /// second wide, about 0.4 s after Select, and even there only some presses
+    /// lose, so most rounds aim at it and the rest sweep either side.
+    func testRuleOptionsTakeFocusFromAPressMadeWhileTheyOpen() throws {
+        executionTimeAllowance = 240
+        let server = try TVNavigationServer()
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openLibrary(origin: origin)
+        defer { app.terminate() }
+        remote.press(.menu)
+        let tab = app.viewerTab("Recordings")
+        reachForSetup(tab, in: app, limit: 8)
+        remote.press(.down)
+        let rules = app.buttons["chip:rules"]
+        reachForSetup(rules, in: app, limit: 8)
+        remote.press(.select)
+        let rule = app.buttons["rule:rule-1"]
+        reachForSetup(rule, in: app, limit: 5)
+        assertFocus(rule, in: app, context: "Rule options opener")
+        let choices = ["Record new episodes only", "Delete rule…", "Close"].map { app.buttons[$0] }
+        let sweep = [405, 400, 410, 405, 360, 400, 410, 405, 395, 415, 405, 440]
+        for milliseconds in sweep {
+            remote.press(.select)
+            Thread.sleep(forTimeInterval: Double(milliseconds) / 1000)
+            remote.press(.right)
+            waitUntil("Rule options own focus after a press at \(milliseconds) ms", app: app, timeout: 5) {
+                choices.contains { $0.exists && $0.hasFocus }
+            }
+            remote.press(.menu)
+            assertFocus(rule, in: app, context: "Back restores the rule", captureOnSuccess: false)
+        }
+        XCTAssertEqual(server.requestCount("DELETE /api/v1/dvr/rules/rule-1"), 0)
+    }
 }
 #endif
