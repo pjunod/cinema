@@ -897,7 +897,6 @@ async fn sharing_source_unassigned_claims_need_a_replaced_or_removed_owner() {
                 .await
                 .expect("owner returned");
         }
-        // This assignment was already on its way and commits first.
         let late = |statement: &'static str| store.sharing_txn(vec![(statement.into(), vec![])]);
         if removed {
             late("UPDATE cluster_nodes SET removed_at=last_seen_at WHERE node_id='voter'")
@@ -922,6 +921,7 @@ async fn sharing_source_unassigned_claims_need_a_replaced_or_removed_owner() {
         }
         let found = orphans().await;
         assert_eq!(found.len(), 2);
+        // An assignment that was already on its way commits before the release.
         late("UPDATE sharing_source_session_bindings SET dispatch_generation=1 WHERE request_id='assigned'")
             .await
             .expect("the assignment commits first");

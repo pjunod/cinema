@@ -830,20 +830,43 @@ async fn direct_restart_without_request() {
         .await
         .expect("an older member's maintenance");
     let restarted = Box::pin(fixture.restarted_state()).await;
+    let replacement = peer(&restarted, None).await;
+    let end = |known: &Value| {
+        actual_resource_request(
+            replacement.address,
+            true,
+            &direct_url(replacement.address, &fixture, &session, "end"),
+            fixture.headers.clone(),
+            serde_json::to_vec(known).expect("named Source lineage"),
+        )
+    };
+    // The route still says which session this was: another is a conflict.
+    let members = restarted
+        .cluster
+        .source_members()
+        .observe()
+        .await
+        .expect("member observation")
+        .expect("current members");
+    restarted
+        .store
+        .restore_superseded_source_requests(
+            &restarted.node_id,
+            restarted.sharing.accepted_drivers.boot_id(),
+            &members,
+        )
+        .await
+        .expect("restore the request row");
+    let mut other = session.known.clone();
+    other["session_id"] = json!(Uuid::new_v4());
+    assert_eq!(end(&other).await.status(), StatusCode::CONFLICT);
+    assert_eq!(fixture.held_source_bindings().await, 1);
     assert!(
         recover_held_bindings(&fixture, &restarted, Duration::from_secs(8)).await,
         "the replacement process settles the playback"
     );
     // The receiver's late End still gets its receipt, for its own lineage.
-    let replacement = peer(&restarted, None).await;
-    let response = actual_resource_request(
-        replacement.address,
-        true,
-        &direct_url(replacement.address, &fixture, &session, "end"),
-        fixture.headers.clone(),
-        serde_json::to_vec(&session.known).expect("known Source lineage"),
-    )
-    .await;
+    let response = end(&session.known).await;
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
         .await

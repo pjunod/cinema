@@ -137,8 +137,9 @@ does not settle custody.
   the close. If a node stops heartbeating, End remains unresolved until
   there is a close receipt or fresh proof of a replacement boot.
 - Start, media and Register never take this path.
-- A request this node never assigned finds no row here. Its End settles
-  through the fence below instead.
+- A request no member claimed finds no row here. Its End settles through the
+  fence below instead. A claim that was never assigned is released by the
+  2026-12-31 amendment.
 - A forwarded control or ACK takes this path only when its signed authority
   names this node under the exact boot the ledger routes to, and every
   identity field agrees with the durable rows.
@@ -224,9 +225,45 @@ a day.
 During a rolling upgrade, a member on the older build still refuses at 4,096
 rows, still deletes the rows of a held binding, and still deletes fences older
 than a day when it writes one. All three end when the last member is
-upgraded. A binding whose request row an older build already deleted stays
-held; this change does not repair it. Nor does it free a claim whose process
-died between claiming and assigning an owner.
+upgraded. The next amendment releases what such a member left held.
+
+## Amendment 2026-12-31: claims no owner was assigned
+
+A Start commits its claim, then assigns itself as owner in a second write. A
+process that died between the two left the claim held for good. The recovery
+of the 2026-11-27 amendment read only assigned bindings, and an End could not
+fence a request that has one. Two such claims refuse every new Start of their
+grant, which may have two unresolved Starts at a time; eight fill the Source.
+
+The claim already records which node made it and under which registry boot. So
+the same recovery, in the same scan, now also covers:
+
+- **An unassigned claim of a superseded boot.** It is released through the
+  guarded never-dispatched write. No child, route or ingress slot can exist
+  before the assignment, so this needs no platform rule and no drain.
+- **An unassigned claim of a removed member.** Any member releases it: that
+  node has no later boot to do so, and the assignment write refuses a removed
+  owner. A member that is only unreachable keeps its claims.
+- **A binding whose request row an older build deleted.** Unassigned claims
+  are released without the row. For an assigned one the row is put back, as
+  failed and with no response, and the ordinary settlement follows. If the
+  older build also deleted the ended route, the binding is released without
+  one, once its ledger is sealed with every slot closed. An End is checked
+  against the session the route still names. With both rows gone it is checked
+  against the incarnation alone, as after release.
+
+An assignment that the dead process had already sent can commit during the
+scan. Release and assignment each require the state the other one changes, so
+exactly one commits. Claims are read before assigned bindings, so an
+assignment that wins is settled later in the same scan.
+
+A released claim stays released: a late Start is refused as retired and a late
+End gets its receipt.
+
+**Still held until their node returns:** assigned bindings of a removed
+member, because its processes may still run, and any binding of a member that
+is down but not removed. Outside Linux and Windows, an assigned binding with
+no direct-play response also stays held, as before.
 
 ## Options considered
 

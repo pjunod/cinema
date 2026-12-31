@@ -825,6 +825,7 @@ mod tests {
             panic!("one superseded incarnation");
         };
         assert_eq!(found.published(), None);
+        assert!(found.lineage_lost());
         assert_eq!(
             store
                 .settle_source_superseded_without_route(found)

@@ -520,6 +520,10 @@ fn known_lineage(
     found: &SupersededSourceIncarnation,
     known: Option<&SourcePublishedLineage>,
 ) -> Result<Option<(Uuid, i64)>, ApiError> {
+    // Only rows that are gone excuse a lineage they do not confirm.
+    if known.is_some() && found.published().is_none() && !found.lineage_lost() {
+        return Err(SourceStartFailure::Conflict.response());
+    }
     durable_lineage(
         found.assignment().binding().incarnation_id(),
         found.published(),

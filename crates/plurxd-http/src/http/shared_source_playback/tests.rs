@@ -1089,14 +1089,28 @@ pub(super) async fn recover_held_bindings(
 /// owner. No later process had an entry for it, so its slot was spent for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_owner_restart_releases_a_claim_no_owner_was_assigned() {
-    Box::pin(unassigned_claim_across_restart(false)).await;
+    Box::pin(unassigned_claim_across_restart(OrphanedClaim::Whole)).await;
 }
 /// The same claim after an older build's maintenance deleted its request row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_owner_restart_releases_an_unassigned_claim_without_its_request() {
-    Box::pin(unassigned_claim_across_restart(true)).await;
+    Box::pin(unassigned_claim_across_restart(
+        OrphanedClaim::RequestDeleted,
+    ))
+    .await;
 }
-async fn unassigned_claim_across_restart(request_deleted: bool) {
+/// The same claim, made by a member that never came back and was removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_owner_removal_releases_a_claim_no_owner_was_assigned() {
+    Box::pin(unassigned_claim_across_restart(OrphanedClaim::OwnerRemoved)).await;
+}
+#[derive(Clone, Copy, PartialEq)]
+enum OrphanedClaim {
+    Whole,
+    RequestDeleted,
+    OwnerRemoved,
+}
+async fn unassigned_claim_across_restart(case: OrphanedClaim) {
     let fixture = real_source_start_fixture().await;
     let client = fixture.selected.local_client().expect("actual voter");
     // Neither the assignment nor the live process's own cleanup commits:
@@ -1126,7 +1140,10 @@ async fn unassigned_claim_across_restart(request_deleted: bool) {
             .await
             .expect("restore Store writes");
     }
-    if request_deleted {
+    if case == OrphanedClaim::OwnerRemoved {
+        client.execute("UPDATE sharing_ingress_custody SET custody_json=json_set(custody_json,'$.source_routing.owner_node_id','departed')", hiqlite::params![]).await.expect("another member's claim");
+    }
+    if case == OrphanedClaim::RequestDeleted {
         client
             .execute("DELETE FROM media_session_requests", hiqlite::params![])
             .await
@@ -1142,6 +1159,23 @@ async fn unassigned_claim_across_restart(request_deleted: bool) {
         .await,
         "a live process keeps its own claim"
     );
+    if case == OrphanedClaim::OwnerRemoved {
+        // The loop is already waiting when the removal commits; the next
+        // heartbeat wakes it.
+        let removal = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            client.execute("INSERT INTO cluster_nodes(node_id,raft_id,raft_address,api_address,last_seen_at,removed_at) VALUES('departed',99,'departed:1','departed:2',1,2)", hiqlite::params![]).await.expect("removed member");
+            let membership = fixture.state.cluster.test_membership();
+            membership.heartbeat().await.expect("next heartbeat");
+        };
+        let (released, ()) = tokio::join!(
+            recover_held_bindings(&fixture, &fixture.state, std::time::Duration::from_secs(8)),
+            removal
+        );
+        assert!(released, "a remaining member releases the claim");
+        fixture.shutdown().await;
+        return;
+    }
     let restarted = Box::pin(fixture.restarted_state()).await;
     assert!(
         recover_held_bindings(&fixture, &restarted, std::time::Duration::from_secs(8)).await,

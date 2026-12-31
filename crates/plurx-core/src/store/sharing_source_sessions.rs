@@ -402,6 +402,7 @@ struct SupersededRow {
     initial_credential_hash: String,
     grant_token_hash: Option<String>,
     owner_identity: String,
+    route_response: Option<String>,
 }
 /// The session and control epoch the dead process published for this
 /// incarnation, read from its durable Start response.
@@ -558,7 +559,7 @@ async fn superseded_incarnations<T: Backend>(
     let rows = backend
         .sharing_read(
             &format!(
-                "SELECT json_object('binding',json({BINDING_JSON}),'routing_boot',json_extract(c.custody_json,'$.source_routing.registry_boot_id'),'initial_credential_hash',json_extract(c.custody_json,'$.source_routing.initial_credential_hash'),'grant_token_hash',(SELECT e.token_hash FROM sharing_exports e WHERE e.id=b.share_grant_id),'owner_identity',c.owner_identity) AS payload
+                "SELECT json_object('binding',json({BINDING_JSON}),'routing_boot',json_extract(c.custody_json,'$.source_routing.registry_boot_id'),'initial_credential_hash',json_extract(c.custody_json,'$.source_routing.initial_credential_hash'),'grant_token_hash',(SELECT e.token_hash FROM sharing_exports e WHERE e.id=b.share_grant_id),'owner_identity',c.owner_identity,'route_response',(SELECT s.response_json FROM media_sessions s WHERE s.incarnation_id=b.incarnation_id AND b.start_resolved_at_ms IS NOT NULL AND length(CAST(s.response_json AS BLOB))<=131072)) AS payload
          FROM sharing_source_session_bindings b
          JOIN media_session_requests r ON r.owner_key=b.owner_key
            AND r.request_id=b.request_id AND r.incarnation_id=b.incarnation_id
@@ -591,13 +592,17 @@ async fn superseded_incarnations<T: Backend>(
         if assignment.custody_identity() != row.owner_identity {
             continue;
         }
-        let lineage = published_lineage(row.binding.response.as_deref());
+        // The route keeps the same answer when the request row was lost.
+        let lineage = published_lineage(row.binding.response.as_deref())
+            .or_else(|| published_lineage(row.route_response.as_deref()));
+        let lineage_lost = row.binding.start_resolved.is_some() && lineage.is_none();
         found.push(SupersededSourceIncarnation {
             assignment,
             dead_boot,
             initial_credential_hash: row.initial_credential_hash,
             grant_token_hash: row.grant_token_hash.filter(|hash| is_hash(hash)),
             published: lineage,
+            lineage_lost,
         });
     }
     Ok(found)
