@@ -1714,13 +1714,23 @@ pub async fn home_rows(
     let rows = state.store.visible_rows(user.id).await?;
     let (layout, _, libraries) = resolved_layout(&state, &user, &rows, SharedScope::Placed).await?;
     // A row Home draws, or one a Shortcuts tile opens: the tile shows its
-    // newest titles.
+    // newest titles. A hidden Shortcuts row draws no tiles.
+    let tiles = layout
+        .entries
+        .iter()
+        .any(|e| e.key == SHORTCUTS && !e.hidden);
     let mut wanted_ids: Vec<i64> = layout
         .entries
         .iter()
         .filter(|e| !e.hidden)
         .map(|e| e.key.as_str())
-        .chain(layout.shortcuts.iter().map(String::as_str))
+        .chain(
+            layout
+                .shortcuts
+                .iter()
+                .filter(|_| tiles)
+                .map(String::as_str),
+        )
         .filter_map(parse_row_key)
         .collect();
     wanted_ids.sort_unstable();

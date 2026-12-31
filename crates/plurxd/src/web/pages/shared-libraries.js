@@ -188,7 +188,7 @@ async function sharedCatalogueEach(entries,capture,work){
   }));
 }
 // The shared libraries Home shows: a Row's name and first page, a Shortcut's
-// name and link. `found(key,library)` is called as each becomes known; a Row
+// name, link and the newest titles its tile pictures. `found(key,library)` is called as each becomes known; a Row
 // whose Source does not answer is never reported, so nothing stale is drawn.
 async function sharedCatalogueHome(home,capture,found){
   const imports=new Map();
@@ -210,8 +210,8 @@ async function sharedCatalogueHome(home,capture,found){
       const name=names.get(w.entry.library_id)||"";
       if(!w.row) found(w.entry.key,{ref:w.ref,name});
       if(!sharedCatalogueCurrent(capture)) return;
-      // A row's first page, or the few newest titles a tile is drawn from.
-      const limit=w.row?12:6;
+      // A row's first page; a tile is drawn from the same newest titles.
+      const limit=12;
       try{
         const page=await sharedCatalogueRead(`/shared/imports/${importId}/libraries/${w.ref.library_id}/items?limit=${limit}`,capture);
         if(Array.isArray(page.items)&&page.items.length)

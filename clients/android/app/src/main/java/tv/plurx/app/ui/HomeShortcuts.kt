@@ -143,7 +143,7 @@ internal fun ShortcutRow(
                         .width(cardWidth)
                         .aspectRatio(16f / 9f)
                         .tvFocusRing(shape)
-                        // After the ring, which draws outside the card.
+                        // The pictures keep the card's rounded corners.
                         .clip(shape)
                         .background(SurfaceHi)
                         .border(1.dp, Outline, shape)

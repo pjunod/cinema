@@ -29767,6 +29767,19 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
             .all(|e| e["key"] != row_key),
         "{home}"
     );
+    // With the Shortcuts row hidden no tile is drawn, so the row is not read.
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts", "hidden": true}, {"key": row_key, "hidden": true}], "shortcuts": [row_key]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert!(home["rows"].get(row_id.to_string()).is_none(), "{home}");
     let (status, _) = call(&app, delete("/api/v1/home/layout", Some(&admin))).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 

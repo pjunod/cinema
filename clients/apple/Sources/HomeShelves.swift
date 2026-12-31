@@ -75,7 +75,7 @@ struct HomeTile: Identifiable, Equatable {
                 guard let id = entry.rowId, let title = entry.title else { return nil }
                 let row = rows[String(id)]
                 return HomeTile(key: entry.key, title: title,
-                                detail: row.map { "\($0.total) \($0.total == 1 ? "title" : "titles")" },
+                                detail: row.map { "\($0.total.formatted()) \($0.total == 1 ? "title" : "titles")" },
                                 symbol: "square.grid.2x2", target: .route(.customRow(id, title: title)),
                                 artwork: artwork(row?.items ?? []))
             }

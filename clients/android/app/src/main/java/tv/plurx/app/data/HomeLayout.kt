@@ -210,7 +210,7 @@ fun shortcutTiles(
         key.startsWith("row:") -> (shortcut.row_id ?: rowKeyId(key))?.let { id ->
             val title = shortcut.title.orEmpty()
             val row = rows[id.toString()]
-            val count = row?.let { if (it.total == 1) "1 title" else "${it.total} titles" }
+            val count = row?.let { if (it.total == 1) "1 title" else "${java.text.NumberFormat.getIntegerInstance().format(it.total)} titles" }
             ShortcutTile(key, title, count, ShortcutTarget.Row(id, title), shortcutArtwork(row?.items.orEmpty(), hasArtwork))
         }
         destinationEnabled(key, features) -> destinationName(key)?.let { name ->

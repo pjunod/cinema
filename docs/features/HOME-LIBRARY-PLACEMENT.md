@@ -163,7 +163,9 @@ A tile is a picture of what it opens, not a button. On every client:
   Titles without artwork are skipped. When the first with artwork is a movie,
   show, book or audiobook, the tile shows up to three posters side by side in
   equal columns, each cropped to fill. Otherwise (a video, photo or folder)
-  it shows that one picture, cropped to fill. Artwork is decoration: it has no
+  it shows that one picture, cropped to fill. A poster column uses the
+  title's poster and the single picture its wide artwork, each falling back
+  to the other. Artwork is decoration: it has no
   accessible name and is never a separate target.
 - **Label.** Over a dark gradient along the bottom edge: the tile's title,
   and under it one muted line, "On this server", "From {source}" or, for a

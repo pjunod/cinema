@@ -83,11 +83,21 @@ const HOME_TILE_ICONS={
   "dest:recordings":'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor"/>',
   "dest:channels":'<path d="M4 7h16M4 12h16M4 17h10"/>'};
 const HOME_TILE_POSTERS=["movie","show","book","audiobook"];
-// A title's picture for a tile, or "" when it has none.
+// A title's picture for a tile, or "" when it has none: its poster where
+// posters stand side by side, otherwise its wide picture, and the other where
+// that one is missing.
 function homeTileSource(it){
-  const src=(typeof gridPosterSource==="function"?gridPosterSource(it):it.poster)||it.backdrop
+  const poster=(typeof gridPosterSource==="function"?gridPosterSource(it):it.poster)||"";
+  const src=(HOME_TILE_POSTERS.includes(it.kind)?poster||it.backdrop:it.backdrop||poster)
     ||(it.kind==="photo"?`/api/v1/items/${Number(it.id)}/photo?size=thumb`:"");
   return src?`<img loading="lazy" decoding="async" src="${esc(tok(src))}" alt="">`:"";
+}
+// The same choice for a shared title, drawn from its Source.
+function homeSharedTileSource(shared,capture){
+  return item=>{
+    const wide=!HOME_TILE_POSTERS.includes(item.kind);
+    return SHARED_ARTWORK.markup(item,shared.ref,capture,wide)||SHARED_ARTWORK.markup(item,shared.ref,capture,!wide);
+  };
 }
 // The pictures a tile shows, newest first: up to three posters side by side
 // when the newest title with artwork has a poster, otherwise that one picture.
@@ -120,7 +130,7 @@ function homeShortcut(p,s){
     const shared=p.shared&&p.shared[s.key];
     if(!shared) return null;
     return {title:shared.name||s.source_name,sub:shared.name?`From ${s.source_name}`:"",href:sharedCatalogueHref(shared.ref,"library"),
-      icon:"library",art:homeTileArt(shared.items,item=>SHARED_ARTWORK.markup(item,shared.ref,p.sharedCapture))};
+      icon:"library",art:homeTileArt(shared.items,homeSharedTileSource(shared,p.sharedCapture))};
   }
   if(s.kind==="destination"){
     const d=HOME_DESTINATIONS[s.key];

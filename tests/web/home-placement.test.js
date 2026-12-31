@@ -123,6 +123,16 @@ test("a tile shows its newest titles: three posters, or one picture", () => {
     "a Source that changed under the page draws no picture");
 });
 
+test("a tile pictures a poster title by its poster and any other by its wide picture", () => {
+  const { run } = setup();
+  const src = (it) => /src="([^"]*)"/.exec(run(`homeTileSource(${JSON.stringify(it)})`) || 'src=""')[1];
+  assert.equal(src({ id: 1, kind: "movie", poster: "/p", backdrop: "/b" }), "/p");
+  assert.equal(src({ id: 1, kind: "movie", backdrop: "/b" }), "/b");
+  assert.equal(src({ id: 1, kind: "video", poster: "/p", backdrop: "/b" }), "/b");
+  assert.equal(src({ id: 1, kind: "episode", poster: "/p" }), "/p");
+  assert.equal(src({ id: 1, kind: "folder" }), "");
+});
+
 test("a custom row's tile is drawn from the page the server sends for it", () => {
   const { context, run } = setup();
   context.page = { libs: [], sections: [], shared: {}, homeRows: { layout: [{ key: "shortcuts", kind: "shortcuts" }],
