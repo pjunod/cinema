@@ -649,11 +649,11 @@ function saveOpenIn(control){
 }
 function hdrDisplayPeakCard(){
   const peak=hdrDisplayPeakCaps().max_nits||"auto";
-  const options=[["auto","Auto (unknown)"],...[400,600,1000,1600,2000,4000].map(n=>[n,`${n} nits`])];
+  const options=[["auto","Auto (unknown)"],...[400,500,600,800,1000,1400,1600,2000,2500,3000,4000,5000].map(n=>[n,`${n} nits`])];
   return setCard(`${cardHead("HDR display peak","Saved in this browser; reported to the server for new playback. Current playback and its prepared successors keep their target.")}
     <div class="setfields"><div><label for="hdr-display-peak">HDR display peak</label>
       <select id="hdr-display-peak" onchange="saveHdrDisplayPeak(this)">${options.map(([value,label])=>`<option value="${value}" ${String(peak)===String(value)?"selected":""}>${label}</option>`).join("")}</select></div></div>
-    <p class="hint">Auto sends no peak: browsers cannot report nits. For Pro Display XDR or Studio Display XDR, start with <b>1000 nits</b> (sustained full-field), rather than the 1600-nit highlight peak. Choosing too high can bring clipping back.</p>
+    <p class="hint">Auto sends no peak: browsers cannot report nits. For Pro Display XDR or Studio Display XDR, start with <b>1000 nits</b> (sustained full-field), rather than the 1600-nit highlight peak. If your exact peak is not listed, choose the next lower value. Choosing too high can bring clipping back.</p>
     <details><summary>PQ highlight comparison</summary>
       <p class="hint">Play this synthetic BT.2020 PQ video on your HDR display. Each column has a 90% left half and 100% right half. Pick the highest labeled step whose two halves you can still tell apart. The labels run left to right.</p>
       <video controls muted playsinline loop preload="none" aria-label="PQ highlight pairs from 100 to 4000 nits" style="width:100%;max-width:1024px" src="${HDR_PEAK_PATTERN_URI}"></video>
@@ -665,7 +665,7 @@ function saveHdrDisplayPeak(control){
   const err=document.getElementById("hdr-peak-error");
   if(err)err.textContent="";
   const value=String(control.value);
-  if(!["auto","400","600","1000","1600","2000","4000"].includes(value))return;
+  if(!["auto","400","500","600","800","1000","1400","1600","2000","2500","3000","4000","5000"].includes(value))return;
   try{
     if(value==="auto")localStorage.removeItem("plurx.hdrDisplayPeak");
     else localStorage.setItem("plurx.hdrDisplayPeak",value);
