@@ -5258,6 +5258,8 @@ must_catch = [
 
 [[module_structures]]
 id = "namespaced-time-constructor"
+# Long address lists: +2 in sharing_client.rs bound the wait between groups of
+# dials in dial_delay; the dials stay in the one race that owned them.
 # Live TV quorum hold: test-only sleeps, instants and timeouts on a paused clock.
 # Fragment-index validation pass: one test-only timeout bounds the wait for the
 # pass to end by itself. No production timer is added.
@@ -5438,7 +5440,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-app/src/library_work.rs" = 14
 "crates/plurxd-app/src/library_work/env.rs" = 1
 "crates/plurxd-app/src/sharing_asset_client.rs" = 1
-"crates/plurxd-app/src/sharing_client.rs" = 8
+"crates/plurxd-app/src/sharing_client.rs" = 10
 "crates/plurxd-app/src/sharing_direct_client.rs" = 5
 "crates/plurxd-app/src/sharing_playback_client.rs" = 11
 "crates/plurxd-app/src/state/fragment_index_validation_tests.rs" = 1
