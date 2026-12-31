@@ -48,7 +48,9 @@ use crate::copy_analysis::{
     PendingCopyRide, RideDeclined, RideOutcome,
 };
 use crate::copy_normalization::{CanonicalNormalizer, CopyNormalizationContract};
-use crate::copyrange::{copy_cut_policy, head_origin, inspect_canonical_row, MAX_PACKETS};
+use crate::copyrange::{
+    copy_cut_policy, head_origin, inspect_canonical_row, KEYFRAMES_TOO_FAR, MAX_PACKETS,
+};
 use plurx_core::{
     domain::MediaFile,
     fmp4::{Fragment, Init, TrackFragment},
@@ -916,9 +918,10 @@ impl CanonicalObserver {
                 .verify(&held.fragment, clock, &held.fragment)
                 .map_err(|error| format!("copy_fragment_verification:{error:?}"))?;
             // What the engine's kernel refuses for any audio selection: a
-            // row, or a segment of rows, longer than the copy target.
+            // row, or a segment of rows, whose video is longer than the copy
+            // target.
             if row.duration > established.max_ticks {
-                return Err("copy_target_exceeded".into());
+                return Err(KEYFRAMES_TOO_FAR.into());
             }
             let completed = established
                 .cursor
@@ -932,7 +935,7 @@ impl CanonicalObserver {
             established.pending_ticks = ticks
                 .checked_add(row.duration)
                 .filter(|ticks| *ticks <= established.max_ticks)
-                .ok_or("copy_target_exceeded")?;
+                .ok_or(KEYFRAMES_TOO_FAR)?;
             if self.rows.len() >= self.max_rows {
                 return Err("copy_range_row_limit".into());
             }

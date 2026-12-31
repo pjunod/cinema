@@ -1342,8 +1342,12 @@ async fn an_ended_generation_is_told_apart_from_a_busy_one() {
 #[tokio::test]
 async fn a_title_no_copy_index_can_hold_is_not_queued_again() {
     for (attempt, ended) in [
+        (Attempt::Unindexable("copy_keyframes_too_far"), true),
         (Attempt::Unindexable("copy_target_exceeded"), true),
         (Attempt::Discard("refused".into()), false),
+        // The copy engine's own code is kept; other text names only the step.
+        (Attempt::Retry("copy_child_failed".into()), false),
+        (Attempt::Retry("read: os error 5".into()), false),
     ] {
         let fixture = store_fixture().await;
         let source = source();
@@ -1387,10 +1391,13 @@ async fn a_title_no_copy_index_can_hold_is_not_queued_again() {
             .expect("settled request");
         assert_eq!(
             (settled.state.as_str(), settled.last_error_code.as_str()),
-            if ended {
-                ("failed", "copy_target_exceeded")
-            } else {
-                ("queued", "copy_observation_refused")
+            match &attempt {
+                Attempt::Unindexable(code) => ("failed", *code),
+                Attempt::Retry(reason) if reason == "copy_child_failed" => {
+                    ("queued", "copy_child_failed")
+                }
+                Attempt::Retry(_) => ("queued", "copy_gap_fill_retry"),
+                _ => ("queued", "copy_observation_refused"),
             }
         );
         retire_dropped(&fixture.context, vec![claim.request_id.clone()]).await;
@@ -2349,4 +2356,11 @@ fn a_fill_that_cannot_go_on_where_it_gave_way_reads_from_the_start_once() {
     assert_eq!(course.gap(Some(tail)), Some(whole));
     assert_eq!(course.gap(None), None, "a complete set needs no read");
     assert!(!course.restarts(), "only once");
+
+    // A landing the file cannot be judged from is read again from the start
+    // whoever made the seek necessary: the same seek would meet it again.
+    let mut course = FillCourse::default();
+    assert!(course.judge_from_start());
+    assert_eq!(course.gap(Some(tail)), Some(whole));
+    assert!(!course.judge_from_start(), "only once");
 }

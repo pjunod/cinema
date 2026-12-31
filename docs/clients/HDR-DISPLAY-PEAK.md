@@ -42,11 +42,16 @@ one session cannot silently change its mapped luminance. Settings changes and
 display changes take effect on the next fresh playback. Stop and reopen the
 title if you need the new display's target immediately.
 
+The choices are the server's display targets (`DISPLAY_TARGET_BUCKETS`), so a
+chosen value is mapped as chosen. A platform report between two targets rounds
+down to the lower one. 500, 800, 1400, 2500, 3000 and 5000 were added on
+2026-12-30; an older server rounds them down to its own nearest lower target.
+
 | Client | Auto | Explicit choice | Storage |
 |---|---|---|---|
-| Android / Android TV | Reads the active/default display's `HdrCapabilities.desiredMaxLuminance`; non-finite, ≤0 or ≥5000 nits means Unknown. Valid fractions truncate to integer nits. | 400 · 600 · 1000 · 1600 · 2000 · 4000 nits, sent with `viewer` provenance. | Device DataStore, Settings → Playback → HDR display peak. |
-| Browser | Unknown; the browser has no nits API. | The same six choices, sent with `viewer` provenance. | Per-browser `localStorage` key `plurx.hdrDisplayPeak`, Settings → Playback → HDR display peak. |
-| Apple (iOS, tvOS) | Unknown, labelled "Auto (unknown)"; EDR headroom has no fixed nit value. | The same six choices, sent with `viewer` provenance. | `UserDefaults` key `plurx.hdrDisplayPeak`, Settings → Playback → HDR display peak (added 2026-11-23). |
+| Android / Android TV | Reads the active/default display's `HdrCapabilities.desiredMaxLuminance`; non-finite, ≤0 or ≥5000 nits means Unknown. Valid fractions truncate to integer nits. | 400 · 500 · 600 · 800 · 1000 · 1400 · 1600 · 2000 · 2500 · 3000 · 4000 · 5000 nits, sent with `viewer` provenance. | Device DataStore, Settings → Playback → HDR display peak. |
+| Browser | Unknown; the browser has no nits API. | The same choices, sent with `viewer` provenance. | Per-browser `localStorage` key `plurx.hdrDisplayPeak`, Settings → Playback → HDR display peak. |
+| Apple (iOS, tvOS) | Unknown, labelled "Auto (unknown)"; EDR headroom has no fixed nit value. | The same choices, sent with `viewer` provenance. | `UserDefaults` key `plurx.hdrDisplayPeak`, Settings → Playback → HDR display peak (added 2026-11-23). |
 
 Android probes fresh capability documents on every decision. A display listener
 lives with the player screen, re-reads HDMI/display changes for the HDR badges

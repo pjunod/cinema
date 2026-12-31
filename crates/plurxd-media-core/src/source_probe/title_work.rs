@@ -103,6 +103,8 @@ enum QualifyEnd {
     NotMeasurable,
     /// The reconstruction slot or the GPU was taken; the request stays.
     Busy,
+    /// This node's allowance is too small for the measurement even when idle.
+    OverBudget,
     /// Foreground work, a preempting play or shutdown stopped the step.
     Interrupted,
     /// The step ended in an error and stored nothing.
@@ -123,6 +125,7 @@ fn qualify_end(
         Ok(Qualification::NotDue) => QualifyEnd::NotDue,
         Ok(Qualification::NotMeasurable) => QualifyEnd::NotMeasurable,
         Ok(Qualification::Busy) => QualifyEnd::Busy,
+        Ok(Qualification::OverBudget) => QualifyEnd::OverBudget,
         Err(_) if cancelled => QualifyEnd::Interrupted,
         Err(_) => QualifyEnd::Failed,
     }
@@ -134,8 +137,11 @@ fn qualify_end(
 const CONTINUATION: &str = "title_qualification_continuation";
 
 /// The code a turn that ran only the qualification step hands its job back
-/// under. `measurement_owed`: a request this turn could have answered is
-/// still pending on the title for this node's identity. `interruption`: the
+/// under. How the step ended comes first: a slot that was taken, a stop and an
+/// error are different things to Activity, and each may leave its request
+/// pending. `measurement_owed`: a request this turn could have answered is
+/// still pending on the title for this node's identity, which is the reason
+/// only when the step itself had nothing else to report. `interruption`: the
 /// scheduler's reason, when the step was stopped.
 fn hand_back_code(
     end: QualifyEnd,
@@ -144,9 +150,10 @@ fn hand_back_code(
 ) -> &'static str {
     match end {
         QualifyEnd::NotMeasurable => "fel_qualification_unavailable",
-        _ if measurement_owed => "fel_recipe_pending",
+        QualifyEnd::Stored | QualifyEnd::NotDue if measurement_owed => "fel_recipe_pending",
         QualifyEnd::Stored | QualifyEnd::NotDue => CONTINUATION,
-        QualifyEnd::Busy => "fel_recipe_pending",
+        QualifyEnd::Busy => "fel_measurement_busy",
+        QualifyEnd::OverBudget => "fel_measurement_over_budget",
         QualifyEnd::Interrupted => interruption,
         QualifyEnd::Failed => "fel_qualification_failed",
     }
@@ -169,9 +176,14 @@ fn hand_back(
     now: i64,
 ) -> JobSettlement {
     let code = hand_back_code(end, measurement_owed, interruption);
-    let delay = match code {
-        "fel_recipe_pending" | "fel_qualification_failed" | "fel_qualification_unavailable" => 5000,
-        _ => 1000,
+    let settled = matches!(
+        end,
+        QualifyEnd::Stored | QualifyEnd::NotDue | QualifyEnd::Interrupted
+    );
+    let delay = if settled && !measurement_owed {
+        1000
+    } else {
+        5000
     };
     JobSettlement::Yield {
         error_code: Some(code.into()),

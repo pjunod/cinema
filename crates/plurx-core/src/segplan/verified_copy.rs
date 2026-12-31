@@ -19,6 +19,11 @@ pub enum VerifiedCopyError {
     ExpectedRowMismatch,
     PacketSequence,
     InputLimit,
+    /// The video between two keyframes is longer than a segment may span: the
+    /// file's own, whatever soundtrack is carried beside it.
+    VideoTargetExceeded,
+    /// The merged output, soundtrack included, spans more than a segment may.
+    /// Another soundtrack of the same file may fit.
     TargetExceeded,
     Overflow,
     Merge,
@@ -258,7 +263,7 @@ impl VerifiedCopyKernel {
         }
         let row = self.verifier.verify(canonical, clock, &av, expected)?;
         if row.duration > self.max_video_ticks {
-            return Err(VerifiedCopyError::TargetExceeded);
+            return Err(VerifiedCopyError::VideoTargetExceeded);
         }
         if let Some((sets, film_varies)) = self.entry_sets.as_mut() {
             self.wrote_entry_sets |= sets
@@ -286,7 +291,7 @@ impl VerifiedCopyKernel {
             return Err(VerifiedCopyError::InputLimit);
         }
         if next_ticks > self.max_video_ticks {
-            return Err(VerifiedCopyError::TargetExceeded);
+            return Err(VerifiedCopyError::VideoTargetExceeded);
         }
         // Ordinary cuts keep the canonical boundary. Long audio cannot be
         // inserted before future video: reject an oversized actual merged span.
@@ -750,7 +755,7 @@ mod tests {
         clock.duration = canonical.video_duration(&init);
         assert!(matches!(
             engine.push(&canonical, clock, av, None),
-            Err(VerifiedCopyError::TargetExceeded)
+            Err(VerifiedCopyError::VideoTargetExceeded)
         ));
         assert!(matches!(engine.finish(), Err(VerifiedCopyError::Failed)));
 

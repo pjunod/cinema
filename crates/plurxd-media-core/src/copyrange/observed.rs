@@ -35,9 +35,22 @@ pub(crate) fn admission_charge(
 ) -> u64 {
     segment_window(file_size, duration_ms, audio_bits_per_second).saturating_mul(2)
 }
-/// The longest a segment may span, in seconds: a single fragment longer is
-/// `copy_target_exceeded`.
+/// The longest a segment may span, in seconds: video longer than that between
+/// two keyframes is [`KEYFRAMES_TOO_FAR`], and a segment that only its
+/// soundtrack makes longer is [`TARGET_EXCEEDED`].
 pub(crate) const SEGMENT_STRICT_MAX_SECONDS: u32 = 16;
+pub(crate) const KEYFRAMES_TOO_FAR: &str = "copy_keyframes_too_far";
+pub(crate) const TARGET_EXCEEDED: &str = "copy_target_exceeded";
+/// The code of a segment the kernel refused as over-long; None for any other
+/// refusal.
+fn over_long(error: &plurx_core::segplan::verified_copy::VerifiedCopyError) -> Option<String> {
+    use plurx_core::segplan::verified_copy::VerifiedCopyError as E;
+    match error {
+        E::VideoTargetExceeded => Some(KEYFRAMES_TOO_FAR.into()),
+        E::TargetExceeded => Some(TARGET_EXCEEDED.into()),
+        _ => None,
+    }
+}
 /// The bytes of one longest segment of the file at its own rate, capped at
 /// the segment byte ceiling. A size or duration that cannot describe the
 /// file is unknown, and a full segment is assumed: not positive, or a rate
@@ -903,15 +916,9 @@ impl ObservedCopyMux {
                 })
                 .ok_or("copy_video_missing")?;
             let kernel = self.kernel.as_mut().ok_or("copy_kernel_missing")?;
-            let segments =
-                kernel
-                    .push(&canonical, clock, av, None)
-                    .map_err(|error| match error {
-                        plurx_core::segplan::verified_copy::VerifiedCopyError::TargetExceeded => {
-                            "copy_target_exceeded".to_owned()
-                        }
-                        other => format!("copy_fragment_verification:{other:?}"),
-                    })?;
+            let segments = kernel.push(&canonical, clock, av, None).map_err(|error| {
+                over_long(&error).unwrap_or_else(|| format!("copy_fragment_verification:{error:?}"))
+            })?;
             self.bare_keyframes |= kernel.wrote_entry_sets();
             if let Some(inspection) = inspection {
                 if self
@@ -1012,11 +1019,8 @@ impl ObservedCopyMux {
             .take()
             .ok_or("copy_kernel_missing")?
             .finish()
-            .map_err(|error| match error {
-                plurx_core::segplan::verified_copy::VerifiedCopyError::TargetExceeded => {
-                    "copy_target_exceeded".to_owned()
-                }
-                other => format!("copy_finish:{other:?}"),
+            .map_err(|error| {
+                over_long(&error).unwrap_or_else(|| format!("copy_finish:{error:?}"))
             })?;
         self.outputs(segments, &mut events)?;
         if !self.row_inspections.is_empty() {

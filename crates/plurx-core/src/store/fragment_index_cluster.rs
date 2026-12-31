@@ -2462,22 +2462,32 @@ const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
 /// another source revision and is requested anew. The history shows
 /// `unsupported` as its own disposition and the other two as `expected`.
 ///
-/// Only an index build's request carries that verdict. A copy coordinator
-/// (its pipeline version is not an engine digest) reads no file and no step
-/// of it ends this way, so the code on one is not a verdict and does not
-/// retire it: [`analysis_file_verdict_sql`].
+/// Only an index build's request carries that verdict. No step of a copy
+/// coordinator (its pipeline version is not an engine digest) ends this way,
+/// so the code on one is not a verdict and does not retire it. A coordinator
+/// has its own, [`COPY_VERDICT_ANALYSIS_CODE_SQL`]:
+/// [`analysis_file_verdict_sql`].
 const FILE_VERDICT_ANALYSIS_CODES_SQL: &str =
     "'unsupported', 'source_video_short', 'source_video_damaged'";
 
+/// The one verdict a copy coordinator reaches about the file: every read was
+/// served, and the video between two of its keyframes is longer than a copy
+/// playlist's segment may span. Every read of this revision stops at the same
+/// place, whatever soundtrack it carries. `copy_target_exceeded` is no such
+/// verdict: there the soundtrack made the segment over-long, and the next read
+/// may be asked for another one. An older node writes it for both.
+const COPY_VERDICT_ANALYSIS_CODE_SQL: &str = "'copy_keyframes_too_far'";
+
 /// A terminal request, over the `analysis_requests` row aliased `row`, whose
-/// last error is a verdict about the file: the code on anything but a copy
-/// coordinator.
+/// last error is a verdict about the file: an index build's codes on anything
+/// but a copy coordinator, and the coordinator's own code on one.
 fn analysis_file_verdict_sql(row: &str) -> String {
     let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
     format!(
-        "(COALESCE({row}.last_error_code, '') IN ({FILE_VERDICT_ANALYSIS_CODES_SQL}) \
-          AND NOT ({row}.component = 'fragment_index' \
-            AND {row}.pipeline_version GLOB '{coordinator}*'))"
+        "(CASE WHEN {row}.component = 'fragment_index' \
+            AND {row}.pipeline_version GLOB '{coordinator}*' \
+          THEN COALESCE({row}.last_error_code, '') IN ({COPY_VERDICT_ANALYSIS_CODE_SQL}) \
+          ELSE COALESCE({row}.last_error_code, '') IN ({FILE_VERDICT_ANALYSIS_CODES_SQL}) END)"
     )
 }
 
@@ -2508,6 +2518,8 @@ pub(crate) fn analysis_failure_actionable_sql(row: &str, live: &str) -> String {
           AND NOT {verdict} \
           AND NOT {unclaimable} \
           AND NOT {settled} \
+          AND NOT ({row}.component = 'fragment_index' AND EXISTS (SELECT 1 FROM settings \
+            WHERE key = '{REMOVED_TARGET_FENCE_PREFIX}' || {row}.target_node_id)) \
           AND EXISTS (SELECT 1 FROM files source WHERE source.id = {row}.file_id \
             AND source.size = {row}.source_size AND source.mtime = {row}.source_mtime))"
     )

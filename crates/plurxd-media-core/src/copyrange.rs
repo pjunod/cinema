@@ -45,6 +45,7 @@ mod start_window;
 pub(crate) use start_window::{rehearse_start_window, StartWindow, StartWindowRehearsal};
 mod production;
 pub(crate) use observed::admission_charge;
+pub(crate) use observed::KEYFRAMES_TOO_FAR;
 pub(crate) use production::{
     CommitWaiter, CopyRangeProduction, DeadlineEnd, ProducedRange, ReadBankRule,
 };

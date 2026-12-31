@@ -777,3 +777,128 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
     assert_eq!(resumed.rows.rows(), whole.rows.as_slice());
     Ok(())
 }
+
+/// Six, twelve and eighteen seconds in, then no keyframe for eighteen more.
+fn source_with_keyframes_too_far_apart(directory: &std::path::Path) -> PathBuf {
+    let path = directory.join("keyframes-too-far-apart-v1.mkv");
+    let mut command = std::process::Command::new(plurx_core::testfixtures::ffmpeg());
+    command
+        .args([
+            "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=160x90:rate=24:duration=36", "-f", "lavfi", "-i",
+            "sine=frequency=440:sample_rate=48000:duration=36", "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx265", "-preset", "ultrafast", "-force_key_frames", "0,6,12,18", "-x265-params",
+            "keyint=-1:open-gop=0:bframes=0:scenecut=0:repeat-headers=1:log-level=none:pools=1:frame-threads=1",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-threads:a", "1", "-ac", "2", "-ar", "48000",
+            "-f", "matroska",
+        ])
+        .arg(&path);
+    plurx_core::testfixtures::run(&mut command);
+    path
+}
+
+/// The real engine on a file whose last keyframes are eighteen seconds apart.
+/// A read from the start gives the file's verdict. A seek that lands in the
+/// long segment does not: only the read from the start can tell whose span it
+/// is.
+#[tokio::test]
+async fn keyframes_too_far_apart_are_judged_from_the_start_and_not_by_a_seek() {
+    use crate::copyrange::CopyGapFillError::{Unindexable, Unjudged};
+    plurx_core::testfixtures::require_ffmpeg();
+    let fixture = crate::test_tempdir().expect("private fixture");
+    let path = source_with_keyframes_too_far_apart(fixture.path());
+    let bytes = Arc::new(std::fs::read(&path).expect("fixture bytes"));
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let file = MediaFile {
+        width: Some(160),
+        height: Some(90),
+        ..media_file(path, 36_000)
+    };
+    let cache = crate::test_tempdir().expect("runtime cache");
+    let recipe = CopyRecipe {
+        video: CopyVideoOptions::new(false, false),
+        audio_index: None,
+        transcode_audio: false,
+        audio_delivery: None,
+    };
+    let video_identity = crate::fragindex::identity_for(&file, recipe.video).argv_fingerprint;
+    let object_version = crate::fragment_index_cluster::inspect_source(&file)
+        .await
+        .expect("fixture object version");
+    let source = source_for_copy(NAMESPACE, &file, &video_identity, &object_version, NODE)
+        .expect("copy source");
+    let claim = AnalysisCoordinationClaim {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        node_id: NODE.into(),
+        fence: 1,
+    };
+    let phase = AnalysisPhysicalPhase {
+        custody: BackgroundSourceCustodyToken {
+            custody_id: uuid::Uuid::new_v4().to_string(),
+            owner: claim.physical_owner(),
+        },
+        claim,
+        source,
+        phase_sequence: 1,
+    };
+    let stop = CancellationToken::new();
+    let copy_memory = crate::admission::CopyMemoryPool::new(1 << 30);
+    let read = |gap: RangeGap, timescale: u32| {
+        fill_copy_gap(
+            CopyGapFill {
+                file: &file,
+                recipe: &recipe,
+                phase: &phase,
+                init_contract_sha256: None,
+                canonical_title_start: 0,
+                timescale,
+                gap,
+                max_rows: plurx_core::store::MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES / 28,
+                runtime_cache: cache.path(),
+                stop: &stop,
+                yield_turn: None,
+                read_through: false,
+                copy_memory: &copy_memory,
+            },
+            opener(&bytes, &held),
+        )
+    };
+    let verdict = "copy_keyframes_too_far";
+    // No seek, so the timescale of the gap is not used.
+    let whole = read(
+        RangeGap {
+            start: None,
+            end: None,
+        },
+        1,
+    )
+    .await;
+    let whole = whole.map(|rows| rows.rows.len());
+    assert!(
+        matches!(&whole, Err(Unindexable(code)) if *code == verdict),
+        "{whole:?}"
+    );
+    let head = read(
+        RangeGap {
+            start: None,
+            end: Some(1),
+        },
+        1,
+    )
+    .await
+    .expect("the segments before the long one");
+    let timescale = head.init.video().expect("video").timescale;
+    let sought = read(
+        RangeGap {
+            start: Some(18 * u64::from(timescale)),
+            end: None,
+        },
+        timescale,
+    )
+    .await;
+    let sought = sought.map(|rows| rows.rows.len());
+    assert!(
+        matches!(&sought, Err(Unjudged(code)) if *code == verdict),
+        "{sought:?}"
+    );
+}

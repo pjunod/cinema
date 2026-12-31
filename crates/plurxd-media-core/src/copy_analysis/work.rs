@@ -97,7 +97,13 @@ impl FillCourse {
     /// start instead: only once, and only where our own yield made the seek
     /// necessary.
     pub(super) fn restarts(&mut self) -> bool {
-        self.yielded && !std::mem::replace(&mut self.from_start, true)
+        self.yielded && self.judge_from_start()
+    }
+    /// A seek landed where the file cannot be judged. True when the title is
+    /// to be read from its start instead, only once, whoever made the seek
+    /// necessary: every other attempt would land in the same place.
+    pub(super) fn judge_from_start(&mut self) -> bool {
+        !std::mem::replace(&mut self.from_start, true)
     }
 }
 
@@ -1388,6 +1394,7 @@ pub(super) async fn settle_failed_claim(
     let code = match attempt {
         Attempt::Discard(_) => "copy_observation_refused",
         Attempt::Busy => "copy_index_busy",
+        Attempt::Retry(reason) => reason_code(reason).unwrap_or_else(|| step.retry_code()),
         _ => step.retry_code(),
     };
     let charged = !matches!(attempt, Attempt::Busy);
@@ -1408,6 +1415,18 @@ pub(super) async fn settle_failed_claim(
             .retry_analysis_request(claimed, code, now, now.saturating_add(delay_ms), charged)
             .await,
     );
+}
+
+/// The reason a step failed, when it is one of the copy engine's own codes, so
+/// the request's attempt history says what went wrong and not only where. Any
+/// other text (an I/O or store error) stays in this node's log.
+fn reason_code(reason: &str) -> Option<&str> {
+    (reason.starts_with("copy_")
+        && reason.len() <= 64
+        && reason
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_'))
+    .then_some(reason)
 }
 
 /// How long a copy coordinator's request waits before it may be claimed
@@ -1928,8 +1947,19 @@ async fn fill_gaps(
                 continue;
             }
         }
+        if let Err(CopyGapFillError::Unjudged(reason)) = &filled {
+            if pending.course.judge_from_start() {
+                tracing::info!(
+                    file_id = source.file_id,
+                    %reason,
+                    "a copy index fill met it right after its seek; reading the title from its start"
+                );
+                continue;
+            }
+        }
         let rows = filled.map_err(|error| match error {
             CopyGapFillError::Failed(reason) => Attempt::Retry(reason),
+            CopyGapFillError::Unjudged(reason) => Attempt::Retry(reason.into()),
             // Requested audio took the reader before this fill read anything.
             CopyGapFillError::Yielded => Attempt::Busy,
             CopyGapFillError::Contradicted(reason)
@@ -1948,7 +1978,7 @@ async fn fill_gaps(
         // first one forgotten.
         pending.observed = Instant::now();
         if pending.set().and_then(CopyObservationSet::first_gap) == Some(gap) {
-            return Err(Attempt::Retry("copy gap fill left its gap open".into()));
+            return Err(Attempt::Retry("copy_gap_left_open".into()));
         }
         tracing::info!(
             file_id = source.file_id,
