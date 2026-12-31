@@ -915,12 +915,13 @@ async fn v6_rebuild_preserves_everything() {
     // v178 adds the speech engine receipts beside the model receipts.
     // v179 records turns at a full disk's readers.
     // v180 tells the queue maintenance write which rows are due.
-    // v181 links a Plex account per user (Plex source connector); v182 and
-    // v183 record Plex imports and Plex playback sessions; v184 keeps each
-    // Plex server's catalogue epoch; v185-v187 add the Plex session's player
+    // v181 settles a queued build's waiter with its answered request.
+    // v182 links a Plex account per user (Plex source connector); v183 and
+    // v184 record Plex imports and Plex playback sessions; v185 keeps each
+    // Plex server's catalogue epoch; v186-v188 add the Plex session's player
     // key, predecessor and playing account.
     assert_eq!(
-        version, 187,
+        version, 188,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

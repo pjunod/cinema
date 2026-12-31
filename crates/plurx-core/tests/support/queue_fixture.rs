@@ -1393,8 +1393,8 @@ pub(crate) fn remove_empty_post_migration_extensions(connection: &rusqlite::Conn
         }
     }
     // The family handlers depend on the encoded-output ledger that is
-    // removed below. Rewind the empty Plex tables (v187–v181),
-    // queue upkeep (v180), the reader turns (v179), the speech engine
+    // removed below. Rewind the empty Plex tables (v188–v182),
+    // the analysis trigger (v181), queue upkeep (v180), the reader turns (v179), the speech engine
     // receipts (v178), the device sign-ins and
     // their nearby opt-ins (v177, v176), the history sweep's version 3 (v175),
     // binge and watch signals (v174 through v169), the maintenance indexes

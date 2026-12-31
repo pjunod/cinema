@@ -101,7 +101,7 @@ struct SharedSharingImport: Decodable, Identifiable {
               row.remoteGrantId.map(PlaybackFileContext.canonicalUUID) ?? true,
               (row.state != "active" || row.remoteGrantId != nil),
               [row.assignmentGeneration, row.lifecycleGeneration, row.endpointGeneration].allSatisfy({ $0 >= 1 }),
-              (1...4).contains(row.endpoints.count), SharedSharingValidation.code(pairingCode) else { throw APIError.badURL }
+              !row.endpoints.isEmpty, SharedSharingValidation.code(pairingCode) else { throw APIError.badURL }
     }
 }
 /// One row of the import list. A row whose `pairing_code` is null belongs to

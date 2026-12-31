@@ -257,6 +257,21 @@ pub fn valid_poster_revision(value: &str) -> bool {
 /// optional `sort`) with a `total` and per-item `resolution`. A receiver
 /// sends that form only to a Source that advertises it.
 pub const CATALOGUE_BROWSE_FEATURE: &str = "catalogue_browse_v2";
+/// A receiver sends this when it accepts an address list of any length. Without
+/// it a Source answers with the first `OLDER_CINEMA_ENDPOINTS`.
+pub const ENDPOINTS_HEADER: &str = "cinemashare-endpoints";
+pub const ENDPOINTS_HEADER_VALUE: &str = "all";
+/// When the dials to one group of addresses begin: a long list must not open
+/// every connection at once for each request, yet its last addresses must
+/// still get a chance in the shortest budget a caller gives, one second.
+fn dial_delay(index: usize, count: usize) -> Duration {
+    const GROUP: usize = 4;
+    let groups = u32::try_from(count.div_ceil(GROUP)).unwrap_or(u32::MAX);
+    let group = u32::try_from(index / GROUP).unwrap_or(u32::MAX);
+    (Duration::from_millis(600) / groups.max(1))
+        .min(Duration::from_millis(250))
+        .saturating_mul(group)
+}
 pub const SOURCE_FEATURES: &[&str] = &[
     START_BUDGET_FEATURE,
     GRANT_END_FEATURE,
@@ -451,15 +466,16 @@ impl PeerConnection {
         use futures_util::{stream::FuturesUnordered, StreamExt};
         plurx_core::sharing::validate_endpoints(endpoints)
             .map_err(|_| PeerError::InvalidResponse)?;
-        // Four approved endpoints and at most four numeric targets each. Racing this
-        // fixed set lets one offline hint coexist with a reachable replica.
+        // At most four numeric targets for each approved endpoint. Racing them
+        // lets one offline hint coexist with a reachable replica.
         // Losing dials are dropped as soon as a pinned stream wins.
         tokio::time::timeout(Duration::from_secs(5), async {
             let egress = egress.peer_egress();
             use futures_util::FutureExt;
             let mut attempts = FuturesUnordered::new();
-            for endpoint in endpoints {
+            for (index, endpoint) in endpoints.iter().enumerate() {
                 let egress = &egress;
+                let delay = dial_delay(index, endpoints.len());
                 // Validated numeric hints are immediately useful. A stalled
                 // Quad100 lookup must not consume a control RPC's full budget
                 // before the first already-approved pinned dial begins.
@@ -470,6 +486,9 @@ impl PeerConnection {
                 for address in hints.clone() {
                     attempts.push(
                         async move {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
                             dial_numeric_peer(
                                 address,
                                 &endpoint.ts_fqdn,
@@ -490,6 +509,9 @@ impl PeerConnection {
                 }
                 attempts.push(
                     async move {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
                         let addresses =
                             plurx_core::sharing_dns::resolve_tailnet(&endpoint.ts_fqdn, egress)
                                 .await
@@ -652,6 +674,7 @@ impl PeerConnection {
                 .uri(path)
                 .header(header::HOST, &self.host)
                 .header(header::ACCEPT, "application/json")
+                .header(ENDPOINTS_HEADER, ENDPOINTS_HEADER_VALUE)
                 // This receiver relays a Dolby Vision Start; the Source's
                 // shared decision plans Dolby Vision only when it is told so.
                 .header(
@@ -1228,6 +1251,16 @@ mod tests {
     use bytes::Bytes;
     use http_body_util::Full;
     use std::sync::{Arc, Mutex};
+    #[test]
+    fn a_long_address_list_is_dialled_in_groups_and_its_last_still_gets_time() {
+        assert!((0..4).all(|index| dial_delay(index, 4).is_zero()));
+        assert!((0..4).all(|index| dial_delay(index, 100).is_zero()));
+        assert_eq!(dial_delay(4, 6), Duration::from_millis(250));
+        for count in [5, 30, 100, 1000] {
+            assert!(dial_delay(4, count) > Duration::ZERO);
+            assert!(dial_delay(count - 1, count) < Duration::from_millis(600));
+        }
+    }
     type Requests = Arc<Mutex<Vec<(String, bool, usize)>>>;
     async fn fixture(
         status: StatusCode,

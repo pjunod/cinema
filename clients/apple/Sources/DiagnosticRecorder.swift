@@ -31,6 +31,7 @@ enum DiagnosticFact: Codable, Equatable {
         }
     }
     private static let enums: [String: [String]] = [
+                "terminal_cause": ["client_release","superseded","admin_stop","revoked","replaced","authority_fenced","control_expired","startup_expired","pause_expired","unknown"],
                 "source_codec": ["unknown","h264","hevc","av1","vp9","aac","ac3","eac3","dts","truehd","opus","flac","pcm","other"],
                 "delivered_codec": ["unknown","h264","hevc","av1","vp9","aac","ac3","eac3","dts","truehd","opus","flac","pcm","other"],
                 "render_codec": ["unknown","h264","hevc","av1","vp9","aac","ac3","eac3","dts","truehd","opus","flac","pcm","other"],
@@ -60,6 +61,7 @@ struct DiagnosticEvent: Codable, Equatable {
             && ["ui","network","playback","producer","lifecycle","coverage"].contains(domain)
             && ["action","state","sample","error","terminal","request","availability"].contains(kind)
             && facts.count <= 16 && facts.allSatisfy { $0.value.allowed($0.key) }
+            && (facts["terminal_cause"] == nil || (domain == "producer" && kind == "terminal"))
             && (facts["code"] == nil || Self.mayCarryCode(domain, kind, facts))
     }
     /// A code is what a server answered a refused request with; on any other
@@ -186,6 +188,7 @@ final class DiagnosticRecorder: @unchecked Sendable {
         guard (historyEnabled || reproduction != nil), expected == nil || expected == generation else { return }
         sequence = sequence.addingSaturated(1)
         var kept = facts.filter { $0.value.allowed($0.key) }
+        if domain != "producer" || kind != "terminal" { kept.removeValue(forKey: "terminal_cause") }
         if !DiagnosticEvent.mayCarryCode(domain, kind, kept) { kept["code"] = nil }
         let event = DiagnosticEvent(run_id: run, sequence: String(sequence), utc: timestampFormat.string(from: Date()),
                                     elapsed_ms: min(604_800_000, UInt64(max(0, (ProcessInfo.processInfo.systemUptime - started) * 1_000))),

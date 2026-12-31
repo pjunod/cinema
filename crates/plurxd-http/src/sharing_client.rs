@@ -4,8 +4,9 @@ pub(crate) use plurxd_app::sharing_client::{
     valid_poster_revision, CleanupPeerConnection, PageQuery, PeerArtwork, PeerConnection,
     PeerError, PeerFileAsset, SharedVodStatus, SourceEndReceipt, SourcePeerDirect,
     SourcePeerLineage, SourcePeerResource, SourcePeerSession, SourceStatusReceipt, StartRetry,
-    StartRetryCode, ARTWORK_REVISION_HEADER, CATALOGUE_BROWSE_FEATURE, GRANT_END_FEATURE,
-    POSTER_REVISION_HEADER, SOURCE_FEATURES, SOURCE_LIVE_RETRY_CODE, START_BUDGET_FEATURE,
+    StartRetryCode, ARTWORK_REVISION_HEADER, CATALOGUE_BROWSE_FEATURE, ENDPOINTS_HEADER,
+    ENDPOINTS_HEADER_VALUE, GRANT_END_FEATURE, POSTER_REVISION_HEADER, SOURCE_FEATURES,
+    SOURCE_LIVE_RETRY_CODE, START_BUDGET_FEATURE,
 };
 pub(crate) use plurxd_app::sharing_client::{SourceCredential, SourceFailure};
 

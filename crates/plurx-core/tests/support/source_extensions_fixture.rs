@@ -1297,23 +1297,23 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
-/// Rewind the Plex source connector tables (v181 accounts, v182 imports, v183
-/// sessions, v184 server epochs, v185 the session player key, v186 the
-/// session predecessor and v187 its playing account, which go with their
+/// Rewind the Plex source connector tables (v182 accounts, v183 imports, v184
+/// sessions, v185 server epochs, v186 the session player key, v187 the
+/// session predecessor and v188 its playing account, which go with their
 /// table). The fixture drops them only while empty, before rewinding the
-/// queue upkeep (v180) and earlier migrations.
-fn rewind_empty_plex_to_v180(conn: &rusqlite::Connection) {
+/// analysis trigger (v181), queue upkeep (v180) and earlier migrations.
+pub(crate) fn rewind_empty_plex_to_v181(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("Plex ordinal");
-    if !(181..=187).contains(&version) {
+    if !(182..=188).contains(&version) {
         return;
     }
     let tables = [
-        (184, "plex_server_epochs"),
-        (183, "sharing_plex_sessions"),
-        (182, "sharing_plex_imports"),
-        (181, "plex_accounts"),
+        (185, "plex_server_epochs"),
+        (184, "sharing_plex_sessions"),
+        (183, "sharing_plex_imports"),
+        (182, "plex_accounts"),
     ];
     within_fixture_savepoint(conn, || {
         for (introduced, table) in tables {
@@ -1327,7 +1327,7 @@ fn rewind_empty_plex_to_v180(conn: &rusqlite::Connection) {
             conn.execute_batch(&format!("DROP TABLE {table};"))
                 .expect("drop Plex table");
         }
-        conn.pragma_update(None, "user_version", 180)
+        conn.pragma_update(None, "user_version", 181)
             .expect("Plex rewind ordinal");
     });
 }
@@ -2176,10 +2176,25 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the v181 trigger. It holds no rows, and settled waiters stay settled.
+fn rewind_analysis_ready_interest_to_v180(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("analysis ready interest ordinal");
+    if version != 181 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP TRIGGER analysis_ready_settles_build_interest; PRAGMA user_version=180;",
+    )
+    .expect("remove the analysis ready trigger");
+}
+
 /// Remove the v180 queue upkeep command. Its table keeps no rows, and dropping
 /// it drops its triggers.
 fn rewind_queue_upkeep_to_v179(conn: &rusqlite::Connection) {
-    rewind_empty_plex_to_v180(conn);
+    rewind_empty_plex_to_v181(conn);
+    rewind_analysis_ready_interest_to_v180(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("queue upkeep ordinal");
@@ -2418,7 +2433,8 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
     // Rewind appended extensions in reverse order: the Plex tables
-    // (v187–v181), queue upkeep (v180), the reader turns (v179),
+    // (v188–v182), the analysis trigger (v181), queue upkeep (v180), the reader
+    // turns (v179),
     // speech engine receipts (v178), device sign-ins and their nearby opt-ins
     // (v177, v176), terminal history sweep version 3 (v175), binge and watch
     // signals (v174 through v169), the queue maintenance indexes (v168),

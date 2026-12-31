@@ -121,6 +121,7 @@ pub use access_tokens::AccessTokenStore;
 pub mod binge;
 pub use binge::BingeStore;
 pub(crate) mod analysis_history_sweep;
+mod analysis_ready_interest;
 pub(crate) mod apply_indexes;
 mod background_job_dispatch;
 mod background_job_maintenance_indexes;
@@ -207,7 +208,9 @@ mod sqlite;
 mod telemetry;
 mod timeline_annotations;
 
+pub(crate) mod catalog_guard;
 // Only the replicated (hiqlite-store) install plans an object set.
+mod duplicate_shows;
 #[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) mod object_set;
 pub(crate) mod offload;
@@ -218,6 +221,10 @@ mod schema_lineage;
 #[doc(hidden)]
 pub use schema_lineage::{validation_sqlite_bridge_rollback, validation_sqlite_union_fingerprint};
 mod sql_source;
+pub use duplicate_shows::{
+    find_duplicate_shows, DuplicateShow, DuplicateShowGroup, DuplicateShowReason, ShowFile,
+    ShowIdentity, ShowIdentityEvidence,
+};
 pub use scan_identity_repair::{
     plan_identity_repair, IdentityRepairBlocker, IdentityRepairCounts, IdentityRepairFile,
     IdentityRepairFileMove, IdentityRepairItem, IdentityRepairItemMove, IdentityRepairOutcome,
@@ -1752,13 +1759,23 @@ pub(crate) fn directory_matches_show_path(path: &str, directory: &str) -> bool {
 /// proof of a merge. Include unanchored flat files in the completeness guard
 /// so an omitted third owner cannot be smuggled into a binding.
 fn repair_show_directory(path: &str) -> Option<String> {
+    show_directory_evidence(path).map(|(directory, _)| directory)
+}
+
+/// The folder a file's show would own, and whether the file itself names it.
+/// `false` means the file is merely loose in that folder.
+fn show_directory_evidence(path: &str) -> Option<(String, bool)> {
     let path = std::path::Path::new(path);
     let parsed = crate::scan::parse::stored_episode(path)?;
+    let named = parsed.source_directory.is_some();
     let directory = parsed
         .source_directory
         .as_deref()
         .or_else(|| crate::scan::parse::flat_series_parent(path))?;
-    Some(directory_family_identity(&directory.to_string_lossy()))
+    Some((
+        directory_family_identity(&directory.to_string_lossy()),
+        named,
+    ))
 }
 
 fn repair_directory_owner(path: &str, directory: &str) -> bool {
@@ -1844,7 +1861,7 @@ pub const ANALYSIS_LIFECYCLE_METRICS: [(&str, &str); 27] = [
 /// the failure codes Activity → Analysis explains
 /// (`crates/plurxd/src/web/pages/analysis.js`, `analysisErrorInfo`), with
 /// every other code — including none — counted as the final `other`.
-pub const ANALYSIS_FAILURE_CODES: [&str; 47] = [
+pub const ANALYSIS_FAILURE_CODES: [&str; 48] = [
     "foreground_preempted",
     "request_reconciled",
     "source_unavailable",
@@ -1891,6 +1908,7 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 47] = [
     "copy_publication_retry",
     "copy_observation_refused",
     "copy_target_exceeded",
+    "copy_keyframes_too_far",
     "other",
 ];
 pub const ANALYSIS_FAILURE_CODE_SLOTS: usize = ANALYSIS_FAILURE_CODES.len();
@@ -3806,6 +3824,12 @@ pub trait MediaStore: Send + Sync + 'static {
         library_id: i64,
         show_ids: &[i64],
     ) -> Result<IdentityRepairSnapshot, StoreError>;
+    /// Every show in a library with its episode files, for
+    /// [`find_duplicate_shows`]. Advisory: a repair preview re-reads the rows.
+    async fn show_identity_evidence(
+        &self,
+        library_id: i64,
+    ) -> Result<ShowIdentityEvidence, StoreError>;
     /// The item carrying these external ids, across every library.
     ///
     /// For resolving something another application named. Matching on ids and

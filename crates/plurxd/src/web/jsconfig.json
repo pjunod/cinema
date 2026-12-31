@@ -123,6 +123,7 @@
     "curator-login.js",
     "pages/curation.js",
     "pages/plex-settings.js",
+    "pages/duplicate-shows.js",
     "pages/binge-model.js",
     "pages/binge.js",
     "player/up-next.js",

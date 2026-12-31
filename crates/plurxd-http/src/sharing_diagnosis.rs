@@ -262,7 +262,7 @@ pub(crate) async fn diagnose_failure(
     diagnose_with(state, endpoints, expected, Some(clone_error(error))).await
 }
 
-/// Each diagnosis spawns a host CLI call and up to eight pinned dials; the
+/// Each diagnosis spawns a host CLI call and two pinned dials for each address; the
 /// admin surfaces that run them are few, so a small bound queues the rest.
 static DIAGNOSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -286,7 +286,6 @@ async fn diagnose_with(
     };
     let targets: Vec<(String, SocketAddr, String)> = endpoints
         .iter()
-        .take(4)
         .flat_map(|endpoint| {
             std::iter::once(IpAddr::V4(endpoint.ipv4))
                 .chain(endpoint.ipv6.map(IpAddr::V6))

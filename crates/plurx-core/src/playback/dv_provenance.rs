@@ -685,7 +685,7 @@ mod tests {
         assert_eq!(rows.applied.text, "None");
         let target = display_target_rows(&DisplayTargetFacts {
             decline_note: Some(
-                "your display did not report a supported HDR peak (400–4999 nits), so the master grade is sent",
+                "your display did not report a supported HDR peak (400–5000 nits), so the master grade is sent",
             ),
             title_peak_nits: Some(1412),
             ..Default::default()
@@ -698,7 +698,7 @@ mod tests {
         ));
         assert_eq!(
             target.mapped_for_text,
-            "Not targeted — your display did not report a supported HDR peak (400–4999 nits), so the master grade is sent"
+            "Not targeted — your display did not report a supported HDR peak (400–5000 nits), so the master grade is sent"
         );
         assert_eq!(target.title_peak_text, "1412 nits");
         let off = display_target_rows(&DisplayTargetFacts::default());

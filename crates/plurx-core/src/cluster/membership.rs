@@ -1212,7 +1212,7 @@ pub(crate) fn adaptive_outage_schema_guard() -> String {
         "cluster_operation_lease_delete_intent_guard",
         "cluster_operation_lease_heartbeat_expiry",
     ];
-    let guards = MEMBERSHIP_SCHEMA
+    let objects = MEMBERSHIP_SCHEMA
         .iter()
         .chain(
             [
@@ -1228,17 +1228,18 @@ pub(crate) fn adaptive_outage_schema_guard() -> String {
             let kind = *words.get(1)?;
             let name = words.get(2)?.split('(').next()?;
             NAMES.contains(&name).then(|| {
-                format!(
-            "EXISTS(SELECT 1 FROM sqlite_master WHERE type='{}' AND name='{}' AND sql='{}')",
-            kind.to_ascii_lowercase(), name, canonical.replace('\'', "''")
-        )
+                (
+                    kind.to_ascii_lowercase(),
+                    name.to_owned(),
+                    canonical.clone(),
+                )
             })
         })
         .collect::<Vec<_>>();
-    if guards.len() != NAMES.len() {
+    if objects.len() != NAMES.len() {
         return "0".into();
     }
-    guards.join(" AND ")
+    crate::store::catalog_guard::typed_objects(&objects)
 }
 
 const ACTIVITY_AUTH_CONTEXT: &[u8] = b"plurx-internal-activity-v1";

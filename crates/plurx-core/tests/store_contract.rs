@@ -581,6 +581,7 @@ const MEDIA_METHODS: &[&str] = &[
     "find_book",
     "find_show",
     "scan_show_candidates",
+    "show_identity_evidence",
     "find_shows_by_directory",
     "find_season",
     "find_episode",
@@ -24655,7 +24656,11 @@ fn contract_inventory_matches_every_store_method() {
     // counted above. No new trait or supertrait of `Store`.
     // 735 -> 736: scan_show_candidates resolves library-scoped provider matches and
     // ambiguous titles in scan_identity_directory_contract on both backends.
-    assert_eq!(declared.len(), 736, "review the Store method count");
+    // 736 -> 737: `show_identity_evidence` reads one library's shows, their provider
+    // IDs and file paths for the duplicate-show finder. Named in MEDIA_METHODS,
+    // covered on both backends by scan_identity_repair_contract. No new trait or
+    // supertrait of `Store`.
+    assert_eq!(declared.len(), 737, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -28944,8 +28949,7 @@ async fn fragment_prune_worst_case_keeps_three_voter_proofs_and_playback_mutatio
         }
     };
     tokio::join!(prune, foreground);
-    // With nothing to delete, only the bounded location sweep replicates. The
-    // terminal delete reads the whole retained history on every node.
+    // With nothing to delete, only the bounded location sweep replicates.
     let before_idle_prune = contract_applied_index(&client).await;
     assert!(store
         .prune_cluster_fragment_indexes(100, 128)
@@ -37884,6 +37888,36 @@ async fn scan_identity_repair_contract() {
             ".1080p",
         )
         .await;
+        let evidence = store
+            .show_identity_evidence(library.id)
+            .await
+            .expect("duplicate-show evidence");
+        assert_eq!(
+            evidence
+                .files
+                .iter()
+                .filter(|file| file.show_id == fourth.0)
+                .map(|file| (file.episode_id, file.path.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                fourth.2,
+                "/contract/repair/Other Synthetic/Season 1/Other Synthetic.S01E01.1080p.mkv"
+            )],
+            "{backend}: each file names its owning show and episode"
+        );
+        let groups = plurx_core::store::find_duplicate_shows(evidence, &library.paths);
+        assert!(
+            groups
+                .iter()
+                .any(|group| group.show_ids() == [third.0, fourth.0]),
+            "{backend}: the split pair is found: {groups:?}"
+        );
+        assert!(
+            groups
+                .iter()
+                .all(|group| !group.show_ids().contains(&first.0)),
+            "{backend}: a repaired show is no longer a duplicate"
+        );
         let stale_snapshot = store
             .identity_repair_snapshot(library.id, &[third.0, fourth.0])
             .await

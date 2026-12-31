@@ -1449,6 +1449,19 @@ class CompileWorkflowContractTests(unittest.TestCase):
     def test_the_job_runs_its_steps_in_bash(self):
         self.assertIn("    defaults:\n      run:\n        shell: bash\n", self.compile)
 
+    def test_the_memory_input_reaches_the_container_only_as_a_known_size(self):
+        # ci-fleet boots the guest from the same memory input,
+        # so the container size and the guest size cannot disagree, and no input
+        # value can add a Docker flag to the options.
+        size = ("${{ inputs.memory == '8' && '8g' || inputs.memory == '12' && '12g' "
+                "|| inputs.memory == '16' && '16g' || '20g' }}")
+        options, = re.findall(r"(?m)^      options: (.*)$", self.compile)
+        self.assertEqual(options, f"--memory {size} --memory-swap {size} --cpus 4 --cpuset-cpus 0-3 "
+                                  "--pids-limit 4096")
+        self.assertIn('case "$MEMORY" in ""|8|12|16|20) ;;', self.compile)
+        self.assertIn("      memory:\n", self.compile)
+        self.assertIn("Report the build's memory use", self.compile)
+
     def test_a_check_reads_crate_sources_from_a_fresh_cargo_home(self):
         step = self.compile.split("      - name: Use a fresh Cargo home for crate sources\n", 1)[1]
         step = step.split("      - ", 1)[0]
@@ -1625,7 +1638,7 @@ class CompileWorkflowContractTests(unittest.TestCase):
         check = textwrap.dedent(check.split("\n      - ", 1)[0])
         request = {"ID": "20261226T000000Z-0123abc-0123ab", "SOURCE": "refs/compile/20261226T000000Z-0123abc-0123ab",
                    "COMMIT": "a" * 40, "UNITS_SCOPE": "workspace", "UNITS_FILTER": "", "COMMAND": "", "ARTIFACTS": "",
-                   "UNITS": ""}
+                   "UNITS": "", "MEMORY": ""}
         for allowed, asked in ((True, {"UNITS": "plurx-plex"}), (True, {"COMMAND": "true", "ARTIFACTS": "Cargo.toml"}),
                                (False, {"UNITS": "plurx-plex", "COMMAND": "true"}),
                                (False, {"UNITS": "plurx-plex", "ARTIFACTS": "Cargo.toml"}),

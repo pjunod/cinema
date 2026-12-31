@@ -139,7 +139,7 @@ function effectiveHdrProcessing(report,generation,delivered){
     ||!report.applied_operations.every(op=>typeof op==='string'?op.length>0&&op.length<=64
       :op&&typeof op==='object'&&Object.keys(op).length===1
         &&op.DisplayTargetMapping&&Object.keys(op.DisplayTargetMapping).length===1
-        &&(sdr?[100]:[400,600,1000,1600,2000,4000]).includes(op.DisplayTargetMapping.nits))
+        &&(sdr?[100]:[400,500,600,800,1000,1400,1600,2000,2500,3000,4000,5000]).includes(op.DisplayTargetMapping.nits))
     ||sdr&&(!report.applied_operations.includes('Bt709Gamma24Conversion')||!report.applied_operations.some(op=>op?.DisplayTargetMapping?.nits===100))
     ||p81&&(!report.applied_operations.includes('LinearNlqResidual')||report.applied_operations.some(op=>op?.DisplayTargetMapping))) return null;
   return report;

@@ -213,6 +213,7 @@ fn upgrade_label(destination: DvDestination, display_target_nits: Option<u32>) -
 fn refusal_label(refusal: FelRefusal) -> &'static str {
     match refusal {
         FelRefusal::AddsLessThanItLoses => "the enhancement layer adds less than re-encoding loses",
+        FelRefusal::LayersDoNotMatch => "the enhancement layer does not match the picture",
         FelRefusal::TooLittlePicture => {
             "too little of the title is lit to measure its enhancement layer"
         }
@@ -521,6 +522,10 @@ mod tests {
             (
                 FelRefusal::AddsLessThanItLoses,
                 "the enhancement layer adds less than re-encoding loses",
+            ),
+            (
+                FelRefusal::LayersDoNotMatch,
+                "the enhancement layer does not match the picture",
             ),
             (
                 FelRefusal::TooLittlePicture,

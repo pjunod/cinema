@@ -575,7 +575,7 @@ function hdrDisplayPeakCaps(){
   try{
     const value=localStorage.getItem("plurx.hdrDisplayPeak");
     const peak=Number(value);
-    return [400,600,1000,1600,2000,4000].includes(peak)
+    return [400,500,600,800,1000,1400,1600,2000,2500,3000,4000,5000].includes(peak)
       ?{max_nits:peak,peak_source:"viewer"}:{};
   }catch(e){return {};}
 }
@@ -1374,6 +1374,7 @@ function buildPlayer(attempt,decided,prepared){
       catalogSelectionKey:JSON.stringify([(decision.audio||[]).find(a=>a.default)?.index??0,
         preBurn??-1,preBurn,sessionAudioOffset]),
       catalogAudioClaimKey:PlaybackPolicy.audioSinkClaimKey(decision._capsSnapshot?.audio_sinks),
+      catalogAacClaimKey:PlaybackPolicy.aacClaimKey(decision._capsSnapshot?.audio_sinks),
       lastSwitchAtMs:clickedAt,lastStallAtMs:null,mildSamples:0,
       upgradeSinceMs:null,previousRunway:null,stallEvents:{supply:[],decode:[]},
       recentEstimateKbps:null,recentEstimateAtMs:null,
@@ -1830,6 +1831,8 @@ async function executePlaybackMediaChange(p,change){
     copyHls:!!change.copyHls}):null;
   const opts=stallOpts&&routeOpts?Object.assign(stallOpts,routeOpts):stallOpts;
   if(opts&&change.candidateId) Object.assign(opts,{candidate_id:change.candidateId});
+  // A retained quality change names its own picture; otherwise only the audio moved.
+  if(opts&&routeOpts&&!change.candidateId&&!(change.height>0)) opts.playing=playingEncodePicture(p);
   if(opts&&change.splitAudio===false) opts.split_audio=false;
   newAttempt(change.reason||"stream-change");
   p.stallFrom=pos;

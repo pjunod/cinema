@@ -214,7 +214,7 @@ skew, renewal failure and recovery. Route new crypto dependencies through the
 ring-only dependency checks. Keys stay node-local, owner-readable, outside
 Raft and normal database snapshots.
 
-Up to four source endpoints may be trusted. `GET /sharing/v1/endpoints` over
+Any number of source endpoints may be trusted, bounded by message size. `GET /sharing/v1/endpoints` over
 an already-pinned, active-credential connection returns server/catalogue IDs,
 a monotonic endpoint revision and the administrator-approved endpoint set.
 B accepts additional pins only through that channel; validates all hints;
@@ -650,7 +650,7 @@ All paths below are under `/api/v1/sharing` and require `AdminUser`:
 |---|---|
 | GET/PUT `/settings` | Read/save `enabled`; readiness returned separately and never vetoes Save |
 | GET `/status` | Listener/Serve/pin/expiry status, per-node import availability, bounded diagnostics; no secrets |
-| POST `/invitations` | `{library_ids:[decimal strings], ttl_seconds?}`; return invitation once |
+| POST `/invitations` | `{library_ids:[decimal strings], ttl_seconds?, older_recipient?}`; return invitation once |
 | DELETE `/invitations/{id}` | Cancel open invitation; idempotent |
 | GET `/exports` | Pending/active/revoked grants and selected local libraries |
 | POST `/exports/{id}/approve` | `{expected_mutation_generation, pairing_code}` |
@@ -1238,7 +1238,7 @@ Tailscale reachability, credential unwrap key and protocol implementation
 required for that operation. Readiness reports absence without altering the
 operator's saved feature setting.
 
-Use up to four approved source endpoints; refresh pins only under §2.2.
+Use every approved source endpoint; refresh pins only under §2.2.
 B retries transport failures with the same request identity and reconciles
 unknown starts. Each A serving node needs its own Serve path and network
 share. A's non-owner peer ingress authorizes the sharing principal before
@@ -1882,16 +1882,19 @@ awaited within its existing deadline, and rotation diagnostics expose only
 fixed phases and typed errors. No Tailscale or topology receipt is implied by
 this forwarding fixture.
 
-```sh
-PLURX_SHARING_FIXTURE_IP=100.127.88.2 cargo test --locked -p plurxd --test sharing_daemon_restart sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart -- --ignored --exact --nocapture
-```
+Since 2026-12-30 the recipient dials through Cinema's own Tailscale node, the
+route every container and new install uses, with stand-ins for `tailscaled` and
+`tailscale`. The restart therefore also proves that a daemon starts its node
+again over the files a killed one left. The test needs no fixture address,
+namespace or machine of its own: it runs with the other `plurxd` tests, in a
+container or not. It does need port 32444 free, which a Cinema that shares on the
+same machine holds.
+Dialling from a configured local address, the host route, stays covered by
+`sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart`.
 
-Sharing sends a container's egress through its own node, so this test cannot
-pass inside one. On Linux, `scripts/sharing-restart-native` runs the test
-binary unprivileged on the host, mapped to root in a private user and network
-namespace that holds the fixture address. The `sharing-restart-native.yml` VM
-workflow runs it that way: dispatch it on `main` when sharing changes. Coverage
-does not wait for it.
+```sh
+cargo test --locked -p plurxd --features cluster --test sharing_daemon_restart
+```
 
 ### 16.4 Implementation progress — S3, 2026-10-02
 
@@ -2856,7 +2859,8 @@ verifies TLS SPKI and Source identity before sending credentials, and checks
 current Source scope. Its whole operation has a one-second deadline and a
 separate 32-permit nonqueued admission pool. Approved numeric hints now race
 bounded Quad100 resolution rather than waiting behind its one-second lookup.
-Each endpoint permits at most four distinct numeric targets, sixteen overall;
+Each endpoint permits at most four distinct numeric targets, and a long list is dialled in
+groups of four endpoints;
 DNS cannot duplicate an in-flight hint or add a generic fallback. Losing dials
 and connection drivers remain owned and are cancelled.
 

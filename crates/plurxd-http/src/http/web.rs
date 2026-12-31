@@ -166,6 +166,7 @@ pub const WEB_ASSETS: &[(&str, WebAsset, &str)] = &[
     ("curator-login.js", WebAsset::BodyScript, include_str!("../../../plurxd/src/web/curator-login.js")),
     ("pages/curation.js",                      WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/curation.js")),
     ("pages/plex-settings.js",                 WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/plex-settings.js")),
+    ("pages/duplicate-shows.js",               WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/duplicate-shows.js")),
     ("pages/binge-model.js",                   WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/binge-model.js")),
     ("pages/binge.js",                         WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/binge.js")),
     ("player/up-next.js",                      WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/up-next.js")),
