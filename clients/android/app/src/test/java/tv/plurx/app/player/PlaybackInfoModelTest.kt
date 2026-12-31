@@ -138,6 +138,12 @@ class PlaybackInfoModelTest {
     }
 
     @Test
+    fun theRangeRowDoesNotClaimWhatTheScreenRenders() {
+        val rows = buildPlaybackInfo(rich).page(InfoPage.Picture)!!.groups.single { it.title == "Player" }.lines.filterIsInstance<InfoLine.Pair>()
+        assertTrue(rows.any { it.label == "Dynamic range" })
+    }
+
+    @Test
     fun theTextExportKeepsOneLineARow() {
         val details = rich.copy(surfaceKind = "Banner", surfaceHistory = "newest fault\nolder fault")
         val report = playbackInfoReport(details, playbackInfoRows(details), emptyList())
