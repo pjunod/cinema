@@ -7,6 +7,7 @@ use crate::subtitle_models::artifacts::{RecognizerDevice, RECOGNIZER_CAPTION_BYT
 use crate::subtitle_models::recognizer_child;
 #[cfg(all(test, unix))]
 use crate::subtitle_models::test_fixture::SubtitleWorkerFixture;
+use crate::subtitle_translation::runtime::read_between_playback;
 #[cfg(test)]
 use plurx_core::store::background_jobs::{CandidateQuery, EnqueueJob, JobRequest, JobSettlement};
 #[cfg(test)]
@@ -42,12 +43,19 @@ const MAX_DURATION_MS: i64 = 4 * 60 * 60 * 1000;
 const MAX_WAV_BYTES: u64 = 4 * 60 * 60 * 16_000 * 2 + 4096;
 #[cfg(test)]
 const MAX_MODEL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_DECODE: Duration = Duration::from_secs(30 * 60);
+/// How long the decode may be stopped for playback in all, on top of
+/// [`MAX_DECODE`], before the job gives its turn back and starts over.
+const MAX_DECODE_PAUSED: Duration = Duration::from_secs(30 * 60);
 const WALL: Duration = Duration::from_secs(4 * 60 * 60);
 // Keep the container-relative film clock. Hard compensation inserts silence
 // for leading samples/gaps and drops overlaps; it never closes a gap by
 // retiming speech. The WAV byte ceiling includes all inserted silence.
+// Some muxers write DTS frames up to 5 ms early in a millisecond clock, and
+// following that cut the sound a hundred times a second. Within 10 ms, less
+// than one lost DTS frame and the step a caption is timed in, samples run on.
 const PCM_CLOCK_FILTER: &str =
-    "aresample=16000:async=1:first_pts=0:min_comp=0:min_hard_comp=0:max_soft_comp=0";
+    "aresample=16000:async=1:first_pts=0:min_comp=0.01:min_hard_comp=0.01:max_soft_comp=0";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -881,62 +889,15 @@ fn directory_metadata(
         .map_err(|_| "engine_staging_failed")
 }
 
-async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
-    use plurx_core::store::background_jobs_transcription::SubtitlePhase;
+/// Decode the selected track of the held source to `wav`, on film time.
+async fn decode_source(
+    input: &Pipeline<'_>,
+    audio_map: &str,
+    wav: &Path,
+) -> Result<(), StoreError> {
     let Pipeline {
-        runtime_cache_dir,
-        node_cache_dir: _,
-        source,
-        source_path: _,
-        model,
-        model_path: _,
-        command,
-        audio_index,
-        language,
-        cancel,
-        decoder,
-        ..
-    } = &input;
-    input.observe(SubtitlePhase::Decoding).await?;
-    let source_identity = plurx_core::media_io::identity(source)
-        .await
-        .map_err(|_| input.source_failure())?;
-    let model_identity = plurx_core::fs_secure::local_file_identity(model).map_err(|_| {
-        input.failure(
-            "artifact_digest_mismatch",
-            "transcription model unavailable",
-        )
-    })?;
-    use std::io::{Seek, SeekFrom};
-    let mut source_reader = *source;
-    source_reader
-        .seek(SeekFrom::Start(0))
-        .map_err(|_| input.source_failure())?;
-    let audio_map = format!("0:a:{audio_index}");
-    let scratch_root = runtime_cache_dir.join("subtitle-transcription");
-    // Reserve the bounded WAV plus engine output before the private attempt
-    // can write. The reservation outlives TempDir cleanup on every exit.
-    let _scratch_reservation = crate::playback_cache::reserve(
-        &scratch_root,
-        MAX_WAV_BYTES.saturating_add(80 * 1024 * 1024),
-    )
-    .await
-    .map_err(|_| input.failure("output_invalid", "transcription disk budget exhausted"))?;
-    tokio::fs::create_dir_all(&scratch_root)
-        .await
-        .map_err(|_| {
-            input.failure(
-                "output_invalid",
-                "transcription filesystem operation failed",
-            )
-        })?;
-    let scratch = private_attempt(&scratch_root).map_err(|_| {
-        input.failure(
-            "output_invalid",
-            "transcription filesystem operation failed",
-        )
-    })?;
-    let wav = scratch.path().join("audio.wav");
+        source, decoder, ..
+    } = input;
     let decode_threads = if input.purpose == Purpose::SelfTest {
         "1".to_owned()
     } else {
@@ -1010,7 +971,7 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
     decode
         .args([
             "-map",
-            &audio_map,
+            audio_map,
             "-vn",
             "-sn",
             "-dn",
@@ -1027,26 +988,20 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
             "-fs",
             &(MAX_WAV_BYTES + 1).to_string(),
         ])
-        .arg(&wav);
-    let decoding = pipeline_output(
-        &input,
+        .arg(wav);
+    let output = pipeline_output(
+        input,
         &mut decode,
         if input.purpose == Purpose::SelfTest {
             Duration::from_secs(30)
         } else {
-            Duration::from_secs(30 * 60)
+            MAX_DECODE
         },
         256 * 1024,
         plurx_core::process::ChildWork::background("subtitle transcription audio"),
         None,
-    );
-    tokio::pin!(decoding);
-    let output = tokio::select! {
-        output=&mut decoding=>output,
-        ()=async {match source_budget.as_ref() {Some(budget)=>budget.wait_pressure().await,None=>std::future::pending().await}}=>{
-            cancel.cancel(); decoding.await
-        },
-    };
+    )
+    .await;
     if let Some(source_input) = source_input {
         source_input
             .close_and_wait()
@@ -1059,6 +1014,72 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
     // waveform become complete captions that suppress later discovery.
     if !output.status.success() || output.stderr.iter().any(|byte| !byte.is_ascii_whitespace()) {
         return Err(input.failure("decode_failed", "transcription audio decode failed"));
+    }
+    Ok(())
+}
+
+async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
+    use plurx_core::store::background_jobs_transcription::SubtitlePhase;
+    let Pipeline {
+        runtime_cache_dir,
+        node_cache_dir: _,
+        source,
+        source_path: _,
+        model,
+        model_path: _,
+        command,
+        audio_index,
+        language,
+        cancel,
+        ..
+    } = &input;
+    input.observe(SubtitlePhase::Decoding).await?;
+    let source_identity = plurx_core::media_io::identity(source)
+        .await
+        .map_err(|_| input.source_failure())?;
+    let model_identity = plurx_core::fs_secure::local_file_identity(model).map_err(|_| {
+        input.failure(
+            "artifact_digest_mismatch",
+            "transcription model unavailable",
+        )
+    })?;
+    use std::io::{Seek, SeekFrom};
+    let mut source_reader = *source;
+    source_reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| input.source_failure())?;
+    let audio_map = format!("0:a:{audio_index}");
+    let scratch_root = runtime_cache_dir.join("subtitle-transcription");
+    // Reserve the bounded WAV plus engine output before the private attempt
+    // can write. The reservation outlives TempDir cleanup on every exit.
+    let _scratch_reservation = crate::playback_cache::reserve(
+        &scratch_root,
+        MAX_WAV_BYTES.saturating_add(80 * 1024 * 1024),
+    )
+    .await
+    .map_err(|_| input.failure("output_invalid", "transcription disk budget exhausted"))?;
+    tokio::fs::create_dir_all(&scratch_root)
+        .await
+        .map_err(|_| {
+            input.failure(
+                "output_invalid",
+                "transcription filesystem operation failed",
+            )
+        })?;
+    let scratch = private_attempt(&scratch_root).map_err(|_| {
+        input.failure(
+            "output_invalid",
+            "transcription filesystem operation failed",
+        )
+    })?;
+    let wav = scratch.path().join("audio.wav");
+    let decode = decode_source(&input, &audio_map, &wav);
+    match input.purpose {
+        Purpose::Generation => {
+            read_between_playback(MAX_DECODE_PAUSED, cancel, decode).await?;
+        }
+        // It decodes a packaged sample, not a title on a shared disk.
+        Purpose::SelfTest => decode.await?,
     }
     let meta = tokio::fs::symlink_metadata(&wav).await.map_err(|_| {
         input.failure(
@@ -2161,7 +2182,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn transcription_pcm_preserves_nonzero_origin_delayed_audio_and_internal_gap() {
-        use std::os::unix::fs::PermissionsExt;
         let root = crate::test_tempdir().expect("canonical fixture");
         let (mut file, model, _, whisper) = process_fixture(root.path()).await;
         let decoder = crate::ffmpeg::ffmpeg_bin();
@@ -2320,12 +2340,7 @@ mod tests {
             .as_secs() as i64;
         file.duration_ms = Some(2000);
         let captured = root.path().join("consumed.wav");
-        std::fs::write(&whisper, format!(
-            "#!/bin/sh\nset -eu\nwhile [ \"$#\" -gt 0 ]; do\n case \"$1\" in\n --file) cp \"$2\" '{}'; shift;;\n --output-file) out=\"$2\"; shift;;\n esac\n shift\ndone\nprintf 'WEBVTT\\n\\n00:00:00.400 --> 00:00:01.400\\nSpeech on film time.\\n' > \"$out.vtt\"\n",
-            captured.display()
-        )).expect("adapter");
-        std::fs::set_permissions(&whisper, std::fs::Permissions::from_mode(0o700))
-            .expect("executable");
+        capturing_adapter(&whisper, &captured);
         let cancel = CancellationToken::new();
         let vtt = plurx_core::process::bounded::cancellable(
             cancel.clone(),
@@ -2342,22 +2357,7 @@ mod tests {
         .await
         .expect("transcription");
         assert!(vtt.contains("00:00:00.400 --> 00:00:01.400"));
-        let bytes = std::fs::read(captured).expect("PCM consumed by adapter");
-        assert_eq!(&bytes[..4], b"RIFF");
-        assert_eq!(&bytes[8..12], b"WAVE");
-        let mut cursor = 12;
-        let samples = loop {
-            let header = bytes.get(cursor..cursor + 8).expect("WAV chunk header");
-            let size = u32::from_le_bytes(header[4..8].try_into().expect("chunk size")) as usize;
-            let payload = bytes.get(cursor + 8..cursor + 8 + size).expect("WAV chunk");
-            if &header[..4] == b"data" {
-                break payload
-                    .chunks_exact(2)
-                    .map(|sample| i16::from_le_bytes(sample.try_into().expect("PCM sample")))
-                    .collect::<Vec<_>>();
-            }
-            cursor += 8 + size + (size & 1);
-        };
+        let samples = wav_samples(&captured);
         let peak = |start: usize, end: usize| {
             samples[start..end]
                 .iter()
@@ -2380,6 +2380,180 @@ mod tests {
             peak(17600, 20800) > 3000,
             "later speech remains at film 1.1-1.3s"
         );
+    }
+
+    /// A recognizer that keeps the sound it was given in `captured`.
+    #[cfg(unix)]
+    fn capturing_adapter(whisper: &Path, captured: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(whisper, format!(
+            "#!/bin/sh\nset -eu\nwhile [ \"$#\" -gt 0 ]; do\n case \"$1\" in\n --file) cp \"$2\" '{}'; shift;;\n --output-file) out=\"$2\"; shift;;\n esac\n shift\ndone\nprintf 'WEBVTT\\n\\n00:00:00.400 --> 00:00:01.400\\nSpeech on film time.\\n' > \"$out.vtt\"\n",
+            captured.display()
+        )).expect("adapter");
+        std::fs::set_permissions(whisper, std::fs::Permissions::from_mode(0o700))
+            .expect("executable");
+    }
+
+    #[cfg(unix)]
+    fn wav_samples(wav: &Path) -> Vec<i16> {
+        let bytes = std::fs::read(wav).expect("PCM consumed by adapter");
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        let mut cursor = 12;
+        loop {
+            let header = bytes.get(cursor..cursor + 8).expect("WAV chunk header");
+            let size = u32::from_le_bytes(header[4..8].try_into().expect("chunk size")) as usize;
+            let payload = bytes.get(cursor + 8..cursor + 8 + size).expect("WAV chunk");
+            if &header[..4] == b"data" {
+                return payload
+                    .chunks_exact(2)
+                    .map(|sample| i16::from_le_bytes(sample.try_into().expect("PCM sample")))
+                    .collect::<Vec<_>>();
+            }
+            cursor += 8 + size + (size & 1);
+        }
+    }
+
+    /// A tone in 512-sample frames whose timestamps step 10 ms and are corrected
+    /// every eighth frame, as some films carry DTS, with 250 ms of it missing
+    /// from 4.011 s on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transcription_hears_grouped_timestamps_without_cuts_and_keeps_a_gap() {
+        let root = crate::test_tempdir().expect("canonical fixture");
+        let (mut file, model, _, whisper) = process_fixture(root.path()).await;
+        let decoder = crate::ffmpeg::ffmpeg_bin();
+        let mut generate = tokio::process::Command::new(&decoder);
+        generate
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("aevalsrc=0.5*sin(880*PI*t):s=48000:d=6,asetnsamples=512")
+            .args(["-c:a", "pcm_s16le", "-bsf:a"])
+            .arg("setts=ts='round((floor(floor(N/8)*4096/48)+10*mod(N\\,8)+250*gte(N\\,376))/1000/TB)'")
+            .arg(&file.path);
+        let generated = plurx_core::process::bounded::output_command(
+            &mut generate,
+            Duration::from_secs(20),
+            256 * 1024,
+            plurx_core::process::ChildWork::background("grouped timestamp fixture"),
+        )
+        .await
+        .expect("the fixture is written");
+        assert!(
+            generated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let metadata = std::fs::metadata(&file.path).expect("generated source");
+        file.size = metadata.len() as i64;
+        file.mtime = metadata
+            .modified()
+            .expect("mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_secs() as i64;
+        file.duration_ms = Some(6_250);
+        let captured = root.path().join("consumed.wav");
+        capturing_adapter(&whisper, &captured);
+        let cancel = CancellationToken::new();
+        plurx_core::process::bounded::cancellable(
+            cancel.clone(),
+            transcribe(
+                root.path(),
+                &file,
+                &Settings::default(),
+                &whisper,
+                &model,
+                &cancel,
+                &decoder,
+            ),
+        )
+        .await
+        .expect("transcription");
+        let sound = wav_samples(&captured);
+        assert!(sound.len().abs_diff(100_000) <= 160, "{}", sound.len());
+        let gap = 64_171..68_171;
+        assert!(
+            sound[gap.start + 400..gap.end - 400]
+                .iter()
+                .all(|sample| sample.abs() < 20),
+            "the missing sound stays missing"
+        );
+        // Each sample of a pure tone follows from the two before it, so any cut
+        // or inserted silence stands out.
+        let turn = 2.0 * (2.0 * std::f64::consts::PI * 440.0 / 16_000.0).cos();
+        for (at, three) in sound.windows(3).enumerate().skip(200) {
+            let [a, b, c] = [three[0], three[1], three[2]].map(f64::from);
+            assert!(
+                (a + c - turn * b).abs() <= 16.0
+                    || at.abs_diff(gap.start) < 400
+                    || at.abs_diff(gap.end) < 400
+                    || at + 200 > sound.len(),
+                "the tone is cut at {at}"
+            );
+        }
+    }
+
+    /// Playback that needs the disk used to end this decode of a whole film,
+    /// and the job began again from nothing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_whole_title_decode_stops_for_playback_and_goes_on_where_it_was() {
+        use crate::subtitle_translation::runtime::tests::{
+            slow_decoder, start_watching, until_reader_given_back, until_written,
+        };
+        let (store, job, active) = crate::background_jobs::tests::active().await;
+        let root = crate::test_tempdir().expect("canonical fixture");
+        let (file, model, _, whisper) = process_fixture(root.path()).await;
+        let (decoder, starts) = slow_decoder(root.path());
+        let cancel = CancellationToken::new();
+        let settings = Settings::default();
+        let transcribing = crate::background_jobs::budgeted(
+            active.fence().source_budget(),
+            transcribe(
+                root.path(),
+                &file,
+                &settings,
+                &whisper,
+                &model,
+                &cancel,
+                &decoder,
+            ),
+        );
+        let viewer = async {
+            until_written(&starts, "start").await;
+            let watching = start_watching(&store, &job).await;
+            until_reader_given_back(&store).await;
+            // Twice the decoder's own run time.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            assert_eq!(
+                std::fs::read_to_string(&starts).expect("starts"),
+                "start\n",
+                "the decoder is stopped while playback reads"
+            );
+            assert!(store
+                .release_foreground_source(watching, crate::clock::clock_ms())
+                .await
+                .expect("the viewer's read ends"));
+        };
+        let (transcribed, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(transcribing, viewer)
+        })
+        .await
+        .expect("the decode finishes");
+        // The one child ran to its own end, which is a failure here.
+        let error = transcribed.expect_err("the fixture decoder exits 3");
+        assert!(
+            error
+                .to_string()
+                .ends_with("transcription audio decode failed"),
+            "the decoder was ended instead of stopped: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&starts).expect("starts"),
+            "start\nend\n"
+        );
+        assert!(!cancel.is_cancelled());
+        active.finish().await;
     }
 
     #[cfg(unix)]

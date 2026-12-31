@@ -1154,7 +1154,7 @@ impl crate::source_budget::SourceBudget for TranslationBudget {
 /// turn back and starts over. The node's one viewer lane waits meanwhile, so
 /// this is short; but a film of a high bitrate, sharing its disk with playback,
 /// stops for its byte quota many times in a single window.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const MAX_READ_PAUSED: Duration = Duration::from_secs(2 * 60);
 
 /// Run one read of the title, stopping while playback reads the same disk.
@@ -1165,7 +1165,8 @@ const MAX_READ_PAUSED: Duration = Duration::from_secs(2 * 60);
 /// back, and it goes on from the same byte. Time proved stopped does not count
 /// against its time limit.
 #[cfg(target_os = "linux")]
-async fn read_between_playback<T>(
+pub(crate) async fn read_between_playback<T>(
+    max_paused: Duration,
     cancel: &CancellationToken,
     read: impl std::future::Future<Output = Result<T, StoreError>>,
 ) -> Result<T, StoreError> {
@@ -1180,7 +1181,7 @@ async fn read_between_playback<T>(
     let read = plurx_core::process::bounded::cancellable(cancel.clone(), read);
     let mut outcome = None;
     let paused = crate::decode_facts::pausing_for_playback(
-        plurx_core::process::bounded::SourcePauseController::new(MAX_READ_PAUSED),
+        plurx_core::process::bounded::SourcePauseController::new(max_paused),
         budget,
         cancel.clone(),
         // Boxed: the pause scopes would each keep a copy of the read.
@@ -1199,8 +1200,9 @@ async fn read_between_playback<T>(
 
 /// Only Linux can prove a whole process group stopped. Elsewhere the read ends
 /// and the job starts over.
-#[cfg(all(unix, not(target_os = "linux")))]
-async fn read_between_playback<T>(
+#[cfg(not(target_os = "linux"))]
+pub(crate) async fn read_between_playback<T>(
+    _max_paused: Duration,
     cancel: &CancellationToken,
     read: impl std::future::Future<Output = Result<T, StoreError>>,
 ) -> Result<T, StoreError> {
@@ -1224,7 +1226,7 @@ async fn selected_clock(
     cancel: &CancellationToken,
 ) -> Result<super::SourceClock, StoreError> {
     let read = probe_clock(source, ordinal, container_ms, cancel);
-    read_between_playback(cancel, read).await
+    read_between_playback(MAX_READ_PAUSED, cancel, read).await
 }
 
 #[cfg(unix)]
@@ -1419,7 +1421,7 @@ async fn decode_window(
 ) -> Result<DecodedPcm, StoreError> {
     let read = decode_window_once(source, window, scratch, decoder, cancel);
     match window.purpose {
-        Purpose::Range => read_between_playback(cancel, read).await,
+        Purpose::Range => read_between_playback(MAX_READ_PAUSED, cancel, read).await,
         // It decodes a packaged sample, not a title on a shared disk.
         Purpose::TranslationSelfTest => read.await,
     }
@@ -2705,7 +2707,7 @@ pub(crate) async fn self_test_translation(
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
@@ -3425,7 +3427,7 @@ mod tests {
     /// A decoder that says it started, works for two seconds and says so.
     /// Returns its path and the file it writes one line to per start.
     #[cfg(target_os = "linux")]
-    fn slow_decoder(root: &Path) -> (String, std::path::PathBuf) {
+    pub(crate) fn slow_decoder(root: &Path) -> (String, std::path::PathBuf) {
         let program = root.join("decoder");
         let starts = root.join("starts");
         crate::write_test_executable(
@@ -3441,7 +3443,7 @@ mod tests {
 
     /// Someone watching the job's own title, so both need one disk.
     #[cfg(target_os = "linux")]
-    async fn start_watching(
+    pub(crate) async fn start_watching(
         store: &Arc<dyn plurx_core::store::Store>,
         job: &str,
     ) -> plurx_core::store::background_jobs_resources::ForegroundSourceToken {
@@ -3500,7 +3502,7 @@ mod tests {
     };
 
     #[cfg(target_os = "linux")]
-    async fn until_written(path: &Path, text: &str) {
+    pub(crate) async fn until_written(path: &Path, text: &str) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !std::fs::read_to_string(path).is_ok_and(|have| have.contains(text)) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3513,7 +3515,7 @@ mod tests {
     /// The job gave its disk reader back, which it does only once its child is
     /// proved stopped.
     #[cfg(target_os = "linux")]
-    async fn until_reader_given_back(store: &Arc<dyn plurx_core::store::Store>) {
+    pub(crate) async fn until_reader_given_back(store: &Arc<dyn plurx_core::store::Store>) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let holders = store

@@ -660,3 +660,8 @@ file limit and the shader cache were checked on Iris Xe through a harness
   of 33. For such clocks the allowance is now half a frame, 10 ms at most, and
   the sound is placed by sample count. A refusal names its check in the node
   log. Not checked on the cluster.
+- **Whole-title transcription had both faults.** Its decode ended whenever
+  playback needed the disk, and it followed the rounded DTS timestamps, which
+  cut a test tone about 100 times a second. It now stops and goes on the same
+  way, for up to 30 minutes in all, and runs on through up to 10 ms of timestamp
+  error; longer gaps and overlaps are kept. Not checked on the cluster.
