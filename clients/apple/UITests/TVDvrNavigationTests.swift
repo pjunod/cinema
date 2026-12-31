@@ -71,8 +71,11 @@ final class TVDvrNavigationTests: TVNavigationTestCase {
         remote.press(.menu)
         let tab = app.viewerTab("Recordings")
         reachForSetup(tab, in: app, limit: 8)
-        remote.press(.down)
+        // The tab takes focus before its page replaces the last one. Down
+        // pressed in between moves into the page that is leaving.
         let rules = app.buttons["chip:rules"]
+        XCTAssertTrue(rules.waitForExistence(timeout: 8), app.debugDescription)
+        remote.press(.down)
         reachForSetup(rules, in: app, limit: 8)
         remote.press(.select)
         let rule = app.buttons["rule:rule-1"]
