@@ -5790,6 +5790,22 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             .validate_prepared_candidate_recipe(&legacy, Presentation::Vod, false, &context)
             .expect_err("old worker must reject before constructing producer");
         assert!(error.contains("candidate_recipe_changed"));
+        // The recipe is the job's own, so a queued preparation that meets this
+        // refusal stops at once; only another error is worth an attempt.
+        use crate::background_jobs::PreparationError;
+        assert_eq!(
+            TranscodeManager::unresolved_preparation(error),
+            PreparationError::Stop("candidate_recipe_changed")
+        );
+        for retried in [
+            "reading the source failed: candidate_recipe_changed".to_owned(),
+            vod_refusal_error("vod_source_rescan_required", "the source moved"),
+        ] {
+            assert_eq!(
+                TranscodeManager::unresolved_preparation(retried.clone()),
+                PreparationError::Retry(retried)
+            );
+        }
     }
 
     #[tokio::test]

@@ -1413,6 +1413,140 @@ async fn an_admin_retry_is_derived_for_its_target_and_never_strands() {
     .await;
 }
 
+/// A node that does not answer is judged by the engine it last recorded, so
+/// its old failures do not come back while it is off. A node that reports the
+/// old engine brings them back, for then they can run. The record settles
+/// nothing for good and does not decide what a retry names.
+#[tokio::test]
+async fn a_silent_node_does_not_bring_back_failures_of_engines_it_left() {
+    use plurx_core::store::{last_analysis_engine_key, LiveAnalysisEngines, NewAnalysisRequest};
+    const CODE: &str = "index_source_io";
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "silent-node").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let now = 200_000;
+        store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                request_id: "left".into(),
+                file_id,
+                source_size: file.size,
+                source_mtime: file.mtime,
+                component: "fragment_index".into(),
+                pipeline_version: "old-engine".into(),
+                video_identity: "video".into(),
+                requested_generation: "generation".into(),
+                priority: "normal".into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: "node-a".into(),
+                not_before_ms: now,
+                created_at_ms: now,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: enqueue: {error}"));
+        let claimed = store
+            .claim_analysis_request("node-a", now + 1, now + 500)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: claim: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: claimable"));
+        assert!(store
+            .fail_analysis_request("left", "node-a", claimed.fence, CODE, now + 2)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: fail: {error}")));
+
+        let reports = |entries: &[(&str, &str)]| LiveAnalysisEngines {
+            engines: entries
+                .iter()
+                .map(|(node, engine)| ((*node).to_owned(), (*engine).to_owned()))
+                .collect(),
+            members: None,
+        };
+        // Whether the failure is listed, and offered by a bulk reopen.
+        let listed = |live: Option<LiveAnalysisEngines>| {
+            let store = store.clone();
+            async move {
+                let counted = store
+                    .job_overview(now + 10, live.as_ref())
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: overview: {error}"))
+                    .causes
+                    .iter()
+                    .map(|cause| cause.count)
+                    .sum::<i64>();
+                let offered = store
+                    .reopenable_analysis_requests(None, None, 10, live.as_ref())
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: reopenable: {error}"))
+                    .len();
+                assert_eq!(counted, offered as i64, "{backend}: one rule");
+                counted == 1
+            }
+        };
+        let record = |node: &'static str, engine: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .put_setting(&last_analysis_engine_key(node), engine)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: record: {error}"));
+            }
+        };
+        let others = || Some(reports(&[("node-b", "other-engine")]));
+
+        // Never heard from: nothing says the engine is gone.
+        assert!(listed(others()).await, "{backend}");
+        assert!(listed(None).await, "{backend}");
+
+        // Off, but last seen on a newer engine; also with no inventory at all.
+        record("node-a", "new-engine").await;
+        assert!(!listed(others()).await, "{backend}");
+        assert!(!listed(None).await, "{backend}");
+
+        // What a node reports now outranks what it recorded.
+        let back = Some(reports(&[("node-a", "old-engine")]));
+        assert!(listed(back).await, "{backend}");
+
+        // A record hides the failure but settles nothing for good, and a
+        // server that slept through the upgrade keeps no engine alive.
+        record("node-c", "old-engine").await;
+        assert!(!listed(others()).await, "{backend}");
+        for live in [others(), None] {
+            assert!(
+                store
+                    .retry_analysis_request_admin("left", "refused", now + 20, live.as_ref())
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: refused retry: {error}"))
+                    .is_none(),
+                "{backend}"
+            );
+        }
+        let kept = store
+            .analysis_request("left")
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(kept.last_error_code, CODE, "{backend}");
+
+        // Once that server reports, it can take the work, so the failure is
+        // back, and its retry names the engine that runs, not the record.
+        let taker = Some(reports(&[("node-c", "old-engine")]));
+        assert!(listed(taker.clone()).await, "{backend}");
+
+        // Rolled back for good, then off: the failure can run there again.
+        record("node-a", "old-engine").await;
+        assert!(listed(None).await, "{backend}");
+
+        record("node-a", "new-engine").await;
+        let successor = store
+            .retry_analysis_request_admin("left", "taken", now + 30, taker.as_ref())
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: retry: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: a successor"));
+        assert_eq!(successor.pipeline_version, "old-engine", "{backend}");
+    })
+    .await;
+}
+
 /// A replaced index build ends once: its analysis request ends with it, under
 /// its code, and nothing is left to claim or to act on.
 #[tokio::test]

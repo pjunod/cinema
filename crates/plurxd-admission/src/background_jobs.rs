@@ -57,7 +57,7 @@ pub enum PreparationError {
     /// The same payload against the same facts refuses identically on every
     /// run (unsupported payload, changed policy, identity or delivery).
     Fail(&'static str),
-    /// The source the job names is gone or changed incarnation.
+    /// The source or the recipe the job names is gone or changed.
     Stop(&'static str),
 }
 
