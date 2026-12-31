@@ -573,7 +573,9 @@ def _own_run_but_apple(forge, run_id: int, number: int, head: str, need) -> None
          f"own run {run_id}'s '{FAMILY_JOB}' is {jobs.get(FAMILY_JOB) or 'missing'}")
     for name, states in jobs.items():
         if name not in (FAMILY_JOB, GATE_JOB):
-            need(all(state in ("success", "skipped") for state in states), f"own run {run_id}'s '{name}' is {states}")
+            # The family gate decides nothing in a member's own run: it never starts there.
+            fine = ("success", "skipped", *(("blocked", "cancelled") if name == FAMILY_GATE_JOB else ()))
+            need(all(state in fine for state in states), f"own run {run_id}'s '{name}' is {states}")
 
 
 def _combined_tree(root: Path, batch_head: str, head: str, need) -> str:
@@ -584,11 +586,11 @@ def _combined_tree(root: Path, batch_head: str, head: str, need) -> str:
     tree nor the member changes the lane's own code, so main's judged both runs.
     """
 
-    def git(*args: str, ok=(0,)) -> str:
+    def git(*args: str) -> str:
         # The caller's own merge settings must not decide what the merge should be.
         done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False,
                               env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
-        need(done.returncode in ok, f"git {args[0]} cannot check the combined tree (exit {done.returncode})")
+        need(done.returncode == 0, f"git {args[0]} cannot check the combined tree (exit {done.returncode})")
         return done.stdout.strip()
 
     commit, members = batch_head, []
@@ -603,12 +605,12 @@ def _combined_tree(root: Path, batch_head: str, head: str, need) -> str:
         need(made == git("rev-parse", f"{commit}^{{tree}}"), f"{commit} is not the merge of its parents")
         members.append(parents[1])
         commit = parents[0]
-    need(0 < len(members) <= 16, "the combined tree does not start from main")
+    need(len(members) <= 16, "the combined tree does not start from main")
     need(head in members, f"{head} is not one of the combined heads")
     forks = git("merge-base", "--all", commit, head).split()
     need(len(forks) == 1, f"{head} has {len(forks)} merge bases with the combined tree's main")
     for old, new, what in ((commit, batch_head, "the combined tree"), (forks[0], head, head)):
-        changed = git("diff", "--name-only", "--no-renames", old, new, "--", *LANE_CODE)
+        changed = git("diff", "--name-only", old, new, "--", *LANE_CODE)
         need(not changed, f"{what} changes the lane's own code ({changed.splitlines()[:1]})")
     return commit
 

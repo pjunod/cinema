@@ -955,7 +955,8 @@ class FamilyCase(LandFixture):
         mine = {"id": self.OWN, "workflow_id": "main-fast-lane.yml", "event": "pull_request", "status": "cancelled",
                 "commit_sha": self.head, "event_payload": payload(own_number, own_labels, "claude/the-fix"), **(own or {})}
         jobs = {**{name: "success" for name in landing.FAMILY_REQUIRED}, "fast Rust gate": "skipped",
-                landing.FAMILY_JOB: "cancelled", landing.GATE_JOB: "cancelled", **(own_jobs or {})}
+                landing.FAMILY_JOB: "cancelled", landing.GATE_JOB: "cancelled", landing.FAMILY_GATE_JOB: "cancelled",
+                **(own_jobs or {})}
         own_rows = [{"id": n, "run_id": self.OWN, "name": name, "status": state}
                     for n, (name, state) in enumerate(jobs.items(), 10) if state is not None]
         gates = [{"id": 2, "run_id": self.RUN, "name": landing.FAMILY_GATE_JOB, "status": "success", **(gate or {})}]
@@ -981,9 +982,35 @@ class FamilyCase(LandFixture):
                 landing.verify_family(self.family_forge(own_jobs={landing.FAMILY_JOB: state}),
                                       {"description": self.description(), "creator": {"login": landing.LANE_BOT}},
                                       7, self.head, self.repo.root)
-        self.assertEqual(self.land(self.family_forge()), self.repo.git("rev-parse", "main"))
+        forge = self.family_forge()  # among the other green statuses every head carries
+        forge.member_statuses.append({"id": 90, "context": "main fast lane / paperwork (pull_request)", "status": "success"})
+        self.assertEqual(self.land(forge), self.repo.git("rev-parse", "main"))
         self.assertTrue(any(line.startswith(f"Verified {landing.FAMILY_CONTEXT}: own run {self.OWN}")
                             for line in self.said), self.said)
+
+    def test_the_names_and_paths_the_check_rests_on_are_these(self):
+        self.assertEqual(landing.FAMILY_REQUIRED, (
+            "paperwork", "fast-lane validation scope", "structural gate", "fast policy and contract preflight",
+            "Rust unit tests", "Rust unit verdict"))
+        self.assertEqual(landing.LANE_CODE, (".forgejo", ".github", "validation", "scripts/land", "scripts/paperwork"))
+        self.assertEqual((landing.LANE_BOT, landing.FAMILY_LABEL, landing.FAMILY_GATE_JOB, landing.FAMILY_JOB,
+                          landing.FAMILY_CONTEXT, landing.LANE_WORKFLOW, landing.BATCH_BRANCH, landing.TARGET),
+                         ("ci-fleet-lane", "lane-apple", "Lane family gate", "Apple compile and native TV navigation",
+                          "main fast lane / Apple family (batch)", "main-fast-lane.yml", "lane-batch/", "main"))
+        # rust-units.yml is called by the lane, and its jobs are listed in the lane's run.
+        workflow = "".join((landing.REPO_ROOT / ".forgejo/workflows" / name).read_text().replace('"', "")
+                           for name in ("main-fast-lane.yml", "rust-units.yml"))
+        for name in (*landing.FAMILY_REQUIRED, landing.FAMILY_JOB, landing.FAMILY_GATE_JOB, landing.GATE_JOB):
+            self.assertEqual(workflow.count(f"\n    name: {name}\n"), 1, name)
+
+    def test_the_family_gate_of_the_own_run_counts_only_when_it_never_ran(self):
+        for state in ("blocked", "cancelled", "skipped"):
+            with self.subTest(state=state):
+                forge = self.family_forge(own_jobs={landing.FAMILY_GATE_JOB: state})
+                landing.verify_family(forge, forge.member_statuses[0], 7, self.head, self.repo.root)
+        for state in ("failure", "running", "waiting"):
+            with self.subTest(state=state):
+                self.ignored(self.family_forge(own_jobs={landing.FAMILY_GATE_JOB: state}), "'Lane family gate' is")
 
     def test_main_moving_on_after_the_combined_run_does_not_spoil_it(self):
         self.repo.write("later.txt", "later\n")
@@ -1009,6 +1036,9 @@ class FamilyCase(LandFixture):
                             ({"ref": "claude/x"}, "was not asked for with 'lane-apple'"),
                             ({"gate": {"status": "skipped"}}, "job is 'skipped'"),
                             ({"gate": {"name": "Main promotion gate"}}, "has 0 'Lane family gate' jobs"),
+                            ({"gate": {"run_id": 98}}, "job is 'success'"),
+                            ({"batch_pull": {"head": {"ref": "claude/x", "label": "lane-batch/b-17",
+                                                      "sha": self.batch_head}}}, "not lane-batch/b-17"),
                             ({"batch_pull": {"base": {"ref": "release"}}}, "does not target main"),
                             ({"batch_pull": {"head": {"ref": "claude/b-17", "sha": self.batch_head}}},
                              "not lane-batch/b-17")):
@@ -1016,7 +1046,16 @@ class FamilyCase(LandFixture):
                 self.ignored(self.family_forge(**change), why)
 
     def test_an_own_run_that_is_not_this_heads_requested_lane_is_ignored(self):
+        def payload(number, inner):
+            return {"event_payload": json.dumps({"number": number, "action": "label_updated", "pull_request": {
+                "number": inner, "draft": False, "head": {"ref": "claude/the-fix"}, "labels": [{"name": "lane"}]}})}
+
         for change, why in (({"own": {"commit_sha": self.other}}, "is not a main-fast-lane.yml pull_request run"),
+                            ({"own": {"id": 98}}, "is not a main-fast-lane.yml pull_request run"),
+                            ({"own": {"event": "push"}}, "is not a main-fast-lane.yml pull_request run"),
+                            ({"own": payload(7, 8)}, "is not the requested lane of #7"),
+                            ({"own": payload(8, 7)}, "is not the requested lane of #7"),
+                            ({"own": payload(7, None)}, "is not the requested lane of #7"),
                             ({"own": {"workflow_id": "ci.yml"}}, "is not a main-fast-lane.yml pull_request run"),
                             ({"own_labels": ()}, "is not the requested lane of #7"),
                             ({"own_number": 8}, "is not the requested lane of #7"),
@@ -1033,8 +1072,32 @@ class FamilyCase(LandFixture):
             with self.subTest(state=state):
                 self.ignored(self.family_forge(own_jobs={"fast web syntax gate": state}), "'fast web syntax gate' is")
 
-    def test_a_head_whose_own_apple_job_failed_or_still_runs_is_ignored(self):
-        for state in ("failure", "running", "skipped", None):
+    def test_a_job_listed_twice_never_passes_on_one_of_them(self):
+        def listed(name, *states):
+            forge = self.family_forge(own_jobs={name: None})
+            forge.runs[self.OWN][1].extend({"id": 50 + n, "run_id": self.OWN, "name": name, "status": state}
+                                           for n, state in enumerate(states))
+            return forge
+
+        for name in landing.FAMILY_REQUIRED:
+            self.ignored(listed(name, "success", "success"), f"'{name}' is")
+        self.ignored(listed(landing.FAMILY_JOB, "cancelled", "cancelled"), f"'{landing.FAMILY_JOB}' is")
+        for states in (("success", "failure"), ("failure", "success")):
+            self.ignored(listed("fast web syntax gate", *states), "'fast web syntax gate' is")
+            self.ignored(listed(landing.FAMILY_GATE_JOB, *states), "'Lane family gate' is")
+        forge = self.family_forge()
+        forge.runs[self.RUN][1].append({"id": 3, "run_id": self.RUN, "name": landing.FAMILY_GATE_JOB, "status": "success"})
+        self.ignored(forge, "has 2 'Lane family gate' jobs")
+
+    def test_a_family_status_that_is_not_success_is_not_read(self):
+        for state in ("pending", "failure", "error", "warning", "skipped", ""):
+            with self.subTest(state=state):
+                self.said.clear()
+                self.assertIn("has reported no", self.refused(self.family_forge(status={"status": state})))
+                self.assertFalse([line for line in self.said if landing.FAMILY_CONTEXT in line])
+
+    def test_a_head_whose_own_apple_job_has_a_verdict_or_still_runs_is_ignored(self):
+        for state in ("success", "failure", "running", "skipped", None):
             with self.subTest(state=state):
                 self.ignored(self.family_forge(own_jobs={landing.FAMILY_JOB: state}), f"'{landing.FAMILY_JOB}' is")
 
@@ -1063,6 +1126,64 @@ class FamilyCase(LandFixture):
         self.repo.git("checkout", "-q", "main")
         self.ignored(self.family_forge(), "is not a merge of one head")
 
+    def test_a_merge_of_more_than_one_head_at_once_is_ignored(self):
+        self.repo.git("checkout", "-q", "--detach", self.repo.main)
+        self.repo.git("merge", "-q", "--no-ff", self.head, self.other, "-m", "both at once")
+        self.batch_head = self.repo.git("rev-parse", "HEAD")
+        self.repo.git("checkout", "-q", "main")
+        self.assertEqual(len(self.repo.git("rev-list", "--parents", "-n", "1", self.batch_head).split()), 4)
+        self.ignored(self.family_forge(), "is not a merge of one head")
+
+    def test_a_git_that_fails_is_never_an_answer(self):
+        real = subprocess.run
+
+        def failing(wanted, code, first_only=False):
+            hits = []
+
+            def run(command, *args, **options):
+                done = real(command, *args, **options)
+                if all(word in command for word in wanted) and not (first_only and hits):
+                    hits.append(command)
+                    done.returncode = code
+                return done
+            return mock.patch.object(landing.subprocess, "run", run), hits
+
+        def verify():
+            forge = self.family_forge()
+            landing.verify_family(forge, forge.member_statuses[0], 7, self.head, self.repo.root)
+
+        verify()
+        # The right output with a failing exit code, so only the code can be what refuses it.
+        for wanted in (("rev-list",), ("merge-tree",), ("rev-parse", f"{self.batch_head}^{{tree}}"),
+                       ("merge-base", "--all"), ("diff",)):
+            for code in (1, 128):
+                patched, hits = failing(wanted, code)
+                with self.subTest(wanted=wanted, code=code), patched:
+                    with self.assertRaisesRegex(landing.BatchUnverified, "cannot check the combined tree"):
+                        verify()
+                    self.assertTrue(hits)
+        for code in (2, 128, -9):
+            patched, hits = failing(("--is-ancestor", self.batch_head), code, first_only=True)
+            with self.subTest(ancestor=code), patched:
+                with self.assertRaisesRegex(landing.BatchUnverified, "is not a merge of one head"):
+                    verify()
+                self.assertTrue(hits)
+
+    def test_lane_code_moved_away_or_moved_in_is_a_change_of_it(self):
+        text = "".join(f"line {n}\n" for n in range(30))
+        self.repo.write("scripts/land", text)
+        self.repo.write("tools/other", text.replace("line", "row"))
+        self.repo.main = self.repo.commit("feat(ci): main has a lane script")
+        for old, new in (("scripts/land", "tools/land"), ("tools/other", "scripts/paperwork"),
+                         ("scripts/land", "scripts/paperwork")):
+            with self.subTest(old=old, new=new):
+                self.repo.git("checkout", "-q", "--detach", self.repo.main)
+                self.repo.git("mv", old, new)
+                mover = self.repo.commit("refactor: move it")
+                self.repo.git("checkout", "-q", "main")
+                self.batch_head = self.combine(self.head, mover)
+                self.ignored(self.family_forge(), "the combined tree changes the lane's own code")
+
     def test_a_combined_tree_that_does_not_start_from_main_is_ignored(self):
         self.batch_head = self.combine(self.head, start=self.unrelated)
         self.ignored(self.family_forge(), "is not a merge of one head")
@@ -1084,17 +1205,36 @@ class FamilyCase(LandFixture):
         self.ignored(self.family_forge(), f"{self.head} changes the lane's own code")
 
     def test_the_callers_git_settings_do_not_decide_the_merge(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".gitconfig") as config:
-            config.write("[merge]\n\trenames = false\n\tconflictStyle = diff3\n")
-            config.flush()
-            with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": config.name}):
-                self.land(self.family_forge())
+        """One head renames the file another edits: with `merge.renames=false` that merge is a conflict."""
+        lines = [f"line {n}\n" for n in range(30)]
+        self.repo.write("story.txt", "".join(lines))
+        self.repo.main = self.repo.commit("docs: a story")
+        editor = self.repo.branch("claude/editor", "docs: edit it", {"story.txt": "".join(["changed\n", *lines[1:]])})
+        self.repo.git("checkout", "-q", "--detach", self.repo.main)
+        self.repo.git("mv", "story.txt", "tale.txt")
+        mover = self.repo.commit("docs: rename it")
+        self.repo.git("checkout", "-q", "main")
+        self.batch_head = self.combine(self.head, editor, mover)
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "gitconfig"
+            config.write_text("[merge]\n\trenames = false\n")
+            with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+                parents = self.repo.git("rev-list", "--parents", "-n", "1", self.batch_head).split()[1:]
+                plain = subprocess.run(["git", "-C", str(self.repo.root), "merge-tree", "--write-tree", *parents],
+                                       capture_output=True, check=False)
+                self.assertEqual(plain.returncode, 1, "the setting no longer changes this merge: the test proves nothing")
+                forge = self.family_forge()
+                landing.verify_family(forge, forge.member_statuses[0], 7, self.head, self.repo.root)
+            with mock.patch.dict(os.environ, {"GIT_CONFIG_SYSTEM": str(config), "GIT_CONFIG_NOSYSTEM": "0"}):
+                forge = self.family_forge()
+                landing.verify_family(forge, forge.member_statuses[0], 7, self.head, self.repo.root)
 
     def test_answers_that_belong_to_another_run_or_pull_request_are_ignored(self):
         self.ignored(self.family_forge(run={"id": 99}), "reads back as 99")
-        payload = json.dumps({"number": 901, "action": "label_updated", "pull_request": {
-            "number": 901, "draft": False, "head": {"ref": "lane-batch/b-17"}, "labels": [{"name": "lane-apple"}]}})
-        self.ignored(self.family_forge(run={"event_payload": payload}), f"is not a run of #{self.BATCH_PR}")
+        for number, inner in ((901, 901), (901, self.BATCH_PR), (self.BATCH_PR, 901)):
+            payload = json.dumps({"number": number, "action": "label_updated", "pull_request": {
+                "number": inner, "draft": False, "head": {"ref": "lane-batch/b-17"}, "labels": [{"name": "lane-apple"}]}})
+            self.ignored(self.family_forge(run={"event_payload": payload}), f"is not a run of #{self.BATCH_PR}")
         self.ignored(self.family_forge(batch_pull={"head": {"ref": "lane-batch/b-17", "sha": self.other}}),
                      f"#{self.BATCH_PR} head is {self.other}")
         forge = self.family_forge()

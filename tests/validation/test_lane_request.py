@@ -11,6 +11,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -131,14 +132,35 @@ class FamilyCase(unittest.TestCase):
 
     def test_only_a_ready_batch_pull_request_with_the_family_label_alone_asks_for_it(self):
         self.assertEqual(family(batch_event()), "apple")
+        self.assertEqual(family(batch_event(labels=("infra", "lane-apple"))), "apple")
         for payload in (batch_event(ref="claude/x"), batch_event(labels=("lane-apple", "lane")),
                         batch_event(labels=()), batch_event(draft=True), batch_event(action="synchronized"),
-                        event(labels=("lane-apple",)), {}, None):
+                        event(labels=("lane-apple",)), {}, None,
+                        {"action": "label_updated", "pull_request": None}):
             with self.subTest(payload=payload):
                 self.assertEqual(family(payload), "")
 
+    def test_two_family_labels_ask_for_none(self):
+        from validation import lane_request
+        with mock.patch.dict(lane_request.FAMILY_LABELS, {"lane-other": "other"}):
+            self.assertEqual(family(batch_event(labels=("lane-other",))), "other")
+            for labels in (("lane-apple", "lane-other"), ("lane-other", "lane-apple"), ("lane-apple", "lane-apple")):
+                self.assertEqual(family(batch_event(labels=labels)), "")
+
+    def test_the_gate_reads_the_results_of_the_jobs_it_names(self):
+        block = job_block("family_gate")
+        self.assertEqual(dict(re.findall(r"^          ([A-Z_]+): \$\{\{ (.*) \}\}$", block, re.M)), {
+            "PAPERWORK_RESULT": "needs.paperwork.result", "SCOPE_RESULT": "needs.scope.result",
+            "STRUCTURE_RESULT": "needs.structure.result", "APPLE_RESULT": "needs.apple_compile.result",
+            "APPLE_RECEIPTS_RESULT": "needs.apple_receipts.result",
+            "APPLE_ALL_ADOPTED": "needs.apple_receipts.outputs.all_adopted"})
+        self.assertIn("\n    needs: [paperwork, scope, structure, apple_compile, apple_receipts]\n", block)
+        self.assertIn("always()", condition("family_gate"))
+        self.assertNotIn("continue-on-error", block)
+        self.assertIn("\n    name: Apple compile and native TV navigation\n", job_block("apple_compile"))
+
     def test_a_family_run_keeps_the_apple_surfaces_and_switches_every_other_off(self):
-        values = dict(line.split("=", 1) for line in scope(self.COMPILE, batch_event(), AFFECTED))
+        values = dict(line.split("=", 1) for line in scope(["a line of prose", *self.COMPILE], batch_event(), AFFECTED))
         self.assertEqual((values.pop("lane_family"), values.pop("lane_requested"), values.pop("apple")),
                          ("apple", "true", "true"))
         self.assertEqual(set(values.values()), {"false"}, values)
