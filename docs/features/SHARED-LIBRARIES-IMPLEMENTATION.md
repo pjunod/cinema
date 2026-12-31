@@ -1874,16 +1874,19 @@ awaited within its existing deadline, and rotation diagnostics expose only
 fixed phases and typed errors. No Tailscale or topology receipt is implied by
 this forwarding fixture.
 
-```sh
-PLURX_SHARING_FIXTURE_IP=100.127.88.2 cargo test --locked -p plurxd --test sharing_daemon_restart sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart -- --ignored --exact --nocapture
-```
+Since 2026-12-30 the recipient dials through Cinema's own Tailscale node, the
+route every container and new install uses, with stand-ins for `tailscaled` and
+`tailscale`. The restart therefore also proves that a daemon starts its node
+again over the files a killed one left. The test needs no fixture address,
+namespace or machine of its own: it runs with the other `plurxd` tests, in a
+container or not. It does need port 32444 free, which a Cinema that shares on the
+same machine holds.
+Dialling from a configured local address, the host route, stays covered by
+`sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart`.
 
-Sharing sends a container's egress through its own node, so this test cannot
-pass inside one. On Linux, `scripts/sharing-restart-native` runs the test
-binary unprivileged on the host, mapped to root in a private user and network
-namespace that holds the fixture address. The `sharing-restart-native.yml` VM
-workflow runs it that way: dispatch it on `main` when sharing changes. Coverage
-does not wait for it.
+```sh
+cargo test --locked -p plurxd --features cluster --test sharing_daemon_restart
+```
 
 ### 16.4 Implementation progress — S3, 2026-10-02
 
