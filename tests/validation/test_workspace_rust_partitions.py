@@ -290,6 +290,22 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 expected_receipt["daemon_cases"] = self.daemon_cases(name)
             self.assertEqual(receipt, expected_receipt)
 
+    def test_scratch_leaves_room_for_a_daemon_socket_in_the_ci_checkout(self):
+        # crates/plurxd/tests/sharing_daemon_restart.rs refuses a longer path.
+        socket = "/xxxx/r/sharing-node/tailscaled.sock"
+        output = Path("/workspace/noirr/plurx") / release.OUTPUT.relative_to(release.workspace.ROOT)
+        with tempfile.TemporaryDirectory() as temp:
+            for name in release.PARTITIONS:
+                with self.subTest(name), \
+                        patch.object(release, "identity", return_value={}), \
+                        patch.object(release, "OUTPUT", Path(temp) / name), \
+                        patch.object(release, "require_custody_filesystem",
+                                     side_effect=InterruptedError) as filesystem:
+                    with self.assertRaises(InterruptedError):
+                        release.run_partition(name)
+                    scratch = output / Path(filesystem.call_args.args[0]).name
+                    self.assertLessEqual(len(f"{scratch}{socket}"), 103)
+
     def test_unsupported_checkout_scratch_fails_before_cargo_and_cleans_up(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "official-rust"
