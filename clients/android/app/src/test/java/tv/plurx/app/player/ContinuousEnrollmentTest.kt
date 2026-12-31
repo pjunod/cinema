@@ -73,7 +73,7 @@ class ContinuousEnrollmentTest {
     @Test fun aServerWithNoRoomForAFamilyLeavesTheStartToTheOrdinaryCreate() = runBlocking {
         createStatus = 503
         ordinaryStatus += listOf(503, 200)
-        assertTrue(runCatching { open() }.exceptionOrNull() is NoRoomForFamily)
+        assertTrue(runCatching { open() }.exceptionOrNull() is FamilyGivenUp)
         val instead = OrdinaryInstead()
         val ordinary = instead.move(request)
         assertEquals(503, refusalStatusOf(runCatching { ordinary(ordinary) }.exceptionOrNull()))
@@ -97,6 +97,23 @@ class ContinuousEnrollmentTest {
         code = "quality_catalog_unavailable"
         assertEquals(code, (runCatching { open() }.exceptionOrNull() as? RefusalException)?.code)
         assertEquals(listOf("continuous-candidates"), asked)
+    }
+
+    @Test fun aBusyCatalogLeavesTheStartToTheOrdinaryCreate() = runBlocking {
+        catalogStatus = 503
+        code = ""
+        assertNull(open())
+    }
+
+    /** Its id already belongs to the family's request, so the ordinary create needs another. */
+    @Test fun aFamilyNoLongerOfferedAfterItWasAskedForIsGivenUp() = runBlocking {
+        createStatus = 503
+        code = "startup_timeout"
+        ContinuousEnrollment(origin, "fixture").use { enrollment ->
+            assertTrue(runCatching { enrollment.open(7, request) }.exceptionOrNull() is RefusalException)
+            catalogStatus = 404
+            assertTrue(runCatching { enrollment.open(7, request) }.exceptionOrNull() is FamilyGivenUp)
+        }
     }
 
     @Test fun aServerWithoutTheRouteLeavesTheStartToTheOrdinaryCreate() = runBlocking {

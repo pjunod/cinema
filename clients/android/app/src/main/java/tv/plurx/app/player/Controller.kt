@@ -550,10 +550,10 @@ class Controller internal constructor(
             return vm.createHlsSession(plan.fileId, body, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(body))
         }
         val enrollment = continuousAttempt ?: ContinuousEnrollment(Session.origin, Session.token.orEmpty()).also { continuousAttempt = it }
-        val started = try { enrollment.open(plan.fileId, body) } catch (full: NoRoomForFamily) {
+        val started = try { enrollment.open(plan.fileId, body) } catch (givenUp: FamilyGivenUp) {
             enrollment.close()
             continuousAttempt = null
-            Log.i("PlurxPlayback", "continuous enrollment declined: no_room")
+            Log.i("PlurxPlayback", "continuous enrollment declined: ${givenUp.cause?.message ?: "no longer offered"}")
             val ordinary = ordinaryInstead.move(body)
             return vm.createHlsSession(plan.fileId, ordinary, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(ordinary))
         }

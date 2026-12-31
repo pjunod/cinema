@@ -107,6 +107,7 @@ object Caps {
 
         val encodings = sinkEncodings(context)
         val sinkFacts = liveSinkFacts(context)
+        PassthroughRefusals.process.forgetOld()
         val audioSinks = PassthroughRefusals.process.remaining(
             soundOutputKey(context, encodings),
             audioSinkClaims(decoderMimes, encodings, sinkFacts.aacChannels, dtsPaths(context), flacDecoderChannels(codecs)),

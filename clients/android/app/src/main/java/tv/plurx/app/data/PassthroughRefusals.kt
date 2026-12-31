@@ -20,7 +20,9 @@ internal data class SoundOutputKey(val deviceTypes: Set<Int>, val encodings: Set
  *
  * It lasts [STANDS_MS]. A failure cannot say whether the output never plays
  * the format or was busy for a moment (an AM9 Pro refused E-AC-3 once and
- * played it before and after), so the format is tried again later.
+ * played it before and after), so the format is tried again later. Only
+ * planning a title ([forgetOld]) ends a refusal: a claim that changed by the
+ * clock would reopen a film that is playing.
  */
 internal class PassthroughRefusals(private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 }) {
     private var output: SoundOutputKey? = null
@@ -39,7 +41,13 @@ internal class PassthroughRefusals(private val nowMs: () -> Long = { System.nano
     /** The formats [output] refused that are not claimed now. */
     @Synchronized
     fun standing(output: SoundOutputKey): Set<String> =
-        if (this.output != output) emptySet() else refusedAt.filterValues { nowMs() - it < STANDS_MS }.keys
+        if (this.output != output) emptySet() else refusedAt.keys.toSet()
+
+    /** Lets the next plan try again what was refused [STANDS_MS] ago. */
+    @Synchronized
+    fun forgetOld() {
+        refusedAt.values.removeAll { nowMs() - it >= STANDS_MS }
+    }
 
     /** [claims] without the formats [output] has refused. */
     @Synchronized

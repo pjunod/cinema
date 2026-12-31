@@ -13,8 +13,8 @@ import tv.plurx.app.data.HlsStart
 import tv.plurx.app.data.Net
 import tv.plurx.app.data.QualityCandidate
 
-/** The server cannot hold both encodes of a continuous family now. It holds no session for the request. */
-internal class NoRoomForFamily(cause: Exception) : IOException("No room for a continuous family", cause)
+/** A family was asked for under this request's id and will not be asked for again; see [OrdinaryInstead]. */
+internal class FamilyGivenUp(cause: Exception? = null) : IOException("Continuous family given up", cause)
 
 /**
  * The ordinary create that stands in for a refused family. The server ties a
@@ -66,7 +66,7 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
 
     /**
      * What a refusal means for this start. No route: null, the ordinary create.
-     * No room for the family's two encodes: [NoRoomForFamily], because one may
+     * No room for the family's two encodes: [FamilyGivenUp], because one may
      * still fit. Any other "not yet" is the server's refusal as the retry
      * ladder reads it: the server may still be building this very request, so
      * the same request is asked again.
@@ -74,11 +74,18 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
     private fun refused(failure: ContinuousQualityHttpFailure, created: Boolean): Start? {
         val refusal = failure.refusal?.takeIf { it.status == 503 }
         if (failure.status in setOf(404, 405)) return null
-        if (created && refusal?.code == "transcode_capacity_pending") throw NoRoomForFamily(refusal)
-        throw if (refusal != null && refusal.code in CreateRetry.codes) refusal else failure
+        if (created && refusal?.code == "transcode_capacity_pending") throw FamilyGivenUp(refusal)
+        if (refusal != null && refusal.code in CreateRetry.codes) throw refusal
+        // A busy catalog claimed nothing, and the ordinary create does not need it.
+        if (!created && failure.status == 503) return null
+        throw failure
     }
 
-    suspend fun open(fileId: Long, body: CreateSessionReq): Start? {
+    /** Null leaves this request to the ordinary create; [FamilyGivenUp] leaves it to one with another id. */
+    suspend fun open(fileId: Long, body: CreateSessionReq): Start? =
+        negotiate(fileId, body) ?: if (body.request_id in attempts) throw FamilyGivenUp() else null
+
+    private suspend fun negotiate(fileId: Long, body: CreateSessionReq): Start? {
         val declined = declineReason(fileId, body)
         if (declined != null) {
             Log.i("PlurxPlayback", "continuous enrollment declined: $declined")
