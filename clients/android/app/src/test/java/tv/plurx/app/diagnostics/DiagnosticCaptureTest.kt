@@ -8,6 +8,22 @@ import java.nio.file.Files
 import java.util.zip.CRC32
 
 class DiagnosticCaptureTest {
+    @Test fun snapshotIncludesDistinctRecentPlaybackSessions() {
+        val recorder = DiagnosticRecorder(monotonic = { 0 })
+        val labels = (0..9).map { "s-" + it.toString().repeat(64) }
+        for (label in labels + labels[7]) {
+            recorder.record("playback", "state", mapOf("correlation" to JsonPrimitive(label)))
+        }
+        val frozen = recorder.freeze()
+        assertEquals(frozen.incidentMs, DiagnosticTransport.snapshotEnd(frozen))
+        val retry = frozen.copy(mode = "reproduction", windowMs = 720000)
+        assertEquals(frozen.incidentMs + 120000, DiagnosticTransport.snapshotEnd(retry))
+        val events = retry.events
+        assertEquals(listOf(7, 9, 8, 6, 5, 4, 3, 2).map { JsonPrimitive(labels[it]) },
+            DiagnosticTransport.snapshotCorrelations(events))
+        assertTrue(DiagnosticTransport.snapshotCorrelations(emptyList()).isEmpty())
+        recorder.close()
+    }
     @Test fun boundedRecorderRetainsTerminalAndExactCountersWithoutSecrets() {
         val recorder=DiagnosticRecorder(monotonic={ 0 })
         recorder.record("playback","terminal",mapOf("state" to JsonPrimitive("failed"),"failure" to JsonPrimitive("decode"),"url" to JsonPrimitive("CANARY_TOKEN")))

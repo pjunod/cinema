@@ -873,6 +873,16 @@
     );
   }
 
+  // The part of a claim an encoded VOD row depends on: it carries only AAC,
+  // which the server encodes at no more than six channels.
+  function aacClaimKey(sinks) {
+    return audioSinkClaimKey(
+      (Array.isArray(sinks) ? sinks : [])
+        .filter((sink) => sink?.codec === "aac")
+        .map((sink) => ({ ...sink, max_channels: Math.min(6, sink.max_channels) })),
+    );
+  }
+
   function audioRouteChanged(previousSinks, nextSinks) {
     return audioSinkClaimKey(previousSinks) !== audioSinkClaimKey(nextSinks);
   }
@@ -2541,6 +2551,7 @@ function decideCandidateTransition({state, sample, candidates, currentId, target
     stallRecoveryTargetHeight,
     stallReopenSessionOptions,
     audioSinkClaimKey,
+    aacClaimKey,
     audioRouteChanged,
     audioRouteReopenAction,
     routeReopenSessionOptions,

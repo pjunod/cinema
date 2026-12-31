@@ -1,10 +1,11 @@
 use super::{hand_back, hand_back_code, JobSettlement, QualifyEnd, CONTINUATION};
 
-const ENDS: [QualifyEnd; 6] = [
+const ENDS: [QualifyEnd; 7] = [
     QualifyEnd::Stored,
     QualifyEnd::NotDue,
     QualifyEnd::NotMeasurable,
     QualifyEnd::Busy,
+    QualifyEnd::OverBudget,
     QualifyEnd::Interrupted,
     QualifyEnd::Failed,
 ];
@@ -34,8 +35,6 @@ fn every_other_end_says_what_happened() {
         code(QualifyEnd::NotDue, false),
         "title_qualification_continuation"
     );
-    // The request is registered before the slot is asked for.
-    assert_eq!(code(QualifyEnd::Busy, false), "fel_recipe_pending");
     // The scheduler's own reason, or the general interruption.
     assert_eq!(
         code(QualifyEnd::Interrupted, false),
@@ -45,25 +44,31 @@ fn every_other_end_says_what_happened() {
         hand_back_code(QualifyEnd::Interrupted, false, "title_interrupted"),
         "title_interrupted"
     );
-    // An error with nothing registered leaves nothing pending.
-    assert_eq!(code(QualifyEnd::Failed, false), "fel_qualification_failed");
-    // A request this node will not measure as things are is not pending
-    // work for it, whether or not the request is still on the title.
+    // Each of these may leave its request pending: it is stored before the
+    // slot is asked for. That does not change what happened, and Activity
+    // must not read a slot that was taken twice as a node that refused.
     for owed in [false, true] {
+        assert_eq!(code(QualifyEnd::Busy, owed), "fel_measurement_busy");
+        // Not busy: no wait makes room, so Activity must show it.
+        assert_eq!(
+            code(QualifyEnd::OverBudget, owed),
+            "fel_measurement_over_budget"
+        );
+        assert_eq!(
+            code(QualifyEnd::Interrupted, owed),
+            "title_playback_released"
+        );
+        assert_eq!(code(QualifyEnd::Failed, owed), "fel_qualification_failed");
         assert_eq!(
             code(QualifyEnd::NotMeasurable, owed),
             "fel_qualification_unavailable"
         );
     }
-    // Otherwise a measurement still owed here is what the job waits for,
-    // whatever ended this turn: an error or a preemption after the request
-    // was stored, or another recipe pending beside a stored verdict. Both a
-    // borrowed job and a viewer's turn read what is pending before they
-    // hand back.
-    for end in ENDS {
-        if end != QualifyEnd::NotMeasurable {
-            assert_eq!(code(end, true), "fel_recipe_pending", "{end:?}");
-        }
+    // Another recipe pending beside a stored verdict is what the job waits
+    // for. Both a borrowed job and a viewer's turn read what is pending
+    // before they hand back.
+    for end in [QualifyEnd::Stored, QualifyEnd::NotDue] {
+        assert_eq!(code(end, true), "fel_recipe_pending", "{end:?}");
     }
 }
 
@@ -84,7 +89,7 @@ fn a_hand_back_that_cannot_finish_waits_longer() {
             };
             let code = error_code.expect("code");
             assert_eq!(code, hand_back_code(end, owed, "title_interrupted"));
-            let soon = code == CONTINUATION || code == "title_interrupted";
+            let soon = code == CONTINUATION || (code == "title_interrupted" && !owed);
             assert_eq!(
                 not_before_ms,
                 if soon { 1_100 } else { 5_100 },
