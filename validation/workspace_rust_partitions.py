@@ -137,8 +137,10 @@ def run_partition(name: str) -> None:
     provenance = identity()
     OUTPUT.mkdir(parents=True, exist_ok=False)
     # Custody fixtures need the checkout's local disk. The container's
-    # default /tmp can be on the overlay for any partition.
-    with tempfile.TemporaryDirectory(prefix=f"{name}-tmp-", dir=OUTPUT) as directory:
+    # default /tmp can be on the overlay for any partition. The name is short
+    # because sharing_daemon_restart puts a Unix socket below it, and the whole
+    # path may have at most 103 characters.
+    with tempfile.TemporaryDirectory(prefix="t", dir=OUTPUT) as directory:
         require_custody_filesystem(directory)
         rust_units.require_test_disk(directory)
         env = {**os.environ, "TMPDIR": directory}

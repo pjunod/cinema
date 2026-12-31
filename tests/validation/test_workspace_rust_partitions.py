@@ -239,6 +239,11 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 scratch = Path(env["TMPDIR"])
                 self.assertEqual(scratch.parent, output)
                 self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
+                # The CI checkout, this scratch and the longest socket path that
+                # crates/plurxd/tests/sharing_daemon_restart.rs makes below it.
+                socket = (Path("/workspace/noirr/plurx") / scratch.relative_to(root)
+                          / "oSPP/r/sharing-node/tailscaled.sock")
+                self.assertLessEqual(len(str(socket)), 103)
                 filesystem.assert_called_once_with(str(scratch))
                 disk.assert_called_once_with(str(scratch))
                 self.assertEqual(env["RUST_TEST_THREADS"], "2")
