@@ -1012,7 +1012,7 @@ fn without_retiring(endpoints: Vec<Endpoint>, retiring: impl Fn(&str) -> bool) -
     }
 }
 /// Remove `name` from the published list and forget that it was retiring.
-async fn unpublish(state: &AppState, names: &[String]) -> Result<(), &'static str> {
+pub(crate) async fn unpublish(state: &AppState, names: &[String]) -> Result<(), &'static str> {
     const AUTHORITY: &str = "sharing_authority_unavailable";
     if let Some(manifest) = state
         .store

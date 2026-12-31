@@ -1625,6 +1625,34 @@ pub(crate) fn auto_encode_fallback<'a>(
     at_or_below(catalog).or_else(|| unnarrowed.and_then(at_or_below))
 }
 
+/// The encode a reopen for another audio output continues with. The new output
+/// can move the id of the row that was playing, so the client cannot name it.
+/// Only the audio changed: the picture keeps its height and grade. The Auto
+/// intent names the height; a body height is the older statement. With no such
+/// row the ordinary Auto choice applies.
+pub(super) fn route_reopen_encode_candidate<'a>(
+    catalog: &'a [plurx_core::playback::candidate::QualityCandidate],
+    body: &CreateSession,
+    hdr10_requested: bool,
+) -> Option<&'a plurx_core::playback::candidate::QualityCandidate> {
+    if body.reopen_reason != Some(crate::transcode::ReopenReason::Route) || body.copy == Some(true)
+    {
+        return None;
+    }
+    let height = match body.intent.as_ref().map(|intent| intent.selection.quality) {
+        Some(plurx_core::playback::DesiredQuality::Auto { height, .. }) => height,
+        _ => None,
+    }
+    .or(body.height)?;
+    catalog
+        .iter()
+        .filter(|candidate| !candidate.processed_dv || candidate.playable())
+        .find(|candidate| {
+            exact_manual_encode_candidate(std::slice::from_ref(*candidate), height, hdr10_requested)
+                .is_some()
+        })
+}
+
 /// Cold ordinary output may acquire its first bounded window. Processed output
 /// still needs the complete executable processed recipe and production proof.
 pub(super) fn auto_bootstrap_encode_fallback(
@@ -4349,6 +4377,12 @@ async fn resolve_plan_for_principal_with_local_evidence(
                 constrained_manual_height.filter(|_| requested.is_none())
             {
                 exact_manual_encode_candidate(&catalog, manual_height, hdr10_requested)
+            } else if let Some(kept) = requested
+                .is_none()
+                .then(|| route_reopen_encode_candidate(&catalog, &body, hdr10_requested))
+                .flatten()
+            {
+                Some(kept)
             } else if requested.is_none() && body.height != Some(1440) {
                 (if let Some(snapshot) = snapshot {
                     crate::transcode::TranscodeManager::quality_facts_from_snapshot(snapshot)
@@ -4613,7 +4647,10 @@ async fn resolve_plan_for_principal_with_local_evidence(
     let bound = server_bound.then(|| {
         (
             request.candidate_context.take(),
-            std::mem::replace(&mut request.audio_index, requested_audio),
+            std::mem::replace(
+                &mut request.audio_index,
+                requested_audio.filter(|index| *index >= 0),
+            ),
         )
     });
     let fingerprint = match muxed_audio_intent.as_ref() {
@@ -9535,6 +9572,24 @@ pub(super) fn exact_release_class(route: &MediaSessionRoute) -> crate::transcode
     crate::transcode::ReleaseClass::from_transport(transport.as_deref())
 }
 
+/// What a client may read for a classified refusal. What the local indexer
+/// found can carry source paths and ffmpeg's stderr, and an engine attestation
+/// names the server's own files and tools: the client is told what the code
+/// means and nothing of the server's log. The caller logs `message`.
+pub(super) fn public_refusal_message<'a>(code: &str, message: &'a str) -> &'a str {
+    match code {
+        "vod_index_unavailable" => {
+            "this title has no fragment index on this node and will not get one \
+             until its source changes; play it through another engine"
+        }
+        "vod_engine_unattested" => {
+            "this server could not verify the media tools and fonts this start \
+             needs; try again"
+        }
+        _ => message,
+    }
+}
+
 pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
     if crate::transcode::is_catalog_input_error(&error) {
         return ApiError::typed(
@@ -9617,21 +9672,8 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
                 retry_after_seconds: crate::transcode::REPLACEMENT_WAIT_RETRY_AFTER_SECS,
             };
         }
-        // What the local indexer found can carry source paths and ffmpeg's
-        // stderr, and an engine attestation names the server's own files and
-        // tools. The WARN above keeps it; the client is told what the code
-        // means and nothing of the server's log.
-        let reason = match code {
-            "vod_index_unavailable" => {
-                "this title has no fragment index on this node and will not get one \
-                 until its source changes; play it through another engine"
-            }
-            "vod_engine_unattested" => {
-                "this server could not verify the media tools and fonts this start \
-                 needs; try again"
-            }
-            _ => reason,
-        };
+        // The WARN above keeps the refusal's own words.
+        let reason = public_refusal_message(code, reason);
         let (status, code) = match code {
             "vod_disabled" => (StatusCode::SERVICE_UNAVAILABLE, "vod_disabled"),
             "vod_index_pending" => (StatusCode::SERVICE_UNAVAILABLE, "vod_index_pending"),
