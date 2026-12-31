@@ -144,6 +144,8 @@ pub(super) enum ForwardRoute {
     Retained(Box<ForwardAuthority>),
     Fresh(Box<FreshAuthority>),
     Pending(Box<FreshAuthority>),
+    /// An End for a request no member's ledger, entry or pin names.
+    Unadmitted,
 }
 fn remote_operation_allowed(route: &ForwardRoute, operation: Operation) -> bool {
     match route {
@@ -156,7 +158,7 @@ fn remote_operation_allowed(route: &ForwardRoute, operation: Operation) -> bool 
                 )
         }
         ForwardRoute::Retained(_) => true,
-        ForwardRoute::Local => false,
+        ForwardRoute::Local | ForwardRoute::Unadmitted => false,
     }
 }
 
@@ -779,12 +781,17 @@ impl ForwardingRegistry {
         true
     }
     fn unpin_assigned(&self, authority: &FreshAuthority) {
+        self.unpin_request(&authority.principal, authority.request_id);
+    }
+    #[cfg(test)]
+    pub(super) fn pin_fixture(&self, mut authority: FreshAuthority, recipe: &[u8]) {
+        assert!(self.pin(&mut authority, recipe).is_ok(), "fixture pin");
+    }
+    pub(super) fn unpin_request(&self, principal: &PlaybackPrincipal, request: Uuid) {
         self.fresh
             .lock()
             .expect("Source forwarding candidate pins")
-            .retain(|pin| {
-                pin.principal != authority.principal || pin.request != authority.request_id
-            });
+            .retain(|pin| &pin.principal != principal || pin.request != request);
     }
     fn remove(&self, held: &Arc<HeldObligation>) {
         self.held
@@ -1508,6 +1515,12 @@ async fn route(
         })?;
         #[cfg(test)]
         eprintln!("Source forwarding route resolution succeeded");
+        if matches!(route, ForwardRoute::Unadmitted) {
+            // No owner exists to forward to. Settling here needs none: the
+            // Store decides this End against any claim still on its way.
+            trace.at("ingress.unadmitted_end");
+            return super::end_unadmitted(&state, &headers, &path, &bytes, deadline).await;
+        }
         if matches!(route, ForwardRoute::Local) {
             trace.at("ingress.local_retarget");
             // Every local attempt, including a retarget, carries the one
@@ -1562,6 +1575,7 @@ async fn route(
                 ForwardRoute::Pending(_) => "pending",
                 ForwardRoute::Retained(_) => "retained",
                 ForwardRoute::Local => "local",
+                ForwardRoute::Unadmitted => "unadmitted",
             }
         );
         let fresh_choice = matches!(&route, ForwardRoute::Fresh(_));
@@ -1669,7 +1683,7 @@ async fn route(
                 state.source_http_starts.forwarding.unpin_assigned(&fresh);
                 assigned
             }
-            ForwardRoute::Local => return Err(unavailable()),
+            ForwardRoute::Local | ForwardRoute::Unadmitted => return Err(unavailable()),
         };
         trace.request_id = Some(authority.request_id);
         trace.at("ingress.assignment");
