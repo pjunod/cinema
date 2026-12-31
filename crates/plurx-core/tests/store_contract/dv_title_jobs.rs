@@ -457,6 +457,15 @@ async fn title_scan_refusal_settles_the_demand_until_the_source_or_scanner_chang
             failed.last_error_code.as_deref(),
             Some("title_scan_refused")
         );
+        assert_eq!(
+            store
+                .job_overview(1_002, None)
+                .await
+                .expect("overview")
+                .causes,
+            vec![],
+            "{backend}: a verdict about the file is not a failure to attend to"
+        );
         let open = |scanner: String| {
             let store = Arc::clone(&store);
             async move {
