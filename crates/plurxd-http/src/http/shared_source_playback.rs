@@ -462,6 +462,7 @@ impl SourceEndOwner {
 #[derive(Clone, Copy)]
 struct SourceDirectTerminal {
     incarnation_id: Uuid,
+    confirmation_id: Uuid,
 }
 
 impl SourceStartRegistry {
@@ -506,6 +507,7 @@ impl SourceStartEntry {
                 .lock()
                 .expect("Source direct terminal observation") = Some(SourceDirectTerminal {
                 incarnation_id: owned.assignment.binding().incarnation_id(),
+                confirmation_id: superseded::confirmation(&owned.assignment),
             });
             result.replace(Err(SourceStartFailure::Unavailable))
         };
@@ -521,7 +523,7 @@ impl SourceStartEntry {
             session_id: published.as_ref().map(|p| p.session_id),
             control_epoch: published.as_ref().map(|p| p.control_epoch),
             state: "settled",
-            confirmation_id: Uuid::new_v4(),
+            confirmation_id: terminal.confirmation_id,
             settled: true,
         }
     }
@@ -590,9 +592,10 @@ impl SourceStartEntry {
             }
         })
     }
-    /// The joined Start returned without ever sending a claim. This process
-    /// owns nothing for it, which says nothing about another member: only the
-    /// Store can settle its End.
+    /// The joined Start returned without a claim of its own: it never sent
+    /// one, or the Store's answer wrote nothing for it. This process owns
+    /// nothing for it, which says nothing about another member or an earlier
+    /// boot: only the Store can settle its End.
     fn failed_before_claim(&self) -> bool {
         matches!(
             *self.task.joined.lock().expect("Source joined task"),
@@ -602,6 +605,7 @@ impl SourceStartEntry {
             SourceStartTaskStage::Registered
                 | SourceStartTaskStage::ReadingIntent { .. }
                 | SourceStartTaskStage::IntentReady { .. }
+                | SourceStartTaskStage::Unclaimed { .. }
         )
     }
     /// End's release. A claim whose outcome is unknown may have written no row
@@ -655,7 +659,10 @@ impl SourceStartEntry {
                 .expect("Source cleanup confirmation");
             confirmation.get_or_insert_with(|| match &cleanup {
                 SourceUninvokedCleanup::G1(assignment) => superseded::confirmation(assignment),
-                _ => Uuid::new_v4(),
+                SourceUninvokedCleanup::G0(_) | SourceUninvokedCleanup::UncertainG0 { .. } => {
+                    superseded::never_dispatched_confirmation(cleanup.incarnation())
+                }
+                SourceUninvokedCleanup::Unclaimed { .. } => Uuid::new_v4(),
             });
         }
         Ok((
@@ -1258,6 +1265,14 @@ async fn status(
             .source_http_starts
             .cleanup_entry(&hash, &viewer, &input.start),
     };
+    // An entry that claimed nothing cannot speak for a published lineage.
+    let entry = entry.and_then(|entry| {
+        if input.known.is_some() && entry.failed_before_claim() {
+            Err(SourceStartFailure::Unresolved)
+        } else {
+            Ok(entry)
+        }
+    });
     let entry = match entry {
         Ok(entry) => Ok(entry),
         // Cleanup-only observation of a superseded boot's incarnation: the
@@ -1431,7 +1446,14 @@ async fn end(
     let entry = match state
         .source_http_starts
         .cleanup_entry(&hash, &viewer, &input.start)
-    {
+        .and_then(|entry| {
+            // An entry that claimed nothing knows nothing about the request.
+            if entry.failed_before_claim() {
+                Err(SourceStartFailure::Unresolved)
+            } else {
+                Ok(entry)
+            }
+        }) {
         Ok(entry) => entry,
         // No entry in this process. A superseded boot of this node may have
         // owned it; that settles from durable rows, anything else refuses.
@@ -2679,8 +2701,15 @@ async fn own_start(
         SourceClaimOutcome::Acquired(binding) => binding,
         // A committed old claim/replay without this retained HTTP owner is an
         // unresolved restart outcome, never evidence of no physical activation.
-        SourceClaimOutcome::InFlight(_) | SourceClaimOutcome::Resolved { .. } => {
-            return Err(SourceStartFailure::Unresolved)
+        // An older claim's row holds the request, so this one wrote nothing.
+        // Its End must reach that claim, not wait on this entry.
+        SourceClaimOutcome::InFlight(binding) | SourceClaimOutcome::Resolved { binding, .. } => {
+            if binding.incarnation_id() != planned_incarnation {
+                entry.retain_stage(SourceStartTaskStage::Unclaimed {
+                    planned_incarnation,
+                });
+            }
+            return Err(SourceStartFailure::Unresolved);
         }
         // The request already ended under another incarnation (an End settled
         // it before this claim, or this is a late replay). The Store wrote

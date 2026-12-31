@@ -11,6 +11,10 @@ describes the state on the day it was written, and
 `tests/operations/test_status_pr_claims.py` keeps holding it to the same
 merged-pull-request rule it held in `STATUS.md`.
 
+## 2026-12-26 · Every node asked for the same DVR recording
+
+- **2026-12-26 · Every node asked for the same DVR recording:** Claude (E-0B34F3F79D). Indexing never raced, but each node queued its own request; noirr/plurx#3085 merged them. Now an unlinked recording is asked for less often as it ages, up to hourly. Next: review, lane, land. [Features](../FEATURES.md).
+
 ## 2026-12-25 · One method for shared video copies
 
 - **2026-12-25 · One method for shared video copies:** Claude, E-45279CB676. The bounded copy builds for Windows and the whole-film copy is deleted. Next: a first real Windows playback run ([Windows port status](WINDOWS-PORT-STATUS.md)).
@@ -18,6 +22,10 @@ merged-pull-request rule it held in `STATUS.md`.
 ## 2026-12-24 · Sign in a new device from a signed-in one
 
 - **2026-12-24 · Sign in a new device from a signed-in one:** Landed 2026-12-25 (#3000), not yet run on phones or TVs. [Design](../features/DEVICE-SIGN-IN.md).
+
+## 2026-12-23 · Shared playback in Activity
+
+- **2026-12-23 · Shared playback in Activity:** Owner Claude, effort `E-7EC9AA5091`, branch `claude/shared-playback-activity`. Activity lists every stream served over a share with its title, the server it is shared with and a viewer code, and an admin can stop it. Direct plays and growing copies were in no list; the rest had placeholder names. Reviewed by Fable; checks and landing are tracked on [#2961](http://forge.lan:3000/noirr/plurx/pulls/2961). [API](../API.md).
 
 ## 2026-11-18 · Developer tab cleanup
 

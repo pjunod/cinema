@@ -15,6 +15,10 @@ merged-pull-request rule it held in `STATUS.md`.
 
 - **2026-12-28 · A leader with a full disk hands over:** Claude (E-A7EC4CC907). A leader that cannot store a committed entry passes leadership to a healthy voter after 5 s, and entries behind it wait on disk instead of in memory. Landed 2026-12-29 in noirr/plurx#3174; nothing left to do. See [UNSTORABLE-ENTRIES.md](../cluster/UNSTORABLE-ENTRIES.md).
 
+## 2026-12-25 · Upgrades through SQLite v158 and v175
+
+- **2026-12-25 · Upgrades through SQLite v158 and v175:** Claude (E-D07FD2B7C4). The one-time history trims ran with foreign keys off and orphaned the deleted requests' rows, so the server refused to start. They now run with foreign keys on. Next: land, then reinstall on the affected Mac.
+
 ## 2026-11-18 · Settings → Cluster rebuilt
 
 - **2026-11-18 · Settings → Cluster rebuilt:** owner Claude, branch `claude/cluster-settings-layout`. Status strip, alert slot, nodes table with per-node drawers, one settings list with advisory readiness chips, ledger, Maintenance, Backup, log; no folds or tabs. PR #1798. ([operator docs](../OPERATIONS.md))
