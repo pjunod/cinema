@@ -672,7 +672,7 @@ function diagnoseHlsStartup(player){
     detail:`The browser rejected Play (${episode.playRejection.name}). Retry to issue a new playback request.`};
   if(episode?.state==='observation_unavailable')return {
     title:'Playback observation is unavailable.',
-    detail:'The movie clock and decoder advanced, but the browser did not deliver frame observations before the startup deadline. Presentation could not be verified. Playback continues; choose Try again to restart, or Close to leave playback.'};
+    detail:'The movie clock and decoder advanced, but the browser did not deliver frame observations before the startup deadline. Playback continues.'};
   const failure=episode&&episode.latestFailure;
   const explained=failure&&PlaybackPolicy.streamFailureOverlay(failure,Date.now());
   if(episode?.transport==='native'&&episode.state==='exhausted'&&failure?.message) return {
@@ -733,8 +733,10 @@ function concludeNativeHlsObservation(player,episode){
   for(const scopeIntent of intent==null?[null]:[null,intent])
     playbackSurfaceStep({observation_unavailable:owner,attached,intent:scopeIntent});
   const diagnosis=diagnoseHlsStartup(player);
+  // The stream goes on, so the notice offers nothing that would end it and
+  // leaves by its own timer.
   raisePlaybackSurface("degraded_notice",{title:diagnosis.title,detail:diagnosis.detail,
-    actions:["retry","close"],intent});
+    actions:[],intent});
   clientLog(Object.assign({level:'warn',event:'native_frame_observation',detail:'observation_unavailable_deadline',
     message:diagnosis.detail},playbackContext()));
   return true;

@@ -206,7 +206,7 @@ function fullOpenHarness() {
     shippedSource("unexecutedPlaybackDestinationSec"),
     shippedSource("playbackChangeRecipeKey"),
     shippedSource("playbackChangeAlreadyInFlight"),
-    shippedSource("requestPlaybackMediaChange"),shippedSource("executePlaybackMediaChange"),
+    shippedSource("returnToAttachedAttempt"),shippedSource("requestPlaybackMediaChange"),shippedSource("executePlaybackMediaChange"),
     shippedSource("streamGeneration"),shippedSource("transcodeOpts"),shippedSource("transcodeHeight"),shippedSource("sessionHeight"),
     shippedSource("browserAudioCodecs"),shippedSource("startCopyHls"),
     // The shipped gate: whether an automatic rung move may spend the offer
@@ -1418,7 +1418,7 @@ async function main() {
       shippedSource("samplePlaybackPresentationClock"),
       shippedSource("streamGeneration"),
       shippedSource("restartPendingPlaybackOpen"),
-      shippedSource("requestPlaybackMediaChange"),shippedSource("executePlaybackMediaChange"),
+      shippedSource("returnToAttachedAttempt"),shippedSource("requestPlaybackMediaChange"),shippedSource("executePlaybackMediaChange"),
       shippedSource("hasPendingPlaybackOpen"),shippedSource("playbackOwnsAttachedMedia"),
       shippedSource("beginPlaybackPreparation"),
       shippedSource("rememberPlaybackTransportIntent"),

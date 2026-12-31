@@ -389,7 +389,8 @@ function playbackProgressTick(v,p,frameSample=false){
         if(now-observer.since>=PERSISTENT_STALL_MS&&!observer.unavailable){
           observer.unavailable=true;
           clientLog(Object.assign({level:"warn",event:"native_frame_observation",detail:"observation_unavailable",
-            message:"Native clock and decode progressed without frame callbacks; presentation remains unproven."},playbackContext()));
+            message:"Native clock and decode progressed without frame callbacks; presentation remains unproven. "
+              +describePlaybackVideoFrameRequest(v)},playbackContext()));
         }
       }
       observer.clock=clock;observer.decoded=decoded;observer.frames=frames;

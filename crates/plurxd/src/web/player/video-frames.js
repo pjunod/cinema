@@ -45,7 +45,7 @@ function requestPlaybackVideoFrame(video,callback){
         if(video.paused?video.readyState<2:(video.seeking||video.readyState<3))return;
       }
       const generation=owner.generation,request={id:null,whileSeeking:!!video.seeking,
-        generation,src:video.src,currentSrc:video.currentSrc};
+        generation,src:video.src,currentSrc:video.currentSrc,at:performance.now()};
       owner.request=request;
       try{request.id=video.requestVideoFrameCallback((now,metadata)=>{
         if(owner.request!==request)return;
@@ -96,6 +96,13 @@ function requestPlaybackVideoFrame(video,callback){
   owner.subscribers.set(token,callback);
   try{owner.arm();}catch(error){owner.subscribers.delete(token);owner.release();throw error;}
   return token;
+}
+// What the browser was last asked for, for the log line about frames that never
+// came: an old request it holds unanswered, or none outstanding.
+function describePlaybackVideoFrameRequest(video){
+  const owner=PLAYBACK_VIDEO_FRAMES.get(video),request=owner&&owner.request;
+  return `request=${request?Math.round(performance.now()-request.at)+"ms":"none"};seeking=${request?.whileSeeking?"yes":"no"};`
+    +`subscribers=${owner?owner.subscribers.size:0};generation=${owner?owner.generation:0};ready=${video.readyState}`;
 }
 function cancelPlaybackVideoFrame(video,token){
   const owner=PLAYBACK_VIDEO_FRAMES.get(video);

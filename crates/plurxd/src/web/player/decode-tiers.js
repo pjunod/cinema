@@ -1882,6 +1882,7 @@ async function executePlaybackMediaChange(p,change){
     return true;
   }catch(e){
     if(!live()) return false;
+    returnToAttachedAttempt(p);
     if(change.naturalBoundary){
       if(p.abr) p.abr.switching=false;
       return false;

@@ -28,6 +28,17 @@ const SURFACE_ACTION_LABELS=Object.freeze({keep_waiting:"Keep waiting",retry:"Tr
 // a fault raised while a replacement is being prepared already belongs to the
 // replacement and a predecessor keeps its own.
 function playbackSurfaceGeneration(p){ return (p&&p.attemptId)||null; }
+// A refused change leaves the stream that was already attached. Every fault about
+// an attempt that never took the picture goes with that attempt, and the player
+// names the attached one again, so its own samples reach the presenter.
+function returnToAttachedAttempt(p){
+  const attempt=p&&p.mediaAttachment&&p.mediaAttachment.attempt;
+  if(!attempt||!attempt.id||attempt.id===p.attemptId) return;
+  const refused=new Set(PLAYBACK_SURFACE.state.faults.map(fault=>fault.attached));
+  refused.delete(null); refused.delete(attempt.id);
+  for(const generation of refused) playbackSurfaceStep({retire:generation});
+  p.attemptId=attempt.id; p.attemptReason=attempt.reason; p.attemptAt=attempt.at;
+}
 // The viewer request a fault belongs to, when it belongs to one. A committed
 // destination outlives the media element that was carrying it, which is exactly
 // what `controlSeek` already is.
