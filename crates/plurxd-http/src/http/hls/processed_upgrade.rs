@@ -15,7 +15,9 @@
 //! ([`super::preparation::stage_prepared_successor_as`]) and the control
 //! exchange offers it like any other. Compatible rolling split sessions can
 //! splice their picture at the verified transition and keep the audio.
-//! Every refusal leaves the ordinary session playing.
+//! Every refusal leaves the ordinary session playing. A refusal for capacity
+//! that other work holds is not a verdict on the session: the upgrade waits
+//! and tries again, at a bounded spacing, while the viewer is still watching.
 //!
 //! Cancellation: a release of the session ([`cancel_for_session`]), a newer
 //! session for the playback ([`cancel_for_playback`], from
@@ -44,6 +46,16 @@ pub(super) use qualification::tests::pending_qualification_fixture;
 /// not appeared by then is not one an upgrade should be spent on; the entry is
 /// dropped at the next registration, not by a timer.
 const FIRST_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long an upgrade refused for capacity is kept between two rendering
+/// exchanges. Its viewer has already been seen presenting the session, so a
+/// pause longer than [`FIRST_FRAME_WINDOW`] does not end it; a release or a
+/// newer session does.
+const CAPACITY_WAIT_RETENTION: std::time::Duration = std::time::Duration::from_secs(3_600);
+/// The first and the longest spacing between trials refused for capacity. A
+/// trial opens the source and may ask every eligible peer, and exchanges
+/// arrive every few seconds.
+const CAPACITY_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(15);
+const CAPACITY_RETRY_LONGEST: std::time::Duration = std::time::Duration::from_secs(60);
 /// Longer than any staged successor's own deadline, whose settlement is the
 /// last thing that can still decline it.
 const STAGED_RETENTION: std::time::Duration = std::time::Duration::from_secs(900);
@@ -180,11 +192,29 @@ pub(in crate::http) struct UpgradeIntent {
     pub(in crate::http) incumbent_receipt: Option<String>,
 }
 
+/// What a waiting upgrade keeps from a trial refused for capacity.
+struct CapacityWait {
+    /// No exchange starts another trial before this.
+    not_before: std::time::Instant,
+    /// Trials refused for capacity in a row, this one included.
+    refusals: u32,
+    /// Why, for the viewer, until the next trial.
+    report: ProcessingSkip,
+}
+
+/// The spacing after `refusals` consecutive capacity refusals.
+fn capacity_retry_delay(refusals: u32) -> std::time::Duration {
+    CAPACITY_RETRY_FIRST
+        .saturating_mul(1 << refusals.saturating_sub(1).min(8))
+        .min(CAPACITY_RETRY_LONGEST)
+}
+
 enum Entry {
     Waiting {
         intent: Box<UpgradeIntent>,
         registered: std::time::Instant,
         remote_owner_epoch: Option<i64>,
+        capacity: Option<CapacityWait>,
     },
     AwaitingQualification(Box<qualification::AwaitingQualification>),
     Skipped {
@@ -284,6 +314,10 @@ fn recorded_skip(session: &str, generation: &str) -> Option<ProcessingSkip> {
             | Entry::Staged {
                 report: Some(report),
                 ..
+            }
+            | Entry::Waiting {
+                capacity: Some(CapacityWait { report, .. }),
+                ..
             },
         ) if report.generation == generation => Some(report.clone()),
         Some(Entry::AwaitingQualification(wait)) if wait.report.generation == generation => {
@@ -326,6 +360,16 @@ pub(in crate::http) fn enhancement_status(
         blocking,
     };
     Some(match entry {
+        // Tried and refused for capacity: still pending, with the reason.
+        Entry::Waiting {
+            capacity: Some(wait),
+            ..
+        } => status(
+            "preparing",
+            Some(CAPACITY_BUSY),
+            Some(&viewer_reason(&wait.report.reason)),
+            None,
+        ),
         Entry::Waiting { .. } => status(
             "first_frame",
             None,
@@ -456,11 +500,24 @@ pub(in crate::http) fn register_confirmed_remote(
     }
 }
 
+/// How long a waiting entry is kept without a rendering exchange.
+fn waiting_window(capacity: &Option<CapacityWait>) -> std::time::Duration {
+    if capacity.is_some() {
+        CAPACITY_WAIT_RETENTION
+    } else {
+        FIRST_FRAME_WINDOW
+    }
+}
+
 fn register_waiting(intent: UpgradeIntent, remote_owner_epoch: Option<i64>) {
     let now = std::time::Instant::now();
     let mut entries = lock();
     entries.retain(|_, entry| match entry {
-        Entry::Waiting { registered, .. } => now.duration_since(*registered) < FIRST_FRAME_WINDOW,
+        Entry::Waiting {
+            registered,
+            capacity,
+            ..
+        } => now.duration_since(*registered) < waiting_window(capacity),
         Entry::AwaitingQualification(wait) => wait.recorded.elapsed() < qualification::RETENTION,
         Entry::Skipped { recorded, .. } => {
             now.duration_since(*recorded) < std::time::Duration::from_secs(86_400)
@@ -492,6 +549,7 @@ fn register_waiting(intent: UpgradeIntent, remote_owner_epoch: Option<i64>) {
             intent: Box::new(intent),
             registered: now,
             remote_owner_epoch,
+            capacity: None,
         },
     );
 }
@@ -535,6 +593,7 @@ fn take_waiting(
         intent,
         registered,
         remote_owner_epoch,
+        capacity,
     }) = entries.get(session_id)
     else {
         return None;
@@ -545,13 +604,20 @@ fn take_waiting(
     {
         return None;
     }
-    if registered.elapsed() >= FIRST_FRAME_WINDOW {
+    if registered.elapsed() >= waiting_window(capacity) {
         entries.remove(session_id);
+        return None;
+    }
+    if capacity
+        .as_ref()
+        .is_some_and(|wait| std::time::Instant::now() < wait.not_before)
+    {
         return None;
     }
     let Some(Entry::Waiting {
         intent,
         remote_owner_epoch,
+        capacity,
         ..
     }) = entries.remove(session_id)
     else {
@@ -577,6 +643,7 @@ fn take_waiting(
             cancelled,
             presented_at: std::time::Instant::now(),
             expected_owner_epoch: remote_owner_epoch,
+            capacity_refusals: capacity.map_or(0, |wait| wait.refusals),
         },
     ))
 }
@@ -592,6 +659,17 @@ pub(in crate::http) struct UpgradeRun {
     /// start for this long; see [`viewer_film_time_ms`].
     presented_at: std::time::Instant,
     expected_owner_epoch: Option<i64>,
+    /// Trials of this upgrade refused for capacity just before this run.
+    capacity_refusals: u32,
+}
+
+/// A reason as the registry keeps it.
+fn bounded_reason(reason: &str) -> String {
+    reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect()
 }
 
 impl UpgradeRun {
@@ -600,12 +678,15 @@ impl UpgradeRun {
     }
 
     /// Whether `outcome` only lost the playback's preparation slot to another
-    /// preparation, or found the store not answering: no verdict on this
-    /// session. The run itself (its session's release or supersession) was
-    /// not cancelled, so the session may still be upgraded.
+    /// preparation, found the store not answering, or found this node's
+    /// capacity held by other work: no verdict on this session. The run
+    /// itself (its session's release or supersession) was not cancelled, so
+    /// the session may still be upgraded.
     fn displaced(&self, outcome: &str) -> bool {
-        matches!(outcome, "cancelled" | SLOT_HELD | STORE_UNAVAILABLE)
-            && !self.cancelled.is_cancelled()
+        matches!(
+            outcome,
+            "cancelled" | SLOT_HELD | STORE_UNAVAILABLE | CAPACITY_BUSY
+        ) && !self.cancelled.is_cancelled()
     }
 
     /// Only displacement is retryable. A real staging refusal remains a
@@ -702,17 +783,63 @@ impl UpgradeRun {
                     intent,
                     registered: std::time::Instant::now(),
                     remote_owner_epoch: self.expected_owner_epoch,
+                    capacity: None,
                 },
             );
         }
     }
 
+    /// The trial was refused for capacity that other work holds. Keep why on
+    /// the running entry; [`Self::wait_for_capacity`] carries it to the wait.
+    fn capacity_busy(&self, reason: &str) {
+        let reason = bounded_reason(reason);
+        if let Some(Entry::Running {
+            incarnation_id,
+            claim,
+            report,
+            ..
+        }) = lock().get_mut(&self.session_id)
+        {
+            if *claim == self.claim {
+                *report = Some(ProcessingSkip {
+                    generation: incarnation_id.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+
+    /// [`Self::wait_again`] after a capacity refusal: the next trial waits
+    /// for a rendering exchange past a delay that grows to
+    /// [`CAPACITY_RETRY_LONGEST`], and the viewer keeps reading why.
+    fn wait_for_capacity(&self, intent: Box<UpgradeIntent>) {
+        let mut entries = lock();
+        let Some(Entry::Running { claim, report, .. }) = entries.get_mut(&self.session_id) else {
+            return;
+        };
+        if *claim != self.claim {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let refusals = self.capacity_refusals.saturating_add(1);
+        let capacity = report.take().map(|report| CapacityWait {
+            not_before: now + capacity_retry_delay(refusals),
+            refusals,
+            report,
+        });
+        entries.insert(
+            self.session_id.clone(),
+            Entry::Waiting {
+                intent,
+                registered: now,
+                remote_owner_epoch: self.expected_owner_epoch,
+                capacity,
+            },
+        );
+    }
+
     fn skipped(&self, reason: &str) {
-        let reason: String = reason
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(512)
-            .collect();
+        let reason = bounded_reason(reason);
         if reason.trim().is_empty() || self.cancelled.is_cancelled() {
             return;
         }
@@ -927,8 +1054,12 @@ pub(super) fn finish_upgrade_run(
     mut outcome: &'static str,
 ) -> &'static str {
     if run.displaced(outcome) {
+        if outcome == CAPACITY_BUSY {
+            run.wait_for_capacity(intent);
+        } else {
+            run.wait_again(intent);
+        }
         outcome = "displaced";
-        run.wait_again(intent);
     } else if outcome == "not_applicable" {
         // Report the end of this trial while its claim still owns the exact
         // session. A moved or cancelled claim cannot publish a refusal.
@@ -949,6 +1080,11 @@ const SLOT_HELD: &str = "slot_held";
 /// deadline: the store's state, not a verdict on the session, so the upgrade
 /// waits for a later exchange like a held slot does.
 const STORE_UNAVAILABLE: &str = "store_unavailable";
+
+/// The trial was refused for capacity other work holds, and no peer took it:
+/// the node's state, not a verdict on the session. The upgrade waits for a
+/// later exchange, spaced by [`capacity_retry_delay`].
+const CAPACITY_BUSY: &str = "capacity_busy";
 
 /// What the trial step answers; see [`run_upgrade_with`].
 pub(in crate::http) type TrialOutcome =
@@ -1537,8 +1673,9 @@ where
     // permit through the predecessor-yield handoff, and only once it is in
     // hand run the trial again, so the wait never comes out of the window's
     // own budget. Any other refusal, or an incumbent that cannot yield
-    // (another viewer reads it, no runway, it would still not fit), keeps
-    // today's decline.
+    // (another viewer reads it, no runway, it would still not fit), leaves
+    // the refusal as it is: held capacity waits for a later trial, which
+    // asks for the permit again.
     let mut incumbent_claim = None;
     let trial = match (trial, admission.needed()) {
         (Err(reason), Some(needed)) if !native_split => {
@@ -1613,6 +1750,12 @@ where
                     "processed upgrade waits: the store did not answer its planning read in time");
                 return STORE_UNAVAILABLE;
             }
+            // Read before a peer's answer is added to the reason. A bundle
+            // larger than the whole budget is the one capacity refusal that
+            // no released permit answers.
+            let capacity_busy = crate::transcode::vod_refusal(&reason).is_some_and(|(code, _)| {
+                code == crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED
+            }) && !admission.never_fits();
             #[cfg(target_os = "linux")]
             let reason = if let Some((_, local_reason)) = crate::transcode::vod_refusal(&reason)
                 .filter(|(code, _)| {
@@ -1658,8 +1801,9 @@ where
             } else {
                 reason
             };
-            // The adaptive refusal above is unwrapped to its local reason, so
-            // a busy reconstruction slot that no peer took still waits here.
+            // A busy reconstruction slot needs no spacing: `note_rendering`
+            // holds the upgrade until that slot frees. Once a peer has been
+            // asked too, it waits as held capacity below.
             #[cfg(target_os = "linux")]
             if crate::transcode::TranscodeManager::is_reconstruction_slot_busy(&reason) {
                 // Another playback took this worker's reconstruction slot
@@ -1668,6 +1812,13 @@ where
                 tracing::info!(target: "plurxd::http::hls", session = %session,
                     "processed upgrade waits: this worker's reconstruction slot is busy");
                 return SLOT_HELD;
+            }
+            if capacity_busy {
+                tracing::info!(target: "plurxd::http::hls", session = %session, %reason,
+                    retry_after_s = capacity_retry_delay(run.capacity_refusals.saturating_add(1)).as_secs(),
+                    "processed upgrade waits: other work holds this node's capacity");
+                run.capacity_busy(&reason);
+                return CAPACITY_BUSY;
             }
             tracing::warn!(target: "plurxd::http::hls", session = %session, %reason,
                 "processed upgrade declined; the ordinary session keeps playing");

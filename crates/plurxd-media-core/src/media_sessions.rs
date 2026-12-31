@@ -2956,7 +2956,6 @@ fn equivalent_fel_candidates_can_have_distinct_worker_identities() {
     assert!(!same_fel_output_contract(&requested, &actual));
 }
 
-#[cfg(target_os = "linux")]
 pub const ADAPTIVE_PROCESSED_CAPACITY_REFUSED: &str = "processed_worker_capacity";
 
 #[cfg(target_os = "linux")]

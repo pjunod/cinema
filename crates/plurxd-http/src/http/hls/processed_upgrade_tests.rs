@@ -667,6 +667,69 @@ fn an_upgrade_displaced_by_another_preparation_waits_for_the_free_slot() {
     assert!(!is_waiting(&session) && !is_running(&session));
 }
 
+/// 2026-12-30: a film resumed on Apple TV was refused because another play
+/// held the CPU threads, and stayed on the ordinary picture for good.
+#[test]
+fn a_capacity_refusal_waits_with_its_reason_and_retries_at_a_bounded_spacing() {
+    let make_due = |session: &str| match lock().get_mut(session) {
+        Some(Entry::Waiting {
+            capacity: Some(wait),
+            ..
+        }) => wait.not_before = std::time::Instant::now(),
+        _ => panic!("the upgrade waits for capacity"),
+    };
+    let spacing = |session: &str| match lock().get(session) {
+        Some(Entry::Waiting {
+            registered,
+            capacity: Some(wait),
+            ..
+        }) => wait.not_before.duration_since(*registered).as_secs(),
+        _ => panic!("the upgrade waits for capacity"),
+    };
+    let (_, session, incarnation) = waiting(73);
+    for expected in [15, 30, 60, 60] {
+        let (intent, run) = take_on_rendering(73, &session, &incarnation).expect("due");
+        run.capacity_busy("other work holds the threads");
+        assert_eq!(finish_upgrade_run(intent, run, CAPACITY_BUSY), "displaced");
+        assert_eq!(spacing(&session), expected);
+        // Neither exchange nor commit starts another trial before it is due.
+        assert!(take_on_rendering(73, &session, &incarnation).is_none());
+        assert!(take_on_first_frame(73, &session).is_none());
+        assert!(is_waiting(&session));
+        let status = enhancement_status(&session, &incarnation).expect("still pending");
+        assert_eq!(status.stage, "preparing");
+        assert_eq!(status.reason_code.as_deref(), Some("capacity_busy"));
+        assert_eq!(
+            status.reason.as_deref(),
+            Some("other work holds the threads")
+        );
+        let wire = status.owner_header().expect("bounded header");
+        assert_eq!(
+            EnhancementStatus::from_owner_wire(wire.as_bytes(), &incarnation),
+            Some(status)
+        );
+        assert_eq!(
+            processing_skip(&session, &incarnation).map(|skip| skip.reason),
+            Some("other work holds the threads".to_owned())
+        );
+        make_due(&session);
+    }
+    // The viewer was seen presenting, so a long pause does not end the wait.
+    match lock().get(&session) {
+        Some(Entry::Waiting { capacity, .. }) => {
+            assert_eq!(super::waiting_window(capacity), CAPACITY_WAIT_RETENTION);
+            assert_eq!(super::waiting_window(&None), FIRST_FRAME_WINDOW);
+        }
+        _ => panic!("the upgrade waits for capacity"),
+    }
+    // A release during the retried trial ends it.
+    let (intent, run) = take_on_rendering(73, &session, &incarnation).expect("due");
+    cancel_for_session(&session);
+    run.capacity_busy("other work holds the threads");
+    finish_upgrade_run(intent, run, CAPACITY_BUSY);
+    assert!(!is_waiting(&session) && !is_running(&session));
+}
+
 #[test]
 fn only_a_store_that_did_not_answer_is_a_planning_store_outage() {
     use crate::transcode::{

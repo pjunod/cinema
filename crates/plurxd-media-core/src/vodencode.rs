@@ -195,6 +195,7 @@ pub struct ProcessedTrialAdmission {
     #[cfg(any(target_os = "linux", test, feature = "test-support"))]
     _claim: std::sync::Mutex<Option<Arc<crate::vodserve::TrialClaim>>>,
     needed: std::sync::Mutex<Option<TranscodeResourceEstimate>>,
+    never_fits: std::sync::atomic::AtomicBool,
 }
 
 tokio::task_local! {
@@ -206,13 +207,20 @@ impl ProcessedTrialAdmission {
     pub fn with_claim(claim: Arc<crate::vodserve::TrialClaim>) -> Self {
         Self {
             _claim: std::sync::Mutex::new(Some(claim)),
-            needed: std::sync::Mutex::new(None),
+            ..Self::default()
         }
     }
 
     /// The bundle a capacity refusal asked for, if the trial reached admission.
     pub fn needed(&self) -> Option<TranscodeResourceEstimate> {
         *self.needed.lock().expect("trial admission")
+    }
+
+    /// Whether the bundle is larger than this node's whole software budget.
+    /// Both refusals carry the same capacity code, because a peer may still
+    /// take either; only this one no released permit can ever answer.
+    pub fn never_fits(&self) -> bool {
+        self.never_fits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(any(target_os = "linux", test, feature = "test-support"))]
@@ -276,6 +284,11 @@ pub async fn admit_processed_trial(
             .await
         }
     };
+    if let (Err(true), Some(scope)) = (&result, scoped.as_ref()) {
+        scope
+            .never_fits
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // Only the immediate foreground refusal names an incumbent that could
     // yield. A deadline spent waiting for background work to yield is not
     // this viewer's incumbent's doing, and a claim for it would end that
@@ -3426,6 +3439,22 @@ mod source_copy_admission_tests {
             Some(trial),
             "the refusal names the exact bundle"
         );
+        assert!(!scope.never_fits(), "held capacity can still be released");
+        let small = Arc::new(ProcessedTrialAdmission::default());
+        let refused = PROCESSED_TRIAL_ADMISSION
+            .scope(
+                Arc::clone(&small),
+                admit_processed_trial(
+                    &admissions,
+                    2,
+                    8,
+                    &trial,
+                    Instant::now() + std::time::Duration::from_secs(1),
+                ),
+            )
+            .await;
+        assert!(matches!(refused, Err(true)));
+        assert!(small.never_fits(), "a budget below the bundle is final");
         drop(incumbent);
         let token = admissions.reserve_for_handoff(&trial, std::time::Duration::from_secs(5));
         assert!(

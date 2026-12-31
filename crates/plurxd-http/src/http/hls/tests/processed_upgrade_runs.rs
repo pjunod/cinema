@@ -724,7 +724,12 @@ async fn auto_fel_refusal_reports_when_peer_selection_never_started() {
         },
     )
     .await;
-    assert_eq!(outcome, "declined");
+    assert_eq!(outcome, "capacity_busy");
+    assert_eq!(
+        super::processed_upgrade::finish_upgrade_run(intent, run, outcome),
+        "displaced"
+    );
+    assert!(super::processed_upgrade::is_waiting(&session_id));
     let skip = super::processed_upgrade::processing_skip(&session_id, &route.incarnation_id)
         .expect("the current ordinary generation has the viewer-safe reason");
     assert_eq!(
@@ -1353,6 +1358,54 @@ async fn a_trial_refused_by_its_own_incumbent_is_retried_with_that_permit() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "refused, then retried once");
     assert!(admitted.lock().expect("admitted").is_some(), "the retry admitted with the claim");
     assert_eq!(admissions.snapshot().reservations, 0, "the reservation was consumed");
+}
+
+/// Capacity another play holds is the node's state, so the upgrade waits; a
+/// bundle larger than the node's whole budget can never be admitted, so it
+/// is declined. Both refusals carry the same capacity code.
+#[tokio::test]
+async fn held_capacity_leaves_the_upgrade_waiting_and_a_small_budget_declines_it() {
+    use crate::admission::{Admissions, Priority, TranscodeResourceEstimate};
+    let trial = TranscodeResourceEstimate { hardware_slot: true, cpu_threads: 10, decoder_threads: Some(1) };
+    for (budget, expected, completed) in [(11, "capacity_busy", "displaced"), (8, "declined", "declined")] {
+        let dir = crate::test_tempdir().expect("state dir");
+        let playback = unique_playback_id("upgrade-held-capacity");
+        let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+        let (intent, run, _) = upgrade_after_playing_to(&fixture, &session_id, &route, 600_000).await;
+        assert!(!intent.auto_policy, "no peer is asked");
+        let admissions = Admissions::new();
+        let _other_play = admissions
+            .try_admit_bundle(2, budget, &TranscodeResourceEstimate {
+                hardware_slot: false, cpu_threads: 3, decoder_threads: None }, Priority::Live)
+            .expect("another play");
+        let outcome = super::processed_upgrade::run_upgrade_with_incumbent(
+            &fixture.state,
+            &intent,
+            &run,
+            |_request, _recovery| {
+                let admissions = admissions.clone();
+                async move {
+                    crate::vodencode::admit_processed_trial(&admissions, 2, budget, &trial,
+                        std::time::Instant::now() + std::time::Duration::from_secs(1)).await
+                        .map(|_| None)
+                        .map_err(|_| crate::transcode::vod_refusal_error(
+                            crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED,
+                            "the threads are not available"))
+                }
+            },
+            // This viewer's own stream cannot free enough.
+            |_incarnation, _needed| std::future::ready(None),
+        )
+        .await;
+        assert_eq!(outcome, expected, "budget {budget}");
+        assert_eq!(super::processed_upgrade::finish_upgrade_run(intent, run, outcome), completed);
+        assert_eq!(super::processed_upgrade::is_waiting(&session_id), budget == 11);
+        let status = super::processed_upgrade::enhancement_status(&session_id, &route.incarnation_id)
+            .expect("the viewer reads why");
+        assert_eq!(status.stage, if budget == 11 { "preparing" } else { "declined" });
+        assert_eq!(status.reason.as_deref(), Some("the threads are not available"));
+        super::processed_upgrade::cancel_for_session(&session_id);
+    }
 }
 
 /// A claim that closes during the retried trial (a seek past the incumbent's

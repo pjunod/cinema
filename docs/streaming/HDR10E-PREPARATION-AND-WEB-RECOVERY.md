@@ -337,6 +337,14 @@ gives back what it took. Once the successor is staged under the claim's
 incarnation, the preparation slot binds the handoff as for any staged
 successor, until commit, abort or rejection.
 
+When the capacity stays held (another play has it, or this viewer's stream
+cannot yield yet) and no peer takes the work, the upgrade waits instead of
+declining. The next trial starts on a rendering exchange at least 15 s later,
+then 30 s, then every 60 s, and may claim the incumbent's permit again. The
+viewer reads `preparing` with the reason meanwhile. A bundle larger than the
+node's whole software budget is still declined, because no released permit can
+admit it.
+
 ## Review and acceptance
 
 Astra independently reviewed causal claims and changes. Its rejected
