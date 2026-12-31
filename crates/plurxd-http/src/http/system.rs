@@ -3048,12 +3048,9 @@ async fn settings_dto(
     // *enabled* on all three.
     let offline_enabled =
         plurx_core::store::stored_switch(setting(keys::OFFLINE_ENABLED).as_deref(), true);
-    // Read exactly the way `TranscodeManager::num_setting` reads them, zero
-    // included. A stored zero is a real answer for the hardware cap — "this
-    // GPU is doing something else" — and the admission path already honours
-    // it, so coercing it to the default here would make the page report
-    // capacity a node does not have. Anything the reader would fall back on,
-    // this falls back on too.
+    // The stored numbers, zero included: a stored zero is a real answer for
+    // the hardware cap ("this GPU is doing something else"). Under Automatic
+    // the number is kept only for older releases and admission ignores it.
     let transcode_stored = |value: Option<String>, default: usize| {
         value
             .and_then(|value| value.trim().parse::<i64>().ok())

@@ -290,7 +290,7 @@ test('Reservations keep unknown task and memory peaks distinct from reserved min
 test('Reservations say whether video producers are isolated, and why not',()=>{
   const h=harness();
   const card=producer_containment=>h.systemResourcesCard({platform:'linux',resource_ownership:{state:'available',producer_containment}},null);
-  assert.match(card({available:true,reason:null}),/<span>Process isolation<\/span><span>Available · supported video producers run in bounded cgroups<\/span>/);
+  assert.match(card({available:true,reason:null}),/<span>Process isolation<\/span><span>Available · supported video producers can run in bounded cgroups<\/span>/);
   const off=card({available:false,reason:'native containment requires <Landlock>'});
   assert.match(off,/<span>Process isolation<\/span><span>Off · video producers run as ordinary processes: native containment requires &lt;Landlock&gt;<\/span>/);
   assert.doesNotMatch(off,/<Landlock>|system-bad/);

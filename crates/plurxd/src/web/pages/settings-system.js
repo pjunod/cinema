@@ -581,7 +581,7 @@ function resourceReservationsRow(owner){
       :plan===null?["Planning work","Unavailable; no empty inventory is implied"]:null,
     Array.isArray(cleanup)&&!cleanup.length?["Copy cleanup","None held"]:null,
     ["Startup custody",custody===true?'<span class="system-warn">Unreconciled</span> · held and charged; only that job’s resources are withheld, everything else serves':custody===false?"Nothing unreconciled":"Unknown"],
-    containment?["Process isolation",containment.available===true?"Available · supported video producers run in bounded cgroups":containment.available===false?`Off · video producers run as ordinary processes: ${containment.reason?esc(containment.reason):resourceUnknown()}`:resourceUnknown()]:null,
+    containment?["Process isolation",containment.available===true?"Available · supported video producers can run in bounded cgroups":containment.available===false?`Off · video producers run as ordinary processes: ${containment.reason?esc(containment.reason):resourceUnknown()}`:resourceUnknown()]:null,
     ["Service history",history?`${resourcePlural(history.classes,"class","classes")} · ${resourceCount(history.recent_classes)===null?resourceUnknown():esc(history.recent_classes)} recent · ${history.storage?esc(history.storage):resourceUnknown()}`:"Unknown"],
     latest?["Latest sample",latestText]:history?["Latest sample","None recorded"]:null,
   ]);

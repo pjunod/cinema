@@ -164,14 +164,14 @@ impl TranscodeManager {
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let default_threads = crate::admission::software_budget();
         let encoder = Encoder::Software;
+        let limits = super::CapacityLimits::of_snapshot(&planning.capacity, &planning.settings);
         let software_threads = crate::vodencode::frozen_software_threads(
             &Workload::of(file, target_height),
-            Self::parse_num_setting(
-                planning
-                    .capacity
-                    .admission_value(&planning.settings, keys::SW_POOL_THREADS),
-                default_threads,
-            ),
+            if limits.software_saved {
+                limits.software
+            } else {
+                default_threads
+            },
         );
         let mut options = self.live_lookup_options(
             self.rate_control_snapshot(),

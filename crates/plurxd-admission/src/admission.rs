@@ -423,8 +423,9 @@ pub enum RefusalCause {
     Capacity { hardware: bool, software: bool },
 }
 
-/// One refusal, with the figures read under the lock that decided it. The used
-/// figures leave out a reservation that the refused caller itself held.
+/// One refusal, with the figures read under the lock that decided it. A caller
+/// that waits returns its last refusal, so its figures are from that attempt.
+/// The used figures leave out a reservation that the refused caller itself held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BundleRefusal {
     pub cause: RefusalCause,
@@ -2769,6 +2770,70 @@ impl CopyMemoryPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_says_which_rule_or_resource_refused() {
+        let refusal = |cause| BundleRefusal {
+            cause,
+            hardware_needed: 1,
+            hardware_used: 2,
+            hardware_limit: 2,
+            software_needed: 5,
+            software_used: 7,
+            software_budget: 11,
+        };
+        for (cause, text) in [
+            (
+                RefusalCause::Request,
+                "the request does not fit this server's limits",
+            ),
+            (
+                RefusalCause::PlaybackTrial,
+                "a playback trial is using this server alone",
+            ),
+            (
+                RefusalCause::Family,
+                "a playback larger than the CPU budget is running alone",
+            ),
+            (
+                RefusalCause::BackgroundYielding,
+                "background work has not made room yet",
+            ),
+            (RefusalCause::Turn, "other work goes first"),
+            (
+                RefusalCause::Capacity {
+                    hardware: true,
+                    software: true,
+                },
+                "2 of 2 GPU sessions are in use and 7 of 11 CPU threads are in use",
+            ),
+        ] {
+            assert_eq!(refusal(cause).to_string(), text);
+        }
+
+        let threads = |cpu_threads| TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads,
+            decoder_threads: None,
+        };
+        let pool = Admissions::new();
+        let cause = |cpu, priority| {
+            pool.admit_bundle_claiming(1, 4, &threads(cpu), priority, None)
+                .expect_err("refused")
+                .cause
+        };
+        assert_eq!(cause(5, Priority::Companion), RefusalCause::Request);
+        let _background = pool
+            .try_admit_bundle(1, 4, &threads(4), Priority::Background)
+            .expect("idle pool");
+        assert_eq!(
+            cause(1, Priority::Background),
+            RefusalCause::Capacity {
+                hardware: false,
+                software: true,
+            }
+        );
+    }
 
     #[test]
     fn exclusive_background_keeps_other_background_out_until_released() {

@@ -17,7 +17,24 @@ impl CapacityLimits {
         let (hardware, software) = plurx_core::resource_settings::admission_pair(store)
             .await
             .unwrap_or_default();
-        let saved = |value: Option<String>| -> Option<usize> {
+        Self::resolve(hardware.as_deref(), software.as_deref())
+    }
+
+    /// The same limits from a snapshot a plan was accepted from. Its settings
+    /// still hold the raw numbers; only its verified modes say which of them
+    /// count.
+    pub(crate) fn of_snapshot(
+        capacity: &plurx_core::store::PlanningCapacity,
+        settings: &std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        Self::resolve(
+            capacity.admission_value(settings, keys::MAX_HW_SESSIONS),
+            capacity.admission_value(settings, keys::SW_POOL_THREADS),
+        )
+    }
+
+    fn resolve(hardware: Option<&str>, software: Option<&str>) -> Self {
+        let saved = |value: Option<&str>| -> Option<usize> {
             value.and_then(|value| value.trim().parse().ok())
         };
         let (hardware, software) = (saved(hardware), saved(software));
@@ -360,12 +377,10 @@ impl TranscodeManager {
         plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> usize {
         match plan {
-            Some(plan) => Self::parse_num_setting(
-                plan.snapshot
-                    .capacity
-                    .admission_value(&plan.snapshot.settings, keys::SW_POOL_THREADS),
-                crate::admission::software_budget(),
-            ),
+            Some(plan) => {
+                CapacityLimits::of_snapshot(&plan.snapshot.capacity, &plan.snapshot.settings)
+                    .software
+            }
             None => self.software_budget().await,
         }
     }

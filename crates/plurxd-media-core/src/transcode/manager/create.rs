@@ -5100,8 +5100,7 @@ impl TranscodeManager {
                         limits.hardware, limits.software, &processed_resources,
                         admission_deadline.into_std()).await
                         .map_err(|refusal| {
-                            let message = refusal.processed_message(&processed_resources, helper_threads,
-                                limits.software, limits.hardware_saved, limits.software_saved);
+                            let message = refusal.processed_message(&processed_resources, helper_threads, limits);
                             if processed_trial {
                                 vod_refusal_error("processed_worker_capacity", message)
                             } else {

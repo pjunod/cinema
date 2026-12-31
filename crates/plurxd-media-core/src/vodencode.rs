@@ -184,9 +184,7 @@ impl FrozenRefusal {
         self,
         resources: &TranscodeResourceEstimate,
         renderer_threads: usize,
-        software_budget: usize,
-        hardware_saved: bool,
-        software_saved: bool,
+        limits: crate::transcode::CapacityLimits,
     ) -> String {
         use crate::admission::RefusalCause;
         let needs = format!(
@@ -203,8 +201,9 @@ impl FrozenRefusal {
         };
         match self {
             Self::OverBudget => format!(
-                "{needs} and this server's software encoder budget is {software_budget}{}",
-                saved(&[(software_saved, "CPU")])
+                "{needs} and this server's software encoder budget is {}{}",
+                limits.software,
+                saved(&[(limits.software_saved, "CPU")])
             ),
             Self::NotReady => format!("{needs}; no capacity was handed over in time"),
             Self::Pool(refusal) => {
@@ -215,8 +214,8 @@ impl FrozenRefusal {
                 format!(
                     "{needs}; {refusal}{}",
                     saved(&[
-                        (hardware && hardware_saved, "GPU session"),
-                        (software && software_saved, "CPU"),
+                        (hardware && limits.hardware_saved, "GPU session"),
+                        (software && limits.software_saved, "CPU"),
                     ])
                 )
             }
@@ -3321,7 +3320,16 @@ mod source_copy_admission_tests {
             .await
             .expect_err("refused");
             assert_eq!(
-                refusal.processed_message(&graph, 4, budget, saved.0, saved.1),
+                refusal.processed_message(
+                    &graph,
+                    4,
+                    crate::transcode::CapacityLimits {
+                        hardware: hardware_limit,
+                        software: budget,
+                        hardware_saved: saved.0,
+                        software_saved: saved.1,
+                    }
+                ),
                 format!("{needs}{expected}")
             );
         }

@@ -1386,21 +1386,11 @@ impl TranscodeManager {
             }
         };
         let (hardware_used, hardware_max, software_max) = match snapshot {
-            Some(snapshot) => (
-                self.admissions.in_use(),
-                Self::parse_num_setting(
-                    snapshot
-                        .capacity
-                        .admission_value(&snapshot.settings, keys::MAX_HW_SESSIONS),
-                    DEFAULT_MAX_HW_SESSIONS,
-                ),
-                Self::parse_num_setting(
-                    snapshot
-                        .capacity
-                        .admission_value(&snapshot.settings, keys::SW_POOL_THREADS),
-                    crate::admission::software_budget(),
-                ),
-            ),
+            Some(snapshot) => {
+                let limits =
+                    super::CapacityLimits::of_snapshot(&snapshot.capacity, &snapshot.settings);
+                (self.admissions.in_use(), limits.hardware, limits.software)
+            }
             None => {
                 let (used, max) = self.hardware_slots().await;
                 (used, max, self.software_budget().await)
