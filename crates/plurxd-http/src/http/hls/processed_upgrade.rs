@@ -1535,6 +1535,7 @@ async fn run_upgrade(
                 .claim_incumbent_permit(&intent.session_id, &incarnation, needed)
                 .await
         },
+        &StageAtPeers,
     )
     .await
 }
@@ -1813,7 +1814,23 @@ pub(in crate::http) async fn run_upgrade_with<F, Fut>(
     state: &AppState,
     intent: &UpgradeIntent,
     run: &UpgradeRun,
+    run_trial: F,
+) -> &'static str
+where
+    F: FnMut(crate::transcode::SessionRequest, crate::transcode::SessionRecoveryIdentity) -> Fut,
+    Fut: std::future::Future<Output = TrialOutcome>,
+{
+    run_upgrade_with_peers(state, intent, run, run_trial, &StageAtPeers).await
+}
+
+/// [`run_upgrade_with`] with the peers' answer supplied too.
+#[cfg(test)]
+pub(in crate::http::hls) async fn run_upgrade_with_peers<F, Fut>(
+    state: &AppState,
+    intent: &UpgradeIntent,
+    run: &UpgradeRun,
     mut run_trial: F,
+    peers: &impl PeerStage,
 ) -> &'static str
 where
     F: FnMut(crate::transcode::SessionRequest, crate::transcode::SessionRecoveryIdentity) -> Fut,
@@ -1832,6 +1849,7 @@ where
                 .claim_incumbent_permit(&intent.session_id, &incarnation, needed)
                 .await
         },
+        peers,
     )
     .await
 }
@@ -1860,11 +1878,13 @@ where
         plan_upgrade(state, intent, run).await,
         |request, recovery, _| run_trial(request, recovery),
         claim_incumbent,
+        &StageAtPeers,
     )
     .await
 }
 
-async fn run_upgrade_with_claim<F, Fut, C, CFut>(
+#[allow(clippy::too_many_arguments)]
+async fn run_upgrade_with_claim<F, Fut, C, CFut, P>(
     state: &AppState,
     intent: &UpgradeIntent,
     run: &UpgradeRun,
@@ -1872,6 +1892,7 @@ async fn run_upgrade_with_claim<F, Fut, C, CFut>(
     plan: TrialPlan,
     mut run_trial: F,
     claim_incumbent: C,
+    peers: &P,
 ) -> &'static str
 where
     F: FnMut(
@@ -1882,6 +1903,7 @@ where
     Fut: std::future::Future<Output = TrialOutcome>,
     C: FnOnce(String, crate::admission::TranscodeResourceEstimate) -> CFut,
     CFut: std::future::Future<Output = Option<crate::vodserve::IncumbentPermitClaim>>,
+    P: PeerStage,
 {
     let (peers_only, ask_busy_peers, room_seen_here) = match plan {
         TrialPlan::Local {
@@ -2229,6 +2251,7 @@ where
                     };
                     let remote = peer_budget
                         .scope(ask_peers(
+                            peers,
                             state,
                             intent,
                             run,
@@ -2529,7 +2552,7 @@ where
 
 // Off Linux no peer can be asked, so only tests make most of these.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-enum DeferredFelPeerFailure {
+pub(in crate::http::hls) enum DeferredFelPeerFailure {
     NotEvaluated(String),
     NoEligibleOffer,
     /// Every eligible peer advertises that it is full.
@@ -2597,19 +2620,70 @@ fn recipe_unverified(code: Option<&str>) -> bool {
 }
 
 /// A test's own answer for the peers a trial selected.
-#[cfg(test)]
-type PeerStep = Arc<
-    dyn Fn(
-            &UpgradeRun,
-            &[crate::media_pool::DeferredFelPeer],
-        ) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure>
-        + Send
-        + Sync,
->;
+/// One trial's question to the peers it selected.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub(in crate::http::hls) struct PeerAsk<'a> {
+    state: &'a AppState,
+    intent: &'a UpgradeIntent,
+    run: &'a UpgradeRun,
+    pending: &'a super::preparation::PendingCandidateGuard,
+    route: &'a MediaSessionRoute,
+    predecessor: &'a RemoteStartRequest,
+    source: &'a MediaFile,
+    projected: Option<&'a plurx_core::playback::candidate::QualityCandidate>,
+    workers: &'a [crate::media_pool::DeferredFelPeer],
+}
 
-#[cfg(test)]
-tokio::task_local! {
-    static PEER_STEP: PeerStep;
+/// How a trial stages its successor at the peers it selected. Production
+/// passes [`StageAtPeers`]; it is an argument of the run, like the trial.
+pub(in crate::http::hls) trait PeerStage: Sync {
+    fn stage(
+        &self,
+        ask: PeerAsk<'_>,
+    ) -> impl std::future::Future<
+        Output = Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure>,
+    > + Send;
+}
+
+/// The real placement: only Linux builds prepare FEL at a peer.
+struct StageAtPeers;
+
+impl PeerStage for StageAtPeers {
+    #[cfg(target_os = "linux")]
+    async fn stage(
+        &self,
+        ask: PeerAsk<'_>,
+    ) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
+        let deadline = crate::media_pool::create_preparation_deadline().ok_or_else(|| {
+            DeferredFelPeerFailure::NotEvaluated(
+                "the original deferred FEL preparation cutoff is absent".into(),
+            )
+        })?;
+        crate::media_pool::create_remote_grant(deadline)
+            .map_err(|error| DeferredFelPeerFailure::NotEvaluated(error.to_string()))?;
+        stage_remote_fel_after_capacity_refusal(
+            ask.state,
+            ask.intent,
+            ask.run,
+            ask.pending,
+            ask.route,
+            ask.predecessor,
+            ask.source,
+            ask.projected,
+            deadline,
+            ask.workers,
+        )
+        .await
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn stage(
+        &self,
+        _ask: PeerAsk<'_>,
+    ) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
+        Err(DeferredFelPeerFailure::NoEligibleOffer)
+    }
 }
 
 /// The peers this trial asks, in order.
@@ -2639,6 +2713,7 @@ async fn select_peers(
 /// Stage the successor at a peer with room for it.
 #[allow(clippy::too_many_arguments)]
 async fn ask_peers(
+    peers: &impl PeerStage,
     state: &AppState,
     intent: &UpgradeIntent,
     run: &UpgradeRun,
@@ -2654,51 +2729,8 @@ async fn ask_peers(
     if budget_spent > PEER_TRIAL_LATEST_START {
         return Err(DeferredFelPeerFailure::TooLate);
     }
-    let answer = ask_selected_peers(
-        state,
-        intent,
-        run,
-        pending,
-        route,
-        predecessor,
-        source,
-        projected,
-        &workers,
-    )
-    .await;
-    if answer.is_err() && !pending.cancelled() {
-        run.peers_failed(&workers);
-    }
-    answer
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-#[allow(clippy::too_many_arguments)]
-async fn ask_selected_peers(
-    state: &AppState,
-    intent: &UpgradeIntent,
-    run: &UpgradeRun,
-    pending: &super::preparation::PendingCandidateGuard,
-    route: &MediaSessionRoute,
-    predecessor: &RemoteStartRequest,
-    source: &MediaFile,
-    projected: Option<&plurx_core::playback::candidate::QualityCandidate>,
-    workers: &[crate::media_pool::DeferredFelPeer],
-) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
-    #[cfg(test)]
-    if let Ok(step) = PEER_STEP.try_with(Arc::clone) {
-        return step(run, workers);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let deadline = crate::media_pool::create_preparation_deadline().ok_or_else(|| {
-            DeferredFelPeerFailure::NotEvaluated(
-                "the original deferred FEL preparation cutoff is absent".into(),
-            )
-        })?;
-        crate::media_pool::create_remote_grant(deadline)
-            .map_err(|error| DeferredFelPeerFailure::NotEvaluated(error.to_string()))?;
-        stage_remote_fel_after_capacity_refusal(
+    let answer = peers
+        .stage(PeerAsk {
             state,
             intent,
             run,
@@ -2707,14 +2739,13 @@ async fn ask_selected_peers(
             predecessor,
             source,
             projected,
-            deadline,
-            workers,
-        )
-        .await
+            workers: &workers,
+        })
+        .await;
+    if answer.is_err() && !pending.cancelled() {
+        run.peers_failed(&workers);
     }
-    // No build but Linux prepares FEL at a peer.
-    #[cfg(not(target_os = "linux"))]
-    Err(DeferredFelPeerFailure::NoEligibleOffer)
+    answer
 }
 
 #[cfg(target_os = "linux")]

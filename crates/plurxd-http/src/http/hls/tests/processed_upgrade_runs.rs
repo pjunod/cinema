@@ -1471,8 +1471,7 @@ impl FullNode {
             self.user_id, &self.session, &self.route.incarnation_id)?;
         intent.auto_policy = true;
         let state = &self.fixture.state;
-        let outcome = super::processed_upgrade::tests::with_peer_answer(answer, &self.asked,
-            super::processed_upgrade::run_upgrade_with(state, &intent, &run,
+        let outcome = super::processed_upgrade::run_upgrade_with_peers(state, &intent, &run,
                 |request, _recovery| {
                     self.trials.lock().expect("trials").push(request.start_seconds);
                     async move {
@@ -1482,7 +1481,7 @@ impl FullNode {
                             std::time::Instant::now() + std::time::Duration::from_secs(1)).await?;
                         Err("the test stops after admission".to_owned())
                     }
-                })).await;
+                }, &super::processed_upgrade::tests::AnsweringPeers { answer, asked: &self.asked }).await;
         if outcome == "staged" {
             // The successor the peer step's answer stands for.
             let (successor, _, _) =

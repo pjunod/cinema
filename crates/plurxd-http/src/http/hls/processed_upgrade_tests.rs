@@ -777,20 +777,23 @@ pub(in crate::http::hls) enum PeerAnswer {
     LeftOpen(plurx_core::playback_principal::PlaybackPrincipal),
 }
 
-/// Run `upgrade` with its peer step answering `answer`, and record the peers
-/// each trial selected.
-pub(in crate::http::hls) async fn with_peer_answer<F: std::future::Future>(
-    answer: PeerAnswer,
-    asked: &Arc<std::sync::Mutex<Vec<Vec<String>>>>,
-    upgrade: F,
-) -> F::Output {
-    let asked = Arc::clone(asked);
-    let step: PeerStep = Arc::new(move |run, workers| {
-        asked
+/// Peers that answer `answer`, and the ones each trial selected.
+pub(in crate::http::hls) struct AnsweringPeers<'a> {
+    pub(in crate::http::hls) answer: PeerAnswer,
+    pub(in crate::http::hls) asked: &'a std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl PeerStage for AnsweringPeers<'_> {
+    async fn stage(
+        &self,
+        ask: PeerAsk<'_>,
+    ) -> Result<super::super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
+        let PeerAsk { run, workers, .. } = ask;
+        self.asked
             .lock()
             .expect("asked")
             .push(workers.iter().map(|peer| peer.node_id.clone()).collect());
-        match &answer {
+        match &self.answer {
             PeerAnswer::Staged => Ok(super::super::preparation::PreparationStageOutcome::Staged),
             PeerAnswer::RecipeUnverified => {
                 assert!(recipe_unverified(Some("processed_recipe_unverified")));
@@ -812,8 +815,7 @@ pub(in crate::http::hls) async fn with_peer_answer<F: std::future::Future>(
                 Err("the attempt was not confirmed closed".into())
             }
         }
-    });
-    PEER_STEP.scope(step, upgrade).await
+    }
 }
 
 fn waiting_memory(session: &str) -> SharedCapacityMemory {
