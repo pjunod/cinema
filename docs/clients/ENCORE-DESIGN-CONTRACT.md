@@ -273,8 +273,8 @@ Rules:
   television with none says so.
 - Full screen on a phone or tablet has `Captions` when the stream carries
   subtitle tracks. A television's has no Subtitles or Audio control.
-- While a channel is being joined, Stop and `More` work and the other
-  controls wait, dimmed in their places.
+- While a channel is being joined, Stop and `More` work, and `Pause` and
+  `From start` wait, dimmed in their places.
 - Wherever Live TV's four views are shown on a phone or tablet, the channel
   guide is under `More`: the `Guide` segment there is the antenna's guide.
   A Channels page of its own has an `On now` and `Guide` switch.
