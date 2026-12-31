@@ -1287,11 +1287,13 @@ pub struct FragmentReader {
 
 mod bounded_reader;
 mod child_iter;
+mod empty_sample_table;
 mod init_view;
 mod memory;
 mod metadata_track;
 pub use bounded_reader::{BoundedFragmentReader, FragmentReaderBounds};
 use child_iter::iter_children;
+pub(crate) use empty_sample_table::clear_unused_sample_times;
 pub use init_view::BorrowedInit;
 
 impl FragmentReader {
