@@ -2095,11 +2095,10 @@ async fn sharing_source_unadmitted_end_accepts_the_credential_its_rotation_repla
         .is_none());
 }
 
-/// Fences share the bounded binding table with playbacks. One grant can hold
-/// only its own allowance, and an expired fence gives its row back; rows a
-/// claim wrote are never pruned.
+/// One grant writes only its own allowance of fences a day, and the allowance
+/// comes back without deleting a fence: a Start may arrive at any age.
 #[tokio::test]
-async fn sharing_source_unadmitted_fences_are_bounded_and_expire() {
+async fn sharing_source_unadmitted_fences_are_bounded_by_day_and_never_pruned() {
     let store = SqliteStore::open_in_memory().expect("memory store");
     let (grant, key) = setup(&store).await;
     let real = intent(&store, grant, &key, "real").await;
@@ -2123,7 +2122,7 @@ async fn sharing_source_unadmitted_fences_are_bounded_and_expire() {
         credential_hash: template.credential_hash.clone(),
         viewer_key: template.viewer_key.clone(),
         request_fingerprint: template.request_fingerprint.clone(),
-        playback_id: template.playback_id.clone(),
+        playback_id: format!("p-fence-{index}"),
         source_server_id: template.source_server_id,
         catalogue_epoch: template.catalogue_epoch,
         library_id: template.library_id.clone(),
@@ -2154,17 +2153,256 @@ async fn sharing_source_unadmitted_fences_are_bounded_and_expire() {
         count(&store, "sharing_source_session_bindings").await,
         MAX_GRANT_FENCES + 2
     );
-    let later = now + FENCE_RETENTION_MS + 1;
+    let later = now + GRANT_START_WINDOW_MS + 1;
     assert!(fence_unadmitted(&store, &request(MAX_GRANT_FENCES), later)
         .await
-        .expect("after expiry")
+        .expect("next day")
         .is_some());
     assert_eq!(
         count(&store, "sharing_source_session_bindings").await,
-        3,
-        "both claims and the new fence"
+        MAX_GRANT_FENCES + 3,
+        "every fence and both claims stand"
+    );
+    let late = intent(&store, grant, &key, "fence-0").await;
+    assert!(
+        matches!(
+            store
+                .claim_source_media_session(&late, &proof())
+                .await
+                .expect("Start older than a day"),
+            SourceClaimOutcome::Retired(_)
+        ),
+        "a fenced request can never be admitted, whatever its age"
     );
     drop(next);
+}
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Give `request`'s grant `rows` released bindings resolved at `at`, copied
+/// from the one it names. Accounting rows only.
+async fn seed_released(store: &SqliteStore, request: &str, prefix: &str, rows: i64, at: i64) {
+    let tag = format!(
+        "{:012x}",
+        prefix.bytes().fold(0u64, |a, b| a * 31 + u64::from(b))
+    );
+    store.sharing_txn(vec![(format!("WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{rows}) INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms,released_at_ms,release_fingerprint) SELECT printf('%08x-0000-4000-a000-{tag}',x),owner_key,share_grant_id,share_viewer_key,'{prefix}-'||x,request_fingerprint,'{prefix}-'||x,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,'released',{at},1,1,{at},request_fingerprint FROM n,sharing_source_session_bindings WHERE request_id='{request}'"),vec![])]).await.expect("released history");
+}
+
+/// The table used to refuse every new Start, of every grant, once it had ever
+/// held 4,096 rows, because nothing deletes a released one.
+#[tokio::test]
+async fn sharing_source_lifetime_history_never_refuses_a_new_start() {
+    let dir = tempfile::tempdir().expect("history fixture");
+    for store in [
+        SqliteStore::open_in_memory().expect("memory"),
+        SqliteStore::open(&dir.path().join("history.db")).expect("pool"),
+    ] {
+        let (grant, credential) = setup(&store).await;
+        let first = intent(&store, grant, &credential, "first").await;
+        assert!(matches!(
+            store
+                .claim_source_media_session(&first, &proof())
+                .await
+                .expect("claim"),
+            SourceClaimOutcome::Acquired(_)
+        ));
+        let old = now_ms().expect("clock") - DAY_MS - 60_000;
+        seed_released(&store, "first", "old", 3 * MAX_GRANT_WINDOW_STARTS, old).await;
+        let retry = intent(&store, grant, &credential, "first").await;
+        assert!(matches!(
+            store
+                .claim_source_media_session(&retry, &proof())
+                .await
+                .expect("exact replay"),
+            SourceClaimOutcome::InFlight(_)
+        ));
+        let late = intent(&store, grant, &credential, "old-7").await;
+        assert!(
+            !matches!(
+                store
+                    .claim_source_media_session(&late, &proof())
+                    .await
+                    .expect("late Start"),
+                SourceClaimOutcome::Acquired(_)
+            ),
+            "history still refuses its own late Start"
+        );
+        let next = intent(&store, grant, &credential, "next").await;
+        assert!(matches!(
+            store
+                .claim_source_media_session(&next, &proof())
+                .await
+                .expect("new Start"),
+            SourceClaimOutcome::Acquired(_)
+        ));
+    }
+}
+
+/// Request and route rows go after a day. The binding alone then has to
+/// refuse the late Start and answer the late End.
+#[tokio::test]
+async fn sharing_source_released_binding_outlives_its_request_row() {
+    let dir = tempfile::tempdir().expect("retention fixture");
+    for store in [
+        SqliteStore::open_in_memory().expect("memory"),
+        SqliteStore::open(&dir.path().join("retention.db")).expect("pool"),
+    ] {
+        let (grant, key) = setup(&store).await;
+        let request = intent(&store, grant, &key, "kept").await;
+        let SourceClaimOutcome::Acquired(binding) = store
+            .claim_source_media_session(&request, &proof())
+            .await
+            .expect("claim")
+        else {
+            panic!("fresh binding")
+        };
+        let assignment = store
+            .assign_source_dispatch(&binding, &key, &proof())
+            .await
+            .expect("assign")
+            .expect("actual assignment");
+        seal_fixture_owned_empty_ingress(&store, &assignment).await;
+        assert_eq!(
+            store
+                .settle_source_assigned_without_activation(&assignment)
+                .await
+                .expect("release"),
+            SourceReleaseOutcome::Released
+        );
+        // What a day of maintenance leaves. The native and replicated Store
+        // tests run the maintenance itself.
+        store
+            .sharing_txn(vec![("DELETE FROM media_session_requests".into(), vec![])])
+            .await
+            .expect("settled request row expires");
+        assert_eq!(count(&store, "sharing_source_session_bindings").await, 1);
+        let late = intent(&store, grant, &key, "kept").await;
+        assert!(matches!(
+            store
+                .claim_source_media_session(&late, &proof())
+                .await
+                .expect("late Start"),
+            SourceClaimOutcome::Retired(_)
+        ));
+        let named = unadmitted(&late);
+        for (hash, viewer, found) in [
+            (
+                named.credential_hash.clone(),
+                named.viewer_key.clone(),
+                true,
+            ),
+            ("9".repeat(64), named.viewer_key.clone(), false),
+            (named.credential_hash.clone(), "9".repeat(64), false),
+        ] {
+            let route = store
+                .lookup_source_ingress_route(
+                    &hash,
+                    &viewer,
+                    &named.request_id,
+                    named.source_server_id,
+                    named.catalogue_epoch,
+                    named.library_id.as_str(),
+                    named.item_id.as_str(),
+                    named.file_id.as_str(),
+                    named.file_revision.as_str(),
+                )
+                .await
+                .expect("late End route");
+            assert_eq!(route.is_some(), found);
+            if let Some(route) = route {
+                assert!(route.released && route.sealed);
+                assert_eq!(route.incarnation_id, binding.incarnation_id());
+                assert_eq!(route.owner_identity, assignment.custody_identity());
+                assert_eq!(route.released_lineage(), None);
+            }
+        }
+        // A fence can never stand in for a claim that ran.
+        assert!(store
+            .fence_unadmitted_source_request(&named)
+            .await
+            .expect("claimed request")
+            .is_none());
+        assert_eq!(
+            designation_owner_for(&store, &late).await,
+            None,
+            "a pruned request row does not pin the file to its first owner"
+        );
+        let next = intent(&store, grant, &key, "after").await;
+        assert!(matches!(
+            store
+                .claim_source_media_session(&next, &proof())
+                .await
+                .expect("re-election"),
+            SourceClaimOutcome::Acquired(_)
+        ));
+        assert_eq!(
+            designation_owner_for(&store, &next).await.as_deref(),
+            Some("voter"),
+            "a held peer keeps the file"
+        );
+    }
+}
+
+/// History has no size bound, so nothing on a Start, Locate or End path may
+/// walk it.
+#[tokio::test]
+async fn sharing_source_paths_never_scan_released_history() {
+    let directory = tempfile::tempdir().expect("history plan fixture");
+    let path = directory.path().join("history-plan.db");
+    let store = SqliteStore::open(&path).expect("file-backed Source Store");
+    setup(&store).await;
+    let connection = rusqlite::Connection::open(path).expect("plan connection");
+    let plan = |sql: &str| {
+        connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("statement")
+            // Unbound parameters read as NULL; a plan needs no values.
+            .raw_query()
+            .mapped(|row| row.get::<_, String>(3))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("plan details")
+    };
+    let window = window_starts("'grant'", "1");
+    for sql in [
+        format!(
+            "SELECT 1 FROM copy_source_owner_designations d WHERE {}",
+            designation_retirable("d")
+        ),
+        format!("{} SELECT * FROM counts,pending", occupancy(true).replace("$5", "'grant'")),
+        format!("{} SELECT * FROM counts,pending", occupancy(false).replace("$5", "'grant'")),
+        format!("SELECT {window}"),
+        format!("SELECT {}", coherent_bindings()),
+        format!("SELECT count(*) FROM sharing_source_session_bindings b WHERE b.share_grant_id='grant' AND b.start_resolved_at_ms>=1 AND {FENCE_ROW}"),
+        super::super::sharing_source_ingress_custody::ROUTE_SQL.to_owned(),
+    ] {
+        let steps = plan(&sql);
+        if sql.contains("start_resolved_at_ms>=") {
+            assert!(
+                steps
+                    .iter()
+                    .any(|step| step.contains("start_resolved_at_ms>?")),
+                "the window must be an index range: {steps:#?}"
+            );
+        }
+        for step in &steps {
+            let table = step.split_whitespace().nth(1).unwrap_or_default();
+            assert!(
+                !(step.starts_with("SCAN")
+                    && [
+                        "peer",
+                        "old",
+                        "r",
+                        "b",
+                        "c",
+                        "recent",
+                        "sharing_source_session_bindings",
+                    ]
+                    .contains(&table)),
+                "{step}\n{steps:#?}\n{sql}"
+            );
+        }
+    }
 }
 
 async fn more_grant(store: &SqliteStore, template: Uuid, index: usize) -> Uuid {
@@ -2446,7 +2684,7 @@ async fn sharing_source_schema_and_request_corruption_refuse_without_repair() {
     }
 }
 #[tokio::test]
-async fn sharing_source_retained_bound_preserves_exact_replay_and_rejects_new_identity() {
+async fn sharing_source_day_allowance_is_per_grant_and_preserves_exact_replay() {
     let store = SqliteStore::open_in_memory().expect("Source candidate fixture operation");
     let (grant, credential) = setup(&store).await;
     let first = intent(&store, grant, &credential, "first").await;
@@ -2457,8 +2695,8 @@ async fn sharing_source_retained_bound_preserves_exact_replay_and_rejects_new_id
             .expect("Source candidate fixture operation"),
         SourceClaimOutcome::Acquired(_)
     ));
-    store.sharing_txn(vec![("WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<4095) INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms,released_at_ms,release_fingerprint) SELECT printf('00000000-0000-4000-a000-%012x',x),owner_key,share_grant_id,share_viewer_key,'retained-'||x,request_fingerprint,'retained-'||x,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,'released',2,0,1,2,request_fingerprint FROM n,sharing_source_session_bindings WHERE request_id='first'".into(),vec![])]).await.expect("Source candidate fixture operation");
-    assert_eq!(count(&store, "sharing_source_session_bindings").await, 4096);
+    let recent = now_ms().expect("clock") - 60_000;
+    seed_released(&store, "first", "recent", MAX_GRANT_WINDOW_STARTS, recent).await;
     let retry = intent(&store, grant, &credential, "first").await;
     assert!(matches!(
         store
@@ -2473,9 +2711,20 @@ async fn sharing_source_retained_bound_preserves_exact_replay_and_rejects_new_id
             .claim_source_media_session(&next, &proof())
             .await
             .expect("Source candidate fixture operation"),
-        SourceClaimOutcome::Capacity(SourceCapacity::RetainedBindings)
+        SourceClaimOutcome::Capacity(SourceCapacity::GrantWindow)
     ));
-    assert_eq!(count(&store, "sharing_source_session_bindings").await, 4096);
+    let other = more_grant(&store, grant, 1).await;
+    let other = intent_hash(&store, other, &credential, "other", format!("{:064x}", 101)).await;
+    assert!(
+        matches!(
+            store
+                .claim_source_media_session(&other, &proof())
+                .await
+                .expect("another grant"),
+            SourceClaimOutcome::Acquired(_)
+        ),
+        "one grant's allowance is not another's"
+    );
 }
 
 #[tokio::test]

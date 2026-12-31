@@ -87,7 +87,8 @@ mod tests {
         sharing_ingress_custody::IngressRegistration,
         sharing_source_sessions::{
             SourceAuthority, SourceClaimOutcome, SourceIntentRead, SourcePublicationAuthorityRead,
-            SourceSessionIntent, SourceSessionRequest, SourceWriteAuthorityRead,
+            SourceReleaseOutcome, SourceSessionIntent, SourceSessionRequest,
+            SourceWriteAuthorityRead,
         },
         storage::{
             backup::restore_native_backup_artifact, open_native_store_at, NativeStoreHandle,
@@ -466,6 +467,22 @@ mod tests {
                 .state,
             "ended"
         );
+        // The terminal release reads both rows, so while the binding is held
+        // neither may expire.
+        let rows = "SELECT json_array((SELECT count(*) FROM media_session_requests),(SELECT count(*) FROM media_sessions)) AS payload";
+        restarted
+            .sqlite
+            .maintain_media_sessions(end.now_ms + 3 * 24 * 60 * 60 * 1000)
+            .await
+            .expect("days of maintenance");
+        assert_eq!(
+            restarted
+                .sqlite
+                .sharing_read(rows, vec![])
+                .await
+                .expect("rows the release reads"),
+            ["[1,1]"]
+        );
     }
 
     #[tokio::test]
@@ -552,6 +569,73 @@ mod tests {
             ).await.expect("retained old rows"),
             ["[8,9]"]
         );
+    }
+
+    /// The owner was away for days while its binding was held. Maintenance
+    /// used to delete the request its release reads, and the slot was spent
+    /// for good.
+    #[tokio::test]
+    async fn native_maintenance_keeps_the_request_a_held_source_binding_releases_with() {
+        let root = tempfile::tempdir().expect("native test directory");
+        let handle = open_native_store_at(root.path(), &root.path().join("credentials.key"))
+            .await
+            .expect("open native store");
+        let store = &handle.sqlite;
+        let proof = SourceAuthority::Local(handle.source_authority.clone());
+        let intent = source_request(&handle).await;
+        let SourceClaimOutcome::Acquired(binding) = store
+            .claim_source_media_session(&intent, &proof)
+            .await
+            .expect("claim")
+        else {
+            panic!("fresh native binding")
+        };
+        let assignment = store
+            .assign_source_dispatch(&binding, &handle.credential_key, &proof)
+            .await
+            .expect("assign")
+            .expect("actual assignment");
+        let requests = || async {
+            store
+                .sharing_read(
+                    "SELECT json_quote(count(*)) AS payload FROM media_session_requests",
+                    vec![],
+                )
+                .await
+                .expect("request rows")
+        };
+        let later = wall_clock_ms().expect("clock") + 3 * 24 * 60 * 60 * 1000;
+        store
+            .maintain_media_sessions(later)
+            .await
+            .expect("maintenance while held");
+        assert_eq!(requests().await, ["1"]);
+        assert_eq!(
+            store
+                .seal_source_ingress_custody(&assignment)
+                .await
+                .expect("seal empty ledger"),
+            SourceCustodyWrite::Applied
+        );
+        assert_eq!(
+            store
+                .settle_source_assigned_without_activation(&assignment)
+                .await
+                .expect("release after days"),
+            SourceReleaseOutcome::Released
+        );
+        store
+            .maintain_media_sessions(later)
+            .await
+            .expect("maintenance after release");
+        assert_eq!(requests().await, ["0"]);
+        assert!(matches!(
+            store
+                .claim_source_media_session(&intent, &proof)
+                .await
+                .expect("late Start"),
+            SourceClaimOutcome::Retired(_)
+        ));
     }
 
     #[tokio::test]
