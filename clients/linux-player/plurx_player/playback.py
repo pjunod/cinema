@@ -303,7 +303,7 @@ class Playback:
         self.hdr_base = False
         self.hdr_base_filter = False
         # mpv's last display-names notification, once mpv accepts observing it.
-        self.displays_observed = False
+        self.displays_observed = self.displays_known = False
         self.displays_seen = None
         self.title = TitleControls(self, handoff)
         self.scrub = ScrubPreviews(http, mpv, self.file_id, clock, self.log)
@@ -1653,6 +1653,7 @@ class Playback:
         elif name == "property-change" and event.get("name") in ("display-names", "current-edition", "edition-list"):
             if event["name"] == "display-names":
                 self.displays_seen = event.get("data")  # Absent without a window.
+                self.displays_known |= self.displays_seen is not None
             self.title.refresh = True
         elif name == "file-loaded":
             self.on_file_loaded()

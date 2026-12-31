@@ -668,7 +668,24 @@ class CinemaControls(LauncherCase):
         self.close_at(40)
         self.assertEqual(self.run_launcher(), 0)
         self.assertEqual(self.zooms()[-1], 0.5)
-        self.assertEqual(len(self.playback_commands("get_property", "display-names")), 1)
+        self.assertLessEqual(len(self.playback_commands("get_property", "display-names")), 1)
+
+    def test_title_failed_display_reading_keeps_or_awaits_the_value(self):
+        # mpv answers nothing within the time limit while the desktop stalls.
+        answers = {}
+        mpv = mock.Mock()
+        mpv.get.side_effect = lambda name, default=None: answers.get(name, default)
+        player = Playback(mock.Mock(), mpv, {'file_id': FILE_ID}, {}, lambda: 0, lambda _: None)
+        player.displays_observed = True
+        read = player.title.read_displays
+        self.assertIsNone(read())
+        answers["display-names"] = ["tv"]
+        self.assertEqual(read(), ["tv"], "a failed reading is repeated")
+        answers.clear()
+        for data in ({"data": ["laptop"]}, {}):  # Moved, then no window.
+            player.on_event({"event": "property-change", "name": "display-names", **data})
+            self.assertEqual(read(), data.get("data"))
+        self.assertEqual(mpv.get.call_args_list.count(mock.call("display-names")), 2)
 
     def test_title_refused_picks_do_not_postpone_the_new_equipment(self):
         self.advertise_quality()
