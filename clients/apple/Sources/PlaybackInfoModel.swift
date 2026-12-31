@@ -474,11 +474,21 @@ struct PlaybackInfoRow: Equatable, Identifiable {
     }
 }
 
+/// A sentence that opens a page, with a suggestion when there is one.
+struct PlaybackInfoStatement: Equatable {
+    let text: String
+    var suggestion: String? = nil
+
+    var spokenPhrase: String { ["Warning", text, suggestion].compactMap { $0 }.joined(separator: ", ") }
+}
+
 /// One group of a page: a comparison, rows, or both.
 struct PlaybackInfoGroup: Equatable, Identifiable {
     let id: String
     /// Nil for the comparison group, whose columns carry its heading.
     let title: String?
+    /// Drawn above the heading, inside the group, so it adds no focus stop.
+    var lead: PlaybackInfoStatement? = nil
     var comparison: PlaybackComparison? = nil
     var rows: [PlaybackInfoRow] = []
     /// A warning line under the group (the Shape warning).
@@ -497,15 +507,22 @@ struct PlaybackInfoTopic: Equatable, Identifiable {
     var changed: String? = nil
     var tone: PlaybackInfoTone = .neutral
     var symbol: String? = nil
+    /// The sentence about playback, a line of its own with a warning glyph.
+    var finding: String? = nil
+    /// The line a television keeps room for, so that the sentence never moves
+    /// another row.
+    var findingSpace: String? = nil
     var id: String { group.map { "\(page.rawValue).\($0)" } ?? page.rawValue }
 
     var spokenPhrase: String {
         var parts = [title]
+        if page == .health, tone == .warn { parts += ["warning", "buffering"] }
         if let line { parts.append(PlaybackInfoSpeech.spoken(line)) }
         if let changed {
             let pieces = changed.components(separatedBy: " → ")
             parts.append(pieces.count == 2 ? "changed from \(PlaybackInfoSpeech.spoken(pieces[0]))" : PlaybackInfoSpeech.spoken(changed))
         }
+        if let finding { parts += ["warning", finding.prefix(1).lowercased() + finding.dropFirst()] }
         return parts.joined(separator: ", ")
     }
 }
@@ -649,7 +666,14 @@ enum PlaybackInfoModel {
         // Playback health (§2.4)
         var healthGroups = [PlaybackInfoGroup]()
         let healthPlayer = [row("client_loaded"), row("stalls"), row("started_in")].compactMap { $0 }
-        if !healthPlayer.isEmpty { healthGroups.append(PlaybackInfoGroup(id: "health.player", title: "Player", rows: healthPlayer)) }
+        // The sentence opens the page, inside its first group.
+        let finding = reading("finding")
+        if finding != nil { drawn.insert("finding") }
+        if !healthPlayer.isEmpty || finding != nil {
+            healthGroups.append(PlaybackInfoGroup(id: "health.player", title: "Player",
+                                                  lead: finding.map { PlaybackInfoStatement(text: "\($0.value).", suggestion: $0.note) },
+                                                  rows: healthPlayer))
+        }
         let network = [row("observed_rate"), row("stream_rate")].compactMap { $0 }
         if !network.isEmpty { healthGroups.append(PlaybackInfoGroup(id: "health.network", title: "Network", rows: network)) }
         let server = [row("status"), row("server_ready"), row("encoder"), row("encode_speed")].compactMap { $0 }
@@ -675,9 +699,8 @@ enum PlaybackInfoModel {
             if drawn.contains(field.id) { continue }
             if receptionIds.contains(field.id) { continue }
             if !field.measuredHere {
-                // Unsupported here; listed when its home is a reading page. The
-                // finding is a sentence, so its absence is not a missing reading.
-                if field.home.isTopic, field.id != "finding" {
+                // Unsupported here; listed when its home is a reading page.
+                if field.home.isTopic {
                     availability.append(.init(id: field.id, label: field.label, reason: "not exposed by this player"))
                 }
                 continue
@@ -770,7 +793,9 @@ enum PlaybackInfoModel {
             let buffering = snapshot.state == .buffering
             topics.append(PlaybackInfoTopic(page: .health, title: "Playback health", line: line.isEmpty ? nil : line,
                                             tone: buffering ? .warn : .neutral,
-                                            symbol: buffering ? "exclamationmark.triangle.fill" : nil))
+                                            symbol: buffering ? "exclamationmark.triangle.fill" : nil,
+                                            finding: finding?.value,
+                                            findingSpace: allowed.contains("finding") ? PictureLagSentence.sentence : nil))
         }
         if kind == .liveTv, !liveGroups.isEmpty {
             let line = [reading("live_edge").map { "\($0.value) behind the live edge" },
@@ -867,6 +892,9 @@ enum PlaybackInfoModel {
             lines.append("")
             lines.append(page.label.uppercased())
             for group in groups {
+                if let lead = group.lead {
+                    lines.append("Playback finding: \(lead.text)" + (lead.suggestion.map { " (\($0))" } ?? ""))
+                }
                 if let comparison = group.comparison {
                     let single = comparison.provenance.singleColumn
                     lines.append(single ? comparison.provenance.columnTitle : "Source / \(comparison.provenance.columnTitle)")

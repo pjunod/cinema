@@ -86,8 +86,13 @@ enum PlaybackInfoPager {
         return nil
     }
 
+    static func leadHeight(_ group: PlaybackInfoGroup) -> CGFloat {
+        guard let lead = group.lead else { return 0 }
+        return CGFloat(lineCount(lead.text) + (lead.suggestion.map(lineCount) ?? 0)) * rowLine + 24
+    }
+
     static func height(_ group: PlaybackInfoGroup) -> CGFloat {
-        var total: CGFloat = group.title == nil ? 0 : groupTitle
+        var total: CGFloat = (group.title == nil ? 0 : groupTitle) + leadHeight(group)
         if let comparison = group.comparison {
             total += comparisonHeader + CGFloat(comparison.rows.count) * row
             if comparison.provenance.line != nil { total += rowLine + 8 }
@@ -105,7 +110,7 @@ enum PlaybackInfoPager {
                 pieces.append(group); continue
             }
             // Split at a row boundary.
-            var parts = [[PlaybackInfoRow]](), current = [PlaybackInfoRow](), used = groupTitle
+            var parts = [[PlaybackInfoRow]](), current = [PlaybackInfoRow](), used = groupTitle + leadHeight(group)
             for item in group.rows {
                 let h = rowHeight(item)
                 if used + h > available, !current.isEmpty { parts.append(current); current = []; used = groupTitle }
@@ -116,6 +121,7 @@ enum PlaybackInfoPager {
             for (index, part) in parts.enumerated() {
                 pieces.append(PlaybackInfoGroup(id: "\(group.id).part\(index)",
                                                 title: "\(base), part \(index + 1) of \(parts.count)",
+                                                lead: index == 0 ? group.lead : nil,
                                                 rows: part, warning: index == parts.count - 1 ? group.warning : nil))
             }
         }

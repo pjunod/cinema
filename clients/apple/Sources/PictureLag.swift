@@ -22,8 +22,10 @@ struct PictureLagSample: Equatable {
     }
 }
 
-/// Follows the lag of one attached item and decides which readings are worth a
-/// log line. Nothing here changes playback or draws anything.
+/// Follows the lag of one attached item, decides which readings are worth a log
+/// line, and whether Playback info says that the picture keeps falling behind
+/// (docs/clients/PLAYBACK-INFO-FINDING-AMENDMENT.md §8). Nothing here changes
+/// playback.
 ///
 /// An overloaded AVPlayer does not drop frames: it shows every frame, later and
 /// later, and its dropped-frame count stays at 0. The lag is the evidence.
@@ -40,6 +42,10 @@ struct PictureLagMonitor {
     /// A picture that keeps crossing the threshold is one finding. Later spells
     /// inside this time are counted in the summary and not logged.
     static let betweenSpellsMs = 60_000
+    /// Playback without two late readings in a row that retires the sentence.
+    static let clearMs = 30_000
+    /// The most one interval between readings adds to that time.
+    static let maxIntervalMs = 5_000
 
     enum Phase: String { case behind, still_behind, caught_up, summary }
 
@@ -81,6 +87,12 @@ struct PictureLagMonitor {
     private var spellLoggedMs: Int?
     private var spellIsLogged = false
     private(set) var isBehind = false
+    /// Whether Playback info draws the sentence. It outlasts `isBehind`, so a
+    /// picture that keeps crossing the threshold does not make it flicker.
+    private(set) var keepsFallingBehind = false
+    private var calmMs = 0
+    /// The last reading of undisturbed playback, which the next one counts from.
+    private var calmFromMs: Int?
 
     /// Whether a reading is due now. `eligible` is false while paused, seeking,
     /// resuming or changing stream.
@@ -89,6 +101,7 @@ struct PictureLagMonitor {
             eligibleSinceMs = nil
             overThreshold = 0
             underThreshold = 0
+            calmFromMs = nil
             return false
         }
         guard let since = eligibleSinceMs, nowMs >= since else {
@@ -112,7 +125,10 @@ struct PictureLagMonitor {
         lastSampleMs = nowMs
         last = sample
         samples += 1
+        let calmFrom = calmFromMs
+        calmFromMs = nowMs
         guard let lag = sample.lagMs else {
+            // Not measured is not the same as keeping up.
             unread += 1
             return nil
         }
@@ -121,6 +137,13 @@ struct PictureLagMonitor {
         let late = lag >= Self.behindMs
         overThreshold = late ? overThreshold + 1 : 0
         underThreshold = late ? 0 : underThreshold + 1
+        if overThreshold >= 2 {
+            keepsFallingBehind = true
+            calmMs = 0
+        } else {
+            calmMs += calmFrom.map { min(max(0, nowMs - $0), Self.maxIntervalMs) } ?? 0
+            if calmMs >= Self.clearMs { keepsFallingBehind = false }
+        }
         if isBehind {
             if underThreshold >= 2 {
                 isBehind = false
@@ -149,6 +172,22 @@ struct PictureLagMonitor {
 
     private func report(_ phase: Phase) -> Report? {
         last.map { Report(phase: phase, last: $0, maxLagMs: maxLagMs, samples: samples, unread: unread, spells: spells) }
+    }
+}
+
+/// What Playback info says when the picture keeps falling behind (amendment §8).
+enum PictureLagSentence {
+    /// Overview's line; the topic page and the report end it with a full stop.
+    static let sentence = "The picture keeps falling behind during playback"
+    static let suggestion = "Try a lower quality."
+
+    /// Nil when there is nothing to say. The suggestion needs a rung in the
+    /// quality menu below the picture playing now.
+    static func reading(fallingBehind: Bool, rungs: [Int], pictureHeight: Int) -> PlaybackInfoReading? {
+        guard fallingBehind else { return nil }
+        let lower = pictureHeight > 0 && rungs.contains { $0 < pictureHeight }
+        return PlaybackInfoReading(value: sentence, note: lower ? suggestion : nil, tone: .warn,
+                                   symbol: "exclamationmark.triangle.fill")
     }
 }
 

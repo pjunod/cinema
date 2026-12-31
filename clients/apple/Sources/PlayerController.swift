@@ -2723,6 +2723,13 @@ final class PlayerController: ObservableObject {
         postPictureLag(report)
     }
 
+    /// Whether Playback info says that the picture keeps falling behind. A new
+    /// item answers no before its first reading.
+    var pictureKeepsFallingBehind: Bool {
+        guard let item = player.currentItem, pictureLag.follows(ObjectIdentifier(item)) else { return false }
+        return pictureLag.keepsFallingBehind && !isChangingStream
+    }
+
     private func finishPictureLag() {
         postPictureLag(pictureLag.finish())
         pictureLagContext = nil

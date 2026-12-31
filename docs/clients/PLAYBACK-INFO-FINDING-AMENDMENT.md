@@ -1,6 +1,6 @@
 # Playback info — one sentence when frames keep dropping
 
-**Status:** accepted by the owner 2026-12-21; built on web and Android, Apple open (§8, logging only) · **Written:** 2026-12-21 ·
+**Status:** accepted by the owner 2026-12-21; built on web, Android and Apple (§8) · **Written:** 2026-12-21 ·
 **Owner:** Claude, effort `E-7E65CF2210` · **Amends:**
 [PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) §2.1, §2.4, §4 and §5
 
@@ -193,8 +193,8 @@ its effort lands.
 
 ## 8. Apple: the picture falls behind instead
 
-The owner accepted this section on 2026-12-27. The readings are built and
-nothing is drawn yet.
+The owner accepted this section on 2026-12-27. The readings came first, and the
+sentence is now drawn from them.
 
 On an iPhone Air (iOS 27.3), an overloaded AVPlayer dropped no frames. It showed
 every frame, later and later. Each test frame carried its number in the picture,
@@ -266,15 +266,38 @@ offers one; and memory over long titles.
 the sentence is shown to stay quiet when it should, and not yet to appear when it
 should: only the made clips above did that.
 
-**Before the sentence is drawn:**
+**Checked on an Apple TV 4K (3rd generation) on 2026-12-30,** muted, with
+frame-rate matching on and every reading recorded. No reading reached 0.1 seconds
+and none was unread:
 
-- the same checks on an Apple TV, with its frame-rate matching;
+| Title | Played | Readings | Furthest behind | Display |
+| --- | --- | --- | --- | --- |
+| 50 fps, HD | 30 min | 734 | 12 ms | 50 Hz |
+| 23.976 fps, 4K Dolby Vision profile 8 | 23 min | 569 | 42 ms | 24 Hz |
+| 25 fps, 4K HDR10 | 15 min | 355 | 15 ms | 50 Hz |
+| 23.976 fps, 4K Dolby Vision profile 7, 101 Mb/s | 5 min | 118 | 42 ms | 24 Hz |
+| 4K Dolby Vision profile 5 | 3 min | 75 | 41 ms | 24 Hz |
+| 4K HDR10+ | 3 min | 74 | 41 ms | 24 Hz |
+
+29.97 fps was played for under a minute at a time, at 33 ms or less. Pausing,
+seeking and other speeds were not tried there.
+
+**Memory on that Apple TV,** 40 seconds a run: the display process peaked at 416
+to 448 MB with the readings and 440 to 448 MB without for 29.97 fps SDR, and at
+548 and 538 MB for 4K Dolby Vision. Cinema used 18 to 19 MB either way. On the
+iPhone Air the peaks were 373 to 388 MB with and 369 to 412 MB without, over 35
+seconds of 4K.
+
+**How it is drawn.** The sentence appears when two readings in a row are at least
+0.5 seconds late. It goes after 30 seconds of playback without another such pair,
+as in §2; paused time and unread readings do not count. A new item clears it at
+once, and it is held back while the stream is changing. On an Apple TV the
+Playback health row always keeps the space for it.
+
+**Still owed:**
+
 - a real title a device cannot keep up with, for more than 2 minutes, to see
-  whether the lag levels off and whether the dropped count then rises;
-- memory, in the app and in the system's display process, with and without the
-  readings. On the iPhone Air this is done for 35 seconds of 4K at 60 fps SDR and
-  24 fps HDR10: the display process peaked at 373 to 388 MB with the readings and
-  369 to 412 MB without. Apple TV still needs it.
+  whether the lag levels off and whether the dropped count then rises.
 
 Auto's trigger on Apple still waits for dropped frames, so it does not see this
 either. The server also refuses decode evidence that names no dropped frames.
