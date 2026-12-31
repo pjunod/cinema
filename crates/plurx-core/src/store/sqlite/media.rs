@@ -22,10 +22,10 @@ use crate::store::{
     ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, DvPacketSampleCandidate,
     IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
     IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ReconcileOutcome,
-    RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, StoredAudioStreams,
-    IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX,
-    IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX,
-    TOP_LEVEL_ITEM_PREDICATE,
+    RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, ShowFile, ShowIdentity,
+    ShowIdentityEvidence, StoredAudioStreams, IDENTITY_REPAIR_EPISODES_MAX,
+    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
+    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
 };
 
 /// One row of the artwork inventory: item, poster, backdrop, title logo.
@@ -550,6 +550,45 @@ impl MediaStore for SqliteStore {
         let show_ids = show_ids.to_vec();
         self.with_conn(move |conn| identity_repair_snapshot(conn, library_id, &show_ids))
             .await
+    }
+
+    async fn show_identity_evidence(
+        &self,
+        library_id: i64,
+    ) -> Result<ShowIdentityEvidence, StoreError> {
+        self.with_read_txn(move |conn| {
+            let shows = conn
+                .prepare(
+                    "SELECT id, title, year, tmdb_id, imdb_id FROM items WHERE library_id = ?1 AND kind = 'show' ORDER BY id",
+                )?
+                .query_map(params![library_id], |row| {
+                    Ok(ShowIdentity {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        year: row.get(2)?,
+                        tmdb_id: row.get(3)?,
+                        imdb_id: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let files = conn
+                .prepare(
+                    "SELECT season.parent_id AS show_id, episode.id AS episode_id, f.path AS path
+                      FROM files f JOIN items episode ON episode.id = f.item_id AND episode.kind = 'episode'
+                      JOIN items season ON season.id = episode.parent_id AND season.kind = 'season'
+                      WHERE episode.library_id = ?1 AND season.parent_id IS NOT NULL ORDER BY f.id",
+                )?
+                .query_map(params![library_id], |row| {
+                    Ok(ShowFile {
+                        show_id: row.get(0)?,
+                        episode_id: row.get(1)?,
+                        path: row.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ShowIdentityEvidence { shows, files })
+        })
+        .await
     }
 
     async fn item_by_external_id(

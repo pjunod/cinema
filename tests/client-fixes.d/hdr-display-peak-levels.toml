@@ -1,8 +1,0 @@
-# The HDR display peak choices jumped from 2000 to 4000 nits, and the server rounded a 3000-nit TV down to 2000.
-[[fixes]]
-id = "web.hdr-display-peak-levels"
-commits = ["2e11e8e95cf14bd648e90cd58627ecaca3c5d4e8"]
-source = "crates/plurxd/src/web/pages/settings-playback.js"
-source_anchor = "[\"auto\",\"400\",\"500\",\"600\",\"800\""
-test = "tests/web/hdr-display-peak.test.js"
-test_anchor = "the native helper and every client use exactly the server's display targets"

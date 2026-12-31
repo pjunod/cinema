@@ -306,21 +306,11 @@ function theaterLibraryShell(m){
 function theaterItemBody(p){
   const it=p.item;
 
-  // Admin affordances. .th-admin is the hook the television surface hides them
-  // with (styles.css) — you do not reanalyze a file with a remote.
-  const artBtn = ME&&ME.is_admin
-    ? ` <button class="ghost sm th-admin" title="Re-fetch this item's poster and backdrop" aria-label="Refresh artwork" onclick="refreshArtwork('${exactWireId(it)}',this)">⟳ Refresh artwork</button>`
-    : '';
-  // `p.editable` — the model's answer, not a re-test of admin + library kind.
-  const editBtn = p.editable
-    ? ` <button class="ghost sm th-admin" title="Edit details" aria-label="Edit details" onclick='openEdit(${esc(JSON.stringify(it))})'>✎ Edit</button>`
-    : '';
-
   const trail=[{href:"#/",label:"Home"}]
     .concat(NAV_ORIGIN?[{href:NAV_ORIGIN.href,label:NAV_ORIGIN.label}]:[])
     .concat((p.ancestors||[]).map(a=>({href:`#/item/${exactWireId(a)}`,label:a.title})))
     .concat([{label:it.title}]);
-  const crumbs=pageHead(trail);
+  const crumbs=pageHead(trail,"",itemManageMenu(p));
 
   // The kicker: kind above the title, the way a cinema detail page labels
   // itself, with the item's span beside it: a season's air dates, otherwise
@@ -328,9 +318,13 @@ function theaterItemBody(p){
   const yrs = itemSpanText(p);
   const kick=[esc(itemKindLabel(it)), esc(yrs)].filter(Boolean).join(' · ');
 
+  // The time line under Play states the runtime; the pill says it only on a
+  // page that has no such line. This layout draws a play lockup for the
+  // "versions" shape alone, so that is the only shape whose line it can show.
+  const playInfo=p.shape==="versions"?itemPlayInfo(p):"";
   const chips=[];
   if(it.recorded_at) chips.push(`<span>${esc(fmtDate(it.recorded_at))}</span>`);
-  if(p.runtime) chips.push(`<span>${esc(fmtDur(p.runtime))}</span>`);
+  if(p.runtime&&!playInfo) chips.push(`<span>${esc(fmtDur(p.runtime))}</span>`);
   // A container has no watch flag of its own, so say what it is made of:
   // "3 of 10 watched" is the thing the mark-watched buttons act on. This
   // sentence is a DECISION and it is now written out for the third time in
@@ -372,8 +366,7 @@ function theaterItemBody(p){
         <button class="btnplay" onclick='play(${playable.id},${esc(JSON.stringify(it.title))},${resume},${playable.duration_ms||0},${esc(JSON.stringify(pmeta))})'>▶ ${resume?`Resume · ${fmtDur(resume)}`:'Play'}</button>
         ${resume?`<button class="ghost" onclick='play(${playable.id},${esc(JSON.stringify(it.title))},0,${playable.duration_ms||0},${esc(JSON.stringify(pmeta))})'>Start over</button>`:''}
         ${watchBtn}</div>`;
-      const pdur=playable.duration_ms||p.runtime||0, prem=resume?Math.max(0,pdur-resume):pdur, pend=endsAt(prem);
-      if(prem) acts+=`<div class="playinfo">${resume?fmtDur(prem)+" left":fmtDur(prem)}${pend?" · ends ~"+pend:""}</div>`;
+      acts+=playInfo;
     } else {
       // `mp`, not `p`: classic can shadow its page argument here because it
       // never uses it again. This function's `p` is still live.
@@ -389,7 +382,7 @@ function theaterItemBody(p){
       const header=(p.multi||miss)
         ? `<div class="vh"><span class="vbadges">${specBadges(v)||`<span class="vt">${esc(v.filename)}</span>`}${miss?'<span class="missbadge">missing</span>':''}</span>${(!miss&&p.multi)?`<button class="ghost sm" onclick='play(${v.id},${esc(JSON.stringify(it.title))},${resume},${v.duration_ms||0},${esc(JSON.stringify(playbackMetaFor(p,v)))})'>▶ Play</button>`:''}</div>`
         : '';
-      return `<div class="version">${header}${specBlock(v)}${miss&&ME.is_admin&&v.missing_path?`<div class="problem">${esc(v.missing_path)}</div>`:''}${unprobedNote(v,it.id)}${dvFileActionMount(v)}${fileAdminActions(v,it.id)}</div>`;
+      return `<div class="version">${header}${specBlock(v)}${miss&&ME.is_admin&&v.missing_path?`<div class="problem">${esc(v.missing_path)}</div>`:''}${unprobedNote(v,it.id)}${dvFileActionMount(v)}</div>`;
     }).join("");
   } else if(p.shape==="episodes"){
     const a=watchControls(it);
@@ -420,7 +413,7 @@ function theaterItemBody(p){
       <div class="th-dposter">${artHtml(it)}</div>
       <div class="th-fg">${crumbs}
         ${kick?`<div class="th-kick">${kick}</div>`:''}
-        <h1>${itemTitleHtml(it)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"th-admin"):""}</h1>${bookByline(it)}
+        <h1>${itemTitleHtml(it)}</h1>${bookByline(it)}
         ${chips.length?`<div class="chips">${chips.join("")}</div>`:''}
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips th-tags">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

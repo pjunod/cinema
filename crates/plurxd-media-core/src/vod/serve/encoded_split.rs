@@ -351,7 +351,9 @@ impl EncodedVodProjection {
                 average_bps: None,
             }),
             subtitles: String::new(),
-            independent_segments: false,
+            // Without the claim WebKit asks for eight segments before the one
+            // it needs, and each costs a processed renderer real time.
+            independent_segments: encoding.is_some_and(|encoding| encoding.segments_start_closed()),
         };
         master
             .master_text()

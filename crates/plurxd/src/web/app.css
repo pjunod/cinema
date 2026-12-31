@@ -224,7 +224,13 @@
   .poster .s{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;min-height:17px}
   .poster .s>.stxt{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .poster .cleft{font-size:11px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .playinfo{color:var(--muted);font-size:13px;margin:10px 0 0}
+  /* The time line under Play / Resume: time left, of how much, and when it
+     ends. A part-watched title leads with the bar those numbers describe. */
+  .playinfo{color:var(--muted);font-size:13px;margin:10px 0 0;font-variant-numeric:tabular-nums}
+  .playinfo b{color:var(--text);font-weight:600}
+  .playbar{width:min(320px,100%);height:4px;margin:2px 0 8px;border-radius:2px;overflow:hidden;
+    background:color-mix(in srgb,var(--text) 18%,transparent)}
+  .playbar>i{display:block;height:100%;border-radius:2px;background:var(--accent)}
   .epmeta .epleft{color:var(--accent)}
   .poster .prog{position:absolute;left:0;right:0;bottom:0;height:5px;background:rgba(0,0,0,.55)}
   /* Resolution badge (movies): sits in the info strip under the artwork, on the
@@ -981,6 +987,8 @@
   select.every{width:auto;max-width:180px;font-size:13px;padding:6px 9px}
   .setfields input[type=number]{min-width:0;width:110px}
   .setfields .err{flex-basis:100%;margin-top:0}
+  /* One label under each column of the HDR comparison clip; same width as the video. */
+  .hdr-peak-labels{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);width:100%;max-width:1024px;text-align:center;font-weight:600;font-size:clamp(8px,2.5vw,13px);letter-spacing:0}
   .tog{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:10px 0;border-top:1px solid var(--line);font-size:13.5px;color:var(--text);margin:0}
   .tog:first-child,.cardhead+.tog,.sub+.tog{border-top:0}
   .tog>span:first-child{min-width:0}
@@ -1578,6 +1586,26 @@
     font-size:15px;line-height:1;text-decoration:none;transition:background .12s,color .12s,border-color .12s}
   .pgback:hover{background:var(--panel2);color:var(--text);border-color:var(--muted)}
   .pgback:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  /* Manage: an item page's admin tools, at the far end of the trail's row. A
+     native disclosure styled as the small ghost button it replaces; the menu
+     hangs from its right edge so it never leaves the page on a phone. */
+  .manage{position:relative;flex:0 0 auto;margin-left:auto}
+  .manage>summary{list-style:none;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;
+    padding:5px 11px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);color:var(--text);
+    font-size:13px;font-weight:600;line-height:1.5}
+  .manage>summary::-webkit-details-marker{display:none}
+  .manage>summary:hover,.manage[open]>summary{border-color:var(--muted)}
+  .manage>summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .manage-menu{position:absolute;right:0;top:calc(100% + 6px);z-index:20;width:min(290px,calc(100vw - 32px));padding:6px;
+    background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.35);
+    text-align:left;text-shadow:none}
+  .manage-group{display:flex;flex-direction:column}
+  .manage-group+.manage-group:not(:empty){border-top:1px solid var(--line);margin-top:6px;padding-top:6px}
+  .manage-menu button{background:none;border:0;color:var(--text);text-align:left;padding:8px 10px;border-radius:6px;
+    font-size:14px;font-weight:500;min-height:0}
+  .manage-menu button:hover:not(:disabled),.manage-menu button:focus-visible{background:var(--panel2)}
+  .manage-hint{margin:-4px 10px 6px;font-size:12px;line-height:1.4;color:var(--muted);overflow-wrap:anywhere}
+  .manage-hint.problem{color:var(--bad)}
   .phtitle{margin:13px 0 0;font-size:23px;font-weight:650;letter-spacing:-.01em;line-height:1.25}
   .crumbs{font-size:13px;color:var(--muted);margin:0;display:flex;gap:8px;flex-wrap:wrap;align-items:center;min-width:0}
   .crumbs .sep{opacity:.45}
@@ -2661,11 +2689,6 @@
     box-shadow:0 6px 20px color-mix(in srgb, var(--accent) 34%, transparent)}
   [data-layout=catalog] .px-hero .actions .ghost{border-radius:999px;padding:10px 18px}
   [data-layout=catalog] .px-hero .actions{margin-top:22px}
-  /* Admin buttons ride inside the h1, which is now up to 44px — button{font:
-     inherit} would blow them up to match. .sm sets 13px; this pins the line
-     box so a two-button h1 does not become three lines tall. */
-  [data-layout=catalog] .px-hero .dhead h1 .ghost.sm{
-    font-size:13px;line-height:1.2;vertical-align:middle;font-weight:600}
 
   /* ---- detail: everything below the hero -------------------------------- */
   /* Version cards, episode lists and children grids get the full width here
@@ -2690,7 +2713,7 @@
      cannot land on one — which `visibility` or an opacity trick would not.
 
      What is hidden: the sidebar Settings row, the Settings entry in the
-     account popover, the Edit / Refresh-artwork buttons on a detail page, the
+     account popover, the Manage menu on a detail page, the
      Reanalyze button in an unprobed-file note, and the "Add one in Settings"
      link in the empty-home state. What is NOT hidden, and is flagged in
      NOTES §5: the admin-only file PATHS that classicItemBody and .problem
@@ -3016,17 +3039,12 @@
   text-shadow:0 1px 10px color-mix(in srgb, var(--bg) 80%, transparent)}
 [data-layout=theater] .th-hero .actions{margin:20px 0 0}
 [data-layout=theater] .th-hero .btnplay{border-radius:999px; padding:12px 26px}
-/* The pill treatment is for the LOCKUP only. Scoped to .actions because the
-   admin buttons ride in the <h1> — Refresh artwork is a `.ghost.sm` and an
-   unscoped rule here made it the same size as Play, which is a lie about what
-   the page is for. */
+/* The pill treatment is for the LOCKUP only, so it is scoped to .actions:
+   any other ghost button on the hero keeps its own size. */
 [data-layout=theater] .th-hero .actions .ghost{
   border-radius:999px; padding:12px 22px;
   background:color-mix(in srgb, var(--panel2) 62%, transparent);
   border-color:color-mix(in srgb, var(--text) 26%, transparent)}
-[data-layout=theater] .th-hero h1 .ghost.sm{
-  border-radius:999px; vertical-align:middle;
-  background:color-mix(in srgb, var(--panel2) 70%, transparent)}
 /* The hero's own progress bar: the one thing on the page that says "you are
    58 minutes in", drawn as geometry so it survives forced colours. */
 [data-layout=theater] .th-hprog{
@@ -3162,7 +3180,12 @@
    where the eye ends up after the picture. min-height is the viewport less
    the lead, so the backdrop owns the first screen and the version cards /
    episode list begin below the fold. */
-[data-layout=theater] .th-detail{min-height:calc(100vh - 40px); align-items:flex-end}
+[data-layout=theater] .th-detail{min-height:calc(100vh - 40px); align-items:flex-end;
+  /* The home hero clips; this one must not. Its backdrop and scrim are inset
+     layers that never leave the box, and the Manage menu hangs from the top of
+     the text column, so on a short page it has to be able to run past the
+     hero's floor over the file cards below. */
+  overflow:visible}
 /* An item with NO backdrop reserves no screen for one. min-height is an
    artwork budget and there is no artwork: a season with only a poster would
    otherwise open on two thirds of a screen of empty wash, which on a light
@@ -4544,6 +4567,15 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 .curation-dialog{width:min(640px,calc(100vw - 32px));max-height:85vh;overflow:auto}
 .curation-dialog label{display:block;margin:8px 0}
 .curation-dialog .row label{display:flex;margin:0}
+.dup-groups,.dup-shows{list-style:none;padding:0;margin:0}
+.dup-group{border:1px solid var(--line);border-radius:var(--radius);padding:10px 12px;margin:10px 0}
+.dup-group p{margin:4px 0}
+.dup-group p:empty{display:none}
+.dup-shows li{padding:4px 0;overflow-wrap:anywhere}
+.dup-why{margin:4px 0;padding-left:18px}
+.dup-blocked{color:var(--warn)}
+.dup-actions [aria-disabled=true]{opacity:.5;cursor:default}
+.dup-actions{justify-content:flex-end;gap:8px;margin-top:6px}
 .home-entries{list-style:none;padding:0;margin:10px 0;border:1px solid var(--line);border-radius:var(--radius)}
 .home-entry{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line)}
 .home-entry:last-child{border-bottom:0}

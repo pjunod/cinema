@@ -69,8 +69,8 @@ pub struct CustodyJournal {
     /// Earlier daemon instances whose every process is proven to have ended.
     #[cfg(target_os = "linux")]
     exited_instances: BTreeSet<Uuid>,
-    /// Unsettled obligations of those instances that were only processes,
-    /// descriptors and memory, and therefore hold nothing any more.
+    /// Obligations of those instances that were only processes, descriptors
+    /// and memory, and therefore hold nothing any more, but are not settled.
     #[cfg(target_os = "linux")]
     ended_obligations: BTreeSet<Uuid>,
     #[cfg(target_os = "linux")]
@@ -189,6 +189,10 @@ impl CustodyJournal {
         // original rows before restoring any current runtime accounting.
         #[cfg(target_os = "linux")]
         let snapshot = direct_exit::close_previous(&mut storage, &options, snapshot)?;
+        // That proof needs the same PID namespace, which a restarted container
+        // never has. The end of the whole namespace or boot is as good here.
+        #[cfg(target_os = "linux")]
+        let snapshot = ended_processes::close_previous(&mut storage, &options, snapshot)?;
         // A fixed planning graph lived entirely in its daemon's process graph.
         // Close it only when that daemon was a PID namespace init and a later
         // same-boot init proved the namespace destroyed (planning_exit.rs).
@@ -330,12 +334,22 @@ impl CustodyJournal {
         let ended_obligations =
             ended_processes::select(&snapshot, &options.owner, &exited_instances);
         #[cfg(target_os = "linux")]
-        let rebooted_producers = ended_processes::rebooted_producers(
+        let mut rebooted_producers = ended_processes::rebooted_producers(
             &snapshot,
             &options.owner,
             &exited_instances,
             &ended_obligations,
         );
+        // Another boot id alone does not prove that a writer has ended. One that
+        // may still run keeps its full charge and its producer slot.
+        #[cfg(target_os = "linux")]
+        rebooted_producers.retain(|id| {
+            snapshot.obligations.iter().any(|record| {
+                record.obligation_id == *id
+                    && matches!(&record.inventory, ObligationInventory::TypedV2 { manifest, .. }
+                        if !container_exit::may_still_write(manifest))
+            })
+        });
         // The ledger counts a producer for none of these, so a prepare must
         // not either.
         #[cfg(target_os = "linux")]

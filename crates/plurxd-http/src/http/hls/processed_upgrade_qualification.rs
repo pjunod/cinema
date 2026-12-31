@@ -320,6 +320,7 @@ impl Check {
                 cancelled: self.cancelled.clone(),
                 presented_at: self.presented_at,
                 expected_owner_epoch: Some(owner_epoch),
+                viewer_moves: 0,
             },
         ))
     }

@@ -109,7 +109,7 @@ enum SharedSharingInvitationQR {
         let server = try uuid(), epoch = try uuid(), id = try uuid(), secret = encode(Data(try take(32)))
         let expiry = try take(6).reduce(0) { $0 << 8 | Int64($1) }
         let name = try string(), end = try string(), count = try byte()
-        guard (1...4).contains(count) else { throw refused }
+        guard count >= 1 else { throw refused }
         var endpoints: [String] = [], network: [String] = []
         for _ in 0..<count {
             let flags = try byte()
