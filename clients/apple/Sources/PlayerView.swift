@@ -890,7 +890,7 @@ struct PlayerView: View {
     @State private var encoreBottomStrip: CGFloat = 0
     #if os(iOS)
     /// How much of About's words is showing under the controls.
-    @State private var aboutRevealed: CGFloat = 0
+    @State private var aboutRevealed = EncoreAboutRevealed.Value()
     #endif
     @State private var remoteTrackMenu: CinemaRemoteTrackKind?
     @State private var networkPreview = RemotePreviewOwnership()
@@ -1020,6 +1020,14 @@ struct PlayerView: View {
                 // surface's bounds — and the size it reports to playback
                 // decisions — never change (design §3).
                 .playbackInfoRefit(playbackInfoRefit)
+                #if os(iOS)
+                // About's words push the controls up; the picture goes with
+                // them where there is room, so nothing more of it is covered.
+                // Under the hand it follows the hand; let go, it settles as
+                // the words do.
+                .offset(y: -aboutLift)
+                .animation(aboutRevealed.dragging || reduceMotion ? nil : EncoreAboutSheetMetrics.settle, value: aboutLift)
+                #endif
 
             #if os(tvOS)
             if lifecycle.isTearingDown {
@@ -1251,7 +1259,7 @@ struct PlayerView: View {
                 applyPlayerInputOutcome(
                     PlayerInputRouting.route(
                         surface: .touch,
-                        state: inputState(),
+                        state: inputState(aboutIsMenu: false),
                         input: input
                     ),
                     input: input
@@ -1340,6 +1348,8 @@ struct PlayerView: View {
         #if os(iOS)
         // Chrome that goes takes the sheet with it: the next reveal starts closed.
         .onChange(of: controlsVisible) { _, visible in if !visible { aboutOpen = false } }
+        // Playback info takes the picture's place; About gives way to it.
+        .onChange(of: showStats) { _, shown in if shown { aboutOpen = false } }
         #endif
         .onChange(of: controller.finished) { _, finished in
             let action = itemDurationMs != nil && offlineItem == nil
@@ -1373,10 +1383,8 @@ struct PlayerView: View {
             let opener = lastFocusedControl
             if oldControl?.isAboutControl == true, let newControl, newControl.isTransportControl,
                opener.isTransportControl, newControl != opener {
-                Task { @MainActor in
-                    await Task.yield()
-                    if focusedControl == newControl { focusedControl = opener }
-                }
+                focusedControl = opener
+                return
             }
             if let newControl, newControl.isChromeControl {
                 lastFocusedControl = newControl
@@ -1821,7 +1829,7 @@ struct PlayerView: View {
     private var optionMenuOpen: Bool {
         if remoteTrackMenu != nil { return true }
         #if os(iOS)
-        return activeOptionMenu != nil || tvMoreOpen || aboutOpen
+        return activeOptionMenu != nil || tvMoreOpen || aboutOpen || aboutRevealed.dragging
         #else
         return tvMenuOpen || tvMoreOpen || aboutFocused
         #endif
@@ -1894,7 +1902,7 @@ struct PlayerView: View {
 
     private var aboutLift: CGFloat {
         #if os(iOS)
-        EncoreAboutSheetMetrics.lift(revealed: controlsVisible ? aboutRevealed : 0, bounds: playerFrame.size,
+        EncoreAboutSheetMetrics.lift(revealed: controlsVisible ? aboutRevealed.height : 0, bounds: playerFrame.size,
                                      videoAspect: playbackVideoAspect,
                                      top: playerFrame.safeTop + EncoreAboutSheetMetrics.heading)
         #else
@@ -1905,12 +1913,7 @@ struct PlayerView: View {
     /// The picture's refit while the panel is open; identity otherwise and on
     /// a television, where the picture stays full-bleed.
     private var playbackInfoRefit: PlaybackInfoRefit {
-        guard !lifecycle.isTearingDown else { return .identity }
-        guard showStats else {
-            // About's words push the controls up; the picture goes with them
-            // where there is room, so nothing more of it is covered.
-            return aboutLift > 0 ? PlaybackInfoRefit(scale: 1, offset: CGSize(width: 0, height: -aboutLift)) : .identity
-        }
+        guard showStats, !lifecycle.isTearingDown else { return .identity }
         return PlaybackInfoRefit.fit(bounds: playerFrame.size, videoAspect: playbackVideoAspect,
                                      into: playbackInfoLayout.pictureRegion)
     }
@@ -2065,7 +2068,12 @@ struct PlayerView: View {
         }
     }
 
-    private func inputState() -> PlayerInputState {
+    private func inputState() -> PlayerInputState { inputState(aboutIsMenu: true) }
+
+    /// `aboutIsMenu` is false for input from outside the screen (the lock
+    /// screen, a headset, the paired remote): About stays up as long as the
+    /// viewer likes, unlike a menu, and must not swallow a skip meanwhile.
+    private func inputState(aboutIsMenu: Bool) -> PlayerInputState {
         // The input contract's `failed` state is a BLOCKING surface whose
         // class is a prompt or a terminal — never a full-screen `preparing`,
         // which covers the picture but asks the viewer nothing
@@ -2082,10 +2090,10 @@ struct PlayerView: View {
         // Debug open answered `close_info` where the contract says `cancel`.
         #if os(iOS)
         if isScrubbing { return .scrub }
-        if activeOptionMenu != nil || tvMoreOpen || aboutOpen { return .menu }
+        if activeOptionMenu != nil || tvMoreOpen || (aboutIsMenu && aboutOpen) { return .menu }
         #else
         if focusedControl == .progress && pendingMs != nil { return .scrub }
-        if tvMenuOpen || tvMoreOpen || aboutFocused { return .menu }
+        if tvMenuOpen || tvMoreOpen || (aboutIsMenu && aboutFocused) { return .menu }
         #endif
         // The pinned strip is not a panel: the transport stays live beside it
         // and it never takes the `info` state.
@@ -3155,20 +3163,20 @@ struct PlayerView: View {
         switch action.type {
         case .setPlaying:
             guard let playing = action.playing else { return .invalid }
-            let ruling = PlayerInputRouting.route(surface: .tenFoot, state: inputState(), input: .playPause)
+            let ruling = PlayerInputRouting.route(surface: .tenFoot, state: inputState(aboutIsMenu: false), input: .playPause)
             guard ruling == .togglePlay || ruling == .commitThenTogglePlay else { return .unsupported }
             if ruling == .commitThenTogglePlay { commitPendingPosition(); networkPreview.clear() }
             controller.setPlaybackRequested(playing)
             revealControls()
         case .seekRelative:
             guard let seconds = action.seconds else { return .invalid }
-            let ruling = PlayerInputRouting.route(surface: .tenFoot, state: inputState(), input: seconds < 0 ? .skipBack : .skipForward)
+            let ruling = PlayerInputRouting.route(surface: .tenFoot, state: inputState(aboutIsMenu: false), input: seconds < 0 ? .skipBack : .skipForward)
             guard ruling == .skip else { return .unsupported }
             controller.skip(seconds: Double(seconds))
             revealControls()
         case .seekAbsolute:
             guard let position = action.positionMs, controller.knownDurationMs > 0, position <= UInt64(controller.knownDurationMs) else { return .invalid }
-            guard !controller.isPlaybackBlocked, inputState() != .menu, inputState() != .info else { return .unsupported }
+            guard !controller.isPlaybackBlocked, inputState(aboutIsMenu: false) != .menu, inputState(aboutIsMenu: false) != .info else { return .unsupported }
             // One committed network scrub; never override a physical preview.
             guard !isScrubbing, pendingMs == nil || networkPreview.owns(pendingMs) else { return .busy }
             pendingMs = nil
@@ -3949,6 +3957,16 @@ private struct PlayerChrome: View {
     /// one thing under the transport, so Down from any control reaches it,
     /// and focus on it is what opens the shelf. Up, Select or Back returns to
     /// the control the viewer came from, which closes it.
+    private var aboutText: EncorePlayerAbout.Words {
+        EncorePlayerAbout.text(title: title, subtitle: subtitle, airDate: airDate, year: year,
+                               durationMs: controller.knownDurationMs, overview: overview)
+    }
+
+    /// The words take no focus, so the handle speaks them.
+    private var aboutSpoken: String {
+        [aboutText.title, aboutText.facts, aboutText.synopsis].compactMap { $0 }.joined(separator: ". ")
+    }
+
     private var aboutShelf: some View {
         let back = { _ = applyPlayerInputOutcome(.focusTransport, .up) }
         return VStack(alignment: .leading, spacing: 18) {
@@ -3957,22 +3975,19 @@ private struct PlayerChrome: View {
                     Label("About", systemImage: aboutOpen ? "chevron.compact.up" : "chevron.compact.down")
                 }
                 .focused($focusedControl, equals: .about)
-                .onMoveCommand { if $0 == .up { back() } }
+                .accessibilityValue(aboutOpen ? aboutSpoken : "")
                 .accessibilityIdentifier("player-about")
                 .accessibilityHint(aboutOpen ? "Hides what this title is about" : "Shows what this title is about")
                 if aboutOpen && controller.knownDurationMs > 0 {
                     Button("Start over") { controller.seek(toMs: 0); revealControls() }
                         .focused($focusedControl, equals: .aboutStartOver)
-                        .onMoveCommand { if $0 == .up { back() } }
                         .accessibilityIdentifier("player-about-start-over")
                 }
             }
             .buttonStyle(EncoreAboutHandleStyle())
             .padding(.leading, -24)
             if aboutOpen {
-                EncoreAboutShelfText(text: EncorePlayerAbout.text(
-                    title: title, subtitle: subtitle, airDate: airDate, year: year,
-                    durationMs: controller.knownDurationMs, overview: overview))
+                EncoreAboutShelfText(text: aboutText)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }

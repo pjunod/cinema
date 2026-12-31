@@ -145,14 +145,25 @@ enum EncoreAboutSheetMetrics {
     }
     /// The heading's height under the top safe area.
     static let heading: CGFloat = 64
+    /// How the words, and the picture with them, come to rest.
+    static let settle = Animation.spring(response: 0.3, dampingFraction: 0.86)
     /// Lines of words stay a readable length on a wide screen.
     static let readableWidth: CGFloat = 640
 }
 
-/// How much of the words is showing, for the player to lift the picture by.
+/// How much of the words is showing, for the player to lift the picture by,
+/// and whether a hand is on the bar: the picture follows a hand at once, and
+/// the controls do not hide from under it.
 struct EncoreAboutRevealed: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+    struct Value: Equatable {
+        var height: CGFloat = 0
+        var dragging = false
+    }
+    static let defaultValue = Value()
+    static func reduce(value: inout Value, nextValue: () -> Value) {
+        let next = nextValue()
+        value = Value(height: max(value.height, next.height), dragging: value.dragging || next.dragging)
+    }
 }
 
 private struct EncoreAboutSheetHeight: PreferenceKey {
@@ -172,7 +183,9 @@ struct EncoreAboutSheet: View {
     let touched: () -> Void
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var drag: CGFloat?
+    /// The hand's travel on the bar. Gesture state, so a drag the system
+    /// takes away (a call, a rotation) lets go as a finished one does.
+    @GestureState private var drag: CGFloat?
     @State private var natural: CGFloat = 0
 
     private var compact: Bool { verticalSizeClass == .compact }
@@ -192,7 +205,7 @@ struct EncoreAboutSheet: View {
                 .opacity(shown > 0 ? 1 : 0)
                 .accessibilityHidden(!open)
         }
-        .preference(key: EncoreAboutRevealed.self, value: shown)
+        .preference(key: EncoreAboutRevealed.self, value: .init(height: shown, dragging: drag != nil))
     }
 
     private var bar: some View {
@@ -205,22 +218,17 @@ struct EncoreAboutSheet: View {
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 4)
-                .onChanged { value in
-                    drag = value.translation.height
-                    touched()
-                }
+                .updating($drag) { value, drag, _ in drag = value.translation.height }
+                .onChanged { _ in touched() }
                 .onEnded { value in
                     let settled = EncorePlayerAbout.settles(open: open, translation: value.translation.height,
                                                             predicted: value.predictedEndTranslation.height)
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86)) {
-                        drag = nil
-                        open = settled
-                    }
+                    withAnimation(reduceMotion ? nil : EncoreAboutSheetMetrics.settle) { open = settled }
                     touched()
                 }
         )
         .onTapGesture {
-            withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86)) { open.toggle() }
+            withAnimation(reduceMotion ? nil : EncoreAboutSheetMetrics.settle) { open.toggle() }
             touched()
         }
         .accessibilityElement(children: .ignore)

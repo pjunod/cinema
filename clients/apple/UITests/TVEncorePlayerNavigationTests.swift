@@ -44,6 +44,13 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
         assertFocus(more, in: app, context: "Back from About returns to More")
         waitUntil("About closes on Back", app: app, timeout: 5) { !words.exists }
         XCTAssertTrue(pause.exists, "Back closed About, not the controls")
+
+        // Up goes back to where the viewer was too, not to the nearest control.
+        remote.press(.down)
+        assertFocus(about, in: app, context: "Down from More reaches About again")
+        remote.press(.up)
+        assertFocus(more, in: app, context: "Up from About returns to More")
+        waitUntil("About closes on Up", app: app, timeout: 5) { !words.exists }
     }
 
     func testMoreOpensOnTheCurrentChoiceAndBackRestoresIt() throws {
