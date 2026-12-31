@@ -2935,8 +2935,9 @@ impl TranscodeManager {
             crate::transcode::QualificationSlot,
             crate::dv_segment::RendererDecode,
         ),
-        String,
+        crate::source_probe::fel_qualification::AdmissionRefusal,
     > {
+        use crate::source_probe::fel_qualification::AdmissionRefusal;
         // NVIDIA can encode the composed picture while the helper decodes
         // in software. Charge that exact graph's decoder workers instead of
         // claiming an unproved NVDEC route or borrowing a GPU-decoded receipt.
@@ -2948,12 +2949,28 @@ impl TranscodeManager {
             ) + crate::source_probe::fel_qualification::CONSUMER_THREADS,
             decoder_threads: Some(crate::dv_segment::STREAMING_DECODER_THREADS),
         };
+        // The floor admission itself applies, beside the threads this job
+        // already holds: below that no wait would help.
+        let needed =
+            crate::vodencode::frozen_admission_floor(&resources, Some(1)) + admission.cpu_threads();
+        let budget = self.software_budget().await;
+        if needed > budget {
+            return Err(AdmissionRefusal::OverBudget(format!(
+                "it needs {needed} processor threads and this node allows {budget}"
+            )));
+        }
+        if self.max_hw_sessions().await == 0 {
+            return Err(AdmissionRefusal::OverBudget(
+                "this node allows no GPU sessions".into(),
+            ));
+        }
         let slot = self
             .try_qualification_slot(preempt)
-            .ok_or_else(Self::reconstruction_slot_busy)?;
+            .ok_or_else(|| AdmissionRefusal::Busy(Self::reconstruction_slot_busy()))?;
         drop(
             self.extend_fragment_admission(admission, &resources, Some(1))
-                .await?,
+                .await
+                .map_err(AdmissionRefusal::Busy)?,
         );
         Ok((slot, decode))
     }
@@ -3074,10 +3091,92 @@ impl TranscodeManager {
         self.processed_reconstruction_slots.available_permits() == 0 && qualification.is_none()
     }
 
+    /// The refusal another play's hold on that slot is answered with, read
+    /// before a trial is spent on it.
+    #[cfg(target_os = "linux")]
+    pub fn reconstruction_slot_refusal(&self) -> Option<String> {
+        self.reconstruction_slot_held_by_play()
+            .then(Self::reconstruction_slot_busy)
+    }
+
     /// Whether a refusal is exactly [`Self::reconstruction_slot_busy`].
     #[cfg(target_os = "linux")]
     pub fn is_reconstruction_slot_busy(reason: &str) -> bool {
         reason == Self::reconstruction_slot_busy()
+    }
+
+    /// Admit one processed preparation's bundle under this node's current
+    /// limits. Runs on the caller's task, whose
+    /// [`crate::vodencode::PROCESSED_TRIAL_ADMISSION`] scope learns what was
+    /// asked for and whether it could ever be granted.
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
+    pub async fn admit_processed_bundle(
+        &self,
+        resources: &crate::admission::TranscodeResourceEstimate,
+        renderer_threads: usize,
+        processed_trial: bool,
+        deadline: std::time::Instant,
+    ) -> Result<crate::admission::TranscodePermit, String> {
+        let hardware_limit = self.max_hw_sessions().await;
+        let software_budget = self.software_budget().await;
+        crate::vodencode::admit_processed_trial(
+            &self.admissions,
+            hardware_limit,
+            software_budget,
+            resources,
+            deadline,
+        )
+        .await
+        .map_err(|unadmittable| {
+            let threads = resources.cpu_threads;
+            let message = if unadmittable && resources.hardware_slot && hardware_limit == 0 {
+                "DV processing needs a GPU slot and this server's hardware transcode limit is 0"
+                    .to_owned()
+            } else if unadmittable {
+                format!(
+                    "DV processing needs {threads} CPU threads ({renderer_threads} renderer, {} \
+                     encoder) and this server's software encoder budget is {software_budget}",
+                    threads.saturating_sub(renderer_threads)
+                )
+            } else {
+                format!(
+                    "DV processing needs a GPU slot and {threads} CPU threads that other work holds"
+                )
+            };
+            if processed_trial {
+                vod_refusal_error("processed_worker_capacity", message)
+            } else {
+                message
+            }
+        })
+    }
+
+    /// Whether `wanted` could be admitted here now, counting what this
+    /// session's own encoded stream could give back. Reads the pools and
+    /// their limits only: a yes is not a permit, and a no means a trial would
+    /// be refused.
+    pub async fn processed_trial_may_fit(
+        &self,
+        session_id: &str,
+        wanted: &crate::admission::TranscodeResourceEstimate,
+    ) -> bool {
+        let own = self.vod.held_encode_resources(session_id).await.unwrap_or(
+            crate::admission::TranscodeResourceEstimate {
+                hardware_slot: false,
+                cpu_threads: 0,
+                decoder_threads: None,
+            },
+        );
+        let hardware_limit = self.max_hw_sessions().await;
+        let software_budget = self.software_budget().await;
+        // Background work yields to a trial, so what it holds is not a no.
+        self.admissions.background_is_active()
+            || self.admissions.live_fits_after_release(
+                hardware_limit,
+                software_budget,
+                wanted,
+                &own,
+            )
     }
 
     /// Why a second live FEL reconstruction on this worker was declined.
@@ -5078,25 +5177,8 @@ impl TranscodeManager {
                         decoder_threads: Some(crate::dv_segment::STREAMING_DECODER_THREADS) };
                     let admission_deadline = crate::media_pool::create_stage_deadline(crate::admission::QUEUE_WAIT);
                     let admission_deadline = processing_deadline.map_or(admission_deadline, |absolute| admission_deadline.min(absolute));
-                    let software_budget = self.software_budget().await;
-                    let bundle = crate::vodencode::admit_processed_trial(&self.admissions,
-                        self.max_hw_sessions().await, software_budget, &processed_resources,
-                        admission_deadline.into_std()).await
-                        .map_err(|unadmittable| {
-                            let message = if unadmittable {
-                                format!("DV processing needs {} CPU threads ({helper_threads} renderer, {} encoder) \
-                                     and this server's software encoder budget is {software_budget}",
-                                    processed_resources.cpu_threads, processed_resources.cpu_threads - helper_threads)
-                            } else {
-                                format!("DV processing needs a GPU slot and {} CPU threads that other work holds",
-                                    processed_resources.cpu_threads)
-                            };
-                            if processed_trial {
-                                vod_refusal_error("processed_worker_capacity", message)
-                            } else {
-                                message
-                            }
-                        })?;
+                    let bundle = self.admit_processed_bundle(&processed_resources, helper_threads,
+                        processed_trial, admission_deadline.into_std()).await?;
                     let segment_plan = grid.plan(file.duration_ms.ok_or("held source duration unavailable")?, 0);
                     let at = ((req.start_seconds.max(0.0) * f64::from(grid.numerator)) as u64
                         / grid.segment_ticks()).min(segment_plan.entries.len().saturating_sub(1) as u64) as usize;

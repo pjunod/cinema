@@ -6091,11 +6091,16 @@ test("a session that lands on a different range repaints the badge", () => {
   // first watch, before its third fragment index exists.
   const converting = { deliveredRange: "dolby_vision", deliveredDvProfile: 8 };
   attachSession({}, converting, {
+    session_id: "s2",
+    height: 1080,
     start_seconds: 0,
     playlist_url: "/x.m3u8",
     delivered_dynamic_range: "hdr10",
   }, 0);
   assert.equal(converting.deliveredRange, "hdr10");
+  assert.deepEqual(converting.deliveredSelection,
+    { sessionId: "s2", selection: { height: 1080, dynamic_range: "hdr10" } },
+    "the picture an output change keeps, before any control answer");
   assert.equal(converting.deliveredDvProfile, null,
     "a session that carries no Dolby Vision must not leave a profile behind");
 
@@ -7697,7 +7702,7 @@ asyncTest("Safari's create names a copy row only under the audio claim that plan
     'const window={MediaSource:{isTypeSupported:t=>/fLaC|ec-3/.test(t)}};',
     'const document={getElementById:()=>null,createElement:()=>({canPlayType:t=>/flac|ec-3/.test(t)?"probably":""})};',
     'function plannedHlsTransport(hevc){return hevc?"native":"hlsjs";}',
-    'function browserOutputChannelsCached(){return 8;} function qualityForce(){return "auto";} function playQuality(){return "auto";}',
+    'let channels=8; function browserOutputChannelsCached(){return channels;} function qualityForce(){return "auto";} function playQuality(){return "auto";}',
     'function selectedAudioIndex(){return 0;}',
     'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
     'async function api(url, {body}){return {body};}',
@@ -7705,7 +7710,7 @@ asyncTest("Safari's create names a copy row only under the audio claim that plan
     ...["browserAudioCodecs", "browserLosslessLayouts", "browserHeightSinks", "browserAudioSinks", "capsDocumentIsUsable",
       "qualityCatalogSelectionKey", "qualityCatalogSelectionCurrent", "installQualityCatalogContext", "qualityCandidateNameable",
       "playbackControlSelection", "qualityMediaIntent", "openSession"].map(shippedSource),
-    'return {set:p=>{PLAYER=p;installQualityCatalogContext(p);return p;},openSession,installQualityCatalogContext,browserAudioCodecs,browserAudioSinks};',
+    'return {set:p=>{PLAYER=p;installQualityCatalogContext(p);return p;},setOutputChannels:n=>{channels=n;},openSession,installQualityCatalogContext,browserAudioCodecs,browserAudioSinks};',
   ].join("\n"))(policy, navigator);
   const planned = h.browserAudioSinks(h.browserAudioCodecs(), 8);
   const player = h.set({ fileId: 7, source: { video_codec: "hevc" }, curSub: -1, burnedSub: null, aoffset: 0,
@@ -7715,6 +7720,12 @@ asyncTest("Safari's create names a copy row only under the audio claim that plan
   assert.deepEqual(await quality({ copy: true }), { mode: "auto" }, "the decision's copy is another recipe under the HLS claim");
   player.qualityCandidateId = "encode";
   assert.deepEqual(await quality({ height: 1080 }), { mode: "auto", candidate_id: "encode", height: 1080 }, "an encode row is the same under both");
+  // The player moved to a stereo output: the encode's AAC layout, and so its id, is another.
+  h.setOutputChannels(6);
+  assert.deepEqual(await quality({ height: 1080 }), { mode: "auto", candidate_id: "encode", height: 1080 }, "AAC is encoded at six channels for six and eight");
+  h.setOutputChannels(2);
+  assert.deepEqual(await quality({ height: 1080 }), { mode: "auto", height: 1080 }, "an output change plans another encode");
+  h.setOutputChannels(8);
   // What attaching a response installs: its rows were planned under the create's claim.
   player.qualityCandidateId = "copy";
   const response = await h.openSession(7, { copy: true });
@@ -7723,6 +7734,88 @@ asyncTest("Safari's create names a copy row only under the audio claim that plan
   // A later route check may replace the snapshot; the catalogue's own claim stands.
   player.capsSnapshot = { ...player.capsSnapshot, audio_sinks: planned };
   assert.deepEqual(await quality({ copy: true }), { mode: "auto", candidate_id: "copy" }, "the same claim keeps the identity");
+});
+
+// From the output check to the create's body, with nothing but the engine and the server faked. What
+// the server said the session delivers is the picture; a cold start leaves autoHeight null.
+asyncTest("an output change reopens an encode at the height and grade it was playing", async () => {
+  const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0" };
+  const reopened = async ({ playing = [1080, "sdr"], player = {}, channels = 2, before = () => {} }) => {
+    const h = new PlaybackContextFunction("PlaybackPolicy", "navigator", [
+      'let PLAYER=null, PENDING_ATTEMPT_REASON=null, sent; const PLAYBACK_ID="play", PLAY_CAPS={acodec:"aac"};',
+      "const SERVER={playback_display_aware_auto:true,display_aware_auto_protocol:'route-v1'};",
+      "const PLAY_OPEN_GATE={current:()=>false};",
+      'const window={MediaSource:{isTypeSupported:()=>false}};',
+      'const document={getElementById:()=>({}),createElement:()=>({canPlayType:()=>""})};',
+      'function plannedHlsTransport(){return "hlsjs";} function qualityForce(){return "auto";} function playQuality(){return "auto";}',
+      'let channels=8; function browserOutputChannelsCached(){return channels;}',
+      'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
+      'function cancelPendingSeek(){} function positionForPlaybackIntent(){return 60;} function playbackChangeRecipeKey(){return "key";}',
+      'function streamGeneration(){return {live:()=>true};} function newAttempt(){} function raisePlaybackSurface(){}',
+      'function beginPlaybackPreparation(){return {run:start=>start(null)};}',
+      'function playbackFileContextForPlayer(p){return p.fileId;} function openSessionRetryingNotYet(id,opts,signal){return openSession(id,opts,signal);}',
+      // The create stays open: what it asked for is the question here.
+      'const asked=new Promise(done=>{sent=done;}); function api(url,{body}){sent(body);return new Promise(()=>{});}',
+      'async function openContinuousQualitySession(){return null;}',
+      ...["browserAudioCodecs", "browserLosslessLayouts", "browserHeightSinks", "browserAudioSinks", "capsDocumentIsUsable",
+        "selectedAudioIndex", "transcodeHeight", "sessionHeight", "transcodeOpts",
+        "qualityCatalogSelectionKey", "qualityCatalogSelectionCurrent", "installQualityCatalogContext", "qualityCandidateNameable", "playingEncodePicture",
+        "playbackControlSelection", "qualityMediaIntent", "openSession",
+        "checkAudioRoute", "requestPlaybackMediaChange", "executePlaybackMediaChange"].map(shippedSource),
+      'return {asked,set:p=>{PLAYER=p;installQualityCatalogContext(p);},output:n=>{channels=n;return checkAudioRoute(PLAYER);},sinks:n=>browserAudioSinks(browserAudioCodecs("hlsjs"),n,"hlsjs")};',
+    ].join("\n"))(policy, navigator);
+    const p = { fileId: 7, sessionId: "s1", method: "transcode", decidedMethod: "transcode", started: true,
+      source: { video_codec: "h264", height: 2160 }, audio: [{ index: 0 }, { index: 1 }], curAudio: 0,
+      curSub: -1, burnedSub: null, aoffset: 0, audioClaimTransport: "hlsjs",
+      deliveredSelection: playing && { sessionId: "s1", selection: { height: playing[0], dynamic_range: playing[1] } },
+      capsSnapshot: { ...USABLE_CAPS_DOCUMENT, audio_sinks: h.sinks(8) }, abr: { requestedCandidateId: "1080-sdr" },
+      autoHeight: null, qualityCandidateId: "1080-sdr",
+      qualityCandidates: [1440, 1080, 720].flatMap(height => ["sdr", "hdr10"].map(grade =>
+        ({ id: `${height}-${grade}`, route: "encode", target_height: height, grade }))), ...player };
+    h.set(p);
+    before(p);
+    h.output(channels);
+    let timer;
+    const body = await Promise.race([h.asked,
+      new Promise((_, no) => { timer = setTimeout(() => no(new Error("no create was sent")), 2000); })]);
+    clearTimeout(timer);
+    assert.equal(body.reopen_reason, "route");
+    assert.equal(body.previous_session_id, "s1");
+    assert.equal("playing" in body, false, "the server refuses fields it does not know");
+    return [body.height, body.hdr10 === true, body.intent.selection.quality];
+  };
+  const kept = (height, hdr10) => [undefined, hdr10, { mode: "auto", height }];
+  assert.deepEqual(await reopened({}), kept(1080, false), "a cold start");
+  assert.deepEqual(await reopened({ playing: [1440, "sdr"], player: { qualityCandidateId: "1440-sdr" } }),
+    kept(1440, false), "1440p stays an Auto ask: a body height of 1440 leaves Auto's policy");
+  assert.deepEqual(await reopened({ playing: [1440, "sdr"], player: { qualityCandidateId: "1440-sdr", autoHeight: 1440 } }),
+    kept(1440, false), "and after an Auto step to it");
+  assert.deepEqual(await reopened({ playing: [1080, "dolby_vision"], player: { qualityCandidateId: "1080-hdr10", requestHdr10: true } }),
+    kept(1080, true), "a processed Dolby Vision encode is an HDR10 row");
+  assert.deepEqual(await reopened({ playing: [1080, "hdr10"], player: { autoHeight: 1080, requestHdr10: false } }),
+    kept(1080, true), "a film that began as a copy and stepped down to HDR10");
+  assert.deepEqual(await reopened({ player: { requestHdr10: true } }), kept(1080, false), "an HDR10 start that stepped down to SDR");
+  assert.deepEqual(await reopened({ before: p => { p.curSub = 3; } }), kept(1080, false), "a subtitle chosen since the catalogue");
+  assert.deepEqual(await reopened({ playing: [1080, "hdr10"], before: p => { p.curAudio = 1; p.qualityCandidates = []; } }),
+    kept(1080, true), "a soundtrack switched without a create");
+  for (const autoHeight of [null, 1080]) assert.deepEqual(await reopened({ playing: [1080, "hdr10"],
+    player: { autoHeight, qualityCandidateId: "1080-hdr10", abr: { requestedCandidateId: "720-hdr10" } } }),
+    kept(1080, true), "a rung Auto is only trying");
+  assert.deepEqual(await reopened({ playing: [1080, "hdr10"], channels: 6,
+    player: { qualityCandidateId: "1080-hdr10", abr: { requestedCandidateId: "720-hdr10" } } }),
+    [undefined, true, { mode: "auto", candidate_id: "1080-hdr10", height: 1080 }], "ids still stand from 7.1 to 5.1: the playing row is named");
+  assert.deepEqual(await reopened({ playing: [1080, "hdr10"], channels: 6 }), kept(1080, true),
+    "a recorded row that is not the playing picture is not named");
+  assert.deepEqual(await reopened({ player: { autoHeight: 720 } }), kept(1080, false), "a stale autoHeight");
+  assert.deepEqual(await reopened({ playing: [2160, "sdr"], player: { qualityCandidateId: "720-hdr10", continuousQuality: { closed: false },
+    continuousQualityPresented: { candidate_id: "720-hdr10" } } }), kept(720, true), "a continuous family shows another row");
+  assert.deepEqual(await reopened({ playing: [720, "sdr"], player: { qualityCandidateId: "1080-hdr10", continuousQuality: { closed: true },
+    continuousQualityPresented: { candidate_id: "1080-hdr10" } } }), kept(720, false), "and says nothing once it is replaced");
+  assert.deepEqual(await reopened({ playing: null }), kept(1080, false), "a rolled-back switch, before its next answer");
+  assert.deepEqual(await reopened({ player: { pendingMediaChange: { height: 720, candidateId: "720-sdr" } } }),
+    [720, false, { mode: "auto", height: 720 }], "a refused quality change is still what the viewer gets next");
+  assert.deepEqual(await reopened({ player: { pendingMediaChange: { height: 720, candidateId: "720-hdr10" } } }),
+    [720, true, { mode: "auto", height: 720 }], "in its own grade");
 });
 
 test("an HLS session re-asks its catalogue under the claim its engine made", () => {

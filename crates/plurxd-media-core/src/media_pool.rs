@@ -248,6 +248,44 @@ pub struct AdaptiveWorkerQuote {
     pub serving_generation: u64,
 }
 
+/// How a peer's last snapshot answers one FEL bundle. The size is this node's
+/// own estimate, so it orders peers and spares a certain refusal; the peer's
+/// admission decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PeerRoom {
+    Free,
+    /// Only once its background work has yielded.
+    AfterYield,
+    Busy,
+}
+
+impl PeerRoom {
+    fn advertised(
+        snapshot: &MediaNodeSnapshot,
+        wanted: Option<&crate::admission::TranscodeResourceEstimate>,
+    ) -> Self {
+        let threads = wanted.map_or(0, |wanted| bounded_u32(wanted.cpu_threads));
+        let hardware = snapshot.hardware_slots_used < snapshot.hardware_slots_max;
+        let fits = |used: u32| used.saturating_add(threads) <= snapshot.software_threads_max;
+        if hardware && fits(snapshot.software_threads_used) {
+            Self::Free
+        } else if snapshot.hardware_slots_max > 0 && snapshot.background_active && fits(0) {
+            Self::AfterYield
+        } else {
+            Self::Busy
+        }
+    }
+}
+
+/// A peer that may stage FEL for a session this node owns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredFelPeer {
+    pub node_id: String,
+    /// The running worker, which a restart replaces.
+    pub worker: uuid::Uuid,
+    pub room: PeerRoom,
+}
+
 impl AdaptiveWorkerQuote {
     #[cfg_attr(
         not(target_os = "linux"),
@@ -1992,6 +2030,41 @@ impl MediaPool {
         }
         ordered.extend(peers.into_iter().take(3 - ordered.len()));
         ordered
+    }
+
+    /// Every peer that advertises staging FEL for a session this node owns,
+    /// from the same cached snapshots as [`Self::adaptive_fel_workers`], in
+    /// the order to ask them: those with room for `wanted` first, then those
+    /// whose background work would have to yield, then the busy ones.
+    pub async fn deferred_fel_peers(
+        &self,
+        local_node_id: &str,
+        wanted: Option<&crate::admission::TranscodeResourceEstimate>,
+    ) -> Vec<DeferredFelPeer> {
+        let now = tokio::time::Instant::now();
+        let mut peers = self
+            .snapshots
+            .read()
+            .await
+            .iter()
+            .filter(|(node, row)| {
+                node.as_str() != local_node_id
+                    && now <= row.expires_at
+                    && row.snapshot.protocol_version == PROTOCOL_VERSION
+                    && row.snapshot.adaptive_fel_stage
+                    && placement_refusal(&row.snapshot).is_none()
+            })
+            .filter_map(|(node, row)| {
+                let quote = row.snapshot.adaptive_worker_quote.as_ref()?;
+                quote.valid().then(|| DeferredFelPeer {
+                    node_id: node.clone(),
+                    worker: quote.owner_id,
+                    room: PeerRoom::advertised(&row.snapshot, wanted),
+                })
+            })
+            .collect::<Vec<_>>();
+        peers.sort_by(|a, b| (a.room, &a.node_id).cmp(&(b.room, &b.node_id)));
+        peers
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4695,6 +4768,57 @@ mod tests {
             .get(&key, now + SNAPSHOT_INTERVAL - Duration::from_millis(1))
             .is_some());
         assert!(held.get(&key, now + SNAPSHOT_INTERVAL).is_none());
+    }
+
+    #[tokio::test]
+    async fn deferred_fel_peers_are_ordered_by_the_room_they_advertise() {
+        let pool = MediaPool::new(
+            crate::cluster::test_calls(MembershipManager::unavailable()),
+            crate::cluster::Directory::new(MembershipManager::unavailable()),
+        );
+        let wanted = crate::admission::TranscodeResourceEstimate {
+            hardware_slot: true,
+            cpu_threads: 9,
+            decoder_threads: Some(1),
+        };
+        for (node, slots, threads, background, stages) in [
+            ("a-no-threads", 0, 8, false, true),
+            ("b-no-slot", 2, 0, false, true),
+            ("c-background", 2, 12, true, true),
+            ("d-free", 1, 3, false, true),
+            ("e-free", 0, 0, false, true),
+            ("f-no-fel", 0, 0, false, false),
+            ("self", 0, 0, false, true),
+        ] {
+            let mut peer = snapshot(node, &["h264"], 2160);
+            (peer.hardware_slots_used, peer.hardware_slots_max) = (slots, 2);
+            (peer.software_threads_used, peer.software_threads_max) = (threads, 12);
+            peer.background_active = background;
+            peer.adaptive_fel_stage = stages;
+            peer.adaptive_worker_quote = Some(AdaptiveWorkerQuote {
+                version: 1,
+                owner_id: uuid::Uuid::new_v4(),
+                serving_generation: 1,
+            });
+            pool.cache_snapshot_for_test(peer).await;
+        }
+        let order = pool
+            .deferred_fel_peers("self", Some(&wanted))
+            .await
+            .into_iter()
+            .map(|peer| (peer.node_id, peer.room))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            [
+                ("d-free", PeerRoom::Free),
+                ("e-free", PeerRoom::Free),
+                ("c-background", PeerRoom::AfterYield),
+                ("a-no-threads", PeerRoom::Busy),
+                ("b-no-slot", PeerRoom::Busy),
+            ]
+            .map(|(node, room)| (node.to_owned(), room))
+        );
     }
 
     #[tokio::test]
