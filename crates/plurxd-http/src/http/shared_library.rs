@@ -1644,6 +1644,9 @@ fn shared_item(
                 lifecycle_generation: summary.lifecycle_generation,
                 source: entry.resource,
             };
+            if let Some(revision) = item.poster_revision.as_deref() {
+                super::shared_artwork::advertise_poster(&context, revision);
+            }
             if let Ok(resource) = key.issue_art(&context, clock_ms()) {
                 let mut descriptor =
                     json!({"kind":entry.kind,"variant":entry.variant,"url":resource.url()});

@@ -413,7 +413,8 @@ impl TranscodeManager {
             interactive_library_waiters: tokio::sync::watch::Sender::new(0),
             playback_qualification_waiters: tokio::sync::watch::Sender::new(0),
             progressive_speech_waiters: tokio::sync::watch::Sender::new(0),
-            pictures_beside: Arc::new(tokio::sync::Semaphore::new(1)),
+            pictures_beside: Arc::new(tokio::sync::Semaphore::new(Self::PICTURES_BESIDE)),
+            pictures_admission: std::sync::Mutex::new(()),
             pictures_asked_aside: tokio::sync::watch::Sender::new(0),
             viewer_text_asked: tokio::sync::watch::Sender::new(None),
             offline_waiting: AtomicBool::new(false),
@@ -2127,7 +2128,7 @@ impl TranscodeManager {
         let _asked = HeavyTurnWait(&self.pictures_asked_aside);
         tokio::time::timeout(
             Duration::from_secs(2),
-            Arc::clone(&self.pictures_beside).acquire_owned(),
+            Arc::clone(&self.pictures_beside).acquire_many_owned(Self::PICTURES_BESIDE as u32),
         )
         .await
         .ok()?
@@ -2161,23 +2162,67 @@ impl TranscodeManager {
         let restart_admission = self.serving_authority.try_restart_admission().await?;
         let hardware_max = self.max_hw_sessions().await;
         let software_budget = self.software_budget().await;
-        let turn = match heavy {
-            Some(heavy) => heavy,
-            None => {
-                let beside = Arc::clone(&self.pictures_beside).try_acquire_owned().ok()?;
-                // A companion may be a qualification that a viewer waits for
-                // and that times what it plays, so they keep off it.
-                if self.admissions.in_use_beside_companions()
-                    != (self.admissions.in_use(), self.admissions.software_in_use())
-                {
-                    return None;
-                }
-                beside
-            }
+        let _admitting = self.pictures_admission.lock().expect("picture admission");
+        let beside = Arc::clone(&self.pictures_beside).try_acquire_owned().ok()?;
+        let (turn, beside) = match heavy {
+            Some(heavy) => (heavy, Some(beside)),
+            None if self.only_pictures_accompany() => (beside, None),
+            None => return None,
         };
         if self.wanted_scrub_previews_must_wait() {
             return None;
         }
+        let admission =
+            self.admit_picture_thread(restart_admission, turn, hardware_max, software_budget)?;
+        Some(match beside {
+            Some(beside) => admission.beside(beside),
+            None => admission,
+        })
+    }
+
+    /// How many kinds of picture may run beside the heavy lane at once.
+    pub(crate) const PICTURES_BESIDE: usize = 2;
+
+    /// Whether every companion running now is a picture a viewer waits for.
+    /// The caller holds its own place but no thread yet. Another companion may
+    /// be a qualification that a viewer waits for and that times what it
+    /// plays, so pictures keep off it.
+    fn only_pictures_accompany(&self) -> bool {
+        let (hardware, threads) = self.admissions.in_use_beside_companions();
+        let others = Self::PICTURES_BESIDE - 1 - self.pictures_beside.available_permits();
+        hardware == self.admissions.in_use()
+            && self.admissions.software_in_use() <= threads + others
+    }
+
+    /// Artwork somebody is looking at a blank space for: a poster made to size,
+    /// or fetched from the node that made it. It holds one thread for about a
+    /// second, beside playback and beside the job that has the heavy lane,
+    /// which may be a scan that takes hours. It takes only a thread nobody
+    /// holds and leaves when [`Self::wanted_artwork_must_yield`] says so.
+    pub async fn admit_wanted_artwork(&self) -> Option<FragmentAdmission> {
+        let restart_admission = self.serving_authority.try_restart_admission().await?;
+        let hardware_max = self.max_hw_sessions().await;
+        let software_budget = self.software_budget().await;
+        let _admitting = self.pictures_admission.lock().expect("picture admission");
+        let beside = Arc::clone(&self.pictures_beside).try_acquire_owned().ok()?;
+        if !self.only_pictures_accompany() || self.wanted_scrub_previews_must_wait() {
+            return None;
+        }
+        self.admit_picture_thread(restart_admission, beside, hardware_max, software_budget)
+    }
+
+    /// Whether artwork admitted by [`Self::admit_wanted_artwork`] must stop.
+    pub fn wanted_artwork_must_yield(&self, admission: &FragmentAdmission) -> bool {
+        self.fragment_must_yield(admission) || self.wanted_scrub_previews_must_wait()
+    }
+
+    fn admit_picture_thread(
+        &self,
+        restart_admission: crate::serving_fence::RestartAdmission,
+        turn: tokio::sync::OwnedSemaphorePermit,
+        hardware_max: usize,
+        software_budget: usize,
+    ) -> Option<FragmentAdmission> {
         self.admissions
             .try_admit_bundle(
                 hardware_max,

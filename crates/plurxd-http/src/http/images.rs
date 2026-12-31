@@ -29,6 +29,13 @@ use crate::state::AppState;
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 #[path = "images_worker.rs"]
 mod worker;
+/// One pass of this node's artwork worker, for the shared-artwork tests.
+#[cfg(test)]
+pub(super) async fn run_artwork_worker(
+    state: &AppState,
+) -> Result<bool, plurx_core::error::StoreError> {
+    worker::run_one(state).await
+}
 pub(crate) use worker::run as durable_artwork_loop;
 
 const NODE_ID_HEADER: &str = "x-plurx-node-id";
@@ -280,12 +287,27 @@ async fn shared_materialize_original(
         Ok(false)
     }).await.unwrap_or(Ok(false))
 }
+/// What this node has of a shared picture.
+pub(super) enum SharedArtwork {
+    Ready(Box<SharedArtAsset>),
+    /// The size does not exist yet; this node has the order to make it.
+    Ordered(Box<plurx_core::store::background_jobs_artwork::ArtworkVariantSpec>),
+    /// Not here, and nothing was ordered.
+    Absent,
+}
+/// Whether an ordered size can be read on this node now.
+pub(super) async fn shared_variant_landed(
+    state: &AppState,
+    spec: &plurx_core::store::background_jobs_artwork::ArtworkVariantSpec,
+) -> bool {
+    worker::shared_local_variant(state, spec).await.is_some()
+}
 pub(super) async fn shared_artwork_asset(
     state: &AppState,
     selection: &plurx_core::store::sharing_catalogue_artwork::SourceArtSnapshot,
     credential_hash: &str,
     lease: Arc<super::shared_artwork::ArtBodyLease>,
-) -> Result<Option<SharedArtAsset>, ApiError> {
+) -> Result<SharedArtwork, ApiError> {
     let name = safe_artwork_name(selection.filename())?;
     let variant = selection.reference().variant;
     let path = state.artwork_dir.join(name);
@@ -294,22 +316,22 @@ pub(super) async fn shared_artwork_asset(
         if !shared_materialize_original(state, selection, credential_hash, name, lease.clone())
             .await?
         {
-            return Ok(None);
+            return Ok(SharedArtwork::Absent);
         }
         original = shared_opened_art(state, path, name, lease.clone()).await?;
     }
     let Some(original) = original else {
-        return Ok(None);
+        return Ok(SharedArtwork::Absent);
     };
     use plurx_core::sharing_artwork::ArtVariant;
     let size = match variant {
-        ArtVariant::Original => return Ok(Some(original)),
+        ArtVariant::Original => return Ok(SharedArtwork::Ready(Box::new(original))),
         ArtVariant::W300 => ArtworkSize::W300,
         ArtVariant::W500 => ArtworkSize::W500,
         ArtVariant::W780 => ArtworkSize::W780,
     };
     let Some(spec) = worker::spec(original.digest, size, name).await else {
-        return Ok(None);
+        return Ok(SharedArtwork::Absent);
     };
     let Some(location) = worker::shared_local_variant(state, &spec).await else {
         // No render demand follows an authority refusal. The worker's own
@@ -330,13 +352,14 @@ pub(super) async fn shared_artwork_asset(
             || !original.still_current().await
             || !super::shared_library::source_art_scope_current(state, selection.reference()).await
         {
-            return Ok(None);
+            return Ok(SharedArtwork::Absent);
         }
-        worker::request(state, spec).await;
-        return Ok(None); // The canonical job owns settlement; no original fallback.
+        worker::request(state, spec.clone()).await;
+        // The canonical job owns settlement; no original fallback.
+        return Ok(SharedArtwork::Ordered(Box::new(spec)));
     };
     let Some(variant_name) = worker::location_filename(&location) else {
-        return Ok(None);
+        return Ok(SharedArtwork::Absent);
     };
     let Some(asset) = shared_opened_art(
         state,
@@ -346,17 +369,17 @@ pub(super) async fn shared_artwork_asset(
     )
     .await?
     else {
-        return Ok(None);
+        return Ok(SharedArtwork::Absent);
     };
     if asset.bytes.len() as i64 != location.bytes
         || hex::encode(asset.digest) != location.blob_sha256
         || !image_dimensions(&variant_name, &asset.bytes)
             .is_some_and(|(width, height)| width > 0 && height > 0 && Some(width) <= size.width())
     {
-        return Ok(None);
+        return Ok(SharedArtwork::Absent);
     }
     drop(original);
-    Ok(Some(asset))
+    Ok(SharedArtwork::Ready(Box::new(asset)))
 }
 /// A fallback answers a `?size=` URL with the original bytes, which is not the
 /// resource that URL names. `immutable` would freeze that substitution in every
@@ -386,6 +409,9 @@ pub(crate) struct ArtworkCoordinator {
     jellyfin_budget: Mutex<JellyfinArtworkBudget>,
     jellyfin_demands: Mutex<HashMap<String, JellyfinArtworkDemand>>,
     wake: tokio::sync::Notify,
+    /// Counts the variants that became available on this node, for a request
+    /// that waits for one ([`Self::landings`]).
+    landed: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
     hashes: AtomicU64,
     /// Committed derivative generations. A single-flight test needs to count
@@ -409,6 +435,7 @@ impl ArtworkCoordinator {
             jellyfin_budget: Mutex::new(JellyfinArtworkBudget::default()),
             jellyfin_demands: Mutex::new(HashMap::new()),
             wake: tokio::sync::Notify::new(),
+            landed: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
             hashes: AtomicU64::new(0),
             #[cfg(test)]
@@ -482,6 +509,12 @@ impl ArtworkCoordinator {
         if self.verified.lock().await.remove(filename) {
             record_verification(ArtworkVerification::Invalidated);
         }
+    }
+
+    /// Changes whenever a variant becomes available on this node. Subscribe
+    /// before looking for the variant, so none lands unseen in between.
+    pub(super) fn landings(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.landed.subscribe()
     }
 
     async fn derive_permit(&self) -> Option<OwnedSemaphorePermit> {
@@ -3161,7 +3194,7 @@ pub(crate) async fn materialize_loop(state: AppState) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 mod reconciliation_scope_tests;

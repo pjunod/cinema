@@ -3396,11 +3396,19 @@ accepted snapshot remains under current grant/item body authority.
 B's private `sharing-art-v1` managed disk namespace is bounded to 256 MiB and
 2,048 entries. Serialized publication evicts deterministically by current file
 age/name, uses held-directory atomic writes, and refuses malformed files,
-symlinks or an invalid cache shape. Each reuse hashes the current opened cache
-file only after a fresh pinned Source response proves that exact digest. The
-response uses fresh Source bytes; offline, busy or revoked Source authority
-never serves disk bytes. Cache keys include user, import lifecycle, full Source
-identity, grant, item, kind, variant and digest. Artwork RAM has its own byte
+symlinks or an invalid cache shape. No reuse asks the Source for the picture
+again; every response still needs the live Source scope proof, so offline or
+revoked Source authority never serves disk bytes.
+
+A list poster (W300) crosses the share once. Its file is keyed by import
+lifecycle, full Source identity, item, grant and the `poster_revision` that the
+Source names in its catalogue, not by viewer or by the short-lived link, so a
+new catalogue read, another authorized viewer or a restart finds it again. The
+file starts with a proof (HMAC under the receiver's sealed key over name, type
+and digest) that is checked on every read. A new revision is another file and
+is fetched. Every other size, and a poster whose Source names no revision,
+keeps the per-link snapshot: its key includes user, kind, variant and digest,
+and each reuse checks the digest this process proved. Artwork RAM has its own byte
 owners and is not retained in the 32 MiB catalogue metadata cache.
 
 Focused native checks cover purpose separation/rewrap, large decimal IDs,
