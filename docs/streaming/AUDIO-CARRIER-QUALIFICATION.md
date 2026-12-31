@@ -98,7 +98,7 @@ MSE, mpv/libavformat (version).
 | rolling copy pipe | flac, alac | muxed | lossless copy on rolling HLS (AC-2) | encoded FLAC 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27 as the copy session's fallback (receipt below); copied FLAC, ALAC and other players not run |
 | rolling copy pipe | truehd, dts | muxed | copy on rolling HLS for passthrough receivers (AC-2) | not run |
 | split audio rendition | eac3 with JOC | audio-only | Atmos to the Hisense U7 and Sonos Arc (AC-7) | not run |
-| split audio rendition | flac | audio-only | lossless split (AC-2) | not run |
+| split audio rendition | flac | audio-only | lossless split (AC-2) | encoded FLAC 7.1 and 5.1(side) at 48 kHz carried only by the native Dolby Vision splice, run in WebKit on macOS 27.3 (receipt below); copied FLAC and other split starts not run |
 | split audio rendition | dts | audio-only | DTS-HD MA copy on split (AC-2) | not run |
 | encoded VOD companion | AAC-LC at 44.1 and 48 kHz, AC-3 and E-AC-3 at 48 kHz | audio-only | brief 3.1, encoded VOD | existing split writer, player receipts pending |
 | encoded VOD companion | other codecs | audio-only | brief 3.1, encoded VOD | needs a qualified writer |
@@ -248,6 +248,24 @@ HEVC and hls.js for H.264. Both were run.
   answer), iPhone and iPad. An H.264 film with several audio tracks uses split
   audio, which re-encodes to AAC and has no lossless form.
 - **Result:** pass for the player half.
+
+### Receipt: encoded FLAC in the native splice's split rendition, WebKit on macOS (2026-12-30)
+
+Effort E-3E6673B4C7. The rolling copy that splices the reconstructed Dolby
+Vision picture into one player projects the muxed remux's FLAC packets,
+unchanged, into their own rendition (`copyseg::selected_split_audio`).
+
+- **Player:** a `WKWebView` on macOS 27.3, native HLS.
+- **Source (synthetic, 30 s, 1080p24):** 10-bit HEVC under `hev1`, with FLAC in
+  the server's own arguments: 48 kHz, 4096-sample blocks, 24-bit 7.1 and
+  `5.1(side)`, and the 16-bit 7.1 those arguments give a 16-bit source.
+- **Result:** playback across a change to a second, different HEVC encode at
+  12 s lost at most 1 ms in all three. The longest gap between pictures was
+  67-69 ms, against 67 ms for an unchanged stream.
+- **Not run:** a real title, a seek, audible output, and AVPlayer on tvOS or iOS.
+
+`carrier.rs` has no cell for this. The splice alone reads the answer resolved
+for the muxed remux, so no other split start offers FLAC.
 
 ### Receipt: encoded FLAC in Media3 on Android (2026-12-28)
 

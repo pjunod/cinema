@@ -320,6 +320,10 @@ const _: () = assert!(migration_is(
     super::dv_active_area::SQLITE_INTRODUCED_SCHEMA,
     super::dv_active_area::SCHEMA
 ));
+const _: () = assert!(migration_is(
+    super::dv_lost_conversions::SQLITE_INTRODUCED_SCHEMA,
+    super::dv_lost_conversions::SCHEMA
+));
 
 /// Ordered, append-only migration list. `PRAGMA user_version` tracks the last
 /// applied index + 1. Never edit an entry that has shipped — append instead.
@@ -1658,6 +1662,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::background_queue_upkeep::SCHEMA,
     // v181: a request answered by another job leaves the build it waits for.
     super::analysis_ready_interest::SCHEMA,
+    // v182: what the deletion of a film leaves of its unfinished Dolby Vision
+    // conversion, so that a film which is away from its path is put back.
+    super::dv_lost_conversions::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2728,6 +2735,7 @@ impl SqliteStore {
         super::dv_m7_outcomes::verify_sqlite(conn)?;
         super::dv_active_area::verify_sqlite(conn)?;
         super::reader_turns::verify_sqlite(conn)?;
+        super::dv_lost_conversions::verify_sqlite(conn)?;
         if !Self::native_authority_schema_exists(conn)? {
             return Err(StoreError::Migration(
                 "missing native storage identity schema".into(),

@@ -1067,7 +1067,15 @@ private fun PlayerContent(
             },
         )
     }
+    // The picture's shape for About's lift: the plan's or the player's, never the 16:9 guess above.
+    var pictureAspect by remember(plan) {
+        mutableStateOf(if ((plan.videoWidth ?: 0) > 0 && (plan.videoHeight ?: 0) > 0) (plan.videoWidth ?: 1).toFloat() / (plan.videoHeight ?: 1).toFloat() else null)
+    }
     var lastInteraction by remember { mutableLongStateOf(0L) }
+    // Encore's About shelf is open; a menu, to the input contract (EncorePlayerAbout.kt).
+    var aboutOpen by remember { mutableStateOf(false) }
+    // A hand holds the About bar mid-drag: the controls wait under it.
+    var aboutHeld by remember { mutableStateOf(false) }
     var lastAutoSkipped by remember(plan) { mutableLongStateOf(-1L) }
     var lastMarkerSkipEndMs by remember(plan) { mutableLongStateOf(-1L) }
     val markerOfferLedger = remember(controller, plan) { MarkerOfferLedger() }
@@ -1245,10 +1253,14 @@ private fun PlayerContent(
         // so asking it first let a direction scrub chrome nobody could see,
         // which is the one thing ruling 1 forbids.
         !controlsVisible -> PlayerInputState.Hidden
+        aboutOpen -> PlayerInputState.Menu
         timelineFocused && pendingMs != null -> PlayerInputState.Scrub
         timelineFocused -> PlayerInputState.Timeline
         else -> PlayerInputState.Transport
     }
+    // About is not in the way of a skip key or a companion's seek (EncorePlayerAbout.routed).
+    fun aboutMenu() = aboutOpen && panel == null
+    fun inputState(input: PlayerContractInput): PlayerInputState = EncorePlayerAbout.routed(inputState(), aboutMenu(), input)
 
     // Encore writes the pending upgrade among its facts, where nothing opens.
     val encoreTv = LocalEncoreTv.current
@@ -1380,9 +1392,16 @@ private fun PlayerContent(
             PlayerInputOutcome.CloseMenu,
             PlayerInputOutcome.CloseInfo,
             -> {
-                panel = null
-                poke()
-                focus(panelOpener)
+                if (panel == null && aboutOpen) {
+                    // The shelf is left for the control the viewer came from.
+                    aboutOpen = false
+                    focusTransport()
+                    poke()
+                } else {
+                    panel = null
+                    poke()
+                    focus(panelOpener)
+                }
                 true
             }
             PlayerInputOutcome.Hide -> {
@@ -1483,7 +1502,7 @@ private fun PlayerContent(
             cancelNetworkPreview(); exitPlayback(PlaybackExitOrigin.RemoteStop); return RemoteOutcome.Applied
         }
         if (action.type == "seek_relative" || action.type == "seek_absolute") {
-            if (inputState() in setOf(PlayerInputState.Failed, PlayerInputState.Menu, PlayerInputState.Info)) return RemoteOutcome.Unsupported
+            if (EncorePlayerAbout.seeking(inputState(), aboutMenu()) in setOf(PlayerInputState.Failed, PlayerInputState.Menu, PlayerInputState.Info)) return RemoteOutcome.Unsupported
             if (pendingMs != null) applyOutcome(PlayerInputOutcome.Commit, PlayerContractInput.PlayPause)
             val destination = if (action.type == "seek_absolute") action.fields.getValue("position_ms").jsonPrimitive.long
                 else controller.realPosition() + action.fields.getValue("seconds").jsonPrimitive.long * 1000
@@ -1615,6 +1634,7 @@ private fun PlayerContent(
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     videoAspectRatio =
                         videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+                    pictureAspect = videoAspectRatio
                 }
             }
         }
@@ -1762,8 +1782,8 @@ private fun PlayerContent(
     LaunchedEffect(enhancementChip) {
         if (!enhancementChip && controlsVisible && lastFocusedControl == PlayerControlId.Enhancement) focus(PlayerControlId.PlayPause)
     }
-    LaunchedEffect(lastInteraction, isPlaying, panel, enhancementOpen, pendingMs, blockingFault, stage.docked) {
-        if (idleHideArmed(isPlaying, panel != null || enhancementOpen, pendingMs != null, blockingFault != null, stage.docked)) {
+    LaunchedEffect(lastInteraction, isPlaying, panel, enhancementOpen, aboutOpen, aboutHeld, pendingMs, blockingFault, stage.docked) {
+        if (idleHideArmed(isPlaying, panel != null || enhancementOpen || aboutOpen || aboutHeld, pendingMs != null, blockingFault != null, stage.docked)) {
             delay(PlayerInputPolicy.HIDE_AFTER_MS)
             applyOutcome(
                 PlayerInputPolicy.route(
@@ -1847,7 +1867,14 @@ private fun PlayerContent(
     val stageInsets = if (bedsideUp) androidx.compose.foundation.layout.PaddingValues() else stage.pictureInsets(stageNode?.height ?: 0.dp)
     val pictureInsets = combinedInsets(stageInsets, playbackInfoPictureInsets(infoOpen, infoSurface))
     val captionInsets = playbackInfoCaptionInsets(infoOpen, infoSurface)
-    NativeCaptionInsets(playerView, captionInsets.calculateEndPadding(LayoutDirection.Ltr), encoreBounds.stripTop)
+    // About's words push a phone's or a tablet's controls up and the picture
+    // goes with them (EncorePlayerAbout.kt). A docked, fitted or television
+    // picture stays put, and so does one whose size nobody has said yet.
+    val aboutLift = rememberEncoreAboutLift(
+        encoreBounds, stageNode?.let { DpSize(it.width, it.height) }, pictureAspect,
+        stays = stage != PlayerStage.Overlay || television || bedsideUp || infoOpen || isInPip || plan.isAudioOnly,
+    )
+    NativeCaptionInsets(playerView, captionInsets.calculateEndPadding(LayoutDirection.Ltr), { encoreBounds.stripTop }) { aboutLift.value }
     // A progressive remux describes what it sends at /stream/{id}/status, keyed
     // to the id this player opened it with. Read while the panel or strip
     // shows, and only until the first description arrives: that assumes every
@@ -1904,7 +1931,7 @@ private fun PlayerContent(
             .focusRequester(surfaceFocusRequester)
             .focusable()
             .dockDimInput(dimmer)
-            .playerInputAdapter(surface = playerSurface, state = ::inputState) { outcome, input, repeats ->
+            .playerInputAdapter(surface = playerSurface, state = { inputState(it) }) { outcome, input, repeats ->
                 repeatCount = repeats
                 applyOutcome(outcome, input)
             },
@@ -1945,7 +1972,7 @@ private fun PlayerContent(
             },
             // The refit changes this view's size only; the player, its track
             // selection and its position are untouched (design §1, rule 6).
-            modifier = Modifier.fillMaxSize().padding(pictureInsets),
+            modifier = Modifier.encoreAboutLift(aboutLift).fillMaxSize().padding(pictureInsets),
         )
 
         SideEffect { deviceCaptions.setPictureInPicture(isInPip) }
@@ -1959,11 +1986,12 @@ private fun PlayerContent(
             }
         }
         if (!isInPip) {
-            Box(Modifier.fillMaxSize().padding(pictureInsets).padding(captionInsets)) {
+            // Picture subtitles are placed in the picture, so they rise with it.
+            Box(Modifier.encoreAboutLift(aboutLift).fillMaxSize().padding(pictureInsets).padding(captionInsets)) {
                 PGSBitmapOverlay(
                     frame = controller.pgsOverlayFrame,
                     videoAspectRatio = videoAspectRatio,
-                    transportHeight = encoreBounds.stripHeight,
+                    transportHeight = { (encoreBounds.stripHeight - aboutLift.value).coerceAtLeast(0.dp) },
                 )
             }
         }
@@ -2123,6 +2151,7 @@ private fun PlayerContent(
                 markerAvailable = skipOffered,
                 onMarkerSlot = { markerSlot = it },
                 encoreBounds = encoreBounds,
+                about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { seekWithMarkerUndo(0L); poke() }, onTouched = ::poke, onHeld = { aboutHeld = it }),
                 lastFocusedControl = lastFocusedControl,
                 onControlFocused = { control ->
                     lastFocusedControl = control
@@ -2489,7 +2518,8 @@ internal fun PGSBitmapOverlay(
     frame: PGSOverlayFrame?,
     videoAspectRatio: Float,
     modifier: Modifier = Modifier,
-    transportHeight: Dp = 0.dp,
+    /** The strip's height over this overlay, read as the overlay is drawn: it moves with the About bar. */
+    transportHeight: () -> Dp = { 0.dp },
 ) {
     val composition = frame ?: return
     Canvas(
@@ -2515,7 +2545,8 @@ internal fun PGSBitmapOverlay(
             // Keep authored placement unless the actual control strip intersects the caption.
             val bottom = destinations.maxOfOrNull { it.y + it.height } ?: return@clipRect
             val top = destinations.minOf { it.y }
-            val lift = if (transportHeight > 0.dp) (bottom - (size.height - transportHeight.toPx())).coerceIn(0f, (top - video.y).coerceAtLeast(0f)) else 0f
+            val strip = transportHeight()
+            val lift = if (strip > 0.dp) (bottom - (size.height - strip.toPx())).coerceIn(0f, (top - video.y).coerceAtLeast(0f)) else 0f
             composition.objects.forEachIndexed { index, rendered ->
                 val destination = destinations[index]
                 drawImage(
@@ -2601,6 +2632,8 @@ internal fun Controls(
     onQuality: (() -> Unit)? = null,
     /** The server a shared title comes from, named with the pills. */
     from: String? = null,
+    /** Encore's About shelf (EncorePlayerAbout.kt); the other layouts have none. */
+    about: PlayerAbout? = null,
 ) {
     // Set by the buttons row (see Buttons): a row too narrow for the ±30 s
     // skips leaves them out, and the remote's order must not keep keys that
@@ -2651,10 +2684,14 @@ internal fun Controls(
         }
         .onFocusChanged { if (it.hasFocus) onControlFocused(PlayerControlId.Enhancement) }
 
+    // Encore's About handle is the one thing under a television's controls.
+    val aboutFocus = remember { FocusRequester() }
+    val belowTransport = if (about != null && LocalEncoreTv.current) aboutFocus else FocusRequester.Default
+
     @Composable
     fun transportModifier(control: PlayerControlId): Modifier = Modifier
         .focusRequester(resolvedFocus.requester(control))
-        .focusProperties { up = upFromTransport }
+        .focusProperties { up = upFromTransport; down = belowTransport }
         .onFocusChanged { if (it.isFocused) onControlFocused(control) }
 
     // The shared Tracks → Settings → Info → PiP transport order, once for
@@ -2744,6 +2781,7 @@ internal fun Controls(
             compact = compact,
             isPlaying = isPlaying,
             above = if (durationMs > 0L) resolvedFocus.timeline else aboveTimeline,
+            below = belowTransport,
             focus = resolvedFocus,
             onFocused = onControlFocused,
             onPlayPause = onPlayPause,
@@ -2758,12 +2796,20 @@ internal fun Controls(
     val notice: @Composable () -> Unit = {
         enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, ringOnly = true, onViewJob = onViewJob) }
     }
+    val aboutWords = about?.let { EncorePlayerAbout.text(title, subtitle, releaseDate, durationMs, overview) }
     if (LocalEncoreTv.current) {
         EncorePlayerChrome(
             title = title, subtitle = subtitle, releaseDate = releaseDate, durationMs = durationMs,
             facts = mediaFacts, method = playbackMethod, reasons = playbackReasons, enhancement = enhancementStatus?.chipWord, from = from,
             markerAvailable = markerAvailable, onMarkerSlot = onMarkerSlot,
             timeline = { Timeline(24.dp) }, buttons = { Buttons() },
+            aboutOpen = about?.open == true,
+            about = if (about != null && aboutWords != null) ({
+                // Up, or Select on the handle, returns to the control the viewer came from, which closes the shelf.
+                val back = resolvedFocus.requester(chipReturn)
+                val up = Modifier.focusProperties { up = back }
+                EncoreAboutShelf(aboutWords, about, startOver = durationMs > 0L, handle = Modifier.focusRequester(aboutFocus).then(up), beside = up) { back.requestFocus() }
+            }) else null,
         ) {
             tracksOption?.let { EncorePlayerButton("Subtitles", it.onClick, it.modifier, icon = it.icon) }
             onAudio?.let { EncorePlayerButton("Audio", it, transportModifier(PlayerControlId.Audio), icon = Icons.AutoMirrored.Filled.VolumeUp) }
@@ -2799,6 +2845,7 @@ internal fun Controls(
                 Timeline(32.dp)
             },
             buttons = { Buttons() },
+            about = if (about != null && aboutWords != null) ({ EncoreAboutSheet(aboutWords, about, startOver = durationMs > 0L, bounds = encoreBounds) }) else null,
         )
         return
     }
@@ -3052,6 +3099,8 @@ private fun TransportButtons(
     isPlaying: Boolean,
     /** Where Up goes: the timeline, the chip above it, or nowhere. */
     above: FocusRequester,
+    /** Where Down goes: Encore's About handle on a television, or wherever is nearest. */
+    below: FocusRequester = FocusRequester.Default,
     focus: PlayerControlFocus,
     onFocused: (PlayerControlId) -> Unit,
     onPlayPause: () -> Unit,
@@ -3076,7 +3125,7 @@ private fun TransportButtons(
         .size(size)
         .focusRequester(focus.requester(control))
         .then(standsIn?.let { Modifier.focusRequester(focus.requester(it)) } ?: Modifier)
-        .focusProperties { up = above }
+        .focusProperties { up = above; down = below }
         .onFocusChanged { if (it.isFocused) onFocused(control) }
 
     val touch = LocalEncoreTouch.current

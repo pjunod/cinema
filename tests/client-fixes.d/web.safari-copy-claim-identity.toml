@@ -1,8 +1,0 @@
-# Safari was refused (409 candidate_identity_absent): it named the decision's copy row under the wider HLS audio claim.
-[[fixes]]
-id = "web.safari-copy-claim-identity"
-commits = ["a8d1476c1e375bca2e3766d7f7269484e2996959"]
-source = "crates/plurxd/src/web/player/session.js"
-source_anchor = "function qualityCandidateNameable(p,candidate,audioSinks){"
-test = "tests/playback/web-policy.test.js"
-test_anchor = "Safari's create names a copy row only under the audio claim that planned it"

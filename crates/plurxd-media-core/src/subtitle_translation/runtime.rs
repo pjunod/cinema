@@ -1150,10 +1150,85 @@ impl crate::source_budget::SourceBudget for TranslationBudget {
     }
 }
 
+/// How long one caption read may be stopped in all before the job gives its
+/// turn back and starts over. The node's one viewer lane waits meanwhile, so
+/// this is short; but a film of a high bitrate, sharing its disk with playback,
+/// stops for its byte quota many times in a single window.
+#[cfg(target_os = "linux")]
+const MAX_READ_PAUSED: Duration = Duration::from_secs(2 * 60);
+
+/// Run one read of the title, stopping while playback reads the same disk.
+///
+/// Playback fills its buffer every few seconds. Ending the read each time made
+/// the job start again from nothing, so a first caption took minutes while
+/// anything else was playing. The child is stopped instead, its reader is given
+/// back, and it goes on from the same byte. Time proved stopped does not count
+/// against its time limit.
+#[cfg(target_os = "linux")]
+async fn read_between_playback<T>(
+    cancel: &CancellationToken,
+    read: impl std::future::Future<Output = Result<T, StoreError>>,
+) -> Result<T, StoreError> {
+    let Some(budget) = crate::background_jobs::source_budget() else {
+        return read.await;
+    };
+    // The pause driver cancels the budget it drives when this read is
+    // cancelled. The job must keep its claim to settle and be queued again.
+    let budget = budget.for_one_read();
+    let read = crate::background_jobs::budgeted(Arc::clone(&budget), read);
+    // A driver that gives up cancels this token, which must reach the child.
+    let read = plurx_core::process::bounded::cancellable(cancel.clone(), read);
+    let mut outcome = None;
+    let paused = crate::decode_facts::pausing_for_playback(
+        plurx_core::process::bounded::SourcePauseController::new(MAX_READ_PAUSED),
+        budget,
+        cancel.clone(),
+        // Boxed: the pause scopes would each keep a copy of the read.
+        Box::pin(async {
+            outcome = Some(read.await);
+            Ok(())
+        }),
+    )
+    .await;
+    if let Err(error) = paused {
+        tracing::debug!(%error, "a caption read could not wait for playback");
+        return Err(failure("worker_interrupted"));
+    }
+    outcome.unwrap_or_else(|| Err(failure("worker_interrupted")))
+}
+
+/// Only Linux can prove a whole process group stopped. Elsewhere the read ends
+/// and the job starts over.
+#[cfg(all(unix, not(target_os = "linux")))]
+async fn read_between_playback<T>(
+    cancel: &CancellationToken,
+    read: impl std::future::Future<Output = Result<T, StoreError>>,
+) -> Result<T, StoreError> {
+    let Some(budget) = crate::background_jobs::source_budget() else {
+        return read.await;
+    };
+    let mut read = Box::pin(read);
+    tokio::select! {
+        result = &mut read => result,
+        () = budget.wait_pressure() => { cancel.cancel(); read.await }
+    }
+}
+
 /// Re-probe the held source, then use the same normalized container/audio
 /// mapping advertised by options. Multiple audio tracks are selected by ordinal.
 #[cfg(unix)]
 async fn selected_clock(
+    source: &VerifiedSource,
+    ordinal: i64,
+    container_ms: i64,
+    cancel: &CancellationToken,
+) -> Result<super::SourceClock, StoreError> {
+    let read = probe_clock(source, ordinal, container_ms, cancel);
+    read_between_playback(cancel, read).await
+}
+
+#[cfg(unix)]
+async fn probe_clock(
     source: &VerifiedSource,
     ordinal: i64,
     container_ms: i64,
@@ -1190,13 +1265,7 @@ async fn selected_clock(
         source_input.as_ref().map_or("/dev/fd/3",|input|input.url()),
     ]);
     crate::ffmpeg::inherit_file_descriptors(&mut command, &[(&source.fence.handle, 3)]);
-    let source_budget = crate::background_jobs::source_budget();
-    let output = child_output(&mut command, Duration::from_secs(15), 1024 * 1024, false);
-    tokio::pin!(output);
-    let output = tokio::select! {
-        result=&mut output=>result,
-        ()=async {match source_budget.as_ref() {Some(budget)=>budget.wait_pressure().await,None=>std::future::pending().await}}=>{cancel.cancel();output.await},
-    };
+    let output = child_output(&mut command, Duration::from_secs(15), 1024 * 1024, false).await;
     if let Some(input) = source_input {
         input
             .close_and_wait()
@@ -1348,6 +1417,22 @@ async fn decode_window(
     decoder: &str,
     cancel: &CancellationToken,
 ) -> Result<DecodedPcm, StoreError> {
+    let read = decode_window_once(source, window, scratch, decoder, cancel);
+    match window.purpose {
+        Purpose::Range => read_between_playback(cancel, read).await,
+        // It decodes a packaged sample, not a title on a shared disk.
+        Purpose::TranslationSelfTest => read.await,
+    }
+}
+
+#[cfg(unix)]
+async fn decode_window_once(
+    source: &std::fs::File,
+    window: Window,
+    scratch: &Path,
+    decoder: &str,
+    cancel: &CancellationToken,
+) -> Result<DecodedPcm, StoreError> {
     interrupted(cancel)?;
     let (begin, end) = (window.begin_ms, window.end_ms);
     let (begin_sample, end_sample) = (begin * 16, end * 16);
@@ -1453,7 +1538,7 @@ async fn decode_window(
         window.input_tolerance_samples,
     )));
     let observed = Arc::clone(&clock);
-    let decoding = plurx_core::process::bounded::output_command_clean_env_folding_stderr_lines(
+    let decoded = plurx_core::process::bounded::output_command_clean_env_folding_stderr_lines(
         &mut decode,
         wall,
         MAX_DECODE_STDOUT_BYTES,
@@ -1464,17 +1549,8 @@ async fn decode_window(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .line(line);
         }),
-    );
-    tokio::pin!(decoding);
-    let source_budget = if matches!(window.purpose, Purpose::Range) {
-        crate::background_jobs::source_budget()
-    } else {
-        None
-    };
-    let decoded = tokio::select! {
-        result=&mut decoding=>result,
-        ()=async {match source_budget.as_ref() {Some(budget)=>budget.wait_pressure().await,None=>std::future::pending().await}}=>{cancel.cancel();decoding.await},
-    };
+    )
+    .await;
     if let Some(input) = source_input {
         input
             .close_and_wait()
@@ -3346,6 +3422,215 @@ mod tests {
         assert!(!parent.child_token().is_cancelled());
     }
 
+    /// A decoder that says it started, works for two seconds and says so.
+    /// Returns its path and the file it writes one line to per start.
+    #[cfg(target_os = "linux")]
+    fn slow_decoder(root: &Path) -> (String, std::path::PathBuf) {
+        let program = root.join("decoder");
+        let starts = root.join("starts");
+        crate::write_test_executable(
+            &program,
+            format!(
+                "#!/bin/sh\necho start >> '{0}'\n/bin/sleep 2\necho end >> '{0}'\nexit 3\n",
+                starts.display()
+            ),
+            0o700,
+        );
+        (program.to_str().expect("decoder path").to_owned(), starts)
+    }
+
+    /// Someone watching the job's own title, so both need one disk.
+    #[cfg(target_os = "linux")]
+    async fn start_watching(
+        store: &Arc<dyn plurx_core::store::Store>,
+        job: &str,
+    ) -> plurx_core::store::background_jobs_resources::ForegroundSourceToken {
+        use plurx_core::store::background_jobs_resources::{
+            ForegroundSourceOwner, ForegroundSourcePolicy,
+        };
+        let job = store
+            .background_job(job)
+            .await
+            .expect("read job")
+            .expect("job");
+        let plurx_core::store::background_jobs::JobPayload::FragmentIndexBuild {
+            file_id,
+            source_size,
+            source_mtime,
+            ..
+        } = serde_json::from_value(job.payload).expect("typed payload")
+        else {
+            panic!("the fixture is an index build");
+        };
+        let now = crate::clock::clock_ms();
+        store
+            .register_foreground_source(
+                ForegroundSourceOwner {
+                    owner_id: uuid::Uuid::new_v4().to_string(),
+                    lifetime_id: "caption-read".into(),
+                    session_incarnation: uuid::Uuid::new_v4().to_string(),
+                    producer_attempt: "producer-1".into(),
+                    node_id: "node-a".into(),
+                    boot_id: uuid::Uuid::new_v4().to_string(),
+                    file_id,
+                    source_size,
+                    source_mtime,
+                    source_generation: "caption-read".into(),
+                    policy: ForegroundSourcePolicy::Rolling,
+                },
+                now,
+                now + 20_000,
+            )
+            .await
+            .expect("register")
+            .expect("the viewer reads")
+    }
+
+    #[cfg(target_os = "linux")]
+    const WHOLE_FIRST_RANGE: Window = Window {
+        purpose: Purpose::Range,
+        core_begin_ms: 0,
+        core_end_ms: 30_000,
+        begin_ms: 0,
+        end_ms: 30_000,
+        audio_index: 0,
+        audio_start_samples: 0,
+        input_tolerance_samples: 1,
+        source_end_ms: None,
+    };
+
+    #[cfg(target_os = "linux")]
+    async fn until_written(path: &Path, text: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !std::fs::read_to_string(path).is_ok_and(|have| have.contains(text)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the decoder reaches this point");
+    }
+
+    /// The job gave its disk reader back, which it does only once its child is
+    /// proved stopped.
+    #[cfg(target_os = "linux")]
+    async fn until_reader_given_back(store: &Arc<dyn plurx_core::store::Store>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let holders = store
+                    .source_io_holders(crate::clock::clock_ms())
+                    .await
+                    .expect("holders");
+                if holders
+                    .iter()
+                    .any(|held| held.phase.as_deref() == Some("source_paused"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the job gives its reader back");
+    }
+
+    /// Playback that needs the disk used to end the decoder, and the job began
+    /// again from nothing at every buffer fill.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_caption_decode_stops_for_playback_and_goes_on_where_it_was() {
+        let (store, job, active) = crate::background_jobs::tests::active().await;
+        let dir = tempfile::tempdir().expect("decoder workspace");
+        let root = dir.path().canonicalize().expect("canonical workspace");
+        let (decoder, starts) = slow_decoder(&root);
+        let source = tempfile::tempfile().expect("held file");
+        let cancel = CancellationToken::new();
+        let decode = crate::background_jobs::budgeted(
+            active.fence().source_budget(),
+            decode_window(&source, WHOLE_FIRST_RANGE, &root, &decoder, &cancel),
+        );
+        let viewer = async {
+            until_written(&starts, "start").await;
+            let watching = start_watching(&store, &job).await;
+            until_reader_given_back(&store).await;
+            // Twice the decoder's own run time.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            assert_eq!(
+                std::fs::read_to_string(&starts).expect("starts"),
+                "start\n",
+                "the decoder is stopped while playback reads"
+            );
+            assert!(store
+                .release_foreground_source(watching, crate::clock::clock_ms())
+                .await
+                .expect("the viewer's read ends"));
+        };
+        let (decoded, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(decode, viewer)
+        })
+        .await
+        .expect("the decode finishes");
+        // Its own exit status proves the one child ran to its end.
+        let error = decoded.err().expect("the fixture decoder exits 3");
+        assert!(
+            error.to_string().contains("exit status: 3"),
+            "the decoder was ended instead of stopped: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&starts).expect("starts"),
+            "start\nend\n"
+        );
+        assert!(!cancel.is_cancelled());
+        active.finish().await;
+    }
+
+    /// Leaving while the decoder is stopped ends the read, not the job's claim,
+    /// which the job still needs to settle.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_caption_decode_cancelled_while_stopped_keeps_the_jobs_claim() {
+        let (store, job, active) = crate::background_jobs::tests::active().await;
+        let dir = tempfile::tempdir().expect("decoder workspace");
+        let root = dir.path().canonicalize().expect("canonical workspace");
+        let (decoder, starts) = slow_decoder(&root);
+        let source = tempfile::tempfile().expect("held file");
+        let cancel = CancellationToken::new();
+        let decode = plurx_core::process::bounded::cancellable(
+            cancel.clone(),
+            crate::background_jobs::budgeted(
+                active.fence().source_budget(),
+                decode_window(&source, WHOLE_FIRST_RANGE, &root, &decoder, &cancel),
+            ),
+        );
+        let viewer = async {
+            until_written(&starts, "start").await;
+            let _watching = start_watching(&store, &job).await;
+            until_reader_given_back(&store).await;
+            cancel.cancel();
+        };
+        let (decoded, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(decode, viewer)
+        })
+        .await
+        .expect("a stopped decoder still ends");
+        let error = decoded.err().expect("the read was cancelled");
+        assert!(error.to_string().contains("worker_interrupted"), "{error}");
+        assert_eq!(std::fs::read_to_string(&starts).expect("starts"), "start\n");
+        assert!(!active.fence().loss_token().is_cancelled());
+        assert!(
+            active
+                .fence()
+                .settle(plurx_core::store::background_jobs::JobSettlement::Yield {
+                    error_code: Some("worker_interrupted".into()),
+                    checkpoint: None,
+                    not_before_ms: crate::clock::clock_ms(),
+                })
+                .await
+                .expect("settle"),
+            "the job is queued again at once"
+        );
+        active.finish().await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn cancelled_range_decoder_yields_without_cancelling_its_manager() {
@@ -3514,14 +3799,9 @@ mod tests {
         let start = sound.iter().position(|sample| sample.abs() > 1_000.0);
         let start = start.expect("the tone is heard");
         assert!(start.abs_diff(80_000) <= 85, "the tone starts at {start}");
-        // Each sample of a pure tone follows from the two before it, so any cut
-        // or inserted silence stands out. Clear of the resampler's ringing.
-        let turn = 2.0 * (2.0 * std::f64::consts::PI * 440.0 / 16_000.0).cos();
-        let broken = sound[start + 200..]
-            .windows(3)
-            .filter(|three| (three[0] + three[2] - turn * three[1]).abs() > 16.0)
-            .count();
-        assert_eq!(broken, 0, "the tone is cut");
+        // Clear of the resampler's ringing at the start.
+        let broken = crate::audio_window::tone_breaks(&sound[start + 200..]);
+        assert_eq!(broken, Vec::<usize>::new(), "the tone is cut");
         assert!(sound.iter().any(|sample| *sample > 8_000.0));
     }
 

@@ -126,11 +126,8 @@ function libraryChannelDropOrphanStage(){
   const stage=document.getElementById("lc-stage");
   if(stage&&!(typeof WATCH!=="undefined"&&WATCH&&WATCH.channelStage===stage))stage.remove();
 }
-// A row's More menu closes when the viewer clicks elsewhere; Esc inside it is
-// the shared keyboard adapter's (nav-disclosure in core/keyboard-reach.js).
-document.addEventListener("click",event=>{
-  for(const open of document.querySelectorAll(".lc-more[open]"))if(!(event.target instanceof Node&&open.contains(event.target)))open.removeAttribute("open");
-});
+// A row's More menu closes on Esc and when the viewer clicks elsewhere; both
+// are the shared disclosure adapter's (nav-disclosure in core/keyboard-reach.js).
 // One flat row per channel: its name, what is on and until when, what is
 // next, and the two ways to watch. Owner tools sit behind More so the row
 // reads as a schedule, not a toolbar.

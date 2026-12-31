@@ -2574,6 +2574,14 @@ impl Encoding {
             _ => None,
         }
     }
+    /// Whether every segment opens on a picture that needs nothing before it.
+    /// A processed window has its own encoder (`dv_segment`), and
+    /// `validate_encoded_grid` refuses one that opens on anything but a clean
+    /// random-access picture or reorders across it. Other recipes write many segments from one
+    /// encoder and prove no join here.
+    pub(crate) fn segments_start_closed(&self) -> bool {
+        self.processed_fel().is_some()
+    }
     pub(crate) fn processed_dv_supplemental(&self) -> Option<String> {
         if !self.preserves_processed_dv() {
             return None;

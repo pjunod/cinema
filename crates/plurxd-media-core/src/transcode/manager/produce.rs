@@ -966,7 +966,7 @@ impl TranscodeManager {
         file: &plurx_core::domain::MediaFile,
         job: &plurx_core::store::background_jobs::BackgroundJob,
         fence: crate::background_jobs::JobFence,
-        admission: &FragmentAdmission,
+        admission: &Arc<FragmentAdmission>,
         deadline: Instant,
     ) -> Result<bool, crate::background_jobs::PreparationError> {
         use crate::background_jobs::PreparationError;
@@ -1224,6 +1224,7 @@ impl TranscodeManager {
                 deadline,
                 self.admissions.clone(),
                 (Arc::new(executable), engine),
+                Arc::<FragmentAdmission>::clone(admission),
                 || self.fragment_worker_idle(admission),
             )
             .await?;

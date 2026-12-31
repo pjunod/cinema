@@ -117,7 +117,7 @@ internal fun SetupClipView(check: SetupCheck, run: SetupClipRun, television: Boo
     Box(
         Modifier.fillMaxSize().background(Color.Black)
             .focusRequester(surfaceFocus).focusable()
-            .playerInputAdapter(surface, ::state) { outcome, _, _ -> apply(outcome) },
+            .playerInputAdapter(surface, { state() }) { outcome, _, _ -> apply(outcome) },
     ) {
         run.player?.takeUnless { check.sound }?.let { player ->
             HdrPicture(player)

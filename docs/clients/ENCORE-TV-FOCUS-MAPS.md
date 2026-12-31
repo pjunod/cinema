@@ -308,6 +308,12 @@ setting's value, and the title page's tracks.
 - **Timeline:** Left / Right move a preview; Select goes there and Back forgets
   it. Down returns to Pause. Up goes to Skip intro or Skip credits when one is
   offered.
+- **About:** Down from any control goes to the `About` handle under them, and
+  focus on it opens the shelf: the title, its facts and its synopsis, which take
+  no focus. `Start over` is beside the handle while the shelf is open and the
+  length is known; Left / Right stay on the shelf. Up, Select on the handle, or
+  Back returns to the control the viewer came from, which closes it. The
+  controls do not hide under it, and they never come back onto the handle.
 - **Controls hidden:** any direction or Select only shows them. Play/Pause and
   the skip keys work throughout.
 - **Subtitles, Audio, More:** open one side panel, `Audio · Subtitles · Quality ·

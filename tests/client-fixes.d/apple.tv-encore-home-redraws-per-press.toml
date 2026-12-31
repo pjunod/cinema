@@ -1,8 +1,0 @@
-# Every press on Encore's Home redrew the page, and the remote ran ahead.
-[[fixes]]
-id = "apple.tv-encore-home-redraws-per-press"
-commits = ["00d6bb2b397a5f1f288189972ee0e3da41fea912"]
-source = "clients/apple/Sources/EncoreTVHome.swift"
-source_anchor = "@State private var follower = EncoreTVFollower()"
-test = "clients/apple/UITests/TVEncoreBrowseNavigationTests.swift"
-test_anchor = "func testAMoveAlongARowDoesNotDrawThePage() throws {"

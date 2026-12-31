@@ -3226,16 +3226,18 @@ fn later_runs_of_an_index_build_are_sought_from_the_failure() {
                 })
                 .collect::<Vec<_>>()
         };
-        for (table, seek) in [
-            ("request", "(component=? AND file_id=?"),
-            ("linked", "(request_scope=? AND request_id=?)"),
-            ("served", "(job_id=?)"),
-            ("own", "(request_id=?)"),
+        // Each index build is sought twice, by artifact and by the work a request
+        // names, and each subtitle extraction once, from its own request.
+        for (table, seek, count) in [
+            ("request", "(component=? AND file_id=?", 3),
+            ("linked", "(request_scope=? AND request_id=?)", 3),
+            ("served", "(job_id=?)", 2),
+            ("own", "(request_id=?)", 3),
         ] {
             let mut steps = steps(table);
             // The list names its library requests the same.
             steps.retain(|step| !step.contains("background_library_requests"));
-            assert_eq!(steps.len(), 2, "{name}: {plan:#?}");
+            assert_eq!(steps.len(), count, "{name}: {table}: {plan:#?}");
             assert!(
                 steps.iter().all(|step| step.contains(seek)),
                 "{name}: {table} is not sought from the failure: {plan:#?}"

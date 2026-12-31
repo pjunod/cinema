@@ -23,7 +23,7 @@
 use super::*;
 use crate::http::sharing_direct_wire::SourceDirectStart;
 use plurx_core::sharing_source_sessions::SupersededSourceIncarnation;
-use plurx_core::store::sharing_source_ingress_custody::SourceCustodyWrite;
+use plurx_core::store::sharing_source_ingress_custody::{SourceCustodyWrite, SourceIngressRoute};
 use std::time::{Duration, Instant};
 
 const RECONCILE_BATCH: usize = 16;
@@ -95,6 +95,46 @@ pub(super) async fn forwarded(
         .then(|| found.clone())
 }
 
+/// Whether a forwarded authority names a released incarnation of this node,
+/// in this boot or an older one, with every signed identity field exact.
+pub(super) async fn forwarded_released(
+    state: &crate::state::AppState,
+    wire: &forwarding::ForwardAuthority,
+) -> bool {
+    let plurx_core::playback_principal::PlaybackPrincipal::Sharing {
+        grant_id,
+        viewer_key,
+    } = &wire.principal
+    else {
+        return false;
+    };
+    let target = &wire.reference;
+    let route = state
+        .store
+        .lookup_source_ingress_route(
+            &wire.credential_hash,
+            viewer_key.as_str(),
+            &wire.request_id.to_string(),
+            target.server_id,
+            target.catalogue_epoch,
+            target.library_id.as_str(),
+            target.item_id.as_str(),
+            target.file_id.as_str(),
+            target.revision.as_str(),
+        )
+        .await;
+    matches!(route, Ok(Some(route)) if route.released
+        && wire.owner_node_id == state.node_id
+        && route.owner_node_id == wire.owner_node_id
+        && route.grant_id == *grant_id
+        && route.incarnation_id == wire.incarnation_id
+        && route.dispatch_generation == wire.dispatch_generation
+        && route.registry_boot_id == wire.expected_registry_boot
+        && route.request_fingerprint == wire.request_fingerprint
+        && route.playback_id == wire.playback_id
+        && route.owner_identity == wire.owner_identity)
+}
+
 /// The superseded incarnation an End or cleanup Status names, found the way
 /// the ingress routes it: by credential, viewer, request and exact target.
 async fn named(
@@ -103,28 +143,10 @@ async fn named(
     viewer: &str,
     input: &SourceStartInput,
 ) -> Option<(SupersededSourceIncarnation, bool)> {
-    let target = &input.reference;
-    let route = state
-        .store
-        .lookup_source_ingress_route(
-            hash,
-            viewer,
-            &input.request_id.to_string(),
-            target.server_id,
-            target.catalogue_epoch,
-            target.library_id.as_str(),
-            target.item_id.as_str(),
-            target.file_id.as_str(),
-            target.revision.as_str(),
-        )
-        .await
-        .ok()??;
+    let route = route(state, hash, viewer, input).await?;
     if route.owner_node_id != state.node_id
         || route.dispatch_generation != 1
         || route.registry_boot_id == state.sharing.accepted_drivers.boot_id()
-        || (route.request_fingerprint != ingress::fingerprint(input)
-            && route.request_fingerprint
-                != ingress::fingerprint_recipe(&input.canonical_recipe, false))
     {
         return None;
     }
@@ -142,14 +164,124 @@ async fn named(
         .then(|| (found.clone(), route.sealed))
 }
 
+/// The durable route this credential, viewer, request, target and recipe name.
+async fn route(
+    state: &crate::state::AppState,
+    hash: &str,
+    viewer: &str,
+    input: &SourceStartInput,
+) -> Option<SourceIngressRoute> {
+    let target = &input.reference;
+    let route = state
+        .store
+        .lookup_source_ingress_route(
+            hash,
+            viewer,
+            &input.request_id.to_string(),
+            target.server_id,
+            target.catalogue_epoch,
+            target.library_id.as_str(),
+            target.item_id.as_str(),
+            target.file_id.as_str(),
+            target.revision.as_str(),
+        )
+        .await
+        .ok()??;
+    (route.request_fingerprint == ingress::fingerprint(input)
+        || route.request_fingerprint == ingress::fingerprint_recipe(&input.canonical_recipe, false))
+    .then_some(route)
+}
+
+/// What a released incarnation's receipt states as its published session and
+/// control epoch, given what a durable row still says and what the End names.
+fn released_lineage(
+    incarnation: Uuid,
+    published: Option<(Uuid, i64)>,
+    known: Option<&SourcePublishedLineage>,
+) -> Result<Option<(Uuid, i64)>, SourceStartFailure> {
+    let Some(known) = known else {
+        return Ok(published);
+    };
+    let named = (known.session_id, known.control_epoch);
+    if known.incarnation_id != incarnation || published.is_some_and(|row| row != named) {
+        return Err(SourceStartFailure::Conflict);
+    }
+    Ok(Some(named))
+}
+
+/// The receipt of an incarnation whose binding is already released.
+///
+/// The release proved the ledger sealed, every slot closed and nothing left,
+/// and a released binding never returns to held. That holds under every boot
+/// of every member, so any of them answers from the binding alone: after the
+/// owner's bounded cache dropped the entry, after the owner left, and after
+/// maintenance deleted the request row that named the published lineage.
+/// Without that row the incarnation, which only this Source mints, is what
+/// the receiver's lineage is checked against, and the rest is echoed.
+async fn released(
+    state: &crate::state::AppState,
+    hash: &str,
+    viewer: &str,
+    input: &SourceOperationInput,
+) -> Result<Option<SourceEndReceipt>, ApiError> {
+    let Some(route) = route(state, hash, viewer, &input.start)
+        .await
+        .filter(|route| route.released)
+    else {
+        return Ok(None);
+    };
+    if let Ok(principal) = plurx_core::playback_principal::PlaybackPrincipal::sharing(
+        route.grant_id,
+        &route.viewer_key,
+    ) {
+        // No later operation needs the candidate this node pinned.
+        state
+            .source_http_starts
+            .forwarding
+            .unpin_request(&principal, input.start.request_id);
+    }
+    let lineage = released_lineage(
+        route.incarnation_id,
+        route.released_lineage(),
+        input.known.as_ref(),
+    )
+    .map_err(SourceStartFailure::response)?;
+    Ok(Some(SourceEndReceipt {
+        reference: input.start.reference.clone(),
+        request_id: input.start.request_id,
+        incarnation_id: route.incarnation_id,
+        session_id: lineage.map(|(session, _)| session),
+        control_epoch: lineage.map(|(_, epoch)| epoch),
+        state: "settled",
+        confirmation_id: if route.dispatch_generation == 0 {
+            never_dispatched_confirmation(route.incarnation_id)
+        } else {
+            dispatched_confirmation(&route.owner_identity)
+        },
+        settled: true,
+    }))
+}
+
 /// One receipt per incarnation, the same on every replay. Derived, so an End
 /// answered after a lost reply, or by another attempt, carries the same id.
 pub(super) fn confirmation(
     assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
 ) -> Uuid {
+    dispatched_confirmation(&assignment.custody_identity())
+}
+
+fn dispatched_confirmation(custody_identity: &str) -> Uuid {
     derived_confirmation(
         b"plurx.sharing-source-superseded-end.v1\0",
-        assignment.custody_identity().as_bytes(),
+        custody_identity.as_bytes(),
+    )
+}
+
+/// The same rule for a claim released before any owner was assigned.
+pub(super) fn never_dispatched_confirmation(incarnation: Uuid) -> Uuid {
+    derived_confirmation(
+        b"plurx.sharing-source-never-dispatched-end.v1\0",
+        incarnation.as_bytes(),
     )
 }
 
@@ -311,6 +443,9 @@ pub(super) async fn end(
     connection: Option<&crate::SharingConnectionCancellation>,
     missing: SourceStartFailure,
 ) -> Result<SourceEndReceipt, ApiError> {
+    if let Some(receipt) = released(state, hash, viewer, input).await? {
+        return Ok(receipt);
+    }
     let Some((found, _)) = named(state, hash, viewer, &input.start).await else {
         // A Start this node was meant to own may never have reached it, or
         // its entry has left the bounded cache. The Store decides; it settles
@@ -400,6 +535,20 @@ pub(super) async fn status(
     input: &SourceOperationInput,
     require_sealed: bool,
 ) -> Result<Option<serde_json::Value>, ApiError> {
+    // Released implies sealed, so this satisfies `require_sealed`.
+    if let Some(receipt) = released(state, hash, viewer, input).await? {
+        let mut facts = serde_json::json!({
+            "reference": receipt.reference,
+            "request_id": receipt.request_id,
+            "incarnation_id": receipt.incarnation_id,
+            "state": receipt.state,
+        });
+        if let (Some(session), Some(epoch)) = (receipt.session_id, receipt.control_epoch) {
+            facts["session_id"] = serde_json::json!(session);
+            facts["control_epoch"] = serde_json::json!(epoch);
+        }
+        return Ok(Some(facts));
+    }
     let Some((found, sealed)) = named(state, hash, viewer, &input.start).await else {
         return Ok(None);
     };
@@ -510,6 +659,46 @@ async fn reconcile_boots(state: &crate::state::AppState) -> Result<(), ApiError>
             } else {
                 Ok(())
             };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharing_source_released_lineage_checks_what_durable_rows_still_state() {
+        let (incarnation, session) = (Uuid::new_v4(), Uuid::new_v4());
+        let named = |incarnation_id, session_id, control_epoch| SourcePublishedLineage {
+            incarnation_id,
+            session_id,
+            control_epoch,
+        };
+        let row = Some((session, 3));
+        let exact = named(incarnation, session, 3);
+        for published in [row, None] {
+            assert_eq!(
+                released_lineage(incarnation, published, Some(&exact)).ok(),
+                Some(row)
+            );
+            assert_eq!(
+                released_lineage(incarnation, published, None).ok(),
+                Some(published)
+            );
+            // Only this Source mints an incarnation: another is never it.
+            assert!(released_lineage(
+                incarnation,
+                published,
+                Some(&named(Uuid::new_v4(), session, 3))
+            )
+            .is_err());
+        }
+        for other in [
+            named(incarnation, Uuid::new_v4(), 3),
+            named(incarnation, session, 4),
+        ] {
+            assert!(released_lineage(incarnation, row, Some(&other)).is_err());
         }
     }
 }

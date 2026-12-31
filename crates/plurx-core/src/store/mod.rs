@@ -347,6 +347,7 @@ pub(crate) mod curation_sql;
 mod custody_retention;
 pub mod dv_active_area;
 mod dv_levels_jobs;
+pub mod dv_lost_conversions;
 pub mod dv_m7_attempts;
 pub mod dv_m7_outcomes;
 pub mod dv_m7_receipts;
@@ -406,12 +407,15 @@ pub fn validation_expanded_source_lease_fixture(
     Ok((conn, source_leases::statements(source_leases::CONTRACT)))
 }
 
+pub use dv_lost_conversions::{DvLostConversion, DV_LOST_CONVERSION_READ_MAX};
+
 pub use dv_conversion::{
-    DvConversion, DvConversionCandidate, DvConversionMode, DvConversionProgress,
-    DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState, DvConversionStore,
-    DvRecoveryGuard, DvRecoveryGuardSnapshot, DvRecoveryGuardState, DvRecoveryGuardSummary,
-    QueueDvConversionOutcome, DV_CONVERSION_LEDGER_READ_MAX, DV_CONVERSION_MODE_DISABLED_REASON,
-    DV_CONVERSION_QUEUE_BATCH_MAX, DV_RECOVERY_GUARD_READ_MAX,
+    DvCommittedCleanup, DvConversion, DvConversionCandidate, DvConversionMode,
+    DvConversionProgress, DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState,
+    DvConversionStore, DvRecoveryGuard, DvRecoveryGuardSnapshot, DvRecoveryGuardState,
+    DvRecoveryGuardSummary, QueueDvConversionOutcome, DV_CONVERSION_LEDGER_READ_MAX,
+    DV_CONVERSION_MODE_DISABLED_REASON, DV_CONVERSION_QUEUE_BATCH_MAX, DV_ORIGINAL_KEPT_ANYWAY,
+    DV_RECOVERY_GUARD_READ_MAX,
 };
 
 use std::collections::BTreeMap;
@@ -1849,7 +1853,7 @@ pub const ANALYSIS_LIFECYCLE_METRICS: [(&str, &str); 27] = [
 /// the failure codes Activity → Analysis explains
 /// (`crates/plurxd/src/web/pages/analysis.js`, `analysisErrorInfo`), with
 /// every other code — including none — counted as the final `other`.
-pub const ANALYSIS_FAILURE_CODES: [&str; 48] = [
+pub const ANALYSIS_FAILURE_CODES: [&str; 49] = [
     "foreground_preempted",
     "request_reconciled",
     "source_unavailable",
@@ -1897,6 +1901,7 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 48] = [
     "copy_observation_refused",
     "copy_target_exceeded",
     "copy_keyframes_too_far",
+    "scratch_space_exhausted",
     "other",
 ];
 pub const ANALYSIS_FAILURE_CODE_SLOTS: usize = ANALYSIS_FAILURE_CODES.len();
@@ -6325,6 +6330,28 @@ pub trait FencedPublicationStore: Send + Sync + 'static {
     async fn delete_dv_recovery_guard_fenced(
         &self,
         guard_id: &str,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError>;
+    async fn retire_dv_recovery_guard_intent_fenced(
+        &self,
+        file_id: i64,
+        guard_id: &str,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError>;
+    async fn settle_dv_lost_conversion_fenced(
+        &self,
+        file_id: i64,
+        source_path: &str,
+        problem: Option<&str>,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError>;
+    async fn note_dv_conversion_held_fenced(
+        &self,
+        file_id: i64,
+        reason: Option<&str>,
         lease: &Lease,
         replacement: &Lease,
     ) -> Result<bool, StoreError>;

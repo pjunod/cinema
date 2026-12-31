@@ -299,6 +299,9 @@ RELEASE_BUILD_PATHS = (
     "vendor/dolby_vision/**",
     "vendor/bitvec_helpers/**",
     "crates/plurx-core/tests/fixtures/dv-synthetic/**",
+    # The helper stage decodes these RPU samples in this clip.
+    "tests/operations/dovi_rpu_samples.py",
+    "crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4",
     "rust-toolchain.toml",
     # package-smoke resolves its toolchain build context with this script
     # and refuses an image the script says was built from another recipe.
@@ -340,6 +343,9 @@ CONTAINER_PATHS = (
     "vendor/dolby_vision/**",
     "vendor/bitvec_helpers/**",
     "crates/plurx-core/tests/fixtures/dv-synthetic/**",
+    # The helper stage decodes these RPU samples in this clip.
+    "tests/operations/dovi_rpu_samples.py",
+    "crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4",
     "deploy/**",
     "rust-toolchain.toml",
     "scripts/container-smoke",

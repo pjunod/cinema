@@ -13,6 +13,7 @@
     "finished_at_unix_ms",
     "snapshot_policy",
     "transport",
+    "resource_blocking_thread_keep_alive_millis",
     "resource_thread_envelope_allowance",
     "resource_socket_envelope_allowance",
     "resource_owned_async_task_envelope_allowance",
@@ -22,7 +23,7 @@
     "voter"
   ],
   "properties": {
-    "schema_version": { "const": 3 },
+    "schema_version": { "const": 4 },
     "evidence_scope": { "const": "linux_separate_process_recovery" },
     "build_sha": { "$ref": "#/$defs/gitSha" },
     "platform": { "const": "linux" },
@@ -30,6 +31,7 @@
     "finished_at_unix_ms": { "type": "integer", "minimum": 0 },
     "snapshot_policy": { "$ref": "#/$defs/snapshotPolicy" },
     "transport": { "$ref": "#/$defs/transport" },
+    "resource_blocking_thread_keep_alive_millis": { "const": 250 },
     "resource_thread_envelope_allowance": { "const": 2 },
     "resource_socket_envelope_allowance": { "const": 0 },
     "resource_owned_async_task_envelope_allowance": { "const": 0 },

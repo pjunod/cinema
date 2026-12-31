@@ -950,7 +950,10 @@ impl VodServe {
                 return init_ready;
             }
         }
-        false
+        // The film ends inside the interval, and all of it to the end is here.
+        // An interval that starts past the end matched no entry above.
+        Self::set_runway_frontier(rendition, reader_id, None).await;
+        init_ready && !rendition.plan.entries.is_empty()
     }
 
     /// VOD-native health for the web diagnostics. Like the live session

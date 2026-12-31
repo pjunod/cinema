@@ -106,6 +106,55 @@ test("prepared successor callback rechecks viewer intent before exposing an alig
   assert.equal(h.failed.length,1);
 });
 
+// Two real clocks: each decoder delivers its next 24 fps frame at its own
+// playback rate, and the successor starts `offsetMs` from the incumbent.
+function playPair(h,offsetMs,{until=800}={}){
+  const step=1000/24,start=17.75;
+  const side=(element,media)=>({element,media,at:0,count:100});
+  const incumbent=side(h.incumbent,start),target=side(h.target,start+offsetMs/1000);
+  let now=0;
+  while(now<until&&!h.exposed.length&&!h.failed.length){
+    const next=incumbent.at<=target.at?incumbent:target;
+    h.advance(next.at-now);now=next.at;
+    const entry=next.element.callbacks.entries().next().value;
+    next.element.currentTime=next.media;
+    if(entry){
+      next.element.callbacks.delete(entry[0]);
+      entry[1](now,{mediaTime:next.media,expectedDisplayTime:now,presentedFrames:next.count});
+    }
+    next.media+=step/1000;next.count++;
+    next.at+=step/next.element.playbackRate;
+  }
+  if(!h.exposed.length&&!h.failed.length) h.deadline();
+  return h;
+}
+test("a successor that landed ahead of the incumbent waits for it and switches",()=>{
+  for(const ahead of [50,83,125]){
+    const h=harness({origin:0});h.state.hls={};h.start();
+    playPair(h,ahead);
+    assert.deepEqual(h.failed,[],`${ahead} ms ahead`);
+    assert.equal(h.exposed.length,1);
+    assert.equal(h.target.playbackRate,1,"the viewer's rate is back before the switch");
+    assert.equal(h.incumbent.playbackRate,1,"only the hidden player changes rate");
+    assert.equal(h.pairs.at(-1).ok,true,"exposure still needs the one-frame proof");
+  }
+});
+test("a successor that landed behind the incumbent still catches up and switches",()=>{
+  for(const behind of [50,83,125]){
+    const h=harness({origin:0});h.state.hls={};h.start();
+    playPair(h,-behind);
+    assert.deepEqual(h.failed,[],`${behind} ms behind`);
+    assert.equal(h.exposed.length,1);assert.equal(h.target.playbackRate,1);
+  }
+});
+test("a refused frame rendezvous reports which side was ahead",()=>{
+  for(const [offset,shown] of [[400,"offset_ms=400"],[-400,"offset_ms=-400"]]){
+    const h=harness({origin:0});h.state.hls={};h.start();
+    playPair(h,offset);
+    assert.equal(h.exposed.length,0);assert.match(h.failed[0],new RegExp(`${shown} `));
+  }
+});
+
 // Installed SDR trial: both clocks advance steadily, but the 83ms gap is
 // inside the old 250ms coarse window and outside one 24fps decoded frame.
 test("prepared SDR clock alignment seeks a two-frame gap before exposure",async()=>{

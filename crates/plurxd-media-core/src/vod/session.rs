@@ -156,6 +156,10 @@ pub(super) struct Rendition {
     /// One "waiting for an encoder permit" line per wait episode, not one per
     /// driver pass. Cleared when a permit is granted or demand goes away.
     pub(super) permit_wait_logged: AtomicBool,
+    /// Since when a missing producer has been held for working-set space, and
+    /// whether a viewer was waiting on it when that was last logged. One line
+    /// opens the hold, one more says a viewer has started waiting, one ends it.
+    pub(super) space_hold_since: StdMutex<Option<(Instant, bool)>>,
     /// While live, this rendition's producer must give its encoder permit to
     /// the prepared successor named here (and not take one back).
     pub(super) handoff: StdMutex<Option<HandoffRequest>>,
@@ -652,6 +656,18 @@ impl Rendition {
 
     pub(super) fn identity_path(&self) -> PathBuf {
         self.dir.path().join(IDENTITY_NAME)
+    }
+
+    /// Whether a player is waiting for the init: its request is open, or it
+    /// was told to retry and the deadline it carries over has not expired.
+    pub(super) fn opening_wait(&self) -> bool {
+        self.demand_since
+            .lock()
+            .expect("demand lock")
+            .get(&INIT_DEMAND_INDEX)
+            .is_some_and(|clock| {
+                clock.verdict.is_none() && (clock.owners > 0 || clock.retry_pending)
+            })
     }
 
     pub(super) fn clear_demand(&self, index: u32) {

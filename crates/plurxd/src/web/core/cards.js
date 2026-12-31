@@ -6,6 +6,32 @@ function progressPct(w){ if(!w||!w.duration_ms||!w.position_ms) return 0; return
 function itemDurMs(it){ return (it&&it.watch&&it.watch.duration_ms) || (it&&it.runtime_ms) || 0; }
 function fmtClock(d){ try{ return d.toLocaleTimeString([], {hour:"numeric",minute:"2-digit"}); }catch(e){ return ""; } }
 function endsAt(remMs){ if(!remMs||remMs<0) return ""; return fmtClock(new Date(Date.now()+remMs)); }
+// The one time line under Play / Resume: how much is left, of how much, and
+// when it would end if started now. It carries the total runtime, so a title
+// page states that number once rather than in a pill of its own as well. A
+// part-watched title also gets the bar those numbers describe.
+function playInfoHtml(resumeMs,totalMs){
+  if(!totalMs||totalMs<=0) return "";
+  const resume=Math.min(Math.max(0,resumeMs||0),totalMs), rem=totalMs-resume, end=endsAt(rem);
+  if(!rem) return "";
+  const ends=end?` · ends ~${end}`:"";
+  if(!resume) return `<div class="playinfo">${fmtDur(totalMs)}${ends}</div>`;
+  const pct=Math.round(100*resume/totalMs);
+  return `<div class="playinfo"><div class="playbar" role="progressbar" aria-label="Watched" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div><b>${fmtDur(rem)} left</b> of ${fmtDur(totalMs)}${ends}</div>`;
+}
+// The time line for an item page, or "" when the page has no play lockup to
+// put it under (nothing playable, or the title is offloaded). Every layout
+// asks here, so they agree on when the line exists — and a layout keeps its
+// runtime pill exactly when this returns nothing.
+function itemPlayInfo(p){
+  const f=p.playable;
+  if(!f||p.item.offloaded) return "";
+  // A multipart audiobook is one timeline across its parts; a film or an
+  // episode is as long as the file Play will open.
+  if(p.shape==="audiobook") return playInfoHtml(p.resume,p.runtime);
+  if(p.shape==="versions") return playInfoHtml(p.resume,f.duration_ms||p.runtime||0);
+  return "";
+}
 // "2022-02-18" → "Feb 18, 2022" (plain text; callers escape). Falls back to the
 // raw string for anything that isn't an ISO date. Parsed by hand rather than
 // through `new Date("2022-02-18")`, which is UTC midnight and so reads a day

@@ -23,6 +23,9 @@ struct GenerationTerminal {
 /// independent metadata observer retains the same cell beyond that narrow reap.
 pub(super) struct GenerationResources {
     pub(super) _admission: Option<Box<dyn Send>>,
+    /// The background job's admission, when a claimed copy preparation
+    /// launched this producer: the job may be gone before the child is.
+    pub(super) _job_admission: Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
     pub(super) _output: Arc<GenerationOutput>,
     /// The object render feeding this producer's PCM input, if any.
     pub(super) _object_render: Option<crate::object_render_stage::ObjectRenderStage>,
