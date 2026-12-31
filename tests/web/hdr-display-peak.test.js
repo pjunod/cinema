@@ -56,6 +56,17 @@ test("comparison clip is an embedded hvc1 MP4 with BT2020 PQ limited-range nclx 
   const at=bytes.indexOf(Buffer.from("nclx"));assert.ok(at>0);
   assert.equal(bytes.readUInt16BE(at+4),9);assert.equal(bytes.readUInt16BE(at+6),16);assert.equal(bytes.readUInt16BE(at+8),9);assert.equal(bytes[at+10]&128,0);
 });
+test("comparison labels match the generator's steps, include 2500 and 3000, and fit the embedded clip",()=>{
+  const numbers=text=>text.split(",").map(value=>Number(value.trim()));
+  const page=fs.readFileSync(root+"pages/settings-playback.js","utf8");
+  const labels=numbers(page.match(/<tr>\$\{\[([\d,]+)\]\.map\(n=>`<th/)[1]);
+  const steps=numbers(fs.readFileSync("scripts/generate-hdr-peak-pattern","utf8").match(/^STEPS = \(([^)]+)\)$/m)[1]);
+  assert.deepEqual(labels,steps);
+  for(const nits of [2000,2500,3000,4000])assert.ok(labels.includes(nits),String(nits));
+  // The generator draws 128 pixels per step; the coded width shows how many steps the embedded clip holds.
+  const bytes=Buffer.from(page.match(/HDR_PEAK_PATTERN_URI="data:video\/mp4;base64,([^"]+)"/)[1],"base64");
+  assert.equal(bytes.readUInt16BE(bytes.indexOf(Buffer.from("hvc1\0\0\0\0\0\0"))+28),128*steps.length);
+});
 
 test("full-play quality reload passes its captured peak to the decision",async()=>{
   const h=harness(600),captured={capsSnapshot:h.caps()};h.save({value:"1600"});

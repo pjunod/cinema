@@ -18,8 +18,10 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--update", action="store_true", help="replace the embedded Settings clip")
 args = parser.parse_args()
 
-STEPS = (100, 200, 400, 600, 1000, 1600, 2000, 4000)
-WIDTH, HEIGHT = 1024, 256
+STEPS = (100, 200, 400, 600, 1000, 1600, 2000, 2500, 3000, 4000)
+# 64 pixels per half column, so every edge falls on a coding-block boundary.
+HALF = 64
+WIDTH, HEIGHT = 2 * HALF * len(STEPS), 256
 OUT = Path("target/hdr-peak-pattern")
 OUT.mkdir(parents=True, exist_ok=True)
 
@@ -29,14 +31,14 @@ def code(nits):
           (1 + (2392 / 128) * linear)) ** (2523 / 32)
     return round(64 + 876 * pq)
 
-row = b"".join(struct.pack("<H", code(step * fraction)) * (WIDTH // 16)
+row = b"".join(struct.pack("<H", code(step * fraction)) * HALF
                for step in STEPS for fraction in (0.9, 1))
 frame = row * HEIGHT + struct.pack("<H", 512) * (WIDTH * HEIGHT // 2)
 raw = OUT / "wedge.yuv"
 raw.write_bytes(frame * 2)
 clip = OUT / "wedge.mp4"
 command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-    "-f", "rawvideo", "-pixel_format", "yuv420p10le", "-video_size", "1024x256",
+    "-f", "rawvideo", "-pixel_format", "yuv420p10le", "-video_size", f"{WIDTH}x{HEIGHT}",
     # The synthetic raw frames already contain this exact signal. Declare it
     # on the input too so frame properties reach the encoder and MP4 muxer.
     "-color_range", "tv", "-color_primaries", "bt2020",
