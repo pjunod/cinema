@@ -188,8 +188,9 @@ earlier release's `sharing-network/member-devices.json` is moved into the store
 once. With the share cleanup loop (every 30 s) the holder deletes the device of
 a recorded member that has been missing from the committed roster for ten
 minutes. It never acts on a roster it could
-not read, nor on an empty one: a holder outside any cluster (standalone,
-removed, or recovering) cannot tell who left. The records lock is never held
+not read, nor outside a cluster (standalone or removed), where it cannot tell who
+left. The last server of a cluster can: Raft lists it and no other. A member
+that is only down is still listed. The records lock is never held
 across a Tailscale call, so a pass cannot hold up members' requests. Only with no holder in the cluster (no key saved, or the holder
 unreachable) does a node fall back to its own sign-in link (sign in as the
 key's Tailscale user); it then keeps Tailscale's default key expiry until the

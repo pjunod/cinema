@@ -369,17 +369,29 @@ async fn ask_holder(state: &AppState, request: &Request) -> Result<(String, Vec<
     ask(state, holder.as_deref(), request, TIMEOUT, UNAUTHORIZED).await
 }
 
-/// Every committed member's node ID, this node's included; `None` when the
-/// roster could not be read or names nobody else, which shows nothing about
-/// who left.
+/// Every committed member's node ID, this node's included; `None` when that
+/// is not known. An empty roster says nothing about who left (a standalone or
+/// removed node has one), unless Raft lists this node alone: the others left.
 pub(crate) async fn roster(state: &AppState) -> Option<BTreeSet<String>> {
-    let peers = members(state).await.filter(|peers| !peers.is_empty())?;
+    let peers = members(state).await?;
+    if peers.is_empty() && !alone(state).await {
+        return None;
+    }
     let peers = peers.into_iter().map(|peer| peer.node_id);
     Some(
         peers
             .chain(std::iter::once(state.node_id.clone()))
             .collect(),
     )
+}
+
+/// Whether this node is the last one of its cluster.
+async fn alone(state: &AppState) -> bool {
+    #[cfg(test)]
+    if state.sharing.network_fixture.lock().expect("fixture").alone {
+        return true;
+    }
+    matches!(state.cluster.directory().is_sole_member().await, Ok(true))
 }
 
 /// The other committed members, reachable or not.
@@ -1432,8 +1444,8 @@ async fn mark_departed(state: &AppState) -> Result<Vec<(String, String)>> {
 
 /// On the holder: delete the devices of members that have left the cluster.
 /// Runs with the share cleanup loop; never acts on a roster it could not
-/// read, and never on an empty one: a holder outside any cluster (standalone,
-/// removed, or recovering) cannot tell who left. A node without the key reads
+/// read, nor outside a cluster (standalone or removed), where nobody can tell
+/// who left; the last node of a cluster can. A node without the key reads
 /// nothing. The record lock is not held across Tailscale calls, so members'
 /// requests are never kept waiting behind a pass.
 pub(crate) async fn prune_departed(state: &AppState) {
