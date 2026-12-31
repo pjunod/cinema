@@ -1,0 +1,8 @@
+# "Small" hid the only menu that could undo it, and no layout had a Stop.
+[[fixes]]
+id = "apple.live-tv-stop-and-exit-everywhere"
+commits = ["2a898fba582fad408878d4a1fcdcb9d3374ed288"]
+source = "clients/apple/Sources/LiveTvView.swift"
+source_anchor = '"live-exit-full-screen"'
+test = "clients/apple/UITests/PhonePlayerTapTests.swift"
+test_anchor = "func testEncoreLiveTvKeepsItsControlsInEveryLayout()"

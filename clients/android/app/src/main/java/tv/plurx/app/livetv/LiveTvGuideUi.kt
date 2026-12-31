@@ -60,6 +60,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -224,6 +225,12 @@ private val liveTvDayFormat = SimpleDateFormat("EEEE, MMMM d", Locale.getDefault
 
 /** "Saturday, December 26". */
 internal fun liveTvDay(unixSeconds: Long): String = liveTvDayFormat.format(Date(unixSeconds * 1000))
+
+/** "Today · 7:00 to 9:00 PM", or the day's own name. */
+internal fun liveTvHours(start: Long, end: Long, now: Long): String {
+    val day = liveTvDay(start)
+    return "${if (day == liveTvDay(now)) "Today" else day} · ${encoreTimes(start, end)}"
+}
 
 fun liveTvTime(unixSeconds: Long): String = liveTvClock.format(Date(unixSeconds * 1000))
 
@@ -403,6 +410,8 @@ fun LiveTvGuideGrid(
     pagingFocus: FocusRequester = remember { FocusRequester() },
     /** The control above the paging row, for a grid with no toolbar over it: Up goes to the paging, then here. */
     abovePaging: FocusRequester? = null,
+    /** Draws the guide's own bar around its paging, for a guide under a picture. Its tiles then say when, and the time stands over the now line. */
+    bar: (@Composable (@Composable () -> Unit) -> Unit)? = null,
 ) {
     val scroll = rememberScrollState()
     val requesters = remember { mutableStateMapOf<LiveTvGuideFocusTarget, FocusRequester>() }
@@ -536,7 +545,16 @@ fun LiveTvGuideGrid(
 
     val type = LiveTvTypography.current()
     Column(modifier) {
-        if (encore && paging != null) EncoreGuidePaging(paging, showsNow = layout.nowX != null, day = slots.firstOrNull(), focus = pagingFocus, onUp = onToolbarBoundary, onDown = { pending = focused ?: LiveTvGuideReducer.guideArrival(layout, null, null, playingChannelId) })
+        if (encore && paging != null) {
+            val steps: @Composable (String?) -> Unit = { hours ->
+                EncoreGuidePaging(
+                    paging, showsNow = layout.nowX != null, day = slots.firstOrNull(), focus = pagingFocus, onUp = { if (abovePaging == null) onToolbarBoundary() else abovePaging.requestFocus() },
+                    onDown = { pending = focused ?: LiveTvGuideReducer.guideArrival(layout, null, null, playingChannelId) }, hours = hours,
+                )
+            }
+            if (bar == null) steps(null)
+            else bar { steps(if (slots.isEmpty()) "" else liveTvHours(slots.first(), slots.last() + LiveTvGuideReducer.SLOT_SECONDS, now)) }
+        }
         // 24 dp, not 17: `TvTextButton(compact = true)` has a 24 dp minimum
         // and 5 dp of vertical padding, so a 17 dp parent clipped the chips.
         Row(Modifier.heightIn(min = 24.dp), verticalAlignment = if (encore) androidx.compose.ui.Alignment.CenterVertically else androidx.compose.ui.Alignment.Top) {
@@ -562,14 +580,26 @@ fun LiveTvGuideGrid(
                     LiveTvPagingChip("\u203a", it.canLater, it.onLater, type)
                 }
             }
-            Row(Modifier.horizontalScroll(scroll)) {
-                slots.forEach { at ->
+            Box(Modifier.horizontalScroll(scroll)) {
+                // Where the present is, over its line; an hour it would cover gives way to it.
+                val present = layout.nowX?.takeIf { bar != null }
+                Row { slots.forEachIndexed { index, at ->
+                    val from = dimensions.slotWidth.value * index
                     Text(
-                        liveTvTime(at),
+                        if (present != null && present > from - 30 && present < from + 100) "" else liveTvTime(at),
                         style = type.tertiary,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = if (encore) FontWeight.SemiBold else null,
                         modifier = Modifier.width(dimensions.slotWidth).padding(start = 3.dp),
+                    )
+                } }
+                present?.let {
+                    Text(
+                        liveTvTime(now).substringBeforeLast(' '), style = type.tertiary, color = Palette.onAccent, fontWeight = FontWeight.Bold, maxLines = 1,
+                        modifier = Modifier.layout { measurable, limits ->
+                            val pill = measurable.measure(limits.copy(minWidth = 0))
+                            layout(0, pill.height) { pill.place((it.dp.roundToPx() - pill.width / 2).coerceAtLeast(0), 0) }
+                        }.background(Palette.accentFill, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 1.dp),
                     )
                 }
             }
@@ -654,9 +684,9 @@ fun LiveTvGuideGrid(
                                     .liveTvGuideNavigation(dpadNavigation, ::move)
                             if (encore) EncoreGuideTile(
                                 cell.left.dp, cell.width.dp, dimensions, cell.programme.title, liveTvTileStyle(cell.airing, past, playing),
-                                elapsed = layout.nowX?.takeIf { cell.airing }?.let { (it - cell.left) / cell.width }, mark = mark,
+                                elapsed = layout.nowX?.takeIf { cell.airing && bar == null }?.let { (it - cell.left) / cell.width }, mark = mark,
                                 onSelect = { onFuture(row.channel, cell.programme) }, modifier = cellModifier,
-                                inspected = inspected?.let { it == target },
+                                inspected = inspected?.let { it == target }, times = if (bar == null) null else encoreAiringTimes(cell.programme),
                             ) else LiveTvGridCellButton(
                                 cell = cell,
                                 channel = row.channel,
