@@ -8,10 +8,10 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use plurx_core::cluster::membership_types::{ClusterNodeRecord, NodeRole};
 use plurx_core::store::background_jobs::{
-    failure_is_file_verdict, job_drain_key, job_group, job_pause_key, summarize_activity,
-    BackgroundJob, BlockedFacts, CancelJob, EnqueueOutcome, FrontOutcome, GroupState, JobKind,
-    JobListQuery, JobListRow, JobListState, JobPayload, JobState, RequestFailure, WaiterQuery,
-    JOB_GROUPS, JOB_PROCESSING_WINDOW_MS,
+    failure_is_settled, job_drain_key, job_group, job_pause_key, summarize_activity, BackgroundJob,
+    BlockedFacts, CancelJob, EnqueueOutcome, FrontOutcome, GroupState, JobKind, JobListQuery,
+    JobListRow, JobListState, JobPayload, JobState, RequestFailure, WaiterQuery, JOB_GROUPS,
+    JOB_PROCESSING_WINDOW_MS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -71,12 +71,12 @@ fn valid_group(group: &str) -> Result<(), ApiError> {
     }
 }
 
-/// A failed job whose last error is a verdict about its file
-/// ([`failure_is_file_verdict`]): a settled outcome, not a failure to attend
-/// to, and nothing a retry could change.
-fn settled_verdict(job: &BackgroundJob) -> bool {
+/// A failed job that newer work replaced, or whose last error is a verdict
+/// about its file ([`failure_is_settled`]): a settled outcome, not a failure
+/// to attend to, and nothing a retry could change.
+fn settled_failure(job: &BackgroundJob) -> bool {
     job.state == JobState::Failed
-        && failure_is_file_verdict(
+        && failure_is_settled(
             job.payload
                 .get("kind")
                 .and_then(Value::as_str)
@@ -89,7 +89,7 @@ fn settled_verdict(job: &BackgroundJob) -> bool {
 /// about the file takes none.
 fn retry_supported(job: &BackgroundJob) -> bool {
     matches!(job.state, JobState::Failed | JobState::Cancelled)
-        && !settled_verdict(job)
+        && !settled_failure(job)
         && matches!(
             job.supported_payload(),
             Ok(JobPayload::TranscodePrepare { .. }
@@ -128,8 +128,8 @@ pub(crate) fn summary(job: &BackgroundJob, now_ms: i64) -> Value {
         "payload_version": job.payload_version, "supported": job.supported_payload().is_ok(),
         "retry_deadline_ms": job.retry_deadline_ms,
         "retry_supported": retry_supported(job),
-        // A verdict about the file: shown as settled, never as a failure.
-        "settled": settled_verdict(job),
+        // Replaced, or a verdict about the file: shown as settled, never as a failure.
+        "settled": settled_failure(job),
         "observation": "durable_state", "observed_at_ms": now_ms,
     })
 }
@@ -1221,10 +1221,18 @@ async fn retry_job(
             "only failed or cancelled work can be retried".into(),
         ));
     }
-    if settled_verdict(job) {
+    if settled_failure(job) {
+        let replaced = job
+            .last_error_code
+            .as_deref()
+            .is_some_and(|code| code.ends_with("_superseded") || code == "source_deleted");
         return Err(ApiError::Conflict(
-            "This file cannot be processed as it is, and running the job again would end the same way. A changed file is analysed again automatically."
-                .into(),
+            if replaced {
+                "Newer work replaced this job, so running it again would change nothing. To index the file again, request a new analysis from the file."
+            } else {
+                "This file cannot be processed as it is, and running the job again would end the same way. A changed file is analysed again automatically."
+            }
+            .into(),
         ));
     }
     if let Some(node_id) = node_id {

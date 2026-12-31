@@ -2126,6 +2126,12 @@ async fn run_subtitle_source_pass_owned(
     let input = input_url.map_or(input, ToOwned::to_owned);
     let args = subtitle_source_argv(&input, input_args, &plan);
     let mut command = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin());
+    crate::subtitle_ride_along::configure_extraction_limits(&mut command).map_err(|_| {
+        AnalysisResolutionError::Retry {
+            code: "source_process_failed",
+            charge_attempt: true,
+        }
+    })?;
     crate::producer_spawn::configure_ffmpeg_runtime(&mut command, runtime_cache);
     #[cfg(unix)]
     let descriptors = {
@@ -9693,9 +9699,20 @@ impl JobManager {
         let plan =
             crate::subtitle_ride_along::plan_extraction(&gate, file.id, &attested.handle, &tracks)
                 .await
-                .map_err(|_| AnalysisResolutionError::Retry {
-                    code: "queue_full_or_busy",
-                    charge_attempt: false,
+                .map_err(|refusal| match refusal {
+                    crate::subtitle_ride_along::ExtractionRefusal::Busy => {
+                        AnalysisResolutionError::Retry {
+                            code: "queue_full_or_busy",
+                            charge_attempt: false,
+                        }
+                    }
+                    // This server's cache limit or disk, not the source.
+                    crate::subtitle_ride_along::ExtractionRefusal::NoRoom => {
+                        AnalysisResolutionError::Retry {
+                            code: "scratch_space_exhausted",
+                            charge_attempt: true,
+                        }
+                    }
                 })?;
         let Some(plan) = plan else {
             if tracks.is_empty() {
