@@ -5876,7 +5876,8 @@ private/no-store; snapshot and provisioning request JSON is limited to 16 KiB.
 | Method and suffix | Authority and body | Result |
 |---|---|---|
 | `GET /capabilities` | Public; no report data | Version, snapshot window ceiling and non-secret configured support origin/readiness |
-| `POST /snapshots` | Current `AuthUser`; `incident_at_ms`, `window_ms` ≤600000, optional established `correlation`, optional admin-only `include_system` | 202 with opaque owner-bound job ID and fifteen-minute expiry |
+| `POST /history` | Current administrator only. Send UTC Unix milliseconds `from_ms` inclusive and `to_ms` exclusive, up to 30 minutes | 200 with `coverage` and typed events grouped by non-secret playback session label. Private, no-store. |
+| `POST /snapshots` | Current `AuthUser`; `incident_at_ms`, `window_ms` ≤600000, optional established `correlation` and up to seven `related` session labels, optional `include_terminal_cause`, optional admin-only `include_system` | 202 with opaque owner-bound job ID and fifteen-minute expiry |
 | `GET /snapshots/{id}` | Same user and password generation | Pending or bounded typed complete/partial/unavailable projection |
 | `DELETE /snapshots/{id}` | Same user and generation | Cancel and erase; 204 |
 | `POST /upload-grants` | Current `AuthUser`; canonical `report_id`, lowercase SHA-256 `sha256`, positive `length` ≤16 MiB, exact `privacy` booleans | Configured HTTPS `origin` and nested `grant` containing upload-only capability/expiry |
@@ -5884,6 +5885,49 @@ private/no-store; snapshot and provisioning request JSON is limited to 16 KiB.
 | `DELETE /enrollments` | Current `AuthUser`; same installation UUID | Revoke its current enrollment and descendants when support is reachable |
 
 Ordinary snapshots select only positively attributed events for that user.
+### Earlier playback on this server
+
+An administrator can search across accounts on the server receiving the
+request. Use the server that served the player. Search covers the last seven
+days within the configured playback telemetry retention. Zero retention
+disables writes and reads. A scan reads at most 2,000 rows and returns at most
+600 events. Only sessions observed in the interval qualify. Each can include
+two minutes of surrounding context on either side. Conflicting viewer IDs
+exclude a group. Device families are hints from client metadata.
+
+Coverage is `partial` for best-effort evidence, `overflow` at the scan or event
+bound, `empty` for no matches, `expired` before the retention floor and
+`disabled` when retention is off. Other nodes and dropped writes may leave
+gaps. An unavailable store returns 503. A viewer cannot use this operation.
+Server rows carry a closed request outcome or terminal cause linked by
+a digest. Earlier versions may have retained starts and stops alone.
+
+### Recent viewer snapshots
+
+A signed-in report can ask for the last eight distinct playback sessions in
+its capture, newest first. A reproduction uses the end of its frozen recording
+as the snapshot cutoff. The server window stays at ten minutes.
+The primary `correlation` is required when sending
+`related`. Each label is `s-` followed by 64 lowercase hexadecimal digits.
+The server checks each session separately against the viewer's retained route
+receipts, including after teardown. Missing sessions yield partial coverage
+when other sessions are available. An entirely unknown set yields unavailable
+context. Older servers that reject extra keys receive a single-session
+retry. Clients that send `include_terminal_cause: true` receive a closed
+`terminal_cause` fact on server producer terminal events. Earlier readers
+receive the existing state alone. The values distinguish `client_release`,
+`superseded`, `admin_stop`, `revoked`, `replaced`, `authority_fenced`,
+`control_expired`, `startup_expired`, `pause_expired` and `unknown`. A worker
+can observe producer cleanup and the durable session end separately. A 410
+alone establishes only that the request was refused.
+
+Server events include deduplicated route observations and failed HTTP requests
+on recognized HLS session routes. Refusals carry the session digest, playback
+route class, method, response status, typed error code and elapsed request
+time. Events are held in a bounded ten-minute memory buffer. A worker restart
+can remove evidence. Paths, query strings, raw session IDs, response bodies
+and free-form log lines are excluded.
+
 Only accepted server route receipts select workers; a client correlation label
 cannot establish ownership. The exact signed internal peer route is
 `POST /_internal/v1/diagnostic-snapshot`; it revalidates account generation

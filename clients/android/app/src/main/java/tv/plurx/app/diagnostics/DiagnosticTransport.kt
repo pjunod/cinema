@@ -21,6 +21,17 @@ import kotlin.coroutines.resumeWithException
 internal class DiagnosticTransport(private val app: Context, private val namespace: String, val authorization: Session.PlaybackAuthorization = Session.playbackAuthorization()) {
     class Failure(val status: Int = 0, message: String = "Report connection failed. Retry or save this local report.") : Exception(message)
     companion object {
+        // Preserve the incident timestamp in the ZIP but include the retry.
+        fun snapshotEnd(capture: DiagnosticCapture): Long =
+            if (capture.mode == "reproduction") capture.incidentMs + (capture.windowMs.coerceIn(600000, 900000) - 600000)
+            else capture.incidentMs
+
+        fun snapshotCorrelations(events: List<DiagnosticEvent>): List<JsonPrimitive> =
+            events.asReversed().asSequence()
+                .mapNotNull { it.facts["correlation"] as? JsonPrimitive }
+                .filter { it.isString && DiagnosticFields.allowed("correlation", it) }
+                .distinct().take(8).toList()
+
         private val client = OkHttpClient.Builder().callTimeout(10, TimeUnit.SECONDS).connectTimeout(5, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS)
             .followRedirects(false).followSslRedirects(false).cookieJar(CookieJar.NO_COOKIES).cache(null)
             .dispatcher(Dispatcher().apply { maxRequests = 4; maxRequestsPerHost = 4 })
@@ -110,11 +121,27 @@ internal class DiagnosticTransport(private val app: Context, private val namespa
         if (authorization.token == null || capture.namespace == "anonymous") throw Failure()
         var id: String? = null
         try {
-            return withTimeout(6000) {
-                val created = json(authorization.origin,"/api/v1/diagnostics/snapshots",body=buildJsonObject {
-                    put("incident_at_ms",capture.incidentMs); put("window_ms",600000); put("include_system",includeSystem)
-                    capture.events.lastOrNull { "correlation" in it.facts }?.facts?.get("correlation")?.let { put("correlation",it) }
-                },cinema=true)
+            return withTimeoutOrNull(6000) {
+                val labels = snapshotCorrelations(capture.events)
+                suspend fun create(extended: Boolean) = json(
+                    authorization.origin, "/api/v1/diagnostics/snapshots", cinema = true,
+                    body = buildJsonObject {
+                        put("incident_at_ms", snapshotEnd(capture))
+                        put("window_ms", 600000)
+                        put("include_system", includeSystem)
+                        labels.firstOrNull()?.let { put("correlation", it) }
+                        if (extended) {
+                            put("include_terminal_cause", true)
+                            if (labels.size > 1) put("related", JsonArray(labels.drop(1)))
+                        }
+                    }
+                )
+                val created = try {
+                    create(true)
+                } catch (error: Failure) {
+                    if (error.status != 400) throw error
+                    create(false) // Legacy servers reject unknown fields.
+                }
                 id = created.getValue("id").jsonPrimitive.content; require(UUID.fromString(id).toString() == id)
                 while (true) {
                     val value = json(authorization.origin,"/api/v1/diagnostics/snapshots/$id",method="GET",cinema=true,limit=2097152)
@@ -122,12 +149,12 @@ internal class DiagnosticTransport(private val app: Context, private val namespa
                     if (value.getValue("state").jsonPrimitive.content != "pending") {
                         val events = DiagnosticJson.decodeFromJsonElement<List<DiagnosticEvent>>(value.getValue("events")); val components = DiagnosticJson.decodeFromJsonElement<List<DiagnosticComponent>>(value.getValue("components"))
                         require(events.size <= 10000 && events.all { it.valid() } && components.all { it.valid() })
-                        return@withTimeout events to components
+                        return@withTimeoutOrNull events to components
                     }
                     delay(250)
                 }
                 @Suppress("UNREACHABLE_CODE") error("snapshot unavailable")
-            }
+            } ?: throw Failure()
         } finally {
             val cleanupID = id
             if (cleanupID != null) withContext(NonCancellable) {
