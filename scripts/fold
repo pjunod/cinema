@@ -49,6 +49,12 @@ ROOT = Path(__file__).resolve().parents[1]
 STATUS_DIR = "docs/status"
 STATUS_PAGE = "docs/status/STATUS.md"
 STATUS_INDEX = "docs/status/INDEX.md"
+STATUS_INDEX_LINK = """\
+## Older efforts
+
+[INDEX.md](INDEX.md) lists every effort that has moved out of this page and
+where its text now lives.
+"""
 # The folder before the root layout cleanup. An entry a branch still adds there
 # would never be folded, so the fold refuses it instead of losing it.
 RETIRED_STATUS_DIR = "status.d"
@@ -118,9 +124,10 @@ def render_status(root: Path) -> str:
     if bullets:
         parts.append("\n".join(bullets))
     parts.extend(sections)
-    index = root / STATUS_INDEX
-    if index.exists():
-        parts.append(index.read_text(encoding="utf-8").strip())
+    # Linked, not copied: a copied index gains a row for every entry that moves
+    # out, so retiring efforts could never bring the page back under its budget.
+    if (root / STATUS_INDEX).exists():
+        parts.append(STATUS_INDEX_LINK.strip())
     return "\n\n".join(parts) + "\n"
 
 
