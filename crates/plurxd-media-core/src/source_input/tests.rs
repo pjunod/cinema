@@ -205,7 +205,7 @@ async fn input_with_observer(
         seek_bootstrap: std::sync::OnceLock::new(),
         source_bytes: AtomicU64::new(0),
         cache_hits: AtomicU64::new(0),
-        read_failed: std::sync::atomic::AtomicBool::new(false),
+        read_failed: Arc::default(),
         physical_read_failed: std::sync::atomic::AtomicBool::new(false),
         read_ceiling_exhausted: Arc::default(),
         cached_bytes: std::sync::atomic::AtomicUsize::new(0),
@@ -318,7 +318,7 @@ async fn companion_read_window_tracks_selected_purpose_at_physical_read() {
         seek_bootstrap: std::sync::OnceLock::new(),
         source_bytes: AtomicU64::new(0),
         cache_hits: AtomicU64::new(0),
-        read_failed: std::sync::atomic::AtomicBool::new(false),
+        read_failed: Arc::default(),
         physical_read_failed: std::sync::atomic::AtomicBool::new(false),
         read_ceiling_exhausted: Arc::default(),
         cached_bytes: std::sync::atomic::AtomicUsize::new(0),
@@ -534,6 +534,7 @@ async fn qualification_control_caps_window_and_cache_refuses_source_change() {
 async fn a_failed_served_read_is_recorded_for_the_consumer() {
     let bytes = vec![3; 2 * 1024 * 1024];
     let (input, file, _) = input(&bytes, SOURCE_WINDOW_CONTROL, None).await;
+    let reads = input.served_reads();
     let client = reqwest::Client::new();
     let whole = client
         .get(input.url())
@@ -565,6 +566,7 @@ async fn a_failed_served_read_is_recorded_for_the_consumer() {
         "the actual served read must record the source failure"
     );
     input.close_and_wait().await.expect("close source");
+    assert!(reads.failed(), "the answer outlives the input");
 }
 
 #[tokio::test]
