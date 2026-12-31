@@ -39,10 +39,6 @@ BASE_CORPUS = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
 QUALIFICATION_WORKSPACE = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
                            'augmented-remaining-integrations', 'vodencode-restart-check']
 QUALIFIED_ELSEWHERE = {'store_contract', 'schema_lineage_upgrade', 'cluster_activation', 'cluster_activity'}
-# Sharing sends a container's egress through its own node, so this daemon test
-# cannot pass in the campaign's Docker container. sharing-restart-native.yml
-# runs it in a VM on its own. It adds no coverage data, so coverage does not wait for it.
-QUALIFIED_NATIVELY = {'sharing_daemon_restart'}
 HERE = Path(__file__).resolve().parent
 AUGMENTED = (
     ('plurx-core', 'plurx_core', 'lib', 2),
@@ -735,11 +731,8 @@ class Campaign:
         failures = []
         harnesses = (
             ('sharing-plurxd', 'plurxd-http', 'plurxd_http', 'lib', ('sharing_',)),
-            ('sharing-sharing_daemon_restart', 'plurxd', 'sharing_daemon_restart', 'test', ()),
         )
         for tag, package, target, kind, filters in harnesses:
-            if self.qualification and target in QUALIFIED_NATIVELY:
-                continue
             binary = self.artifact(receipt, package, target, kind)
             names = self.names(tag, binary, directories[package], ignored=True, filters=filters)
             status = self.run(tag, [binary, '--ignored', '--exact', *sorted(names),
@@ -900,8 +893,6 @@ class Campaign:
             'corpus': PART_CORPUS[self.part] if self.part is not None else
                       QUALIFICATION_WORKSPACE if self.qualification else
                       BASE_CORPUS + (['native-software-12'] if self.args.native else []),
-            'left_to_native_workflow': sorted(QUALIFIED_NATIVELY)
-                if self.qualification and self.part in (None, SHARING_PART) else [],
             'native_tests': [name for _, name, _ in NATIVE] if self.args.native else [],
             'line_coverage': lines, 'report_sha256': digest(self.output / 'cov.json'),
             'object_manifests': [str(path.relative_to(self.output)) for path in self.manifests()],
