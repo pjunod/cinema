@@ -227,6 +227,7 @@ class AppleTVNavigationGateTests(unittest.TestCase):
                 self.assertIn("run: make " + command, apple_job)
                 self.assertIn('grep -Fxq "Xcode 27.3"', apple_job)
                 self.assertIn('grep -Fxq "Build version 27C47"', apple_job)
+                self.assertIn('test "$(xcodegen --version)" = "Version: 2.49.0"', apple_job)
                 self.assertRegex(apple_job, rf"(?m)^    timeout-minutes: {budget}$")
                 # Forgejo has no job-level concurrency group, so none claims one.
                 self.assertNotIn("concurrency:", apple_job)

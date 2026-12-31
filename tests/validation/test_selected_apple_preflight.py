@@ -106,6 +106,33 @@ class SelectedApplePreflightTests(unittest.TestCase):
                 with self.subTest(raw=raw[-100:]), self.assertRaises(r.ReceiptError):
                     apple.reader_build_proof(api, 1, binding, plan, 19)
 
+    def test_current_reader_build_accepts_only_the_pinned_toolchain(self):
+        candidate = 'a' * 40
+        pinned = {'xcodebuild': 'Xcode 27.3\nBuild version 27C47\n',
+                  'xcodegen': 'Version: 2.49.0\n', 'xcrun': '27.3\n'}
+
+        def build(tools):
+            # An attempt other than the first stops an accepted toolchain before it builds.
+            with patch.dict(apple.os.environ, {'GITHUB_SHA': candidate, 'GITHUB_RUN_ID': '19',
+                                               'GITHUB_RUN_ATTEMPT': '2'}), \
+                    patch.object(apple.native, 'git',
+                                 side_effect=lambda *args: candidate if args[0] == 'rev-parse' else ''), \
+                    patch.object(apple.subprocess, 'check_output',
+                                 side_effect=lambda command, **_: tools[command[0]]), \
+                    patch.object(apple.subprocess, 'run') as run:
+                with self.assertRaises(r.ReceiptError) as refused:
+                    apple.build_current_reader()
+                run.assert_not_called()
+            return str(refused.exception)
+
+        self.assertIn('first protected run', build(pinned))
+        for tool, old in (('xcodebuild', 'Xcode 27.2\nBuild version 27B52\n'),
+                          ('xcodegen', 'Version: 2.46.0\n'), ('xcrun', '27.2\n')):
+            with self.subTest(tool=tool):
+                self.assertIn('toolchain differs', build({**pinned, tool: old}))
+        with patch.object(apple.retention, 'git_bytes', return_value=b'reader source'):
+            self.assertEqual(apple.reader_identity(candidate)['sdk'], 'iOS 27.3 Simulator')
+
     def test_formal_reuse_requires_complete_exact_original_and_current_input_hashes(self):
         commit, candidate = 'a' * 40, 'b' * 40
         hashes = {'worker-refinement.cfg': 'c' * 64}

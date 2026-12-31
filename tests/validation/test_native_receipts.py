@@ -406,6 +406,8 @@ class NativeCaseReceiptTests(unittest.TestCase):
                 patch.object(native, 'full_source_digest', return_value='digest'):
             self.assertEqual(native.verify_tv_cases(receipt, self.log(), 'a' * 40), {'Suite/testOne'})
             for field, value in [('source_unchanged', False),
+                    ('xcode', 'Xcode 27.2\nBuild version 27B52'),
+                    ('runtime', native.RUNTIME.replace('27-3', '27-2')),
                     ('test_summary', {'passedTests': 2, 'failedTests': 0, 'skippedTests': 0}),
                     ('case_results', {'Suite/testOne': 'passed', 'Suite/testTwo': 'passed'})]:
                 with self.subTest(field=field), self.assertRaises(ReceiptError):
