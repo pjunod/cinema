@@ -517,6 +517,22 @@ fn tailnet_in(rows: &[Device]) -> Option<String> {
         .filter(|d| !d.is_external)
         .find_map(|d| tailnet_of(&d.name))
 }
+/// Which of `names` reach nothing: they belong to this key's tailnet, and its
+/// complete device listing has no such device.
+pub(crate) async fn without_device(state: &AppState, names: &[String]) -> Result<Vec<String>> {
+    let rows = devices(&account(state).await?).await?;
+    let Some(tailnet) = tailnet_in(&rows) else {
+        return Ok(Vec::new());
+    };
+    Ok(names
+        .iter()
+        .filter(|name| {
+            tailnet_of(name).as_deref() == Some(tailnet.as_str())
+                && !rows.iter().any(|device| device.name == **name)
+        })
+        .cloned()
+        .collect())
+}
 fn find_device<'a>(rows: &'a [Device], id: &str) -> Option<&'a Device> {
     rows.iter().find(|d| d.id == id || d.node_id == id)
 }
@@ -891,7 +907,7 @@ fn accepted_login(record: &Value) -> Option<String> {
 }
 /// How often the account itself is re-read when no share awaits acceptance:
 /// enough to notice an expired key without a steady stream of API calls.
-const ACCOUNT_RECHECK_MS: i64 = 10 * 60 * 1000;
+pub(crate) const ACCOUNT_RECHECK_MS: i64 = 10 * 60 * 1000;
 async fn observe(state: &AppState) {
     let account = match account(state).await {
         Ok(account) => account,

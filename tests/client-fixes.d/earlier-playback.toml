@@ -1,0 +1,7 @@
+[[fixes]]
+id = "web.earlier-playback"
+commits = ["82b17fcc84396338eee7e8b24ae85d310d222baf"]
+source = "crates/plurxd/src/web/pages/diagnostics.js"
+source_anchor = "function diagnosticIncident(run)"
+test = "tests/web/diagnostics-archive-browser.cjs"
+test_anchor = "assert.equal(new Set(history.map(e=>e.facts.correlation)).size,2);"
