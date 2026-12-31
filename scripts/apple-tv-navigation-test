@@ -83,6 +83,7 @@ REQUIRED = [
     "TVEncoreLiveNavigationTests/testNoChannelsYetStaysOnTheSwitcher",
     "TVEncorePlayerNavigationTests/testMoreOpensOnTheCurrentChoiceAndBackRestoresIt",
     "TVEncorePlayerNavigationTests/testASharedTitlePlaysInTheSamePlayer",
+    "TVEncorePlayerNavigationTests/testDownOpensAboutAndUpOrBackReturnsToTheSameControl",
     "TVLiveNavigationTests/testMarqueeBackReachesItsTopBarThenHome",
     "TVLiveNavigationTests/testOnNowOpensNextTimeAfterReturningFromRecordings",
     "TVEmptyHomeNavigationTests/testMarqueeLaunchOnAnEmptyHomeFocusesTheTopBar",
