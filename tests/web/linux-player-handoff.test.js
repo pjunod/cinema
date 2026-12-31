@@ -281,6 +281,7 @@ test("every layout's Play and Start over buttons route the clicked version only"
       function watchControls(){return "";}function specBadges(){return "";}
       function specBlock(){return "";}function unprobedNote(){return "";}
       function dvFileActionMount(){return "";}function itemManageMenu(){return "";}
+      ${declaration("detail/edit.js","itemManageSlot")}
       function itemPlayInfo(){return "";}
       function bookEditionSection(){return "";}function artHtml(){return "";}
       function bookByline(){return "";}function ratingsSlot(){return "";}

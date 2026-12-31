@@ -527,7 +527,8 @@ function catalogItemBody(p){
     .concat(NAV_ORIGIN?[{href:NAV_ORIGIN.href,label:NAV_ORIGIN.label}]:[])
     .concat((d.ancestors||[]).map(a=>({href:`#/item/${exactWireId(a)}`,label:a.title})))
     .concat([{label:it.title}]);
-  const crumbs=pageHead(trail,"",itemManageMenu(p));
+  const crumbs=pageHead(trail);
+  const manage=itemManageSlot(p), mg=()=>manage.take();
 
   const best=d.files[0];
   const multi=d.files.length>1;
@@ -560,29 +561,29 @@ function catalogItemBody(p){
   if(p.shape==="photo"){
     // A photo is a picture, not a playback session.
     PHOTO_SET=[{id:it.id,title:it.title,recorded_at:it.recorded_at}];
-    acts=`<div class="actions"><button class="btnplay" onclick="openLightbox(${it.id})">View full size</button></div>`;
+    acts=`<div class="actions"><button class="btnplay" onclick="openLightbox(${it.id})">View full size</button>${mg()}</div>`;
     rest=`<img class="art px-photo" style="aspect-ratio:auto;max-height:60vh;width:auto;border-radius:var(--radius);cursor:zoom-in"
            src="${esc(photoUrl(it.id,'thumb'))}" alt="" onclick="openLightbox(${it.id})">`;
   } else if(p.shape==="book"){
-    acts=bookActions(p);
+    acts=bookActions(p,mg);
     rest=bookVersions(p);
   } else if(p.shape==="versions"){
     const resume=p.resume;
     const watchBtn=watchControls(it);
     const playable=p.playable, pmeta=playbackMetaFor(p,playable);
     if(it.offloaded){
-      acts=offloadActions(it); watchOffload(exactWireId(it));
+      acts=offloadActions(it,mg); watchOffload(exactWireId(it));
     } else if(playable){
       acts=`<div class="actions">
         <button class="btnplay" onclick='play(${playable.id},${esc(JSON.stringify(it.title))},${resume},${playable.duration_ms||0},${esc(JSON.stringify(pmeta))})'>▶ ${resume?`Resume · ${fmtDur(resume)}`:'Play'}</button>
         ${resume?`<button class="ghost" onclick='play(${playable.id},${esc(JSON.stringify(it.title))},0,${playable.duration_ms||0},${esc(JSON.stringify(pmeta))})'>Start over</button>`:''}
-        ${watchBtn}</div>`;
+        ${watchBtn}${mg()}</div>`;
       acts+=playInfo;
     } else {
       // `mp`, not `p`: classic can shadow its page argument here because it
       // never uses it again. This function's `p` is still live.
       const mp=best.missing_path;
-      acts=`<div class="filemissing">⚠ This file is missing on the server, so it can’t be played — its library path may be unmounted, moved, or renamed${ME.is_admin&&mp?`:<br><code>${esc(mp)}</code>`:'.'}</div><div class="actions">${watchBtn}</div>`;
+      acts=`<div class="filemissing">⚠ This file is missing on the server, so it can’t be played — its library path may be unmounted, moved, or renamed${ME.is_admin&&mp?`:<br><code>${esc(mp)}</code>`:'.'}</div><div class="actions">${watchBtn}${mg()}</div>`;
     }
     rest=d.files.map(v=>{
       const miss=!v.available;
@@ -593,14 +594,14 @@ function catalogItemBody(p){
     }).join("");
   } else if(p.shape==="episodes"){
     const a=watchControls(it);
-    acts=bingeStripSlot(it)+(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="actions">${a}${mg()}</div>`:'')+offloadContainerActions(it);
     rest=`<h2 class="section">${d.children.length} episode${d.children.length>1?'s':''}</h2>
       <div class="eplist">${d.children.map(episodeRow).join("")}</div>`;
   } else if(p.shape==="children"){
     const label = it.kind==='folder'? 'Contents'
                 : p.childLabel==='Seasons'? 'Seasons' : 'Episodes';
     const a=watchControls(it);
-    acts=bingeStripSlot(it)+(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="actions">${a}${mg()}</div>`:'')+offloadContainerActions(it);
     rest=`<h2 class="section">${label}</h2>${grid(d.children)}`;
   } else if(it.kind==='folder'){
     rest=`<div class="empty">This folder is empty.</div>`;
@@ -622,8 +623,8 @@ function catalogItemBody(p){
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips px-tags">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}
         ${heroBadges?`<div class="vbadges" style="margin-top:10px">${heroBadges}</div>`:''}
-        ${it.overview?`<p class="overview">${esc(it.overview)}</p>`:''}
-        ${acts}</div>
+        ${it.overview?itemOverviewHtml(it):''}
+        ${acts}${manage.row()}</div>
     </div></div>${rest?`<div class="px-detail">${rest}</div>`:''}`;
 }
 

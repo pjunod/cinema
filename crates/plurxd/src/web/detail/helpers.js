@@ -126,11 +126,44 @@ function offloadedBadge(it){
 // What replaces Play on an offloaded title. Only admins can ask Curator for it
 // back, so everyone else just sees where it stands. The answer and its state
 // are shown inline, in the same block as the button.
-function offloadActions(it){
+// ---- synopsis: clamped by some layouts, opened by a click -------------------
+// A layout may clamp the synopsis to a few lines (theater, marquee). The text
+// that was cut has to be reachable, so a clamped synopsis opens in place: a
+// click on the text for a pointer, and a More / Less button after it for the
+// keyboard, a remote and a screen reader. Whether it is clamped is measured,
+// not assumed, so a layout that shows the whole text, or a synopsis short
+// enough to fit, gets no control at all. Two siblings and no wrapper, because
+// layouts place and style the paragraph itself.
+function itemOverviewHtml(it){
+  return `<p class="overview" id="item-overview" onclick="toggleOverview(event)">${esc(it.overview)}</p><button type="button" class="overview-more" aria-controls="item-overview" aria-expanded="false" onclick="toggleOverview(event)" hidden>More</button>`;
+}
+function toggleOverview(event){
+  const from=/** @type {HTMLElement} */(event.currentTarget), text=document.getElementById("item-overview");
+  if(!text||!text.hasAttribute("data-clamped")) return;
+  // Dragging across the text to copy it is not a request to open or close it.
+  if(from===text&&String(window.getSelection()||"")) return;
+  const open=text.toggleAttribute("data-open"), more=text.nextElementSibling;
+  if(more&&more.matches(".overview-more")){ more.setAttribute("aria-expanded",String(open)); more.textContent=open?"Less":"More"; }
+}
+// Called once the item page is in the document. Re-measures when the text's
+// box changes (a resized window, a layout switch), except while it is open:
+// open text has no clamp to measure, and closing it is itself such a change.
+function watchOverviewClamp(root){
+  const text=/** @type {HTMLElement|null} */(root.querySelector("p.overview")), more=text&&text.nextElementSibling;
+  if(!text||!(more instanceof HTMLElement)||!more.matches(".overview-more")) return;
+  const measure=()=>{
+    if(text.hasAttribute("data-open")) return;
+    const clamped=text.scrollHeight>text.clientHeight+1;
+    text.toggleAttribute("data-clamped",clamped); more.hidden=!clamped;
+  };
+  measure();
+  if(typeof ResizeObserver!=="undefined") new ResizeObserver(measure).observe(text);
+}
+function offloadActions(it,tail=()=>""){
   const id=exactWireId(it);
   const ask=ME&&ME.is_admin
     ? `<button class="btnplay" id="offask" onclick="getItBack('${id}')">Get it back</button>` : "";
-  return `<div class="actions offactions">${ask}</div>
+  return `<div class="actions offactions">${ask}${tail()}</div>
     <div class="offstatus" id="offstatus" role="status" aria-live="polite">Offloaded · the files were removed to free disk space</div>`;
 }
 // A partly offloaded show or season: the same button, for the leaves that are.

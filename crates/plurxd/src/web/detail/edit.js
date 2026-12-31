@@ -79,8 +79,11 @@ async function saveEdit(id){
 // Edit, Fix Match and Refresh artwork used to sit beside the title, and the
 // per-file repairs (Reanalyze, the M7 re-evaluation, the Dolby Vision
 // conversion offer) at the foot of the file card. All of them are things an
-// admin does to a title occasionally, so they share one menu at the end of
-// the breadcrumb row and the page itself stays about the title.
+// admin does to a title occasionally, so they share one menu and the page
+// itself stays about the title. The menu is the last control of the title's
+// action row (itemManageSlot): beside the tags it moved whenever a tag was
+// added, and at the end of the breadcrumb row it sat alone, far from every
+// other control. It is a bare ⋯ there, named by its aria-label and tooltip.
 //
 // A native disclosure, like the channel list's More menu: it opens from the
 // keyboard, Esc is the shared adapter's (nav-disclosure) and so is closing on
@@ -117,8 +120,27 @@ function itemManageMenu(p){
     offers=(p.files||[]).map(dvFileOfferMount).join("");
   }
   if(!groups.length) return "";
-  return `<details class="manage nav-disclosure px-admin th-admin"><summary aria-label="Manage ${esc(it.title)}"><span aria-hidden="true">⋯</span> Manage</summary>
+  return `<details class="manage nav-disclosure px-admin th-admin" ontoggle="placeManageMenu(this)"><summary class="ghost" aria-label="Manage ${esc(it.title)}" title="Manage"><span aria-hidden="true">⋯</span></summary>
     <div class="manage-menu">${groups.map(g=>`<div class="manage-group">${g}</div>`).join("")}${offers}</div></details>`;
+}
+// The menu drops from its button's left edge. A row with many controls can put
+// the button near the page's right edge, and there it hangs from the right
+// edge instead, so it never leaves the page.
+function placeManageMenu(details){
+  const menu=details.querySelector(".manage-menu"); if(!menu||!details.open) return;
+  menu.classList.remove("end");
+  if(menu.getBoundingClientRect().right>document.documentElement.clientWidth-8) menu.classList.add("end");
+}
+// Where a layout puts the menu. `take()` hands the menu to the action row
+// that is being drawn, once; `row()` is for a page that drew no such row (an
+// empty folder, a book with no file), which still needs its admin tools.
+function itemManageSlot(p){
+  const menu=itemManageMenu(p); let taken=!menu;
+  return {
+    take(){ if(taken) return ""; taken=true; return menu; },
+    row(){ return taken?"":`<div class="actions px-admin th-admin">${this.take()}</div>`; },
+    get pending(){ return !taken; },
+  };
 }
 // Edit and Fix Match open a dialog, and a dialog hands focus back to whatever
 // had it. Close the menu and put focus on its button first, so that is a
