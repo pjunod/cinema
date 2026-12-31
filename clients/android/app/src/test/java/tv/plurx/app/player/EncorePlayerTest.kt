@@ -11,6 +11,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
@@ -233,6 +234,27 @@ class EncorePlayerTest {
         rig.press(Key.DirectionCenter)
         assertEquals("+10", rig.focused)
         aboutText().assertDoesNotExist()
+    }
+
+    @Test fun startOverSitsBesideTheTitleAndTheSynopsisRunsUnderBoth() {
+        about(touch = true)
+        compose.onNodeWithTag("player-about-start-over").assertDoesNotExist()
+        rig.tap("About")
+        rig.settle()
+        val words = aboutText().fetchSemanticsNode().boundsInRoot
+        val startOver = compose.onNodeWithTag("player-about-start-over").fetchSemanticsNode().boundsInRoot
+        val title = compose.onNodeWithText("The Crossing").fetchSemanticsNode().boundsInRoot
+        val synopsis = compose.onNodeWithText("Mara takes the last boat.").fetchSemanticsNode().boundsInRoot
+        assertTrue("beside the title", startOver.left >= title.right && startOver.top < title.bottom && startOver.bottom > title.top)
+        assertEquals("at the far edge", words.right, startOver.right, 1f)
+        assertTrue("a full touch target", startOver.height >= with(compose.density) { 48.dp.toPx() } - 1f)
+        assertTrue("the synopsis is under both", synopsis.top >= startOver.bottom && synopsis.top >= title.bottom)
+        assertEquals("and starts at the leading edge", words.left, synopsis.left, 1f)
+        // Short words take their own height, not the limit's.
+        assertTrue(words.height < with(compose.density) { 240.dp.toPx() })
+        rig.tap("About")
+        rig.settle()
+        compose.onNodeWithTag("player-about-start-over").assertDoesNotExist()
     }
 
     @Test fun aLengthNobodyKnowsHasNoStartOver() {

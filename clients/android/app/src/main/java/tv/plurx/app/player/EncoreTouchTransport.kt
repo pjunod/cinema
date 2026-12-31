@@ -29,6 +29,8 @@ internal class EncoreTransportBounds {
     var subtitleButton by mutableStateOf<Rect?>(null)
     var stripTop by mutableStateOf<Int?>(null)
     var stripHeight by mutableStateOf(0.dp)
+    /** How much of About's words is showing in the strip, for the player to lift the picture by. */
+    var aboutRevealed by mutableStateOf(0.dp)
 }
 
 /** The bottom of Media3's subtitle surface can be well above the bottom of a letterboxed window. */
@@ -37,9 +39,9 @@ internal fun captionOverlap(surfaceBottom: Int, stripTop: Int?): Int =
 
 @OptIn(UnstableApi::class)
 @Composable
-internal fun NativeCaptionInsets(view: PlayerView?, end: Dp, stripTop: Int?) {
+internal fun NativeCaptionInsets(view: PlayerView?, end: Dp, stripTop: Int?, lift: Dp = 0.dp) {
     val endPx = with(LocalDensity.current) { end.roundToPx() }
-    DisposableEffect(view, endPx, stripTop) {
+    DisposableEffect(view, endPx, stripTop, lift) {
         val subtitles = view?.subtitleView
         val location = IntArray(2)
         fun update() {
@@ -52,7 +54,10 @@ internal fun NativeCaptionInsets(view: PlayerView?, end: Dp, stripTop: Int?) {
         val listener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> update() }
         subtitles?.addOnLayoutChangeListener(listener)
         update()
-        onDispose { subtitles?.removeOnLayoutChangeListener(listener) }
+        // A lifted picture moves without a layout of its own; read where it is once this frame has placed it.
+        val placed = Runnable { update() }
+        if (lift > 0.dp) subtitles?.post(placed)
+        onDispose { subtitles?.removeOnLayoutChangeListener(listener); subtitles?.removeCallbacks(placed) }
     }
 }
 

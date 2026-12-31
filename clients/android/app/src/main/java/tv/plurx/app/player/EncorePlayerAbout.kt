@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.Orientation
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -33,10 +35,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,12 +48,19 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -63,7 +74,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
-import tv.plurx.app.ui.EncoreChip
 import tv.plurx.app.ui.encoreFocusFill
 import tv.plurx.app.ui.encoreInk
 import tv.plurx.app.ui.theme.Muted
@@ -212,8 +222,31 @@ internal fun EncoreAboutShelf(
 
 internal val EncoreAboutBarHeight: Dp = 40.dp
 
-/** The words' room: a phone on its side has little, everything else more. */
-internal fun encoreAboutSheetHeight(compact: Boolean): Dp = if (compact) 132.dp else 188.dp
+/** The room the sheet's words take and how far the picture rises with them, in dp. */
+internal object EncoreAboutSheetMetrics {
+    /** The heading's height under the top inset. */
+    const val HEADING = 64f
+
+    /** Lines of words stay a readable length on a wide screen. */
+    const val READABLE_WIDTH = 640f
+
+    /** The most room the words take: a short window has little, everything else more. */
+    fun limit(compact: Boolean): Float = if (compact) 132f else 240f
+
+    /** The words' room for their own height, within the limit; the limit until they are measured. */
+    fun height(natural: Float, compact: Boolean): Float = limit(compact).let { if (natural > 0f) minOf(natural, it) else it }
+
+    /**
+     * How far the picture rises with the words: as far as they show, while
+     * there is empty screen above it under the heading. A picture that fills
+     * the window, as on a phone on its side, has none and stays put.
+     */
+    fun lift(revealed: Float, width: Float, height: Float, videoAspect: Float?, top: Float): Float {
+        if (revealed <= 0f || width <= 0f || height <= 0f || videoAspect == null || videoAspect <= 0f) return 0f
+        val picture = if (width / height > videoAspect) height else width / videoAspect
+        return minOf(revealed, (height - picture) / 2f - top).coerceAtLeast(0f)
+    }
+}
 
 /**
  * The bar at the foot of a phone's or a tablet's controls and the words it
@@ -221,18 +254,24 @@ internal fun encoreAboutSheetHeight(compact: Boolean): Dp = if (compact) 132.dp 
  * the drag starts on it and not at the screen's edge.
  */
 @Composable
-internal fun EncoreAboutSheet(words: EncorePlayerAbout.Words, about: PlayerAbout, startOver: Boolean) {
+internal fun EncoreAboutSheet(words: EncorePlayerAbout.Words, about: PlayerAbout, startOver: Boolean, bounds: EncoreTransportBounds? = null) {
     val onOpen by rememberUpdatedState(about.onOpen)
-    DisposableEffect(Unit) { onDispose { onOpen(false) } }
+    DisposableEffect(bounds) { onDispose { onOpen(false); bounds?.aboutRevealed = 0.dp } }
     val density = LocalDensity.current
-    val height = encoreAboutSheetHeight(compact = LocalConfiguration.current.screenHeightDp < 480)
+    val compact = LocalConfiguration.current.screenHeightDp < 480
+    // The words' own height, once they have been laid out.
+    var natural by remember(words) { mutableStateOf(0f) }
+    val height = EncoreAboutSheetMetrics.height(natural, compact)
+    val scrolls = natural > EncoreAboutSheetMetrics.limit(compact)
     // How far the hand has moved down the screen, while it is on the bar.
     var drag by remember { mutableStateOf<Float?>(null) }
     val decay = rememberSplineBasedDecay<Float>()
     val shown by animateFloatAsState(
-        EncorePlayerAbout.revealed(about.open, drag ?: 0f, height.value),
+        EncorePlayerAbout.revealed(about.open, drag ?: 0f, height),
         if (drag != null) snap() else spring(dampingRatio = 0.86f, stiffness = 400f), label = "player-about",
     )
+    // The player lifts the picture by as much of the words as is showing.
+    SideEffect { bounds?.aboutRevealed = shown.dp }
     Column(Modifier.fillMaxWidth()) {
         Column(
             Modifier.fillMaxWidth().height(EncoreAboutBarHeight)
@@ -258,21 +297,54 @@ internal fun EncoreAboutSheet(words: EncorePlayerAbout.Words, about: PlayerAbout
             Box(Modifier.size(36.dp, 5.dp).background(Color.White.copy(alpha = 0.6f), CircleShape))
             Text("About", color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
+        // Nothing of the words, Start over included, exists while the sheet is away.
         if (shown > 0f) Box(Modifier.fillMaxWidth().height(shown.dp).clipToBounds()) {
-            Row(
-                Modifier.fillMaxWidth().wrapContentHeight(Alignment.Top, unbounded = true).height(height).padding(top = 6.dp, bottom = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top,
+            val scroll = rememberScrollState()
+            // Words longer than their room scroll, and fade at the foot so a cut line reads as more to come.
+            val fades = scrolls && scroll.canScrollForward
+            Column(
+                Modifier.fillMaxWidth().wrapContentHeight(Alignment.Top, unbounded = true).height(height.dp).padding(horizontal = 2.dp)
+                    .then(if (fades) Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }.drawWithContent {
+                        drawContent()
+                        drawRect(Brush.verticalGradient(0.82f to Color.Black, 1f to Color.Transparent), blendMode = BlendMode.DstIn)
+                    } else Modifier)
+                    .verticalScroll(scroll, enabled = scrolls)
+                    // The room's height is not the words': measure them free of it.
+                    .wrapContentHeight(Alignment.Top)
+                    .onSizeChanged { natural = with(density) { it.height.toDp().value } }
+                    .padding(top = 8.dp, bottom = if (scrolls) 18.dp else 10.dp)
+                    .testTag("player-about-text"),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column(
-                    Modifier.weight(1f).verticalScroll(rememberScrollState()).testTag("player-about-text"),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Text(words.title, color = Color.White, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
-                    words.facts?.let { Text(it, color = Color.White.copy(alpha = 0.75f), fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                    Text(words.synopsis, color = Color.White, fontSize = 14.sp, lineHeight = 20.sp, modifier = Modifier.padding(top = 4.dp))
+                // The row keeps Start over's height whether or not it is there, so the words measure the same.
+                Row(Modifier.fillMaxWidth().heightIn(min = AboutStartOverTarget), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(words.title, color = Color.White, fontSize = 16.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
+                        words.facts?.let { Text(it, color = Color.White.copy(alpha = 0.72f), fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                    }
+                    if (startOver) EncoreAboutStartOver(about.onStartOver)
                 }
-                if (startOver) EncoreChip("Start over", about.onStartOver, Modifier.testTag("player-about-start-over"))
+                Text(words.synopsis, color = Color.White.copy(alpha = 0.92f), fontSize = 14.sp, lineHeight = 20.sp, modifier = Modifier.widthIn(max = EncoreAboutSheetMetrics.READABLE_WIDTH.dp))
             }
+        }
+    }
+}
+
+private val AboutStartOverTarget = 48.dp
+
+/** Start over beside the title: a small pill in a full touch target. */
+@Composable
+private fun EncoreAboutStartOver(onClick: () -> Unit) {
+    Box(
+        Modifier.testTag("player-about-start-over").clip(CircleShape).clickable(role = Role.Button, onClick = onClick).heightIn(min = AboutStartOverTarget),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            Modifier.height(34.dp).background(Color.White.copy(alpha = 0.12f), CircleShape).border(1.dp, Color.White.copy(alpha = 0.3f), CircleShape).padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.Replay, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+            Text("Start over", color = Color.White, fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
     }
 }

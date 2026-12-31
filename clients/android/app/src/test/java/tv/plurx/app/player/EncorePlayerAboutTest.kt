@@ -55,6 +55,24 @@ class EncorePlayerAboutTest {
         assertTrue(EncorePlayerAbout.settles(open = true, translation = 6f, predicted = 9f))
     }
 
+    @Test fun theWordsTakeTheirOwnHeightUpToALimit() {
+        assertEquals(90f, EncoreAboutSheetMetrics.height(natural = 90f, compact = false))
+        assertEquals(240f, EncoreAboutSheetMetrics.height(natural = 400f, compact = false))
+        assertEquals(132f, EncoreAboutSheetMetrics.height(natural = 400f, compact = true))
+        // Before they are measured the drag still has somewhere to go.
+        assertEquals(132f, EncoreAboutSheetMetrics.height(natural = 0f, compact = true))
+    }
+
+    @Test fun thePictureRisesWithTheWordsOnlyIntoEmptyScreen() {
+        fun lift(revealed: Float, width: Float, height: Float, aspect: Float?, top: Float) = EncoreAboutSheetMetrics.lift(revealed, width, height, aspect, top)
+        // A 16:9 picture upright is 225 tall with 322 empty above it.
+        assertEquals(150f, lift(150f, 400f, 870f, 16f / 9, 120f))
+        assertEquals(202.5f, lift(240f, 400f, 870f, 16f / 9, 120f), 0.001f)
+        assertEquals(0f, lift(132f, 870f, 400f, 16f / 9, 64f))
+        assertEquals(0f, lift(0f, 400f, 870f, 16f / 9, 120f))
+        assertEquals(0f, lift(150f, 400f, 870f, null, 120f))
+    }
+
     @Test fun anOpenShelfIsAMenuToTheInputContract() {
         // Back closes it and leaves the controls; waiting does not hide them under it.
         for (surface in PlayerInputSurface.entries) {

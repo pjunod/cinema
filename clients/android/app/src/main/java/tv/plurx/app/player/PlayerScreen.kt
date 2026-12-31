@@ -47,6 +47,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -1852,7 +1853,17 @@ private fun PlayerContent(
     val stageInsets = if (bedsideUp) androidx.compose.foundation.layout.PaddingValues() else stage.pictureInsets(stageNode?.height ?: 0.dp)
     val pictureInsets = combinedInsets(stageInsets, playbackInfoPictureInsets(infoOpen, infoSurface))
     val captionInsets = playbackInfoCaptionInsets(infoOpen, infoSurface)
-    NativeCaptionInsets(playerView, captionInsets.calculateEndPadding(LayoutDirection.Ltr), encoreBounds.stripTop)
+    // About's words push a phone's or a tablet's controls up. The picture goes
+    // with them into the empty window above it, under the heading, so the words
+    // cover no more of it. Its view is placed higher, the same size: the player
+    // is told nothing. A docked, fitted or television picture stays put.
+    val aboutLift = if (stage == PlayerStage.Overlay && stageNode != null && !television && !bedsideUp && !infoOpen && !isInPip && !plan.isAudioOnly) {
+        EncoreAboutSheetMetrics.lift(
+            encoreBounds.aboutRevealed.value, stageNode.width.value, stageNode.height.value, videoAspectRatio.takeIf { it > 0f },
+            top = stageEdges.calculateTopPadding().value + EncoreAboutSheetMetrics.HEADING,
+        ).dp
+    } else 0.dp
+    NativeCaptionInsets(playerView, captionInsets.calculateEndPadding(LayoutDirection.Ltr), encoreBounds.stripTop, aboutLift)
     // A progressive remux describes what it sends at /stream/{id}/status, keyed
     // to the id this player opened it with. Read while the panel or strip
     // shows, and only until the first description arrives: that assumes every
@@ -1949,7 +1960,7 @@ private fun PlayerContent(
             },
             // The refit changes this view's size only; the player, its track
             // selection and its position are untouched (design §1, rule 6).
-            modifier = Modifier.fillMaxSize().padding(pictureInsets),
+            modifier = Modifier.offset(y = -aboutLift).fillMaxSize().padding(pictureInsets),
         )
 
         SideEffect { deviceCaptions.setPictureInPicture(isInPip) }
@@ -1963,11 +1974,12 @@ private fun PlayerContent(
             }
         }
         if (!isInPip) {
-            Box(Modifier.fillMaxSize().padding(pictureInsets).padding(captionInsets)) {
+            // Picture subtitles are placed in the picture, so they rise with it.
+            Box(Modifier.offset(y = -aboutLift).fillMaxSize().padding(pictureInsets).padding(captionInsets)) {
                 PGSBitmapOverlay(
                     frame = controller.pgsOverlayFrame,
                     videoAspectRatio = videoAspectRatio,
-                    transportHeight = encoreBounds.stripHeight,
+                    transportHeight = (encoreBounds.stripHeight - aboutLift).coerceAtLeast(0.dp),
                 )
             }
         }
@@ -2819,7 +2831,7 @@ internal fun Controls(
                 Timeline(32.dp)
             },
             buttons = { Buttons() },
-            about = if (about != null && aboutWords != null) ({ EncoreAboutSheet(aboutWords, about, startOver = durationMs > 0L) }) else null,
+            about = if (about != null && aboutWords != null) ({ EncoreAboutSheet(aboutWords, about, startOver = durationMs > 0L, bounds = encoreBounds) }) else null,
         )
         return
     }
