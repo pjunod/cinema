@@ -1,4 +1,5 @@
-# Make channel told a page that did not exist yet, and its editor never opened.
+# Make channel told a page that did not exist yet, and its editor never opened. The same
+# commit keeps a pause made during a channel join: testAPauseDuringAJoinHoldsWhenThePictureArrives.
 [[fixes]]
 id = "apple.make-channel-waits-for-its-page"
 commits = ["c54591148b703f07a8bc75a468cbc9f5381832a7"]
@@ -6,12 +7,3 @@ source = "clients/apple/Sources/HomeView.swift"
 source_anchor = "remoteNavigation.requestedChannelSeed = seed"
 test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
 test_anchor = "func testMakeChannelOpensTheEditorForTheTitle()"
-
-# A pause from outside the app during a channel join was undone by the join.
-[[fixes]]
-id = "apple.channel-join-keeps-a-later-pause"
-commits = ["c54591148b703f07a8bc75a468cbc9f5381832a7"]
-source = "clients/apple/Sources/LibraryChannels.swift"
-source_anchor = "paused = pausedSinceTune"
-test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
-test_anchor = "func testAPauseDuringAJoinHoldsWhenThePictureArrives()"
