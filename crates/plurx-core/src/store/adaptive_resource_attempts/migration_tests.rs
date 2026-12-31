@@ -297,6 +297,80 @@ async fn deleting_an_account_keeps_closed_adaptive_history_and_every_fence() {
         .expect("retained history and fences");
 }
 
+/// Every voter evaluates this guard on every guarded apply, so it may not read
+/// the catalog once per expected object, and must still notice each of them.
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn principal_ready_guard_reads_the_catalog_a_fixed_number_of_times_and_checks_every_object() {
+    let layout = schema::Layout::Principal;
+    let store = SqliteStore::open_in_memory().expect("actual store");
+    store
+        .with_conn(move |conn| {
+            schema::install_sqlite_checked(conn)?;
+            for sql in crate::store::sharing_source_layout::provisioned_adaptive_layout_statements()
+            {
+                conn.execute(&sql, [])?;
+            }
+            let guard = schema::ready_guard(layout);
+            assert!(evaluate(conn, &guard));
+
+            let scans = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN SELECT ({guard})"))
+                .expect("plan")
+                .query_map([], |row| row.get::<_, String>(3))
+                .expect("plan")
+                .filter(|detail| {
+                    detail
+                        .as_ref()
+                        .expect("plan row")
+                        .contains("SCAN sqlite_master")
+                })
+                .count();
+            assert!(scans <= 10, "{scans} catalog scans");
+
+            let named = conn
+                .prepare("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL")
+                .expect("catalog")
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .expect("catalog")
+                .map(|row| row.expect("catalog row"))
+                .filter(|(_, _, sql)| guard.contains(&schema::quote(sql)))
+                .collect::<Vec<_>>();
+            assert!(
+                named.len() > schema::objects(layout).len() + 30,
+                "ledger, source and session objects: {}",
+                named.len()
+            );
+            conn.pragma_update(None, "writable_schema", "ON")
+                .expect("damage fixture");
+            for (kind, name, sql) in named {
+                let change = |text: &str| {
+                    assert_eq!(
+                        conn.execute(
+                            "UPDATE sqlite_master SET sql=?1 WHERE type=?2 AND name=?3",
+                            [text, &kind, &name],
+                        )
+                        .expect("change definition"),
+                        1
+                    );
+                };
+                change(&format!("{sql} "));
+                assert!(!evaluate(conn, &guard), "changed {kind} {name}");
+                change(&sql);
+                assert!(evaluate(conn, &guard), "restored {kind} {name}");
+            }
+            Ok(())
+        })
+        .await
+        .expect("principal guard");
+}
+
 #[test]
 fn partial_future_and_extra_schema_objects_remain_unavailable_without_repair() {
     for mode in ["partial", "future", "extra"] {

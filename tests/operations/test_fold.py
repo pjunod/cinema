@@ -63,7 +63,7 @@ class StatusFoldCase(unittest.TestCase):
         self.assertIn("**Updated:** 2026-11-20", page)
         self.assertLess(page.index("New:"), page.index("Old:"))
         self.assertLess(page.index("Old:"), page.index("## 2026-11-10"))
-        self.assertGreater(page.index("[INDEX.md](INDEX.md)"), page.index("Paragraph."))
+        self.assertTrue(page.endswith(FOLD.STATUS_INDEX_LINK))
         self.assertNotIn("where each one now lives", page)
         self.assertNotIn("not an entry", page)
 
