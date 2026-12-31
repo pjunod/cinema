@@ -82,6 +82,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
     var timelineFocused by remember { mutableStateOf(false) }
     var pendingMs by remember(player) { mutableStateOf<Long?>(null) }
     var lastInteraction by remember { mutableLongStateOf(0L) }
+    // Encore's About shelf is open; a menu, to the input contract (EncorePlayerAbout.kt).
+    var aboutOpen by remember { mutableStateOf(false) }
     // As in the library player: a stage change ends a drag without choosing.
     LaunchedEffect(stage::class) { pendingMs = null }
     // The sleep timer, the bedside view and listening, as in the library player (PlayerNight.kt).
@@ -157,6 +159,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         // Chrome-hidden first: the timeline flag is cleared by a focus
         // callback that may not have arrived yet. See PlayerScreen.
         !controlsVisible -> PlayerInputState.Hidden
+        aboutOpen -> PlayerInputState.Menu
         timelineFocused && pendingMs != null -> PlayerInputState.Scrub
         timelineFocused -> PlayerInputState.Timeline
         else -> PlayerInputState.Transport
@@ -272,9 +275,15 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
                 poke()
                 false
             }
-            PlayerInputOutcome.CloseMenu,
-            PlayerInputOutcome.MenuFocus,
-            -> false
+            // The About shelf is this player's one menu; it is left for the control the viewer came from.
+            PlayerInputOutcome.CloseMenu -> aboutOpen.also {
+                if (it) {
+                    aboutOpen = false
+                    focusTransport()
+                    poke()
+                }
+            }
+            PlayerInputOutcome.MenuFocus -> false
             // Consumed for the media keys only — see PlayerScreen.
             PlayerInputOutcome.Ignore -> input == PlayerContractInput.PlayPause ||
                 input == PlayerContractInput.SkipBack ||
@@ -365,8 +374,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         }
     }
 
-    LaunchedEffect(lastInteraction, isPlaying, infoOpen, pendingMs, failure, stage.docked) {
-        if (idleHideArmed(isPlaying, infoOpen, pendingMs != null, failure != null, stage.docked)) {
+    LaunchedEffect(lastInteraction, isPlaying, infoOpen, aboutOpen, pendingMs, failure, stage.docked) {
+        if (idleHideArmed(isPlaying, infoOpen || aboutOpen, pendingMs != null, failure != null, stage.docked)) {
             delay(PlayerInputPolicy.HIDE_AFTER_MS)
             applyOutcome(
                 PlayerInputPolicy.route(playerSurface, inputState(), PlayerContractInput.Idle),
@@ -433,6 +442,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         if (controlsVisible && !infoOpen && failure == null && !nightCovers(coverWindow)) {
             Controls(
                 encoreBounds = encoreBounds,
+                about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { player.seekTo(0L); poke() }, onTouched = ::poke),
                 stage = stage,
                 foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, stage.docked && stage !is PlayerStage.Cover), night.propped) { vm?.setBedsideOnTent(it) },
                 window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,

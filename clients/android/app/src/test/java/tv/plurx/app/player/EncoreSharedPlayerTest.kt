@@ -11,8 +11,11 @@ import android.graphics.Paint
 import android.graphics.Shader
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performTouchInput
 import androidx.media3.common.PlaybackException
@@ -281,6 +284,54 @@ class EncoreSharedPlayerTest {
         rig.pressBack(); rig.pressBack()
         assertEquals(listOf("left"), exits)
         assertTrue(stopped)
+    }
+
+    @Test fun aboutStaysUpUntilBackReturnsToTheControlItCameFrom() {
+        open()
+        rig.press(Key.DirectionRight, 3)
+        assertEquals("Subtitles", rig.focused)
+        rig.press(Key.DirectionDown)
+        assertEquals("About", rig.focused)
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        repeat(6) { rig.settle() }
+        assertEquals("the controls wait under the shelf", "About", rig.focused)
+        rig.pressBack()
+        assertEquals("Back closes the shelf, not the controls", "Subtitles", rig.focused)
+        compose.onNodeWithTag("player-about-text").assertDoesNotExist()
+        assertTrue(rig.shows("From Juniper"))
+        // Hidden and shown again, the controls come back on the transport and the shelf closed.
+        rig.pressBack()
+        assertFalse(rig.shows("From Juniper"))
+        rig.press(Key.DirectionDown)
+        assertEquals("Subtitles", rig.focused)
+        compose.onNodeWithTag("player-about-text").assertDoesNotExist()
+        // Start over goes to the first frame and leaves the shelf where it is.
+        rig.press(Key.DirectionDown); rig.press(Key.DirectionRight)
+        assertEquals("Start over", rig.focused)
+        rig.press(Key.DirectionCenter)
+        until("the server is asked for the start") { f.bodies.any { (name, body) -> name.startsWith("control") && Regex("\"seek_target_ms\"\\s*:\\s*0\\b").containsMatchIn(body) } }
+        assertEquals("Start over", rig.focused)
+        assertEquals(emptyList<String>(), exits)
+        assertFalse(stopped)
+    }
+
+    @Test fun aTouchOnThePictureClosesAboutAndLeavesTheControls() {
+        open(touch = true)
+        rig.tap("About")
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        repeat(6) { rig.settle() }
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        // The picture, above the controls the sheet has pushed up.
+        compose.onRoot().performTouchInput { click(Offset(centerX, height * 0.3f)) }
+        rig.settle()
+        compose.onNodeWithTag("player-about-text").assertDoesNotExist()
+        assertTrue("the controls stay", rig.shows("From Juniper"))
+        // Controls that hide take the sheet with them.
+        rig.tap("About")
+        compose.onNodeWithTag("player-about-text").assertIsDisplayed()
+        rig.pressBack()
+        compose.onNodeWithTag("player-about-text").assertDoesNotExist()
+        assertEquals(emptyList<String>(), exits)
     }
 
     @Test fun theControlsHideThemselvesButNotUnderAPanel() {

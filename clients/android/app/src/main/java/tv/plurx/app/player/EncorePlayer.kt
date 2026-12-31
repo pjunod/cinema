@@ -1,6 +1,7 @@
 package tv.plurx.app.player
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateDpAsState
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -195,12 +196,17 @@ internal fun EncorePlayerChrome(
     onMarkerSlot: (Rect) -> Unit,
     timeline: @Composable () -> Unit,
     buttons: @Composable () -> Unit,
+    /** The About shelf is open: the controls have risen over a deeper shade. */
+    aboutOpen: Boolean = false,
+    /** The About handle and its shelf, under the controls. */
+    about: (@Composable () -> Unit)? = null,
     options: @Composable RowScope.() -> Unit,
 ) = OverPicture {
     val scrim = MaterialTheme.colorScheme.scrim
+    val shade by animateDpAsState(if (aboutOpen) 420.dp else 240.dp, label = "player-shade")
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxWidth().height(170.dp).background(Brush.verticalGradient(listOf(scrim.copy(alpha = 0.82f), Color.Transparent))))
-        Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(240.dp).background(Brush.verticalGradient(0f to Color.Transparent, 0.6f to scrim.copy(alpha = 0.7f), 1f to scrim.copy(alpha = 0.92f))))
+        Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(shade).background(Brush.verticalGradient(0f to Color.Transparent, 0.6f to scrim.copy(alpha = 0.7f), 1f to scrim.copy(alpha = 0.92f))))
         EncorePlayerTitle(title, subtitle, releaseDate, durationMs, facts, method, reasons, enhancement, from, Modifier.padding(horizontal = EncoreTvEdge).padding(top = EncoreTvBottom))
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = EncoreTvEdge).padding(bottom = EncoreTvBottom + 3.dp)) {
             // The skip offer's own row, and its place when it is made with the controls hidden (see Controls).
@@ -216,6 +222,7 @@ internal fun EncorePlayerChrome(
                 Spacer(Modifier.weight(1f))
                 options()
             }
+            about?.invoke()
         }
     }
 }
@@ -266,12 +273,18 @@ internal fun EncoreFromPill(serverName: String, modifier: Modifier = Modifier) =
     )
 }
 
+/** What the player's subtitle says of an episode: its show, then `S2 · E4`. Nothing for a film. */
+internal fun encorePlayerContext(subtitle: String?): List<String> {
+    val number = Regex("^S(\\d+)E(\\d+)$")
+    return subtitle?.split("·")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        .mapIndexed { index, part -> if (index == 0) part else part.replace(number, "S$1 · E$2") }
+}
+
 /** The show over its episode, or the film over its year and length. */
 internal fun encorePlayerHeading(title: String, subtitle: String?, releaseDate: String?, durationMs: Long): Pair<String, String> {
-    val context = subtitle?.split("·")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
-    val number = Regex("^S(\\d+)E(\\d+)$")
+    val context = encorePlayerContext(subtitle)
     return (context.firstOrNull() ?: title) to listOfNotNull(
-        *context.drop(1).map { it.replace(number, "S$1 · E$2") }.toTypedArray(),
+        *context.drop(1).toTypedArray(),
         title.takeIf { context.isNotEmpty() },
         releaseDate?.trim()?.takeIf { it.isNotEmpty() },
         durationMs.takeIf { it > 0L }?.let(::encoreDuration),
@@ -639,6 +652,8 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     var timelineFocused by remember { mutableStateOf(false) }
     var pendingMs by remember { mutableStateOf<Long?>(null) }
     var panel by remember { mutableStateOf<PlayerControlId?>(null) }
+    // The About shelf is open; a menu, to the input contract (EncorePlayerAbout.kt).
+    var aboutOpen by remember { mutableStateOf(false) }
     var lastInteraction by remember { mutableLongStateOf(0L) }
     var repeatCount by remember { mutableIntStateOf(0) }
     var lastFocused by remember { mutableStateOf(PlayerControlId.PlayPause) }
@@ -669,7 +684,9 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     fun seekBy(deltaMs: Long) { sample(); seekTo(clock.positionMs + deltaMs) }
     fun playPause() { remoteClient?.physicalInput(); controller.togglePlaying(); poke() }
     fun commit() { pendingMs?.let(::seekTo); pendingMs = null; poke() }
-    fun closePanel() { val opener = panel; panel = null; poke(); opener?.let(::focusOn) }
+    fun transportControl() = lastFocused.takeIf { it.isTransport } ?: PlayerControlId.PlayPause
+    // The shelf is left for the control the viewer came from.
+    fun closePanel() { val opener = panel ?: transportControl().takeIf { aboutOpen }; if (panel == null) aboutOpen = false; panel = null; poke(); opener?.let(::focusOn) }
     fun leave() { remoteClient?.physicalInput(); onExit() }
     fun retry() {
         remoteClient?.physicalInput()
@@ -691,13 +708,14 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
         covered || ended -> PlayerInputState.Failed
         panel != null -> PlayerInputState.Menu
         !controlsVisible -> PlayerInputState.Hidden
+        aboutOpen -> PlayerInputState.Menu
         timelineFocused && pendingMs != null -> PlayerInputState.Scrub
         timelineFocused -> PlayerInputState.Timeline
         else -> PlayerInputState.Transport
     }
 
     fun apply(outcome: PlayerInputOutcome, input: PlayerContractInput): Boolean {
-        fun focusTransport() { poke(); focusOn(lastFocused.takeIf { it.isTransport } ?: PlayerControlId.PlayPause) }
+        fun focusTransport() { poke(); focusOn(transportControl()) }
         when (outcome) {
             PlayerInputOutcome.Reveal -> { poke(); focusOn(lastFocused) }
             PlayerInputOutcome.FocusTransport -> focusTransport()
@@ -731,8 +749,8 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
 
     LaunchedEffect(surface, covered, ended) { while (true) { sample(); delay(500) } }
     LaunchedEffect(covered, ended) { if (covered || ended) { panel = null; pendingMs = null } }
-    LaunchedEffect(lastInteraction, playing, waiting, panel, pendingMs, covered) {
-        if (idleHideArmed(playing && !waiting, panel != null, pendingMs != null, covered || ended, docked = false)) {
+    LaunchedEffect(lastInteraction, playing, waiting, panel, aboutOpen, pendingMs, covered) {
+        if (idleHideArmed(playing && !waiting, panel != null || aboutOpen, pendingMs != null, covered || ended, docked = false)) {
             delay(PlayerInputPolicy.HIDE_AFTER_MS)
             route(PlayerContractInput.Idle)
         }
@@ -823,6 +841,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             onScrub = { remoteClient?.physicalInput(); pendingMs = it.coerceIn(0L, clock.durationMs.coerceAtLeast(0L)) }, onScrubEnd = ::commit,
             onTracks = { panel = PlayerControlId.Tracks }, onAudio = { panel = PlayerControlId.Audio }, onQuality = { panel = PlayerControlId.Quality },
             onSettings = { panel = PlayerControlId.Settings }, onInfo = null, onPip = null,
+            about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { seekTo(0L) }, onTouched = ::poke),
         )
         // Something asked for was refused; what was playing still is.
         failure?.let { refused ->

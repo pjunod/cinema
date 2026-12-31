@@ -65,6 +65,8 @@ internal fun EncoreTouchTransport(
     heading: @Composable (Modifier) -> Unit,
     timeline: @Composable () -> Unit,
     buttons: @Composable () -> Unit,
+    /** The About bar and the words it pulls up, at the foot of the controls. */
+    about: (@Composable () -> Unit)? = null,
 ) = OverPicture {
     val density = LocalDensity.current
     DisposableEffect(bounds) {
@@ -114,6 +116,7 @@ internal fun EncoreTouchTransport(
                     }
                 }
             }
+            about?.invoke()
         }
     }
 }

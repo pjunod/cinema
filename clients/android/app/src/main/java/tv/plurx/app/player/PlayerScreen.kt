@@ -1063,6 +1063,8 @@ private fun PlayerContent(
         )
     }
     var lastInteraction by remember { mutableLongStateOf(0L) }
+    // Encore's About shelf is open; a menu, to the input contract (EncorePlayerAbout.kt).
+    var aboutOpen by remember { mutableStateOf(false) }
     var lastAutoSkipped by remember(plan) { mutableLongStateOf(-1L) }
     var lastMarkerSkipEndMs by remember(plan) { mutableLongStateOf(-1L) }
     val markerOfferLedger = remember(controller, plan) { MarkerOfferLedger() }
@@ -1240,6 +1242,7 @@ private fun PlayerContent(
         // so asking it first let a direction scrub chrome nobody could see,
         // which is the one thing ruling 1 forbids.
         !controlsVisible -> PlayerInputState.Hidden
+        aboutOpen -> PlayerInputState.Menu
         timelineFocused && pendingMs != null -> PlayerInputState.Scrub
         timelineFocused -> PlayerInputState.Timeline
         else -> PlayerInputState.Transport
@@ -1375,9 +1378,16 @@ private fun PlayerContent(
             PlayerInputOutcome.CloseMenu,
             PlayerInputOutcome.CloseInfo,
             -> {
-                panel = null
-                poke()
-                focus(panelOpener)
+                if (panel == null && aboutOpen) {
+                    // The shelf is left for the control the viewer came from.
+                    aboutOpen = false
+                    focusTransport()
+                    poke()
+                } else {
+                    panel = null
+                    poke()
+                    focus(panelOpener)
+                }
                 true
             }
             PlayerInputOutcome.Hide -> {
@@ -1757,8 +1767,8 @@ private fun PlayerContent(
     LaunchedEffect(enhancementChip) {
         if (!enhancementChip && controlsVisible && lastFocusedControl == PlayerControlId.Enhancement) focus(PlayerControlId.PlayPause)
     }
-    LaunchedEffect(lastInteraction, isPlaying, panel, enhancementOpen, pendingMs, blockingFault, stage.docked) {
-        if (idleHideArmed(isPlaying, panel != null || enhancementOpen, pendingMs != null, blockingFault != null, stage.docked)) {
+    LaunchedEffect(lastInteraction, isPlaying, panel, enhancementOpen, aboutOpen, pendingMs, blockingFault, stage.docked) {
+        if (idleHideArmed(isPlaying, panel != null || enhancementOpen || aboutOpen, pendingMs != null, blockingFault != null, stage.docked)) {
             delay(PlayerInputPolicy.HIDE_AFTER_MS)
             applyOutcome(
                 PlayerInputPolicy.route(
@@ -2117,6 +2127,7 @@ private fun PlayerContent(
                 markerAvailable = skipOffered,
                 onMarkerSlot = { markerSlot = it },
                 encoreBounds = encoreBounds,
+                about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { seekWithMarkerUndo(0L); poke() }, onTouched = ::poke),
                 lastFocusedControl = lastFocusedControl,
                 onControlFocused = { control ->
                     lastFocusedControl = control
@@ -2595,6 +2606,8 @@ internal fun Controls(
     onQuality: (() -> Unit)? = null,
     /** The server a shared title comes from, named with the pills. */
     from: String? = null,
+    /** Encore's About shelf (EncorePlayerAbout.kt); the other layouts have none. */
+    about: PlayerAbout? = null,
 ) {
     // Set by the buttons row (see Buttons): a row too narrow for the ±30 s
     // skips leaves them out, and the remote's order must not keep keys that
@@ -2645,10 +2658,14 @@ internal fun Controls(
         }
         .onFocusChanged { if (it.hasFocus) onControlFocused(PlayerControlId.Enhancement) }
 
+    // Encore's About handle is the one thing under a television's controls.
+    val aboutFocus = remember { FocusRequester() }
+    val belowTransport = if (about != null && LocalEncoreTv.current) aboutFocus else FocusRequester.Default
+
     @Composable
     fun transportModifier(control: PlayerControlId): Modifier = Modifier
         .focusRequester(resolvedFocus.requester(control))
-        .focusProperties { up = upFromTransport }
+        .focusProperties { up = upFromTransport; down = belowTransport }
         .onFocusChanged { if (it.isFocused) onControlFocused(control) }
 
     // The shared Tracks → Settings → Info → PiP transport order, once for
@@ -2738,6 +2755,7 @@ internal fun Controls(
             compact = compact,
             isPlaying = isPlaying,
             above = if (durationMs > 0L) resolvedFocus.timeline else aboveTimeline,
+            below = belowTransport,
             focus = resolvedFocus,
             onFocused = onControlFocused,
             onPlayPause = onPlayPause,
@@ -2752,12 +2770,20 @@ internal fun Controls(
     val notice: @Composable () -> Unit = {
         enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, ringOnly = true, onViewJob = onViewJob) }
     }
+    val aboutWords = about?.let { EncorePlayerAbout.text(title, subtitle, releaseDate, durationMs, overview) }
     if (LocalEncoreTv.current) {
         EncorePlayerChrome(
             title = title, subtitle = subtitle, releaseDate = releaseDate, durationMs = durationMs,
             facts = mediaFacts, method = playbackMethod, reasons = playbackReasons, enhancement = enhancementStatus?.chipWord, from = from,
             markerAvailable = markerAvailable, onMarkerSlot = onMarkerSlot,
             timeline = { Timeline(24.dp) }, buttons = { Buttons() },
+            aboutOpen = about?.open == true,
+            about = if (about != null && aboutWords != null) ({
+                // Up, or Select on the handle, returns to the control the viewer came from, which closes the shelf.
+                val back = resolvedFocus.requester(chipReturn)
+                val up = Modifier.focusProperties { up = back }
+                EncoreAboutShelf(aboutWords, about, startOver = durationMs > 0L, handle = Modifier.focusRequester(aboutFocus).then(up), beside = up) { back.requestFocus() }
+            }) else null,
         ) {
             tracksOption?.let { EncorePlayerButton("Subtitles", it.onClick, it.modifier, icon = it.icon) }
             onAudio?.let { EncorePlayerButton("Audio", it, transportModifier(PlayerControlId.Audio), icon = Icons.AutoMirrored.Filled.VolumeUp) }
@@ -2793,6 +2819,7 @@ internal fun Controls(
                 Timeline(32.dp)
             },
             buttons = { Buttons() },
+            about = if (about != null && aboutWords != null) ({ EncoreAboutSheet(aboutWords, about, startOver = durationMs > 0L) }) else null,
         )
         return
     }
@@ -3046,6 +3073,8 @@ private fun TransportButtons(
     isPlaying: Boolean,
     /** Where Up goes: the timeline, the chip above it, or nowhere. */
     above: FocusRequester,
+    /** Where Down goes: Encore's About handle on a television, or wherever is nearest. */
+    below: FocusRequester = FocusRequester.Default,
     focus: PlayerControlFocus,
     onFocused: (PlayerControlId) -> Unit,
     onPlayPause: () -> Unit,
@@ -3070,7 +3099,7 @@ private fun TransportButtons(
         .size(size)
         .focusRequester(focus.requester(control))
         .then(standsIn?.let { Modifier.focusRequester(focus.requester(it)) } ?: Modifier)
-        .focusProperties { up = above }
+        .focusProperties { up = above; down = below }
         .onFocusChanged { if (it.isFocused) onFocused(control) }
 
     val touch = LocalEncoreTouch.current
