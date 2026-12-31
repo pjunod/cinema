@@ -74,8 +74,8 @@ data class LibraryChannelPlayerState(
     val stopped: LibraryChannelStopped? = null,
 )
 
-/** The channel that was stopped, and when (Unix seconds) if it was the viewer who did. */
-data class LibraryChannelStopped(val channel: LibraryChannel, val at: Long?)
+/** The channel that was stopped, which the list has as it is now, and when (Unix seconds) if it was the viewer who did. */
+data class LibraryChannelStopped(val channelId: String, val at: Long?)
 
 /**
  * Application-lifetime following controller. Library channels borrow the
@@ -127,8 +127,9 @@ class LibraryChannelPlayer private constructor(context: Context) {
 
             override fun onPlayerError(error: PlaybackException) {
                 playbackControl.playerChanged()
+                // The picture that failed is the one a join under way replaces, and that join has its own end.
+                if (mutableState.value.busy) return
                 mutableState.value = mutableState.value.copy(
-                    busy = false, joining = null,
                     message = "This scheduled programme could not continue. Rejoin the channel to try again.",
                     problem = null,
                 )
@@ -348,10 +349,13 @@ class LibraryChannelPlayer private constructor(context: Context) {
         }
     }
 
-    /** [byViewer] when it was asked for, and not a consequence of leaving the page or of something else that plays. */
-    fun stop(clearProfile: Boolean = false, byViewer: Boolean = false) {
+    /**
+     * [byViewer] when it was asked for, and not a consequence of leaving the page or of something else that plays.
+     * [chosenId] is the channel the viewer had already been shown a change to, where its join was not asked for yet.
+     */
+    fun stop(clearProfile: Boolean = false, byViewer: Boolean = false, chosenId: String? = null) {
         val was = mutableState.value
-        val stopped = (was.joining ?: was.watching)?.let { LibraryChannelStopped(it, (System.currentTimeMillis() / 1000).takeIf { byViewer }) } ?: was.stopped
+        val stopped = (chosenId ?: (was.joining ?: was.watching)?.id)?.let { LibraryChannelStopped(it, (System.currentTimeMillis() / 1000).takeIf { byViewer }) } ?: was.stopped
         tuneSequence += 1
         boundary?.cancel()
         boundary = null

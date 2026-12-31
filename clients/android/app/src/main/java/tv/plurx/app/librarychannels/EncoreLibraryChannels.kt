@@ -174,8 +174,9 @@ internal fun channelRowLine(channel: LibraryChannel, onNow: LibraryChannelProgra
 /** [full] goes to the whole screen once it plays, for a start made where there is no picture. */
 private class Attempt(val channel: LibraryChannel, val full: Boolean)
 private class Failure(val channel: LibraryChannel, val reason: String?)
-/** [done] closes the guide it was chosen in, once it is watched. */
-private data class Chosen(val channel: LibraryChannel, val programme: LibraryChannelProgramme, val done: () -> Unit = {})
+private data class Chosen(val channel: LibraryChannel, val programme: LibraryChannelProgramme)
+/** A programme chosen under a finger, of a channel the list has as it is now. [done] closes the guide it was chosen in, once it is watched. */
+private class Read(val channelId: String, val programme: LibraryChannelProgramme, val done: () -> Unit = {})
 
 /**
  * A start made from one of these pages, and what is said when it does not
@@ -238,6 +239,8 @@ private fun rememberChannelTuning(controller: LibraryChannelPlayer, state: Libra
     DisposableEffect(controller) {
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
+                // Not of the channel on its way, whose join goes on.
+                if (controller.state.value.busy) return
                 tuning.failure = controller.state.value.watching?.let { Failure(it, null) }
             }
         }
@@ -619,7 +622,14 @@ internal fun EncoreLibraryChannelsTouch(
     var gridOpen by rememberSaveable { mutableStateOf(false) }
     val times = rememberChannelGuideTimes()
     var fullscreen by rememberSaveable { mutableStateOf(false) }
-    var chosen by remember { mutableStateOf<Chosen?>(null) }
+    /** A programme read beside the picture, and one read in a sheet: which is settled when it is chosen. */
+    var reading by remember { mutableStateOf<Read?>(null) }
+    var chosen by remember { mutableStateOf<Read?>(null) }
+    // One whose channel is gone from the list is read no further.
+    LaunchedEffect(state.channels) {
+        fun Read?.listed() = this?.takeIf { read -> state.channels.any { it.id == read.channelId } }
+        reading = reading.listed(); chosen = chosen.listed()
+    }
     /** The channel whose schedule a phone's guide shows. */
     var scheduleId by rememberSaveable { mutableStateOf<String?>(null) }
     var moreOpen by remember { mutableStateOf(false) }
@@ -631,12 +641,13 @@ internal fun EncoreLibraryChannelsTouch(
     val tuning = rememberChannelTuning(controller, state) { fullscreen = true }
     val failure = tuning.failure
     val watching = state.watching
-    val joining = state.joining
+    // One chosen in full screen is named before its join is asked for.
+    val joining = tuning.going ?: state.joining
     /** The channel that plays or is on its way, which is the one every control is about. */
     val held = (joining ?: watching).takeIf { failure == null }
     // The list has a channel as it is now; the player and a failure have it as it was.
     fun current(id: String?) = state.channels.firstOrNull { it.id == id }
-    val named = (failure?.channel ?: held)?.let { current(it.id) ?: it } ?: current(state.stopped?.channel?.id)
+    val named = (failure?.channel ?: held)?.let { current(it.id) ?: it } ?: current(state.stopped?.channelId)
     /** What the picture was started with; it is the last channel's while another is on its way. */
     val joined = state.resolved?.takeIf { joining == null && watching != null }
     val details = rememberProgrammeLookup(detail)
@@ -644,14 +655,17 @@ internal fun EncoreLibraryChannelsTouch(
     details.Want(airingItem)
     KeepScreenOn(watching != null && !state.paused)
     // As Live TV does, a channel stops when the app leaves the screen.
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { controller.state.value.let { if (it.watching != null || it.busy) controller.stop() } }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { controller.state.value.let { if (it.watching != null || it.busy) controller.stop(chosenId = tuning.going?.id) } }
     LaunchedEffect(watching == null) { if (watching == null) { fullscreen = false; captionsOpen = false } }
     LaunchedEffect(failure) { if (failure != null) fullscreen = false }
     BackHandler(guideOpen) { guideOpen = false }
 
-    fun stop() { fullscreen = false; tuning.failure = null; controller.stop(byViewer = true) }
+    fun stop() {
+        fullscreen = false; tuning.failure = null
+        controller.stop(byViewer = true, chosenId = tuning.going?.id)
+    }
     fun play(item: Long, file: Long, channel: LibraryChannel) {
-        val back = (tuning.going ?: held ?: channel).id
+        val back = (held ?: channel).id
         fullscreen = false
         controller.stop()
         onWatchFromStart(item, file, back)
@@ -660,7 +674,8 @@ internal fun EncoreLibraryChannelsTouch(
     fun watch(channel: LibraryChannel) {
         scheduleId = channel.id
         if (!schedule.joinable(channel)) return
-        if (fullscreen) tuning.go(channel) else if (held?.id != channel.id) tuning.tune(channel, full = false)
+        if (fullscreen) tuning.go(channel)
+        else if (held?.id != channel.id) tuning.tune(channel, full = false)
     }
     /** What can be done with [channel] that has no control of its own where this is asked. */
     fun choices(channel: LibraryChannel): List<RemoteChoice> = buildList {
@@ -668,40 +683,44 @@ internal fun EncoreLibraryChannelsTouch(
         val on = onNow(channel.id)
         val here = joined?.takeIf { it.channel_id == channel.id && failure == null }
         val title = if (here != null) state.title ?: channel.name else on?.title
-        if (schedule.joinable(channel) && channel.id != (tuning.going ?: held)?.id) add("watch", "Watch") { watch(channel) }
+        if (schedule.joinable(channel) && channel.id != held?.id) add("watch", "Watch") { watch(channel) }
         if (here != null) add("start", "From start", title) { play(here.item_id, here.file_id, channel) }
         else if (on != null && schedule.joinable(channel)) add("start", "From start", title) { play(on.item_id, on.file_id, channel) }
         add("favorite", if (channel.favourite) "Remove from favorites" else "Add to favorites") { controller.setFavourite(channel) }
         (here?.item_id ?: on?.item_id)?.let { item -> onOpenTitle?.let { open -> add("open", "Open $title") { open(item) } } }
         if (channel.can_edit) add("edit", "Edit channel") { fullscreen = false; onEdit(channel) }
     }
-    val programmePanel: @Composable (Boolean) -> Unit = { inline ->
-        chosen?.let { (channel, programme, done) ->
+    val programmePanel: @Composable (Read, Boolean) -> Unit = { read, inline ->
+        current(read.channelId)?.let { channel ->
+            val programme = read.programme
+            val close = { if (inline) reading = null else chosen = null }
             val known = details[programme.item_id]
             details.Want(programme.item_id)
             EncoreChannelProgrammePanel(
                 channel, programme, schedule, known, library = known?.item?.library_id?.let(libraryName),
-                onPlay = { chosen = null; play(programme.item_id, programme.file_id, channel) },
-                onWatch = { chosen = null; done(); watch(channel) },
-                onOpen = onOpenTitle?.let { open -> { chosen = null; open(programme.item_id) } },
-                inline = inline, onClose = { chosen = null },
+                onPlay = { close(); play(programme.item_id, programme.file_id, channel) },
+                onWatch = { close(); read.done(); watch(channel) },
+                onOpen = onOpenTitle?.let { open -> { close(); open(programme.item_id) } },
+                inline = inline, onClose = close,
             )
         }
     }
     if (captionsOpen) LiveTvCaptionDialog(controller.player, isCurrentPlayer = { controller.state.value.watching != null }, title = "Captions") { captionsOpen = false }
 
+    chosen?.let { programmePanel(it, false) }
+
     if (fullscreen && watching != null) {
-        programmePanel(false)
+        LaunchedEffect(Unit) { reading = null }
         EncoreChannelFullscreen(
             state, current(watching.id) ?: watching, tuning.going, state.channels.filter(schedule::joinable), schedule, details, covered = chosen != null || captionsOpen,
-            picture = { LibraryChannelPicture(controller) },
+            picture = { LibraryChannelPicture(controller, resizes = true) },
             guide = { at, close ->
                 val over = remember { ChannelGuideTimes() }
                 val hide = remember { FocusRequester() }
                 EncoreChannelGuide(
                     state.channels, state.programmes, schedule, over, guide, details, watching.id,
                     onChannel = { if (schedule.joinable(it)) { close(); watch(it) } },
-                    onProgramme = { channel, programme -> chosen = Chosen(channel, programme, close) },
+                    onProgramme = { channel, programme -> chosen = Read(channel.id, programme, close) },
                     bar = { content -> EncoreGuideBar("Guide", EncoreGuideSize("Hide guide", up = false, Modifier.focusRequester(hide), close), content = content) },
                     abovePaging = hide,
                     // Its hours are written for the page, not for a moving picture.
@@ -728,6 +747,8 @@ internal fun EncoreLibraryChannelsTouch(
             named?.let { addAll(choices(it)) }
             // Where the switcher's Guide is the antenna's.
             if (!rail) add("guide", if (guideOpen) "Channel list" else "Channel guide") { guideOpen = !guideOpen }
+            // The phone's bar has it beside the list only.
+            if (compact && (guideOpen || listed.isEmpty())) add("new", "New channel", onNew)
             if (compact) add("favorites", if (favoritesOnly) "Show every channel" else "Favorites only") { favoritesOnly = !favoritesOnly }
             add("refresh", "Refresh channels") { details.retry(); controller.refresh() }
             add("report", "Report a problem") { tv.plurx.app.diagnostics.openDiagnosticReport("playback", null, null) }
@@ -771,19 +792,21 @@ internal fun EncoreLibraryChannelsTouch(
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val side = if (compact) 16.dp else 0.dp
             val page = EncorePageForm(compact, maxWidth, maxHeight, holds = held != null, list = !guideOpen, expanded = expansion.expanded)
-            val reading = chosen?.takeIf { page.readsBeside }
-            if (reading == null) programmePanel(false)
+            // Read beside a picture there is room for; without either the reading ends, and does not become a sheet.
+            val beside = reading?.takeIf { page.readsBeside && current(it.channelId) != null }
+            LaunchedEffect(page.readsBeside) { if (!page.readsBeside) reading = null }
+            fun read(channelId: String, programme: LibraryChannelProgramme) { Read(channelId, programme).let { if (page.readsBeside) reading = it else chosen = it } }
             BackHandler(page.sized && page.strip) { expansion.choose(false) }
-            BackHandler(reading != null) { chosen = null }
+            BackHandler(beside != null) { reading = null }
 
             val airing = if (named == null) LiveTvAiring() else channelAiring(state, named, schedule, joined)
                 .let { it.copy(now = it.now?.copy(synopsis = details[airingItem]?.item?.overview?.takeIf(String::isNotBlank))) }
             val channel = named?.asLiveTvChannel(schedule.joinable(named))
-            val joiningWords = joining?.let { "Joining ${it.name}…" }
+            val joiningWords = named?.takeIf { joining != null && failure == null }?.let { "Joining ${it.name}…" }
             val note = channelNote(state, schedule)
             fun read(next: LiveTvProgramme) {
                 val programme = state.programmes.firstOrNull { it.channel_id == named?.id && it.starts_at_ms / 1000 == next.start }
-                if (named != null && programme != null) chosen = Chosen(named, programme)
+                if (named != null && programme != null) read(named.id, programme)
             }
 
             val stage: @Composable (Modifier, androidx.compose.ui.unit.Dp) -> Unit = { at, room ->
@@ -792,14 +815,14 @@ internal fun EncoreLibraryChannelsTouch(
                     picture = {
                         EncoreStagePicture("Channel picture", square = compact || page.strip, fills = watching != null && joining == null, onFullscreen = { fullscreen = true }) {
                             if (watching != null) {
-                                LibraryChannelPicture(controller)
+                                LibraryChannelPicture(controller, resizes = true)
                                 EncoreLiveBadge(state.paused && joining == null, if (joining == null) "ON NOW" else "JOINING", dot = false, inset = if (page.strip) 8.dp else 16.dp)
                                 if (compact && !page.strip) EncorePictureTitle(channel, airing.now, null, line = joiningWords ?: note)
                             } else if (!page.strip) Text(joiningWords.orEmpty(), color = Color.White, fontSize = 15.sp, lineHeight = 21.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(24.dp))
                         }
                     },
                     words = {
-                        if (reading != null) Column { programmePanel(true) }
+                        if (beside != null) Column { programmePanel(beside, true) }
                         else if (page.listBeside) EncoreUpNext(
                             channel, airing.now, state.programmes.filter { it.channel_id == named?.id && it.starts_at_ms > now }.take(3).map { it.asAiring() }, null, now / 1000,
                             line = joiningWords ?: note, onProgramme = ::read,
@@ -825,7 +848,7 @@ internal fun EncoreLibraryChannelsTouch(
                         val start = EncoreControl(Icons.Filled.Replay, "From start", waits = joined == null) { joined?.let { play(it.item_id, it.file_id, watching!!) } }
                         when {
                             page.strip -> EncoreControlLines(listOf(pause, stop, mute(true), full()))
-                            reading != null -> EncoreControlLines(listOfNotNull(
+                            beside != null -> EncoreControlLines(listOfNotNull(
                                 pause, stop, mute(true),
                                 if (captions) EncoreControl(Icons.Filled.ClosedCaption, "Captions", markOnly = true, waits = waits) { captionsOpen = true } else null, full(),
                             ))
@@ -841,21 +864,23 @@ internal fun EncoreLibraryChannelsTouch(
             val idle: @Composable (Modifier) -> Unit = { at ->
                 val stopped = state.stopped
                 if (failure != null) {
-                    val on = onNow(failure.channel.id)
+                    val failed = named ?: failure.channel
+                    val on = onNow(failed.id)
                     EncoreIdleStrip(
-                        failureWords(failure, schedule.next(failure.channel.id)),
+                        failureWords(Failure(failed, failure.reason), schedule.next(failed.id)),
                         buildList {
-                            add(EncoreControl(Icons.Filled.Refresh, "Try again", primary = true) { tuning.tune(failure.channel, full = false) })
+                            if (current(failed.id)?.enabled == true) add(EncoreControl(Icons.Filled.Refresh, "Try again", primary = true) { tuning.tune(failed, full = false) })
                             if (on != null && onOpenTitle != null) add(EncoreControl(Icons.Filled.Info, "Open ${on.title}") { onOpenTitle(on.item_id) })
                             // The channel is still followed, and plays by itself when its programme changes.
                             if (watching != null) add(EncoreControl(Icons.Filled.Stop, "Stop", act = ::stop))
                         },
-                        at, title = "Couldn't play ${on?.title ?: failure.channel.name}", icon = Icons.Filled.Warning,
+                        at, title = "Couldn't play ${on?.title ?: failed.name}", icon = Icons.Filled.Warning,
                     )
                 } else EncoreIdleStrip(
                     listOfNotNull(
                         note,
-                        stopped?.let { if (it.at == null) "${it.channel.name} has stopped." else "You stopped ${it.channel.name} at ${liveTvTime(it.at)}." },
+                        // Nothing is said of a channel that has been deleted since.
+                        named?.let { was -> stopped?.at?.let { "You stopped ${was.name} at ${liveTvTime(it)}." } ?: "${was.name} has stopped." },
                         "Pick any channel below to watch.",
                     ).joinToString(" "),
                     listOfNotNull(named?.takeIf(schedule::joinable)?.let { again -> EncoreControl(Icons.Filled.PlayArrow, "Watch ${again.name} again", primary = true) { watch(again) } }),
@@ -923,8 +948,8 @@ internal fun EncoreLibraryChannelsTouch(
                     }
                     !compact -> EncoreChannelGuide(
                         listed, state.programmes, schedule, times, guide, details, held?.id,
-                        onChannel = ::watch, onProgramme = { row, programme -> chosen = Chosen(row, programme) }, modifier = Modifier.weight(1f).fillMaxWidth(),
-                        inspected = reading?.let { LiveTvGuideFocusTarget(it.channel.id, it.programme.starts_at_ms / 1000) }, bar = bar,
+                        onChannel = ::watch, onProgramme = { row, programme -> read(row.id, programme) }, modifier = Modifier.weight(1f).fillMaxWidth(),
+                        inspected = beside?.let { LiveTvGuideFocusTarget(it.channelId, it.programme.starts_at_ms / 1000) }, bar = bar,
                     )
                     // A phone's: Live TV's schedule of one channel, with the grid behind it.
                     else -> {
@@ -934,7 +959,7 @@ internal fun EncoreLibraryChannelsTouch(
                         }
                         if (gridOpen) EncoreChannelGuide(
                             listed, state.programmes, schedule, times, guide, details, held?.id,
-                            onChannel = ::watch, onProgramme = { row, programme -> chosen = Chosen(row, programme) }, modifier = Modifier.weight(1f).fillMaxWidth(),
+                            onChannel = ::watch, onProgramme = { row, programme -> read(row.id, programme) }, modifier = Modifier.weight(1f).fillMaxWidth(),
                             sizes = { LiveTvGridMetrics.phone },
                         ) else {
                             val by = state.programmes.groupBy { it.channel_id }
@@ -951,7 +976,7 @@ internal fun EncoreLibraryChannelsTouch(
                                 onFuture = { row, tile ->
                                     val from = current(row.id)
                                     val programme = by[row.id]?.firstOrNull { it.starts_at_ms / 1000 == tile.start }
-                                    if (from != null && programme != null) chosen = Chosen(from, programme)
+                                    if (from != null && programme != null) read(from.id, programme)
                                 },
                                 onGrid = { gridOpen = true },
                                 covered = 16.dp + encoreCovered(),

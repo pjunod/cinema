@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.aspectRatio
@@ -787,8 +788,10 @@ internal fun EncorePictureOverlay(
                 }
                 val first = actions.indexOfFirst { it.end }.let { if (it < 0) actions.size else it }
                 actions.take(first).forEach { control(it, false) }
-                // What stands at the end stays together there, on whichever line has room for all of it.
-                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) { actions.drop(first).forEach { control(it, narrow) } }
+                // What stands at the end stays together there, on whichever line has room for all of it, and takes more where none has.
+                FlowRow(
+                    Modifier.weight(1f).width(IntrinsicSize.Max), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) { actions.drop(first).forEach { control(it, narrow) } }
             }
             else Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 actions.forEach { action ->

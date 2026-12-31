@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -132,7 +133,13 @@ internal fun EncoreControlButton(control: EncoreControl, stacked: Boolean) {
         .then(if (control.waits) Modifier.semantics { disabled() } else Modifier).alpha(if (control.enabled && !control.waits) 1f else 0.45f)
         .padding(horizontal = if (control.markOnly) 14.dp else if (under) 4.dp else if (control.primary && stacked) 22.dp else 10.dp)
     val mark = @Composable { Icon(control.icon, contentDescription = control.label.takeIf { control.markOnly }, tint = ink, modifier = Modifier.size(20.dp)) }
-    val text = @Composable { Text(control.label, color = ink, fontSize = if (under) 12.sp else 15.sp, fontWeight = if (control.primary) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1) }
+    // A name can be longer than the page is wide; it is still said whole.
+    val text = @Composable {
+        Text(
+            control.label, Modifier.semantics { contentDescription = control.label }, color = ink, fontSize = if (under) 12.sp else 15.sp,
+            fontWeight = if (control.primary) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+    }
     if (control.markOnly) Box(frame, contentAlignment = Alignment.Center) { mark() }
     else if (under) Column(frame, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)) { mark(); text() }
     else Row(frame, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)) { mark(); text() }

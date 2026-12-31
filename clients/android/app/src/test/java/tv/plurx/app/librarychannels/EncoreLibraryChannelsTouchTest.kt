@@ -340,7 +340,7 @@ class EncoreLibraryChannelsTouchTest {
 
     /** Leaving the app ends the channel too, and nobody pressed Stop. */
     @Test fun aChannelThatEndedByItselfIsNotCalledStoppedByTheViewer() {
-        open(idle.copy(stopped = LibraryChannelStopped(harbor, null)))
+        open(idle.copy(stopped = LibraryChannelStopped("a", null)))
         assertFalse(shows("You stopped")); assertTrue(shows("Harbor Nights has stopped."))
         assertTrue(shows("Watch Harbor Nights again"))
     }
@@ -393,6 +393,135 @@ class EncoreLibraryChannelsTouchTest {
         rig.tap("Salt Road"); rig.tap("What's playing"); assertFalse(shows("Watch Short Docs"))
         rig.tap("Salt Road"); rig.tap("Watch Short Docs")
         assertEquals(listOf("tune d"), did); assertFalse(shows("What's playing"))
+    }
+
+    /** It never opens as a sheet over whatever ended it: Play now stands in both, and only a sheet has Close. */
+    @Test @Config(qualifiers = TABLET) fun aReadingEndsWithItsPlaceBesideThePicture() {
+        fun reads() { rig.tap("Salt Road"); assertTrue(shows("Watch Short Docs")); assertTrue(shows("What's playing")) }
+        fun ended(by: String) = listOf("Watch Short Docs", "What's playing").forEach { assertFalse("$it after $by", shows(it)) }
+        open(playing); rig.tap("Guide")
+        reads(); rig.tap("Expand guide"); ended("Expand guide")
+        rig.tap("Show picture"); ended("Show picture")
+        reads(); rig.tap("Full screen"); ended("Full screen")
+        rig.tap("Exit full screen"); ended("Exit full screen")
+        reads(); rig.tap("Stop"); ended("Stop")
+        state = playing; rig.settle(); ended("another picture")
+        reads()
+        state = playing.copy(watching = null, resolved = null, message = "Its file is missing.", problem = ChannelProblem(ChannelProblem.Kind.JoinFailed, harbor)); rig.settle()
+        assertTrue(shows("Couldn't play")); ended("a failed join")
+    }
+
+    /** One chosen where there is no picture to read beside is a sheet, and stays one when a picture comes. */
+    @Test @Config(qualifiers = TABLET) fun aSheetStaysASheet() {
+        open(idle); rig.tap("Guide"); rig.tap("Salt Road")
+        assertTrue(shows("Watch Short Docs")); assertFalse(shows("What's playing"))
+        state = playing; rig.settle()
+        assertTrue(shows("Watch Short Docs")); assertFalse(shows("What's playing"))
+    }
+
+    private fun listed(change: (LibraryChannel) -> LibraryChannel?) { state = state.copy(channels = state.channels.mapNotNull(change)); rig.settle() }
+
+    @Test @Config(qualifiers = TABLET) fun whatIsReadIsOfTheChannelAsItIsNow() {
+        open(playing); rig.tap("Guide"); rig.tap("Salt Road")
+        listed { if (it.id == "d") it.copy(name = "Shorts") else it }
+        assertTrue(shows("Watch Shorts")); assertFalse(shows("Short Docs"))
+        listed { if (it.id == "d") it.copy(enabled = false) else it }
+        assertFalse("switched off", shows("Watch Shorts")); assertTrue(shows("What's playing"))
+        listed { it.takeIf { it.id != "d" } }
+        assertFalse("deleted", shows("What's playing")); assertTrue(shows("ON NOW · HARBOR NIGHTS"))
+        // The same in a sheet.
+        rig.tap("Stop"); rig.tap("Paper Lanterns"); assertTrue(shows("Watch Kids' Corner"))
+        listed { if (it.id == "e") it.copy(name = "Early Birds") else it }; assertTrue(shows("Watch Early Birds"))
+        listed { it.takeIf { it.id != "e" } }; assertFalse(shows("Watch from start"))
+    }
+
+    @Test fun whatWasStoppedIsTheChannelAsItIsNow() {
+        open(playing); rig.tap("Stop")
+        listed { if (it.id == "a") it.copy(name = "Harbor Lights") else it }
+        assertTrue(shows("You stopped Harbor Lights at")); assertTrue(shows("Watch Harbor Lights again")); assertFalse(shows("Harbor Nights"))
+        listed { if (it.id == "a") it.copy(enabled = false) else it }
+        assertTrue(shows("You stopped Harbor Lights at")); assertFalse("switched off", shows("Watch Harbor Lights again"))
+        listed { it.takeIf { it.id != "a" } }
+        assertFalse(shows("You stopped")); assertFalse(shows("Harbor Lights")); assertTrue(shows("Pick any channel below to watch."))
+    }
+
+    /** Cut with an ellipsis where the page is too narrow for it, and still said whole. */
+    @Test fun aNameLongerThanThePageIsShortenedAndSaidWhole() {
+        val name = "Harbor Nights Late Evening Double Feature"
+        fun shortened(label: String) {
+            val laid = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            compose.onNode(hasText(label) and !hasClickAction(), useUnmergedTree = true).performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(laid) }
+            assertTrue("$label: cut without saying so", laid.single().isLineEllipsized(0))
+            compose.onNode(hasContentDescription(label) and hasClickAction()).assertIsEnabled()
+            assertTrue(bounds(label).right <= 412.dp)
+        }
+        open(idle.copy(channels = channels.map { if (it.id == "a") it.copy(name = name) else it }, stopped = LibraryChannelStopped("a", now / 1000)), largeText = 2f)
+        shortened("Watch $name again")
+        val title = "The Long Tide and Everything That Came After It"
+        state = idle.copy(programmes = programmes.map { if (it.item_id == 1L) it.copy(title = title) else it }, message = "Its file is missing.", problem = ChannelProblem(ChannelProblem.Kind.JoinFailed, harbor))
+        rig.settle()
+        shortened("Open $title")
+    }
+
+    /** A press with no time after it, so a change of channel it asks for is still waiting. */
+    private fun flick(text: String) = compose.onAllNodes((hasText(text) or hasContentDescription(text)) and hasClickAction()).onLast().performSemanticsAction(SemanticsActions.OnClick)
+
+    @Test fun stoppingAChangeStillWaitingNamesTheChannelTheControlsNamed() {
+        open(playing); rig.tap("Full screen"); rig.tap("More")
+        flick("Next channel"); flick("Stop"); rig.settle()
+        assertEquals("its join was never asked for", emptyList<String>(), did)
+        assertEquals("b", state.stopped?.channelId); assertTrue(shows("You stopped Saturday Matinee at"))
+        assertFalse(shows("Joining"))
+    }
+
+    /** Left before its join is asked for, a change is dropped, and the page names what plays on. */
+    @Test fun leavingFullScreenDropsAChangeStillWaiting() {
+        open(playing); rig.tap("Full screen"); rig.tap("More")
+        flick("Next channel"); flick("Exit full screen"); rig.settle()
+        assertEquals(emptyList<String>(), did); assertFalse(shows("Joining"))
+        rig.tap("Stop"); assertTrue(shows("You stopped Harbor Nights at"))
+    }
+
+    /** Both sizes it has here; EncoreLibraryChannelsTest holds the television to its own. */
+    @Test fun thePictureCanChangeSizeWhereItIs() {
+        fun resizes() = surfaces().single().let { view -> view.javaClass.getDeclaredField("enableComposeSurfaceSyncWorkaround").apply { isAccessible = true }.getBoolean(view) }
+        open(playing); assertTrue(resizes())
+        rig.tap("Full screen"); assertTrue(resizes())
+    }
+
+    private fun pictureFails() {
+        compose.runOnIdle { listeners().filter { it.javaClass.name.startsWith("tv.plurx.") }.forEach { it.onPlayerError(androidx.media3.common.PlaybackException("gone", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)) } }
+        rig.settle()
+    }
+
+    @Test fun anErrorOfTheOldPictureLeavesTheNewJoinAlone() {
+        open(playing); rig.tap("Saturday Matinee"); pictureFails()
+        assertTrue(shows("Joining Saturday Matinee…")); assertFalse(shows("Couldn't play")); assertTrue(state.busy)
+        state = state.copy(watching = channels[1], busy = false, joining = null); rig.settle()
+        assertFalse(shows("Couldn't play")); assertTrue(shows("Pause"))
+        // Its own is said.
+        pictureFails(); assertTrue(shows("Couldn't play Glasshouse"))
+    }
+
+    @Test fun aPhoneMakesAChannelFromMoreWhereItsBarHasNoRoomForIt() {
+        fun more(present: Boolean) { rig.tap("More"); assertEquals(present, says("New channel")); if (present) rig.tap("New channel") else rig.pressBack() }
+        open(playing); rig.tap("More"); rig.tap("Channel guide")
+        more(true); assertEquals(listOf("new"), did)
+        rig.tap("Channel list"); rig.tap("More"); rig.tap("Favorites only")
+        listed { it.copy(favourite = false) }; assertTrue(shows("No favorite channels yet."))
+        more(true); assertEquals(listOf("new", "new"), did)
+    }
+
+    /** Guide and More stay together where a line has room for both, and take two where none has. */
+    @Test @Config(qualifiers = "w480dp-h900dp-port-mdpi") fun fullScreensLastControlsTakeTwoLinesRatherThanLoseAWord() {
+        open(playing.copy(paused = true), largeText = 2f); rig.tap("Full screen")
+        assertEquals(bounds("Guide").top, bounds("More").top)
+        listOf("Exit full screen", "Resume live", "Stop", "Mute", "Guide", "More").forEach { seen(it, 480.dp, 900.dp) }
+    }
+    @Test @Config(qualifiers = "w480dp-h900dp-port-mdpi") fun fullScreensLastControlsWrapWhereNoLineHasBoth() {
+        open(playing.copy(paused = true), largeText = 5f); rig.tap("Full screen")
+        assertTrue(bounds("Guide").bottom <= bounds("More").top)
+        listOf("Guide", "More").forEach { seen(it, 480.dp, 900.dp); assertTrue(bounds(it).width > 200.dp) }
     }
 
     @Test @Config(qualifiers = TABLET) fun theFullScreenGuideStandsUnderTheWayOutAndStop() {
@@ -648,7 +777,7 @@ class EncoreLibraryChannelsTouchTest {
         return ByteArrayOutputStream().also { image.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
     }
 
-    private fun capture(name: String, from: LibraryChannelPlayerState, fromLiveTv: Boolean = true, then: ((String) -> Unit) -> Unit) {
+    private fun capture(name: String, from: LibraryChannelPlayerState, fromLiveTv: Boolean = true, largeText: Float = 1f, then: ((String) -> Unit) -> Unit) {
         val dir = System.getenv("PLURX_CHANNELS_CAPTURE_DIR") ?: return
         val http = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
             createContext("/art/") { exchange ->
@@ -675,7 +804,9 @@ class EncoreLibraryChannelsTouchTest {
         compose.setContent {
             rig.nav = rememberNavController()
             PlurxTheme(ThemeId.Marquee, Appearance.Dark) {
-                Surface(color = MaterialTheme.colorScheme.background) { MainNav(vm, MutableStateFlow(null), {}, MutableStateFlow(null), {}, controller = rig.nav) }
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, largeText)) {
+                    Surface(color = MaterialTheme.colorScheme.background) { MainNav(vm, MutableStateFlow(null), {}, MutableStateFlow(null), {}, controller = rig.nav) }
+                }
             }
         }
         rig.settle()
@@ -729,6 +860,22 @@ class EncoreLibraryChannelsTouchTest {
     @Test @Config(qualifiers = PHONE_SIDEWAYS) fun capturePhoneSideways() = captureStates("and-channels-sideways", fromLiveTv = true)
     @Test @Config(qualifiers = TABLET) fun captureTablet() = captureStates("and-tab-channels", fromLiveTv = false)
     @Test @Config(qualifiers = TABLET_UPRIGHT) fun captureTabletUpright() = captureStates("and-tab-channels-upright", fromLiveTv = false)
+    /** Stopped and unable to play, with a channel's and a title's long names. */
+    private fun captureLong(name: String, fromLiveTv: Boolean, largeText: Float = 1f) {
+        val from = playing.copy(
+            channels = channels.map { if (it.id == "a") it.copy(name = "Harbor Nights Late Evening Double Feature") else it },
+            programmes = programmes.map { if (it.item_id == 1L) it.copy(title = "The Long Tide and Everything That Came After It") else it },
+        )
+        capture(name, from, fromLiveTv, largeText) { keep ->
+            rig.tap("Stop"); keep("stopped")
+            state = state.copy(message = "Its file is missing (file_missing, HTTP 409)", problem = ChannelProblem(ChannelProblem.Kind.JoinFailed, from.channels[0]))
+            rig.settle(); keep("cannot-play")
+        }
+    }
+    @Test fun captureLongNames() = captureLong("and-channels-long", fromLiveTv = true)
+    @Test fun captureLongNamesInLargeText() = captureLong("and-channels-long-large", fromLiveTv = true, largeText = 2f)
+    @Test @Config(qualifiers = TABLET) fun captureLongNamesOnATablet() = captureLong("and-tab-channels-long", fromLiveTv = false)
+    @Test @Config(qualifiers = TABLET) fun captureLongNamesInLargeTextOnATablet() = captureLong("and-tab-channels-long-large", fromLiveTv = false, largeText = 2f)
     @Test fun captureIdle() = capture("and-channels", cannotPlay) { it("idle") }
     @Test fun captureEmpty() = capture("and-channels", LibraryChannelPlayerState(message = "No Library channels yet.")) { it("none") }
 }
