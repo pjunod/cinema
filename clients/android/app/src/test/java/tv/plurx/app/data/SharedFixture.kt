@@ -22,14 +22,13 @@ internal class SharedFixture(itemId: String) {
     val base = "/api/v1/shared/imports/${reference.import_id}/files/${"L".repeat(236)}"
     val revision = "a".repeat(64)
     val file = "9223372036854775807"
-    /** Every request and renderer change, in the order it happened. Requests arrive on network
-     * threads while the test reads, so these lists allow both at once. */
+    /** Every request and renderer change, in the order it happened. Requests are added on network threads while a test reads. */
     val log: MutableList<String> = CopyOnWriteArrayList()
     val bodies: MutableList<Pair<String, String>> = CopyOnWriteArrayList()
-    var starts = 0
+    @Volatile var starts = 0
     /** Answer for the n-th control exchange (1-based) given the request body. */
     var control: (Int, JsonObject) -> Pair<Int, String> = { _, body -> 200 to accepted(body) }
-    var controls = 0
+    @Volatile var controls = 0
     var startReply: (Int, JsonObject) -> String = { index, body -> if (body["presentation"]?.jsonPrimitive?.content == "direct") directReply(index) else hlsReply(index) }
     var decisionWire: (String) -> String = { decision("remux") }
     /** Status of the n-th Start (1-based); [startReply] is its body. */
