@@ -29457,8 +29457,8 @@ async fn curation_permissions_follow_scope_and_the_manage_tags_grant() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
-/// §4: the grid filter, `tag:` search, saved rows, Home rows, and a delete
-/// that is refused while a row uses the tag.
+/// A library is a row, a shortcut or nothing on Home, and the layout
+/// remembers which.
 #[tokio::test]
 async fn home_places_each_library_as_a_row_a_shortcut_or_nothing() {
     let state = test_state_without_router();
@@ -29607,6 +29607,8 @@ async fn home_places_each_library_as_a_row_a_shortcut_or_nothing() {
     assert_eq!(layout["shortcuts"], json!(["dest:recordings"]), "{layout}");
 }
 
+/// §4: the grid filter, `tag:` search, saved rows, Home rows, and a delete
+/// that is refused while a row uses the tag.
 #[tokio::test]
 async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
     let state = test_state_without_router();
