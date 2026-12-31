@@ -536,7 +536,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("sample.bodyBytes != load.bytesLoaded", composite)
         self.assertIn("dataSource.setTransferListener(transferListener)", android_builder)
         self.assertIn(".playerInputAdapter(", android_screen)
-        self.assertIn("PlayerInputPolicy.route(surface, state(), input)", android_adapter)
+        self.assertIn("PlayerInputPolicy.route(surface, state(input), input)", android_adapter)
         self.assertIn("PlayerInputState.Hidden ->", android_policy)
         self.assertNotIn("HiddenSeekAccumulator", android_screen)
         self.assertIn("nextBaseMs = Self.sessionMediaOriginMs(hls, requestedStartMs: startMs)", apple)

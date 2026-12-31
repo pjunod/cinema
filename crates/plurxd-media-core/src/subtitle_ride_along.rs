@@ -175,6 +175,11 @@ const PACKET_SEGMENT_HEADER_BYTES: u64 = 3;
 /// A stderr line longer than this is kept only up to it. The lines this scan
 /// reads are a slave's spec plus one error string.
 const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
+/// The largest WebVTT sidecar a pass keeps; a longer one is `malformed`.
+const MAX_VTT_BYTES: u64 = 8 * 1024 * 1024;
+/// Room for one `framecrc` companion: a short line per packet, so far more
+/// packets than a film's track holds.
+const CRC_BYTES: u64 = 8 * 1024 * 1024;
 /// The startup self-test's whole budget. It reads a four-second synthetic
 /// source three times; this is a bound, not an expectation.
 const SELF_TEST_BUDGET: Duration = Duration::from_secs(60);
@@ -854,13 +859,22 @@ pub async fn plan_tracks(
     source: &std::fs::File,
     probed: &[ProbedTrack],
 ) -> Option<RideAlongPlan> {
-    prepare_tracks(gate, file_id, source, probed, PlanPurpose::Index).await
+    // An index pass without room for subtitles still builds its index.
+    prepare_tracks(gate, file_id, source, probed, PlanPurpose::Index)
+        .await
+        .unwrap_or(None)
 }
 
-/// A simultaneous local pass owns the source. Waiting for it does not
-/// consume a retry, unlike a failed attempt to stage the extraction.
-#[derive(Debug)]
-pub struct ExtractionBusy;
+/// Why a standalone pass cannot start on this server now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExtractionRefusal {
+    /// A simultaneous local pass owns the source. Waiting for it does not
+    /// consume a retry, unlike a failed attempt to stage the extraction.
+    Busy,
+    /// The cache budget or the disk has no room for the pass's stage. That is
+    /// a limit of this server and says nothing about the source.
+    NoRoom,
+}
 
 /// A standalone subtitle pass has no index to jeopardize. It still respects
 /// the file claim, source identity, publication coverage and staging limits.
@@ -869,19 +883,39 @@ pub async fn plan_extraction(
     file_id: i64,
     source: &std::fs::File,
     probed: &[ProbedTrack],
-) -> Result<Option<RideAlongPlan>, ExtractionBusy> {
+) -> Result<Option<RideAlongPlan>, ExtractionRefusal> {
     if probed.is_empty() {
         return Ok(None);
     }
-    let claim = FileClaim::take(&gate.root, file_id).ok_or(ExtractionBusy)?;
-    Ok(prepare_tracks(
+    let claim = FileClaim::take(&gate.root, file_id).ok_or(ExtractionRefusal::Busy)?;
+    prepare_tracks(
         gate,
         file_id,
         source,
         probed,
         PlanPurpose::Extraction(claim),
     )
-    .await)
+    .await
+    .map_err(|NoRoom| ExtractionRefusal::NoRoom)
+}
+
+/// The cache budget or the disk has no room for the pass's stage.
+struct NoRoom;
+
+/// The bytes a finished pass may keep in its stage, by the bounds its tracks
+/// are judged by: a WebVTT sidecar over [`MAX_VTT_BYTES`] and a `.sup` or
+/// Matroska track over [`MAX_TRACK_BYTES`] are refused, so asking for more
+/// only evicts media for bytes nobody keeps. A runaway output still stops at
+/// the child's own file limit, and the cache inventory counts what it wrote.
+fn stage_reservation(kinds: impl IntoIterator<Item = ProbedKind>) -> u64 {
+    kinds
+        .into_iter()
+        .map(|kind| match kind {
+            ProbedKind::Pgs => MAX_TRACK_BYTES + CRC_BYTES,
+            ProbedKind::Text => MAX_VTT_BYTES + CRC_BYTES,
+            ProbedKind::TextStyled => MAX_VTT_BYTES + CRC_BYTES + MAX_TRACK_BYTES,
+        })
+        .fold(1024 * 1024, u64::saturating_add)
 }
 
 enum PlanPurpose {
@@ -895,12 +929,14 @@ async fn prepare_tracks(
     source: &std::fs::File,
     probed: &[ProbedTrack],
     purpose: PlanPurpose,
-) -> Option<RideAlongPlan> {
+) -> Result<Option<RideAlongPlan>, NoRoom> {
     if probed.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let live =
-        crate::fragment_index_cluster::source_stamp(&plurx_core::media_io::fstat(source).ok()?);
+    let Ok(held) = plurx_core::media_io::fstat(source) else {
+        return Ok(None);
+    };
+    let live = crate::fragment_index_cluster::source_stamp(&held);
     if matches!(purpose, PlanPurpose::Index) {
         let key = (gate.root.clone(), file_id);
         let mut failed = failed_rides();
@@ -910,7 +946,7 @@ async fn prepare_tracks(
                     file_id,
                     "the last riding pass on this source failed; not riding"
                 );
-                return None;
+                return Ok(None);
             }
             // Another source identity is another question.
             Some(_) => {
@@ -960,29 +996,48 @@ async fn prepare_tracks(
         }
     }
     if tracks.is_empty() {
-        return None;
+        return Ok(None);
     }
+    // A standalone pass may first copy the cue-indexed blocks into the stage.
+    let subset_bytes = match purpose {
+        PlanPurpose::Index => 0,
+        PlanPurpose::Extraction(_) => crate::mkv_sparse::MAX_SUBSET_BYTES as u64,
+    };
     let claim = match purpose {
-        PlanPurpose::Index => FileClaim::take(&gate.root, file_id)?,
+        PlanPurpose::Index => match FileClaim::take(&gate.root, file_id) {
+            Some(claim) => claim,
+            None => return Ok(None),
+        },
         PlanPurpose::Extraction(claim) => claim,
     };
-    let source_pin = crate::playback_cache::pin(&dir).ok()?;
-    let reserved_bytes = (tracks.len() as u64)
-        .saturating_mul(MAX_TRACK_BYTES)
-        .saturating_mul(3)
-        .saturating_add(1024 * 1024);
+    let Ok(source_pin) = crate::playback_cache::pin(&dir) else {
+        return Ok(None);
+    };
+    let reserved_bytes = stage_reservation(
+        probed
+            .iter()
+            .filter(|track| tracks.contains(&track.ordinal))
+            .map(|track| track.kind),
+    )
+    .saturating_add(subset_bytes);
     let stage = match StageDir::reserved(&gate.root, STAGE_PREFIX, reserved_bytes).await {
         Ok(stage) => stage,
         Err(error) => {
-            tracing::warn!(file_id, %error, "creating a subtitle ride-along stage; this pass does not ride");
-            return None;
+            tracing::warn!(file_id, reserved_bytes, %error, "creating a subtitle ride-along stage; this pass does not ride");
+            return if error.kind() == std::io::ErrorKind::StorageFull {
+                Err(NoRoom)
+            } else {
+                Ok(None)
+            };
         }
     };
     // The tee spec carries the stage path as text; a path that is not UTF-8
     // cannot be written into it faithfully.
-    stage.path().to_str()?;
+    if stage.path().to_str().is_none() {
+        return Ok(None);
+    }
     claim.describe(tracks.len(), stage.path());
-    Some(RideAlongPlan {
+    Ok(Some(RideAlongPlan {
         file_id,
         root: gate.root.clone(),
         source: live,
@@ -1001,7 +1056,7 @@ async fn prepare_tracks(
         stage,
         _source_pin: source_pin,
         _claim: Some(claim),
-    })
+    }))
 }
 
 /// A second node's settled extraction covers an ordinal only when its
@@ -1260,6 +1315,17 @@ impl RideAlongPlan {
     /// A stderr scan for this plan's slaves.
     pub fn stderr_scan(&self) -> StderrScan {
         StderrScan::new(self.slave_paths())
+    }
+}
+
+/// [`configure_stage_limits`] for a pass that extracts and does nothing else,
+/// where the platform can bound a child's files. Such a pass has no index to
+/// protect, so elsewhere it runs unbounded rather than not at all.
+pub fn configure_extraction_limits(command: &mut tokio::process::Command) -> std::io::Result<()> {
+    if cfg!(unix) {
+        configure_stage_limits(command)
+    } else {
+        Ok(())
     }
 }
 
@@ -1794,7 +1860,7 @@ fn judge_text_vtt(
         Ok(metadata) => metadata,
         Err(error) => return malformed(format!("the WebVTT output is missing: {error}")),
     };
-    if metadata.len() == 0 || metadata.len() > 8 * 1024 * 1024 {
+    if metadata.len() == 0 || metadata.len() > MAX_VTT_BYTES {
         return malformed(format!(
             "WebVTT is {} bytes, outside the 8 MiB sidecar bound",
             metadata.len()

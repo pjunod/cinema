@@ -881,6 +881,69 @@ async fn a_failed_index_ride_does_not_block_standalone_subtitle_extraction() {
         .is_none());
 }
 
+/// A film with dozens of subtitle tracks extracts in one pass on a server with
+/// the default cache budget: the stage reserves what the pass may keep, not
+/// the largest file a runaway output could leave. A server without that room
+/// says so, instead of answering as if there were nothing to extract.
+#[tokio::test]
+async fn a_film_with_many_subtitle_tracks_fits_the_cache_budget() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let case = latch_case();
+    let cache = std::fs::canonicalize(case.root.parent().expect("cache")).expect("canonical");
+    let store =
+        std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let budget = crate::playback_cache::authority_budget_fixture(store, vec![cache.clone()]);
+    let gate = RideAlongGate::for_test(cache.join(store::STORE_DIR));
+    let tracks: Vec<_> = (0..68)
+        .map(|ordinal| ProbedTrack {
+            ordinal,
+            kind: if ordinal < 3 {
+                ProbedKind::Pgs
+            } else {
+                ProbedKind::Text
+            },
+            stream_index: ordinal as u64 + 1,
+        })
+        .collect();
+
+    budget.configure_for_test(50 * GIB);
+    let plan = plan_extraction(&gate, 70_026, &case.source, &tracks)
+        .await
+        .expect("room for every track")
+        .expect("a plan");
+    assert_eq!(plan.tracks().len(), 68);
+    drop(plan);
+
+    budget.configure_for_test(GIB);
+    assert_eq!(
+        plan_extraction(&gate, 70_026, &case.source, &tracks)
+            .await
+            .err(),
+        Some(ExtractionRefusal::NoRoom)
+    );
+    assert!(
+        plan_tracks(&gate, 70_026, &case.source, &tracks)
+            .await
+            .is_none(),
+        "an index pass goes on without subtitles"
+    );
+}
+
+/// The reservation covers every file a finished pass may keep, by kind.
+#[test]
+fn a_stage_reserves_the_bounds_its_tracks_are_judged_by() {
+    const MIB: u64 = 1024 * 1024;
+    let reserved = |kinds: &[ProbedKind]| stage_reservation(kinds.iter().copied()) - MIB;
+    assert_eq!(reserved(&[]), 0);
+    assert_eq!(reserved(&[ProbedKind::Text]), MAX_VTT_BYTES + CRC_BYTES);
+    assert_eq!(reserved(&[ProbedKind::Pgs]), MAX_TRACK_BYTES + CRC_BYTES);
+    assert_eq!(
+        reserved(&[ProbedKind::TextStyled]),
+        MAX_VTT_BYTES + CRC_BYTES + MAX_TRACK_BYTES
+    );
+    assert!(reserved(&[ProbedKind::Text; 65]) < 2 * 1024 * MIB);
+}
+
 /// PR 3: a ride in flight is listed with its tracks and what its stage
 /// holds, and is gone once its plan is.
 #[tokio::test]

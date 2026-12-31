@@ -1640,6 +1640,9 @@ async fn a_replaced_index_build_ends_its_request_under_its_code() {
         );
         let summary = store.analysis_status_summary(None).await.expect("summary");
         assert_eq!((summary.attention, summary.expected), (0, 1), "{backend}");
+        // Its job is not a failure either: the newer index serves the file.
+        let overview = store.job_overview(13, None).await.expect("overview");
+        assert_eq!(overview.causes, vec![], "{backend}");
 
         // Retention removes the ended job, unlike a verdict on the file, so
         // the key can be built again if the newer index is itself pruned.
@@ -8286,6 +8289,128 @@ async fn artwork_repair_contract(holder_disappears: bool) {
                 .expect("restored")
                 .len(),
             if holder_disappears { 1 } else { 2 }
+        );
+    })
+    .await;
+}
+
+/// A retried extraction runs as a new request with a job of its own, so its
+/// outcome settles the failure it was made for: counted as being retried while
+/// it is queued, gone when it succeeds, and one failure, not two, when it fails
+/// again. A failure for a file that was replaced is not counted at all.
+#[tokio::test]
+async fn a_failed_subtitle_extraction_ends_with_its_retry_or_its_file() {
+    use super::subtitle_jobs_fixture::SubtitleFixture;
+    for_each_backend(|store, backend| async move {
+        let mut failed = Vec::new();
+        for (at, name) in [(1_000, "subs-retried"), (2_000, "subs-moved")] {
+            let (_, file_id) = seed_file(&store, name).await;
+            let request = store
+                .enqueue_or_promote_subtitle_source(
+                    &super::subtitle_source_stamp(file_id),
+                    "foreground",
+                    at,
+                )
+                .await
+                .expect("request")
+                .expect("request");
+            let id = request.request_id;
+            let claimed = store
+                .claim_subtitle_fixture(&id, "node-a", at + 1, 0)
+                .await
+                .expect("claim")
+                .expect("claimed");
+            assert!(
+                store
+                    .fail_subtitle_fixture(&claimed, "source_unavailable", at + 2)
+                    .await
+                    .expect("fail"),
+                "{backend}"
+            );
+            failed.push((file_id, id));
+        }
+        let counted = |at| {
+            let store = std::sync::Arc::clone(&store);
+            async move {
+                let overview = store.job_overview(at, None).await.expect("overview");
+                let failed_24h: i64 = overview
+                    .kinds
+                    .iter()
+                    .filter(|kind| kind.kind == "subtitle_extract")
+                    .map(|kind| kind.failed_24h)
+                    .sum();
+                let cause = overview
+                    .causes
+                    .iter()
+                    .find(|cause| cause.kind == "subtitle_extract")
+                    .map_or((0, 0), |cause| (cause.count, cause.retrying));
+                (cause, failed_24h)
+            }
+        };
+        assert_eq!(counted(3_000).await, ((2, 0), 2), "{backend}");
+
+        let file = store
+            .get_file(failed[1].0)
+            .await
+            .expect("file")
+            .expect("file");
+        store
+            .upsert_file(
+                file.item_id,
+                &file.path.to_string_lossy(),
+                file.size + 1,
+                file.mtime + 1,
+                &plurx_core::domain::ProbeResult::default(),
+            )
+            .await
+            .expect("replaced");
+        assert_eq!(
+            counted(3_001).await,
+            ((1, 0), 1),
+            "{backend}: replaced file"
+        );
+
+        let retry = |of: String, id: &'static str, at| {
+            let store = std::sync::Arc::clone(&store);
+            async move {
+                store
+                    .retry_analysis_request_admin(&of, id, at, None)
+                    .await
+                    .expect("retry")
+                    .expect("a new request");
+            }
+        };
+        retry(failed[0].1.clone(), "retry-1", 4_000).await;
+        assert_eq!(counted(4_001).await.0, (1, 1), "{backend}: being retried");
+        let again = store
+            .claim_subtitle_fixture("retry-1", "node-a", 4_002, 0)
+            .await
+            .expect("claim")
+            .expect("claimed");
+        assert!(store
+            .fail_subtitle_fixture(&again, "scratch_space_exhausted", 4_003)
+            .await
+            .expect("fail"));
+        assert_eq!(
+            counted(4_004).await.0,
+            (1, 0),
+            "{backend}: failed again, once"
+        );
+
+        retry("retry-1".into(), "retry-2", 5_000).await;
+        let done = store
+            .claim_subtitle_fixture("retry-2", "node-a", 5_001, 0)
+            .await
+            .expect("claim")
+            .expect("claimed");
+        assert!(store
+            .complete_subtitle_fixture(&done, "subtitles", 5_002)
+            .await
+            .expect("complete"));
+        assert_eq!(
+            counted(5_003).await.0,
+            (0, 0),
+            "{backend}: the retry succeeded"
         );
     })
     .await;

@@ -178,6 +178,60 @@ final class PhonePlayerTapTests: XCTestCase {
         XCTAssertTrue(pause.waitForExistence(timeout: 10), app.debugDescription)
     }
 
+    /// About is a bar under the controls: a tap or a pull brings the words up
+    /// with the controls still live above them, upright and on its side.
+    func testEncorePlayerBringsUpWhatIsPlaying() throws {
+        continueAfterFailure = false
+        let server = try TVNavigationServer(playableTitles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = launchEncore()
+        defer { app.terminate() }
+        signIn(app, origin: origin)
+        reachPlayableMovie(app).tap()
+        let play = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "Play")).firstMatch
+        XCTAssertTrue(play.waitForExistence(timeout: 15), app.debugDescription)
+        play.tap()
+        let pause = app.buttons["player-play-pause"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 20), app.debugDescription)
+        let about = app.buttons["player-about"], startOver = app.buttons["player-about-start-over"]
+        if !about.exists { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap() }
+        XCTAssertTrue(pause.waitForExistence(timeout: 5), app.debugDescription)
+        // Paused, so the controls stay for the rest.
+        pause.tap()
+        XCTAssertTrue(about.waitForExistence(timeout: 5) && about.isHittable, app.debugDescription)
+        XCTAssertFalse(startOver.exists, "Nothing about the title shows until it is asked for")
+        let restingTransport = pause.frame.midY
+
+        about.tap()
+        XCTAssertTrue(startOver.waitForExistence(timeout: 5) && startOver.isHittable, app.debugDescription)
+        Thread.sleep(forTimeInterval: 1)
+        keepScreenshot(app, "encore-about-portrait")
+        XCTAssertLessThan(pause.frame.midY, restingTransport, "The controls rise with the words")
+        XCTAssertTrue(pause.isHittable && app.buttons["player-more"].isHittable, "The controls stay live above About")
+        XCTAssertGreaterThan(startOver.frame.minY, app.buttons["player-more"].frame.maxY, startOver.debugDescription)
+        XCTAssertLessThanOrEqual(startOver.frame.maxY, app.frame.maxY, startOver.debugDescription)
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let turned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.frame.width > app.frame.height && about.isHittable }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [turned], timeout: 10), .completed, app.debugDescription)
+        Thread.sleep(forTimeInterval: 1)
+        keepScreenshot(app, "encore-about-landscape")
+        XCTAssertTrue(startOver.isHittable && pause.isHittable, app.debugDescription)
+        XCUIDevice.shared.orientation = .portrait
+        let upright = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.frame.height > app.frame.width && about.isHittable }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [upright], timeout: 10), .completed, app.debugDescription)
+
+        // A pull down on the bar puts the words away.
+        about.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            .press(forDuration: 0.1, thenDragTo: about.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 4)))
+        let away = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: startOver)
+        XCTAssertEqual(XCTWaiter.wait(for: [away], timeout: 5), .completed, app.debugDescription)
+        XCTAssertTrue(pause.isHittable, app.debugDescription)
+    }
+
     /// Encore's player on a phone: the choices open in its sheet and close
     /// back to the player, and More holds what the controls do not name.
     func testEncorePlayerOpensItsChoicesInASheet() throws {

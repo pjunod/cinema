@@ -25,6 +25,9 @@ enum PlayerControl: Hashable {
     case quality
     case settings
     case stats
+    /// Encore's About handle under the transport. Focus on it opens the shelf.
+    case about
+    case aboutStartOver
 }
 
 extension PlayerControl {
@@ -41,6 +44,9 @@ extension PlayerControl {
     var isChromeControl: Bool {
         isTransportControl || self == .progress || self == .marker
     }
+
+    /// The About shelf holds focus. It is a panel, not a place to return to.
+    var isAboutControl: Bool { self == .about || self == .aboutStartOver }
 }
 
 #if os(iOS)
@@ -882,6 +888,10 @@ struct PlayerView: View {
     @EnvironmentObject private var remotePlayback: RemotePlaybackAdapter
     @State private var remoteOwner = UUID()
     @State private var encoreBottomStrip: CGFloat = 0
+    #if os(iOS)
+    /// How much of About's words is showing under the controls.
+    @State private var aboutRevealed = EncoreAboutRevealed.Value()
+    #endif
     @State private var remoteTrackMenu: CinemaRemoteTrackKind?
     @State private var networkPreview = RemotePreviewOwnership()
     @Environment(\.dismiss) private var dismiss
@@ -963,6 +973,8 @@ struct PlayerView: View {
     @State private var autoHideGeneration = 0
     #if os(iOS)
     @State private var activeOptionMenu: PlayerOptionMenu?
+    /// Encore's About sheet is pulled up.
+    @State private var aboutOpen = false
     #endif
     #if os(tvOS)
     @FocusState private var focusedControl: PlayerControl?
@@ -1001,13 +1013,21 @@ struct PlayerView: View {
                     controller.updatePresentationTarget(widthPx: width, heightPx: height)
                 },
                 captionClearance: playbackInfoCaptionClearance,
-                bottomChromeHeight: showStats || pictureInPicture.isActive ? 0 : encoreBottomStrip
+                bottomChromeHeight: showStats || pictureInPicture.isActive ? 0 : max(0, encoreBottomStrip - aboutLift)
             )
                 .ignoresSafeArea()
                 // The panel refits the picture by transform alone, so the
                 // surface's bounds — and the size it reports to playback
                 // decisions — never change (design §3).
                 .playbackInfoRefit(playbackInfoRefit)
+                #if os(iOS)
+                // About's words push the controls up; the picture goes with
+                // them where there is room, so nothing more of it is covered.
+                // Under the hand it follows the hand; let go, it settles as
+                // the words do.
+                .offset(y: -aboutLift)
+                .animation(aboutRevealed.dragging || reduceMotion ? nil : EncoreAboutSheetMetrics.settle, value: aboutLift)
+                #endif
 
             #if os(tvOS)
             if lifecycle.isTearingDown {
@@ -1141,6 +1161,9 @@ struct PlayerView: View {
         .marqueeDarkGround()
         #if os(iOS)
         .onPreferenceChange(EncoreBottomStripHeight.self) { encoreBottomStrip = $0 }
+        #if os(iOS)
+        .onPreferenceChange(EncoreAboutRevealed.self) { aboutRevealed = $0 }
+        #endif
         .modifier(EncoreSubtitlePresentation(presented: compactSubtitles, scope: remoteScope + ":tracks",
                                              trackCount: controller.subtitles.count, choices: { panelChoices(.subtitles) },
                                              onDismiss: finishTrackPanel))
@@ -1236,7 +1259,7 @@ struct PlayerView: View {
                 applyPlayerInputOutcome(
                     PlayerInputRouting.route(
                         surface: .touch,
-                        state: inputState(),
+                        state: inputState(aboutIsMenu: false),
                         input: input
                     ),
                     input: input
@@ -1322,6 +1345,12 @@ struct PlayerView: View {
         .onChange(of: isScrubbing) { _, _ in restartAutoHideTimer() }
         .onChange(of: pendingMs) { _, _ in restartAutoHideTimer() }
         .onChange(of: optionMenuOpen) { _, _ in restartAutoHideTimer() }
+        #if os(iOS)
+        // Chrome that goes takes the sheet with it: the next reveal starts closed.
+        .onChange(of: controlsVisible) { _, visible in if !visible { aboutOpen = false } }
+        // Playback info takes the picture's place; About gives way to it.
+        .onChange(of: showStats) { _, shown in if shown { aboutOpen = false } }
+        #endif
         .onChange(of: controller.finished) { _, finished in
             let action = itemDurationMs != nil && offlineItem == nil
                 ? Self.audiobookNaturalEndAction(
@@ -1348,6 +1377,15 @@ struct PlayerView: View {
             focusedControl = Self.failureFocusTarget(for: controller.surface.surface)
         }
         .onChange(of: focusedControl) { oldControl, newControl in
+            // Up from the About handle is the focus engine's own move, and it
+            // lands on whichever control is nearest. The shelf is left for
+            // the control the viewer came from, as Back leaves it.
+            let opener = lastFocusedControl
+            if oldControl?.isAboutControl == true, let newControl, newControl.isTransportControl,
+               opener.isTransportControl, newControl != opener {
+                focusedControl = opener
+                return
+            }
             if let newControl, newControl.isChromeControl {
                 lastFocusedControl = newControl
             }
@@ -1490,6 +1528,7 @@ struct PlayerView: View {
             isScrubbing: $isScrubbing,
             scrubMs: $scrubMs,
             activeOptionMenu: $activeOptionMenu,
+            aboutOpen: $aboutOpen,
             choosingAISpokenLanguage: $choosingAISpokenLanguage,
             pendingCaptionTools: $pendingCaptionTools,
             showingCaptionTools: $showingCaptionTools,
@@ -1790,11 +1829,16 @@ struct PlayerView: View {
     private var optionMenuOpen: Bool {
         if remoteTrackMenu != nil { return true }
         #if os(iOS)
-        return activeOptionMenu != nil || tvMoreOpen
+        return activeOptionMenu != nil || tvMoreOpen || aboutOpen || aboutRevealed.dragging
         #else
-        return tvMenuOpen || tvMoreOpen
+        return tvMenuOpen || tvMoreOpen || aboutFocused
         #endif
     }
+
+    #if os(tvOS)
+    /// Encore's About shelf is open: focus is on its handle or its action.
+    private var aboutFocused: Bool { focusedControl?.isAboutControl == true }
+    #endif
 
     private func toggleControls() {
         #if os(iOS)
@@ -1854,6 +1898,16 @@ struct PlayerView: View {
     private var playbackVideoAspect: CGFloat? {
         let size = controller.presentationSize
         return size.width > 0 && size.height > 0 ? size.width / size.height : nil
+    }
+
+    private var aboutLift: CGFloat {
+        #if os(iOS)
+        EncoreAboutSheetMetrics.lift(revealed: controlsVisible ? aboutRevealed.height : 0, bounds: playerFrame.size,
+                                     videoAspect: playbackVideoAspect,
+                                     top: playerFrame.safeTop + EncoreAboutSheetMetrics.heading)
+        #else
+        0
+        #endif
     }
 
     /// The picture's refit while the panel is open; identity otherwise and on
@@ -2014,7 +2068,12 @@ struct PlayerView: View {
         }
     }
 
-    private func inputState() -> PlayerInputState {
+    private func inputState() -> PlayerInputState { inputState(aboutIsMenu: true) }
+
+    /// `aboutIsMenu` is false for input from outside the screen (the lock
+    /// screen, a headset, the paired remote): About stays up as long as the
+    /// viewer likes, unlike a menu, and must not swallow a skip meanwhile.
+    private func inputState(aboutIsMenu: Bool) -> PlayerInputState {
         // The input contract's `failed` state is a BLOCKING surface whose
         // class is a prompt or a terminal — never a full-screen `preparing`,
         // which covers the picture but asks the viewer nothing
@@ -2031,10 +2090,10 @@ struct PlayerView: View {
         // Debug open answered `close_info` where the contract says `cancel`.
         #if os(iOS)
         if isScrubbing { return .scrub }
-        if activeOptionMenu != nil || tvMoreOpen { return .menu }
+        if activeOptionMenu != nil || tvMoreOpen || (aboutIsMenu && aboutOpen) { return .menu }
         #else
         if focusedControl == .progress && pendingMs != nil { return .scrub }
-        if tvMenuOpen || tvMoreOpen { return .menu }
+        if tvMenuOpen || tvMoreOpen || (aboutIsMenu && aboutFocused) { return .menu }
         #endif
         // The pinned strip is not a panel: the transport stays live beside it
         // and it never takes the `info` state.
@@ -2152,9 +2211,12 @@ struct PlayerView: View {
             tvMoreOpen = false
             #if os(iOS)
             dismissOptionMenu()
+            aboutOpen = false
             #else
+            // The About shelf is left for the control the viewer came from.
+            let opener = aboutFocused ? (lastFocusedControl.isTransportControl ? lastFocusedControl : .playPause) : menuOpener
             tvMenuOpen = false
-            focusedControl = menuOpener
+            focusedControl = opener
             #endif
             revealControls()
             return true
@@ -3101,20 +3163,20 @@ struct PlayerView: View {
         switch action.type {
         case .setPlaying:
             guard let playing = action.playing else { return .invalid }
-            let ruling = PlayerInputRouting.route(surface: .tenFoot, state: inputState(), input: .playPause)
+            let ruling = PlayerInputRouting.route(surface: .tenFoot, state: inputState(aboutIsMenu: false), input: .playPause)
             guard ruling == .togglePlay || ruling == .commitThenTogglePlay else { return .unsupported }
             if ruling == .commitThenTogglePlay { commitPendingPosition(); networkPreview.clear() }
             controller.setPlaybackRequested(playing)
             revealControls()
         case .seekRelative:
             guard let seconds = action.seconds else { return .invalid }
-            let ruling = PlayerInputRouting.route(surface: .tenFoot, state: inputState(), input: seconds < 0 ? .skipBack : .skipForward)
+            let ruling = PlayerInputRouting.route(surface: .tenFoot, state: inputState(aboutIsMenu: false), input: seconds < 0 ? .skipBack : .skipForward)
             guard ruling == .skip else { return .unsupported }
             controller.skip(seconds: Double(seconds))
             revealControls()
         case .seekAbsolute:
             guard let position = action.positionMs, controller.knownDurationMs > 0, position <= UInt64(controller.knownDurationMs) else { return .invalid }
-            guard !controller.isPlaybackBlocked, inputState() != .menu, inputState() != .info else { return .unsupported }
+            guard !controller.isPlaybackBlocked, inputState(aboutIsMenu: false) != .menu, inputState(aboutIsMenu: false) != .info else { return .unsupported }
             // One committed network scrub; never override a physical preview.
             guard !isScrubbing, pendingMs == nil || networkPreview.owns(pendingMs) else { return .busy }
             pendingMs = nil
@@ -3258,6 +3320,7 @@ private struct PlayerChrome: View {
     @Binding var isScrubbing: Bool
     @Binding var scrubMs: Double
     @Binding var activeOptionMenu: PlayerOptionMenu?
+    @Binding var aboutOpen: Bool
     @Binding var choosingAISpokenLanguage: Bool
     @Binding var pendingCaptionTools: Bool
     @Binding var showingCaptionTools: Bool
@@ -3289,6 +3352,7 @@ private struct PlayerChrome: View {
     #if os(iOS)
     private let passedByAddress = PassedByAddress()
     #endif
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         playerChrome
@@ -3372,7 +3436,13 @@ private struct PlayerChrome: View {
             sourceFormat: controller.decision?.source?.hdrFormat,
             method: .classify(controller.methodLabel), onMethod: toggleStats,
             time: duration > 0 ? (formatTime(position), EncorePlayerText.remaining(positionMs: position, durationMs: duration)) : nil,
-            subtitles: AnyView(EncoreSubtitleButton(value: encoreSubtitleValue) { openRemoteTracks(.subtitles) })
+            subtitles: AnyView(EncoreSubtitleButton(value: encoreSubtitleValue) { openRemoteTracks(.subtitles) }),
+            about: AnyView(EncoreAboutSheet(
+                text: EncorePlayerAbout.text(title: title, subtitle: subtitle, airDate: airDate, year: year,
+                                             durationMs: duration, overview: overview),
+                open: $aboutOpen,
+                startOver: duration > 0 ? { controller.seek(toMs: 0); revealControls() } : nil,
+                touched: revealControls))
         ) {
             Button(action: closePlayer) { Image(systemName: "xmark") }
                 .buttonStyle(EncoreTouchRoundStyle(size: 44))
@@ -3499,6 +3569,7 @@ private struct PlayerChrome: View {
                 playbackOptionGroup
             }
             .padding(.top, 10)
+            if encore { aboutShelf }
             #else
             touchPlaybackRows
             #endif
@@ -3509,6 +3580,17 @@ private struct PlayerChrome: View {
         .focusEffectDisabled()
         .foregroundStyle(.white)
         .frame(maxWidth: .infinity)
+        // The controls rise to make room for the shelf, over a deeper shade.
+        .background(alignment: .bottom) {
+            if aboutOpen {
+                LinearGradient(colors: [.clear, .black.opacity(0.6), .black.opacity(0.78)], startPoint: .top, endPoint: .bottom)
+                    .padding(.horizontal, -200).padding(.top, -120).padding(.bottom, -200)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: aboutOpen)
         #else
         .font(.body)
         .buttonStyle(IOSPlayerControlButtonStyle())
@@ -3868,6 +3950,51 @@ private struct PlayerChrome: View {
 
     #if os(tvOS)
     private var encore: Bool { model.layout == .encore }
+
+    private var aboutOpen: Bool { focusedControl?.isAboutControl == true }
+
+    /// Encore's About shelf (rendering `atv-player-about`). Its handle is the
+    /// one thing under the transport, so Down from any control reaches it,
+    /// and focus on it is what opens the shelf. Up, Select or Back returns to
+    /// the control the viewer came from, which closes it.
+    private var aboutText: EncorePlayerAbout.Words {
+        EncorePlayerAbout.text(title: title, subtitle: subtitle, airDate: airDate, year: year,
+                               durationMs: controller.knownDurationMs, overview: overview)
+    }
+
+    /// The words take no focus, so the handle speaks them.
+    private var aboutSpoken: String {
+        [aboutText.title, aboutText.facts, aboutText.synopsis].compactMap { $0 }.joined(separator: ". ")
+    }
+
+    private var aboutShelf: some View {
+        let back = { _ = applyPlayerInputOutcome(.focusTransport, .up) }
+        return VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 8) {
+                Button(action: back) {
+                    Label("About", systemImage: aboutOpen ? "chevron.compact.up" : "chevron.compact.down")
+                }
+                .focused($focusedControl, equals: .about)
+                .accessibilityValue(aboutOpen ? aboutSpoken : "")
+                .accessibilityIdentifier("player-about")
+                .accessibilityHint(aboutOpen ? "Hides what this title is about" : "Shows what this title is about")
+                if aboutOpen && controller.knownDurationMs > 0 {
+                    Button("Start over") { controller.seek(toMs: 0); revealControls() }
+                        .focused($focusedControl, equals: .aboutStartOver)
+                        .accessibilityIdentifier("player-about-start-over")
+                }
+            }
+            .buttonStyle(EncoreAboutHandleStyle())
+            .padding(.leading, -24)
+            if aboutOpen {
+                EncoreAboutShelfText(text: aboutText)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .focusSection()
+        .padding(.top, 6)
+    }
     #endif
 
     private var statsButton: some View {
