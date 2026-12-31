@@ -5,7 +5,7 @@ E-B87C0EC811
 
 No crate was split. CI builds leave cores idle because they are held to two
 Cargo jobs, and those two jobs are already busy. A split helps only beside a
-third job, and a third job does not fit in the 20 GiB build VM.
+third job, and by estimate a third job does not fit in the 20 GiB build VM.
 
 ## What was measured
 
@@ -26,16 +26,16 @@ start.
 
 | Crate | Wall | Metadata | Cores | Peak RSS |
 |---|---|---|---|---|
-| `plurx-core` lib | 154 s | 103 s | 1.0 | 6.9 GiB |
+| `plurx-core` lib | 155 s | 103 s | 1.0 | 6.9 GiB |
 | `plurx-core` tests | 254 s | | 1.0 | 10.6 GiB |
-| `plurxd-media-core` lib | 280 s | 250 s | 1.0 | 5.9 GiB |
-| `plurxd-media-core` tests | 396 s | | 1.0 | 9.8 GiB |
-| `plurxd-http` lib | 213 s | 173 s | 1.0 | 5.8 GiB |
-| `plurxd-http` tests | 321 s | | 1.1 | 10.5 GiB |
+| `plurxd-media-core` lib | 281 s | 250 s | 1.0 | 5.9 GiB |
+| `plurxd-media-core` tests | 397 s | | 1.0 | 9.8 GiB |
+| `plurxd-http` lib | 214 s | 173 s | 1.0 | 5.8 GiB |
+| `plurxd-http` tests | 322 s | | 1.1 | 10.5 GiB |
 
 Each compiler uses about one core, so two jobs use about two. The build stayed
-at 2.0 cores for its first 900 s and fell to between 1.2 and 1.5 for the rest,
-when only small test binaries were left.
+at 2.0 cores for about 930 s, then at about 1.3 while the `plurxd-http` tests
+finished compiling alone.
 
 ## The stop rule and its result
 
@@ -46,7 +46,7 @@ The cut under test was `plurx-core` into a base, a store side and a media side.
 |---|---|---|
 | `plurx-core` metadata, as a share of the longest dependency chain | at least 25% | 14% |
 | Modelled chain with the cut, against today's | at most 0.85 | 0.95 |
-| Peak RSS of `plurxd-http` lib, `plurxd-http` tests and `plurxd-media-core` tests together | at most 18 GiB | 26.0 GiB |
+| Sum of the separate RSS peaks of `plurxd-http` lib, `plurxd-http` tests and `plurxd-media-core` tests | at most 18 GiB | 26.0 GiB |
 | A trial split at three jobs | at least 12% less wall time | not run; the first three fail |
 
 In anonymous memory the third part is an estimated 22 to 23 GiB, which also
@@ -74,11 +74,11 @@ leave out file cache, which already took the two-job build to 18.9 of 20 GiB.
 - **Three jobs in a 24 to 26 GiB VM, with no code moved.** Modelled at about
   25% less wall time and 3 to 10% fewer GiB-minutes. Not tried.
 - **Borrow checking in `plurxd-media-core`.** It takes 104 to 118 s in the lib,
-  against 30 s for the larger `plurx-core`. A few very long async functions are
+  against 30 to 32 s for the larger `plurx-core`. A few very long async functions are
   the likely cause, but no per-function profile has been taken.
-- **Metadata of `plurxd-media-core` and `plurxd-http`.** 92 of 96 s and 107 of
-  112 s of it is the search for generic code to instantiate, and dependent
-  crates wait for it.
+- **Metadata of `plurxd-media-core`.** 92 of its 96 s is the search for generic
+  code to instantiate, and the crates that depend on it wait for that: metadata
+  is ready at 250 s, against 173 s under `cargo check`.
 
 ## When to measure again
 
