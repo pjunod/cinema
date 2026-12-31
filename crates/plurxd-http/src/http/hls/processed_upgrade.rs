@@ -81,6 +81,20 @@ fn peer_request_expiry(claimed: std::time::Instant) -> std::time::Instant {
 const PEER_TRIAL_LATEST_START: std::time::Duration = std::time::Duration::from_secs(2);
 /// Peers asked for one upgrade trial.
 const PEERS_PER_TRIAL: usize = 3;
+/// How long an upgrade whose viewer left its switch waits for them to play on.
+/// Its first frame was shown long ago. An explicit end of the session removes
+/// it sooner; an abandoned one is dropped at a registration after this.
+const MOVED_VIEWER_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+fn waiting_window(capacity: &Option<CapacityWait>, viewer_moves: u8) -> std::time::Duration {
+    if capacity.is_some() {
+        CAPACITY_WAIT_RETENTION
+    } else if viewer_moves == 0 {
+        FIRST_FRAME_WINDOW
+    } else {
+        MOVED_VIEWER_WINDOW
+    }
+}
 /// Longer than any staged successor's own deadline, whose settlement is the
 /// last thing that can still decline it.
 const STAGED_RETENTION: std::time::Duration = std::time::Duration::from_secs(900);
@@ -412,6 +426,8 @@ enum Entry {
         remote_owner_epoch: Option<i64>,
         capacity: Option<CapacityWait>,
         memory: SharedCapacityMemory,
+        /// Runs already ended by [`VIEWER_MOVED`].
+        viewer_moves: u8,
     },
     AwaitingQualification(Box<qualification::AwaitingQualification>),
     Skipped {
@@ -736,15 +752,6 @@ pub(in crate::http) fn register_confirmed_remote(
     }
 }
 
-/// How long a waiting entry is kept without a rendering exchange.
-fn waiting_window(capacity: &Option<CapacityWait>) -> std::time::Duration {
-    if capacity.is_some() {
-        CAPACITY_WAIT_RETENTION
-    } else {
-        FIRST_FRAME_WINDOW
-    }
-}
-
 fn register_waiting(intent: UpgradeIntent, remote_owner_epoch: Option<i64>) {
     let now = std::time::Instant::now();
     let mut entries = lock();
@@ -761,8 +768,9 @@ fn register_waiting(intent: UpgradeIntent, remote_owner_epoch: Option<i64>) {
         Entry::Waiting {
             registered,
             capacity,
+            viewer_moves,
             ..
-        } => now.duration_since(*registered) < waiting_window(capacity),
+        } => now.duration_since(*registered) < waiting_window(capacity, *viewer_moves),
         Entry::AwaitingQualification(_) => true,
         Entry::Skipped { recorded, .. } => {
             now.duration_since(*recorded) < std::time::Duration::from_secs(86_400)
@@ -796,6 +804,7 @@ fn register_waiting(intent: UpgradeIntent, remote_owner_epoch: Option<i64>) {
             remote_owner_epoch,
             capacity: None,
             memory: SharedCapacityMemory::default(),
+            viewer_moves: 0,
         },
     );
 }
@@ -840,6 +849,7 @@ fn take_waiting(
         registered,
         remote_owner_epoch,
         capacity,
+        viewer_moves,
         ..
     }) = entries.get(session_id)
     else {
@@ -851,7 +861,7 @@ fn take_waiting(
     {
         return None;
     }
-    if capacity.is_none() && registered.elapsed() >= FIRST_FRAME_WINDOW {
+    if capacity.is_none() && registered.elapsed() >= waiting_window(capacity, *viewer_moves) {
         entries.remove(session_id);
         return None;
     }
@@ -866,6 +876,7 @@ fn take_waiting(
         remote_owner_epoch,
         capacity,
         memory,
+        viewer_moves,
         ..
     }) = entries.remove(session_id)
     else {
@@ -893,6 +904,7 @@ fn take_waiting(
             presented_at: std::time::Instant::now(),
             expected_owner_epoch: remote_owner_epoch,
             memory,
+            viewer_moves,
         },
     ))
 }
@@ -909,6 +921,8 @@ pub(in crate::http) struct UpgradeRun {
     presented_at: std::time::Instant,
     expected_owner_epoch: Option<i64>,
     memory: SharedCapacityMemory,
+    /// Earlier runs of this upgrade ended by [`VIEWER_MOVED`].
+    viewer_moves: u8,
 }
 
 /// A reason as the registry keeps it.
@@ -926,15 +940,26 @@ impl UpgradeRun {
     }
 
     /// Whether `outcome` only lost the playback's preparation slot to another
-    /// preparation, found the store not answering, or found this node's
-    /// capacity held by other work: no verdict on this session. The run
-    /// itself (its session's release or supersession) was not cancelled, so
-    /// the session may still be upgraded.
+    /// preparation, found the store not answering, found this node's capacity
+    /// held by other work, or was left behind by the viewer: no verdict on
+    /// this session. The run itself (its session's release or supersession)
+    /// was not cancelled, so the session may still be upgraded.
     fn displaced(&self, outcome: &str) -> bool {
         matches!(
             outcome,
-            "cancelled" | SLOT_HELD | STORE_UNAVAILABLE | CAPACITY_BUSY
+            "cancelled" | SLOT_HELD | STORE_UNAVAILABLE | CAPACITY_BUSY | VIEWER_MOVED
         ) && !self.cancelled.is_cancelled()
+    }
+
+    /// The viewer paused or sought away from the switch this run prepared. The
+    /// next exchange that proves playback starts another at the viewer's place,
+    /// up to [`MAX_VIEWER_MOVES`] times: each costs a renderer trial.
+    fn viewer_moved(&self) -> &'static str {
+        if self.viewer_moves < MAX_VIEWER_MOVES {
+            return VIEWER_MOVED;
+        }
+        self.skipped("playback kept moving away from each prepared switch to the enhanced picture");
+        "not_staged"
     }
 
     /// Only displacement is retryable. A real staging refusal remains a
@@ -943,10 +968,13 @@ impl UpgradeRun {
         &self,
         staged: super::preparation::PreparationStageOutcome,
     ) -> &'static str {
-        use super::preparation::PreparationStageOutcome;
+        use super::preparation::{PreparationStageOutcome, PreparationStageRefusal};
         match staged {
             PreparationStageOutcome::Staged => "staged",
             PreparationStageOutcome::Cancelled => "cancelled",
+            PreparationStageOutcome::Refused(PreparationStageRefusal::FelViewerMoved) => {
+                self.viewer_moved()
+            }
             PreparationStageOutcome::Refused(_) => {
                 self.skipped(
                     "the verified reconstruction could not be staged for the current playback",
@@ -1052,6 +1080,7 @@ impl UpgradeRun {
                 remote_owner_epoch: self.expected_owner_epoch,
                 capacity,
                 memory: Arc::clone(&self.memory),
+                viewer_moves: self.viewer_moves,
             },
         );
     }
@@ -1462,7 +1491,9 @@ pub(super) fn finish_upgrade_run(
     run: UpgradeRun,
     mut outcome: &'static str,
 ) -> &'static str {
+    let mut run = run;
     if run.displaced(outcome) {
+        run.viewer_moves += u8::from(outcome == VIEWER_MOVED);
         if outcome == CAPACITY_BUSY {
             run.wait_for_capacity(intent);
         } else {
@@ -1498,6 +1529,11 @@ const STORE_UNAVAILABLE: &str = "store_unavailable";
 /// the node's state, not a verdict on the session. The upgrade waits for a
 /// later exchange that sees room; see [`CapacityMemory::plan`].
 const CAPACITY_BUSY: &str = "capacity_busy";
+
+/// The viewer is not where the prepared switch needs them, because of what
+/// they did (a pause, a seek) and not because rendering was too slow.
+pub(super) const VIEWER_MOVED: &str = "viewer_moved";
+const MAX_VIEWER_MOVES: u8 = 3;
 
 /// What the trial step answers; see [`run_upgrade_with`].
 pub(in crate::http) type TrialOutcome =
@@ -1636,14 +1672,23 @@ const FEL_SWITCH_RUNWAY_MS: i64 = 3_000;
 /// Android begins its overlap at the prepared entry. Apple acquires at the
 /// viewer's own position, so an offer made earlier sends AVPlayer to entries
 /// that were never prepared, and rendering those on demand spends its overlap.
+///
+/// A browser aims about 3 s past the viewer and re-aims when it falls behind.
+/// Offered with nothing rendered, it chased a renderer barely faster than
+/// playback: two Safari switches took 31 s and 88 s (2026-12-30). So it waits
+/// as Apple does, and its first aim lies inside prepared media.
+///
+/// This covers a successor rendered on this node beside a running incumbent.
+/// One whose incumbent gave up its permit, or on another node, is still offered
+/// with its first entry only.
 pub(super) fn fel_offer_head_start_ms(
     platform: Option<crate::playback_control::ClientPlatform>,
 ) -> Option<i64> {
     use crate::playback_control::ClientPlatform;
     match platform? {
         ClientPlatform::Android => Some(SUCCESSOR_MAX_HEAD_START_MS),
-        ClientPlatform::Apple => Some(0),
-        ClientPlatform::Web | ClientPlatform::Linux => None,
+        ClientPlatform::Apple | ClientPlatform::Web => Some(0),
+        ClientPlatform::Linux => None,
     }
 }
 
@@ -1673,9 +1718,25 @@ pub(super) fn leaves_private_runway_lead(
     native_split: bool,
 ) -> bool {
     match platform {
+        _ if native_split => false,
         Some(_) => renders_private_runway_early(platform, presentation, primes),
-        None => primes && !native_split && presentation == crate::transcode::Presentation::Vod,
+        None => primes && presentation == crate::transcode::Presentation::Vod,
     }
+}
+
+/// How far ahead of the viewer a private runway starts to be rendered.
+fn private_runway_lead_ms() -> i64 {
+    i64::try_from(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET.as_millis())
+        .unwrap_or(i64::MAX)
+        .saturating_add(SUCCESSOR_MAX_HEAD_START_MS)
+}
+
+/// Whether the viewer went from `then` to `now` faster than playback can: a
+/// forward seek. The allowance is for a corrected estimate, and is well under
+/// the smallest skip a player offers (10 s).
+pub(super) fn viewer_sought_forward(then: i64, now: i64, elapsed: std::time::Duration) -> bool {
+    let elapsed = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
+    now.saturating_sub(then) > elapsed.saturating_add(3_000)
 }
 
 pub(super) fn fel_minimum_runway(floor_ms: i64) -> std::ops::Range<i64> {
@@ -1753,10 +1814,9 @@ pub(super) async fn await_successor_start(
 
 /// Resolves with `floor_ms` once an accepted exchange has named a client whose
 /// offer waits for a private runway and the viewer is playing toward that
-/// floor: rendering then starts now, as for a client named before the trial,
-/// instead of when the viewer is close.
+/// floor: rendering then starts now instead of when the viewer is close.
 ///
-/// Staging has a fixed budget and its refusal is final, so a paused viewer, or
+/// Staging has a fixed budget, so a paused viewer, or
 /// one a seek took far back, is left to [`await_successor_start`], which waits
 /// without a limit. Never resolves for any other client.
 pub(super) async fn await_named_runway_client(
@@ -1765,9 +1825,7 @@ pub(super) async fn await_named_runway_client(
     route: &MediaSessionRoute,
     floor_ms: i64,
 ) -> i64 {
-    let trial_ms = i64::try_from(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET.as_millis())
-        .unwrap_or(i64::MAX);
-    let reach_ms = trial_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS);
+    let reach_ms = private_runway_lead_ms();
     let mut previous = None;
     loop {
         let named = match state
@@ -2375,12 +2433,7 @@ where
     // only used to schedule an earlier private start for a client that waits.
     let may_wait_for_private_runway =
         incumbent_claim.is_none() && root.encoding.processed_fel() == Some(true);
-    let early_window = prepared_window
-        .as_ref()
-        .filter(|_| runway_vod && may_wait_for_private_runway);
-    let (film_time_ms, waited) = if let Some(window) = early_window {
-        (window.start, false)
-    } else {
+    let (film_time_ms, waited) = {
         // A parked incumbent keeps only its published runway. When that no
         // longer covers a failed hand-back (or the viewer seeks past it), the
         // claim closes and this upgrade gives back what it took, now.
@@ -2390,12 +2443,12 @@ where
                 None => std::future::pending().await,
             }
         };
-        // An exchange accepted since the trial began may name a client that
-        // waits for a private runway.
+        // The client that waits for a private runway may have been named
+        // before the trial or by an exchange accepted since it began.
         let runway_client_named = async {
             match prepared_window
                 .as_ref()
-                .filter(|_| platform.is_none() && may_wait_for_private_runway)
+                .filter(|_| may_wait_for_private_runway)
             {
                 Some(window) => {
                     await_named_runway_client(state, intent, &route, window.start).await
@@ -2403,8 +2456,13 @@ where
                 None => std::future::pending().await,
             }
         };
+        let asked = std::time::Instant::now();
         match tokio::select! {
-            start = runway_client_named => Ok((start, true)),
+            // Seeing the viewer move takes two looks. Only a longer wait makes
+            // the admission before the trial old enough to ask again.
+            start = runway_client_named => {
+                Ok((start, asked.elapsed() > std::time::Duration::from_secs(2)))
+            }
             waited = await_successor_start(
                 state,
                 intent,
@@ -2449,10 +2507,47 @@ where
     }
     // Admission may await Store reads. Keep its elapsed time out of the
     // successor's start without losing the future prepared-entry floor.
-    let film_time_ms = film_time_ms.max(bounded_film_ms(
+    let viewer_ms = bounded_film_ms(
         viewer_film_time_ms(state, intent, run).await,
         source.duration_ms,
-    ));
+    );
+    let viewer_seen = std::time::Instant::now();
+    let film_time_ms = film_time_ms.max(viewer_ms);
+    let runway_client = may_wait_for_private_runway
+        && (runway_vod
+            || renders_private_runway_early(
+                tokio::time::timeout(
+                    super::preparation::PREPARATION_STORE_BUDGET,
+                    gate.accepted_client_platform(route.incarnation_id.clone(), route.owner_epoch),
+                )
+                .await
+                .ok()
+                .flatten(),
+                intent.request.presentation,
+                state.hls_route_hooks.get().primes_prepared_successor(),
+            ));
+    let film_time_ms = match prepared_window.as_ref() {
+        // The viewer is already past the prepared start (a skip during the
+        // trial), so the lead is gone. A private runway starting under them can
+        // rarely be filled in time: render ahead of them again instead. The
+        // last attempt takes its chance.
+        Some(window)
+            if runway_client
+                && film_time_ms > window.start
+                && run.viewer_moves < MAX_VIEWER_MOVES =>
+        {
+            tracing::info!(target: "plurxd::http::hls", session = %session, film_time_ms,
+                "processed upgrade waits: the viewer is past its prepared start");
+            return run.viewer_moved();
+        }
+        // A reused root has no window of its own to start at. Leave the lead a
+        // trial would, so its runway need not be filled from under the viewer.
+        None if runway_client => bounded_film_ms(
+            film_time_ms.saturating_add(private_runway_lead_ms()),
+            source.duration_ms,
+        ),
+        _ => film_time_ms,
+    };
     // The actual prepared entry, not the requested trial timestamp, decides
     // the start. If playback has already passed that entry, current media must
     // be produced instead; never replay old film to consume a stale window.
@@ -2498,6 +2593,7 @@ where
         dolby_vision_profile: root.encoding.preserves_processed_dv().then_some(8),
         fel: root.encoding.processed_fel(),
         may_wait_for_private_runway,
+        viewer: Some((viewer_ms, viewer_seen)),
     };
     // Held until staging returns: the successor's first preparation takes it
     // by its incarnation, and whatever it did not take is freed on drop.
@@ -3140,6 +3236,7 @@ async fn stage_verified_remote_fel(
             dolby_vision_profile: Some(8),
             fel: Some(true),
             may_wait_for_private_runway: false,
+            viewer: None,
         }),
         Some(&deferred),
     )

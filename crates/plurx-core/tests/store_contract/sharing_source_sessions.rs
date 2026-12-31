@@ -492,6 +492,85 @@ async fn sharing_source_reservations_three_voters_atomic_claim_caps_replay_and_r
             .expect("Source candidate fixture operation"),
         SourceClaimOutcome::Retired(_)
     ));
+    // Days of history and maintenance: far more released bindings than the
+    // old lifetime bound of 4,096, and no request row for the released one.
+    exec(&client,"WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<5000) INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms,released_at_ms,release_fingerprint) SELECT printf('00000000-0000-4000-a000-%012x',x),owner_key,share_grant_id,share_viewer_key,'history-'||x,request_fingerprint,'history-'||x,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,'released',2,1,1,2,request_fingerprint FROM n,(SELECT * FROM sharing_source_session_bindings WHERE reservation_state='released' LIMIT 1)").await;
+    let request_states = || async {
+        client
+            .query_consistent_map::<SchemaText, _>(
+                "SELECT CAST(count(*) AS TEXT)||'/'||CAST(coalesce(sum(b.reservation_state='held'),0) AS TEXT) AS value FROM media_session_requests r JOIN sharing_source_session_bindings b ON b.incarnation_id=r.incarnation_id",
+                hiqlite::params!(),
+            )
+            .await
+            .expect("retained requests")[0]
+            .value
+            .clone()
+    };
+    assert_eq!(request_states().await, "2/1");
+    // What a day of maintenance leaves. This candidate layout is not the
+    // installed one; the installed lifecycle below runs maintenance itself.
+    exec(
+        &client,
+        "DELETE FROM media_session_requests WHERE state='failed'",
+    )
+    .await;
+    assert_eq!(request_states().await, "1/1");
+    assert!(matches!(
+        store
+            .claim_source_media_session(
+                &retry,
+                &observation(&client, &credential, local_raft_id).await
+            )
+            .await
+            .expect("late Start after its request row was deleted"),
+        SourceClaimOutcome::Retired(_)
+    ));
+    let route = store
+        .lookup_source_ingress_route(
+            &"b".repeat(64),
+            &"c".repeat(64),
+            binding.request_id(),
+            binding.source_server_id(),
+            binding.catalogue_epoch(),
+            binding.library_id().as_str(),
+            binding.item_id().as_str(),
+            binding.file_id().as_str(),
+            binding.file_revision().as_str(),
+        )
+        .await
+        .expect("late End route")
+        .expect("the binding answers");
+    assert!(route.released);
+    assert_eq!(route.incarnation_id, binding.incarnation_id());
+    let fence = UnadmittedSourceRequest {
+        credential_hash: "b".repeat(64),
+        viewer_key: "c".repeat(64),
+        request_id: "never-arrived".into(),
+        request_fingerprint: "d".repeat(64),
+        playback_id: "p-never-arrived".into(),
+        source_server_id: binding.source_server_id(),
+        catalogue_epoch: binding.catalogue_epoch(),
+        library_id: binding.library_id().clone(),
+        item_id: binding.item_id().clone(),
+        file_id: binding.file_id().clone(),
+        file_revision: binding.file_revision().clone(),
+    };
+    assert!(store
+        .fence_unadmitted_source_request(&fence)
+        .await
+        .expect("fence past the old bound")
+        .is_some());
+    let fenced = intent(&store, grant, &credential, &key, "never-arrived").await;
+    assert!(matches!(
+        store
+            .claim_source_media_session(
+                &fenced,
+                &observation(&client, &credential, local_raft_id).await
+            )
+            .await
+            .expect("late Start of a fenced request"),
+        SourceClaimOutcome::Retired(_)
+    ));
     exec(
         &client,
         "UPDATE files SET path='/private/replaced.mkv' WHERE id=1",
@@ -1354,4 +1433,52 @@ async fn installed_source_lifecycle(cluster: &source_contract::SourceContractClu
         .expect("maintenance scans only held dispatches")
         .iter()
         .all(|row| row.assignment().binding().incarnation_id() != incarnation));
+    // Days pass. Maintenance deletes the rows of released bindings only: a
+    // held one still needs its request to release. The binding keeps
+    // answering for a released request that has none.
+    let retained = || async {
+        client
+            .query_consistent_map::<SchemaText, _>(
+                "SELECT (SELECT count(*) FROM media_session_requests r JOIN sharing_source_session_bindings b ON b.incarnation_id=r.incarnation_id WHERE b.reservation_state='held')||'/'||(SELECT count(*) FROM media_session_requests r JOIN sharing_source_session_bindings b ON b.incarnation_id=r.incarnation_id WHERE b.reservation_state='released') AS value",
+                hiqlite::params!(),
+            )
+            .await
+            .expect("retained requests")[0]
+            .value
+            .clone()
+    };
+    let before = retained().await;
+    assert!(
+        before.starts_with("6/") && !before.ends_with("/0"),
+        "{before}"
+    );
+    let days_later = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64
+        + 3 * 24 * 60 * 60 * 1000;
+    store
+        .maintain_media_sessions(days_later)
+        .await
+        .expect("replicated maintenance");
+    assert_eq!(retained().await, "6/0");
+    let binding = no_spawn.binding();
+    let route = store
+        .lookup_source_ingress_route(
+            &"f".repeat(64),
+            &"c".repeat(64),
+            binding.request_id(),
+            binding.source_server_id(),
+            binding.catalogue_epoch(),
+            binding.library_id().as_str(),
+            binding.item_id().as_str(),
+            binding.file_id().as_str(),
+            binding.file_revision().as_str(),
+        )
+        .await
+        .expect("late End route")
+        .expect("the binding answers");
+    assert!(route.released);
+    assert_eq!(route.incarnation_id, binding.incarnation_id());
+    assert_eq!(route.owner_identity, no_spawn.custody_identity());
 }

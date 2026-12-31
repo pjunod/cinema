@@ -36,9 +36,6 @@ const INVITE_PREFIX: &str = "sharing.network.invite.";
 /// A device whose shares end although their grants live on: the address its
 /// server had on the host's Tailscale, retired by the owner. By node ID.
 const RETIRED_PREFIX: &str = "sharing.network.retired.";
-/// The most shares one record tracks: four addresses, and during a switch of
-/// Tailscale device the four they replace.
-const MAX_SHARES: usize = 8;
 const MAX_JOBS: usize = 128;
 const UNAUTHORIZED: &str = "sharing_network_authorization_required";
 const AUTHORITY: &str = "sharing_authority_unavailable";
@@ -1103,11 +1100,9 @@ struct Share {
 }
 impl Job {
     fn valid(&self) -> bool {
-        self.shares.len() <= MAX_SHARES
-            && self
-                .shares
-                .iter()
-                .all(|s| good_id(&s.id) && good_id(&s.device))
+        self.shares
+            .iter()
+            .all(|s| good_id(&s.id) && good_id(&s.device))
     }
     fn devices(&self) -> impl Iterator<Item = &str> {
         self.shares
@@ -1629,7 +1624,13 @@ async fn issue_inner(state: &AppState, invite: &Invitation, begun: &mut Begun) -
             continue;
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(UNAVAILABLE);
+            if network.is_empty() {
+                return Err(UNAVAILABLE);
+            }
+            // The shares made so far reach this Cinema, and the owner can send
+            // device links for its other servers.
+            tracing::warn!(invitation_id = %invite.id, shares = network.len(), servers = invite.endpoints.len(), "Tailscale was too slow to share every server; the invitation carries the shares made in time");
+            break;
         }
         still_issuing(state, &job).await?;
         // Write intent before calling a provider without idempotency keys.
@@ -1829,6 +1830,9 @@ pub(crate) struct Reshared {
     pub shares: Vec<ReshareLink>,
     /// The devices they have accepted.
     pub accepted: Vec<String>,
+    /// Time ran out before every device was reached; asking again goes on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1856,6 +1860,7 @@ pub(crate) async fn reshare_here(state: &AppState, invitation: Uuid) -> Result<R
         .map_err(|_| "sharing_network_outcome_unknown")?
 }
 async fn reshare_inner(state: &AppState, invitation: Uuid) -> Result<Reshared> {
+    let deadline = tokio::time::Instant::now() + issue_timeout(state);
     let _guard = state.sharing.network_invite_lock.lock().await;
     let account = account(state).await?;
     if !is_designated(state).await? {
@@ -1910,11 +1915,23 @@ async fn reshare_inner(state: &AppState, invitation: Uuid) -> Result<Reshared> {
         return Err("sharing_network_outcome_unknown");
     }
     let mut reply = Reshared::default();
-    for (endpoint, device) in endpoints.iter().zip(ids) {
+    // Devices without a share first, then the oldest share: asked again, this
+    // goes on where time ran out before it replaces a link it just gave.
+    let mut wanted: Vec<_> = endpoints.iter().zip(ids).collect();
+    wanted.sort_by_key(|(_, device)| {
+        let known = job.shares.iter().position(|share| share.device == *device);
+        known.map_or(0, |index| index + 1)
+    });
+    for (endpoint, device) in wanted {
         if reply.accepted.contains(&endpoint.ts_fqdn)
             || reply.shares.iter().any(|s| s.ts_fqdn == endpoint.ts_fqdn)
         {
             continue;
+        }
+        let some = !reply.shares.is_empty() || !reply.accepted.is_empty();
+        if some && tokio::time::Instant::now() >= deadline {
+            reply.more = true;
+            break;
         }
         still_issuing(state, &job).await?;
         if let Some(index) = job.shares.iter().position(|share| share.device == device) {
@@ -1934,9 +1951,6 @@ async fn reshare_inner(state: &AppState, invitation: Uuid) -> Result<Reshared> {
             }
             job.shares.remove(index);
             save_surely(state, &mut job).await?;
-        }
-        if job.shares.len() >= MAX_SHARES {
-            return Err("sharing_network_capacity");
         }
         still_issuing(state, &job).await?;
         // As for a new invitation: the intent is stored first, and an
@@ -2350,6 +2364,7 @@ pub(crate) async fn run(state: AppState, stop: CancellationToken) {
         pass(&state).await;
         observe(&state).await;
         crate::sharing_handoff::prune_departed(&state).await;
+        crate::sharing_handoff::purge_departed_addresses(&state).await;
         tokio::select! { _ = stop.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(30)) => {} }
     }
 }

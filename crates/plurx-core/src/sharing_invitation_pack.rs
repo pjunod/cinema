@@ -195,7 +195,7 @@ fn unpack(packed: &Secret) -> Result<ConnectionInvitation, StoreError> {
     let name = reader.text()?.to_owned();
     let end = reader.text()?;
     let count = reader.byte()?;
-    if !(1..=4).contains(&count) {
+    if count == 0 {
         return Err(invalid());
     }
     let (mut endpoints, mut network) = (Vec::new(), Vec::new());
@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn a_packed_invitation_restores_the_same_text_in_a_third_of_the_room() {
-        for nodes in 1..=4 {
+        for nodes in 1..=16 {
             assert_round_trip(&invitation(nodes, |_, _| {}));
         }
         let four = invitation(4, |_, _| {});

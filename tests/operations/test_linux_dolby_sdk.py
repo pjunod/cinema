@@ -61,6 +61,20 @@ class LinuxDolbySdkCase(unittest.TestCase):
         assert (tmp_path / "provenance/consumed-sources/foo/pending-inputs/lib/pkgconfig/foo.pc").read_bytes() == members["sdk/foo.pc.in"]
 
 
+    def test_gitlab_generated_archives_name_their_commit(self):
+        """GitLab builds these on request: a tag that became a branch renamed
+        the archive's root folder and broke its checksum."""
+        lock = json.loads((Path(__file__).resolve().parents[2]
+                           / "scripts/linux-video-ffmpeg-sdk-sources.json").read_text())
+        generated = [row for row in lock["sources"].values() if "/-/archive/" in row["url"]]
+        self.assertTrue(generated)
+        for row in generated:
+            self.assertRegex(row["commit"] or "", r"^[0-9a-f]{40}$", row["url"])
+        fdk = lock["sources"]["fdk-aac"]
+        self.assertIn(f"/-/archive/{fdk['commit']}/", fdk["url"])
+        self.assertEqual(fdk["source_tree_sha256"],
+                         fdk["historical_archive_equivalence"]["normalized_tree_sha256"])
+
     def test_tampered_source_and_unbound_recipe_are_refused(self):
         tmp_path = self.tmp_path
         module = helper()

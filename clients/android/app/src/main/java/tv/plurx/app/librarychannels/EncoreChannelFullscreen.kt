@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -69,6 +70,8 @@ import tv.plurx.app.ui.encoreIcon
 internal fun EncoreChannelFullscreen(
     state: LibraryChannelPlayerState,
     watching: LibraryChannel,
+    /** The channel it is changing to, which is what the controls are about until it plays. */
+    going: LibraryChannel?,
     /** The channels Up and Down go through. */
     channels: List<LibraryChannel>,
     schedule: ChannelSchedule,
@@ -79,9 +82,11 @@ internal fun EncoreChannelFullscreen(
     /** The guide over the picture; its argument closes it. */
     guide: @Composable (Modifier, close: () -> Unit) -> Unit,
     onTogglePause: () -> Unit,
-    onTune: (LibraryChannel) -> Unit,
+    onGo: (LibraryChannel) -> Unit,
+    /** Leaving drops a change that has not been asked for yet. */
+    onGone: () -> Unit,
     onWatchFromStart: (() -> Unit)?,
-    onFavorite: () -> Unit,
+    onFavorite: (LibraryChannel) -> Unit,
     onStop: () -> Unit,
     onLeave: () -> Unit,
 ) {
@@ -100,24 +105,19 @@ internal fun EncoreChannelFullscreen(
     // Said with the controls, so controls the viewer had put away come back.
     LaunchedEffect(moved != null) { if (moved != null) controls = true }
 
-    // A held key is one start: the channel it stops on.
-    var going by remember { mutableStateOf<LibraryChannel?>(null) }
+    val gone by rememberUpdatedState(onGone)
+    DisposableEffect(Unit) { onDispose { gone() } }
     // What a change went to is said until a little after it is on screen.
     var said by remember { mutableStateOf(false) }
-    val current by rememberUpdatedState(state)
-    LaunchedEffect(going) {
-        val next = going ?: return@LaunchedEffect
-        delay(LiveTvInputPolicy.CHANNEL_COALESCE_MS)
-        if (current.busy || current.watching?.id != next.id) onTune(next) else going = null
-    }
-    LaunchedEffect(state.watching?.id, state.busy) { if (!state.busy && going?.id == state.watching?.id) going = null }
     LaunchedEffect(said, going, state.busy) {
+        if (going != null) said = true
         if (!said || going != null || state.busy) return@LaunchedEffect
         delay(LiveTvInputPolicy.HIDE_AFTER_MS)
         said = false
     }
     fun neighbour(step: Int): LibraryChannel? = LiveTvGuideReducer.adjacent(channels.map { it.id }, (going ?: watching).id, step)?.let { id -> channels.firstOrNull { it.id == id } }
-    fun go(step: Int) { neighbour(step)?.takeIf { it.id != (going ?: watching).id }?.let { going = it; said = true } }
+    // The picture is still the last channel's, so what acts on it waits for the new one.
+    fun togglePause() { if (going == null) onTogglePause() }
 
     // A finger's Back button leaves; the system's Back hides the controls first, as Live TV's does.
     BackHandler {
@@ -135,9 +135,9 @@ internal fun EncoreChannelFullscreen(
             .liveTvInputAdapter(enabled = true, surface = if (touch) LiveTvInputSurface.Touch else LiveTvInputSurface.TenFoot) { input ->
                 presses++
                 when (input) {
-                    LiveTvContractInput.PlayPause -> onTogglePause()
-                    LiveTvContractInput.Up -> if (alone) go(-1) else return@liveTvInputAdapter false
-                    LiveTvContractInput.Down -> if (alone) go(1) else return@liveTvInputAdapter false
+                    LiveTvContractInput.PlayPause -> togglePause()
+                    LiveTvContractInput.Up -> if (alone) neighbour(-1)?.let(onGo) else return@liveTvInputAdapter false
+                    LiveTvContractInput.Down -> if (alone) neighbour(1)?.let(onGo) else return@liveTvInputAdapter false
                     LiveTvContractInput.Left, LiveTvContractInput.Right, LiveTvContractInput.Select ->
                         if (alone) controls = true else return@liveTvInputAdapter false
                     else -> return@liveTvInputAdapter false
@@ -153,8 +153,8 @@ internal fun EncoreChannelFullscreen(
             ),
     ) {
         PictureOfThisSize(picture)
-        if (alone && !said) return@Box
-        val channel = going ?: watching
+        if (alone && !said && going == null) return@Box
+        val channel = going?.let { next -> channels.firstOrNull { it.id == next.id } ?: next } ?: watching
         // A paused picture can be behind the schedule, so it is named by what was joined.
         val joined = state.resolved?.takeIf { going == null }
         val onNow = schedule.onNow(channel.id)
@@ -162,6 +162,7 @@ internal fun EncoreChannelFullscreen(
         val now = schedule.now / 1000
         val word = if (going != null || state.busy) "Joining" else if (state.paused) "Paused" else "On now"
         val pause = if (state.paused) "Resume live" else "Pause"
+        val fromStart = onWatchFromStart.takeIf { going == null }
         val pauseIcon = if (state.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause
         EncorePictureOverlay(
             status = {
@@ -182,13 +183,13 @@ internal fun EncoreChannelFullscreen(
                 airing?.let { (now - it.start).toFloat() / it.seconds.coerceAtLeast(1) },
             ),
             actions = if (alone) emptyList() else if (touch) listOfNotNull(
-                EncoreOverlayAction("playing", pause, pauseIcon, round = true, filled = true, act = onTogglePause),
-                onWatchFromStart?.let { EncoreOverlayAction("start", "From start", Icons.Filled.Replay, act = it) },
+                EncoreOverlayAction("playing", pause, pauseIcon, round = true, filled = true, enabled = going == null, act = ::togglePause),
+                fromStart?.let { EncoreOverlayAction("start", "From start", Icons.Filled.Replay, act = it) },
                 EncoreOverlayAction("channels", "Channels", Icons.Filled.Tv, end = true, act = onLeave),
                 EncoreOverlayAction("more", "More", Icons.Filled.MoreHoriz, round = true) { panel = EncoreOverlayPanel.More },
             ) else listOfNotNull(
-                EncoreOverlayAction("playing", pause, pauseIcon, act = onTogglePause),
-                onWatchFromStart?.let { EncoreOverlayAction("start", "Watch from start", Icons.Filled.Replay, act = it) },
+                EncoreOverlayAction("playing", pause, pauseIcon, enabled = going == null, act = ::togglePause),
+                fromStart?.let { EncoreOverlayAction("start", "Watch from start", Icons.Filled.Replay, act = it) },
                 EncoreOverlayAction("guide", "Guide", Icons.Filled.CalendarMonth) { panel = EncoreOverlayPanel.Guide },
                 EncoreOverlayAction("channels", "Channels", Icons.Filled.Tv, act = onLeave),
                 EncoreOverlayAction("more", "More", Icons.Filled.MoreHoriz, remote = false) { panel = EncoreOverlayPanel.More },
@@ -198,9 +199,9 @@ internal fun EncoreChannelFullscreen(
             guide = { at -> guide(at) { panel = null; controls = false } },
             more = buildList {
                 fun choice(key: String, label: String, detail: String? = null, act: () -> Unit) = add(RemoteChoice(key, label, detail = detail) { panel = null; act(); RemoteOutcome.Applied })
-                neighbour(-1)?.takeIf { it.id != channel.id }?.let { choice("previous", "Previous channel", it.name) { onTune(it) } }
-                neighbour(1)?.takeIf { it.id != channel.id }?.let { choice("next", "Next channel", it.name) { onTune(it) } }
-                choice("favorite", if (channel.favourite) "Remove from favorites" else "Add to favorites", act = onFavorite)
+                neighbour(-1)?.takeIf { it.id != channel.id }?.let { choice("previous", "Previous channel", it.name) { onGo(it) } }
+                neighbour(1)?.takeIf { it.id != channel.id }?.let { choice("next", "Next channel", it.name) { onGo(it) } }
+                choice("favorite", if (channel.favourite) "Remove from favorites" else "Add to favorites") { onFavorite(channel) }
                 choice("stop", "Stop", "Returns to Channels", onStop)
                 choice("report", "Report a problem") { tv.plurx.app.diagnostics.openDiagnosticReport("playback", null, null) }
             },

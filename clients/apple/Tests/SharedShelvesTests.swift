@@ -116,6 +116,15 @@ private struct Servers {
             return json(["import_id": peer.importId, "server_id": peer.serverId, "catalogue_epoch": peer.epoch,
                          "libraries": peer.libraries.map { ["library_id": $0.id, "name": $0.name, "kind": $0.kind, "anime": false] }])
         }
+        // A title's own page, with the place it was left at.
+        if path.contains("/items/"), let entry = peer.recent.first(where: {
+            let id = (peer.item($0.title, library: $0.library)["reference"] as? [String: Any])?["item_id"] as? String
+            return id == url.lastPathComponent
+        }) {
+            return json(["item": peer.item(entry.title, library: entry.library), "delivery_status": "available", "lifecycle_generation": 1, "files": [Any](),
+                         "watch": ["position_ms": entry.positionMs, "duration_ms": 7_200_000, "watched": false, "sequence": 2,
+                                   "updated_at_ms": entry.updatedAt * 1000]])
+        }
         guard let library = peer.libraries.first(where: { path.contains("/libraries/\($0.id)/") }) else { return json([:], status: 404) }
         let q = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "q" }?.value ?? ""
         let titles = library.titles.enumerated().filter { q.isEmpty || $0.element.localizedCaseInsensitiveContains(q) }
@@ -308,6 +317,23 @@ final class SharedShelvesTests: XCTestCase {
         serve(Servers(peers: [after]))
         await model.markWatched(item, watched: true)
         try await wait("the history is read again") { model.sharedContinue.map(\.title) == ["Night Ferry"] }
+    }
+
+    /// The other server's history is a list of its own: a title that was not in
+    /// it joins it, first, and nothing but reading it again can show that.
+    func testStoppingASharedTitleReadsItsServersHistoryAgain() async throws {
+        var before = Self.juniper()
+        before.recent = [("Night Ferry", "4", 800_000, 150)]
+        serve(Servers(peers: [before]))
+        let model = model()
+        model.loadShared()
+        try await wait("read") { model.sharedContinue.map(\.title) == ["Night Ferry"] && model.sharedServers.first?.shelves.count == 2 }
+        let film = try XCTUnwrap(model.sharedServers[0].shelves[0].items.first { $0.title == "The Long Tide" })
+
+        serve(Servers(peers: [Self.juniper()]))
+        await model.sharedPlaybackStopped(try XCTUnwrap(film.shared?.reference))
+        try await wait("what was just watched leads the row") { model.sharedContinue.map(\.title) == ["The Long Tide", "Night Ferry"] }
+        XCTAssertEqual(model.sharedContinue.first?.watch?.positionMs, 3_000_000)
     }
 
     // MARK: Search
