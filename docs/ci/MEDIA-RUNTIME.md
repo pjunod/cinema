@@ -6,7 +6,8 @@ reach main) and [RUNNER-DISK.md](RUNNER-DISK.md) (builder storage limits).
 **Status:** built. Cinema pins the published Jellyfin FFmpeg 8.1.3-2 runtime in the
 `runtime-assets` stage of `Dockerfile`. The application builds the DV helper
 bundle against the separate `dv-processing-dependencies` image. Both pins date
-from December 30 and carry the Dolby Vision RPU padding fix.
+from December 30 and carry the Dolby Vision RPU padding fix, except in the arm64
+runtime's main FFmpeg and `ffprobe`.
 
 ## Application builds consume the committed digest
 
@@ -159,7 +160,7 @@ never fall back to rebuilding it.
 ## Dolby Vision RPU padding — 2026-12-30
 
 Both images carry FFmpeg's own fix `5e95a3ddfb`, which accepts one whole zero
-byte before the RPU checksum. The DV dependency image's FFmpeg also takes
+byte before the RPU checksum; arm64 has the exception below. The DV dependency image's FFmpeg also takes
 `22b96de803`, which accepts zeros after the terminator in CM v2.9 metadata; the
 runtime's newer FFmpeg already did. Forgejo run 23206 (number 22698) built both
 platforms from `4b140378fa` with `audited_amd64` enabled.
@@ -174,10 +175,13 @@ What the build checked:
 - The helpers' decoder gave the recorded answer for all 40 padding cases on
   both platforms, malformed RPUs refused.
 - The installed amd64 FFmpeg passed `tests/operations/test_dovi_rpu_padding.py`.
+  It passed again on a lab host from the public image's own layers.
 
-**The arm64 runtime's main FFmpeg does not have the fix.** That image installs
-Jellyfin's stock package rather than the patched build. Its `ffprobe` and the
-DV helpers are built from patched source.
+**The arm64 runtime's main `ffmpeg` and `ffprobe` do not have the fix.** That
+image installs Jellyfin's stock package rather than the patched build, and the
+library scanner uses that `ffprobe`. Only its separate static `ffprobe`
+(`/usr/local/lib/plurx/ffprobe`) and the DV helpers are built from patched
+source.
 
 FDK-AAC is now pinned by commit. Upstream replaced the `stripped5` tag with a
 branch, which renamed the archive's top folder and changed its checksum. The
