@@ -9,7 +9,6 @@ decoder half needs a built Cinema FFmpeg:
 import json
 import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
@@ -20,55 +19,6 @@ import dovi_rpu_samples  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 CLIP = ROOT / "crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4"
-RPU_NAL_TYPE = 62
-
-
-def box(data, path, start=0, end=None):
-    """(payload start, box end) of the first box at `path`."""
-    end = len(data) if end is None else end
-    at = start
-    while at < end:
-        size, kind = struct.unpack_from(">I4s", data, at)
-        if kind == path[0]:
-            return (at + 8, at + size) if len(path) == 1 else box(data, path[1:], at + 8, at + size)
-        at += size
-    raise AssertionError(f"no {path[0]} box")
-
-
-def with_rpu(clip, rpu):
-    """The clip with every access unit's RPU replaced, in a new trailing mdat."""
-    out = bytearray(clip)
-    table = [b"moov", b"trak", b"mdia", b"minf", b"stbl"]
-    stsz = box(clip, table + [b"stsz"])[0]
-    stsc = box(clip, table + [b"stsc"])[0]
-    stco = box(clip, table + [b"stco"])[0]
-    fixed, count = struct.unpack_from(">II", clip, stsz + 4)
-    assert fixed == 0
-    sizes = struct.unpack_from(f">{count}I", clip, stsz + 12)
-    runs = [struct.unpack_from(">III", clip, stsc + 8 + 12 * n)
-            for n in range(struct.unpack_from(">I", clip, stsc + 4)[0])]
-    chunks = struct.unpack_from(">I", clip, stco + 4)[0]
-    mdat = bytearray()
-    base = len(clip) + 8
-    sample = replaced = 0
-    for chunk in range(chunks):
-        at = struct.unpack_from(">I", clip, stco + 8 + 4 * chunk)[0]
-        struct.pack_into(">I", out, stco + 8 + 4 * chunk, base + len(mdat))
-        for _ in range([run[1] for run in runs if run[0] <= chunk + 1][-1]):
-            start = len(mdat)
-            end = at + sizes[sample]
-            while at < end:
-                length = struct.unpack_from(">I", clip, at)[0]
-                unit = clip[at + 4:at + 4 + length]
-                if (unit[0] >> 1) & 0x3F == RPU_NAL_TYPE:
-                    unit = rpu
-                    replaced += 1
-                mdat += struct.pack(">I", len(unit)) + unit
-                at += 4 + length
-            struct.pack_into(">I", out, stsz + 12 + 4 * sample, len(mdat) - start)
-            sample += 1
-    assert sample == replaced == count
-    return bytes(out) + struct.pack(">I4s", len(mdat) + 8, b"mdat") + bytes(mdat)
 
 
 class DoviRpuPaddingCase(unittest.TestCase):
@@ -89,7 +39,7 @@ class DoviRpuPaddingCase(unittest.TestCase):
             source = Path(directory) / "in.mp4"
             output = Path(directory) / "out.framehash"
             for sample in dovi_rpu_samples.document()["samples"]:
-                source.write_bytes(with_rpu(clip, bytes.fromhex(sample["nal"])))
+                source.write_bytes(dovi_rpu_samples.with_rpu(clip, bytes.fromhex(sample["nal"])))
                 # Production's `explode`, and the scanner's `crccheck+explode`.
                 for detect in ("explode", "crccheck+explode"):
                     if detect == "explode" and sample["name"].endswith("bad-crc"):
