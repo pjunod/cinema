@@ -81,6 +81,11 @@ pub struct Demand {
     /// it cannot spend the ordinary copy restart horizon encoding old gaps.
     pub bounded_preparation: bool,
     pub arrival_order: Option<u64>,
+    /// This reader's player is waiting for the rendition's init object, which
+    /// comes before any segment it could ask for. No index names that wait,
+    /// so it moves no producer; it does make a full working set somebody's
+    /// problem now, exactly as a blocked segment GET does.
+    pub opening: bool,
 }
 
 impl Demand {
@@ -93,6 +98,7 @@ impl Demand {
             foreground: false,
             bounded_preparation: false,
             arrival_order: None,
+            opening: false,
         }
     }
 
@@ -104,6 +110,7 @@ impl Demand {
             foreground: false,
             bounded_preparation: false,
             arrival_order: None,
+            opening: false,
         }
     }
 }
@@ -363,14 +370,7 @@ pub fn decide(
             // it. Eviction is what makes room and nothing else will run it —
             // unless there is nothing to evict, which is a stall and has to be
             // said rather than spun on.
-            return if manifest.has_evictable(&owed, readers) {
-                Action::MakeRoom { wanted }
-            } else {
-                Action::Suspend {
-                    produced_through: position.produced_through.unwrap_or(owed[0]),
-                    reason: Hold::NoRoom { wanted },
-                }
-            };
+            return make_room_for(manifest, &owed, position, readers, wanted);
         }
         let mut foreground = demands
             .iter()
@@ -477,6 +477,14 @@ pub fn decide(
         return stop(produced_through, furthest, horizon, early_line);
     }
 
+    // A player waiting for the init is waiting for this very run to start,
+    // though it has no segment to name yet. It is owed room like any other
+    // blocked reader; treating it as ahead-fill starts nothing, frees nothing
+    // and leaves its deadline to expire with no reason recorded.
+    if let Some(wanted) = pressure.filter(|_| demands.iter().any(|demand| demand.opening)) {
+        return make_room_for(manifest, &[gap], position, readers, wanted);
+    }
+
     // There is real ahead-fill to do and no room to do it in. Nobody is
     // waiting, so the honest answer is to stop and let the bytes go to the
     // renditions that have readers blocked on them.
@@ -512,6 +520,25 @@ pub fn decide(
             } else {
                 Action::Produce { next: gap }
             }
+        }
+    }
+}
+
+/// Over the budget with somebody waiting: sweep this rendition's own media if
+/// any can go, and otherwise say that nothing here can. `owed` is non-empty.
+fn make_room_for(
+    manifest: &Manifest,
+    owed: &[u32],
+    position: Position,
+    readers: &[ReaderWindow],
+    wanted: u64,
+) -> Action {
+    if manifest.has_evictable(owed, readers) {
+        Action::MakeRoom { wanted }
+    } else {
+        Action::Suspend {
+            produced_through: position.produced_through.unwrap_or(owed[0]),
+            reason: Hold::NoRoom { wanted },
         }
     }
 }
@@ -724,6 +751,7 @@ mod tests {
             foreground: true,
             bounded_preparation: false,
             arrival_order: Some(1),
+            opening: false,
         };
         let rewind_viewer = Demand {
             blocked_on: Some(3),
@@ -731,6 +759,7 @@ mod tests {
             foreground: true,
             bounded_preparation: false,
             arrival_order: Some(2),
+            opening: false,
         };
         assert_eq!(
             decide(
@@ -747,6 +776,7 @@ mod tests {
             foreground: true,
             bounded_preparation: false,
             arrival_order: Some(3),
+            opening: false,
         };
         assert_eq!(
             decide(
@@ -1109,6 +1139,7 @@ mod tests {
             foreground: false,
             bounded_preparation: false,
             arrival_order: None,
+            opening: false,
         }];
         match decide(&manifest, &readers, position(Some(29)), &[]) {
             Action::Reposition { to } => assert_eq!(to, 3),
@@ -1413,6 +1444,50 @@ mod tests {
                  help and the answer is the stall, not a sweep: got {other:?}"
             ),
         }
+    }
+
+    /// 2026-12-30: a film never started because its player was still waiting
+    /// for the init, which no segment index names. The full budget read as
+    /// ahead-fill nobody wanted and the answer was a silent `Idle`.
+    #[test]
+    fn a_player_waiting_for_the_init_is_owed_room_like_a_blocked_reader() {
+        let mut manifest = manifest(80);
+        let opening = Demand {
+            opening: true,
+            ..Demand::idle_at(9)
+        };
+        let full = under_pressure(None, 12_000, 10_000, false);
+        assert_eq!(
+            decide(&manifest, &[opening], full, &[]),
+            Action::Suspend {
+                produced_through: 9,
+                reason: Hold::NoRoom { wanted: 7_000 },
+            },
+            "nothing of its own to give up, so the stall is reported"
+        );
+        assert_eq!(
+            decide(&manifest, &[Demand::idle_at(9)], full, &[]),
+            Action::Idle,
+            "a reader waiting for nothing still asks for nothing"
+        );
+
+        // With room, the wait moves nothing: the start is the reader's own.
+        let room = under_pressure(None, 1_000, 10_000, false);
+        assert_eq!(
+            decide(&manifest, &[opening], room, &[]),
+            decide(&manifest, &[Demand::idle_at(9)], room, &[]),
+        );
+        assert_eq!(
+            decide(&manifest, &[opening], positioned(3), &[]),
+            Action::Produce { next: 3 },
+            "a producer on its way is not repositioned for the init"
+        );
+
+        manifest.materialize(0, 1_000, 1);
+        assert_eq!(
+            decide(&manifest, &[opening], full, &[]),
+            Action::MakeRoom { wanted: 7_000 }
+        );
     }
 
     #[test]

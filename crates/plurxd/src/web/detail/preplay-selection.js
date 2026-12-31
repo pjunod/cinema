@@ -273,28 +273,6 @@ function unprobedNote(f,itemId){
     permissions, a half-copied download, or an unmounted share at the time it was scanned. It
     still plays, but every playback decision for it is a guess.${act}</div>`;
 }
-// Reanalyze repairs a stale scan, not only a failed one. The scanner
-// deliberately skips a file whose size and mtime are unchanged, so a probe
-// written by an older FFprobe survives every ordinary library refresh — and
-// when playback refuses because the stored probe no longer matches a fresh
-// one, "rescan the library" is not the repair. This is the same admin action
-// unprobedNote offers, behind More actions because a healthy file rarely
-// needs it. px-admin/th-admin keep it off the television surfaces.
-function fileAdminActions(f,itemId){
-  if(!ME||!ME.is_admin||!f.available||f.probed===false) return '';
-  // M7 evaluates Profile 7 titles only. Its outcome is recorded per title and
-  // re-evaluated on its own when the M7 build or tools change; this is the
-  // way back for a change that cannot see.
-  const m7=Number(f.dv_profile)===7
-    ? `<p class="hint">Evaluate this title's Dolby Vision M7 experiment again. It runs in the background once other title work is done.</p>
-    <button class="ghost sm" onclick="reevaluateM7(${itemId},this)">⟳ Re-evaluate M7</button>`
-    : '';
-  return `<details class="setdetails px-admin th-admin"><summary>More actions</summary><div class="setdetails-body">
-    <p class="hint">Read this file's media details again with the media tools installed now. Use it when playback says the source no longer matches its stored probe.</p>
-    <button class="ghost sm" onclick="reanalyze(${itemId},this)">⟳ Reanalyze</button>
-    ${m7}
-  </div></details>`;
-}
 async function reanalyze(itemId,btn){
   const label=btn.textContent; btn.disabled=true; btn.textContent="Analyzing…";
   try{
@@ -570,31 +548,55 @@ function dvRecoveryGuardStatusHtml(guard){
   if(state==="scratch_removed") return " · recovery cleanup complete";
   return ` · recovery cleanup state ${esc(state||"unknown")}`;
 }
+// A Dolby Vision file has two places on its title page. Its card says what a
+// conversion is doing or did (dv-file-…): that is status, and it is there
+// whenever there is something to say. The offer to start one is an admin
+// action, so it sits in the Manage menu (dv-offer-…). Both stay empty until
+// the conversion ledger answers; a file with nothing to report adds nothing
+// to its card.
 function dvFileActionMount(file){
   if(!ME||!ME.is_admin||![7,8].includes(Number(file&&file.dv_profile))) return "";
   const id=exactWireId(file);
-  return `<div class="dv-file-action px-admin th-admin" id="dv-file-${id}" aria-live="polite"><span class="muted">Checking on-disk conversion…</span></div>`;
+  return `<div class="dv-file-action px-admin th-admin" id="dv-file-${id}" aria-live="polite"></div>`;
 }
-function dvConversionStateHtml(file,snapshot){
+function dvFileOfferMount(file){
+  if(!ME||!ME.is_admin||![7,8].includes(Number(file&&file.dv_profile))) return "";
+  return `<div class="manage-group manage-dv" id="dv-offer-${exactWireId(file)}"></div>`;
+}
+// What library policy leaves of a file's conversion record. A historical
+// automatic failure is not an outstanding manual request, so it is hidden —
+// and with it hidden the file can be offered a conversion again. Recovery
+// information stays visible even when policy hides the old error.
+function dvConversionPolicy(file,snapshot){
   let conversion=snapshot.conversion;
-  const capability=snapshot.capabilities||{};
-  const id=exactWireId(file);
   const mode=(snapshot.library_modes||{})[String(file.library_id)]||"off";
   const modeOff=mode==="off";
-  const modeReason="library Dolby Vision conversion mode is Off — choose Manual or Automatic in Settings → Libraries";
-  // A historical automatic failure is not an outstanding manual request.
-  // Keep recovery information visible even when policy hides the old error.
   const hiddenFailure=conversion?.state==="failed"&&(modeOff||(mode==="manual"&&conversion.requested_manually!==true));
   const recovery=hiddenFailure?dvRecoveryGuardStatusHtml(conversion.recovery_guard):"";
   if(hiddenFailure) conversion=null;
-  if(!conversion){
-    if(!snapshot.eligible) return recovery?`<div class="muted" style="margin-top:8px">Recovery status${recovery}</div>`:"";
-    const reason=modeOff?modeReason
-      :capability.available===false?capability.reason||"dovi_tool or mkvmerge is unavailable":"";
-    return `<div class="row" style="margin-top:8px;gap:8px"><span class="muted">Profile 7 can be permanently converted to Profile 8.1.</span>
-      <button class="ghost sm" aria-label="Convert file ${esc(id)} from Dolby Vision Profile 7 to Profile 8.1 on disk" onclick='queueDvFile(${JSON.stringify(id)},this)'${reason?' disabled':''}>Convert on disk</button>
-      ${reason?`<span class="${modeOff?"muted":"problem"}">${modeOff?"":"Unavailable: "}${esc(reason)}</span>`:""}${recovery}</div>`;
-  }
+  return {conversion,recovery,modeOff,
+    modeReason:"library Dolby Vision conversion mode is Off — choose Manual or Automatic in Settings → Libraries"};
+}
+// The Manage menu's entry for a file that can be converted and has no
+// conversion on record. `fileLabel` names the file when the title has several.
+function dvConversionOfferHtml(file,snapshot,fileLabel=""){
+  const {conversion,modeOff,modeReason}=dvConversionPolicy(file,snapshot);
+  if(conversion||!snapshot.eligible) return "";
+  const capability=snapshot.capabilities||{};
+  const id=exactWireId(file);
+  const reason=modeOff?modeReason
+    :capability.available===false?capability.reason||"dovi_tool or mkvmerge is unavailable":"";
+  const hint=reason?`${modeOff?"":"Unavailable: "}${reason}`:"Permanently rewrites this Profile 7 file as Profile 8.1.";
+  return `<button type="button" aria-label="Convert file ${esc(id)} from Dolby Vision Profile 7 to Profile 8.1 on disk" onclick='queueDvFile(${JSON.stringify(id)},this)'${reason?' disabled':''}>Convert to Profile 8.1 on disk</button>
+    <p class="manage-hint${reason&&!modeOff?" problem":""}">${fileLabel?`${esc(fileLabel)} · `:""}${esc(hint)}</p>`;
+}
+function dvConversionStateHtml(file,snapshot){
+  const {conversion,recovery,modeOff,modeReason}=dvConversionPolicy(file,snapshot);
+  const capability=snapshot.capabilities||{};
+  const id=exactWireId(file);
+  // Nothing on record: the card has only recovery state to report, and the
+  // offer to convert is dvConversionOfferHtml's.
+  if(!conversion) return recovery?`<div class="muted" style="margin-top:8px">Recovery status${recovery}</div>`:"";
   const state=conversion.state;
   const bytes=(conversion.bytes_before||conversion.bytes_after)
     ? ` · ${fmtBytes(conversion.bytes_before||0)}${conversion.bytes_after?` → ${fmtBytes(conversion.bytes_after)}`:""}`:"";
@@ -623,6 +625,23 @@ function dvConversionStateHtml(file,snapshot){
   const waiting=reason?` · ${esc(reason)}`:"";
   return `<div class="muted" style="margin-top:8px">${esc(labels[held]||held)}${waiting}${bytes}${dvRecoveryGuardStatusHtml(conversion.recovery_guard)}</div>`;
 }
+// Paint one file's conversion snapshot into both of its places, so the card
+// and the Manage menu can never describe different states.
+function paintDvFile(file,snapshot,active){
+  const id=exactWireId(file), mount=document.getElementById(`dv-file-${id}`);
+  if(mount){
+    mount.innerHTML=dvConversionStateHtml(file,snapshot);
+    mount.dataset.dvActive=active?"true":"false";
+  }
+  const offer=document.getElementById(`dv-offer-${id}`);
+  if(offer) offer.innerHTML=dvConversionOfferHtml(file,snapshot,DV_FILE_PAGE_FILES.length>1?file.filename||"":"");
+}
+// A file whose conversion state could not be read is not offered a
+// conversion: the menu must not promise what the card says is unknown.
+function clearDvFileOffer(file){
+  const offer=document.getElementById(`dv-offer-${exactWireId(file)}`);
+  if(offer) offer.innerHTML="";
+}
 async function hydrateDvFileActions(files,generation=PAGE_RENDER_GENERATION){
   if(!ME||!ME.is_admin) return false;
   const targets=(files||[]).filter(file=>document.getElementById(`dv-file-${exactWireId(file)}`));
@@ -637,6 +656,7 @@ async function hydrateDvFileActions(files,generation=PAGE_RENDER_GENERATION){
     if(!mount) continue;
     mount.innerHTML=`<div class="problem">Conversion status not loaded for this file: this item exposes ${uniqueIds.length} Dolby Vision file actions; this page checks at most ${cap}.</div>`;
     mount.dataset.dvActive="false";
+    clearDvFileOffer(file);
   }
   try{
     const batches=[];
@@ -663,19 +683,18 @@ async function hydrateDvFileActions(files,generation=PAGE_RENDER_GENERATION){
     const libraryModes=snapshots[0].library_modes||{};
     let anyActive=false;
     for(const file of selectedTargets){
-      const id=exactWireId(file), mount=document.getElementById(`dv-file-${id}`);
-      if(!mount) continue;
+      const id=exactWireId(file);
+      if(!document.getElementById(`dv-file-${id}`)) continue;
       const conversion=conversions[id]||null;
       const active=dvConversionIsActive(conversion);
       anyActive=anyActive||active;
-      mount.innerHTML=dvConversionStateHtml(file,{
+      paintDvFile(file,{
         conversion,
         waiting_reason:waitingReasons[id]||null,
         eligible:eligibility[id]===true,
         capabilities,
         library_modes:libraryModes,
-      });
-      mount.dataset.dvActive=active?"true":"false";
+      },active);
     }
     return anyActive;
   }catch(e){
@@ -685,6 +704,7 @@ async function hydrateDvFileActions(files,generation=PAGE_RENDER_GENERATION){
       const mount=document.getElementById(`dv-file-${exactWireId(file)}`);
       if(!mount) continue;
       mount.innerHTML=`<div class="problem">Conversion status unavailable: ${esc(e.message||"request failed")}</div>`;
+      clearDvFileOffer(file);
       anyActive=anyActive||mount.dataset.dvActive==="true";
     }
     return anyActive;
@@ -717,14 +737,16 @@ async function queueDvFile(id,btn){
     // The mutation response is the authoritative first active snapshot. Paint
     // and poll from it instead of making queue success depend on a second read.
     const file=DV_FILE_PAGE_FILES.find(candidate=>exactWireId(candidate)===String(id));
-    const mount=document.getElementById(`dv-file-${id}`);
     const active=dvConversionIsActive(result&&result.conversion);
     const queued=result&&result.queued===true;
-    if(file&&mount&&result&&result.conversion){
-      mount.innerHTML=dvConversionStateHtml(file,{
+    if(file&&result&&result.conversion){
+      // The repaint removes the menu's offer, and with it the button that has
+      // focus. Close the menu first so focus lands on Manage, not on nothing.
+      // (A Retry pressed in the card is not in the menu and is left alone.)
+      closeManageMenu(btn);
+      paintDvFile(file,{
         conversion:result.conversion,eligible:queued||active,capabilities:{available:true},
-      });
-      mount.dataset.dvActive=active?"true":"false";
+      },active);
     }
     toast(queued?"Dolby Vision conversion queued":active
       ?"Dolby Vision conversion is already active":"Dolby Vision conversion was not queued");
@@ -773,16 +795,9 @@ async function viewItem(id,isCurrent=()=>true){
 // Classic's item body — byte-for-byte what this app has always emitted.
 function classicItemBody(p){
   const d={files:p.files, ancestors:p.ancestors, children:p.children};
-  const it=p.item, id=p.id, editable=p.editable;
+  const it=p.item;
   const channelBtn=["movie","show","episode"].includes(it.kind)
     ? `<button class="ghost" onclick='makeLibraryChannelFromItem(${it.id},${esc(JSON.stringify(it.kind))},${esc(JSON.stringify(it.title))})'>Make a channel</button>`:"";
-  // Offered on every item, not only the ones that look broken: an admin who
-  // wants a different poster than the one that landed has no other way to ask
-  // for it short of refreshing the whole library.
-  const artBtn = ME&&ME.is_admin
-    ? ` <button class="ghost sm" title="Re-fetch this item's poster and backdrop" aria-label="Refresh artwork" onclick="refreshArtwork('${exactWireId(it)}',this)">⟳ Refresh artwork</button>`
-    : '';
-
   // Breadcrumb trail: Home / <list you came from> / Show / Season / …, every
   // level clickable. The middle entry is what makes "back" return to the full
   // Movies page rather than dumping you at Home.
@@ -790,13 +805,16 @@ function classicItemBody(p){
     .concat(NAV_ORIGIN?[{href:NAV_ORIGIN.href,label:NAV_ORIGIN.label}]:[])
     .concat((d.ancestors||[]).map(a=>({href:`#/item/${exactWireId(a)}`,label:a.title})))
     .concat([{label:it.title}]);
-  const crumbs=pageHead(trail);
+  const crumbs=pageHead(trail,"",itemManageMenu(p));
 
   const best=p.best, multi=p.multi, runtime=p.runtime;
+  // The time line under Play states the runtime; the pill says it only on a
+  // page that has no such line.
+  const playInfo=itemPlayInfo(p);
   const chips=[];
   if(it.recorded_at){ chips.push(`<span>${esc(fmtDate(it.recorded_at))}</span>`); }
   { const span=itemSpanText(p); if(span) chips.push(`<span>${esc(span)}</span>`); }
-  if(runtime) chips.push(`<span>${fmtDur(runtime)}</span>`);
+  if(runtime&&!playInfo) chips.push(`<span>${fmtDur(runtime)}</span>`);
   if(it.kind) chips.push(`<span>${esc(itemKindLabel(it))}</span>`);
   // A container has no watch flag of its own, so say what it's made of:
   // "3 of 10 watched" is the thing the mark-watched buttons below act on.
@@ -826,8 +844,7 @@ function classicItemBody(p){
         <button class="btnplay" onclick='${playCall(p,playable,start)}'>▶ ${resume?`Resume · ${fmtDur(resume)}`:'Play audiobook'}</button>
         ${resume?`<button class="ghost" data-remote-start-over onclick='${playCall(p,p.files.find(f=>f.available),0)}'>Start over</button>`:''}
         ${watchBtn}${channelBtn}</div>`;
-      const rem=resume?Math.max(0,runtime-resume):runtime, pend=endsAt(rem);
-      if(rem) body+=`<div class="playinfo">${resume?fmtDur(rem)+" left":fmtDur(rem)}${pend?" · ends ~"+pend:""}</div>`;
+      body+=playInfo;
     } else {
       body+=`<div class="filemissing">⚠ No audiobook part is currently available on the server.</div><div class="actions">${watchBtn}</div>`;
     }
@@ -851,8 +868,7 @@ function classicItemBody(p){
         <button class="btnplay" onclick='${playCall(p,playable,resume)}'>▶ ${resume?`Resume · ${fmtDur(resume)}`:'Play'}</button>
         ${resume?`<button class="ghost" data-remote-start-over onclick='${playCall(p,playable,0)}'>Start over</button>`:''}
         ${watchBtn}${channelBtn}</div>`;
-      const pdur=playable.duration_ms||runtime||0, prem=resume?Math.max(0,pdur-resume):pdur, pend=endsAt(prem);
-      if(prem) body+=`<div class="playinfo">${resume?fmtDur(prem)+" left":fmtDur(prem)}${pend?" · ends ~"+pend:""}</div>`;
+      body+=playInfo;
     } else {
       const p=best.missing_path;
       body+=`<div class="filemissing">⚠ This file is missing on the server, so it can’t be played — its library path may be unmounted, moved, or renamed${ME.is_admin&&p?`:<br><code>${esc(p)}</code>`:'.'}</div><div class="actions">${watchBtn}${channelBtn}</div>`;
@@ -865,7 +881,7 @@ function classicItemBody(p){
       const header=(multi||miss)
         ? `<div class="vh"><span class="vbadges">${specBadges(v)||`<span class="vt">${esc(v.filename)}</span>`}${miss?'<span class="missbadge">missing</span>':''}</span>${(!miss&&multi)?`<button class="ghost sm" data-remote-file="${esc(v.id)}" data-remote-file-start="resume" onclick='${playCall(p,v,resume)}'>▶ Play</button>`:''}</div>`
         : '';
-      return `<div class="version">${header}${specBlock(v)}${miss&&ME.is_admin&&v.missing_path?`<div class="problem">${esc(v.missing_path)}</div>`:''}${unprobedNote(v,it.id)}${dvFileActionMount(v)}${fileAdminActions(v,it.id)}</div>`;
+      return `<div class="version">${header}${specBlock(v)}${miss&&ME.is_admin&&v.missing_path?`<div class="problem">${esc(v.missing_path)}</div>`:''}${unprobedNote(v,it.id)}${dvFileActionMount(v)}</div>`;
     }).join("");
   } else if(p.shape==="episodes"){
     // Season: episodes as a list.
@@ -890,7 +906,7 @@ function classicItemBody(p){
   return `<div class="hero">${bg}
     <div class="dwrap">
       <div class="poster">${artHtml(it)}</div>
-      <div class="dhead">${crumbs}<h1>${itemTitleHtml(it)}${editable?` <button class="ghost sm" title="Edit details" aria-label="Edit details" onclick='openEdit(${esc(JSON.stringify(it))})'>✎ Edit</button>`:''}${artBtn}${p.canFixMatch?fixMatchButton(p):""}</h1>${bookByline(it)}
+      <div class="dhead">${crumbs}<h1>${itemTitleHtml(it)}</h1>${bookByline(it)}
         <div class="chips">${chips.join("")}</div>
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

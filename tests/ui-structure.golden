@@ -1410,10 +1410,10 @@ catalog|item@1280x860|dom|dd > div.trks|1
 catalog|item@1280x860|dom|dd > span.live.mode-chip[text]|1
 catalog|item@1280x860|dom|dd > span.mode-detail[text]|1
 catalog|item@1280x860|dom|dd#picture-<id> > div.pic|1
+catalog|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
+catalog|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
 catalog|item@1280x860|dom|details.prep-group > div.prep-group-items|5
 catalog|item@1280x860|dom|details.prep-group > summary|5
-catalog|item@1280x860|dom|details.px-admin.setdetails.th-admin > div.setdetails-body|1
-catalog|item@1280x860|dom|details.px-admin.setdetails.th-admin > summary[text]|1
 catalog|item@1280x860|dom|div > div.prep-eyebrow[text]|1
 catalog|item@1280x860|dom|div > h2[text]|2
 catalog|item@1280x860|dom|div > h3[text]|10
@@ -1443,7 +1443,7 @@ catalog|item@1280x860|dom|div.analysis-actions > button.ghost.sm[text]|1
 catalog|item@1280x860|dom|div.analysis-brief-head > div.analysis-actions|1
 catalog|item@1280x860|dom|div.analysis-brief-head > div|1
 catalog|item@1280x860|dom|div.analysis-brief.px-admin.th-admin > div.analysis-brief-head|1
-catalog|item@1280x860|dom|div.chips > span[text]|2
+catalog|item@1280x860|dom|div.chips > span[text]|1
 catalog|item@1280x860|dom|div.crumbs > a[text]|1
 catalog|item@1280x860|dom|div.crumbs > span.cur[text]|1
 catalog|item@1280x860|dom|div.crumbs > span.sep[text]|1
@@ -1462,12 +1462,19 @@ catalog|item@1280x860|dom|div.facts > span.fact.wide|1
 catalog|item@1280x860|dom|div.facts > span.fact|7
 catalog|item@1280x860|dom|div.hero.px-hero.px-noart > div.dwrap|1
 catalog|item@1280x860|dom|div.hero.px-hero.px-noart > div.px-scrim[aria-hidden=true]|1
+catalog|item@1280x860|dom|div.manage-group > button[type=button text]|3
+catalog|item@1280x860|dom|div.manage-group > p.manage-hint[text]|1
+catalog|item@1280x860|dom|div.manage-menu > div.manage-group|2
 catalog|item@1280x860|dom|div.media-preparation-layout > aside.media-preparation-side[aria-label=*]|1
 catalog|item@1280x860|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 catalog|item@1280x860|dom|div.pagehead > div.phnav|1
 catalog|item@1280x860|dom|div.phnav > a.pgback[aria-label=* text]|1
+catalog|item@1280x860|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 catalog|item@1280x860|dom|div.phnav > div.crumbs|1
 catalog|item@1280x860|dom|div.pic > span.pic-now[text]|1
+catalog|item@1280x860|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
+catalog|item@1280x860|dom|div.playinfo[text] > b[text]|1
+catalog|item@1280x860|dom|div.playinfo[text] > div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*]|1
 catalog|item@1280x860|dom|div.poster > div.art.ph[text]|1
 catalog|item@1280x860|dom|div.prep-group-items > div.prep-row|10
 catalog|item@1280x860|dom|div.prep-heading > button.ghost.sm[text]|1
@@ -1491,20 +1498,15 @@ catalog|item@1280x860|dom|div.px-pop > button.ghost.profile.sm|1
 catalog|item@1280x860|dom|div.px-pop > div#lookmenu.amenu.lookmenu|1
 catalog|item@1280x860|dom|div.px-pop > div#profilemenu.amenu|1
 catalog|item@1280x860|dom|div.px-user > div.px-pop|1
-catalog|item@1280x860|dom|div.setdetails-body > button.ghost.sm[text]|1
-catalog|item@1280x860|dom|div.setdetails-body > p.hint[text]|1
 catalog|item@1280x860|dom|div.trks > span.on.trk[text]|1
 catalog|item@1280x860|dom|div.vbadges > span.codec.vbadge[text]|1
 catalog|item@1280x860|dom|div.vbadges > span.res.vbadge[text]|1
-catalog|item@1280x860|dom|div.version > details.px-admin.setdetails.th-admin|1
 catalog|item@1280x860|dom|div.version > div.media-preparation-layout|1
 catalog|item@1280x860|dom|dl.specs > dd#picture-<id>|1
 catalog|item@1280x860|dom|dl.specs > dd|5
 catalog|item@1280x860|dom|dl.specs > dt[text]|6
 catalog|item@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 catalog|item@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
-catalog|item@1280x860|dom|h1[text] > button.ghost.px-admin.sm[aria-label=* text]|1
-catalog|item@1280x860|dom|h1[text] > button.ghost.px-admin.sm[type=button text]|1
 catalog|item@1280x860|dom|main#main > div.hero.px-hero.px-noart|1
 catalog|item@1280x860|dom|main#main > div.px-detail|1
 catalog|item@1280x860|dom|nav.px-nav > a|3
@@ -1533,6 +1535,7 @@ catalog|item@1280x860|dom|span.on.trk[text] > span.tdef[text]|1
 catalog|item@1280x860|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 catalog|item@1280x860|dom|summary > span.prep-count[aria-label=* text]|5
 catalog|item@1280x860|dom|summary > span[text]|5
+catalog|item@1280x860|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
 catalog|item@1280x860|dom|svg.material-icon[aria-hidden=true] > path|2
 catalog|item@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|3
 catalog|item@1280x860|dom|svg.px-ico[aria-hidden=true] > path|15
@@ -1555,25 +1558,23 @@ catalog|item@1280x860|focus|013|button.ghost.sm.lookbtn "Appearance"
 catalog|item@1280x860|focus|014|button.ghost.sm.profile "Account"
 catalog|item@1280x860|focus|015|a.pgback "Back to Home"
 catalog|item@1280x860|focus|016|a "Home"
-catalog|item@1280x860|focus|017|button.ghost.sm.px-admin "Refresh artwork"
-catalog|item@1280x860|focus|018|button.ghost.sm.px-admin "Fix Match"
-catalog|item@1280x860|focus|019|button.ghost.sm.tag-add "+ Add tag"
-catalog|item@1280x860|focus|020|button.btnplay "▶ Resume · 7s"
-catalog|item@1280x860|focus|021|button.ghost "Start over"
-catalog|item@1280x860|focus|022|button.ghost.sm "Mark watched"
-catalog|item@1280x860|focus|023|button.ghost.sm.listtoggle "Watchlist"
-catalog|item@1280x860|focus|024|button.ghost.sm.listtoggle.fav "Add to favorites"
-catalog|item@1280x860|focus|025|button.ghost.sm "Refresh status"
-catalog|item@1280x860|focus|026|summary "Pending 3"
-catalog|item@1280x860|focus|027|summary "On demand 1"
-catalog|item@1280x860|focus|028|summary "Done & ready 1"
-catalog|item@1280x860|focus|029|summary "Off 3"
-catalog|item@1280x860|focus|030|summary "Not needed 2"
-catalog|item@1280x860|focus|031|button.ghost.sm "Analyze now"
-catalog|item@1280x860|focus|032|a.ghost.sm "View queue"
-catalog|item@1280x860|focus|033|button.ghost.sm "+ English"
-catalog|item@1280x860|focus|034|summary "More actions"
-catalog|item@1280x860|focus|035|<wrap>
+catalog|item@1280x860|focus|017|summary "Manage Heat"
+catalog|item@1280x860|focus|018|button.ghost.sm.tag-add "+ Add tag"
+catalog|item@1280x860|focus|019|button.btnplay "▶ Resume · 7s"
+catalog|item@1280x860|focus|020|button.ghost "Start over"
+catalog|item@1280x860|focus|021|button.ghost.sm "Mark watched"
+catalog|item@1280x860|focus|022|button.ghost.sm.listtoggle "Watchlist"
+catalog|item@1280x860|focus|023|button.ghost.sm.listtoggle.fav "Add to favorites"
+catalog|item@1280x860|focus|024|button.ghost.sm "Refresh status"
+catalog|item@1280x860|focus|025|summary "Pending 3"
+catalog|item@1280x860|focus|026|summary "On demand 1"
+catalog|item@1280x860|focus|027|summary "Done & ready 1"
+catalog|item@1280x860|focus|028|summary "Off 3"
+catalog|item@1280x860|focus|029|summary "Not needed 2"
+catalog|item@1280x860|focus|030|button.ghost.sm "Analyze now"
+catalog|item@1280x860|focus|031|a.ghost.sm "View queue"
+catalog|item@1280x860|focus|032|button.ghost.sm "+ English"
+catalog|item@1280x860|focus|033|<wrap>
 catalog|item@1280x860|req|GET /api/v1/activity|2
 catalog|item@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|item@1280x860|req|GET /api/v1/dvr/overview|1
@@ -1619,10 +1620,10 @@ catalog|item@390x780|dom|dd > div.trks|1
 catalog|item@390x780|dom|dd > span.live.mode-chip[text]|1
 catalog|item@390x780|dom|dd > span.mode-detail[text]|1
 catalog|item@390x780|dom|dd#picture-<id> > div.pic|1
+catalog|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
+catalog|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
 catalog|item@390x780|dom|details.prep-group > div.prep-group-items|5
 catalog|item@390x780|dom|details.prep-group > summary|5
-catalog|item@390x780|dom|details.px-admin.setdetails.th-admin > div.setdetails-body|1
-catalog|item@390x780|dom|details.px-admin.setdetails.th-admin > summary[text]|1
 catalog|item@390x780|dom|div > div.prep-eyebrow[text]|1
 catalog|item@390x780|dom|div > h2[text]|2
 catalog|item@390x780|dom|div > h3[text]|10
@@ -1652,7 +1653,7 @@ catalog|item@390x780|dom|div.analysis-actions > button.ghost.sm[text]|1
 catalog|item@390x780|dom|div.analysis-brief-head > div.analysis-actions|1
 catalog|item@390x780|dom|div.analysis-brief-head > div|1
 catalog|item@390x780|dom|div.analysis-brief.px-admin.th-admin > div.analysis-brief-head|1
-catalog|item@390x780|dom|div.chips > span[text]|2
+catalog|item@390x780|dom|div.chips > span[text]|1
 catalog|item@390x780|dom|div.crumbs > a[text]|1
 catalog|item@390x780|dom|div.crumbs > span.cur[text]|1
 catalog|item@390x780|dom|div.crumbs > span.sep[text]|1
@@ -1671,12 +1672,19 @@ catalog|item@390x780|dom|div.facts > span.fact.wide|1
 catalog|item@390x780|dom|div.facts > span.fact|7
 catalog|item@390x780|dom|div.hero.px-hero.px-noart > div.dwrap|1
 catalog|item@390x780|dom|div.hero.px-hero.px-noart > div.px-scrim[aria-hidden=true]|1
+catalog|item@390x780|dom|div.manage-group > button[type=button text]|3
+catalog|item@390x780|dom|div.manage-group > p.manage-hint[text]|1
+catalog|item@390x780|dom|div.manage-menu > div.manage-group|2
 catalog|item@390x780|dom|div.media-preparation-layout > aside.media-preparation-side[aria-label=*]|1
 catalog|item@390x780|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 catalog|item@390x780|dom|div.pagehead > div.phnav|1
 catalog|item@390x780|dom|div.phnav > a.pgback[aria-label=* text]|1
+catalog|item@390x780|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 catalog|item@390x780|dom|div.phnav > div.crumbs|1
 catalog|item@390x780|dom|div.pic > span.pic-now[text]|1
+catalog|item@390x780|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
+catalog|item@390x780|dom|div.playinfo[text] > b[text]|1
+catalog|item@390x780|dom|div.playinfo[text] > div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*]|1
 catalog|item@390x780|dom|div.poster > div.art.ph[text]|1
 catalog|item@390x780|dom|div.prep-group-items > div.prep-row|10
 catalog|item@390x780|dom|div.prep-heading > button.ghost.sm[text]|1
@@ -1700,20 +1708,15 @@ catalog|item@390x780|dom|div.px-pop > button.ghost.profile.sm|1
 catalog|item@390x780|dom|div.px-pop > div#lookmenu.amenu.lookmenu|1
 catalog|item@390x780|dom|div.px-pop > div#profilemenu.amenu|1
 catalog|item@390x780|dom|div.px-user > div.px-pop|1
-catalog|item@390x780|dom|div.setdetails-body > button.ghost.sm[text]|1
-catalog|item@390x780|dom|div.setdetails-body > p.hint[text]|1
 catalog|item@390x780|dom|div.trks > span.on.trk[text]|1
 catalog|item@390x780|dom|div.vbadges > span.codec.vbadge[text]|1
 catalog|item@390x780|dom|div.vbadges > span.res.vbadge[text]|1
-catalog|item@390x780|dom|div.version > details.px-admin.setdetails.th-admin|1
 catalog|item@390x780|dom|div.version > div.media-preparation-layout|1
 catalog|item@390x780|dom|dl.specs > dd#picture-<id>|1
 catalog|item@390x780|dom|dl.specs > dd|5
 catalog|item@390x780|dom|dl.specs > dt[text]|6
 catalog|item@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 catalog|item@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
-catalog|item@390x780|dom|h1[text] > button.ghost.px-admin.sm[aria-label=* text]|1
-catalog|item@390x780|dom|h1[text] > button.ghost.px-admin.sm[type=button text]|1
 catalog|item@390x780|dom|main#main > div.hero.px-hero.px-noart|1
 catalog|item@390x780|dom|main#main > div.px-detail|1
 catalog|item@390x780|dom|nav.px-nav > a|3
@@ -1742,6 +1745,7 @@ catalog|item@390x780|dom|span.on.trk[text] > span.tdef[text]|1
 catalog|item@390x780|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 catalog|item@390x780|dom|summary > span.prep-count[aria-label=* text]|5
 catalog|item@390x780|dom|summary > span[text]|5
+catalog|item@390x780|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
 catalog|item@390x780|dom|svg.material-icon[aria-hidden=true] > path|2
 catalog|item@390x780|dom|svg.px-ico[aria-hidden=true] > circle|3
 catalog|item@390x780|dom|svg.px-ico[aria-hidden=true] > path|15
@@ -1754,32 +1758,30 @@ catalog|item@390x780|focus|003|button.ghost.sm.lookbtn "Appearance"
 catalog|item@390x780|focus|004|button.ghost.sm.profile "Account"
 catalog|item@390x780|focus|005|a.pgback "Back to Home"
 catalog|item@390x780|focus|006|a "Home"
-catalog|item@390x780|focus|007|button.ghost.sm.px-admin "Refresh artwork"
-catalog|item@390x780|focus|008|button.ghost.sm.px-admin "Fix Match"
-catalog|item@390x780|focus|009|button.ghost.sm.tag-add "+ Add tag"
-catalog|item@390x780|focus|010|button.btnplay "▶ Resume · 7s"
-catalog|item@390x780|focus|011|button.ghost "Start over"
-catalog|item@390x780|focus|012|button.ghost.sm "Mark watched"
-catalog|item@390x780|focus|013|button.ghost.sm.listtoggle "Watchlist"
-catalog|item@390x780|focus|014|button.ghost.sm.listtoggle.fav "Add to favorites"
-catalog|item@390x780|focus|015|button.ghost.sm "Refresh status"
-catalog|item@390x780|focus|016|summary "Pending 3"
-catalog|item@390x780|focus|017|summary "On demand 1"
-catalog|item@390x780|focus|018|summary "Done & ready 1"
-catalog|item@390x780|focus|019|summary "Off 3"
-catalog|item@390x780|focus|020|summary "Not needed 2"
-catalog|item@390x780|focus|021|button.ghost.sm "Analyze now"
-catalog|item@390x780|focus|022|a.ghost.sm "View queue"
-catalog|item@390x780|focus|023|button.ghost.sm "+ English"
-catalog|item@390x780|focus|024|summary "More actions"
-catalog|item@390x780|focus|025|a.px-tab "Home"
-catalog|item@390x780|focus|026|a.px-tab "Channels"
-catalog|item@390x780|focus|027|a.px-tab "Recordings"
-catalog|item@390x780|focus|028|button.px-tab "Libraries"
-catalog|item@390x780|focus|029|button.px-tab "Search"
-catalog|item@390x780|focus|030|a.px-tab "Shared"
-catalog|item@390x780|focus|031|a.px-tab "Activity"
-catalog|item@390x780|focus|032|<wrap>
+catalog|item@390x780|focus|007|summary "Manage Heat"
+catalog|item@390x780|focus|008|button.ghost.sm.tag-add "+ Add tag"
+catalog|item@390x780|focus|009|button.btnplay "▶ Resume · 7s"
+catalog|item@390x780|focus|010|button.ghost "Start over"
+catalog|item@390x780|focus|011|button.ghost.sm "Mark watched"
+catalog|item@390x780|focus|012|button.ghost.sm.listtoggle "Watchlist"
+catalog|item@390x780|focus|013|button.ghost.sm.listtoggle.fav "Add to favorites"
+catalog|item@390x780|focus|014|button.ghost.sm "Refresh status"
+catalog|item@390x780|focus|015|summary "Pending 3"
+catalog|item@390x780|focus|016|summary "On demand 1"
+catalog|item@390x780|focus|017|summary "Done & ready 1"
+catalog|item@390x780|focus|018|summary "Off 3"
+catalog|item@390x780|focus|019|summary "Not needed 2"
+catalog|item@390x780|focus|020|button.ghost.sm "Analyze now"
+catalog|item@390x780|focus|021|a.ghost.sm "View queue"
+catalog|item@390x780|focus|022|button.ghost.sm "+ English"
+catalog|item@390x780|focus|023|a.px-tab "Home"
+catalog|item@390x780|focus|024|a.px-tab "Channels"
+catalog|item@390x780|focus|025|a.px-tab "Recordings"
+catalog|item@390x780|focus|026|button.px-tab "Libraries"
+catalog|item@390x780|focus|027|button.px-tab "Search"
+catalog|item@390x780|focus|028|a.px-tab "Shared"
+catalog|item@390x780|focus|029|a.px-tab "Activity"
+catalog|item@390x780|focus|030|<wrap>
 catalog|item@390x780|req|GET /api/v1/activity|2
 catalog|item@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|item@390x780|req|GET /api/v1/dvr/overview|1
@@ -5087,10 +5089,10 @@ classic|item@1280x860|dom|dd > div.trks|1
 classic|item@1280x860|dom|dd > span.live.mode-chip[text]|1
 classic|item@1280x860|dom|dd > span.mode-detail[text]|1
 classic|item@1280x860|dom|dd#picture-<id> > div.pic|1
+classic|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
+classic|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
 classic|item@1280x860|dom|details.prep-group > div.prep-group-items|5
 classic|item@1280x860|dom|details.prep-group > summary|5
-classic|item@1280x860|dom|details.px-admin.setdetails.th-admin > div.setdetails-body|1
-classic|item@1280x860|dom|details.px-admin.setdetails.th-admin > summary[text]|1
 classic|item@1280x860|dom|div > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
 classic|item@1280x860|dom|div > button.ghost.profile.sm|1
 classic|item@1280x860|dom|div > div#lookmenu.amenu.lookmenu|1
@@ -5115,7 +5117,7 @@ classic|item@1280x860|dom|div.analysis-actions > button.ghost.sm[text]|1
 classic|item@1280x860|dom|div.analysis-brief-head > div.analysis-actions|1
 classic|item@1280x860|dom|div.analysis-brief-head > div|1
 classic|item@1280x860|dom|div.analysis-brief.px-admin.th-admin > div.analysis-brief-head|1
-classic|item@1280x860|dom|div.chips > span[text]|3
+classic|item@1280x860|dom|div.chips > span[text]|2
 classic|item@1280x860|dom|div.crumbs > a[text]|1
 classic|item@1280x860|dom|div.crumbs > span.cur[text]|1
 classic|item@1280x860|dom|div.crumbs > span.sep[text]|1
@@ -5135,12 +5137,19 @@ classic|item@1280x860|dom|div.facts > span.fact|7
 classic|item@1280x860|dom|div.hero > div.dwrap|1
 classic|item@1280x860|dom|div.layout-frame > header.top|1
 classic|item@1280x860|dom|div.layout-frame > main#main|1
+classic|item@1280x860|dom|div.manage-group > button[type=button text]|3
+classic|item@1280x860|dom|div.manage-group > p.manage-hint[text]|1
+classic|item@1280x860|dom|div.manage-menu > div.manage-group|2
 classic|item@1280x860|dom|div.media-preparation-layout > aside.media-preparation-side[aria-label=*]|1
 classic|item@1280x860|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 classic|item@1280x860|dom|div.pagehead > div.phnav|1
 classic|item@1280x860|dom|div.phnav > a.pgback[aria-label=* text]|1
+classic|item@1280x860|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 classic|item@1280x860|dom|div.phnav > div.crumbs|1
 classic|item@1280x860|dom|div.pic > span.pic-now[text]|1
+classic|item@1280x860|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
+classic|item@1280x860|dom|div.playinfo[text] > b[text]|1
+classic|item@1280x860|dom|div.playinfo[text] > div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*]|1
 classic|item@1280x860|dom|div.poster > div.art.ph[text]|1
 classic|item@1280x860|dom|div.prep-group-items > div.prep-row|10
 classic|item@1280x860|dom|div.prep-heading > button.ghost.sm[text]|1
@@ -5150,22 +5159,17 @@ classic|item@1280x860|dom|div.prep-row > div|10
 classic|item@1280x860|dom|div.prep-row > span.good.prep-badge[text]|1
 classic|item@1280x860|dom|div.prep-row > span.neutral.prep-badge[text]|6
 classic|item@1280x860|dom|div.prep-row > span.prep-badge.warn[text]|3
-classic|item@1280x860|dom|div.setdetails-body > button.ghost.sm[text]|1
-classic|item@1280x860|dom|div.setdetails-body > p.hint[text]|1
 classic|item@1280x860|dom|div.topctl > button.ghost.mobile-search.sm[aria-expanded=false aria-controls=* aria-label=* text]|1
 classic|item@1280x860|dom|div.topctl > div|2
 classic|item@1280x860|dom|div.trks > span.on.trk[text]|1
 classic|item@1280x860|dom|div.vbadges > span.codec.vbadge[text]|1
 classic|item@1280x860|dom|div.vbadges > span.res.vbadge[text]|1
-classic|item@1280x860|dom|div.version > details.px-admin.setdetails.th-admin|1
 classic|item@1280x860|dom|div.version > div.media-preparation-layout|1
 classic|item@1280x860|dom|dl.specs > dd#picture-<id>|1
 classic|item@1280x860|dom|dl.specs > dd|5
 classic|item@1280x860|dom|dl.specs > dt[text]|6
 classic|item@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 classic|item@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
-classic|item@1280x860|dom|h1[text] > button.ghost.sm[aria-label=* text]|1
-classic|item@1280x860|dom|h1[text] > button.ghost.sm[type=button text]|1
 classic|item@1280x860|dom|header.top > a.logo[text]|1
 classic|item@1280x860|dom|header.top > button#dvr-global.dvr-global[aria-label=*]|1
 classic|item@1280x860|dom|header.top > div.topctl|1
@@ -5197,6 +5201,7 @@ classic|item@1280x860|dom|span.on.trk[text] > span.tdef[text]|1
 classic|item@1280x860|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 classic|item@1280x860|dom|summary > span.prep-count[aria-label=* text]|5
 classic|item@1280x860|dom|summary > span[text]|5
+classic|item@1280x860|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
 classic|item@1280x860|dom|svg.material-icon[aria-hidden=true] > path|2
 classic|item@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|1
 classic|item@1280x860|dom|svg.px-ico[aria-hidden=true] > path|1
@@ -5215,26 +5220,24 @@ classic|item@1280x860|focus|010|button.ghost.sm.lookbtn "Appearance"
 classic|item@1280x860|focus|011|button.ghost.sm.profile "Account"
 classic|item@1280x860|focus|012|a.pgback "Back to Home"
 classic|item@1280x860|focus|013|a "Home"
-classic|item@1280x860|focus|014|button.ghost.sm "Refresh artwork"
-classic|item@1280x860|focus|015|button.ghost.sm "Fix Match"
-classic|item@1280x860|focus|016|button.ghost.sm.tag-add "+ Add tag"
-classic|item@1280x860|focus|017|button.btnplay "▶ Resume · 7s"
-classic|item@1280x860|focus|018|button.ghost "Start over"
-classic|item@1280x860|focus|019|button.ghost.sm "Mark watched"
-classic|item@1280x860|focus|020|button.ghost.sm.listtoggle "Watchlist"
-classic|item@1280x860|focus|021|button.ghost.sm.listtoggle.fav "Add to favorites"
-classic|item@1280x860|focus|022|button.ghost "Make a channel"
-classic|item@1280x860|focus|023|button.ghost.sm "Refresh status"
-classic|item@1280x860|focus|024|summary "Pending 3"
-classic|item@1280x860|focus|025|summary "On demand 1"
-classic|item@1280x860|focus|026|summary "Done & ready 1"
-classic|item@1280x860|focus|027|summary "Off 3"
-classic|item@1280x860|focus|028|summary "Not needed 2"
-classic|item@1280x860|focus|029|button.ghost.sm "Analyze now"
-classic|item@1280x860|focus|030|a.ghost.sm "View queue"
-classic|item@1280x860|focus|031|button.ghost.sm "+ English"
-classic|item@1280x860|focus|032|summary "More actions"
-classic|item@1280x860|focus|033|<wrap>
+classic|item@1280x860|focus|014|summary "Manage Heat"
+classic|item@1280x860|focus|015|button.ghost.sm.tag-add "+ Add tag"
+classic|item@1280x860|focus|016|button.btnplay "▶ Resume · 7s"
+classic|item@1280x860|focus|017|button.ghost "Start over"
+classic|item@1280x860|focus|018|button.ghost.sm "Mark watched"
+classic|item@1280x860|focus|019|button.ghost.sm.listtoggle "Watchlist"
+classic|item@1280x860|focus|020|button.ghost.sm.listtoggle.fav "Add to favorites"
+classic|item@1280x860|focus|021|button.ghost "Make a channel"
+classic|item@1280x860|focus|022|button.ghost.sm "Refresh status"
+classic|item@1280x860|focus|023|summary "Pending 3"
+classic|item@1280x860|focus|024|summary "On demand 1"
+classic|item@1280x860|focus|025|summary "Done & ready 1"
+classic|item@1280x860|focus|026|summary "Off 3"
+classic|item@1280x860|focus|027|summary "Not needed 2"
+classic|item@1280x860|focus|028|button.ghost.sm "Analyze now"
+classic|item@1280x860|focus|029|a.ghost.sm "View queue"
+classic|item@1280x860|focus|030|button.ghost.sm "+ English"
+classic|item@1280x860|focus|031|<wrap>
 classic|item@1280x860|req|GET /api/v1/activity|2
 classic|item@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|item@1280x860|req|GET /api/v1/dvr/overview|1
@@ -5269,10 +5272,10 @@ classic|item@390x780|dom|dd > div.trks|1
 classic|item@390x780|dom|dd > span.live.mode-chip[text]|1
 classic|item@390x780|dom|dd > span.mode-detail[text]|1
 classic|item@390x780|dom|dd#picture-<id> > div.pic|1
+classic|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
+classic|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
 classic|item@390x780|dom|details.prep-group > div.prep-group-items|5
 classic|item@390x780|dom|details.prep-group > summary|5
-classic|item@390x780|dom|details.px-admin.setdetails.th-admin > div.setdetails-body|1
-classic|item@390x780|dom|details.px-admin.setdetails.th-admin > summary[text]|1
 classic|item@390x780|dom|div > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
 classic|item@390x780|dom|div > button.ghost.profile.sm|1
 classic|item@390x780|dom|div > div#lookmenu.amenu.lookmenu|1
@@ -5297,7 +5300,7 @@ classic|item@390x780|dom|div.analysis-actions > button.ghost.sm[text]|1
 classic|item@390x780|dom|div.analysis-brief-head > div.analysis-actions|1
 classic|item@390x780|dom|div.analysis-brief-head > div|1
 classic|item@390x780|dom|div.analysis-brief.px-admin.th-admin > div.analysis-brief-head|1
-classic|item@390x780|dom|div.chips > span[text]|3
+classic|item@390x780|dom|div.chips > span[text]|2
 classic|item@390x780|dom|div.crumbs > a[text]|1
 classic|item@390x780|dom|div.crumbs > span.cur[text]|1
 classic|item@390x780|dom|div.crumbs > span.sep[text]|1
@@ -5317,12 +5320,19 @@ classic|item@390x780|dom|div.facts > span.fact|7
 classic|item@390x780|dom|div.hero > div.dwrap|1
 classic|item@390x780|dom|div.layout-frame > header.top|1
 classic|item@390x780|dom|div.layout-frame > main#main|1
+classic|item@390x780|dom|div.manage-group > button[type=button text]|3
+classic|item@390x780|dom|div.manage-group > p.manage-hint[text]|1
+classic|item@390x780|dom|div.manage-menu > div.manage-group|2
 classic|item@390x780|dom|div.media-preparation-layout > aside.media-preparation-side[aria-label=*]|1
 classic|item@390x780|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 classic|item@390x780|dom|div.pagehead > div.phnav|1
 classic|item@390x780|dom|div.phnav > a.pgback[aria-label=* text]|1
+classic|item@390x780|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 classic|item@390x780|dom|div.phnav > div.crumbs|1
 classic|item@390x780|dom|div.pic > span.pic-now[text]|1
+classic|item@390x780|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
+classic|item@390x780|dom|div.playinfo[text] > b[text]|1
+classic|item@390x780|dom|div.playinfo[text] > div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*]|1
 classic|item@390x780|dom|div.poster > div.art.ph[text]|1
 classic|item@390x780|dom|div.prep-group-items > div.prep-row|10
 classic|item@390x780|dom|div.prep-heading > button.ghost.sm[text]|1
@@ -5332,22 +5342,17 @@ classic|item@390x780|dom|div.prep-row > div|10
 classic|item@390x780|dom|div.prep-row > span.good.prep-badge[text]|1
 classic|item@390x780|dom|div.prep-row > span.neutral.prep-badge[text]|6
 classic|item@390x780|dom|div.prep-row > span.prep-badge.warn[text]|3
-classic|item@390x780|dom|div.setdetails-body > button.ghost.sm[text]|1
-classic|item@390x780|dom|div.setdetails-body > p.hint[text]|1
 classic|item@390x780|dom|div.topctl > button.ghost.mobile-search.sm[aria-expanded=false aria-controls=* aria-label=* text]|1
 classic|item@390x780|dom|div.topctl > div|2
 classic|item@390x780|dom|div.trks > span.on.trk[text]|1
 classic|item@390x780|dom|div.vbadges > span.codec.vbadge[text]|1
 classic|item@390x780|dom|div.vbadges > span.res.vbadge[text]|1
-classic|item@390x780|dom|div.version > details.px-admin.setdetails.th-admin|1
 classic|item@390x780|dom|div.version > div.media-preparation-layout|1
 classic|item@390x780|dom|dl.specs > dd#picture-<id>|1
 classic|item@390x780|dom|dl.specs > dd|5
 classic|item@390x780|dom|dl.specs > dt[text]|6
 classic|item@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 classic|item@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
-classic|item@390x780|dom|h1[text] > button.ghost.sm[aria-label=* text]|1
-classic|item@390x780|dom|h1[text] > button.ghost.sm[type=button text]|1
 classic|item@390x780|dom|header.top > a.logo[text]|1
 classic|item@390x780|dom|header.top > button#dvr-global.dvr-global[aria-label=*]|1
 classic|item@390x780|dom|header.top > div.topctl|1
@@ -5379,6 +5384,7 @@ classic|item@390x780|dom|span.on.trk[text] > span.tdef[text]|1
 classic|item@390x780|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 classic|item@390x780|dom|summary > span.prep-count[aria-label=* text]|5
 classic|item@390x780|dom|summary > span[text]|5
+classic|item@390x780|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
 classic|item@390x780|dom|svg.material-icon[aria-hidden=true] > path|2
 classic|item@390x780|dom|svg.px-ico[aria-hidden=true] > circle|1
 classic|item@390x780|dom|svg.px-ico[aria-hidden=true] > path|1
@@ -5396,26 +5402,24 @@ classic|item@390x780|focus|009|button.ghost.sm.lookbtn "Appearance"
 classic|item@390x780|focus|010|button.ghost.sm.profile "Account"
 classic|item@390x780|focus|011|a.pgback "Back to Home"
 classic|item@390x780|focus|012|a "Home"
-classic|item@390x780|focus|013|button.ghost.sm "Refresh artwork"
-classic|item@390x780|focus|014|button.ghost.sm "Fix Match"
-classic|item@390x780|focus|015|button.ghost.sm.tag-add "+ Add tag"
-classic|item@390x780|focus|016|button.btnplay "▶ Resume · 7s"
-classic|item@390x780|focus|017|button.ghost "Start over"
-classic|item@390x780|focus|018|button.ghost.sm "Mark watched"
-classic|item@390x780|focus|019|button.ghost.sm.listtoggle "Watchlist"
-classic|item@390x780|focus|020|button.ghost.sm.listtoggle.fav "Add to favorites"
-classic|item@390x780|focus|021|button.ghost "Make a channel"
-classic|item@390x780|focus|022|button.ghost.sm "Refresh status"
-classic|item@390x780|focus|023|summary "Pending 3"
-classic|item@390x780|focus|024|summary "On demand 1"
-classic|item@390x780|focus|025|summary "Done & ready 1"
-classic|item@390x780|focus|026|summary "Off 3"
-classic|item@390x780|focus|027|summary "Not needed 2"
-classic|item@390x780|focus|028|button.ghost.sm "Analyze now"
-classic|item@390x780|focus|029|a.ghost.sm "View queue"
-classic|item@390x780|focus|030|button.ghost.sm "+ English"
-classic|item@390x780|focus|031|summary "More actions"
-classic|item@390x780|focus|032|<wrap>
+classic|item@390x780|focus|013|summary "Manage Heat"
+classic|item@390x780|focus|014|button.ghost.sm.tag-add "+ Add tag"
+classic|item@390x780|focus|015|button.btnplay "▶ Resume · 7s"
+classic|item@390x780|focus|016|button.ghost "Start over"
+classic|item@390x780|focus|017|button.ghost.sm "Mark watched"
+classic|item@390x780|focus|018|button.ghost.sm.listtoggle "Watchlist"
+classic|item@390x780|focus|019|button.ghost.sm.listtoggle.fav "Add to favorites"
+classic|item@390x780|focus|020|button.ghost "Make a channel"
+classic|item@390x780|focus|021|button.ghost.sm "Refresh status"
+classic|item@390x780|focus|022|summary "Pending 3"
+classic|item@390x780|focus|023|summary "On demand 1"
+classic|item@390x780|focus|024|summary "Done & ready 1"
+classic|item@390x780|focus|025|summary "Off 3"
+classic|item@390x780|focus|026|summary "Not needed 2"
+classic|item@390x780|focus|027|button.ghost.sm "Analyze now"
+classic|item@390x780|focus|028|a.ghost.sm "View queue"
+classic|item@390x780|focus|029|button.ghost.sm "+ English"
+classic|item@390x780|focus|030|<wrap>
 classic|item@390x780|req|GET /api/v1/activity|2
 classic|item@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|item@390x780|req|GET /api/v1/dvr/overview|1
@@ -8751,12 +8755,12 @@ marquee|item@1280x860|dom|dd > div.trks|1
 marquee|item@1280x860|dom|dd > span.live.mode-chip[text]|1
 marquee|item@1280x860|dom|dd > span.mode-detail[text]|1
 marquee|item@1280x860|dom|dd#picture-<id> > div.pic|1
+marquee|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
+marquee|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
 marquee|item@1280x860|dom|details.mq-tech > div.version|1
 marquee|item@1280x860|dom|details.mq-tech > summary[text]|1
 marquee|item@1280x860|dom|details.prep-group > div.prep-group-items|5
 marquee|item@1280x860|dom|details.prep-group > summary|5
-marquee|item@1280x860|dom|details.px-admin.setdetails.th-admin > div.setdetails-body|1
-marquee|item@1280x860|dom|details.px-admin.setdetails.th-admin > summary[text]|1
 marquee|item@1280x860|dom|div > div.prep-eyebrow[text]|1
 marquee|item@1280x860|dom|div > h2[text]|2
 marquee|item@1280x860|dom|div > h3[text]|10
@@ -8779,7 +8783,7 @@ marquee|item@1280x860|dom|div.analysis-actions > button.ghost.sm[text]|1
 marquee|item@1280x860|dom|div.analysis-brief-head > div.analysis-actions|1
 marquee|item@1280x860|dom|div.analysis-brief-head > div|1
 marquee|item@1280x860|dom|div.analysis-brief.px-admin.th-admin > div.analysis-brief-head|1
-marquee|item@1280x860|dom|div.chips.mq-meta > span[text]|3
+marquee|item@1280x860|dom|div.chips.mq-meta > span[text]|2
 marquee|item@1280x860|dom|div.crumbs > a[text]|1
 marquee|item@1280x860|dom|div.crumbs > span.cur[text]|1
 marquee|item@1280x860|dom|div.crumbs > span.sep[text]|1
@@ -8798,6 +8802,9 @@ marquee|item@1280x860|dom|div.dwrap > div.poster|1
 marquee|item@1280x860|dom|div.facts > span.fact.wide|1
 marquee|item@1280x860|dom|div.facts > span.fact|7
 marquee|item@1280x860|dom|div.hero > div.dwrap|1
+marquee|item@1280x860|dom|div.manage-group > button[type=button text]|3
+marquee|item@1280x860|dom|div.manage-group > p.manage-hint[text]|1
+marquee|item@1280x860|dom|div.manage-menu > div.manage-group|2
 marquee|item@1280x860|dom|div.media-preparation-layout > aside.media-preparation-side[aria-label=*]|1
 marquee|item@1280x860|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 marquee|item@1280x860|dom|div.mq-ctl > a.mq-link.mq-tab.mq-tv-settings|1
@@ -8823,8 +8830,12 @@ marquee|item@1280x860|dom|div.mq-status > span#activity.activity.on|1
 marquee|item@1280x860|dom|div.mq-top-lead > a.mq-brand.mq-top-brand|1
 marquee|item@1280x860|dom|div.pagehead > div.phnav|1
 marquee|item@1280x860|dom|div.phnav > a.pgback[aria-label=* text]|1
+marquee|item@1280x860|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 marquee|item@1280x860|dom|div.phnav > div.crumbs|1
 marquee|item@1280x860|dom|div.pic > span.pic-now[text]|1
+marquee|item@1280x860|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
+marquee|item@1280x860|dom|div.playinfo[text] > b[text]|1
+marquee|item@1280x860|dom|div.playinfo[text] > div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*]|1
 marquee|item@1280x860|dom|div.poster > div.art.ph[text]|1
 marquee|item@1280x860|dom|div.prep-group-items > div.prep-row|10
 marquee|item@1280x860|dom|div.prep-heading > button.ghost.sm[text]|1
@@ -8834,18 +8845,13 @@ marquee|item@1280x860|dom|div.prep-row > div|10
 marquee|item@1280x860|dom|div.prep-row > span.good.prep-badge[text]|1
 marquee|item@1280x860|dom|div.prep-row > span.neutral.prep-badge[text]|6
 marquee|item@1280x860|dom|div.prep-row > span.prep-badge.warn[text]|3
-marquee|item@1280x860|dom|div.setdetails-body > button.ghost.sm[text]|1
-marquee|item@1280x860|dom|div.setdetails-body > p.hint[text]|1
 marquee|item@1280x860|dom|div.trks > span.on.trk[text]|1
-marquee|item@1280x860|dom|div.version > details.px-admin.setdetails.th-admin|1
 marquee|item@1280x860|dom|div.version > div.media-preparation-layout|1
 marquee|item@1280x860|dom|dl.specs > dd#picture-<id>|1
 marquee|item@1280x860|dom|dl.specs > dd|5
 marquee|item@1280x860|dom|dl.specs > dt[text]|6
 marquee|item@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 marquee|item@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
-marquee|item@1280x860|dom|h1[text] > button.ghost.sm[aria-label=* text]|1
-marquee|item@1280x860|dom|h1[text] > button.ghost.sm[type=button text]|1
 marquee|item@1280x860|dom|header.mq-top > div.mq-ctl|1
 marquee|item@1280x860|dom|header.mq-top > div.mq-top-lead|1
 marquee|item@1280x860|dom|header.mq-top > form#header-search.search[role=search]|1
@@ -8887,6 +8893,7 @@ marquee|item@1280x860|dom|span.on.trk[text] > span.tdef[text]|1
 marquee|item@1280x860|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 marquee|item@1280x860|dom|summary > span.prep-count[aria-label=* text]|5
 marquee|item@1280x860|dom|summary > span[text]|5
+marquee|item@1280x860|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
 marquee|item@1280x860|dom|svg.material-icon[aria-hidden=true] > path|3
 marquee|item@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|6
 marquee|item@1280x860|dom|svg.px-ico[aria-hidden=true] > path|23
@@ -8910,18 +8917,17 @@ marquee|item@1280x860|focus|014|button.ghost.sm.lookbtn "Appearance"
 marquee|item@1280x860|focus|015|button.ghost.sm.profile "Account"
 marquee|item@1280x860|focus|016|a.pgback "Back to Home"
 marquee|item@1280x860|focus|017|a "Home"
-marquee|item@1280x860|focus|018|button.ghost.sm "Refresh artwork"
-marquee|item@1280x860|focus|019|button.ghost.sm "Fix Match"
-marquee|item@1280x860|focus|020|button.ghost.sm.tag-add "+ Add tag"
-marquee|item@1280x860|focus|021|button.btnplay "▶ Resume · 7s"
-marquee|item@1280x860|focus|022|button.ghost "Start over"
-marquee|item@1280x860|focus|023|button.ghost.sm "Mark watched"
-marquee|item@1280x860|focus|024|button.ghost.sm.listtoggle "Watchlist"
-marquee|item@1280x860|focus|025|button.ghost.sm.listtoggle.fav "Add to favorites"
-marquee|item@1280x860|focus|026|button.ghost "Make a channel"
-marquee|item@1280x860|focus|027|button.mq-selection "Audio, subtitles and version — change"
-marquee|item@1280x860|focus|028|summary "Technical details"
-marquee|item@1280x860|focus|029|<wrap>
+marquee|item@1280x860|focus|018|summary "Manage Heat"
+marquee|item@1280x860|focus|019|button.ghost.sm.tag-add "+ Add tag"
+marquee|item@1280x860|focus|020|button.btnplay "▶ Resume · 7s"
+marquee|item@1280x860|focus|021|button.ghost "Start over"
+marquee|item@1280x860|focus|022|button.ghost.sm "Mark watched"
+marquee|item@1280x860|focus|023|button.ghost.sm.listtoggle "Watchlist"
+marquee|item@1280x860|focus|024|button.ghost.sm.listtoggle.fav "Add to favorites"
+marquee|item@1280x860|focus|025|button.ghost "Make a channel"
+marquee|item@1280x860|focus|026|button.mq-selection "Audio, subtitles and version — change"
+marquee|item@1280x860|focus|027|summary "Technical details"
+marquee|item@1280x860|focus|028|<wrap>
 marquee|item@1280x860|req|GET /api/v1/activity|2
 marquee|item@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|item@1280x860|req|GET /api/v1/dvr/overview|1
@@ -8986,12 +8992,12 @@ marquee|item@390x780|dom|dd > div.trks|1
 marquee|item@390x780|dom|dd > span.live.mode-chip[text]|1
 marquee|item@390x780|dom|dd > span.mode-detail[text]|1
 marquee|item@390x780|dom|dd#picture-<id> > div.pic|1
+marquee|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
+marquee|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
 marquee|item@390x780|dom|details.mq-tech > div.version|1
 marquee|item@390x780|dom|details.mq-tech > summary[text]|1
 marquee|item@390x780|dom|details.prep-group > div.prep-group-items|5
 marquee|item@390x780|dom|details.prep-group > summary|5
-marquee|item@390x780|dom|details.px-admin.setdetails.th-admin > div.setdetails-body|1
-marquee|item@390x780|dom|details.px-admin.setdetails.th-admin > summary[text]|1
 marquee|item@390x780|dom|div > div.prep-eyebrow[text]|1
 marquee|item@390x780|dom|div > h2[text]|2
 marquee|item@390x780|dom|div > h3[text]|10
@@ -9014,7 +9020,7 @@ marquee|item@390x780|dom|div.analysis-actions > button.ghost.sm[text]|1
 marquee|item@390x780|dom|div.analysis-brief-head > div.analysis-actions|1
 marquee|item@390x780|dom|div.analysis-brief-head > div|1
 marquee|item@390x780|dom|div.analysis-brief.px-admin.th-admin > div.analysis-brief-head|1
-marquee|item@390x780|dom|div.chips.mq-meta > span[text]|3
+marquee|item@390x780|dom|div.chips.mq-meta > span[text]|2
 marquee|item@390x780|dom|div.crumbs > a[text]|1
 marquee|item@390x780|dom|div.crumbs > span.cur[text]|1
 marquee|item@390x780|dom|div.crumbs > span.sep[text]|1
@@ -9033,6 +9039,9 @@ marquee|item@390x780|dom|div.dwrap > div.poster|1
 marquee|item@390x780|dom|div.facts > span.fact.wide|1
 marquee|item@390x780|dom|div.facts > span.fact|7
 marquee|item@390x780|dom|div.hero > div.dwrap|1
+marquee|item@390x780|dom|div.manage-group > button[type=button text]|3
+marquee|item@390x780|dom|div.manage-group > p.manage-hint[text]|1
+marquee|item@390x780|dom|div.manage-menu > div.manage-group|2
 marquee|item@390x780|dom|div.media-preparation-layout > aside.media-preparation-side[aria-label=*]|1
 marquee|item@390x780|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 marquee|item@390x780|dom|div.mq-ctl > a.mq-link.mq-tab.mq-tv-settings|1
@@ -9058,8 +9067,12 @@ marquee|item@390x780|dom|div.mq-status > span#activity.activity.on|1
 marquee|item@390x780|dom|div.mq-top-lead > a.mq-brand.mq-top-brand|1
 marquee|item@390x780|dom|div.pagehead > div.phnav|1
 marquee|item@390x780|dom|div.phnav > a.pgback[aria-label=* text]|1
+marquee|item@390x780|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 marquee|item@390x780|dom|div.phnav > div.crumbs|1
 marquee|item@390x780|dom|div.pic > span.pic-now[text]|1
+marquee|item@390x780|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
+marquee|item@390x780|dom|div.playinfo[text] > b[text]|1
+marquee|item@390x780|dom|div.playinfo[text] > div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*]|1
 marquee|item@390x780|dom|div.poster > div.art.ph[text]|1
 marquee|item@390x780|dom|div.prep-group-items > div.prep-row|10
 marquee|item@390x780|dom|div.prep-heading > button.ghost.sm[text]|1
@@ -9069,18 +9082,13 @@ marquee|item@390x780|dom|div.prep-row > div|10
 marquee|item@390x780|dom|div.prep-row > span.good.prep-badge[text]|1
 marquee|item@390x780|dom|div.prep-row > span.neutral.prep-badge[text]|6
 marquee|item@390x780|dom|div.prep-row > span.prep-badge.warn[text]|3
-marquee|item@390x780|dom|div.setdetails-body > button.ghost.sm[text]|1
-marquee|item@390x780|dom|div.setdetails-body > p.hint[text]|1
 marquee|item@390x780|dom|div.trks > span.on.trk[text]|1
-marquee|item@390x780|dom|div.version > details.px-admin.setdetails.th-admin|1
 marquee|item@390x780|dom|div.version > div.media-preparation-layout|1
 marquee|item@390x780|dom|dl.specs > dd#picture-<id>|1
 marquee|item@390x780|dom|dl.specs > dd|5
 marquee|item@390x780|dom|dl.specs > dt[text]|6
 marquee|item@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 marquee|item@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
-marquee|item@390x780|dom|h1[text] > button.ghost.sm[aria-label=* text]|1
-marquee|item@390x780|dom|h1[text] > button.ghost.sm[type=button text]|1
 marquee|item@390x780|dom|header.mq-top > div.mq-ctl|1
 marquee|item@390x780|dom|header.mq-top > div.mq-top-lead|1
 marquee|item@390x780|dom|header.mq-top > form#header-search.search[role=search]|1
@@ -9122,6 +9130,7 @@ marquee|item@390x780|dom|span.on.trk[text] > span.tdef[text]|1
 marquee|item@390x780|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 marquee|item@390x780|dom|summary > span.prep-count[aria-label=* text]|5
 marquee|item@390x780|dom|summary > span[text]|5
+marquee|item@390x780|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
 marquee|item@390x780|dom|svg.material-icon[aria-hidden=true] > path|3
 marquee|item@390x780|dom|svg.px-ico[aria-hidden=true] > circle|6
 marquee|item@390x780|dom|svg.px-ico[aria-hidden=true] > path|23
@@ -9132,22 +9141,21 @@ marquee|item@390x780|focus|001|button.ghost.sm.lookbtn "Appearance"
 marquee|item@390x780|focus|002|button.ghost.sm.profile "Account"
 marquee|item@390x780|focus|003|a.pgback "Back to Home"
 marquee|item@390x780|focus|004|a "Home"
-marquee|item@390x780|focus|005|button.ghost.sm "Refresh artwork"
-marquee|item@390x780|focus|006|button.ghost.sm "Fix Match"
-marquee|item@390x780|focus|007|button.ghost.sm.tag-add "+ Add tag"
-marquee|item@390x780|focus|008|button.btnplay "▶ Resume · 7s"
-marquee|item@390x780|focus|009|button.ghost "Start over"
-marquee|item@390x780|focus|010|button.ghost.sm "Mark watched"
-marquee|item@390x780|focus|011|button.ghost.sm.listtoggle "Watchlist"
-marquee|item@390x780|focus|012|button.ghost.sm.listtoggle.fav "Add to favorites"
-marquee|item@390x780|focus|013|button.ghost "Make a channel"
-marquee|item@390x780|focus|014|button.mq-selection "Audio, subtitles and version — change"
-marquee|item@390x780|focus|015|summary "Technical details"
-marquee|item@390x780|focus|016|a.mq-link.mq-bar-item "Home"
-marquee|item@390x780|focus|017|button.mq-link.mq-bar-item "Libraries"
-marquee|item@390x780|focus|018|a.mq-link.mq-bar-item "Live TV"
-marquee|item@390x780|focus|019|button.mq-link.mq-bar-item "Search"
-marquee|item@390x780|focus|020|<wrap>
+marquee|item@390x780|focus|005|summary "Manage Heat"
+marquee|item@390x780|focus|006|button.ghost.sm.tag-add "+ Add tag"
+marquee|item@390x780|focus|007|button.btnplay "▶ Resume · 7s"
+marquee|item@390x780|focus|008|button.ghost "Start over"
+marquee|item@390x780|focus|009|button.ghost.sm "Mark watched"
+marquee|item@390x780|focus|010|button.ghost.sm.listtoggle "Watchlist"
+marquee|item@390x780|focus|011|button.ghost.sm.listtoggle.fav "Add to favorites"
+marquee|item@390x780|focus|012|button.ghost "Make a channel"
+marquee|item@390x780|focus|013|button.mq-selection "Audio, subtitles and version — change"
+marquee|item@390x780|focus|014|summary "Technical details"
+marquee|item@390x780|focus|015|a.mq-link.mq-bar-item "Home"
+marquee|item@390x780|focus|016|button.mq-link.mq-bar-item "Libraries"
+marquee|item@390x780|focus|017|a.mq-link.mq-bar-item "Live TV"
+marquee|item@390x780|focus|018|button.mq-link.mq-bar-item "Search"
+marquee|item@390x780|focus|019|<wrap>
 marquee|item@390x780|req|GET /api/v1/activity|2
 marquee|item@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|item@390x780|req|GET /api/v1/dvr/overview|1
@@ -12871,10 +12879,10 @@ meridian|item@1280x860|dom|dd > div.trks|1
 meridian|item@1280x860|dom|dd > span.live.mode-chip[text]|1
 meridian|item@1280x860|dom|dd > span.mode-detail[text]|1
 meridian|item@1280x860|dom|dd#picture-<id> > div.pic|1
+meridian|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
+meridian|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
 meridian|item@1280x860|dom|details.prep-group > div.prep-group-items|5
 meridian|item@1280x860|dom|details.prep-group > summary|5
-meridian|item@1280x860|dom|details.px-admin.setdetails.th-admin > div.setdetails-body|1
-meridian|item@1280x860|dom|details.px-admin.setdetails.th-admin > summary[text]|1
 meridian|item@1280x860|dom|div > div.prep-eyebrow[text]|1
 meridian|item@1280x860|dom|div > h2[text]|2
 meridian|item@1280x860|dom|div > h3[text]|10
@@ -12895,7 +12903,7 @@ meridian|item@1280x860|dom|div.analysis-actions > button.ghost.sm[text]|1
 meridian|item@1280x860|dom|div.analysis-brief-head > div.analysis-actions|1
 meridian|item@1280x860|dom|div.analysis-brief-head > div|1
 meridian|item@1280x860|dom|div.analysis-brief.px-admin.th-admin > div.analysis-brief-head|1
-meridian|item@1280x860|dom|div.chips > span[text]|3
+meridian|item@1280x860|dom|div.chips > span[text]|2
 meridian|item@1280x860|dom|div.crumbs > a[text]|1
 meridian|item@1280x860|dom|div.crumbs > span.cur[text]|1
 meridian|item@1280x860|dom|div.crumbs > span.sep[text]|1
@@ -12913,6 +12921,9 @@ meridian|item@1280x860|dom|div.dwrap > div.poster|1
 meridian|item@1280x860|dom|div.facts > span.fact.wide|1
 meridian|item@1280x860|dom|div.facts > span.fact|7
 meridian|item@1280x860|dom|div.hero > div.dwrap|1
+meridian|item@1280x860|dom|div.manage-group > button[type=button text]|3
+meridian|item@1280x860|dom|div.manage-group > p.manage-hint[text]|1
+meridian|item@1280x860|dom|div.manage-menu > div.manage-group|2
 meridian|item@1280x860|dom|div.md-detail > div.hero|1
 meridian|item@1280x860|dom|div.md-pop > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
 meridian|item@1280x860|dom|div.md-pop > button.ghost.profile[aria-label=*]|1
@@ -12926,8 +12937,12 @@ meridian|item@1280x860|dom|div.media-preparation-layout > aside.media-preparatio
 meridian|item@1280x860|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 meridian|item@1280x860|dom|div.pagehead > div.phnav|1
 meridian|item@1280x860|dom|div.phnav > a.pgback[aria-label=* text]|1
+meridian|item@1280x860|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 meridian|item@1280x860|dom|div.phnav > div.crumbs|1
 meridian|item@1280x860|dom|div.pic > span.pic-now[text]|1
+meridian|item@1280x860|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
+meridian|item@1280x860|dom|div.playinfo[text] > b[text]|1
+meridian|item@1280x860|dom|div.playinfo[text] > div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*]|1
 meridian|item@1280x860|dom|div.poster > div.art.ph[text]|1
 meridian|item@1280x860|dom|div.prep-group-items > div.prep-row|10
 meridian|item@1280x860|dom|div.prep-heading > button.ghost.sm[text]|1
@@ -12937,20 +12952,15 @@ meridian|item@1280x860|dom|div.prep-row > div|10
 meridian|item@1280x860|dom|div.prep-row > span.good.prep-badge[text]|1
 meridian|item@1280x860|dom|div.prep-row > span.neutral.prep-badge[text]|6
 meridian|item@1280x860|dom|div.prep-row > span.prep-badge.warn[text]|3
-meridian|item@1280x860|dom|div.setdetails-body > button.ghost.sm[text]|1
-meridian|item@1280x860|dom|div.setdetails-body > p.hint[text]|1
 meridian|item@1280x860|dom|div.trks > span.on.trk[text]|1
 meridian|item@1280x860|dom|div.vbadges > span.codec.vbadge[text]|1
 meridian|item@1280x860|dom|div.vbadges > span.res.vbadge[text]|1
-meridian|item@1280x860|dom|div.version > details.px-admin.setdetails.th-admin|1
 meridian|item@1280x860|dom|div.version > div.media-preparation-layout|1
 meridian|item@1280x860|dom|dl.specs > dd#picture-<id>|1
 meridian|item@1280x860|dom|dl.specs > dd|5
 meridian|item@1280x860|dom|dl.specs > dt[text]|6
 meridian|item@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 meridian|item@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
-meridian|item@1280x860|dom|h1[text] > button.ghost.sm[aria-label=* text]|1
-meridian|item@1280x860|dom|h1[text] > button.ghost.sm[type=button text]|1
 meridian|item@1280x860|dom|header.md-top > a.logo.md-mobile-brand[text]|1
 meridian|item@1280x860|dom|header.md-top > button#dvr-global.dvr-global[aria-label=*]|1
 meridian|item@1280x860|dom|header.md-top > button.ghost.md-opener[aria-expanded=true aria-haspopup=dialog aria-label=* type=button text]|1
@@ -12987,6 +12997,7 @@ meridian|item@1280x860|dom|span.on.trk[text] > span.tdef[text]|1
 meridian|item@1280x860|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 meridian|item@1280x860|dom|summary > span.prep-count[aria-label=* text]|5
 meridian|item@1280x860|dom|summary > span[text]|5
+meridian|item@1280x860|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
 meridian|item@1280x860|dom|svg.material-icon[aria-hidden=true] > path|2
 meridian|item@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|3
 meridian|item@1280x860|dom|svg.px-ico[aria-hidden=true] > path|12
@@ -13010,26 +13021,24 @@ meridian|item@1280x860|focus|014|button.ghost.sm.lookbtn "Appearance"
 meridian|item@1280x860|focus|015|button.ghost.profile "Account"
 meridian|item@1280x860|focus|016|a.pgback "Back to Home"
 meridian|item@1280x860|focus|017|a "Home"
-meridian|item@1280x860|focus|018|button.ghost.sm "Refresh artwork"
-meridian|item@1280x860|focus|019|button.ghost.sm "Fix Match"
-meridian|item@1280x860|focus|020|button.ghost.sm.tag-add "+ Add tag"
-meridian|item@1280x860|focus|021|button.btnplay "▶ Resume · 7s"
-meridian|item@1280x860|focus|022|button.ghost "Start over"
-meridian|item@1280x860|focus|023|button.ghost.sm "Mark watched"
-meridian|item@1280x860|focus|024|button.ghost.sm.listtoggle "Watchlist"
-meridian|item@1280x860|focus|025|button.ghost.sm.listtoggle.fav "Add to favorites"
-meridian|item@1280x860|focus|026|button.ghost "Make a channel"
-meridian|item@1280x860|focus|027|button.ghost.sm "Refresh status"
-meridian|item@1280x860|focus|028|summary "Pending 3"
-meridian|item@1280x860|focus|029|summary "On demand 1"
-meridian|item@1280x860|focus|030|summary "Done & ready 1"
-meridian|item@1280x860|focus|031|summary "Off 3"
-meridian|item@1280x860|focus|032|summary "Not needed 2"
-meridian|item@1280x860|focus|033|button.ghost.sm "Analyze now"
-meridian|item@1280x860|focus|034|a.ghost.sm "View queue"
-meridian|item@1280x860|focus|035|button.ghost.sm "+ English"
-meridian|item@1280x860|focus|036|summary "More actions"
-meridian|item@1280x860|focus|037|<wrap>
+meridian|item@1280x860|focus|018|summary "Manage Heat"
+meridian|item@1280x860|focus|019|button.ghost.sm.tag-add "+ Add tag"
+meridian|item@1280x860|focus|020|button.btnplay "▶ Resume · 7s"
+meridian|item@1280x860|focus|021|button.ghost "Start over"
+meridian|item@1280x860|focus|022|button.ghost.sm "Mark watched"
+meridian|item@1280x860|focus|023|button.ghost.sm.listtoggle "Watchlist"
+meridian|item@1280x860|focus|024|button.ghost.sm.listtoggle.fav "Add to favorites"
+meridian|item@1280x860|focus|025|button.ghost "Make a channel"
+meridian|item@1280x860|focus|026|button.ghost.sm "Refresh status"
+meridian|item@1280x860|focus|027|summary "Pending 3"
+meridian|item@1280x860|focus|028|summary "On demand 1"
+meridian|item@1280x860|focus|029|summary "Done & ready 1"
+meridian|item@1280x860|focus|030|summary "Off 3"
+meridian|item@1280x860|focus|031|summary "Not needed 2"
+meridian|item@1280x860|focus|032|button.ghost.sm "Analyze now"
+meridian|item@1280x860|focus|033|a.ghost.sm "View queue"
+meridian|item@1280x860|focus|034|button.ghost.sm "+ English"
+meridian|item@1280x860|focus|035|<wrap>
 meridian|item@1280x860|req|GET /api/v1/activity|2
 meridian|item@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|item@1280x860|req|GET /api/v1/dvr/overview|1
@@ -13076,10 +13085,10 @@ meridian|item@390x780|dom|dd > div.trks|1
 meridian|item@390x780|dom|dd > span.live.mode-chip[text]|1
 meridian|item@390x780|dom|dd > span.mode-detail[text]|1
 meridian|item@390x780|dom|dd#picture-<id> > div.pic|1
+meridian|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
+meridian|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
 meridian|item@390x780|dom|details.prep-group > div.prep-group-items|5
 meridian|item@390x780|dom|details.prep-group > summary|5
-meridian|item@390x780|dom|details.px-admin.setdetails.th-admin > div.setdetails-body|1
-meridian|item@390x780|dom|details.px-admin.setdetails.th-admin > summary[text]|1
 meridian|item@390x780|dom|div > div.prep-eyebrow[text]|1
 meridian|item@390x780|dom|div > h2[text]|2
 meridian|item@390x780|dom|div > h3[text]|10
@@ -13100,7 +13109,7 @@ meridian|item@390x780|dom|div.analysis-actions > button.ghost.sm[text]|1
 meridian|item@390x780|dom|div.analysis-brief-head > div.analysis-actions|1
 meridian|item@390x780|dom|div.analysis-brief-head > div|1
 meridian|item@390x780|dom|div.analysis-brief.px-admin.th-admin > div.analysis-brief-head|1
-meridian|item@390x780|dom|div.chips > span[text]|3
+meridian|item@390x780|dom|div.chips > span[text]|2
 meridian|item@390x780|dom|div.crumbs > a[text]|1
 meridian|item@390x780|dom|div.crumbs > span.cur[text]|1
 meridian|item@390x780|dom|div.crumbs > span.sep[text]|1
@@ -13118,6 +13127,9 @@ meridian|item@390x780|dom|div.dwrap > div.poster|1
 meridian|item@390x780|dom|div.facts > span.fact.wide|1
 meridian|item@390x780|dom|div.facts > span.fact|7
 meridian|item@390x780|dom|div.hero > div.dwrap|1
+meridian|item@390x780|dom|div.manage-group > button[type=button text]|3
+meridian|item@390x780|dom|div.manage-group > p.manage-hint[text]|1
+meridian|item@390x780|dom|div.manage-menu > div.manage-group|2
 meridian|item@390x780|dom|div.md-detail > div.hero|1
 meridian|item@390x780|dom|div.md-pop > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
 meridian|item@390x780|dom|div.md-pop > button.ghost.profile[aria-label=*]|1
@@ -13131,8 +13143,12 @@ meridian|item@390x780|dom|div.media-preparation-layout > aside.media-preparation
 meridian|item@390x780|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 meridian|item@390x780|dom|div.pagehead > div.phnav|1
 meridian|item@390x780|dom|div.phnav > a.pgback[aria-label=* text]|1
+meridian|item@390x780|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 meridian|item@390x780|dom|div.phnav > div.crumbs|1
 meridian|item@390x780|dom|div.pic > span.pic-now[text]|1
+meridian|item@390x780|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
+meridian|item@390x780|dom|div.playinfo[text] > b[text]|1
+meridian|item@390x780|dom|div.playinfo[text] > div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*]|1
 meridian|item@390x780|dom|div.poster > div.art.ph[text]|1
 meridian|item@390x780|dom|div.prep-group-items > div.prep-row|10
 meridian|item@390x780|dom|div.prep-heading > button.ghost.sm[text]|1
@@ -13142,20 +13158,15 @@ meridian|item@390x780|dom|div.prep-row > div|10
 meridian|item@390x780|dom|div.prep-row > span.good.prep-badge[text]|1
 meridian|item@390x780|dom|div.prep-row > span.neutral.prep-badge[text]|6
 meridian|item@390x780|dom|div.prep-row > span.prep-badge.warn[text]|3
-meridian|item@390x780|dom|div.setdetails-body > button.ghost.sm[text]|1
-meridian|item@390x780|dom|div.setdetails-body > p.hint[text]|1
 meridian|item@390x780|dom|div.trks > span.on.trk[text]|1
 meridian|item@390x780|dom|div.vbadges > span.codec.vbadge[text]|1
 meridian|item@390x780|dom|div.vbadges > span.res.vbadge[text]|1
-meridian|item@390x780|dom|div.version > details.px-admin.setdetails.th-admin|1
 meridian|item@390x780|dom|div.version > div.media-preparation-layout|1
 meridian|item@390x780|dom|dl.specs > dd#picture-<id>|1
 meridian|item@390x780|dom|dl.specs > dd|5
 meridian|item@390x780|dom|dl.specs > dt[text]|6
 meridian|item@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 meridian|item@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
-meridian|item@390x780|dom|h1[text] > button.ghost.sm[aria-label=* text]|1
-meridian|item@390x780|dom|h1[text] > button.ghost.sm[type=button text]|1
 meridian|item@390x780|dom|header.md-top > a.logo.md-mobile-brand[text]|1
 meridian|item@390x780|dom|header.md-top > button#dvr-global.dvr-global[aria-label=*]|1
 meridian|item@390x780|dom|header.md-top > button.ghost.md-opener[aria-expanded=true aria-haspopup=dialog aria-label=* type=button text]|1
@@ -13192,6 +13203,7 @@ meridian|item@390x780|dom|span.on.trk[text] > span.tdef[text]|1
 meridian|item@390x780|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 meridian|item@390x780|dom|summary > span.prep-count[aria-label=* text]|5
 meridian|item@390x780|dom|summary > span[text]|5
+meridian|item@390x780|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
 meridian|item@390x780|dom|svg.material-icon[aria-hidden=true] > path|2
 meridian|item@390x780|dom|svg.px-ico[aria-hidden=true] > circle|3
 meridian|item@390x780|dom|svg.px-ico[aria-hidden=true] > path|12
@@ -13202,30 +13214,28 @@ meridian|item@390x780|focus|001|button.ghost.sm.lookbtn "Appearance"
 meridian|item@390x780|focus|002|button.ghost.profile "Account"
 meridian|item@390x780|focus|003|a.pgback "Back to Home"
 meridian|item@390x780|focus|004|a "Home"
-meridian|item@390x780|focus|005|button.ghost.sm "Refresh artwork"
-meridian|item@390x780|focus|006|button.ghost.sm "Fix Match"
-meridian|item@390x780|focus|007|button.ghost.sm.tag-add "+ Add tag"
-meridian|item@390x780|focus|008|button.btnplay "▶ Resume · 7s"
-meridian|item@390x780|focus|009|button.ghost "Start over"
-meridian|item@390x780|focus|010|button.ghost.sm "Mark watched"
-meridian|item@390x780|focus|011|button.ghost.sm.listtoggle "Watchlist"
-meridian|item@390x780|focus|012|button.ghost.sm.listtoggle.fav "Add to favorites"
-meridian|item@390x780|focus|013|button.ghost "Make a channel"
-meridian|item@390x780|focus|014|button.ghost.sm "Refresh status"
-meridian|item@390x780|focus|015|summary "Pending 3"
-meridian|item@390x780|focus|016|summary "On demand 1"
-meridian|item@390x780|focus|017|summary "Done & ready 1"
-meridian|item@390x780|focus|018|summary "Off 3"
-meridian|item@390x780|focus|019|summary "Not needed 2"
-meridian|item@390x780|focus|020|button.ghost.sm "Analyze now"
-meridian|item@390x780|focus|021|a.ghost.sm "View queue"
-meridian|item@390x780|focus|022|button.ghost.sm "+ English"
-meridian|item@390x780|focus|023|summary "More actions"
-meridian|item@390x780|focus|024|a "Home"
-meridian|item@390x780|focus|025|button.ghost "Libraries"
-meridian|item@390x780|focus|026|button.ghost "Search"
-meridian|item@390x780|focus|027|button.ghost "More"
-meridian|item@390x780|focus|028|<wrap>
+meridian|item@390x780|focus|005|summary "Manage Heat"
+meridian|item@390x780|focus|006|button.ghost.sm.tag-add "+ Add tag"
+meridian|item@390x780|focus|007|button.btnplay "▶ Resume · 7s"
+meridian|item@390x780|focus|008|button.ghost "Start over"
+meridian|item@390x780|focus|009|button.ghost.sm "Mark watched"
+meridian|item@390x780|focus|010|button.ghost.sm.listtoggle "Watchlist"
+meridian|item@390x780|focus|011|button.ghost.sm.listtoggle.fav "Add to favorites"
+meridian|item@390x780|focus|012|button.ghost "Make a channel"
+meridian|item@390x780|focus|013|button.ghost.sm "Refresh status"
+meridian|item@390x780|focus|014|summary "Pending 3"
+meridian|item@390x780|focus|015|summary "On demand 1"
+meridian|item@390x780|focus|016|summary "Done & ready 1"
+meridian|item@390x780|focus|017|summary "Off 3"
+meridian|item@390x780|focus|018|summary "Not needed 2"
+meridian|item@390x780|focus|019|button.ghost.sm "Analyze now"
+meridian|item@390x780|focus|020|a.ghost.sm "View queue"
+meridian|item@390x780|focus|021|button.ghost.sm "+ English"
+meridian|item@390x780|focus|022|a "Home"
+meridian|item@390x780|focus|023|button.ghost "Libraries"
+meridian|item@390x780|focus|024|button.ghost "Search"
+meridian|item@390x780|focus|025|button.ghost "More"
+meridian|item@390x780|focus|026|<wrap>
 meridian|item@390x780|req|GET /api/v1/activity|2
 meridian|item@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|item@390x780|req|GET /api/v1/dvr/overview|1
@@ -16468,10 +16478,10 @@ theater|item@1280x860|dom|dd > div.trks|1
 theater|item@1280x860|dom|dd > span.live.mode-chip[text]|1
 theater|item@1280x860|dom|dd > span.mode-detail[text]|1
 theater|item@1280x860|dom|dd#picture-<id> > div.pic|1
+theater|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
+theater|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
 theater|item@1280x860|dom|details.prep-group > div.prep-group-items|5
 theater|item@1280x860|dom|details.prep-group > summary|5
-theater|item@1280x860|dom|details.px-admin.setdetails.th-admin > div.setdetails-body|1
-theater|item@1280x860|dom|details.px-admin.setdetails.th-admin > summary[text]|1
 theater|item@1280x860|dom|div > div.prep-eyebrow[text]|1
 theater|item@1280x860|dom|div > h2[text]|2
 theater|item@1280x860|dom|div > h3[text]|10
@@ -16492,7 +16502,6 @@ theater|item@1280x860|dom|div.analysis-actions > button.ghost.sm[text]|1
 theater|item@1280x860|dom|div.analysis-brief-head > div.analysis-actions|1
 theater|item@1280x860|dom|div.analysis-brief-head > div|1
 theater|item@1280x860|dom|div.analysis-brief.px-admin.th-admin > div.analysis-brief-head|1
-theater|item@1280x860|dom|div.chips > span[text]|1
 theater|item@1280x860|dom|div.crumbs > a[text]|1
 theater|item@1280x860|dom|div.crumbs > span.cur[text]|1
 theater|item@1280x860|dom|div.crumbs > span.sep[text]|1
@@ -16501,12 +16510,19 @@ theater|item@1280x860|dom|div.facts > span.fact|7
 theater|item@1280x860|dom|div.layout-frame > header.th-top|1
 theater|item@1280x860|dom|div.layout-frame > main#main|1
 theater|item@1280x860|dom|div.layout-frame > nav.th-pills[aria-label=*]|1
+theater|item@1280x860|dom|div.manage-group > button[type=button text]|3
+theater|item@1280x860|dom|div.manage-group > p.manage-hint[text]|1
+theater|item@1280x860|dom|div.manage-menu > div.manage-group|2
 theater|item@1280x860|dom|div.media-preparation-layout > aside.media-preparation-side[aria-label=*]|1
 theater|item@1280x860|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 theater|item@1280x860|dom|div.pagehead > div.phnav|1
 theater|item@1280x860|dom|div.phnav > a.pgback[aria-label=* text]|1
+theater|item@1280x860|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 theater|item@1280x860|dom|div.phnav > div.crumbs|1
 theater|item@1280x860|dom|div.pic > span.pic-now[text]|1
+theater|item@1280x860|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
+theater|item@1280x860|dom|div.playinfo[text] > b[text]|1
+theater|item@1280x860|dom|div.playinfo[text] > div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*]|1
 theater|item@1280x860|dom|div.prep-group-items > div.prep-row|10
 theater|item@1280x860|dom|div.prep-heading > button.ghost.sm[text]|1
 theater|item@1280x860|dom|div.prep-heading > div|1
@@ -16515,8 +16531,6 @@ theater|item@1280x860|dom|div.prep-row > div|10
 theater|item@1280x860|dom|div.prep-row > span.good.prep-badge[text]|1
 theater|item@1280x860|dom|div.prep-row > span.neutral.prep-badge[text]|6
 theater|item@1280x860|dom|div.prep-row > span.prep-badge.warn[text]|3
-theater|item@1280x860|dom|div.setdetails-body > button.ghost.sm[text]|1
-theater|item@1280x860|dom|div.setdetails-body > p.hint[text]|1
 theater|item@1280x860|dom|div.th-ctl > div.th-pop|2
 theater|item@1280x860|dom|div.th-detail.th-hero.th-noart > div.th-dwrap|1
 theater|item@1280x860|dom|div.th-detail.th-hero.th-noart > div.th-scrim[aria-hidden=true]|1
@@ -16525,7 +16539,6 @@ theater|item@1280x860|dom|div.th-dwrap > div.th-dposter|1
 theater|item@1280x860|dom|div.th-dwrap > div.th-fg|1
 theater|item@1280x860|dom|div.th-fg > div#item-tags.item-tags|1
 theater|item@1280x860|dom|div.th-fg > div.actions|1
-theater|item@1280x860|dom|div.th-fg > div.chips|1
 theater|item@1280x860|dom|div.th-fg > div.pagehead|1
 theater|item@1280x860|dom|div.th-fg > div.playinfo[text]|1
 theater|item@1280x860|dom|div.th-fg > div.ratingrow|1
@@ -16540,15 +16553,12 @@ theater|item@1280x860|dom|div.th-rest > div.version|1
 theater|item@1280x860|dom|div.trks > span.on.trk[text]|1
 theater|item@1280x860|dom|div.vbadges > span.codec.vbadge[text]|1
 theater|item@1280x860|dom|div.vbadges > span.res.vbadge[text]|1
-theater|item@1280x860|dom|div.version > details.px-admin.setdetails.th-admin|1
 theater|item@1280x860|dom|div.version > div.media-preparation-layout|1
 theater|item@1280x860|dom|dl.specs > dd#picture-<id>|1
 theater|item@1280x860|dom|dl.specs > dd|5
 theater|item@1280x860|dom|dl.specs > dt[text]|6
 theater|item@1280x860|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 theater|item@1280x860|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
-theater|item@1280x860|dom|h1[text] > button.ghost.sm.th-admin[aria-label=* text]|1
-theater|item@1280x860|dom|h1[text] > button.ghost.sm.th-admin[type=button text]|1
 theater|item@1280x860|dom|header.th-top > a.logo[text]|1
 theater|item@1280x860|dom|header.th-top > button#dvr-global.dvr-global[aria-label=*]|1
 theater|item@1280x860|dom|header.th-top > div.th-ctl|1
@@ -16581,6 +16591,7 @@ theater|item@1280x860|dom|span.on.trk[text] > span.tdef[text]|1
 theater|item@1280x860|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 theater|item@1280x860|dom|summary > span.prep-count[aria-label=* text]|5
 theater|item@1280x860|dom|summary > span[text]|5
+theater|item@1280x860|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
 theater|item@1280x860|dom|svg.material-icon[aria-hidden=true] > path|2
 theater|item@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|1
 theater|item@1280x860|dom|svg.px-ico[aria-hidden=true] > path|1
@@ -16599,25 +16610,23 @@ theater|item@1280x860|focus|010|button.ghost.sm.lookbtn "Appearance"
 theater|item@1280x860|focus|011|button.ghost.sm.profile "Account"
 theater|item@1280x860|focus|012|a.pgback "Back to Home"
 theater|item@1280x860|focus|013|a "Home"
-theater|item@1280x860|focus|014|button.ghost.sm.th-admin "Refresh artwork"
-theater|item@1280x860|focus|015|button.ghost.sm.th-admin "Fix Match"
-theater|item@1280x860|focus|016|button.ghost.sm.tag-add "+ Add tag"
-theater|item@1280x860|focus|017|button.btnplay "▶ Resume · 7s"
-theater|item@1280x860|focus|018|button.ghost "Start over"
-theater|item@1280x860|focus|019|button.ghost.sm "Mark watched"
-theater|item@1280x860|focus|020|button.ghost.sm.listtoggle "Watchlist"
-theater|item@1280x860|focus|021|button.ghost.sm.listtoggle.fav "Add to favorites"
-theater|item@1280x860|focus|022|button.ghost.sm "Refresh status"
-theater|item@1280x860|focus|023|summary "Pending 3"
-theater|item@1280x860|focus|024|summary "On demand 1"
-theater|item@1280x860|focus|025|summary "Done & ready 1"
-theater|item@1280x860|focus|026|summary "Off 3"
-theater|item@1280x860|focus|027|summary "Not needed 2"
-theater|item@1280x860|focus|028|button.ghost.sm "Analyze now"
-theater|item@1280x860|focus|029|a.ghost.sm "View queue"
-theater|item@1280x860|focus|030|button.ghost.sm "+ English"
-theater|item@1280x860|focus|031|summary "More actions"
-theater|item@1280x860|focus|032|<wrap>
+theater|item@1280x860|focus|014|summary "Manage Heat"
+theater|item@1280x860|focus|015|button.ghost.sm.tag-add "+ Add tag"
+theater|item@1280x860|focus|016|button.btnplay "▶ Resume · 7s"
+theater|item@1280x860|focus|017|button.ghost "Start over"
+theater|item@1280x860|focus|018|button.ghost.sm "Mark watched"
+theater|item@1280x860|focus|019|button.ghost.sm.listtoggle "Watchlist"
+theater|item@1280x860|focus|020|button.ghost.sm.listtoggle.fav "Add to favorites"
+theater|item@1280x860|focus|021|button.ghost.sm "Refresh status"
+theater|item@1280x860|focus|022|summary "Pending 3"
+theater|item@1280x860|focus|023|summary "On demand 1"
+theater|item@1280x860|focus|024|summary "Done & ready 1"
+theater|item@1280x860|focus|025|summary "Off 3"
+theater|item@1280x860|focus|026|summary "Not needed 2"
+theater|item@1280x860|focus|027|button.ghost.sm "Analyze now"
+theater|item@1280x860|focus|028|a.ghost.sm "View queue"
+theater|item@1280x860|focus|029|button.ghost.sm "+ English"
+theater|item@1280x860|focus|030|<wrap>
 theater|item@1280x860|req|GET /api/v1/activity|2
 theater|item@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|item@1280x860|req|GET /api/v1/dvr/overview|1
@@ -16652,10 +16661,10 @@ theater|item@390x780|dom|dd > div.trks|1
 theater|item@390x780|dom|dd > span.live.mode-chip[text]|1
 theater|item@390x780|dom|dd > span.mode-detail[text]|1
 theater|item@390x780|dom|dd#picture-<id> > div.pic|1
+theater|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
+theater|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
 theater|item@390x780|dom|details.prep-group > div.prep-group-items|5
 theater|item@390x780|dom|details.prep-group > summary|5
-theater|item@390x780|dom|details.px-admin.setdetails.th-admin > div.setdetails-body|1
-theater|item@390x780|dom|details.px-admin.setdetails.th-admin > summary[text]|1
 theater|item@390x780|dom|div > div.prep-eyebrow[text]|1
 theater|item@390x780|dom|div > h2[text]|2
 theater|item@390x780|dom|div > h3[text]|10
@@ -16676,7 +16685,6 @@ theater|item@390x780|dom|div.analysis-actions > button.ghost.sm[text]|1
 theater|item@390x780|dom|div.analysis-brief-head > div.analysis-actions|1
 theater|item@390x780|dom|div.analysis-brief-head > div|1
 theater|item@390x780|dom|div.analysis-brief.px-admin.th-admin > div.analysis-brief-head|1
-theater|item@390x780|dom|div.chips > span[text]|1
 theater|item@390x780|dom|div.crumbs > a[text]|1
 theater|item@390x780|dom|div.crumbs > span.cur[text]|1
 theater|item@390x780|dom|div.crumbs > span.sep[text]|1
@@ -16685,12 +16693,19 @@ theater|item@390x780|dom|div.facts > span.fact|7
 theater|item@390x780|dom|div.layout-frame > header.th-top|1
 theater|item@390x780|dom|div.layout-frame > main#main|1
 theater|item@390x780|dom|div.layout-frame > nav.th-pills[aria-label=*]|1
+theater|item@390x780|dom|div.manage-group > button[type=button text]|3
+theater|item@390x780|dom|div.manage-group > p.manage-hint[text]|1
+theater|item@390x780|dom|div.manage-menu > div.manage-group|2
 theater|item@390x780|dom|div.media-preparation-layout > aside.media-preparation-side[aria-label=*]|1
 theater|item@390x780|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 theater|item@390x780|dom|div.pagehead > div.phnav|1
 theater|item@390x780|dom|div.phnav > a.pgback[aria-label=* text]|1
+theater|item@390x780|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 theater|item@390x780|dom|div.phnav > div.crumbs|1
 theater|item@390x780|dom|div.pic > span.pic-now[text]|1
+theater|item@390x780|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
+theater|item@390x780|dom|div.playinfo[text] > b[text]|1
+theater|item@390x780|dom|div.playinfo[text] > div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*]|1
 theater|item@390x780|dom|div.prep-group-items > div.prep-row|10
 theater|item@390x780|dom|div.prep-heading > button.ghost.sm[text]|1
 theater|item@390x780|dom|div.prep-heading > div|1
@@ -16699,8 +16714,6 @@ theater|item@390x780|dom|div.prep-row > div|10
 theater|item@390x780|dom|div.prep-row > span.good.prep-badge[text]|1
 theater|item@390x780|dom|div.prep-row > span.neutral.prep-badge[text]|6
 theater|item@390x780|dom|div.prep-row > span.prep-badge.warn[text]|3
-theater|item@390x780|dom|div.setdetails-body > button.ghost.sm[text]|1
-theater|item@390x780|dom|div.setdetails-body > p.hint[text]|1
 theater|item@390x780|dom|div.th-ctl > div.th-pop|2
 theater|item@390x780|dom|div.th-detail.th-hero.th-noart > div.th-dwrap|1
 theater|item@390x780|dom|div.th-detail.th-hero.th-noart > div.th-scrim[aria-hidden=true]|1
@@ -16709,7 +16722,6 @@ theater|item@390x780|dom|div.th-dwrap > div.th-dposter|1
 theater|item@390x780|dom|div.th-dwrap > div.th-fg|1
 theater|item@390x780|dom|div.th-fg > div#item-tags.item-tags|1
 theater|item@390x780|dom|div.th-fg > div.actions|1
-theater|item@390x780|dom|div.th-fg > div.chips|1
 theater|item@390x780|dom|div.th-fg > div.pagehead|1
 theater|item@390x780|dom|div.th-fg > div.playinfo[text]|1
 theater|item@390x780|dom|div.th-fg > div.ratingrow|1
@@ -16724,15 +16736,12 @@ theater|item@390x780|dom|div.th-rest > div.version|1
 theater|item@390x780|dom|div.trks > span.on.trk[text]|1
 theater|item@390x780|dom|div.vbadges > span.codec.vbadge[text]|1
 theater|item@390x780|dom|div.vbadges > span.res.vbadge[text]|1
-theater|item@390x780|dom|div.version > details.px-admin.setdetails.th-admin|1
 theater|item@390x780|dom|div.version > div.media-preparation-layout|1
 theater|item@390x780|dom|dl.specs > dd#picture-<id>|1
 theater|item@390x780|dom|dl.specs > dd|5
 theater|item@390x780|dom|dl.specs > dt[text]|6
 theater|item@390x780|dom|form#header-search.search[role=search] > button.ghost[aria-label=* type=submit]|1
 theater|item@390x780|dom|form#header-search.search[role=search] > input#q[aria-label=* type=search]|1
-theater|item@390x780|dom|h1[text] > button.ghost.sm.th-admin[aria-label=* text]|1
-theater|item@390x780|dom|h1[text] > button.ghost.sm.th-admin[type=button text]|1
 theater|item@390x780|dom|header.th-top > a.logo[text]|1
 theater|item@390x780|dom|header.th-top > button#dvr-global.dvr-global[aria-label=*]|1
 theater|item@390x780|dom|header.th-top > div.th-ctl|1
@@ -16765,6 +16774,7 @@ theater|item@390x780|dom|span.on.trk[text] > span.tdef[text]|1
 theater|item@390x780|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 theater|item@390x780|dom|summary > span.prep-count[aria-label=* text]|5
 theater|item@390x780|dom|summary > span[text]|5
+theater|item@390x780|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
 theater|item@390x780|dom|svg.material-icon[aria-hidden=true] > path|2
 theater|item@390x780|dom|svg.px-ico[aria-hidden=true] > circle|1
 theater|item@390x780|dom|svg.px-ico[aria-hidden=true] > path|1
@@ -16776,32 +16786,30 @@ theater|item@390x780|focus|003|button.ghost.sm.lookbtn "Appearance"
 theater|item@390x780|focus|004|button.ghost.sm.profile "Account"
 theater|item@390x780|focus|005|a.pgback "Back to Home"
 theater|item@390x780|focus|006|a "Home"
-theater|item@390x780|focus|007|button.ghost.sm.th-admin "Refresh artwork"
-theater|item@390x780|focus|008|button.ghost.sm.th-admin "Fix Match"
-theater|item@390x780|focus|009|button.ghost.sm.tag-add "+ Add tag"
-theater|item@390x780|focus|010|button.btnplay "▶ Resume · 7s"
-theater|item@390x780|focus|011|button.ghost "Start over"
-theater|item@390x780|focus|012|button.ghost.sm "Mark watched"
-theater|item@390x780|focus|013|button.ghost.sm.listtoggle "Watchlist"
-theater|item@390x780|focus|014|button.ghost.sm.listtoggle.fav "Add to favorites"
-theater|item@390x780|focus|015|button.ghost.sm "Refresh status"
-theater|item@390x780|focus|016|summary "Pending 3"
-theater|item@390x780|focus|017|summary "On demand 1"
-theater|item@390x780|focus|018|summary "Done & ready 1"
-theater|item@390x780|focus|019|summary "Off 3"
-theater|item@390x780|focus|020|summary "Not needed 2"
-theater|item@390x780|focus|021|button.ghost.sm "Analyze now"
-theater|item@390x780|focus|022|a.ghost.sm "View queue"
-theater|item@390x780|focus|023|button.ghost.sm "+ English"
-theater|item@390x780|focus|024|summary "More actions"
-theater|item@390x780|focus|025|a "Home"
-theater|item@390x780|focus|026|a "Shared libraries"
-theater|item@390x780|focus|027|a "Live TV"
-theater|item@390x780|focus|028|a "Recordings"
-theater|item@390x780|focus|029|a "Library channels"
-theater|item@390x780|focus|030|a "Activity"
-theater|item@390x780|focus|031|a "Settings"
-theater|item@390x780|focus|032|<wrap>
+theater|item@390x780|focus|007|summary "Manage Heat"
+theater|item@390x780|focus|008|button.ghost.sm.tag-add "+ Add tag"
+theater|item@390x780|focus|009|button.btnplay "▶ Resume · 7s"
+theater|item@390x780|focus|010|button.ghost "Start over"
+theater|item@390x780|focus|011|button.ghost.sm "Mark watched"
+theater|item@390x780|focus|012|button.ghost.sm.listtoggle "Watchlist"
+theater|item@390x780|focus|013|button.ghost.sm.listtoggle.fav "Add to favorites"
+theater|item@390x780|focus|014|button.ghost.sm "Refresh status"
+theater|item@390x780|focus|015|summary "Pending 3"
+theater|item@390x780|focus|016|summary "On demand 1"
+theater|item@390x780|focus|017|summary "Done & ready 1"
+theater|item@390x780|focus|018|summary "Off 3"
+theater|item@390x780|focus|019|summary "Not needed 2"
+theater|item@390x780|focus|020|button.ghost.sm "Analyze now"
+theater|item@390x780|focus|021|a.ghost.sm "View queue"
+theater|item@390x780|focus|022|button.ghost.sm "+ English"
+theater|item@390x780|focus|023|a "Home"
+theater|item@390x780|focus|024|a "Shared libraries"
+theater|item@390x780|focus|025|a "Live TV"
+theater|item@390x780|focus|026|a "Recordings"
+theater|item@390x780|focus|027|a "Library channels"
+theater|item@390x780|focus|028|a "Activity"
+theater|item@390x780|focus|029|a "Settings"
+theater|item@390x780|focus|030|<wrap>
 theater|item@390x780|req|GET /api/v1/activity|2
 theater|item@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|item@390x780|req|GET /api/v1/dvr/overview|1
