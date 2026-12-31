@@ -916,11 +916,46 @@ jobs:
       needs.preflight.outputs.topology_retained != 'true' &&
       (needs.scope.outputs.cluster_auth == 'true' ||
        needs.scope.outputs.hiqlite_spike == 'true') )
-    runs-on: [ci-nonvoter-store]
+    # A one-job CI Fleet VM of the heavy label class.
+    runs-on: [ci-fleet-plurx-heavy-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     # A cold runner builds the command-profile dependency graph before the
     # three-voter proof. Persistent non-voter caches shorten later runs.
-    timeout-minutes: 40
+    # A one-job VM may start with a cold Cargo cache; 40 min was the longest passing run with a warm cache.
+    timeout-minutes: 75
     steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -936,6 +971,7 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: cluster-topology
+      - uses: ./.github/actions/rust-native-deps
       - name: Run replicated topology contracts
         id: topology_contracts
         continue-on-error: true
@@ -1024,14 +1060,54 @@ jobs:
       - name: Propagate the topology contract result
         if: always() && steps.topology_contracts.outcome != 'success'
         run: exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_transport_recovery_contracts:
     name: cluster transport recovery contracts
     needs: [scope, structure]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
-    runs-on: [ci-nonvoter-store]
-    timeout-minutes: 30
+    # A one-job CI Fleet VM of the heavy label class.
+    runs-on: [ci-fleet-plurx-heavy-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # A one-job VM may start with a cold Cargo cache; 14 min was the longest passing run with a warm cache.
+    timeout-minutes: 45
     steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -1040,6 +1116,7 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: cluster-transport-recovery-contracts
+      - uses: ./.github/actions/rust-native-deps
       - name: Run recovery schemas, validators, and focused regressions
         id: recovery_contracts
         continue-on-error: true
@@ -1069,20 +1146,61 @@ jobs:
       - name: Propagate the recovery contract result
         if: always() && steps.recovery_contracts.outcome != 'success'
         run: exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_transport_recovery_voter:
     name: cluster transport recovery voter role
     # Cost gate, not data: no output or artifact of the contracts job is read.
-    # A 30 min contract failure stops two 240 min role campaigns on the
-    # saturated two-slot Store pool from starting for nothing.
+    # A 30 min contract failure stops two 225 min role campaigns, each
+    # holding a heavy VM, from starting for nothing.
     needs: [scope, structure, cluster_transport_recovery_contracts]
     if: >-
       github.server_url != 'https://github.com' && (
       needs.scope.outputs.cluster_auth == 'true' &&
       needs.cluster_transport_recovery_contracts.result == 'success' )
-    runs-on: [ci-nonvoter-store]
-    timeout-minutes: 240
+    # A one-job CI Fleet VM of the heavy label class.
+    runs-on: [ci-fleet-plurx-heavy-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # The VM stops 14400 s after it starts, boot and image pull included, so
+    # the job ends before that and still retains its evidence.
+    timeout-minutes: 225
     steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - name: Record the role job budget start
         run: echo "RECOVERY_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -1093,6 +1211,7 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: cluster-transport-recovery-voter
+      - uses: ./.github/actions/rust-native-deps
       - name: Build the exact voter role runner
         env:
           PLURX_BUILD_SHA: ${{ github.sha }}
@@ -1108,9 +1227,9 @@ jobs:
           set -euo pipefail
           mkdir -p target/validation
           elapsed=$(( $(date +%s) - RECOVERY_JOB_STARTED ))
-          role_budget=$(( 13800 - elapsed ))
+          role_budget=$(( 12600 - elapsed ))
           if [ "$role_budget" -le 0 ]; then
-            echo "No positive voter role budget remains before the ten-minute evidence reserve"
+            echo "No positive voter role budget remains before the fifteen-minute evidence reserve"
             exit 1
           fi
           # The role's cluster is gigabytes. Keep it in this job's workspace, never
@@ -1144,20 +1263,61 @@ jobs:
       - name: Propagate the voter role result
         if: always() && steps.voter_recovery.outcome != 'success'
         run: exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_transport_recovery_learner:
     name: cluster transport recovery learner role
     # Cost gate, not data: no output or artifact of the contracts job is read.
-    # A 30 min contract failure stops two 240 min role campaigns on the
-    # saturated two-slot Store pool from starting for nothing.
+    # A 30 min contract failure stops two 225 min role campaigns, each
+    # holding a heavy VM, from starting for nothing.
     needs: [scope, structure, cluster_transport_recovery_contracts]
     if: >-
       github.server_url != 'https://github.com' && (
       needs.scope.outputs.cluster_auth == 'true' &&
       needs.cluster_transport_recovery_contracts.result == 'success' )
-    runs-on: [ci-nonvoter-store]
-    timeout-minutes: 240
+    # A one-job CI Fleet VM of the heavy label class.
+    runs-on: [ci-fleet-plurx-heavy-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # The VM stops 14400 s after it starts, boot and image pull included, so
+    # the job ends before that and still retains its evidence.
+    timeout-minutes: 225
     steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - name: Record the role job budget start
         run: echo "RECOVERY_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -1168,6 +1328,7 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: cluster-transport-recovery-learner
+      - uses: ./.github/actions/rust-native-deps
       - name: Build the exact learner role runner
         env:
           PLURX_BUILD_SHA: ${{ github.sha }}
@@ -1183,9 +1344,9 @@ jobs:
           set -euo pipefail
           mkdir -p target/validation
           elapsed=$(( $(date +%s) - RECOVERY_JOB_STARTED ))
-          role_budget=$(( 13800 - elapsed ))
+          role_budget=$(( 12600 - elapsed ))
           if [ "$role_budget" -le 0 ]; then
-            echo "No positive learner role budget remains before the ten-minute evidence reserve"
+            echo "No positive learner role budget remains before the fifteen-minute evidence reserve"
             exit 1
           fi
           # The role's cluster is gigabytes. Keep it in this job's workspace, never
@@ -1219,6 +1380,11 @@ jobs:
       - name: Propagate the learner role result
         if: always() && steps.learner_recovery.outcome != 'success'
         run: exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_transport_recovery:
     name: cluster transport recovery campaign
@@ -1229,9 +1395,44 @@ jobs:
       - cluster_transport_recovery_voter
       - cluster_transport_recovery_learner
     if: github.server_url != 'https://github.com' && (always() && needs.scope.outputs.cluster_auth == 'true')
-    runs-on: [ci-nonvoter-store]
-    timeout-minutes: 30
+    # A one-job CI Fleet VM of the heavy label class.
+    runs-on: [ci-fleet-plurx-heavy-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # A one-job VM may start with a cold Cargo cache; 26 min was the longest passing run with a warm cache.
+    timeout-minutes: 60
     steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -1241,6 +1442,7 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: cluster-transport-recovery-aggregate
+      - uses: ./.github/actions/rust-native-deps
       - name: Build the exact evidence validator
         id: build_recovery_validator
         continue-on-error: true
@@ -1298,6 +1500,7 @@ jobs:
         env:
           LANE_RESULT: ${{ steps.transport_recovery.outcome }}
           EVIDENCE_VALIDATOR: ${{ steps.cargo-cache.outputs.target-dir }}/transport-recovery/plurx-cluster-check
+        shell: bash
         run: |
           set -euo pipefail
           python3 -m validation.ci_lane_receipt \
@@ -1332,6 +1535,11 @@ jobs:
       - name: Propagate the transport recovery result
         if: always() && steps.transport_recovery.outcome != 'success'
         run: exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_wal:
     name: replicated WAL recovery contracts

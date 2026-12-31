@@ -4118,7 +4118,7 @@ assert.equal(context.ACT_TIMER, null);
         # Every caller gets it: a mode without it would drop the only
         # end-to-end test of the schema-lineage bridge.
         self.assertNotRegex(lineage, r"(?m)^    if: .*inputs")
-        self.assertEqual(self_hosted_label_sets(lineage), [("ci-nonvoter-store",)])
+        self.assertEqual(runner_fleet_module.workflow_label_sets(lineage), [("ci-fleet-plurx-heavy-v1",)])
         self.assertIn('RUST_MIN_STACK: "8388608"', lineage)
         self.assertIn("PLURX_EXPECT_TEST_NAMES: narrow_schema_lineage_bridge_preserves_and_refuses", lineage)
         self.assertIn("scripts/require-test-count cargo test --locked -p plurx-core", lineage)
@@ -4802,9 +4802,7 @@ assert.equal(context.ACT_TIMER, null);
 
         for job in (contracts, voter, learner, recovery):
             self.assertIn("needs.scope.outputs.cluster_auth == 'true'", job)
-            self.assertIn(
-                "runs-on: [ci-nonvoter-store]", job
-            )
+            self.assertIn("    runs-on: [ci-fleet-plurx-heavy-v1]\n", job)
             self.assertIn("rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5", job)
             self.assertNotIn("persistent-eligible", job)
             self.assertIn("uses: ./.github/actions/cargo-cache-finalize", job)
@@ -4838,8 +4836,10 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("--profile transport-recovery", learner)
         self.assertIn("RECOVERY_CARGO_PROFILE=transport-recovery", voter)
         self.assertIn("RECOVERY_CARGO_PROFILE=transport-recovery", learner)
-        self.assertIn("role_budget=$(( 13800 - elapsed ))", voter)
-        self.assertIn("role_budget=$(( 13800 - elapsed ))", learner)
+        # The one-job VM stops 14400 s after it starts, boot and image pull included.
+        for role in (voter, learner):
+            self.assertIn("role_budget=$(( 12600 - elapsed ))", role)
+            self.assertRegex(role, r"(?m)^    timeout-minutes: 225$")
         self.assertIn("voter-diagnostics", voter)
         self.assertIn("learner-diagnostics", learner)
         self.assertIn("retention-days: 14", voter)
@@ -5490,7 +5490,12 @@ assert.equal(context.ACT_TIMER, null);
                 ):
                     expected = apple
                 elif path == ".forgejo/workflows/ci.yml" and name in {
-                    "check", "cluster_daemon", "web_layout"
+                    "check", "cluster_daemon", "web_layout",
+                    "cluster_topology",
+                    "cluster_transport_recovery_contracts",
+                    "cluster_transport_recovery_voter",
+                    "cluster_transport_recovery_learner",
+                    "cluster_transport_recovery",
                 }:
                     # Container-bounded heavy jobs run in a one-job CI Fleet VM
                     # of the heavy label class. The daemon suite's pinned image
@@ -5513,17 +5518,14 @@ assert.equal(context.ACT_TIMER, null);
                     expected = "    runs-on: [ci-fleet-plurx-store-v1]"
                 elif (
                     path == ".forgejo/workflows/store-shards.yml"
-                    and name in {"build", "lineage"}
+                    and name == "build"
                 ):
                     expected = ci_store
-                elif path == ".forgejo/workflows/ci.yml" and name in {
-                    "cluster_topology",
-                    "cluster_transport_recovery_contracts",
-                    "cluster_transport_recovery_voter",
-                    "cluster_transport_recovery_learner",
-                    "cluster_transport_recovery",
-                }:
-                    expected = ci_store
+                elif (
+                    path == ".forgejo/workflows/store-shards.yml"
+                    and name == "lineage"
+                ):
+                    expected = heavy
                 elif path == ".forgejo/workflows/lint.yml" and name == "lint":
                     expected = heavy
                 elif path == ".forgejo/workflows/ci.yml" and name == "cluster_wal":
@@ -6693,7 +6695,7 @@ assert.equal(context.ACT_TIMER, null);
         )[0]
         self.assertIn("libssl-dev", ci_stage)
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
-        checked = set()
+        checked, with_ffmpeg = set(), set()
         for name, block in jobs.items():
             # Only job containers execute native dependency actions. The coverage
             # host passes the same image to scripts/unit-coverage instead.
@@ -6708,10 +6710,23 @@ assert.equal(context.ACT_TIMER, null);
             with self.subTest(job=name):
                 dependency = "uses: ./.github/actions/rust-native-deps"
                 self.assertIn(dependency, block)
-                # Provision before the first compiler-capable local action.
-                self.assertLess(block.index(dependency), block.index("uses: ./.github/actions/ffmpeg"))
+                # Provision before the first compiler-capable local action, or,
+                # in a job without one, before the first Cargo command.
+                if "uses: ./.github/actions/ffmpeg" in block:
+                    self.assertLess(block.index(dependency), block.index("uses: ./.github/actions/ffmpeg"))
+                    with_ffmpeg.add(name)
+                else:
+                    first_build = re.search(
+                        r"(?m)^ +(?:run: )?(?:cargo build |make |python3 -m validation\.job_scratch )", block)
+                    self.assertLess(block.index(dependency), first_build.start())
                 checked.add(name)
-        self.assertEqual(checked, {"check", "cluster_daemon", "web_layout", "vod_web"})
+        media = {"check", "cluster_daemon", "web_layout", "vod_web"}
+        self.assertEqual(with_ffmpeg, media)
+        self.assertEqual(checked, media | {
+            "cluster_topology", "cluster_transport_recovery_contracts",
+            "cluster_transport_recovery_voter", "cluster_transport_recovery_learner",
+            "cluster_transport_recovery",
+        })
         action = read(".github/actions/rust-native-deps/action.yml")
         self.assertIn("pkg-config --exists openssl", action)
         self.assertIn("#include <openssl/ssl.h>", action)

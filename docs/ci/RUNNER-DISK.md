@@ -103,7 +103,8 @@ Only the Rust unit build archive (`rust_units_archive`) still requests this
 pool: it needs more than the 20 GiB its container may use, so it does not fit
 the heavy label class below. The three `rust_compile` gates, `cluster_daemon`,
 the unit suite `check`, `worker_control_proof`, `web_layout`, the
-gate-image `probe` and `rust_units_baseline` run in one-job CI Fleet
+gate-image `probe`, `rust_units_baseline`, `cluster_topology`, the four
+`cluster_transport_recovery*` jobs and the Store schema `lineage` job run in one-job CI Fleet
 Firecracker VMs of the `ci-fleet-plurx-heavy-v1` label class (a 4 vCPU /
 22 GiB guest with a Cargo cache disk; its row is in
 `validation/runner-fleet.toml`). Their `container.options` and first-step
