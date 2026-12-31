@@ -4589,7 +4589,7 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
    `html` lifts the track width over each layout's own .rowscroll rule. */
 html .railbox>.rowscroll[data-shelf-kind=shortcuts]{display:flex;gap:16px;grid-auto-columns:auto}
 .shortcut-tile{position:relative;display:block;flex:0 0 auto;width:min(calc(var(--poster,120px) * 2.4),78vw);aspect-ratio:16/9;margin:0;overflow:hidden;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);color:#fff;text-decoration:none;scroll-snap-align:start}
-.shortcut-art{position:absolute;inset:0;display:flex;gap:2px}
+.shortcut-art{position:absolute;inset:0;display:flex;gap:2px;background:#000}
 .shortcut-art>*{display:block;flex:1 1 0;width:0;height:100%;min-width:0;object-fit:cover}
 .shortcut-art::after{content:"";position:absolute;inset:0;background:linear-gradient(to top,rgba(0,0,0,.88),rgba(0,0,0,.45) 38%,rgba(0,0,0,0) 70%)}
 .shortcut-icon{position:absolute;top:12%;left:7%;width:22%;height:auto;color:var(--accent)}

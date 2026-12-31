@@ -162,7 +162,8 @@ internal fun ShortcutRow(
 private fun BoxScope.ShortcutCardFace(tile: ShortcutTile) {
     val pictured = tile.artwork.isNotEmpty()
     if (pictured) {
-        Row(Modifier.matchParentSize(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        // The seam is a dark line in every theme.
+        Row(Modifier.matchParentSize().background(Color.Black), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
             tile.artwork.forEach { item ->
                 ItemArtwork(if (item.picturedAsPoster) item.tallArt else item.wideArt, Modifier.weight(1f).fillMaxHeight())
             }
