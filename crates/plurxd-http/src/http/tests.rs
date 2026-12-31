@@ -10759,7 +10759,7 @@ async fn retry_cause_never_recreates_a_dead_analysis_failure() {
 async fn a_file_verdict_is_settled_and_never_retried() {
     // The indexer's refusal of the content, and a video that ends before its
     // own declared duration on a clean exit, or holds units that do not parse.
-    // A build whose generation a requested rebuild replaced is as final.
+    // Then work a newer index replaced, which another run could not improve on.
     for code in [
         "unsupported",
         "source_video_short",
