@@ -736,7 +736,7 @@ async fn auto_fel_refusal_reports_when_peer_selection_never_started() {
     assert_eq!(
         status.reason.expect("reason"),
         format!(
-            "{local_reason}. No same-quality peer was checked under the original preparation deadline."
+            "{local_reason}. No eligible peer advertised same-quality FEL preparation."
         )
     );
     assert_eq!(
@@ -1420,6 +1420,8 @@ struct FullNode {
     asked: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
     /// Where each local trial was positioned.
     trials: std::sync::Arc<std::sync::Mutex<Vec<f64>>>,
+    /// How long this node takes to refuse a trial.
+    refusal_takes: std::time::Duration,
 }
 
 impl FullNode {
@@ -1441,7 +1443,8 @@ impl FullNode {
             .expect("another play");
         let user_id = route.principal.local_user_id().expect("a local viewer");
         Self { fixture, session, route, user_id, other_play: Some(other_play),
-            asked: Default::default(), trials: Default::default() }
+            asked: Default::default(), trials: Default::default(),
+            refusal_takes: std::time::Duration::ZERO }
     }
 
     async fn advertise(&self, node: &str, worker: uuid::Uuid, threads_used: u32) {
@@ -1473,6 +1476,7 @@ impl FullNode {
                 |request, _recovery| {
                     self.trials.lock().expect("trials").push(request.start_seconds);
                     async move {
+                        tokio::time::sleep(self.refusal_takes).await;
                         // The admission `prepare_processed_upgrade` calls.
                         state.transcode.admit_processed_bundle(&Self::TRIAL, 4, true,
                             std::time::Instant::now() + std::time::Duration::from_secs(1)).await?;
@@ -1578,28 +1582,75 @@ async fn a_node_that_frees_up_tries_the_upgrade_where_the_viewer_now_is() {
     assert!(node.asked().is_empty());
 }
 
-/// A peer that could not produce the recipe is not asked again by this
-/// session, and the wait goes on for this node and the other peers.
+/// A peer that did not produce the recipe is asked once more, after the
+/// longest spacing, and then not again by this session. The wait goes on for
+/// this node and the other peers.
 #[tokio::test]
-async fn a_peer_that_could_not_verify_the_recipe_is_not_asked_again() {
-    use super::processed_upgrade::tests::PeerAnswer;
+async fn a_peer_that_could_not_verify_the_recipe_gets_one_more_try() {
+    use super::processed_upgrade::tests::{time_passes, PeerAnswer};
     let dir = crate::test_tempdir().expect("state dir");
     let node = FullNode::new(dir.path(), "full-node-unverified").await;
-    let refused = uuid::Uuid::new_v4();
-    node.advertise("a-peer", refused, 0).await;
+    let long = std::time::Duration::from_secs(300);
+    node.advertise("a-peer", uuid::Uuid::new_v4(), 0).await;
     node.play_to(30_000).await;
-    assert_eq!(node.exchange(PeerAnswer::RecipeUnverified).await, Some("capacity_busy"));
+    let refuse = || node.exchange(PeerAnswer::RecipeUnverified);
+    assert_eq!(refuse().await, Some("capacity_busy"));
     node.look_again();
-    assert_eq!(node.exchange(PeerAnswer::Staged).await, Some("capacity_busy"));
-    assert_eq!(node.asked(), [["a-peer"]], "asked once");
+    assert_eq!(refuse().await, Some("capacity_busy"));
+    assert_eq!(node.asked(), [["a-peer"]], "not on the next look");
+    time_passes(&node.session, long);
+    assert_eq!(refuse().await, Some("capacity_busy"));
+    assert_eq!(node.asked(), [["a-peer"], ["a-peer"]], "a slow cold trial is not final");
+    time_passes(&node.session, long);
+    assert_eq!(refuse().await, Some("capacity_busy"));
+    assert_eq!(node.asked().len(), 2, "a second one is");
+    // Another peer, and the same one restarted as another worker.
     node.advertise("b-peer", uuid::Uuid::new_v4(), 0).await;
     node.look_again();
-    assert_eq!(node.exchange(PeerAnswer::RecipeUnverified).await, Some("capacity_busy"));
-    // Restarted, it is another worker.
+    assert_eq!(refuse().await, Some("capacity_busy"));
     node.advertise("a-peer", uuid::Uuid::new_v4(), 0).await;
     node.look_again();
-    assert_eq!(node.exchange(PeerAnswer::RecipeUnverified).await, Some("capacity_busy"));
-    assert_eq!(node.asked(), [["a-peer"], ["b-peer"], ["a-peer"]]);
+    assert_eq!(refuse().await, Some("capacity_busy"));
+    assert_eq!(node.asked()[2..], [["b-peer"], ["a-peer"]]);
+    super::processed_upgrade::cancel_for_session(&node.session);
+}
+
+/// A peer that refuses what it advertises is asked at a growing spacing, also
+/// when it was busy in between.
+#[tokio::test]
+async fn a_peer_that_refuses_its_advertised_room_is_not_asked_on_every_look() {
+    use super::processed_upgrade::tests::PeerAnswer;
+    let dir = crate::test_tempdir().expect("state dir");
+    let node = FullNode::new(dir.path(), "full-node-flapping").await;
+    let worker = uuid::Uuid::new_v4();
+    node.play_to(30_000).await;
+    let mut asked = Vec::new();
+    for look in 0..9 {
+        node.advertise("a-peer", worker, if look % 2 == 0 { 0 } else { 8 }).await;
+        assert_eq!(node.exchange(PeerAnswer::Refused).await, Some("capacity_busy"));
+        asked.push(node.asked().len());
+        node.look_again();
+    }
+    // Free at 0, 30, 60, 90 and 120 s; asked at 0, 30, 60 and 120 s.
+    assert_eq!(asked, [1, 1, 2, 2, 3, 3, 3, 3, 4]);
+    super::processed_upgrade::cancel_for_session(&node.session);
+}
+
+/// A slow refusal here must not cost the peer its trial: the peer is asked on
+/// the next look, with a budget of its own.
+#[tokio::test]
+async fn a_slow_local_refusal_leaves_the_peer_to_the_next_look() {
+    use super::processed_upgrade::tests::PeerAnswer;
+    let dir = crate::test_tempdir().expect("state dir");
+    let mut node = FullNode::new(dir.path(), "full-node-slow").await;
+    node.refusal_takes = std::time::Duration::from_millis(2_100);
+    node.advertise("a-peer", uuid::Uuid::new_v4(), 0).await;
+    node.play_to(30_000).await;
+    assert_eq!(node.exchange(PeerAnswer::Staged).await, Some("capacity_busy"));
+    assert_eq!((node.local_trials(), node.asked().len()), (1, 0));
+    node.look_again();
+    assert_eq!(node.exchange(PeerAnswer::Staged).await, Some("staged"));
+    assert_eq!((node.local_trials(), node.asked().len()), (1, 1));
     super::processed_upgrade::cancel_for_session(&node.session);
 }
 
@@ -1607,7 +1658,7 @@ async fn a_peer_that_could_not_verify_the_recipe_is_not_asked_again() {
 /// so no peer is asked until its request expires. This node still is.
 #[tokio::test]
 async fn an_unconfirmed_peer_attempt_blocks_the_next_one_until_it_expires() {
-    use super::processed_upgrade::tests::{expire_peer_request, PeerAnswer};
+    use super::processed_upgrade::tests::{time_passes, PeerAnswer};
     let dir = crate::test_tempdir().expect("state dir");
     let node = FullNode::new(dir.path(), "full-node-held").await;
     node.advertise("a-peer", uuid::Uuid::new_v4(), 0).await;
@@ -1617,8 +1668,11 @@ async fn an_unconfirmed_peer_attempt_blocks_the_next_one_until_it_expires() {
     node.look_again();
     assert_eq!(node.exchange(open.clone()).await, Some("capacity_busy"));
     assert_eq!(node.asked().len(), 1, "the earlier attempt may still be running");
-    expire_peer_request(&node.session);
-    node.look_again();
+    // The attempt's own deadline is not yet the end of its cleanup.
+    time_passes(&node.session, std::time::Duration::from_secs(60));
+    assert_eq!(node.exchange(open.clone()).await, Some("capacity_busy"));
+    assert_eq!(node.asked().len(), 1, "the worker may still be cleaning up");
+    time_passes(&node.session, std::time::Duration::from_secs(30));
     assert_eq!(node.exchange(open).await, Some("capacity_busy"));
     assert_eq!(node.asked().len(), 2);
     super::processed_upgrade::cancel_for_session(&node.session);

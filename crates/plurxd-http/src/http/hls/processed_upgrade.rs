@@ -54,14 +54,31 @@ const CAPACITY_WAIT_RETENTION: std::time::Duration = std::time::Duration::from_s
 /// The spacing between two looks at whether this node or a peer has room. A
 /// look reads the admission pools and the peers' cached advertisements only.
 const CAPACITY_LOOK_SPACING: std::time::Duration = std::time::Duration::from_secs(15);
-/// The first and the longest spacing after a trial refused for capacity that
-/// a look had seen free. A trial opens the source and may ask peers, and each
-/// peer asked leaves request rows that are never pruned.
+/// The first and the longest spacing after a refusal by a place, this node or
+/// one peer worker, that a look had seen room at. A trial opens the source and
+/// may ask peers, and each peer asked leaves request rows that are never
+/// pruned.
 const CAPACITY_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(15);
 const CAPACITY_RETRY_LONGEST: std::time::Duration = std::time::Duration::from_secs(300);
 /// How long after claiming a peer request its worker may still act on it.
 #[cfg(any(target_os = "linux", test))]
 const PEER_REQUEST_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
+/// How much longer this node takes an attempt it never saw close to be open.
+/// The lifetime is also the attempt's own deadline, read on the worker's
+/// clock: the worker may run up to it, then still has to stop its encoder and
+/// give the capacity back, and its clock may be behind this one.
+#[cfg(any(target_os = "linux", test))]
+const PEER_CLEANUP_MARGIN: std::time::Duration = std::time::Duration::from_secs(30);
+/// When an attempt claimed at `claimed` can no longer be running.
+#[cfg(any(target_os = "linux", test))]
+fn peer_request_expiry(claimed: std::time::Instant) -> std::time::Instant {
+    claimed + PEER_REQUEST_LIFETIME + PEER_CLEANUP_MARGIN
+}
+/// The most of a trial's budget that refusals may use before a peer is asked
+/// under the same budget. A worker needs nearly all of it for a cold
+/// trial, and one cut short answers as if it could not make the recipe. Past
+/// this the next look asks the peer, with a budget of its own.
+const PEER_TRIAL_LATEST_START: std::time::Duration = std::time::Duration::from_secs(2);
 /// Peers asked for one upgrade trial.
 const PEERS_PER_TRIAL: usize = 3;
 /// Longer than any staged successor's own deadline, whose settlement is the
@@ -223,24 +240,39 @@ struct PeerRequest {
     expires: std::time::Instant,
 }
 
+/// What one peer worker has refused this session. A restarted worker has a
+/// new identity, and starts with nothing against it.
+struct WorkerRefusals {
+    worker: uuid::Uuid,
+    /// Attempts that failed on room it had advertised.
+    capacity: u32,
+    /// Trials it ran without producing this session's recipe.
+    recipe: u32,
+    /// It is not asked before this.
+    ask_after: std::time::Instant,
+}
+
+/// The unproduced recipes after which a worker is not asked again. The first
+/// may be a read or a deadline that a warm trial meets.
+const RECIPE_REFUSALS_FINAL: u32 = 2;
+
 /// What one session's upgrade has learned about capacity. It outlives each
 /// run and wait, and ends with the session.
 #[derive(Default)]
 struct CapacityMemory {
-    /// Trials refused for capacity.
+    /// Trials this node refused on room a look had seen here.
     refusals: u32,
     /// When a trial last asked, or the session first waited without one.
     asked_at: Option<std::time::Instant>,
-    /// No trial starts on room seen before this.
+    /// This node's room is not tried before this.
     next_trial: Option<std::time::Instant>,
-    /// Whether the last look found this node full.
-    local_blocked: bool,
+    /// The last trial's local refusal left a peer too little time, so the
+    /// next look asks the peer first.
+    peer_first: bool,
     /// The bundle this node last refused, and why.
     needed: Option<crate::admission::TranscodeResourceEstimate>,
     local_reason: Option<String>,
-    /// Workers whose own trial could not produce this session's recipe. A
-    /// restarted worker has a new identity and may be asked again.
-    refused_workers: Vec<uuid::Uuid>,
+    workers: Vec<WorkerRefusals>,
     /// The last peer request, until every attempt of it is closed.
     open_request: Option<PeerRequest>,
 }
@@ -261,7 +293,12 @@ struct CapacityLook {
 #[derive(Debug, PartialEq, Eq)]
 enum TrialPlan {
     /// Here first, then at a peer.
-    Local { ask_busy_peers: bool },
+    Local {
+        ask_busy_peers: bool,
+        /// Whether the look saw room here. A refusal of room it did not see
+        /// says nothing against the next look that does.
+        room_seen: bool,
+    },
     /// This node cannot take it, for this reason, but a peer may.
     PeersOnly {
         local_reason: String,
@@ -272,6 +309,9 @@ enum TrialPlan {
 }
 
 impl CapacityMemory {
+    /// Each place keeps the spacing its own refusals earned, whatever room it
+    /// shows and hides meanwhile, and none holds back another. A place that
+    /// has refused nothing is tried on the first look that sees room there.
     fn plan(&mut self, look: CapacityLook, now: std::time::Instant) -> TrialPlan {
         use crate::media_pool::PeerRoom;
         // An advertisement and the last refused bundle are estimates. When
@@ -287,32 +327,81 @@ impl CapacityMemory {
         let blocked = look
             .slot_held
             .or_else(|| (!look.permits_free).then(|| known_reason.clone()));
-        // The spacing after a peer's refusal does not hold back this node.
-        let freed = self.local_blocked && blocked.is_none();
-        self.local_blocked = blocked.is_some();
-        let due = overdue || freed || self.next_trial.is_none_or(|at| now >= at);
+        let due_here = overdue || self.next_trial.is_none_or(|at| now >= at);
+        // The look counts only workers that may be asked now.
         let peer_free = look.peers.is_some_and(|room| room != PeerRoom::Busy);
         let ask_busy_peers = overdue;
         match blocked {
-            None if due => TrialPlan::Local { ask_busy_peers },
-            Some(local_reason)
-                if due && peer_free || overdue && slot_held && look.peers.is_some() =>
-            {
+            None if due_here && !(self.peer_first && peer_free) => TrialPlan::Local {
+                ask_busy_peers,
+                room_seen: true,
+            },
+            blocked if peer_free || overdue && slot_held && look.peers.is_some() => {
+                self.peer_first = false;
                 TrialPlan::PeersOnly {
-                    local_reason,
+                    local_reason: blocked.unwrap_or(known_reason),
                     ask_busy_peers,
                 }
             }
-            Some(_) if overdue && !slot_held => TrialPlan::Local { ask_busy_peers },
+            Some(_) if overdue && !slot_held => TrialPlan::Local {
+                ask_busy_peers,
+                room_seen: false,
+            },
             blocked => {
                 self.asked_at.get_or_insert(now);
-                if blocked.is_some() && !peer_free {
-                    // Room that appears after this is news: it is tried at once.
-                    self.next_trial = None;
-                }
                 TrialPlan::Wait(blocked.unwrap_or(known_reason))
             }
         }
+    }
+
+    /// This node refused room a look had seen: the spacing to its next trial.
+    fn refused_here(&mut self, now: std::time::Instant) -> std::time::Duration {
+        self.refusals = self.refusals.saturating_add(1);
+        let delay = capacity_retry_delay(self.refusals);
+        self.next_trial = Some(now + delay);
+        delay
+    }
+
+    fn may_ask(&self, worker: uuid::Uuid, now: std::time::Instant) -> bool {
+        self.workers
+            .iter()
+            .find(|known| known.worker == worker)
+            .is_none_or(|known| known.recipe < RECIPE_REFUSALS_FINAL && now >= known.ask_after)
+    }
+
+    fn worker(&mut self, worker: uuid::Uuid, now: std::time::Instant) -> &mut WorkerRefusals {
+        let index = self
+            .workers
+            .iter()
+            .position(|known| known.worker == worker)
+            .unwrap_or_else(|| {
+                self.workers.push(WorkerRefusals {
+                    worker,
+                    capacity: 0,
+                    recipe: 0,
+                    ask_after: now,
+                });
+                self.workers.len() - 1
+            });
+        &mut self.workers[index]
+    }
+
+    /// `worker` answered that it ran the trial without producing the recipe,
+    /// or this playback's evidence was against what it produced.
+    #[cfg(any(target_os = "linux", test))]
+    fn recipe_refused(&mut self, worker: uuid::Uuid, now: std::time::Instant) {
+        let known = self.worker(worker, now);
+        known.recipe = known.recipe.saturating_add(1);
+        known.ask_after = now + CAPACITY_RETRY_LONGEST;
+    }
+
+    /// An attempt at a peer that a look had seen room at failed otherwise.
+    fn peer_failed(&mut self, worker: uuid::Uuid, now: std::time::Instant) {
+        let known = self.worker(worker, now);
+        known.capacity = known.capacity.saturating_add(1);
+        known.ask_after = known
+            .ask_after
+            .max(now + capacity_retry_delay(known.capacity));
     }
 }
 
@@ -659,13 +748,22 @@ fn waiting_window(capacity: &Option<CapacityWait>) -> std::time::Duration {
 fn register_waiting(intent: UpgradeIntent, remote_owner_epoch: Option<i64>) {
     let now = std::time::Instant::now();
     let mut entries = lock();
+    for entry in entries.values_mut() {
+        // Whoever finds it expired, its viewer is told so.
+        if let Entry::AwaitingQualification(wait) = entry {
+            if wait.expired() {
+                let expired = wait.end(qualification::EXPIRED);
+                *entry = expired;
+            }
+        }
+    }
     entries.retain(|_, entry| match entry {
         Entry::Waiting {
             registered,
             capacity,
             ..
         } => now.duration_since(*registered) < waiting_window(capacity),
-        Entry::AwaitingQualification(wait) => wait.recorded.elapsed() < qualification::RETENTION,
+        Entry::AwaitingQualification(_) => true,
         Entry::Skipped { recorded, .. } => {
             now.duration_since(*recorded) < std::time::Duration::from_secs(86_400)
         }
@@ -978,13 +1076,36 @@ impl UpgradeRun {
         }
     }
 
-    /// `worker` ran this session's trial and could not produce its recipe.
     #[cfg(any(target_os = "linux", test))]
-    fn refuse_worker(&self, worker: uuid::Uuid) {
+    fn recipe_refused(&self, worker: uuid::Uuid) {
+        self.memory()
+            .recipe_refused(worker, std::time::Instant::now());
+    }
+
+    /// The trial's peer step failed. Each worker it reached waits by its own
+    /// record; a step that reached none counts against all it had selected.
+    /// Room a worker did not advertise is no broken promise: only a trial
+    /// that is overdue asks for it.
+    fn peers_failed(&self, selected: &[crate::media_pool::DeferredFelPeer]) {
+        let now = std::time::Instant::now();
         let mut memory = self.memory();
-        if !memory.refused_workers.contains(&worker) {
-            memory.refused_workers.push(worker);
+        if selected
+            .iter()
+            .any(|peer| !memory.may_ask(peer.worker, now))
+        {
+            return;
         }
+        for peer in selected {
+            if peer.room != crate::media_pool::PeerRoom::Busy {
+                memory.peer_failed(peer.worker, now);
+            }
+        }
+    }
+
+    /// `peer` failed an attempt; the trial may go on to the next one.
+    #[cfg(any(target_os = "linux", test))]
+    fn peer_failed(&self, peer: &crate::media_pool::DeferredFelPeer) {
+        self.peers_failed(std::slice::from_ref(peer));
     }
 
     /// A peer may act on this request until its attempts close or it expires.
@@ -1013,14 +1134,9 @@ impl UpgradeRun {
         }
     }
 
-    /// A trial was refused for capacity: the next one on room that a look
-    /// sees waits for a delay that grows to [`CAPACITY_RETRY_LONGEST`].
-    fn trial_refused(&self) -> std::time::Duration {
-        let mut memory = self.memory();
-        memory.refusals = memory.refusals.saturating_add(1);
-        let delay = capacity_retry_delay(memory.refusals);
-        memory.next_trial = Some(std::time::Instant::now() + delay);
-        delay
+    /// This node refused a trial on room a look had seen here.
+    fn refused_here(&self) -> std::time::Duration {
+        self.memory().refused_here(std::time::Instant::now())
     }
 
     /// Wait for capacity: a rendering exchange looks for room again after
@@ -1270,7 +1386,8 @@ async fn usable_peers(
         .deferred_fel_peers(&state.node_id, needed.as_ref())
         .await;
     let memory = run.memory();
-    peers.retain(|peer| !memory.refused_workers.contains(&peer.worker));
+    let now = std::time::Instant::now();
+    peers.retain(|peer| memory.may_ask(peer.worker, now));
     peers
 }
 
@@ -1766,12 +1883,15 @@ where
     C: FnOnce(String, crate::admission::TranscodeResourceEstimate) -> CFut,
     CFut: std::future::Future<Output = Option<crate::vodserve::IncumbentPermitClaim>>,
 {
-    let (peers_only, ask_busy_peers) = match plan {
-        TrialPlan::Local { ask_busy_peers } => (None, ask_busy_peers),
+    let (peers_only, ask_busy_peers, room_seen_here) = match plan {
+        TrialPlan::Local {
+            ask_busy_peers,
+            room_seen,
+        } => (None, ask_busy_peers, room_seen),
         TrialPlan::PeersOnly {
             local_reason,
             ask_busy_peers,
-        } => (Some(local_reason), ask_busy_peers),
+        } => (Some(local_reason), ask_busy_peers, false),
         TrialPlan::Wait(reason) => {
             run.capacity_busy(&reason);
             return CAPACITY_BUSY;
@@ -1967,6 +2087,7 @@ where
             .saturating_add(prime_lead),
         source.duration_ms,
     );
+    let budget_started = tokio::time::Instant::now();
     let peer_budget = crate::media_pool::CreateStartupBudget::new_with_clock(
         trial_budget_ms as u64,
         &state.cluster.clock(),
@@ -2079,7 +2200,7 @@ where
                     })
                     .map(|(_, message)| message.to_owned())
             };
-            let capacity_busy = local_reason.is_some() && !admission.never_fits();
+            let mut capacity_busy = local_reason.is_some() && !admission.never_fits();
             if peers_only.is_none() {
                 if let Some(local_reason) = local_reason.as_ref() {
                     let mut memory = run.memory();
@@ -2088,6 +2209,12 @@ where
                         memory.needed = Some(needed);
                     }
                 }
+                if capacity_busy && room_seen_here {
+                    let retry_after = run.refused_here();
+                    tracing::info!(target: "plurxd::http::hls", session = %session,
+                        retry_after_s = retry_after.as_secs(),
+                        "this node refused the processed trial for capacity");
+                }
             }
             let reason = match local_reason {
                 Some(local_reason) if intent.auto_policy => {
@@ -2095,6 +2222,11 @@ where
                     // The remote successor owns no local yield. Return any
                     // parked producer to the incumbent before considering a peer.
                     drop(incumbent_claim.take());
+                    let budget_spent = if peers_only.is_some() {
+                        std::time::Duration::ZERO
+                    } else {
+                        budget_started.elapsed()
+                    };
                     let remote = peer_budget
                         .scope(ask_peers(
                             state,
@@ -2106,6 +2238,7 @@ where
                             &source,
                             projected.as_ref(),
                             ask_busy_peers,
+                            budget_spent,
                         ))
                         .await;
                     match remote {
@@ -2119,6 +2252,12 @@ where
                             return "not_staged";
                         }
                         Err(error) => {
+                            if matches!(error, DeferredFelPeerFailure::TooLate) {
+                                // A peer with room is still to be asked, also
+                                // when this node never fits the trial.
+                                capacity_busy = true;
+                                run.memory().peer_first = true;
+                            }
                             let (public_reason, diagnostic) = error.explanation();
                             tracing::info!(target: "plurxd::http::hls", error = %diagnostic,
                                 "same-quality FEL peer did not stage a successor");
@@ -2144,7 +2283,6 @@ where
             }
             if capacity_busy {
                 tracing::info!(target: "plurxd::http::hls", session = %session, %reason,
-                    retry_after_s = run.trial_refused().as_secs(),
                     "processed upgrade waits: other work holds this node's capacity");
                 run.capacity_busy(&reason);
                 return CAPACITY_BUSY;
@@ -2396,6 +2534,8 @@ enum DeferredFelPeerFailure {
     NoEligibleOffer,
     /// Every eligible peer advertises that it is full.
     PeersBusy,
+    /// This node's own refusal used the time a peer's trial needs.
+    TooLate,
     /// An earlier attempt may still hold a peer's capacity.
     EarlierAttemptOpen,
     AdmissionRefused(String),
@@ -2416,6 +2556,10 @@ impl DeferredFelPeerFailure {
             Self::PeersBusy => (
                 "Every eligible peer is busy too.",
                 "every eligible worker advertises too little free capacity",
+            ),
+            Self::TooLate => (
+                "A peer is asked next.",
+                "the local refusal left a peer too little of the trial's budget",
             ),
             Self::EarlierAttemptOpen => (
                 "An earlier attempt at a peer has not finished closing.",
@@ -2458,25 +2602,27 @@ impl From<String> for DeferredFelPeerFailure {
 
 /// Whether a worker answered that it ran the trial and could not produce this
 /// session's recipe. It has no code for the reads and deadlines that also end
-/// there, so one of those costs the session that worker too.
+/// there, so only a second such answer is final ([`RECIPE_REFUSALS_FINAL`]).
 #[cfg(any(target_os = "linux", test))]
-fn refused_for_good(code: Option<&str>) -> bool {
+fn recipe_unverified(code: Option<&str>) -> bool {
     code == Some(crate::media_sessions::ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED)
 }
 
-/// Whether the next peer may be asked after `worker` failed. Only a refusal
+/// Whether the next peer may be asked after `peer` failed. Only a refusal
 /// whose attempt is confirmed closed (`settled`) lets another worker start:
 /// until then this one may still hold capacity for the same viewer.
 #[cfg(any(target_os = "linux", test))]
 fn after_peer_failure(
     run: &UpgradeRun,
-    worker: uuid::Uuid,
+    peer: &crate::media_pool::DeferredFelPeer,
     error: ApiError,
     settled: bool,
 ) -> std::ops::ControlFlow<DeferredFelPeerFailure, DeferredFelPeerFailure> {
     use std::ops::ControlFlow;
-    if refused_for_good(error.code()) {
-        run.refuse_worker(worker);
+    if recipe_unverified(error.code()) {
+        run.recipe_refused(peer.worker);
+    } else {
+        run.peer_failed(peer);
     }
     if settled {
         ControlFlow::Continue(error.into())
@@ -2526,7 +2672,6 @@ async fn select_peers(
 }
 
 /// Stage the successor at a peer with room for it.
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 #[allow(clippy::too_many_arguments)]
 async fn ask_peers(
     state: &AppState,
@@ -2538,13 +2683,46 @@ async fn ask_peers(
     source: &MediaFile,
     projected: Option<&plurx_core::playback::candidate::QualityCandidate>,
     ask_busy_peers: bool,
+    budget_spent: std::time::Duration,
+) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
+    let workers = select_peers(state, intent, run, ask_busy_peers).await?;
+    if budget_spent > PEER_TRIAL_LATEST_START {
+        return Err(DeferredFelPeerFailure::TooLate);
+    }
+    let answer = ask_selected_peers(
+        state,
+        intent,
+        run,
+        pending,
+        route,
+        predecessor,
+        source,
+        projected,
+        &workers,
+    )
+    .await;
+    if answer.is_err() && !pending.cancelled() {
+        run.peers_failed(&workers);
+    }
+    answer
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+#[allow(clippy::too_many_arguments)]
+async fn ask_selected_peers(
+    state: &AppState,
+    intent: &UpgradeIntent,
+    run: &UpgradeRun,
+    pending: &super::preparation::PendingCandidateGuard,
+    route: &MediaSessionRoute,
+    predecessor: &RemoteStartRequest,
+    source: &MediaFile,
+    projected: Option<&plurx_core::playback::candidate::QualityCandidate>,
+    workers: &[crate::media_pool::DeferredFelPeer],
 ) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
     #[cfg(test)]
     if let Ok(step) = PEER_STEP.try_with(Arc::clone) {
-        return step(
-            run,
-            &select_peers(state, intent, run, ask_busy_peers).await?,
-        );
+        return step(run, workers);
     }
     #[cfg(target_os = "linux")]
     {
@@ -2555,7 +2733,6 @@ async fn ask_peers(
         })?;
         crate::media_pool::create_remote_grant(deadline)
             .map_err(|error| DeferredFelPeerFailure::NotEvaluated(error.to_string()))?;
-        let workers = select_peers(state, intent, run, ask_busy_peers).await?;
         stage_remote_fel_after_capacity_refusal(
             state,
             intent,
@@ -2572,10 +2749,7 @@ async fn ask_peers(
     }
     // No build but Linux prepares FEL at a peer.
     #[cfg(not(target_os = "linux"))]
-    {
-        select_peers(state, intent, run, ask_busy_peers).await?;
-        Err(DeferredFelPeerFailure::NoEligibleOffer)
-    }
+    Err(DeferredFelPeerFailure::NoEligibleOffer)
 }
 
 #[cfg(target_os = "linux")]
@@ -2590,7 +2764,7 @@ async fn stage_remote_fel_after_capacity_refusal(
     source: &MediaFile,
     projected: Option<&plurx_core::playback::candidate::QualityCandidate>,
     deadline: tokio::time::Instant,
-    workers: Vec<crate::media_pool::DeferredFelPeer>,
+    workers: &[crate::media_pool::DeferredFelPeer],
 ) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
     use crate::media_sessions::AdaptivePreparePurpose;
     use plurx_core::transcode::dv_processing::DvDestination;
@@ -2701,7 +2875,7 @@ async fn stage_remote_fel_after_capacity_refusal(
     let now_ms = crate::media_sessions::unix_ms();
     let claim_expiry =
         now_ms.saturating_add(i64::try_from(PEER_REQUEST_LIFETIME.as_millis()).unwrap_or(i64::MAX));
-    let expires = std::time::Instant::now() + PEER_REQUEST_LIFETIME;
+    let expires = peer_request_expiry(std::time::Instant::now());
     let (mut guard, acquired) = super::session_guard::MediaSessionRequestGuard::claim(
         state.clone(),
         route.principal.clone(),
@@ -2734,29 +2908,34 @@ async fn stage_remote_fel_after_capacity_refusal(
 
     let mut context = None;
     let mut last_refusal = None;
-    for crate::media_pool::DeferredFelPeer {
-        node_id: owner,
-        worker,
-        ..
-    } in workers
-    {
-        if pending.cancelled() || tokio::time::Instant::now() >= deadline {
+    for peer in workers {
+        let crate::media_pool::DeferredFelPeer {
+            node_id: owner,
+            worker,
+            ..
+        } = peer;
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if pending.cancelled()
+            || left.is_zero()
+            || last_refusal.is_some()
+                && left + PEER_TRIAL_LATEST_START < crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET
+        {
             break;
         }
         let Some(quote) = state
             .media_pool
-            .adaptive_fel_stage_quote(&owner, last_refusal.is_some())
+            .adaptive_fel_stage_quote(owner, last_refusal.is_some())
             .await
         else {
             continue;
         };
-        if quote.owner_id != worker {
+        if quote.owner_id != *worker {
             continue;
         }
         let selected = super::create::prepare_adaptive_origin(
             state,
             &mut context,
-            &owner,
+            owner,
             quote,
             source,
             &planning,
@@ -2791,14 +2970,19 @@ async fn stage_remote_fel_after_capacity_refusal(
                     route,
                     predecessor,
                     source,
-                    &owner,
-                    worker,
+                    owner,
+                    *worker,
                     prepared,
                     requested_ms,
                     deadline,
                 )
                 .await
-                .map_err(DeferredFelPeerFailure::Unverified);
+                .map_err(|error| {
+                    if !pending.cancelled() {
+                        run.peer_failed(peer);
+                    }
+                    DeferredFelPeerFailure::Unverified(error)
+                });
             }
             Err(failure) => {
                 let (error, settled) = match failure {
@@ -2806,7 +2990,7 @@ async fn stage_remote_fel_after_capacity_refusal(
                     AdaptiveOriginFailure::NextWorker(error)
                     | AdaptiveOriginFailure::Hold(error) => (error, false),
                 };
-                match after_peer_failure(run, worker, error, settled) {
+                match after_peer_failure(run, peer, error, settled) {
                     std::ops::ControlFlow::Continue(refusal) => last_refusal = Some(refusal),
                     std::ops::ControlFlow::Break(refusal) => return Err(refusal),
                 }
@@ -2869,8 +3053,8 @@ async fn stage_verified_remote_fel(
         )
         .await
         // This playback's own evidence is against the recipe that worker
-        // makes, however much capacity it has.
-        .inspect_err(|_| run.refuse_worker(worker))?;
+        // makes, however much capacity it has, or could not be read.
+        .inspect_err(|_| run.recipe_refused(worker))?;
         let verified_entry = requested_ms..end;
         let (rendezvous_ms, _) = tokio::time::timeout_at(
             deadline,

@@ -25,6 +25,29 @@ pub(super) struct AwaitingQualification {
     demand_renewed: Option<std::time::Instant>,
 }
 
+/// What the viewer reads once a wait has lasted [`RETENTION`].
+pub(super) const EXPIRED: &str =
+    "the qualification wait expired; this session keeps its ordinary picture";
+
+impl AwaitingQualification {
+    pub(super) fn expired(&self) -> bool {
+        self.recorded.elapsed() >= RETENTION
+    }
+
+    /// The entry that ends this wait and tells its viewer `reason`.
+    pub(super) fn end(&self, reason: &str) -> Entry {
+        self.cancelled.cancel();
+        Entry::Skipped {
+            playback_id: self.intent.playback_id.clone(),
+            report: ProcessingSkip {
+                generation: self.intent.incarnation_id.clone(),
+                reason: reason.into(),
+            },
+            recorded: std::time::Instant::now(),
+        }
+    }
+}
+
 /// How long a waiting viewer's live demand on its title's scan lasts, and how
 /// often its rendering exchanges renew it. Background source readers take
 /// turns one at a time and only playback demand may read beside them, so a
@@ -205,8 +228,8 @@ impl Check {
         if wait.intent.incarnation_id != generation {
             return None;
         }
-        let reason = if wait.recorded.elapsed() >= RETENTION {
-            Some("the qualification wait expired; this session keeps its ordinary picture")
+        let reason = if wait.expired() {
+            Some(EXPIRED)
         } else if wait.selection.as_ref().is_some_and(|held| {
             !same_accepted_selection(
                 held,
@@ -222,20 +245,8 @@ impl Check {
             None
         };
         if let Some(reason) = reason {
-            wait.cancelled.cancel();
-            let playback_id = wait.intent.playback_id.clone();
-            let generation = wait.intent.incarnation_id.clone();
-            entries.insert(
-                session.to_owned(),
-                Entry::Skipped {
-                    playback_id,
-                    report: ProcessingSkip {
-                        generation,
-                        reason: reason.into(),
-                    },
-                    recorded: std::time::Instant::now(),
-                },
-            );
+            let ended = wait.end(reason);
+            entries.insert(session.to_owned(), ended);
             return None;
         }
         if !eligible || wait.checking.is_some() || wait.cancelled.is_cancelled() {
