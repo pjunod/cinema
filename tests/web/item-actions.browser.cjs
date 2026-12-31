@@ -64,7 +64,15 @@ test("the Manage menu is the action row's last control and opens on the page",as
       await page.click("#main details.manage > summary");
       const box=await page.locator("#main .manage-menu").boundingBox();
       assert.ok(box&&box.x>=0&&box.x+box.width<=viewport.width+0.5,`${label}: the open menu is inside the page (${JSON.stringify(box)})`);
-      assert.ok(await page.locator("#main .manage-menu >> text=Refresh artwork").isVisible(),`${label}: the menu's tools can be reached`);
+      // Reachable means painted and on top, not merely present: a menu below
+      // the fold or cut by a clipping hero is neither.
+      const reach=await page.evaluate(()=>{
+        const menu=document.querySelector("#main .manage-menu"),tools=Array.from(menu.querySelectorAll("button"));
+        const onTop=tool=>{tool.scrollIntoView({block:"nearest"});const r=tool.getBoundingClientRect();return menu.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));};
+        return {tools:tools.length,first:onTop(tools[0]),last:onTop(tools[tools.length-1])};
+      });
+      assert.ok(reach.tools>=3&&reach.first&&reach.last,`${label}: every tool in the menu can be reached (${JSON.stringify(reach)})`);
+      if(layout==="theater"&&viewport.width===1440)assert.ok(box.y>=0&&box.y+box.height<=viewport.height,`${label}: the row ends the first screen, so the menu opens upward and stays on it (${JSON.stringify(box)})`);
       await keep(page,`manage-${layout}-${viewport.width}`);
       assert.deepEqual(page.problems,[],label);
       await page.close();
@@ -104,6 +112,12 @@ test("a clamped synopsis opens in place, from the text or from More",async()=>{
     await short.close();
     const whole=await open(browser,{layout:"classic"});
     assert.equal((await synopsis(whole)).more,false,"a layout that shows the whole synopsis has no control");
+    // Switching layout rebuilds the page in place; the new paragraph is measured too.
+    await whole.evaluate(()=>setLayout("theater"));
+    await whole.waitForSelector("#main .th-detail .overview-more:not([hidden])");
+    await whole.click("#item-overview");
+    assert.equal((await synopsis(whole)).open,true,"a layout switch to one that clamps brings the control with it");
+    assert.deepEqual(whole.problems,[],"layout switch");
     await whole.close();
   }finally{await browser.close();}
 });

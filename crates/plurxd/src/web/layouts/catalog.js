@@ -594,14 +594,14 @@ function catalogItemBody(p){
     }).join("");
   } else if(p.shape==="episodes"){
     const a=watchControls(it);
-    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="actions">${a}${mg()}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="${a?"actions":manage.alone}">${a}${mg()}</div>`:'')+offloadContainerActions(it);
     rest=`<h2 class="section">${d.children.length} episode${d.children.length>1?'s':''}</h2>
       <div class="eplist">${d.children.map(episodeRow).join("")}</div>`;
   } else if(p.shape==="children"){
     const label = it.kind==='folder'? 'Contents'
                 : p.childLabel==='Seasons'? 'Seasons' : 'Episodes';
     const a=watchControls(it);
-    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="actions">${a}${mg()}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="${a?"actions":manage.alone}">${a}${mg()}</div>`:'')+offloadContainerActions(it);
     rest=`<h2 class="section">${label}</h2>${grid(d.children)}`;
   } else if(it.kind==='folder'){
     rest=`<div class="empty">This folder is empty.</div>`;

@@ -135,7 +135,7 @@ function offloadedBadge(it){
 // enough to fit, gets no control at all. Two siblings and no wrapper, because
 // layouts place and style the paragraph itself.
 function itemOverviewHtml(it){
-  return `<p class="overview" id="item-overview" onclick="toggleOverview(event)">${esc(it.overview)}</p><button type="button" class="overview-more" aria-controls="item-overview" aria-expanded="false" onclick="toggleOverview(event)" hidden>More</button>`;
+  return `<p class="overview" id="item-overview" onclick="toggleOverview(event)">${esc(it.overview)}</p><button type="button" class="overview-more" id="item-overview-more" aria-controls="item-overview" aria-expanded="false" onclick="toggleOverview(event)" hidden>More</button>`;
 }
 function toggleOverview(event){
   const from=/** @type {HTMLElement} */(event.currentTarget), text=document.getElementById("item-overview");
@@ -145,9 +145,10 @@ function toggleOverview(event){
   const open=text.toggleAttribute("data-open"), more=text.nextElementSibling;
   if(more&&more.matches(".overview-more")){ more.setAttribute("aria-expanded",String(open)); more.textContent=open?"Less":"More"; }
 }
-// Called once the item page is in the document. Re-measures when the text's
-// box changes (a resized window, a layout switch), except while it is open:
-// open text has no clamp to measure, and closing it is itself such a change.
+// Called each time an item page is put in the document: the first render and
+// a layout switch, which rebuilds it. Re-measures when the text's box changes
+// (a resized window), except while it is open: open text has no clamp to
+// measure, and closing it is itself such a change.
 function watchOverviewClamp(root){
   const text=/** @type {HTMLElement|null} */(root.querySelector("p.overview")), more=text&&text.nextElementSibling;
   if(!text||!(more instanceof HTMLElement)||!more.matches(".overview-more")) return;

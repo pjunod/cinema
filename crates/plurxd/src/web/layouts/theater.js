@@ -387,12 +387,12 @@ function theaterItemBody(p){
     }).join("");
   } else if(p.shape==="episodes"){
     const a=watchControls(it);
-    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="actions">${a}${mg()}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="${a?"actions":manage.alone}">${a}${mg()}</div>`:'')+offloadContainerActions(it);
     rest=`<h2 class="section">${p.children.length} episode${p.children.length>1?'s':''}</h2>
       <div class="eplist">${p.children.map(episodeRow).join("")}</div>`;
   } else if(p.shape==="children"){
     const a=watchControls(it);
-    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="actions">${a}${mg()}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="${a?"actions":manage.alone}">${a}${mg()}</div>`:'')+offloadContainerActions(it);
     // `p.childLabel` straight, with no folder re-test on top of it: the model
     // already answers 'Contents' for a folder, 'Seasons' for a show and
     // 'Episodes' otherwise. classic and catalog both wrap it in a ternary that

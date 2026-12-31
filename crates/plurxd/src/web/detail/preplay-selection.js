@@ -888,7 +888,7 @@ function classicItemBody(p){
   } else if(p.shape==="episodes"){
     // Season: episodes as a list.
     const acts=watchControls(it);
-    body+=`${bingeStripSlot(it)}${(acts||manage.pending)?`<div class="actions">${acts}${mg()}</div>`:''}${offloadContainerActions(it)}
+    body+=`${bingeStripSlot(it)}${(acts||manage.pending)?`<div class="${acts?"actions":manage.alone}">${acts}${mg()}</div>`:''}${offloadContainerActions(it)}
       <h2 class="section" style="margin:18px 0 0">${d.children.length} episode${d.children.length>1?'s':''}</h2>
       <div class="eplist">${d.children.map(episodeRow).join("")}</div>`;
   } else if(p.shape==="children"){
@@ -897,7 +897,7 @@ function classicItemBody(p){
     const label = it.kind==='folder'? 'Contents'
                 : p.childLabel==='Seasons'? 'Seasons' : 'Episodes';
     const acts=watchControls(it);
-    body+=`${bingeStripSlot(it)}${(acts||manage.pending)?`<div class="actions">${acts}${mg()}</div>`:''}${offloadContainerActions(it)}
+    body+=`${bingeStripSlot(it)}${(acts||manage.pending)?`<div class="${acts?"actions":manage.alone}">${acts}${mg()}</div>`:''}${offloadContainerActions(it)}
       <h2 class="section" style="margin:18px 0 12px">${label}</h2>${grid(d.children)}`;
   } else if(p.shape==="folder"){
     body+=`<div class="empty">This folder is empty.</div>`;

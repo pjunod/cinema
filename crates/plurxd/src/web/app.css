@@ -1603,7 +1603,7 @@
   @media (max-width:640px){
     .actions{position:relative}
     .actions .manage{position:static}
-    .actions .manage-menu{right:0;width:auto}
+    .actions .manage-menu,.actions .manage-menu.end{left:0;right:0;width:auto}
   }
   .manage>summary::-webkit-details-marker{display:none}
   .manage>summary:hover,.manage[open]>summary{border-color:var(--muted)}
@@ -1612,6 +1612,7 @@
     background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.35);
     text-align:left;text-shadow:none}
   .manage-menu.end{left:auto;right:0}
+  .manage-menu.up{top:auto;bottom:calc(100% + 6px)}
   .manage-group{display:flex;flex-direction:column}
   .manage-group+.manage-group:not(:empty){border-top:1px solid var(--line);margin-top:6px;padding-top:6px}
   .manage-menu button{background:none;border:0;color:var(--text);text-align:left;padding:8px 10px;border-radius:6px;
@@ -3195,9 +3196,9 @@
    episode list begin below the fold. */
 [data-layout=theater] .th-detail{min-height:calc(100vh - 40px); align-items:flex-end;
   /* The home hero clips; this one must not. Its backdrop and scrim are inset
-     layers that never leave the box, and the Manage menu hangs from the top of
-     the text column, so on a short page it has to be able to run past the
-     hero's floor over the file cards below. */
+     layers that never leave the box, and the Manage menu hangs from the
+     action row at the foot of the text column, so where it opens downward it
+     has to be able to run past the hero's floor over the file cards below. */
   overflow:visible}
 /* An item with NO backdrop reserves no screen for one. min-height is an
    artwork budget and there is no artwork: a season with only a poster would
@@ -5303,5 +5304,5 @@ a.binge-card{display:block;color:inherit;text-decoration:none}
    whichever clamp that layout chose. */
 p.overview[data-clamped]{cursor:pointer}
 p.overview[data-clamped][data-open]{display:block;-webkit-line-clamp:unset;line-clamp:unset;overflow:visible}
-button.overview-more{background:none;border:0;border-radius:4px;padding:2px 0;margin:4px 0 0;color:var(--accent);font-size:13px;font-weight:600}
+button.overview-more{background:none;border:0;border-radius:4px;padding:6px 0;margin:0;color:var(--accent);font-size:13px;font-weight:600}
 button.overview-more:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
