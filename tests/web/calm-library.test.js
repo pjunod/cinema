@@ -171,7 +171,7 @@ assert.match(declaration('theaterHomeBody'), /data-home-slot="hero"/);
 // (CUSTOM-TAGS-PLAN.md §2.2), which keeps the original rails and watch cards.
 for (const name of ['classicHomeBody', 'catalogHomeBody', 'theaterHomeBody']) {
   const body = declaration(name);
-  assert.match(body, /homeRegions\(p,previews\)/);
+  assert.match(body, /homeRegions\(p,\w+LibraryRow\)/);
   assert.doesNotMatch(body, /calmHomeBody|<details/);
 }
 {

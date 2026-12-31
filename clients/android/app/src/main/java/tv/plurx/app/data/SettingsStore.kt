@@ -61,7 +61,6 @@ class SettingsStore(private val context: Context) {
         val LIBRARY_PRESENTATION = stringPreferencesKey("library_presentation")
         val LIBRARY_PRESENCE = stringPreferencesKey("library_presence")
         val POSTER_SIZE = stringPreferencesKey("poster_size")
-        val HOME_GROUPING = stringPreferencesKey("home_grouping")
         val PLAYBACK_QUALITY = stringPreferencesKey("playback_quality")
         val HDR_DISPLAY_PEAK = stringPreferencesKey("hdr_display_peak")
         val SUBTITLE_READINESS = stringPreferencesKey("subtitle_readiness")
@@ -106,7 +105,6 @@ class SettingsStore(private val context: Context) {
                 posterSize = PosterSize.fromStorage(p[Keys.POSTER_SIZE]),
                 libraryPresentation = LibraryPresentation.fromStorage(p[Keys.LIBRARY_PRESENTATION]),
                 libraryPresence = LibraryPresence.fromStorage(p[Keys.LIBRARY_PRESENCE]),
-                homeGrouping = HomeGrouping.fromStorage(p[Keys.HOME_GROUPING]),
                 playbackQuality = PlaybackQuality.fromStorage(p[Keys.PLAYBACK_QUALITY]),
                 hdrDisplayPeak = HdrDisplayPeak.fromStorage(p[Keys.HDR_DISPLAY_PEAK]),
                 subtitleReadiness = SubtitleReadiness.fromStorage(p[Keys.SUBTITLE_READINESS]),
@@ -297,7 +295,6 @@ class SettingsStore(private val context: Context) {
             p[Keys.POSTER_SIZE] = value.posterSize.storageValue
             p[Keys.LIBRARY_PRESENTATION] = value.libraryPresentation.storageValue
             p[Keys.LIBRARY_PRESENCE] = value.libraryPresence.storageValue
-            p[Keys.HOME_GROUPING] = value.homeGrouping.storageValue
             p[Keys.PLAYBACK_QUALITY] = value.playbackQuality.storageValue
             p[Keys.HDR_DISPLAY_PEAK] = value.hdrDisplayPeak.storageValue
             p[Keys.SUBTITLE_READINESS] = value.subtitleReadiness.storageValue
