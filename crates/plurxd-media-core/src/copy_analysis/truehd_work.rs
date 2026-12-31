@@ -348,28 +348,17 @@ pub async fn work_one(
                     checkpoint: None,
                     not_before_ms: now.saturating_add(5_000),
                 },
-                // The wall limit bounds one whole-file read; another attempt
-                // over the same storage would only reread the file again.
-                _ if packets && super::packet_work::exceeded_wall_limit(&error) => {
-                    JobSettlement::Fail {
-                        error_code: super::packet_work::TIMED_OUT.into(),
+                _ if packets => super::packet_work::final_settlement(&error).unwrap_or_else(|| {
+                    JobSettlement::Retry {
+                        error_code: "audio_packet_prepare_failed".into(),
+                        not_before_ms: now.saturating_add(30_000),
                     }
-                }
+                }),
                 io::ErrorKind::InvalidData => JobSettlement::Fail {
-                    error_code: (if packets {
-                        "audio_packet_source_invalid"
-                    } else {
-                        SOURCE_REFUSED
-                    })
-                    .into(),
+                    error_code: SOURCE_REFUSED.into(),
                 },
                 _ => JobSettlement::Retry {
-                    error_code: (if packets {
-                        "audio_packet_prepare_failed"
-                    } else {
-                        "split_truehd_prepare_failed"
-                    })
-                    .into(),
+                    error_code: "split_truehd_prepare_failed".into(),
                     not_before_ms: now.saturating_add(30_000),
                 },
             };

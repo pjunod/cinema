@@ -2888,7 +2888,7 @@ mod tests {
             decode_snapshot(&bytes, "node-b"),
             PeerActivityOutcome::Answered(_)
         ));
-        for bucket in [0, 99, 101, 399, 5000] {
+        for bucket in [0, 99, 101, 399, 5001] {
             let mut invalid = snapshot.clone();
             invalid.deliveries[0]
                 .vod_observation

@@ -26,6 +26,7 @@ class CapsPolicyTest {
         assertEquals(DisplayPeak(4999, DisplayPeakSource.Platform), displayPeak(4999f, HdrDisplayPeak.Auto))
         assertEquals(DisplayPeak(1000, DisplayPeakSource.Viewer), displayPeak(1600f, HdrDisplayPeak.N1000))
         assertEquals(DisplayPeak(600, DisplayPeakSource.Viewer), displayPeak(null, HdrDisplayPeak.N600))
+        assertEquals(DisplayPeak(3000, DisplayPeakSource.Viewer), displayPeak(null, HdrDisplayPeak.fromStorage("3000")))
         assertEquals(HdrDisplayPeak.Auto, HdrDisplayPeak.fromStorage("corrupt"))
     }
 
