@@ -1,0 +1,8 @@
+# A press as Encore's setting choices or Customize Home finished opening left focus on the page behind.
+[[fixes]]
+id = "apple.tvos-animated-covers-own-focus"
+commits = ["6745e1d41e03286ea6d6e87c59968fddd4514573"]
+source = "clients/apple/Sources/RemoteNavigationViews.swift"
+source_anchor = "func ownsCoverFocus() -> some View"
+test = "clients/apple/UITests/TVFocusNavigationTests.swift"
+test_anchor = "func testEncoreSettingTakesFocusFromAPressMadeWhileItOpens() throws"
