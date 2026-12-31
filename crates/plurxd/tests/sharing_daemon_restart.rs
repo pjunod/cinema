@@ -34,10 +34,16 @@ struct Daemon {
 impl Daemon {
     fn spawn(program: PathBuf, config: PathBuf, log: PathBuf, port: u16) -> Self {
         let output = File::create(&log).expect("daemon log");
+        let tools = config.with_file_name("tools");
         let child = Command::new(&program)
             .args(["--config", config.to_str().expect("config path"), "run"])
             .env("NO_COLOR", "1")
             .env("PLURX_NODE_HOSTNAME", format!("sharing-restart-{port}"))
+            .env("PLURX_FFMPEG", tools.join("ffmpeg"))
+            .env("PLURX_FFPROBE", tools.join("ffprobe"))
+            // The data directory, as an installed service: a debug daemon
+            // refuses to start a named media tool outside its own folders.
+            .current_dir(config.with_extension(""))
             .stdin(Stdio::null())
             .stderr(output.try_clone().expect("stderr log"))
             .stdout(output)
@@ -114,19 +120,29 @@ fn built_plurxd() -> PathBuf {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_plurxd").into())
         .into()
 }
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).expect("stand-in program");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .expect("executable stand-in");
+}
+/// Media tools for both daemons that refuse every request, as on a server whose
+/// FFmpeg is broken. Sharing uses neither. With the real ones each start first
+/// measures the machine's encoders, decoders and a 4K tone map before it is
+/// ready.
+fn media_tools(directory: &Path) {
+    std::fs::create_dir(directory).expect("media tool directory");
+    for tool in ["ffmpeg", "ffprobe"] {
+        script(&directory.join(tool), "#!/bin/sh\nexit 1\n");
+    }
+}
 /// An installed Cinema: `plurxd` with Tailscale programs beside it. `tailscale`
 /// reports a joined node with its Serve rule in place. `tailscaled` becomes this
 /// test binary running [`own_node_stand_in_process`]. Its copy has the name that
 /// `plurxd` looks for when it stops a node left by a killed daemon, which can
 /// happen on macOS; on Linux the node dies with its daemon.
 fn install(directory: &Path, source_tls: u16) -> PathBuf {
-    let script = |name: &str, body: String| {
-        use std::os::unix::fs::PermissionsExt;
-        let path = directory.join(name);
-        std::fs::write(&path, body).expect("stand-in program");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-            .expect("executable stand-in");
-    };
+    let script = |name: &str, body: String| script(&directory.join(name), &body);
     std::fs::create_dir_all(directory.join("node")).expect("program directory");
     let program = directory.join("plurxd");
     let built = built_plurxd();
@@ -237,7 +253,7 @@ async fn own_node_stand_in_process() {
     }
 }
 async fn ready(client: &Client, daemon: &mut Daemon) {
-    // An unoptimised daemon took 27 to 42 s to start on an ordinary runner.
+    // Creating an unoptimised daemon's Store took 24 s on a loaded runner.
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         daemon.assert_running();
@@ -257,6 +273,53 @@ async fn ready(client: &Client, daemon: &mut Daemon) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+/// Sharing's typed "unavailable for now". `authority` answers it when the
+/// replicated Store misses a deadline: 1 s for the sharing switch, 3 s for a
+/// write. Under heavy load both pass on a healthy server.
+const AUTHORITY: (u16, &str) = (503, "sharing_authority_unavailable");
+/// The same outage of the Source, as its recipient reports it.
+const PEER: (u16, &str) = (502, "sharing_peer_unavailable");
+/// How long a client keeps asking while the answer is one of the two above.
+const UNAVAILABLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// One request: its status, its error code and its body.
+async fn attempt(
+    client: &Client,
+    daemon: &Daemon,
+    method: &Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+) -> (u16, String, Value) {
+    let mut request = client.request(method.clone(), daemon.url(path));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request.send().await.expect("fixture API request");
+    let status = response.status().as_u16();
+    let value = response.json::<Value>().await.expect("fixture JSON");
+    let code = value["code"].as_str().unwrap_or_default().to_owned();
+    (status, code, value)
+}
+/// Never prints an invitation or credential-bearing API body.
+fn refused(daemon: &Daemon, path: &str, status: u16, code: &str) -> ! {
+    for line in std::fs::read_to_string(&daemon.log)
+        .unwrap_or_default()
+        .lines()
+    {
+        if line.contains("sharing rotation failed")
+            || line.contains("sharing authority unavailable")
+            || line.contains("sharing connection check failed")
+        {
+            eprintln!("{line}");
+        }
+    }
+    panic!("{path}: HTTP {status}; code={code:?}");
+}
+/// One attempt, for a request that is not known to be safe to repeat.
 async fn call(
     client: &Client,
     daemon: &Daemon,
@@ -265,33 +328,196 @@ async fn call(
     token: Option<&str>,
     body: Option<Value>,
 ) -> Value {
-    let mut request = client.request(method, daemon.url(path));
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
+    let (status, code, value) = attempt(client, daemon, &method, path, token, body.as_ref()).await;
+    if !(200..300).contains(&status) {
+        refused(daemon, path, status, &code);
     }
-    if let Some(body) = body {
-        request = request.json(&body);
-    }
-    let response = request.send().await.expect("fixture API request");
-    let status = response.status();
-    let value = response.json::<Value>().await.expect("fixture JSON");
-    // Never print an invitation or credential-bearing API body on failure.
-    if !status.is_success() {
-        for line in std::fs::read_to_string(&daemon.log)
-            .unwrap_or_default()
-            .lines()
-        {
-            if line.contains("sharing rotation failed") {
-                eprintln!("{line}");
-            }
-        }
-    }
-    assert!(
-        status.is_success(),
-        "{path}: HTTP {status}; code={}",
-        value["code"]
-    );
     value
+}
+/// What a repeated request ended with.
+enum Repeated {
+    Done(Value),
+    /// `conflict` answered an attempt after one whose outcome is unknown: a
+    /// Store write that missed its deadline may still have been committed. The
+    /// caller must prove that it was.
+    MaybeEarlier(Value),
+}
+/// Ask again, as a client does, while the answer is exactly one of `transient`,
+/// for at most [`UNAVAILABLE_LIMIT`]. Any other refusal fails at once, and so
+/// does `conflict` unless an earlier attempt may have been committed.
+async fn repeat(
+    client: &Client,
+    daemon: &Daemon,
+    (method, path): (Method, &str),
+    token: &str,
+    body: Option<Value>,
+    transient: &[(u16, &str)],
+    conflict: Option<&str>,
+) -> Repeated {
+    let deadline = Instant::now() + UNAVAILABLE_LIMIT;
+    let mut maybe_committed = false;
+    loop {
+        let (status, code, value) =
+            attempt(client, daemon, &method, path, Some(token), body.as_ref()).await;
+        if (200..300).contains(&status) {
+            return Repeated::Done(value);
+        }
+        if maybe_committed && status == 409 && conflict == Some(code.as_str()) {
+            return Repeated::MaybeEarlier(value);
+        }
+        let answer = (status, code.as_str());
+        if !transient.contains(&answer) || Instant::now() >= deadline {
+            refused(daemon, path, status, &code);
+        }
+        eprintln!("{path}: HTTP {status}; code={code:?}; asking again");
+        maybe_committed |= answer == AUTHORITY;
+        // `Retry-After` of the 503.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+/// A request that ends the same however often it is made.
+async fn repeatable(
+    client: &Client,
+    daemon: &Daemon,
+    request: (Method, &str),
+    token: &str,
+    body: Option<Value>,
+    transient: &[(u16, &str)],
+) -> Value {
+    match repeat(client, daemon, request, token, body, transient, None).await {
+        Repeated::Done(value) => value,
+        Repeated::MaybeEarlier(_) => unreachable!("no conflict was named"),
+    }
+}
+async fn read(client: &Client, daemon: &Daemon, path: &str, token: &str) -> Value {
+    repeatable(
+        client,
+        daemon,
+        (Method::GET, path),
+        token,
+        None,
+        &[AUTHORITY],
+    )
+    .await
+}
+/// Publish the Source's one endpoint. The expected revision admits the write
+/// once, so a repeat cannot publish twice: it conflicts with its own first
+/// attempt, and the manifest shows that.
+async fn publish(client: &Client, source: &Daemon, token: &str, pin: &Value, expected: i64) {
+    let path = "/api/v1/sharing/endpoints";
+    let endpoints = json!([{"ipv4":SOURCE.ip().to_string(),"ts_fqdn":"source.fixture.ts.net","port":SOURCE.port(),"spki_sha256":pin}]);
+    let body = json!({"expected_revision":expected,"endpoints":endpoints});
+    if let Repeated::MaybeEarlier(_) = repeat(
+        client,
+        source,
+        (Method::PUT, path),
+        token,
+        Some(body),
+        &[AUTHORITY],
+        Some("sharing_generation_conflict"),
+    )
+    .await
+    {
+        let manifest = read(client, source, path, token).await["manifest"].take();
+        assert_eq!(manifest["revision"], expected + 1, "someone else published");
+        for field in ["ipv4", "ts_fqdn", "port", "spki_sha256"] {
+            assert_eq!(manifest["endpoints"][0][field], endpoints[0][field]);
+        }
+        assert_eq!(manifest["endpoints"].as_array().map(Vec::len), Some(1));
+    }
+}
+/// Accept the invitation. A Source is imported once, so a repeat cannot import
+/// it twice: it is refused with the import that the first attempt created.
+async fn accept(client: &Client, recipient: &Daemon, token: &str, invitation: &Value) {
+    let path = "/api/v1/sharing/imports";
+    if let Repeated::MaybeEarlier(conflict) = repeat(
+        client,
+        recipient,
+        (Method::POST, path),
+        token,
+        Some(json!({"invitation":invitation})),
+        &[AUTHORITY, PEER],
+        Some("already_imported"),
+    )
+    .await
+    {
+        let listed = read(client, recipient, path, token).await;
+        assert_eq!(listed["imports"].as_array().map(Vec::len), Some(1));
+        assert!(
+            conflict["import_id"].is_string(),
+            "no import in the refusal"
+        );
+        assert_eq!(listed["imports"][0]["import"]["id"], conflict["import_id"]);
+    }
+}
+/// The state of the Source's one grant.
+async fn only_export(client: &Client, source: &Daemon, token: &str) -> Value {
+    let mut exports = read(client, source, "/api/v1/sharing/exports", token).await;
+    assert_eq!(exports["exports"].as_array().map(Vec::len), Some(1));
+    exports["exports"][0].take()
+}
+/// Approve the pending grant. Its mutation generation admits the approval once.
+async fn approve(client: &Client, source: &Daemon, token: &str, export: &Value, code: &Value) {
+    let grant = export["grant"]["id"].as_str().expect("grant ID");
+    if let Repeated::MaybeEarlier(_) = repeat(
+        client,
+        source,
+        (Method::POST, &format!("/api/v1/sharing/exports/{grant}/approve")),
+        token,
+        Some(json!({"expected_mutation_generation":export["grant"]["mutation_generation"],"pairing_code":code})),
+        &[AUTHORITY],
+        Some("sharing_generation_conflict"),
+    )
+    .await
+    {
+        let approved = only_export(client, source, token).await;
+        assert_eq!(approved["grant"]["id"], export["grant"]["id"]);
+        assert_eq!(approved["grant"]["state"], "active");
+    }
+}
+/// Replace the recipient's credential once. A repeat resumes a rotation that is
+/// under way, but after a complete one it starts another, which the Source
+/// refuses for ten minutes. So ask again only while the Source still has the old
+/// credential. Once it has the new one, the recipient finishes by itself.
+async fn rotate(
+    client: &Client,
+    (source, source_token): (&Daemon, &str),
+    (recipient, recipient_token): (&Daemon, &str),
+    import: &str,
+) {
+    let path = format!("/api/v1/sharing/imports/{import}/rotate");
+    let before = credential_generation(client, source, source_token).await;
+    let deadline = Instant::now() + UNAVAILABLE_LIMIT;
+    loop {
+        let (status, code, _) = attempt(
+            client,
+            recipient,
+            &Method::POST,
+            &path,
+            Some(recipient_token),
+            Some(&json!({})),
+        )
+        .await;
+        let done = (200..300).contains(&status);
+        if !done && ![AUTHORITY, PEER].contains(&(status, code.as_str())) {
+            refused(recipient, &path, status, &code);
+        }
+        let now = credential_generation(client, source, source_token).await;
+        if done || now != before {
+            assert_eq!(now, before + 1, "the credential is replaced once");
+            return;
+        }
+        if Instant::now() >= deadline {
+            refused(recipient, &path, status, &code);
+        }
+        eprintln!("{path}: HTTP {status}; code={code:?}; asking again");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+async fn credential_generation(client: &Client, source: &Daemon, token: &str) -> i64 {
+    only_export(client, source, token).await["grant"]["credential_generation"]
+        .as_i64()
+        .expect("credential generation")
 }
 async fn setup(client: &Client, daemon: &mut Daemon) -> String {
     ready(client, daemon).await;
@@ -312,15 +538,7 @@ async fn sharing_status(client: &Client, daemon: &mut Daemon, token: &str) -> Va
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         daemon.assert_running();
-        let status = call(
-            client,
-            daemon,
-            Method::GET,
-            "/api/v1/sharing/status",
-            Some(token),
-            None,
-        )
-        .await;
+        let status = read(client, daemon, "/api/v1/sharing/status", token).await;
         if status["listener"] == "listening" && status["certificate"].is_object() {
             return status;
         }
@@ -334,8 +552,13 @@ async fn own_node_ready(client: &Client, daemon: &mut Daemon, token: &str) {
     loop {
         let status = sharing_status(client, daemon, token).await;
         let setup = &status["host_setup"];
-        assert_eq!(setup["route"], "own_node", "the recipient's sharing route");
-        if setup["state"] == "ready" {
+        let ready = setup["state"] == "ready";
+        // A daemon names no route before its first look at the host, which a
+        // restarted one may finish after its listener is up.
+        if ready || !setup["route"].is_null() {
+            assert_eq!(setup["route"], "own_node", "the recipient's sharing route");
+        }
+        if ready {
             return;
         }
         assert!(
@@ -347,19 +570,16 @@ async fn own_node_ready(client: &Client, daemon: &mut Daemon, token: &str) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+/// How long the recipient may take to follow its import. Its claim loop looks
+/// again after at most 60 s, both at a healthy import (ACTIVE_IMPORT_REFRESH)
+/// and at one it failed to reach (claim_retry_delay). Nothing at the Source
+/// wakes it. Allow one such wait plus 30 s for transport and scheduling.
+const IMPORT_LIMIT: Duration = Duration::from_secs(90);
 async fn import_state(client: &Client, daemon: &mut Daemon, token: &str, state: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + IMPORT_LIMIT;
     loop {
         daemon.assert_running();
-        let status = call(
-            client,
-            daemon,
-            Method::GET,
-            "/api/v1/sharing/imports",
-            Some(token),
-            None,
-        )
-        .await;
+        let status = read(client, daemon, "/api/v1/sharing/imports", token).await;
         if let Some(entry) = status["imports"]
             .as_array()
             .expect("imports")
@@ -401,6 +621,7 @@ async fn sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_r
     // Installed before any child starts, so none can inherit a program that is
     // still open for writing.
     let program = install(&root.path().join("program"), source_tls);
+    media_tools(&root.path().join("tools"));
     let mut source = Daemon::spawn(
         built_plurxd(),
         source_config,
@@ -416,20 +637,20 @@ async fn sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_r
     let source_token = setup(&client, &mut source).await;
     let recipient_token = setup(&client, &mut recipient).await;
     for (daemon, token) in [(&source, &source_token), (&recipient, &recipient_token)] {
-        call(
+        repeatable(
             &client,
             daemon,
-            Method::PUT,
-            "/api/v1/sharing/settings",
-            Some(token),
+            (Method::PUT, "/api/v1/sharing/settings"),
+            token,
             Some(json!({"enabled":true})),
+            &[AUTHORITY],
         )
         .await;
     }
     let source_status = sharing_status(&client, &mut source, &source_token).await;
     let source_pin = source_status["certificate"]["spki_sha256"].clone();
     own_node_ready(&client, &mut recipient, &recipient_token).await;
-    call(&client, &source, Method::PUT, "/api/v1/sharing/endpoints", Some(&source_token), Some(json!({"expected_revision":0,"endpoints":[{"ipv4":SOURCE.ip().to_string(),"ts_fqdn":"source.fixture.ts.net","port":SOURCE.port(),"spki_sha256":source_pin}]}))).await;
+    publish(&client, &source, &source_token, &source_pin, 0).await;
     let media = root.path().join("media");
     std::fs::create_dir(&media).expect("empty library directory");
     let library = call(
@@ -441,23 +662,22 @@ async fn sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_r
         Some(json!({"name":"Restart proof","kind":"movies","paths":[media]})),
     )
     .await;
-    let invitation = call(
+    // Each request makes its own invitation; only the one answered is used.
+    let invitation = repeatable(
         &client,
         &source,
-        Method::POST,
-        "/api/v1/sharing/invitations",
-        Some(&source_token),
+        (Method::POST, "/api/v1/sharing/invitations"),
+        &source_token,
         // The stand-in node provides this fixture's connectivity.
         Some(json!({"library_ids":[library["id"].as_i64().expect("library ID").to_string()],"include_network":false})),
+        &[AUTHORITY],
     )
     .await;
-    call(
+    accept(
         &client,
         &recipient,
-        Method::POST,
-        "/api/v1/sharing/imports",
-        Some(&recipient_token),
-        Some(json!({"invitation":invitation["invitation"]})),
+        &recipient_token,
+        &invitation["invitation"],
     )
     .await;
     let pending = import_state(&client, &mut recipient, &recipient_token, "pending").await;
@@ -470,28 +690,25 @@ async fn sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_r
         pending_after["import"]["source_server_id"],
         pending["import"]["source_server_id"]
     );
-    let exports = call(
+    // Without its route the recipient cannot follow the approval.
+    own_node_ready(&client, &mut recipient, &recipient_token).await;
+    let export = only_export(&client, &source, &source_token).await;
+    assert_eq!(export["pairing_code"], pending["pairing_code"]);
+    approve(
         &client,
         &source,
-        Method::GET,
-        "/api/v1/sharing/exports",
-        Some(&source_token),
-        None,
+        &source_token,
+        &export,
+        &pending["pairing_code"],
     )
     .await;
-    let export = &exports["exports"][0];
-    assert_eq!(export["pairing_code"], pending["pairing_code"]);
-    let grant = export["grant"]["id"].as_str().expect("grant ID");
-    call(&client, &source, Method::POST, &format!("/api/v1/sharing/exports/{grant}/approve"), Some(&source_token), Some(json!({"expected_mutation_generation":export["grant"]["mutation_generation"],"pairing_code":pending["pairing_code"]}))).await;
     let active = import_state(&client, &mut recipient, &recipient_token, "active").await;
     let import_id = active["import"]["id"].as_str().expect("import ID");
-    call(
+    rotate(
         &client,
-        &recipient,
-        Method::POST,
-        &format!("/api/v1/sharing/imports/{import_id}/rotate"),
-        Some(&recipient_token),
-        Some(json!({})),
+        (&source, &source_token),
+        (&recipient, &recipient_token),
+        import_id,
     )
     .await;
     source.restart();
@@ -514,11 +731,8 @@ async fn sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_r
     // Publish a new authenticated manifest revision after restarting. The
     // recipient must recover its rotated credential to retrieve this revision;
     // its retained active label cannot satisfy this assertion.
-    call(&client, &source, Method::PUT, "/api/v1/sharing/endpoints", Some(&source_token), Some(json!({"expected_revision":1,"endpoints":[{"ipv4":SOURCE.ip().to_string(),"ts_fqdn":"source.fixture.ts.net","port":SOURCE.port(),"spki_sha256":source_pin}]}))).await;
-    // A healthy active import refreshes every 60s (ACTIVE_IMPORT_REFRESH).
-    // This Source write cannot wake the recipient's local claim loop. Allow
-    // one full refresh period plus 30s for authenticated transport/scheduling.
-    let deadline = Instant::now() + Duration::from_secs(90);
+    publish(&client, &source, &source_token, &source_pin, 1).await;
+    let deadline = Instant::now() + IMPORT_LIMIT;
     loop {
         let recovered = import_state(&client, &mut recipient, &recipient_token, "active").await;
         if recovered["import"]["observed_endpoint_revision"] == 2 {
@@ -531,21 +745,9 @@ async fn sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_r
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let exports_after = call(
-        &client,
-        &source,
-        Method::GET,
-        "/api/v1/sharing/exports",
-        Some(&source_token),
-        None,
-    )
-    .await;
+    let export_after = only_export(&client, &source, &source_token).await;
     assert_eq!(
-        exports_after["exports"].as_array().expect("exports").len(),
-        1
-    );
-    assert_eq!(
-        exports_after["exports"][0]["grant"]["id"],
+        export_after["grant"]["id"],
         active["import"]["remote_grant_id"]
     );
     let renewed = sharing_status(&client, &mut source, &source_token).await;

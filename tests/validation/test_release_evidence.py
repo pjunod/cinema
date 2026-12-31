@@ -7,6 +7,7 @@ accepted, and that every other landing is refused, so no tag is cut.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -51,6 +52,7 @@ class FakeForge:
     def __init__(self, pull: dict, gate: str | None = "success"):
         self.state = pull
         self.gate = gate
+        self.ran = pull["number"]
         self.asked: list[str] = []
 
     def pull(self, number: int) -> dict:
@@ -61,9 +63,17 @@ class FakeForge:
         self.asked.append(sha)
         rows = [{"id": 1, "context": "main fast lane / paperwork (pull_request)", "status": "success"}]
         if self.gate is not None:
-            rows.append({"id": 2, "context": GATE, "status": self.gate,
+            rows.append({"id": 2, "context": GATE, "status": self.gate, "creator": None,
                          "target_url": "/owner/repo/actions/runs/9/jobs/8"})
         return rows
+
+    def lane_runs(self, head: str) -> list[dict]:
+        return [{"id": 9, "workflow_id": "main-fast-lane.yml", "event": "pull_request", "commit_sha": head,
+                 "event_payload": json.dumps({"number": self.ran, "action": "label_updated", "pull_request": {
+                     "number": self.ran, "draft": False, "labels": [{"name": "lane"}]}})}]
+
+    def run_jobs(self, run_id: int) -> list[dict]:
+        return [{"id": 8, "run_id": run_id, "name": "Main promotion gate", "status": "success"}]
 
 
 SUBJECT = "Merge pull request 'release: v1.0.0' (#7) from claude/release into main"
@@ -98,6 +108,13 @@ class ReleaseEvidenceCase(unittest.TestCase):
                 self.repo = Repo(self)
                 forge, sha, _ = self.landed(gate=gate)
                 self.assertIn("not success", self.refused(forge, sha))
+
+    def test_a_green_status_without_this_pull_requests_own_run_is_refused(self):
+        forge, sha, _ = self.landed()
+        forge.ran = 8
+        why = self.refused(forge, sha)
+        self.assertIn("is unverified, not success", why)
+        self.assertIn("run 9 is not a run of #7", why)
 
     def test_an_untested_landing_is_refused_even_with_a_green_gate(self):
         forge, sha, _ = self.landed(f"{SUBJECT}\n\n{REVIEWED}\nLanded-Untested: owner ordered it")

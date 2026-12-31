@@ -157,7 +157,7 @@ def rejoin_fragments(text):
 def shared_outcomes(log, run):
     text = re.sub(r'(?m)^\d{4}-\d\d-\d\dT[0-9:.]+Z ', '', log.decode('utf-8', 'strict'))
     text = rejoin_fragments(text)
-    r.require(text.count('\nXcode 27.2\nBuild version 27B52\n') == 1,
+    r.require(text.count('\nXcode 27.3\nBuild version 27C47\n') == 1,
               'Actual Apple toolchain differs')
     results = {}
     for profile, (device, os_name, total, skipped) in SHARED_PROFILES.items():
@@ -266,7 +266,7 @@ def requires_current_reader(plan):
 def reader_identity(candidate):
     return {'source_commit': candidate,
             'reader_sha256': retention.digest(retention.git_bytes(candidate, READER)),
-            'scheme': 'plurx-iOS', 'sdk': 'iOS 27.2 Simulator', 'arch': 'arm64'}
+            'scheme': 'plurx-iOS', 'sdk': 'iOS 27.3 Simulator', 'arch': 'arm64'}
 
 
 def build_current_reader():
@@ -274,9 +274,9 @@ def build_current_reader():
     r.require(native.git('rev-parse', 'HEAD') == candidate and not native.git('diff', '--name-only', 'HEAD'),
               'Current iOS build source or checkout differs')
     r.require(subprocess.check_output(['xcodebuild', '-version'], text=True).strip() == native.XCODE
-              and subprocess.check_output(['xcodegen', '--version'], text=True).strip() == 'Version: 2.46.0'
+              and subprocess.check_output(['xcodegen', '--version'], text=True).strip() == 'Version: 2.49.0'
               and subprocess.check_output(['xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version'],
-                                          text=True).strip() == '27.2',
+                                          text=True).strip() == '27.3',
               'Current iOS reader build toolchain differs')
     run = r.positive(int(os.environ['GITHUB_RUN_ID']))
     r.require(os.environ['GITHUB_RUN_ATTEMPT'] == '1', 'Current iOS build requires its first protected run')

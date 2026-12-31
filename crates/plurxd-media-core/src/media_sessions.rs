@@ -2956,8 +2956,8 @@ fn equivalent_fel_candidates_can_have_distinct_worker_identities() {
     assert!(!same_fel_output_contract(&requested, &actual));
 }
 
-#[cfg(target_os = "linux")]
 pub const ADAPTIVE_PROCESSED_CAPACITY_REFUSED: &str = "processed_worker_capacity";
+pub const ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED: &str = "processed_recipe_unverified";
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
@@ -2976,7 +2976,7 @@ impl AdaptiveProcessedRefusal {
                 "the worker's configured processed FEL admission limit is occupied or too small",
             ),
             Self::RecipeUnverified => (
-                "processed_recipe_unverified",
+                ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED,
                 "the worker could not verify the exact FEL recipe within the original preparation",
             ),
             Self::CleanupPending => (
@@ -2994,7 +2994,7 @@ impl AdaptiveProcessedRefusal {
     pub fn from_code(code: &str) -> Option<Self> {
         match code {
             ADAPTIVE_PROCESSED_CAPACITY_REFUSED => Some(Self::AdmissionLimit),
-            "processed_recipe_unverified" => Some(Self::RecipeUnverified),
+            ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED => Some(Self::RecipeUnverified),
             "processed_cleanup_pending" => Some(Self::CleanupPending),
             _ => None,
         }
