@@ -309,7 +309,7 @@ final class TVNavigationTests: TVNavigationTestCase {
         remote.press(.menu)
         assertFocus(view, in: app, context: "Rows Back restores View")
         remote.press(.menu)
-        XCTAssertTrue(app.viewerTab("Libraries").waitForExistence(timeout: 5),
+        XCTAssertTrue(app.viewerTab("Libraries", waiting: 5).exists,
                       "Back must return to Libraries, not leave the app")
     }
 
