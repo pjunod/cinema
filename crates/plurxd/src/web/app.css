@@ -4861,6 +4861,20 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 [data-layout=marquee] .px-seeall:hover{color:var(--text)}
 [data-layout=marquee] .px-seeall .px-n{font-variant-numeric:tabular-nums}
 [data-layout=marquee] .rowscroll{gap:20px;margin-right:-32px;padding-right:32px;scroll-padding-inline:0 32px}
+/* The strip clips its children. Leave room for the outline at both scroll
+   limits and when the browser brings an intermediate poster into view. */
+[data-layout=marquee] .mq-home .rowscroll{margin-left:-6px;margin-top:-6px;padding-left:6px;padding-top:6px;scroll-padding:6px}
+@media (hover:hover){
+ /* Keep both arrow lanes outside the scrollport. A direction becoming
+    available mid-scroll must never move the cards or cover their labels. */
+ [data-layout=marquee] .mq-home .railbox{margin-inline:-8px;padding-inline:52px}
+ [data-layout=marquee] .mq-home .railarrow{scroll-margin-block:6px}
+ /* At high zoom even one XL poster can exceed the space between arrows. */
+ [data-layout=marquee] .mq-home .rowscroll{margin-inline:0;padding-inline:6px;grid-auto-columns:min(var(--poster,120px),100%)}
+}
+@media (hover:hover) and (min-width:840px){
+ [data-layout=marquee] .mq-home .railbox{margin-inline:-20px}
+}
 [data-layout=marquee] .grid{gap:28px 20px}
 [data-layout=marquee] .poster{border:0;background:transparent;border-radius:8px;overflow:visible}
 [data-layout=marquee] .poster .artbox,[data-layout=marquee] .poster .art{border-radius:8px}
@@ -4939,13 +4953,14 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 /* Settings sections are one row of pills above the page, so the content
    keeps the width the node table needs beside the app sidebar. */
 [data-layout=marquee] .setlayout{grid-template-columns:minmax(0,1fr);gap:24px}
-[data-layout=marquee] .settabs{flex-direction:row;flex-wrap:nowrap;overflow-x:auto;gap:8px;padding:0 0 4px;position:static;scrollbar-width:none}
+[data-layout=marquee] .settabs{flex-direction:row;flex-wrap:nowrap;overflow-x:auto;gap:8px;padding:6px;margin:-6px -6px -2px;scroll-padding-inline:6px;position:static;scrollbar-width:none}
 [data-layout=marquee] .setgroup{display:none}
 [data-layout=marquee] .settab{width:auto;min-height:36px;white-space:nowrap;border:1px solid var(--line);border-radius:999px;padding:0 16px;background:var(--panel);color:var(--muted);font-size:13px;font-weight:500}
 [data-layout=marquee] .settab:hover{background:var(--panel2);color:var(--text)}
 [data-layout=marquee] .settab.active{border:1px solid var(--line);border-radius:999px;background:var(--panel2);color:var(--text);font-weight:600}
 [data-layout=marquee] .sethead h1{font-size:32px;font-weight:700;letter-spacing:-.01em}
 [data-layout=marquee] .clusterwrap{max-width:1200px}
+[data-layout=marquee] .clusterwrap .cllogsizes button:focus-visible{outline-offset:-3px}
 [data-layout=marquee] .clpage{gap:24px}
 [data-layout=marquee] .clcard{border-radius:12px;background:var(--panel);border-color:var(--line)}
 [data-layout=marquee] .clcardhead h2{font-size:16px;font-weight:600}
@@ -4976,6 +4991,9 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 }
 /* Under 840 px: a compact top bar, a bottom bar, and the sidebar as a sheet. */
 @media (max-width:839px){
+ /* Tab and Shift+Tab scroll the document. Exclude the sticky header and
+    floating tabs, with the same safe-area allowance as the end of #main. */
+ html[data-layout=marquee]:not([data-marquee-surface=tv]){scroll-padding-block:72px calc(96px + env(safe-area-inset-bottom,0px))}
  [data-layout=marquee] .mq-shell{padding-left:0}
  [data-layout=marquee] .mq-side{display:none}
  [data-layout=marquee] .mq-open .mq-side{display:flex;inset:0;width:auto;z-index:40;border-right:0;padding:16px 16px max(24px,env(safe-area-inset-bottom))}
@@ -5014,6 +5032,12 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 /* The pill is centred by giving the brand and the controls equal shares of
    what it leaves. Each share is at least its own content, so a long pill
    narrows and scrolls rather than running under the trailing controls. */
+/* Remote Up uses nearest-edge scrolling. Exclude the sticky pill (48px
+   tabs plus 12px inset) and the header padding from the document scrollport. */
+/* The TV outline and offset need seven pixels inside the clipped strip. */
+[data-layout=marquee] [data-marquee-surface=tv] .settabs{padding:8px;margin:-8px -8px -4px;scroll-padding-inline:8px}
+html[data-layout=marquee][data-marquee-surface=tv]{scroll-padding-top:108px}
+html[data-layout=marquee][data-marquee-surface=tv]:has(.mq-shell.mq-search-open){scroll-padding-top:180px}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-top{position:sticky;top:0;z-index:31;display:flex;flex-wrap:nowrap;align-items:center;column-gap:24px;padding:32px 64px 16px;background:var(--bg);border:0;min-height:0}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-top-lead{display:flex;flex:1 0 0;min-width:max-content}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-top-brand{display:flex;font-size:24px}
@@ -5035,6 +5059,10 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 [data-layout=marquee] [data-marquee-surface=tv] .mq-page-title{font-size:38px}
 [data-layout=marquee] [data-marquee-surface=tv] .section{font-size:30px}
 [data-layout=marquee] [data-marquee-surface=tv] .rowscroll{margin-right:-64px;padding-right:64px}
+/* The TV outline extends 7px beyond a poster that grows 5% on focus.
+   Retain the trailing gutter for nearest-edge remote navigation. */
+[data-layout=marquee] [data-marquee-surface=tv] .mq-home .rowscroll{margin:-24px -64px -16px -24px;padding:24px 64px 24px 24px;scroll-padding:24px 64px 24px 24px}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-home .poster{scroll-margin-block:24px}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-detail .hero{margin:-24px -64px 24px}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-detail .dhead h1{font-size:56px}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-detail .btnplay,[data-layout=marquee] [data-marquee-surface=tv] .mq-detail .actions .ghost{min-height:64px;font-size:24px}

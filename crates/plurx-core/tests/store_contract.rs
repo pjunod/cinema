@@ -153,6 +153,9 @@ mod playback_handoffs;
 mod reader_turns;
 #[path = "store_contract/remote.rs"]
 mod remote;
+#[cfg(feature = "hiqlite-contract-tests")]
+#[path = "store_contract/replica_checks.rs"]
+mod replica_checks;
 #[path = "store_contract/resource_settings.rs"]
 mod resource_settings;
 #[path = "store_contract/scan_request_v2.rs"]
@@ -16456,6 +16459,8 @@ const OUTSIDE_STORE_BOOTSTRAP: &[&str] = &[
     "cluster_operation_lease_intents",
     "cluster_operation_lease_releases",
     "cluster_operation_leases",
+    "cluster_replica_check_results",
+    "cluster_replica_checks",
     "cluster_cache_admin_lease_delete_intent_guard",
     "cluster_cache_admin_lease_heartbeat_expiry",
     "cluster_cache_admin_lease_insert_intent_guard",
@@ -28865,8 +28870,7 @@ async fn fragment_prune_worst_case_keeps_three_voter_proofs_and_playback_mutatio
         }
     };
     tokio::join!(prune, foreground);
-    // With nothing to delete, only the bounded location sweep replicates. The
-    // terminal delete reads the whole retained history on every node.
+    // With nothing to delete, only the bounded location sweep replicates.
     let before_idle_prune = contract_applied_index(&client).await;
     assert!(store
         .prune_cluster_fragment_indexes(100, 128)

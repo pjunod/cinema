@@ -1258,7 +1258,7 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	$(CARGO) test --locked --manifest-path vendor/openraft/Cargo.toml --features generic-snapshot-data \
 	  network::snapshot_transport::tests::test_chunked_reset_offset_if_snapshot_id_mismatch \
 	  --lib -- --exact
-	PLURX_EXPECT_TEST_COUNT=17 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	PLURX_EXPECT_TEST_COUNT=18 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,macros,sqlite \
 	  snapshot_metrics --lib -- --test-threads=1
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
@@ -2031,7 +2031,9 @@ docker-startup-budget-check: # Prove the resolved Compose startup budget before 
 # checkout is dirty, or an overlay pins its own image (the Pi runtime).
 # `shared-image turn` first makes hosts started together go one after another,
 # so the later ones find that image, and `settle` holds a cluster member's turn
-# until it is healthy. No step can fail the deploy.
+# until it is healthy. `turn` gets the build's variables because the preferred
+# builder compiles in there while its claim settles; the build below then finds
+# every layer cached. No step can fail the deploy.
 .PHONY: docker-up
 docker-up: ## Build + (re)start Compose after its startup budget passes
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
@@ -2041,7 +2043,7 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
 	  && variant="$$(python3 ../scripts/plurxd-variant --compose)" \
 	  && export PLURXD_VARIANT="$$variant" \
-	  && python3 ../scripts/shared-image turn --pid "$$$$" \
+	  && PLURX_MEDIA_RUNTIME_REPOSITORY_DEFAULT="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" PLURX_HEALTH_START_PERIOD="$$period" PLURX_BUILD_REF="$(BUILD_REF)" PLURX_BUILD_SHA="$(BUILD_SHA)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" python3 ../scripts/shared-image turn --pid "$$$$" \
 	  && shared="$$(python3 ../scripts/shared-image pull)" \
 	  && case "$$shared" in "use "*) export PLURX_IMAGE="$${shared#use }" ;; esac \
 	  && PLURX_HEALTH_START_PERIOD="$$period" python3 ../scripts/validate-docker-startup-budget \

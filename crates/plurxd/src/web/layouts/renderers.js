@@ -170,8 +170,10 @@ function railSync(box){
   // scrollLeft rarely lands exactly on the end, and testing for equality
   // leaves a live arrow at the last position of every rail.
   const max=strip.scrollWidth-strip.clientWidth;
+  const focused=document.activeElement;
   box.classList.toggle("can-l", strip.scrollLeft>1);
   box.classList.toggle("can-r", strip.scrollLeft<max-1);
+  if(box.closest(".mq-home")) marqueeRailArrows(box,focused);
 }
 // Called after any render that emits rails. Idempotent: a re-render replaces
 // the elements, so the flag rides on the node and dies with it — no listener

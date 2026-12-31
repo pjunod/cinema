@@ -51,11 +51,22 @@ async function showDiagnostics(newIncident=false) {
     <label class="row"><input type="checkbox" data-diagnostic="titles" style="width:auto"> Include the selected title</label>
     <p class="hint" data-diagnostic="coverage"></p><div class="row diagnostic-actions"><button type="button" data-diagnostic="export">Save diagnostic ZIP</button></div>
     <p>Attach the ZIP to your bug or issue report. Saving does not submit it.</p>
+    <details data-diagnostic="incident" hidden><summary>Find earlier playback on this server</summary>
+      <p>Administrator access · Times in UTC. Choose up to 30 minutes. Search includes two minutes of nearby events on either side for each matching session.</p>
+      <label>Start (UTC)<input data-diagnostic="since" type="datetime-local" step="1"></label>
+      <label>End (UTC)<input data-diagnostic="until" type="datetime-local" step="1"></label>
+      <button type="button" data-diagnostic="search">Find playback sessions</button>
+      <p role="status" data-diagnostic="result"></p>
+      <div data-diagnostic="matches"></div>
+      <button type="button" data-diagnostic="historical" hidden>Save incident ZIP</button>
+      <p>Only the incident ZIP includes this selection. Server history stays out of drafts and delivery links.</p>
+    </details>
     <details><summary>Reproduce and check connection</summary><p>Reproduction records at most five minutes. Checks observe your current connection for at most fifteen seconds; they do not repair playback.</p><div class="row"><button type="button" data-diagnostic="reproduce">Start reproduction</button><button type="button" data-diagnostic="stop" hidden>Stop and review</button><button type="button" data-diagnostic="check">Run connection checks</button><button type="button" data-diagnostic="system">Collect administrator system snapshot</button></div></details>
     <details><summary>Local diagnostic privacy</summary><label class="row"><input type="checkbox" data-diagnostic="history" style="width:auto"> Keep bounded recent diagnostic history</label><button type="button" data-diagnostic="clear">Clear local diagnostics</button><p>Disabling history leaves this already frozen report available; Clear removes it. Local drafts expire after 24 hours. Clearing removes local evidence and cached delivery authority; it does not undo a submitted support report.</p></details>
   </div>`;
   document.body.append(root);document.body.style.overflow='hidden';
   diagnosticElement(run,'titles').disabled=!playback.title;diagnosticElement(run,'history').checked=CinemaDiagnostics.current().enabled;
+  diagnosticIncident(run);
   diagnosticElement(run,'system').hidden=!ME?.is_admin;diagnosticElement(run,'system').addEventListener('click',()=>diagnosticAction(run,r=>diagnosticSnapshot(r,true)));
   diagnosticElement(run,'new').disabled=!!CinemaDiagnostics.current().reproduction;diagnosticElement(run,'new').addEventListener('click',()=>{closeDiagnostics();if(!DIAGNOSTIC_REPORT)void showDiagnostics(true);});
   diagnosticElement(run,'close').addEventListener('click',()=>closeDiagnostics());
@@ -68,7 +79,7 @@ async function showDiagnostics(newIncident=false) {
   // diagnostic-modal-keyboard-adapter:end
   if(CinemaDiagnostics.current().reproduction){run.reproduction=CinemaDiagnostics.current().reproduction.id;diagnosticElement(run,'reproduce').hidden=true;diagnosticElement(run,'stop').hidden=false;}
   diagnosticElement(run,'close').focus();diagnosticCapabilities(run);diagnosticSnapshot(run);
-  const previous=await CinemaDiagnosticStore.get('draft:'+capture.scope);if(diagnosticCurrent(run)&&previous&&previous.expires>Date.now()&&previous.capture&&previous.capture.scope===capture.scope){const button=document.createElement('button');button.type='button';button.textContent='Resume saved local draft';button.addEventListener('click',()=>{run.capture=previous.capture;run.playback.title=previous.consentedTitle||null;run.deliveryState=previous.delivery||null;if(run.deliveryState){for(const name of ['description','category','titles'])diagnosticElement(run,name).disabled=true;}diagnosticElement(run,'description').value=previous.description||'';diagnosticElement(run,'category').value=previous.category||'other';diagnosticElement(run,'titles').checked=!!previous.titles;diagnosticMessage(run,'Saved local draft restored. Save its ZIP to attach it to an issue.');});root.querySelector('.diagnostic-actions').append(button);}
+  const previous=await CinemaDiagnosticStore.get('draft:'+capture.scope);if(diagnosticCurrent(run)&&previous&&previous.expires>Date.now()&&previous.capture&&previous.capture.scope===capture.scope){const button=document.createElement('button');button.type='button';button.textContent='Resume saved local draft';button.addEventListener('click',()=>{run.capture=previous.capture;diagnosticSnapshot(run);run.playback.title=previous.consentedTitle||null;run.deliveryState=previous.delivery||null;if(run.deliveryState){for(const name of ['description','category','titles'])diagnosticElement(run,name).disabled=true;}diagnosticElement(run,'description').value=previous.description||'';diagnosticElement(run,'category').value=previous.category||'other';diagnosticElement(run,'titles').checked=!!previous.titles;diagnosticMessage(run,'Saved local draft restored. Save its ZIP to attach it to an issue.');});root.querySelector('.diagnostic-actions').append(button);}
 }
 async function diagnosticAction(run,fn) {
   if(!diagnosticCurrent(run)||run.busy)return;run.busy=true;run.root.setAttribute('aria-busy','true');
@@ -76,13 +87,131 @@ async function diagnosticAction(run,fn) {
 }
 async function diagnosticCapabilities(run) {try{const wall=Date.now(),began=performance.now();const value=await api('/diagnostics/capabilities',{signal:run.controller.signal});if(!diagnosticCurrent(run))return;const duration=Math.round(performance.now()-began),offset=Math.round(value.server_time_ms-(wall+duration/2));if(Number.isSafeInteger(offset)&&Math.abs(offset)<=604800000&&duration<=15000){run.clock={run_id:CinemaDiagnostics.uuid(),sequence:'0',utc:new Date().toISOString().slice(0,19)+'Z',elapsed_ms:0,domain:'coverage',kind:'availability',facts:{observed:true,clock_ahead_ms:Math.max(0,offset),clock_behind_ms:Math.max(0,-offset),clock_uncertainty_ms:duration+1}};}}catch(_){}diagnosticCoverage(run);}
 function diagnosticCoverage(run) {if(!diagnosticCurrent(run))return;diagnosticElement(run,'coverage').textContent='Client: '+run.capture.events.length+' events; dropped '+run.capture.dropped+'. Persistence: '+run.capture.persistence+'. Server: '+(run.server?.state||'not available')+'. Render range: unknown. Browser platform crash evidence: unsupported.';}
-async function diagnosticSnapshot(run,includeSystem=false) {
+function diagnosticSnapshot(run,includeSystem=false) {
+  run.server=null;
+  run.snapshot=diagnosticCollect(run,includeSystem);
+  return run.snapshot;
+}
+async function diagnosticCollect(run,includeSystem) {
   if(!run.token)return;const serial=run.snapshotSerial=(run.snapshotSerial||0)+1;let snapshotId=null;
-  try{const job=await api('/diagnostics/snapshots',{method:'POST',body:{incident_at_ms:Date.parse(run.capture.captured_at),window_ms:Math.min(600000,run.capture.window_ms),include_system:includeSystem,...(run.playback.facts?.correlation?{correlation:run.playback.facts.correlation}:{})},signal:run.controller.signal});if(!diagnosticCurrent(run))return;snapshotId=job.id;
-    const deadline=performance.now()+6000;while(diagnosticCurrent(run)&&performance.now()<deadline){const result=await api('/diagnostics/snapshots/'+job.id,{signal:run.controller.signal});if(!diagnosticCurrent(run))return;if(result.state!=='pending'){if(result.version!==CinemaDiagnosticWire.version||!Array.isArray(result.events)||result.events.length>10000)throw new Error('Invalid projection');result.events=result.events.map(e=>CinemaDiagnosticWire.event(JSON.stringify(e)));if(serial===run.snapshotSerial)run.server=result;break;}await new Promise(resolve=>setTimeout(resolve,250));}
+  try{
+    const labels=new Set();
+    for(let i=run.capture.events.length-1;i>=0&&labels.size<8;i--){
+      const label=run.capture.events[i].facts?.correlation;
+      if(typeof label==='string'&&/^s-[0-9a-f]{64}$/.test(label))labels.add(label);
+    }
+    const [correlation,...related]=labels;
+    // The original report time stays frozen when reproduction appends events.
+    const extension=run.capture.mode==='reproduction'?Math.min(300000,Math.max(0,run.capture.window_ms-600000)):0;
+    const body={incident_at_ms:Date.parse(run.capture.captured_at)+extension,window_ms:Math.min(600000,run.capture.window_ms),include_system:includeSystem,...(correlation?{correlation}:{})};
+    const create=fields=>api('/diagnostics/snapshots',{method:'POST',body:fields,signal:run.controller.signal});
+    let job;
+    try{job=await create({...body,include_terminal_cause:true,...(related.length?{related}:{})});}
+    catch(error){
+      if(error.status!==400||!diagnosticCurrent(run)||serial!==run.snapshotSerial)throw error;
+      job=await create(body); // Older servers reject unknown request fields.
+    }
+    snapshotId=job.id;
+    if(!diagnosticCurrent(run)||serial!==run.snapshotSerial)return;
+    const deadline=performance.now()+6000;while(diagnosticCurrent(run)&&serial===run.snapshotSerial&&performance.now()<deadline){const result=await api('/diagnostics/snapshots/'+job.id,{signal:run.controller.signal});if(!diagnosticCurrent(run))return;if(result.state!=='pending'){if(result.version!==CinemaDiagnosticWire.version||!Array.isArray(result.events)||result.events.length>10000)throw new Error('Invalid projection');result.events=result.events.map(e=>CinemaDiagnosticWire.event(JSON.stringify(e)));if(serial===run.snapshotSerial)run.server=result;break;}await new Promise(resolve=>setTimeout(resolve,250));}
   }catch(_){if(diagnosticCurrent(run)&&serial===run.snapshotSerial)run.server={state:'unavailable',components:[{name:'server',state:'unavailable',reason:'connection_failed'}],events:[]};}finally{const id=snapshotId;if(/^[a-f0-9-]{36}$/.test(id||'')&&run.generation===AUTH_GENERATION){const cleanup=new AbortController();const timer=setTimeout(()=>cleanup.abort(),1000);try{await api('/diagnostics/snapshots/'+id,{method:'DELETE',signal:cleanup.signal});}catch(_){}finally{clearTimeout(timer);}}}diagnosticCoverage(run);
 }
-async function diagnosticBundle(run) {
+// Only this explicit local download can receive another account's evidence.
+// Never attach results to a draft, a restored report or a hosted handoff.
+function diagnosticIncident(run) {
+  if (!run.token || !ME?.is_admin) return;
+  const el = key => diagnosticElement(run,key);
+  el('incident').hidden=false;
+  const until=Date.now();
+  el('since').value=new Date(until-900000).toISOString().slice(0,19);
+  el('until').value=new Date(until).toISOString().slice(0,19);
+  const save=el('historical'), list=el('matches'), status=el('result');
+  const utc=key=>Date.parse(el(key).value+'Z');
+  let selection=null;
+  function reset(){
+    selection=null;
+    list.replaceChildren();
+    save.hidden=true;
+    status.textContent='';
+  }
+  for(const key of ['since','until'])el(key).addEventListener('input',reset);
+  el('search').addEventListener('click',()=>diagnosticAction(run,async()=>{
+    reset();
+    if(!diagnosticCurrent(run)||!ME?.is_admin)return;
+    const from=utc('since'),to=utc('until');
+    if(!Number.isSafeInteger(from)||!Number.isSafeInteger(to)||from>=to||to-from>1800000||to>Date.now()+60000){
+      status.textContent='Choose a past UTC interval of up to 30 minutes.';
+      return;
+    }
+    const windowLabel=new Date(from).toISOString()+' to '+new Date(to).toISOString();
+    status.textContent='Searching this server…';
+    const choices=[];
+    let coverage='unavailable';
+    try{
+      const result=await api('/diagnostics/history',{method:'POST',body:{from_ms:from,to_ms:to},signal:run.controller.signal});
+      if(!diagnosticCurrent(run)||!ME?.is_admin||from!==utc('since')||to!==utc('until'))return;
+      if(!['partial','empty','expired','disabled','overflow'].includes(result.coverage))throw new Error();
+      let count=0;
+      for(const [label,group] of Object.entries(result.sessions)){
+        if(!/^s-[a-f0-9]{64}$/.test(label)||!['Apple TV','Apple','Android','Web','Unknown'].includes(group.device)
+          ||!Array.isArray(group.events)||!group.events.length||(count+=group.events.length)>600)throw new Error();
+        const events=group.events.map(row=>CinemaDiagnosticWire.event(JSON.stringify(row)));
+        if(events.some(e=>e.facts.correlation!==label||Date.parse(e.utc)<from-121000||Date.parse(e.utc)>=to+120000))throw new Error();
+        const input=document.createElement('input');
+        input.type='checkbox';input.style.width='auto';
+        const row=document.createElement('label');row.className='row';
+        const outcomes=events.flatMap(e=>[e.facts.status,e.facts.terminal_cause].filter(Boolean));
+        const line=group.device+' · '+events[0].utc.slice(11,19)+' UTC · '+label.slice(0,12)+' · '+events.length+' events'+(outcomes.length?' · '+outcomes.slice(0,6).join(' → '):'');
+        row.append(input,document.createTextNode(line));
+        choices.push({row,input,line,events});
+      }
+      coverage=result.coverage;
+    }catch(_){
+      choices.length=0;
+    }
+    if(!diagnosticCurrent(run)||!ME?.is_admin||from!==utc('since')||to!==utc('until'))return;
+    const explanation={
+      partial:'Partial history. Evidence comes from this server and may have gaps.',
+      empty:'No matching playback in this interval on this server.',
+      expired:'History expired. Search covers up to seven days within server retention.',
+      disabled:'Server telemetry is disabled.',
+      unavailable:'Server history unavailable. Check the connection or server version.',
+      overflow:'Partial history. Search limit reached. Try a shorter interval.'
+    }[coverage];
+    const detail=(choices.length+' matching sessions. ')+explanation;
+    status.textContent=detail+(choices.length?' Select the affected sessions.':' Save the ZIP to record this gap.');
+    list.replaceChildren(...choices.map(x=>x.row));
+    selection={from,to,choices,coverage,context:'Server playback history (UTC) '+windowLabel+'\n'+detail};
+    save.hidden=false;
+  }));
+  save.addEventListener('click',()=>diagnosticAction(run,async()=>{
+    if(!diagnosticCurrent(run)||!ME?.is_admin||!selection||selection.from!==utc('since')||selection.to!==utc('until'))return;
+    const selected=selection.choices.filter(c=>c.input.checked);
+    if(selection.choices.length&&!selected.length){status.textContent='Select at least one affected session before saving.';return;}
+    const events=selected.flatMap(s=>s.events).sort((a,b)=>a.utc.localeCompare(b.utc)||Number(a.sequence)-Number(b.sequence));
+    const context=[selection.context,selected.length+' selected sessions. Browser events describe the reporting device.',
+      ...selected.slice(0,8).map(s=>s.line),...(selected.length>8?['Additional sessions are listed in the server event file.']:[])].join('\n');
+    const note=diagnosticElement(run,'description').value;
+    const excess=Array.from(context+'\n\n'+note).length-4000;
+    if(excess>0){
+      status.textContent='Shorten the description by '+excess+' characters to include the incident details.';
+      diagnosticElement(run,'description').focus();
+      return;
+    }
+    const result=await diagnosticBundle(run,{events,context,coverage:selection.coverage});
+    if(diagnosticCurrent(run)&&ME?.is_admin){
+      CinemaDiagnosticExport.save(result.blob,result.manifest.report_id);
+      diagnosticMessage(run,'Incident ZIP saved with '+events.length+' historical server events.');
+    }
+  }));
+}
+async function diagnosticBundle(run,incident=null) {
+  // An immediate save should include the in-flight snapshot. Keep local
+  // export bounded even if a request never returns.
+  let timer;
+  try{if(!incident)await Promise.race([run.snapshot,new Promise(resolve=>{timer=setTimeout(resolve,6500);})]);}
+  finally{clearTimeout(timer);}
+  if(!diagnosticCurrent(run))throw new Error('Report operation ended');
   const category=diagnosticElement(run,'category').value,description=diagnosticElement(run,'description').value;
   const title=diagnosticElement(run,'titles').checked&&run.playback.title;const components=[{name:'client',state:'complete'},{name:'platform',state:'unavailable',reason:'unsupported'},run.clock?{name:'clock',state:'complete'}:{name:'clock',state:'unavailable',reason:'clock_unknown'}];
   if(!run.capture.history_enabled&&run.capture.mode!=='reproduction')components[0]={name:'client',state:'partial',reason:'history_disabled'};else if(run.capture.dropped!=='0')components[0]={name:'client',state:'partial',reason:'overflow'};
@@ -90,12 +219,21 @@ async function diagnosticBundle(run) {
   if(run.clock)events.push(run.clock);
   const files={'description.txt':description,'client-events.jsonl':events.map(e=>JSON.stringify(e)).join('\n')+(events.length?'\n':'')};
   if(title)files['playback.json']=JSON.stringify({events:events.filter(e=>e.domain==='playback'),title});
-  if(run.server?.events?.some(e=>e.facts.active_producers!==undefined))files['server-snapshot.json']=JSON.stringify(run.server.events.filter(e=>e.facts.active_producers!==undefined));
-  if(run.server?.events){files['server-events.jsonl']=run.server.events.map(e=>JSON.stringify({...e,facts:CinemaDiagnostics.facts(e.facts)})).join('\n')+(run.server.events.length?'\n':'');for(const c of run.server.components||[])if(['server','workers'].includes(c.name)&&!components.some(v=>v.name===c.name))components.push(c);}
-  if(!components.some(c=>c.name==='server'))components.push({name:'server',state:'unavailable',reason:run.token?'connection_failed':'context_unavailable'});
+  if(incident){
+    if(!run.token||!ME?.is_admin)throw new Error('Administrator required');
+    const reason=incident.coverage==='overflow'?'overflow':incident.coverage==='disabled'?'telemetry_disabled':incident.coverage==='unavailable'?'connection_failed':'context_unavailable';
+    components.push({name:'server',state:incident.events.length?'partial':'unavailable',reason});
+    if(incident.events.length)files['server-events.jsonl']=incident.events.map(e=>JSON.stringify(e)).join('\n')+'\n';
+    files['description.txt']=incident.context+'\n\n'+description;
+  } else {
+    if(!run.server?.events?.length && run.server?.state==='unavailable')components.push({name:'server',state:'unavailable',reason:run.server.components?.find(c=>c.name==='server')?.reason||'context_unavailable'});
+    if(run.server?.events?.some(e=>e.facts.active_producers!==undefined))files['server-snapshot.json']=JSON.stringify(run.server.events.filter(e=>e.facts.active_producers!==undefined));
+    if(run.server?.events?.length){files['server-events.jsonl']=run.server.events.map(e=>JSON.stringify({...e,facts:CinemaDiagnostics.facts(e.facts)})).join('\n')+(run.server.events.length?'\n':'');for(const c of run.server.components||[])if(['server','workers'].includes(c.name)&&!components.some(v=>v.name===c.name))components.push(c);}
+  }
+  if(!components.some(c=>c.name==='server'))components.push({name:'server',state:'unavailable',reason:run.token&&!run.server?'connection_failed':'context_unavailable'});
   if(run.connection.length){files['connection.json']=JSON.stringify(run.connection);components.push({name:'connection',state:'complete'});}else components.push({name:'connection',state:'unavailable',reason:'not_requested'});
   const label=value=>typeof value==='string'&&/^[A-Za-z0-9._+-]{1,64}$/.test(value)?value:'unknown';
-  const manifest={version:CinemaDiagnosticWire.version,report_id:run.capture.id,captured_at:run.capture.captured_at,category,scope:run.token?(ME?.is_admin?'administrator':'viewer'):'anonymous',client:{platform:layoutId()==='theater'?'browser_tv':'web',app_version:label(SERVER?.version),build:label(SERVER?.build),os_version:label(browserLabel()),device_model:'browser'},capture:{mode:run.capture.mode||'ordinary',window_ms:run.capture.window_ms,dropped_events:run.capture.dropped,persistence:run.capture.persistence},components,privacy:{titles_included:!!title,attachments_included:false},files:[]};
+  const manifest={version:CinemaDiagnosticWire.version,report_id:incident?CinemaDiagnostics.uuid():run.capture.id,captured_at:run.capture.captured_at,category,scope:run.token?(ME?.is_admin?'administrator':'viewer'):'anonymous',client:{platform:layoutId()==='theater'?'browser_tv':'web',app_version:label(SERVER?.version),build:label(SERVER?.build),os_version:label(browserLabel()),device_model:'browser'},capture:{mode:run.capture.mode||'ordinary',window_ms:run.capture.window_ms,dropped_events:run.capture.dropped,persistence:run.capture.persistence},components,privacy:{titles_included:!!title,attachments_included:false},files:[]};
   const value=await CinemaDiagnosticExport.archive(manifest,files,run.controller.signal);if(!diagnosticCurrent(run))throw new Error('Report operation ended');return value;
 }
 async function diagnosticPersist(run) {

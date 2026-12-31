@@ -375,10 +375,26 @@ impl StartupObservationHttp {
         app: axum::Router,
         shutdown: impl std::future::Future<Output = ()> + Send,
     ) -> anyhow::Result<HttpDrain> {
+        self.activate(app)?;
+        self.serve_activated(shutdown).await
+    }
+
+    /// Route every later request to the application. The socket already
+    /// accepts connections, so once this returns none is told the server is
+    /// starting, whether or not [`Self::serve_activated`] has been polled.
+    fn activate(&self, app: axum::Router) -> anyhow::Result<()> {
         *self
             .router
             .write()
             .map_err(|_| anyhow::anyhow!("startup router ownership poisoned"))? = app;
+        Ok(())
+    }
+
+    /// Own the activated socket until `shutdown`, then drain it.
+    async fn serve_activated(
+        &self,
+        shutdown: impl std::future::Future<Output = ()> + Send,
+    ) -> anyhow::Result<HttpDrain> {
         let mut tasks = self
             .tasks
             .lock()
@@ -818,6 +834,7 @@ fn spawn_background_loops(
         background_shutdown.clone(),
     ));
     state.cluster.start_heartbeat_with_relay();
+    state.cluster.spawn_replica_checks();
     tokio::spawn(std::sync::Arc::clone(&state.media_pool).poll_loop());
     tokio::spawn(
         std::sync::Arc::clone(&state.media_pool)

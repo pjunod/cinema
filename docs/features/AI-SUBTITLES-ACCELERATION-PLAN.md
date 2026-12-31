@@ -643,6 +643,9 @@ file limit and the shader cache were checked on Iris Xe through a harness
   resampler now runs with the window's begin as zero. With the new filter,
   windows between 18 and 90 minutes of five real TrueHD films decode in full on
   a Mac; not measured on the cluster.
-- **Open: some DTS titles are refused** (`source_clock_unsupported`). In one of
-  them the container's timestamps wander up to 77 samples (4.8 ms) from the
-  sample clock, against an allowance of 33 (2 ms), without drifting.
+- **Some DTS titles were refused** (`source_clock_unsupported`) although nothing
+  was missing from their audio. Their millisecond timestamps sit up to 77
+  samples (4.8 ms) from the sample count without drifting, against an allowance
+  of 33. For such clocks the allowance is now half a frame, 10 ms at most, and
+  the sound is placed by sample count. A refusal names its check in the node
+  log. Not checked on the cluster.

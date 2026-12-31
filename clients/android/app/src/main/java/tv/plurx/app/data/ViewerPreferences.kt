@@ -56,11 +56,15 @@ enum class PosterSize(val storageValue: String, val label: String, val widthDp: 
     }
 }
 
+/** The server's display targets; a value it lacks would be rounded down. */
 enum class HdrDisplayPeak(val storageValue: String, val label: String, val nits: Int?) {
     Auto("auto", "Auto (display report or unknown)", null),
-    N400("400", "400 nits", 400), N600("600", "600 nits", 600),
-    N1000("1000", "1000 nits", 1000), N1600("1600", "1600 nits", 1600),
-    N2000("2000", "2000 nits", 2000), N4000("4000", "4000 nits", 4000);
+    N400("400", "400 nits", 400), N500("500", "500 nits", 500),
+    N600("600", "600 nits", 600), N800("800", "800 nits", 800),
+    N1000("1000", "1000 nits", 1000), N1400("1400", "1400 nits", 1400),
+    N1600("1600", "1600 nits", 1600), N2000("2000", "2000 nits", 2000),
+    N2500("2500", "2500 nits", 2500), N3000("3000", "3000 nits", 3000),
+    N4000("4000", "4000 nits", 4000), N5000("5000", "5000 nits", 5000);
 
     companion object {
         fun fromStorage(value: String?): HdrDisplayPeak = entries.firstOrNull {

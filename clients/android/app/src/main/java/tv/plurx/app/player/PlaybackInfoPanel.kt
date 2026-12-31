@@ -353,17 +353,19 @@ internal fun PlaybackInfoHost(
 // ---------------------------------------------------------------------------
 // Phones.
 
+/** What Share report hands to other apps. Neither field names what is playing. */
+internal fun playbackInfoShareIntent(info: PlaybackInfo): Intent = Intent(Intent.ACTION_SEND).apply {
+    type = "text/plain"
+    putExtra(Intent.EXTRA_SUBJECT, PLAYBACK_INFO_REPORT_HEADING)
+    putExtra(Intent.EXTRA_TEXT, info.report)
+}
+
 /** Share report (phones only): the plain-text report through the system share sheet. */
 @Composable
 private fun rememberShareReport(info: PlaybackInfo): () -> Unit {
     val context = LocalContext.current
     return {
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "Playback info · ${info.title}")
-            putExtra(Intent.EXTRA_TEXT, info.report)
-        }
-        context.startActivity(Intent.createChooser(send, "Share report").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        context.startActivity(Intent.createChooser(playbackInfoShareIntent(info), "Share report").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 }
 

@@ -56,7 +56,7 @@ struct HomeTile: Identifiable, Equatable {
 }
 
 /// A library's Home row, this server's or another's.
-struct HomeShelf {
+struct HomeShelf: Equatable {
     /// The row's stable name for scrolling and the remote.
     let id: String
     let title: String

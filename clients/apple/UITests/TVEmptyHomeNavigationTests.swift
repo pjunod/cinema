@@ -11,7 +11,8 @@ final class TVEmptyHomeNavigationTests: TVNavigationTestCase {
 
     private func launchOnEmptyHome(_ layout: ViewerLayoutChoice) throws {
         executionTimeAllowance = 240
-        let server = try TVNavigationServer()
+        // A library with titles is a row on the standard Home, so this one has none.
+        let server = try TVNavigationServer(itemCount: 0)
         let app = openSignIn(origin: try server.start(), layout: layout)
         defer { server.stop(); app.terminate() }
         signInToFixture(in: app)

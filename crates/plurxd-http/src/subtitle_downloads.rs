@@ -436,6 +436,7 @@ async fn save_candidate(
         provider_file_id: candidate.file_id,
         transcription: None,
         language: candidate.language.clone(),
+        // Clients cut Playback info reports at "OpenSubtitles · ": keep it, or change them too.
         title: format!("OpenSubtitles · {}", candidate.release),
         forced: candidate.forced,
         hearing_impaired: candidate.hearing_impaired,
