@@ -145,7 +145,10 @@ BUILD_SPECS = {
     # navigation scheme's selected tests and the physical scheme's skipped
     # ones. No script, flag, package or outside path changes.
     # release: v0.13.0 changes only MARKETING_VERSION "0.12.0" -> "0.13.0".
-    'clients/apple/project.yml': '68841ffa5ba632ac33b12afa2c9362ee9b0c6da18f0d464e83a008f3efa1e850',
+    # Subtitle replay: both unit-test targets bundle the in-tree case file
+    # tests/playback/subtitle-replay-cases.json as a resource, beside the
+    # other playback case files. No script, flag, package or outside path changes.
+    'clients/apple/project.yml': 'f1876695203ab51a0317a868e0f945842b5a3c09ee641084563e54ff8a851948',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -196,7 +199,7 @@ def ci_producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "ece34384434006474d58518a9e47c0e199cc811c9305ec9e52bd0b2dc430c979"
+APPLE_PROJECT_SHAPE = "f8b50f342477c103203285683dc347bb3d739ae29d1f8e9e9d8f93d3d7db9d20"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
@@ -741,9 +744,9 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # selection, parsing and simulator are unchanged.
 # Reviewed required-journey addition: four Encore Home and Libraries journeys;
 # selection, parsing and simulator are unchanged.
-# Reviewed required-journey addition: the Encore player's About journey;
+# Reviewed required-journey addition: the held-Select subtitle replay journey;
 # selection, parsing and simulator are unchanged.
-CASE_RUNNER_SHA256 = 'dad119b8305c11875b77641bccf068bb9ba19f34318d93795097ea1f8dd96e07'
+CASE_RUNNER_SHA256 = '60235bfef7b2e8c67f15ae8afd71b322185d55adc8333894454553c816574698'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing

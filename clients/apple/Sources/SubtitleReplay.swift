@@ -234,6 +234,12 @@ struct SubtitleReplaySession: Equatable, Sendable {
         state?.subtitles = .alreadyOn
     }
 
+    /// The player could not turn the picked track on. The replay goes on
+    /// without subtitles, and has none to turn off at the end.
+    mutating func enableFailed() {
+        if state?.subtitles == .temporary { state?.subtitles = .unavailable }
+    }
+
     mutating func reset() {
         state = nil
     }

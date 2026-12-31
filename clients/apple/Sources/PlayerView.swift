@@ -14,6 +14,8 @@ enum PlayerControl: Hashable {
     case signIn
     case progress
     case marker
+    /// "What was that?": the subtitle replay, first in the ten-foot transport.
+    case replay
     case skipBack30
     case skipBack
     case playPause
@@ -33,7 +35,7 @@ enum PlayerControl: Hashable {
 extension PlayerControl {
     var isTransportControl: Bool {
         switch self {
-        case .skipBack30, .skipBack, .playPause, .skipForward, .skipForward30, .pictureInPicture,
+        case .replay, .skipBack30, .skipBack, .playPause, .skipForward, .skipForward30, .pictureInPicture,
              .audio, .subtitles, .quality, .settings, .stats:
             true
         default:
@@ -980,6 +982,9 @@ struct PlayerView: View {
     @FocusState private var focusedControl: PlayerControl?
     @State private var lastFocusedControl: PlayerControl = .playPause
     @StateObject private var timelineHold = PlayerTimelineHoldRepeater()
+    @StateObject private var selectHold = PlayerSelectHold()
+    /// When the viewer last skipped back, while the replay hint is still due.
+    @State private var skippedBackAt: Date?
     @State private var repeatedInput: PlayerContractInput?
     @State private var repeatCount = 0
     @State private var lastMoveAt: TimeInterval = 0
@@ -1126,6 +1131,14 @@ struct PlayerView: View {
                     }
                 }
 
+                #if os(tvOS)
+                SubtitleReplayOverlay(
+                    controller: controller,
+                    concealed: controller.isPlaybackBlocked || findingNext || upNext != nil,
+                    topInset: controlsVisible && marqueeChrome ? marqueeHeaderBottom - playerFrame.safeTop : 0
+                )
+                #endif
+
                 if findingNext {
                     VStack(spacing: 10) {
                         ProgressView().tint(.white)
@@ -1189,7 +1202,10 @@ struct PlayerView: View {
             .root,
             state: inputState,
             apply: applyPlayerInputOutcome,
-            timelineHold: timelineHold
+            timelineHold: timelineHold,
+            selectHold: selectHold,
+            // The Up next card's own buttons have the remote.
+            selectHoldAllowed: { upNext == nil && !findingNext && !lifecycle.isTearingDown }
         )
         #endif
         .task {
@@ -1324,14 +1340,14 @@ struct PlayerView: View {
             stripPinned = false
         }
         .reportsPlayerFrame { playerFrame = $0 }
-        .onChange(of: controller.isPlaying) { _, _ in revealControls() }
+        .onChange(of: controller.isPlaying) { _, _ in revealControlsForStreamChange() }
         #if os(iOS)
         .onChange(of: controller.currentSessionId) { _, _ in enhancementStagesOpen = false }
         .sheet(item: $enhancementJob) { job in
             EnhancementWorkView(jobId: job.id) { enhancementJob = nil }.environmentObject(model)
         }
         #endif
-        .onChange(of: controller.isChangingStream) { _, _ in revealControls() }
+        .onChange(of: controller.isChangingStream) { _, _ in revealControlsForStreamChange() }
         // PiP declares its own presentation and its own failures. Neither is
         // this controller's to guess at, so the view hands both over and the
         // banner reads only the presenter (contract §3.4, §4).
@@ -1556,6 +1572,9 @@ struct PlayerView: View {
             revealControls: revealControls,
             toggleStats: toggleStats,
             pendingMs: pendingMs,
+            skip: skipManually,
+            startReplay: startSubtitleReplay,
+            skippedBackAt: $skippedBackAt,
             controlsVisible: $controlsVisible,
             tvMoreOpen: $tvMoreOpen,
             menuOpener: $menuOpener,
@@ -1854,6 +1873,28 @@ struct PlayerView: View {
         restartAutoHideTimer()
     }
 
+    /// Playback starting, stopping or changing stream shows the chrome, except
+    /// for a subtitle replay's own: it hid the chrome to show the picture.
+    private func revealControlsForStreamChange() {
+        if controller.subtitleReplay.isActive && !controlsVisible { return }
+        revealControls()
+    }
+
+    #if os(tvOS)
+    /// Every skip the viewer makes by hand, from the row or the remote's own
+    /// keys. One back may be a missed line, so it offers the replay hint.
+    private func skipManually(seconds: Double) {
+        controller.skip(seconds: seconds)
+        skippedBackAt = seconds < 0 ? Date() : nil
+        revealControls()
+    }
+
+    /// "What was that?": the transport button and a held Select.
+    private func startSubtitleReplay() {
+        if controller.startSubtitleReplay() { hideControls() }
+    }
+    #endif
+
     private func restartAutoHideTimer() {
         guard !lifecycle.isTearingDown else { return }
         autoHideGeneration &+= 1
@@ -1868,6 +1909,7 @@ struct PlayerView: View {
             lastFocusedControl = focusedControl
         }
         tvMenuOpen = false
+        skippedBackAt = nil
         #endif
         withAnimation(.easeOut(duration: 0.2)) {
             controlsVisible = false
@@ -2160,12 +2202,21 @@ struct PlayerView: View {
             revealControls()
             return true
         case .replay:
-            // SUBTITLE-REPLAY: applied in the view-integration change
+            #if os(tvOS)
+            startSubtitleReplay()
+            return true
+            #else
             return false
+            #endif
         case .skip:
+            #if os(tvOS)
+            if input == .skipBack { skipManually(seconds: -10) }
+            if input == .skipForward { skipManually(seconds: 10) }
+            #else
             if input == .skipBack { controller.skip(seconds: -10) }
             if input == .skipForward { controller.skip(seconds: 10) }
             revealControls()
+            #endif
             return true
         case .preview:
             #if os(tvOS)
@@ -3336,6 +3387,9 @@ private struct PlayerChrome: View {
     #if os(tvOS)
     /// The timeline's previewed position, while one is pending.
     let pendingMs: Int?
+    let skip: (Double) -> Void
+    let startReplay: () -> Void
+    @Binding var skippedBackAt: Date?
     /// Read only: the More sheet's dismissal asks for it a main-loop turn
     /// after the sheet has gone, so it needs the live value, not a copy.
     @Binding var controlsVisible: Bool
@@ -3553,6 +3607,9 @@ private struct PlayerChrome: View {
             }
 
             #if os(tvOS)
+            if let since = skippedBackAt, controller.offeredMarker == nil, !controller.subtitleReplay.isActive {
+                SubtitleReplayHint(since: since) { skippedBackAt = nil }
+            }
             if controller.knownDurationMs > 0 {
                 HStack(spacing: 28) {
                     playbackTimeLabel(pendingMs ?? controller.currentMs)
@@ -3804,6 +3861,7 @@ private struct PlayerChrome: View {
             )
         }
         #if os(tvOS)
+        .buttonStyle(PlayerHeldSelectButtonStyle())
         .buttonStyle(TVReadableButtonStyle(prominent: true))
         .focused($focusedControl, equals: .marker)
         #else
@@ -3869,6 +3927,9 @@ private struct PlayerChrome: View {
 
     private var transportControlGroup: some View {
         HStack(spacing: 8) {
+            #if os(tvOS)
+            SubtitleReplayButton(replay: startReplay, focus: $focusedControl)
+            #endif
             skipBack30Button
             skipBackButton
             playPauseButton
@@ -3923,11 +3984,11 @@ private struct PlayerChrome: View {
 
     private func transportButton(_ action: PlayerTransportButton.Action) -> PlayerTransportButton {
         let toggle = { controller.togglePlayPause(); revealControls() }
-        let skip = { (seconds: Double) in controller.skip(seconds: seconds); revealControls() }
         #if os(tvOS)
         return PlayerTransportButton(action: action, isPlaying: controller.isPlaying, togglePlay: toggle, skip: skip,
                                      focus: $focusedControl)
         #else
+        let skip = { (seconds: Double) in controller.skip(seconds: seconds); revealControls() }
         return PlayerTransportButton(action: action, isPlaying: controller.isPlaying, togglePlay: toggle, skip: skip)
         #endif
     }
@@ -3987,6 +4048,7 @@ private struct PlayerChrome: View {
                         .accessibilityIdentifier("player-about-start-over")
                 }
             }
+            .buttonStyle(PlayerHeldSelectButtonStyle())
             .buttonStyle(EncoreAboutHandleStyle())
             .padding(.leading, -24)
             if aboutOpen {
@@ -4103,7 +4165,8 @@ private struct PlayerChrome: View {
     private var tvTimeline: some View {
         PlayerTVTimeline(positionMs: controller.currentMs, pendingMs: pendingMs, durationMs: controller.knownDurationMs,
                          previews: controller.scrubPreviews, focusedControl: $focusedControl, timelineHold: timelineHold,
-                         inputState: inputState, applyPlayerInputOutcome: applyPlayerInputOutcome)
+                         inputState: inputState, applyPlayerInputOutcome: applyPlayerInputOutcome,
+                         replayRange: controller.subtitleReplay.state.map { $0.startMs...max($0.startMs, $0.originMs) })
     }
     #endif
 
@@ -4203,6 +4266,8 @@ struct PlayerTVTimeline: View {
     let timelineHold: PlayerTimelineHoldRepeater
     let inputState: () -> PlayerInputState
     let applyPlayerInputOutcome: (PlayerInputOutcome, PlayerContractInput) -> Bool
+    /// The span a subtitle replay covers, marked on the bar.
+    var replayRange: ClosedRange<Int>? = nil
     @Environment(\.encoreLayout) private var encore
 
     var body: some View {
@@ -4229,6 +4294,9 @@ struct PlayerTVTimeline: View {
                     Capsule()
                         .fill(encore ? Palette.accent : .white)
                         .frame(width: geometry.size.width * playedFraction)
+                    if let replayRange {
+                        SubtitleReplaySpan(range: replayRange, durationMs: durationMs, width: geometry.size.width)
+                    }
                 }
                 .frame(height: barHeight)
                 .shadow(color: .white.opacity(focused ? 0.35 : 0), radius: 10)

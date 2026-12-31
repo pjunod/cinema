@@ -132,6 +132,8 @@ final class SubtitleReplayTests: XCTestCase {
                     result = session.position(try XCTUnwrap(step["ms"] as? Int, context))
                 case "user_subtitle_change":
                     session.userChangedSubtitles()
+                case "enable_failed":
+                    session.enableFailed()
                 case "reset":
                     session.reset()
                 case let op:

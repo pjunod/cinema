@@ -17,7 +17,13 @@ struct PlayerRemoteAdapter: ViewModifier {
     let state: () -> PlayerInputState
     let apply: (PlayerInputOutcome, PlayerContractInput) -> Bool
     var timelineHold: PlayerTimelineHoldRepeater? = nil
+    /// Set on the root of a player that takes a held Select. The surfaces
+    /// inside it find it in the environment.
+    var selectHold: PlayerSelectHold? = nil
+    /// False while something other than the player's own chrome has the remote.
+    var selectHoldAllowed: () -> Bool = { true }
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.playerSelectHold) private var enclosingSelectHold
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -27,12 +33,26 @@ struct PlayerRemoteAdapter: ViewModifier {
                 .onExitCommand { timelineHold?.cancel(); dispatch(.back) }
                 .onPlayPauseCommand { timelineHold?.cancel(); dispatch(.playPause) }
                 .onChange(of: scenePhase) { _, phase in
-                    if phase != .active { timelineHold?.cancel() }
+                    if phase != .active { timelineHold?.cancel(); selectHold?.reset() }
                 }
                 .onChange(of: state()) { _, state in
                     if state != .timeline && state != .scrub { timelineHold?.cancel() }
+                    selectHold?.retire()
                 }
-                .onDisappear { timelineHold?.cancel() }
+                .onDisappear { timelineHold?.cancel(); selectHold?.reset() }
+                .environment(\.playerSelectHold, selectHold)
+                .background {
+                    if let selectHold {
+                        PlayerSelectHoldCapture(
+                            hold: selectHold,
+                            admits: {
+                                scenePhase == .active && selectHoldAllowed()
+                                    && PlayerSelectHoldTiming.isTimed(in: state())
+                            },
+                            held: { dispatch(.selectHold) }
+                        )
+                    }
+                }
         case .surface:
             content
                 .onTapGesture { dispatch(.select) }
@@ -44,7 +64,10 @@ struct PlayerRemoteAdapter: ViewModifier {
             // A focusable drawing with a tap gesture can receive directions
             // while dropping Siri Remote Select. Use native button activation
             // and keep the label-only style so the thin bar gains no bezel.
-            Button { timelineHold?.cancel(); dispatch(.select) } label: { content }
+            Button {
+                timelineHold?.cancel()
+                if enclosingSelectHold?.deliversTap() ?? true { dispatch(.select) }
+            } label: { content }
                 .buttonStyle(PlaybackRevealButtonStyle())
                 .focusEffectDisabled()
                 .background {
@@ -89,6 +112,203 @@ struct PlayerRemoteAdapter: ViewModifier {
             PlayerInputRouting.route(surface: .tenFoot, state: state(), input: input),
             input
         )
+    }
+}
+
+/// When one press of Select is a tap and when it is a hold.
+///
+/// A tap is delivered by the focused control on release, so a hold that fired
+/// has already happened by then and swallows it. A press stays swallowed until
+/// the next one begins: the control's release and the recognizer's own end
+/// arrive in no fixed order, and a hold that hides the chrome must still
+/// swallow the release that follows.
+struct PlayerSelectHoldTiming: Equatable {
+    private enum Phase: Equatable {
+        case idle
+        case pressed(since: TimeInterval)
+        case held
+    }
+
+    private var phase = Phase.idle
+
+    /// The states where a held Select is `select_hold` rather than a slow tap:
+    /// the reducer's own (hidden, timeline, scrub) and the transport. A menu,
+    /// a panel and a failure keep the platform's press.
+    static func isTimed(in state: PlayerInputState) -> Bool {
+        switch state {
+        case .hidden, .transport, .timeline, .scrub: true
+        case .menu, .info, .failed: false
+        }
+    }
+
+    /// A press went down. One that is not timed is an ordinary tap.
+    mutating func began(at now: TimeInterval, timed: Bool) {
+        phase = timed ? .pressed(since: now) : .idle
+    }
+
+    /// The hold duration passed. True once per press.
+    mutating func hold(at now: TimeInterval) -> Bool {
+        guard case .pressed(let since) = phase,
+              Int(((now - since) * 1_000).rounded()) >= SubtitleReplayRules.holdMs else { return false }
+        phase = .held
+        return true
+    }
+
+    /// The focused control was activated. True when it is a tap to act on; a
+    /// control activated without a press (accessibility) always is.
+    mutating func deliversTap() -> Bool {
+        if phase == .held { return false }
+        phase = .idle
+        return true
+    }
+
+    /// The press ended, or what it began on is gone. It can no longer become a
+    /// hold; one that already did still swallows its release.
+    mutating func retire() {
+        if phase != .held { phase = .idle }
+    }
+
+    mutating func reset() { phase = .idle }
+}
+
+/// The player's one owner of a held Select.
+@MainActor
+final class PlayerSelectHold: ObservableObject {
+    private var timing = PlayerSelectHoldTiming()
+
+    func began(at now: TimeInterval, timed: Bool) { timing.began(at: now, timed: timed) }
+    func hold(at now: TimeInterval) -> Bool { timing.hold(at: now) }
+    func deliversTap() -> Bool { timing.deliversTap() }
+    func retire() { timing.retire() }
+    func reset() { timing.reset() }
+}
+
+private struct PlayerSelectHoldKey: EnvironmentKey { static let defaultValue: PlayerSelectHold? = nil }
+extension EnvironmentValues {
+    var playerSelectHold: PlayerSelectHold? {
+        get { self[PlayerSelectHoldKey.self] }
+        set { self[PlayerSelectHoldKey.self] = newValue }
+    }
+}
+
+/// Keeps a control of the chrome from acting on the release of a press that
+/// was a hold. The platform's button still owns the press and its look: this
+/// goes inside the style that draws it, and changes only whether a release is
+/// passed on. A recognizer cannot do it: SwiftUI's buttons ignore UIKit
+/// cancelling their press, and one fading out with the chrome still fires.
+struct PlayerHeldSelectButtonStyle: PrimitiveButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Tap(configuration: configuration) }
+
+    private struct Tap: View {
+        let configuration: PrimitiveButtonStyle.Configuration
+        @Environment(\.playerSelectHold) private var selectHold
+
+        var body: some View {
+            Button(role: configuration.role) {
+                if selectHold?.deliversTap() ?? true { configuration.trigger() }
+            } label: { configuration.label }
+        }
+    }
+}
+
+/// Observes Select on the player's window and leaves every press alone. What
+/// a hold swallows is up to the controls, which ask `PlayerSelectHold`.
+private struct PlayerSelectHoldCapture: UIViewRepresentable {
+    let hold: PlayerSelectHold
+    let admits: () -> Bool
+    let held: () -> Void
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var owner: PlayerSelectHoldCapture
+        private weak var view: UIView?
+        private weak var window: UIWindow?
+        private var recognizer: UILongPressGestureRecognizer?
+        init(_ owner: PlayerSelectHoldCapture) { self.owner = owner }
+
+        func install(from view: UIView, on window: UIWindow?) {
+            self.view = view
+            guard self.window !== window else { return }
+            stop()
+            guard let window else { return }
+            let recognizer = UILongPressGestureRecognizer(target: self, action: #selector(changed(_:)))
+            recognizer.allowedPressTypes = [NSNumber(value: UIPress.PressType.select.rawValue)]
+            recognizer.allowedTouchTypes = []
+            recognizer.minimumPressDuration = Double(SubtitleReplayRules.holdMs) / 1_000
+            recognizer.cancelsTouchesInView = false
+            recognizer.delegate = self
+            window.addGestureRecognizer(recognizer)
+            self.recognizer = recognizer
+            self.window = window
+        }
+
+        /// A dialog or sheet over the player has the remote, whatever state
+        /// the player underneath is in.
+        private var isCovered: Bool {
+            var responder: UIResponder? = view
+            while let current = responder {
+                if let controller = current as? UIViewController { return controller.presentedViewController != nil }
+                responder = current.next
+            }
+            return false
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
+            let timed = !isCovered && owner.admits()
+            owner.hold.began(at: press.timestamp, timed: timed)
+            return timed
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            !isCovered && owner.admits()
+        }
+
+        @objc private func changed(_ recognizer: UILongPressGestureRecognizer) {
+            switch recognizer.state {
+            case .began:
+                if owner.hold.hold(at: ProcessInfo.processInfo.systemUptime) { owner.held() }
+            case .ended, .cancelled, .failed:
+                owner.hold.retire()
+            default: break
+            }
+        }
+
+        func stop() {
+            owner.hold.reset()
+            if let recognizer { window?.removeGestureRecognizer(recognizer) }
+            recognizer = nil
+            window = nil
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> PlayerWindowProbeView {
+        let view = PlayerWindowProbeView()
+        view.isUserInteractionEnabled = false
+        view.windowChanged = { [weak view, weak coordinator = context.coordinator] window in
+            if let view { coordinator?.install(from: view, on: window) }
+        }
+        return view
+    }
+    func updateUIView(_ view: PlayerWindowProbeView, context: Context) {
+        context.coordinator.owner = self
+        context.coordinator.install(from: view, on: view.window)
+    }
+    static func dismantleUIView(_ view: PlayerWindowProbeView, coordinator: Coordinator) {
+        view.windowChanged = nil
+        coordinator.stop()
+    }
+}
+
+/// Says which window it is in, for a recognizer that has to live on it.
+private final class PlayerWindowProbeView: UIView {
+    var windowChanged: ((UIWindow?) -> Void)?
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        windowChanged?(window)
     }
 }
 
@@ -137,14 +357,6 @@ private struct PlayerTimelineHoldCapture: UIViewRepresentable {
     let hold: PlayerTimelineHoldRepeater
     let canBegin: () -> Bool
     let preview: @MainActor (PlayerContractInput) -> Bool
-
-    final class CaptureView: UIView {
-        var windowChanged: ((UIWindow?) -> Void)?
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            windowChanged?(window)
-        }
-    }
 
     @MainActor
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
@@ -202,17 +414,17 @@ private struct PlayerTimelineHoldCapture: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
-    func makeUIView(context: Context) -> CaptureView {
-        let view = CaptureView()
+    func makeUIView(context: Context) -> PlayerWindowProbeView {
+        let view = PlayerWindowProbeView()
         view.isUserInteractionEnabled = false
         view.windowChanged = { [weak coordinator = context.coordinator] in coordinator?.install(on: $0) }
         return view
     }
-    func updateUIView(_ view: CaptureView, context: Context) {
+    func updateUIView(_ view: PlayerWindowProbeView, context: Context) {
         context.coordinator.owner = self
         context.coordinator.install(on: view.window)
     }
-    static func dismantleUIView(_ view: CaptureView, coordinator: Coordinator) {
+    static func dismantleUIView(_ view: PlayerWindowProbeView, coordinator: Coordinator) {
         view.windowChanged = nil
         coordinator.stop()
     }
@@ -315,9 +527,12 @@ extension View {
         _ scope: PlayerRemoteAdapter.Scope,
         state: @escaping () -> PlayerInputState,
         apply: @escaping (PlayerInputOutcome, PlayerContractInput) -> Bool,
-        timelineHold: PlayerTimelineHoldRepeater? = nil
+        timelineHold: PlayerTimelineHoldRepeater? = nil,
+        selectHold: PlayerSelectHold? = nil,
+        selectHoldAllowed: @escaping () -> Bool = { true }
     ) -> some View {
-        modifier(PlayerRemoteAdapter(scope: scope, state: state, apply: apply, timelineHold: timelineHold))
+        modifier(PlayerRemoteAdapter(scope: scope, state: state, apply: apply, timelineHold: timelineHold,
+                                     selectHold: selectHold, selectHoldAllowed: selectHoldAllowed))
     }
 }
 #endif
@@ -546,9 +761,10 @@ struct PlayerRevealSurface: View {
     let state: () -> PlayerInputState
     let apply: (PlayerInputOutcome, PlayerContractInput) -> Bool
     var identifier = "player-reveal"
+    @Environment(\.playerSelectHold) private var selectHold
     var body: some View {
         NativePlaybackRevealTarget(identifier: identifier, enabled: { state() == .hidden },
-                                   reveal: { dispatch(.select) }, direction: { direction in
+                                   reveal: { if selectHold?.deliversTap() ?? true { dispatch(.select) } }, direction: { direction in
             guard let input = PlayerRemoteAdapter.input(for: direction) else { return }
             dispatch(input)
         })

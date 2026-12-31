@@ -30,11 +30,13 @@ struct EncorePlayerControlStyle: ButtonStyle {
     }
 }
 
-/// The player's own control style: Encore's capsule, or the shared one.
+/// The player's own control style: Encore's capsule, or the shared one. Either
+/// way a held Select is not also a tap.
 struct PlayerControlStyle: ViewModifier {
     var active = false
     @Environment(\.encoreLayout) private var encore
     @ViewBuilder func body(content: Content) -> some View {
+        let content = content.buttonStyle(PlayerHeldSelectButtonStyle())
         if encore { content.buttonStyle(EncorePlayerControlStyle(active: active)) }
         else { content.buttonStyle(TVPlayerControlButtonStyle()) }
     }

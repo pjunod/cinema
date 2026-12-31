@@ -28,8 +28,11 @@ end point.
    is on screen at that instant and began no more than 10 s earlier, the
    replay starts at that cue's start, so it does not open in the middle of a
    line. Without cue timings the start is not moved.
-2. **Which subtitles.** If any captions are already showing (a track, AI
-   captions or on-device captions) nothing changes. Otherwise the player picks
+2. **Which subtitles.** If any captions are already showing (a full track, AI
+   captions or on-device captions) nothing changes. A forced track that is on
+   does not count: it shows only the foreign-language parts, so the replay
+   shows a full track over it and puts the forced one back at the end.
+   Otherwise the player picks
    a track: the preferred subtitle language, then the audio language, then any;
    a text track before a bitmap one. Forced tracks are never picked. Tracks
    that can only be burned into the picture are never picked either, because
@@ -59,12 +62,20 @@ Turning a subtitle track on costs what it costs by hand. On Apple, the first
 native subtitle enable of a direct-play session reopens the stream at the
 replay's start, so the rewind and the enable are one reopen; later enables and
 every disable are in place. On Android, direct play and already-native
-sessions switch in place.
+sessions switch in place; a remux or transcode opens its subtitle session once
+at the replay's start, and stays in that session when the track goes off, so
+the end of a replay does not reopen the stream. The one exception is a forced
+track that cannot share a stream with the full track shown over it (a
+burned-in one, or text against bitmap on a remux or transcode): going back to
+it is one reopen. The pick prefers a full track of the same language that
+returns in place.
 
 Cue timings come from `subs/{index}.vtt`, which the Android direct-play path
-already loads as a sidecar. The client reads only the timestamps, once per
-title and track, after playback has settled, so nothing is added to a start.
-A replay asked for before they arrive is simply not snapped.
+already loads as a sidecar. A cold request for that file can make the server
+extract the whole track, so the client asks for it only when a replay starts,
+once per title and track, and reads only the timestamps. The first replay of a
+title is therefore not snapped; asking again, and every later replay in that
+title, is. A play that never uses the feature adds no request.
 
 ## 4. How it is built
 
@@ -73,7 +84,14 @@ A replay asked for before they arrive is simply not snapped.
   only place that measures the hold. Where the reducer owns Select (hidden,
   timeline, scrub) the tap is delivered on release, so a hold never also taps.
   On a focused transport button the press goes to the button as before and a
-  hold that fires `replay` swallows the release.
+  hold that fires `replay` swallows the release. Android has no timer: a held
+  key repeats, and the first event at or past 500 ms is the hold
+  (`SelectPress.kt`). Apple times the press with a recognizer on the player's
+  window, and every control of the chrome asks `PlayerSelectHold` before it
+  acts on a release (`PlayerRemoteAdapter.swift`).
+- **Refused.** A replay does not start in the first second of a title, while
+  playback is blocked or finished, or (Android) while the Up next card is
+  showing. A held Select is then the tap it otherwise is.
 - **Logic.** One value type per client (`SubtitleReplay.swift`,
   `SubtitleReplay.kt`): the snap, the track pick, the WebVTT timing reader and
   the session (`begin`, `position`, viewer-changed-subtitles, reset). Both are
