@@ -147,11 +147,11 @@ BUILD_SPECS = {
     # release: v0.13.0 changes only MARKETING_VERSION "0.12.0" -> "0.13.0".
     # The Shortcuts tile journeys add the in-tree class
     # TVShortcutTilesNavigationTests to the navigation scheme's selected tests
-    # and the physical scheme's skipped ones, and its three cases to the
-    # runner's required list. No script, flag, package or outside path changes.
+    # and the physical scheme's skipped ones. No script, flag, package or
+    # outside path changes.
     'clients/apple/project.yml': '51b0faaed5afa9587c68bc2d84261f2023efdf7b567a7242637ddeeb7fb920e5',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
-    'scripts/apple-tv-navigation-test': 'fefeccaf78d89a07ea1b568f94a4099b1c50e3f3d4738a6481fffb6f90e65fdb',
+    'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
     # PR #1552: the tray build accepts --arch arm64 only (Intel Macs dropped).
     # The root layout cleanup reads the icons from docs/brand/export (was brand/).
@@ -751,7 +751,9 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # the one that presses the remote while the recording rule's options open, four
 # Encore Home and Libraries journeys and the Encore player's About journey (78
 # in all); selection, parsing and simulator are unchanged.
-CASE_RUNNER_SHA256 = '467d5bf27f1baae92be5b9152011beab523ea95a6992392b811c69a9db876491'
+# Reviewed required-journey addition: the three Shortcuts tile journeys (81);
+# selection, parsing and simulator are unchanged.
+CASE_RUNNER_SHA256 = 'fefeccaf78d89a07ea1b568f94a4099b1c50e3f3d4738a6481fffb6f90e65fdb'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing
