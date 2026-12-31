@@ -2228,11 +2228,7 @@ struct LiveTvView: View {
     /// The page is wide enough for the programme beside its picture.
     @State private var encoreBeside = false
     @State private var encoreSelection: EncoreLiveSelection?
-    /// Whether the guide has the room the picture had. Kept on this device.
-    @AppStorage("plurx.liveTvGuideExpanded") private var guideExpanded = false
-    /// The channel being tuned, named before the server has answered.
-    /// The swipe under way, and whether it began where it may leave full screen.
-    @State private var encoreExitDrag: (start: CGPoint, allowed: Bool)?
+    @AppStorage(EncoreLiveGuideSize.expandedKey) private var guideExpanded = false
     @State private var encoreLast: EncoreLiveLast?
     @State private var watchAfterProgrammeSheet: String?
     #endif
@@ -3776,7 +3772,7 @@ struct LiveTvView: View {
     }
 
     /// Earlier, Now and Later for the guide in the page.
-    private var touchGuideTime: some View {
+    private var touchGuideTime: EncoreTouchGuideTime {
         EncoreTouchGuideTime(canEarlier: canPageGuide(by: -1), canLater: canPageGuide(by: 1),
                              earlier: { pageGuide(by: -1) }, now: { returnGuideToNow() }, later: { pageGuide(by: 1) })
     }
@@ -4039,7 +4035,12 @@ struct LiveTvView: View {
         if encoreLayout {
             // With a picture, More is beside its other controls.
             if !holdsPicture, browse != .channels {
-                ToolbarItem(placement: .topBarTrailing) { encoreMoreButton { Image(systemName: "ellipsis.circle") } }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: openEncoreMore) { Image(systemName: "ellipsis.circle") }
+                        .accessibilityLabel("More")
+                        .accessibilityIdentifier("live-more")
+                        .remoteControl("live:more", label: "More", activate: openEncoreMore)
+                }
             }
         } else {
         ToolbarItem(placement: .topBarTrailing) {
@@ -4096,14 +4097,8 @@ struct LiveTvView: View {
         if browse == .channels {
             // One place for Channels whatever the width, so a phone turning
             // or a window resizing never rebuilds it and stops its channel.
-            VStack(spacing: horizontalSizeClass == .regular ? 20 : 0) {
-                if horizontalSizeClass == .regular {
-                    encoreTabletHeader(width: geometry.size.width).pageMargin().padding(.top, 8)
-                }
-                // It has a picture of its own, and a phone's views go under it.
-                LibraryChannelsView(embedded: true,
-                                    switcher: horizontalSizeClass == .regular ? nil : AnyView(encoreTouchSwitcher))
-            }
+            // It draws the whole page, from the same parts as the one below.
+            LibraryChannelsView(embedded: true, switcher: AnyView(encoreTouchSwitcher))
         } else if encoreHoldsPicture, EncoreLiveTouchMetrics.beside(geometry.size),
                   horizontalSizeClass != .regular || EncoreLiveTouchMetrics.low(geometry.size) {
             // A phone on its side: under the picture there is no room for a list.
@@ -4156,34 +4151,33 @@ struct LiveTvView: View {
             .id(view)
     }
 
-    private func encoreMoreButton<Content: View>(@ViewBuilder label: () -> Content) -> some View {
-        Button { openLiveRemoteMenu("more", opener: "live:more") } label: { label() }
-            .accessibilityLabel("More")
-            .accessibilityIdentifier("live-more")
-            .remoteControl("live:more", label: "More") { openLiveRemoteMenu("more", opener: "live:more") }
+    private func openEncoreMore() { openLiveRemoteMenu("more", opener: "live:more") }
+
+    private func openEncoreCaptions() { openLiveRemoteMenu("tracks", opener: "live:captions") }
+
+    private var encoreMoreControl: EncoreTouchControl {
+        EncoreTouchControl(label: "More", symbol: "ellipsis", id: "live-more", remote: .init(key: "live:more"), action: openEncoreMore)
     }
 
     /// Ends the channel and gives the tuner back; Pause does neither.
-    private func encoreStopButton<Style: ButtonStyle>(_ style: Style) -> some View {
-        Button(action: stopWatching) { Label("Stop", systemImage: "stop.fill") }
-            .buttonStyle(style)
-            .accessibilityHint("Ends the channel and frees the tuner")
-            .accessibilityIdentifier("live-stop")
+    private var encoreStopControl: EncoreTouchControl {
+        EncoreTouchControl(label: "Stop", symbol: "stop.fill", id: "live-stop", hint: "Ends the channel and frees the tuner", action: stopWatching)
     }
 
-    private func encoreCaptionsButton<Style: ButtonStyle>(_ style: Style) -> some View {
-        Button { openLiveRemoteMenu("tracks", opener: "live:captions") } label: { Label("Captions", systemImage: "captions.bubble") }
-            .buttonStyle(style)
-            .disabled(!live.playing)
-            .accessibilityIdentifier("live-tv-captions")
-            .remoteControl("live:captions", label: "Captions") { openLiveRemoteMenu("tracks", opener: "live:captions") }
-    }
-
-    private func encoreFullScreenButton<Style: ButtonStyle>(_ style: Style) -> some View {
-        Button(action: enterFullScreen) { Label("Full screen", systemImage: "arrow.up.left.and.arrow.down.right") }
-            .buttonStyle(style)
-            .disabled(!live.playing)
-            .accessibilityIdentifier("live-full-screen")
+    private var encoreControls: EncoreTouchControls {
+        EncoreTouchControls(
+            pause: EncoreTouchControl(label: live.paused ? "Play" : "Pause", symbol: live.paused ? "play.fill" : "pause.fill", id: "live-play-pause",
+                                      remote: .init(key: "live:play"), enabled: live.playing) { live.setPaused(!live.paused) },
+            stop: encoreStopControl,
+            mute: EncoreTouchControl(label: muted ? "Unmute" : "Mute", symbol: muted ? "speaker.slash" : "speaker.wave.2") {
+                muted.toggle(); live.player.isMuted = muted
+            },
+            captions: EncoreTouchControl(label: "Captions", symbol: "captions.bubble", id: "live-tv-captions", remote: .init(key: "live:captions"),
+                                         enabled: live.playing, action: openEncoreCaptions),
+            fullScreen: EncoreTouchControl(label: "Full screen", symbol: "arrow.up.left.and.arrow.down.right", id: "live-full-screen",
+                                           enabled: live.playing, action: enterFullScreen),
+            more: encoreMoreControl,
+            extra: encoreRecordControl)
     }
 
     private func enterFullScreen() {
@@ -4227,26 +4221,7 @@ struct LiveTvView: View {
 
     private var encoreGuideSize: EncoreLiveGuideSize? {
         guard encoreHoldsPicture, browse == .list || browse == .guide else { return nil }
-        return guideExpanded
-            ? EncoreLiveGuideSize(label: "Show picture", symbol: "chevron.down", direction: 1) { guideExpanded = false }
-            : EncoreLiveGuideSize(label: browse == .guide ? "Expand guide" : "Expand list", symbol: "chevron.up", direction: -1) { guideExpanded = true }
-    }
-
-    private func encoreMuteButton<Style: ButtonStyle>(_ style: Style) -> some View {
-        Button { muted.toggle(); live.player.isMuted = muted } label: {
-            Label(muted ? "Unmute" : "Mute", systemImage: muted ? "speaker.slash" : "speaker.wave.2")
-        }
-        .buttonStyle(style)
-    }
-
-    private func encorePauseButton<Style: ButtonStyle>(_ style: Style) -> some View {
-        Button { live.setPaused(!live.paused) } label: {
-            Label(live.paused ? "Play" : "Pause", systemImage: live.paused ? "play.fill" : "pause.fill")
-        }
-        .buttonStyle(style)
-        .disabled(!live.playing)
-        .accessibilityIdentifier("live-play-pause")
-        .remoteControl("live:play", label: live.paused ? "Play" : "Pause") { live.setPaused(!live.paused) }
+        return .page(expanded: $guideExpanded, guide: browse == .guide)
     }
 
     /// The picture or what stands in for it. Changing channel keeps its place.
@@ -4268,50 +4243,18 @@ struct LiveTvView: View {
         }
     }
 
-    @ViewBuilder private func encorePhonePicture(strip: Bool) -> some View {
+    private func encorePhonePicture(strip: Bool) -> some View {
         let channel = encoreCurrent
         let programme = channel.flatMap { live.airing($0, now: now).now }
-        let title = programme?.title ?? live.title ?? "Live television"
-        let line = channel.map { $0.guideNumber + " " + EncoreLiveText.line($0, programme) } ?? ""
-        VStack(spacing: 12) {
-            // One picture for both sizes, so the player's view is never made again.
-            let layout = strip ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(ZStackLayout(alignment: .bottomLeading))
-            layout {
-                encoreTouchSurface
-                    .aspectRatio(16 / 9, contentMode: .fit)
-                    .frame(width: strip ? 160 : nil)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .clipShape(RoundedRectangle(cornerRadius: strip ? 10 : 0, style: .continuous))
-                    .overlay(alignment: .topLeading) { if live.playing, !strip { EncoreLiveTouchBadge(paused: live.paused).padding(16) } }
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: enterFullScreen)
-                encorePictureCaption(title, line)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, strip ? 0 : EncoreMetrics.pageMargin).padding(.top, strip ? 0 : 40).padding(.bottom, strip ? 0 : 12)
-                    .background { if !strip { LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom) } }
-                    .foregroundStyle(strip ? Palette.onBg : .white)
-                    .allowsHitTesting(false)
-            }
-            .padding(.horizontal, strip ? EncoreMetrics.pageMargin : 0).padding(.top, strip ? 8 : 0)
-            let style = EncoreLiveTouchActionStyle(stacked: true)
-            HStack(spacing: 8) {
-                encorePauseButton(style)
-                encoreStopButton(style)
-                encoreMuteButton(style)
-                encoreFullScreenButton(style)
-                encoreMoreButton { Label("More", systemImage: "ellipsis") }.buttonStyle(style)
-            }
-            .pageMargin()
-        }
+        return EncoreTouchPhonePicture(
+            strip: strip,
+            caption: (programme?.title ?? live.title ?? "Live television",
+                      channel.map { $0.guideNumber + " " + EncoreLiveText.line($0, programme) } ?? ""),
+            badge: encoreBadge, openFullScreen: enterFullScreen
+        ) { encoreTouchSurface } actions: { EncoreTouchActions(controls: encoreControls, place: .phone) }
     }
 
-    private func encorePictureCaption(_ title: String, _ line: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 22, weight: .bold)).lineLimit(1).minimumScaleFactor(0.7)
-            Text(line).font(.system(size: 14, weight: .medium)).lineLimit(1)
-        }
-        .accessibilityElement(children: .combine)
-    }
+    private var encoreBadge: EncoreLiveTouchBadge? { live.playing ? EncoreLiveTouchBadge(paused: live.paused) : nil }
 
     @ViewBuilder private func encorePhoneContent(size: EncoreLiveGuideSize?) -> some View {
         switch browse {
@@ -4332,20 +4275,8 @@ struct LiveTvView: View {
         }
     }
 
-    /// The time steps, and the hours they have reached where there is room.
     private var encoreGuideTools: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) { touchGuideTime; Text(encoreGuideRange).fixedSize() }
-            touchGuideTime
-        }
-        .font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.muted)
-    }
-
-    private var encoreGuideRange: String {
-        let start = Date(timeIntervalSince1970: TimeInterval(guideWindowStart))
-        let day = Calendar.current.isDateInToday(start) ? "Today" : Calendar.current.isDateInTomorrow(start) ? "Tomorrow"
-            : start.formatted(.dateTime.weekday(.wide))
-        return day + " · " + EncoreLiveText.times(guideWindowStart, guideWindowStart + guidePageSpan)
+        EncoreTouchGuideTools(time: touchGuideTime, start: guideWindowStart, span: guidePageSpan)
     }
 
     private func inspectAiring(_ channel: LiveTvChannel, _ programme: LiveTvProgramme?) {
@@ -4424,37 +4355,10 @@ struct LiveTvView: View {
     // MARK: Encore on iPad
 
     private func encoreTabletHeader(width: CGFloat) -> some View {
-        let wide = width >= 1000
-        return VStack(spacing: 12) {
-            ZStack {
-                HStack(spacing: 12) {
-                    HStack(alignment: .firstTextBaseline, spacing: 12) {
-                        Text("Live TV").font(.system(size: 28, weight: .bold)).foregroundStyle(Palette.onBg)
-                            .accessibilityAddTraits(.isHeader)
-                        if browse != .channels {
-                            Text(encoreChannelCount).font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.muted)
-                        }
-                    }
-                    .lineLimit(1).fixedSize()
-                    Spacer(minLength: 0)
-                    if browse != .channels {
-                    Button { favoritesOnly.toggle() } label: {
-                        Image(systemName: favoritesOnly ? "star.fill" : "star").font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(favoritesOnly ? Palette.tint : Palette.onBg)
-                            .frame(width: 44, height: 44)
-                            .background(Palette.surface, in: Circle())
-                            .overlay { Circle().stroke(Palette.outline, lineWidth: 1) }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Favorites only")
-                    .accessibilityAddTraits(favoritesOnly ? .isSelected : [])
-                    encoreFindField(width: 196)
-                    encoreMoreButton { Image(systemName: "ellipsis") }.buttonStyle(EncoreLiveTouchActionStyle(round: true, height: 44))
-                    }
-                }
-                if wide { encoreTouchSwitcher.fixedSize() }
-            }
-            if !wide { encoreTouchSwitcher }
+        EncoreTouchTabletHeader(title: "Live TV", width: width) { Text(encoreChannelCount) } switcher: { encoreTouchSwitcher } tools: {
+            EncoreTouchFavouritesButton(on: $favoritesOnly)
+            encoreFindField(width: 196)
+            encoreMoreControl.button(EncoreLiveTouchActionStyle(round: true, height: 44))
         }
     }
 
@@ -4508,9 +4412,9 @@ struct LiveTvView: View {
             case .channels: EmptyView()
             case .recordings: DvrRecordingsPanel(dvr: dvr, now: now)
             case .guide:
-                encoreTabletPanel("Guide") { encoreGuideTools } content: { guideGrid }
+                EncoreTouchPanel(title: "Guide", size: encoreGuideSize) { encoreGuideTools } content: { guideGrid }
             case .list:
-                encoreTabletPanel("On now") {
+                EncoreTouchPanel(title: "On now", size: encoreGuideSize) {
                     Text(liveTvTime(now)).font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.muted)
                 } content: {
                     encoreChannelList(tile: true, selected: (encoreInspected?.0 ?? encoreCurrent)?.id)
@@ -4520,137 +4424,48 @@ struct LiveTvView: View {
         .animation(.easeInOut(duration: 0.25), value: guideExpanded)
     }
 
-    private func encoreTabletPanel<Tools: View, Content: View>(
-        _ title: String, @ViewBuilder tools: () -> Tools, @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(spacing: 0) {
-            EncoreLiveGuideBar(title: title, size: encoreGuideSize, tools: tools)
-                .padding(.leading, 16).padding(.trailing, 6)
-                .background(Palette.surface)
-            Divider().overlay(Palette.outline)
-            content().padding(.leading, 12)
-        }
-        .frame(maxHeight: .infinity, alignment: .top)
-        .clipShape(UnevenRoundedRectangle(topLeadingRadius: EncoreLiveTouchMetrics.radius, topTrailingRadius: EncoreLiveTouchMetrics.radius, style: .continuous))
-        .overlay {
-            UnevenRoundedRectangle(topLeadingRadius: EncoreLiveTouchMetrics.radius, topTrailingRadius: EncoreLiveTouchMetrics.radius, style: .continuous)
-                .stroke(Palette.outline, lineWidth: 1).allowsHitTesting(false)
-        }
-    }
-
-    /// The picture with its programme beside or beneath it, or the strip that
-    /// is left of both. One picture throughout: changing the layout moves it.
     private func encoreTabletStage(in page: CGSize, strip: Bool) -> some View {
-        let picture = strip ? EncoreLiveTouchMetrics.strip : EncoreLiveTouchMetrics.picture(in: page)
-        let beside = EncoreLiveTouchMetrics.beside(page)
-        let layout = strip ? AnyLayout(HStackLayout(spacing: 16))
-            : beside ? AnyLayout(HStackLayout(alignment: .top, spacing: EncoreLiveTouchMetrics.gap))
-            : AnyLayout(VStackLayout(spacing: 14))
-        let outline = RoundedRectangle(cornerRadius: EncoreLiveTouchMetrics.radius, style: .continuous)
-        return layout {
+        EncoreTouchStage(page: page, strip: strip, playing: encorePlaying, badge: encoreBadge, name: "live", openFullScreen: enterFullScreen) {
             encoreTouchSurface
-                .frame(width: picture.width, height: picture.height)
-                .overlay(alignment: .topLeading) { if live.playing { EncoreLiveTouchBadge(paused: live.paused).padding(strip ? 6 : 12) } }
-                .clipShape(RoundedRectangle(cornerRadius: strip ? 0 : EncoreLiveTouchMetrics.radius, style: .continuous))
-                .contentShape(Rectangle())
-                .onTapGesture(perform: enterFullScreen)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("live-page-picture")
-            if strip { encoreStripControls.padding(.trailing, 14) }
-            else if beside { encoreDetailsColumn.frame(height: picture.height) }
-            else { encoreUnderPicture }
-        }
-        .background { if strip { outline.fill(Palette.surface) } }
-        .overlay { if strip { outline.stroke(Palette.outline, lineWidth: 1).allowsHitTesting(false) } }
-        .clipShape(outline)
-    }
-
-    private var encoreDetailsColumn: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ScrollView {
-                Group {
-                    if let (channel, programme) = encoreInspected { encoreInspectedDetails(channel, programme) }
-                    else { encorePlayingDetails }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .accessibilityIdentifier("live-programme-preview")
-            ViewThatFits(in: .horizontal) {
-                VStack(spacing: 10) {
-                    HStack(spacing: 10) { encoreStageButtons; Spacer(minLength: 0); encoreRecordButton(EncoreLiveTouchActionStyle()) }
-                    encoreFullScreenButton(EncoreLiveTouchActionStyle(primary: true, fill: true))
-                }
-                // Too narrow for five across: Record shares the second row.
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) { encoreStageButtons }
-                    HStack(spacing: 8) {
-                        encoreRecordButton(EncoreLiveTouchActionStyle(fill: true))
-                        encoreFullScreenButton(EncoreLiveTouchActionStyle(primary: true, fill: true))
-                    }
+        } details: {
+            if let (channel, programme) = encoreInspected { encoreInspectedDetails(channel, programme) }
+            else {
+                EncoreTouchPlayingDetails(playing: encorePlaying) {
+                    if let channel = encoreCurrent { encoreRecordingContext(channel, live.airing(channel, now: now).now) }
                 }
             }
+        } actions: { place in
+            EncoreTouchActions(controls: encoreControls, place: place)
         }
     }
 
-    @ViewBuilder private var encoreStageButtons: some View {
-        encorePauseButton(EncoreLiveTouchActionStyle())
-        encoreStopButton(EncoreLiveTouchActionStyle())
-        encoreMuteButton(EncoreLiveTouchActionStyle(round: true))
-        encoreCaptionsButton(EncoreLiveTouchActionStyle(round: true))
+    private var encorePlaying: EncoreTouchPlaying {
+        let channel = encoreCurrent
+        let airing = channel.map { live.airing($0, now: now) } ?? .none
+        let station = channel.map(EncoreLiveText.station), facts = channel.map { encoreFacts($0, airing.now) }
+        let left = airing.now.flatMap { EncoreLiveText.minutesLeft($0, now: now) }
+        return EncoreTouchPlaying(
+            state: live.playing ? "On now" : "Starting", station: station,
+            title: airing.now?.title ?? live.title ?? channel?.guideName ?? "Live television",
+            facts: facts, line: station.flatMap { station in facts.map { station + " · " + $0 } },
+            stripLine: [station, airing.now.map { EncoreLiveText.times($0.start, $0.end) }, left].compactMap { $0 }.joined(separator: " · "),
+            progress: airing.now.map { _ in airing.progress ?? 0 }, left: left,
+            synopsis: airing.now?.synopsis ?? airing.now?.episodeTitle, next: airing.next.map { ($0.start, $0.title) })
     }
 
     /// Records what is playing; another listing brings its own.
-    @ViewBuilder private func encoreRecordButton(_ style: EncoreLiveTouchActionStyle) -> some View {
-        if encoreInspected == nil, model.features.recordings, let channel = live.watching, let programme = live.airing(channel, now: now).now {
-            let planned = recordingIsPlanned(channel, programme)
-            Button { toggleRecording(channel, programme) } label: { Label(planned ? "Don't record" : "Record", systemImage: planned ? "stop.circle" : "record.circle") }
-                .buttonStyle(style)
+    private var encoreRecordControl: EncoreTouchControl? {
+        guard encoreInspected == nil, model.features.recordings, let channel = live.watching, let programme = live.airing(channel, now: now).now else { return nil }
+        let planned = recordingIsPlanned(channel, programme)
+        return EncoreTouchControl(label: planned ? "Don't record" : "Record", symbol: planned ? "stop.circle" : "record.circle") {
+            toggleRecording(channel, programme)
         }
-    }
-
-    private func encoreEyebrow(_ words: String, _ channel: LiveTvChannel?) -> some View {
-        Text([words, channel.map(EncoreLiveText.station)].compactMap { $0 }.joined(separator: " · ").uppercased())
-            .font(.system(size: 13, weight: .bold)).kerning(1).foregroundStyle(Palette.tint).lineLimit(1)
     }
 
     /// Times, kind and picture class, whatever the guide knows.
     private func encoreFacts(_ channel: LiveTvChannel, _ programme: LiveTvProgramme?) -> String {
         ([programme.map { EncoreLiveText.times($0.start, $0.end) }, programme?.episode, programme?.filters?.first].compactMap { $0 }
             + EncoreLiveFormat.pills(channel).prefix(1)).joined(separator: " · ")
-    }
-
-    private func encoreProgress(_ airing: LiveTvAiring) -> some View {
-        HStack(spacing: 12) {
-            LiveTvProgressLine(value: airing.progress ?? 0, height: 4).frame(maxWidth: 260)
-            if let left = airing.now.flatMap({ EncoreLiveText.minutesLeft($0, now: now) }) {
-                Text(left).font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.onBg).fixedSize()
-            }
-        }
-    }
-
-    @ViewBuilder private var encorePlayingDetails: some View {
-        let channel = encoreCurrent
-        let airing = channel.map { live.airing($0, now: now) } ?? .none
-        VStack(alignment: .leading, spacing: 8) {
-            encoreEyebrow(live.playing ? "On now" : "Starting", channel)
-            Text(airing.now?.title ?? live.title ?? channel?.guideName ?? "Live television")
-                .font(.system(size: 26, weight: .bold)).foregroundStyle(Palette.onBg).lineLimit(2)
-                .accessibilityAddTraits(.isHeader)
-            if let channel {
-                Text(encoreFacts(channel, airing.now)).font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.muted).lineLimit(1)
-            }
-            if airing.now != nil { encoreProgress(airing) }
-            if let synopsis = airing.now?.synopsis ?? airing.now?.episodeTitle {
-                Text(synopsis).font(.system(size: 15)).foregroundStyle(Palette.onBg).padding(.top, 2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let next = airing.next {
-                (Text("Next at \(liveTvTime(next.start)) · ").foregroundStyle(Palette.muted) + Text(next.title).fontWeight(.semibold).foregroundStyle(Palette.onBg))
-                    .font(.system(size: 15)).lineLimit(1)
-            }
-            if let channel { encoreRecordingContext(channel, airing.now) }
-        }
     }
 
     @ViewBuilder private func encoreRecordingContext(_ channel: LiveTvChannel, _ programme: LiveTvProgramme?) -> some View {
@@ -4663,22 +4478,13 @@ struct LiveTvView: View {
     /// Another listing, read while the picture plays on.
     private func encoreInspectedDetails(_ channel: LiveTvChannel, _ programme: LiveTvProgramme?) -> some View {
         let onAir = programme.map { $0.start <= now && now < $0.end } ?? true
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                encoreEyebrow(onAir ? "On now" : (programme?.start ?? 0) > now ? "Upcoming" : "Previously", channel)
-                Spacer(minLength: 8)
-                Button("What's playing") { encoreSelection = nil }
-                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.tint).buttonStyle(.plain)
-                    .frame(minHeight: 44).contentShape(Rectangle())
-                    .accessibilityIdentifier("live-show-playing")
-            }
-            Text(programme?.title ?? channel.guideName).font(.system(size: 26, weight: .bold)).foregroundStyle(Palette.onBg).lineLimit(2)
-                .accessibilityAddTraits(.isHeader)
-            Text(encoreFacts(channel, programme)).font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.muted).lineLimit(1)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { encoreInspectedActions(channel, programme, onAir: onAir) }
-                VStack(alignment: .leading, spacing: 8) { encoreInspectedActions(channel, programme, onAir: onAir) }
-            }
+        return EncoreTouchReading(
+            state: onAir ? "On now" : (programme?.start ?? 0) > now ? "Upcoming" : "Previously", station: EncoreLiveText.station(channel),
+            title: programme?.title ?? channel.guideName, facts: encoreFacts(channel, programme),
+            back: EncoreTouchControl(label: "What's playing", symbol: "", id: "live-show-playing") { encoreSelection = nil }
+        ) {
+            encoreInspectedActions(channel, programme, onAir: onAir)
+        } extra: {
             if let episode = programme?.episodeTitle { Text(episode).font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.onBg) }
             if let synopsis = programme?.synopsis {
                 Text(synopsis).font(.system(size: 15)).foregroundStyle(Palette.onBg).fixedSize(horizontal: false, vertical: true)
@@ -4704,75 +4510,6 @@ struct LiveTvView: View {
         }
     }
 
-    /// A tall page: what is on and every control in one row under the picture.
-    private var encoreUnderPicture: some View {
-        let channel = encoreCurrent
-        let airing = channel.map { live.airing($0, now: now) } ?? .none
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 16) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(airing.now?.title ?? live.title ?? channel?.guideName ?? "Live television")
-                        .font(.system(size: 22, weight: .bold)).foregroundStyle(Palette.onBg)
-                    if let channel {
-                        Text(EncoreLiveText.station(channel) + " · " + encoreFacts(channel, airing.now)).font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.muted)
-                    }
-                }
-                .lineLimit(1)
-                .accessibilityElement(children: .combine)
-                Spacer(minLength: 0)
-                if airing.now != nil { encoreProgress(airing).frame(maxWidth: 260) }
-            }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    encoreStageButtons
-                    encoreRecordButton(EncoreLiveTouchActionStyle())
-                    Spacer(minLength: 0)
-                    encoreFullScreenButton(EncoreLiveTouchActionStyle(primary: true))
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) { encoreStageButtons }
-                    HStack(spacing: 8) {
-                        encoreRecordButton(EncoreLiveTouchActionStyle(fill: true))
-                        encoreFullScreenButton(EncoreLiveTouchActionStyle(primary: true, fill: true))
-                    }
-                }
-            }
-        }
-    }
-
-    /// Beside the strip's small picture: what is on, and the same controls.
-    private var encoreStripControls: some View {
-        let channel = encoreCurrent
-        let airing = channel.map { live.airing($0, now: now) } ?? .none
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(airing.now?.title ?? live.title ?? channel?.guideName ?? "Live television")
-                    .font(.system(size: 17, weight: .bold)).foregroundStyle(Palette.onBg)
-                Text([channel.map(EncoreLiveText.station), airing.now.map { EncoreLiveText.times($0.start, $0.end) }, airing.now.flatMap { EncoreLiveText.minutesLeft($0, now: now) }]
-                    .compactMap { $0 }.joined(separator: " · "))
-                    .font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.muted)
-                if airing.now != nil { LiveTvProgressLine(value: airing.progress ?? 0, height: 4).frame(maxWidth: 260) }
-            }
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .layoutPriority(-1)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    encorePauseButton(EncoreLiveTouchActionStyle())
-                    encoreStopButton(EncoreLiveTouchActionStyle())
-                    encoreMuteButton(EncoreLiveTouchActionStyle(round: true))
-                    encoreFullScreenButton(EncoreLiveTouchActionStyle(primary: true))
-                }
-                HStack(spacing: 8) {
-                    encorePauseButton(EncoreLiveTouchActionStyle(round: true))
-                    encoreStopButton(EncoreLiveTouchActionStyle())
-                    encoreMuteButton(EncoreLiveTouchActionStyle(round: true))
-                    encoreFullScreenButton(EncoreLiveTouchActionStyle(primary: true, round: true))
-                }
-            }
-        }
-    }
-
     /// In the picture's place once nothing plays. It says so, and offers the
     /// channel that was on.
     private var encoreStoppedStrip: some View {
@@ -4780,19 +4517,7 @@ struct LiveTvView: View {
         let wide = horizontalSizeClass == .regular
         let unconfirmed = live.release == .unconfirmed
         let hint = !wide && encoreLast?.stoppedAt != nil ? "" : browse == .guide ? "Pick any channel below to watch." : "Press play beside any channel to watch."
-        return HStack(spacing: 14) {
-            if wide {
-                Image(systemName: "tv").font(.system(size: 20, weight: .semibold)).foregroundStyle(Palette.onBg)
-                    .frame(width: 48, height: 48).background(Palette.surfaceHi, in: Circle()).accessibilityHidden(true)
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Nothing is playing").font(.system(size: 17, weight: .bold)).foregroundStyle(Palette.onBg)
-                Text(EncoreLiveLast.line(encoreLast, release: live.release, hint: hint))
-                    .font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("live-nothing-playing")
-            Spacer(minLength: 0)
+        return EncoreTouchNothingPlaying(line: EncoreLiveLast.line(encoreLast, release: live.release, hint: hint), name: "live") {
             if unconfirmed {
                 Button("Retry stop") { Task { await live.stop(saying: "") } }
                     .buttonStyle(EncoreLiveTouchActionStyle())
@@ -4807,98 +4532,28 @@ struct LiveTvView: View {
                 .accessibilityIdentifier("live-watch-again")
             }
         }
-        .padding(.horizontal, 14).padding(.vertical, 12)
-        .frame(minHeight: EncoreLiveTouchMetrics.strip.height)
-        .background(Palette.surface, in: RoundedRectangle(cornerRadius: EncoreLiveTouchMetrics.radius, style: .continuous))
-        .overlay { RoundedRectangle(cornerRadius: EncoreLiveTouchMetrics.radius, style: .continuous).stroke(Palette.outline, lineWidth: 1).allowsHitTesting(false) }
     }
 
     /// Full screen: the player's own controls, for a channel.
     private func encoreTouchOverlay(channel: LiveTvChannel?, airing: LiveTvAiring) -> some View {
         let programme = airing.now
-        // A phone held upright has no room for every control in one row.
-        let upright = horizontalSizeClass == .compact && verticalSizeClass == .regular
-        return EncoreTouchChrome(
+        return EncoreTouchFullScreenChrome(
             title: programme?.title ?? live.title ?? "Live television",
             line: channel.map { (live.paused ? "Paused" : "Live") + " · " + EncoreLiveText.station($0) },
-            pills: channel.map(EncoreLiveFormat.pills) ?? [], method: nil, onMethod: {},
+            pills: channel.map(EncoreLiveFormat.pills) ?? [],
             time: programme.map { (liveTvTime($0.start), [liveTvTime($0.end), EncoreLiveText.minutesLeft($0, now: now)].compactMap { $0 }.joined(separator: " · ")) },
-            aside: horizontalSizeClass != .regular ? nil : airing.next.map {
-                Text("Next at \(liveTvTime($0.start))  ").foregroundStyle(.white.opacity(0.75)) + Text($0.title).fontWeight(.semibold)
-            },
-            subtitles: upright ? nil : AnyView(HStack(spacing: 14) { encoreSurfaceButtons })
+            progress: programme.map { _ in airing.progress ?? 0 }, next: airing.next.map { ($0.start, $0.title) },
+            exit: encoreExitControl, controls: encoreControls
         ) {
-            encoreExitButton
-        } transport: {
-            if upright { HStack(spacing: 14) { encoreSurfaceButtons } }
-        } marker: {
-            EmptyView()
-        } timeline: {
-            if programme != nil { LiveTvProgressLine(value: airing.progress ?? 0, height: 4, track: .white.opacity(0.3)) }
-        } options: {
-            HStack(spacing: 18) {
-                Button { temporaryGuide = true; overlayGeneration &+= 1 } label: { Label("Guide", systemImage: "rectangle.split.3x3") }
-                    .accessibilityIdentifier("live-player-guide")
-                Button { showingInfo = true; overlayGeneration &+= 1 } label: { Label("Info", systemImage: "info.circle") }
-                    .accessibilityLabel("Stream information")
-                encoreMoreButton { Label("More", systemImage: "ellipsis") }
-            }
-            .buttonStyle(EncoreTouchLabelStyle())
+            Button { temporaryGuide = true; overlayGeneration &+= 1 } label: { Label("Guide", systemImage: "rectangle.split.3x3") }
+                .accessibilityIdentifier("live-player-guide")
+            Button { showingInfo = true; overlayGeneration &+= 1 } label: { Label("Info", systemImage: "info.circle") }
+                .accessibilityLabel("Stream information")
+            encoreMoreControl.button(EncoreTouchLabelStyle())
         }
-        .background { LinearGradient(colors: [.black.opacity(0.6), .clear, .clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom).ignoresSafeArea().allowsHitTesting(false) }
     }
 
-    private var encoreExitButton: some View {
-        Button(action: leaveFullScreen) { Label("Exit full screen", systemImage: "arrow.down.right.and.arrow.up.left") }
-            .buttonStyle(EncoreTouchPillStyle())
-            .accessibilityIdentifier("live-exit-full-screen")
-    }
-
-    /// Over the guide in full screen: the way out and Stop stay where they can be seen.
-    private var encoreGuideTopBar: some View {
-        HStack {
-            encoreExitButton
-            Spacer(minLength: 12)
-            encoreStopButton(EncoreTouchPillStyle())
-        }
-        .padding(.horizontal, 16).padding(.vertical, 6)
-        .frame(maxHeight: .infinity, alignment: .top)
-    }
-
-    @ViewBuilder private var encoreSurfaceButtons: some View {
-        encorePauseButton(EncoreTouchRoundStyle(size: 64, primary: true)).labelStyle(.iconOnly)
-        encoreStopButton(EncoreTouchLabelStyle())
-        encoreMuteButton(EncoreTouchRoundStyle(size: 44)).labelStyle(.iconOnly)
-        encoreCaptionsButton(EncoreTouchRoundStyle(size: 44)).labelStyle(.iconOnly)
-    }
-
-    /// The page's guide over the lower half of the picture, which plays on.
-    private var encoreGuideOverPicture: some View {
-        VStack(spacing: 0) {
-            EncoreLiveGuideBar(title: "Guide", size: EncoreLiveGuideSize(label: "Hide guide", symbol: "chevron.down", direction: 1) {
-                temporaryGuide = false
-                overlayGeneration &+= 1
-            }) { encoreGuideTools }
-                .padding(.leading, 16).padding(.trailing, 6)
-                .background(Palette.surface)
-            guideGrid.padding(.leading, 12)
-        }
-        .background(Palette.bg.opacity(0.92))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    /// Pinching in, or a swipe down that is plainly vertical, leaves full screen.
-    private var leavesFullScreen: some Gesture {
-        SimultaneousGesture(
-            DragGesture(minimumDistance: 40).onChanged { drag in
-                // Asked as the swipe begins: one that closes the guide ends with it closed.
-                if encoreExitDrag?.start != drag.startLocation { encoreExitDrag = (drag.startLocation, encoreMayExitByGesture) }
-            }.onEnded { drag in
-                guard encoreExitDrag?.allowed == true, drag.translation.height > 120, drag.translation.height > 2 * abs(drag.translation.width) else { return }
-                leaveFullScreen()
-            },
-            MagnifyGesture().onEnded { if $0.magnification < 0.8, encoreMayExitByGesture { leaveFullScreen() } })
-    }
+    private var encoreExitControl: EncoreTouchControl { .exitFullScreen(id: "live-exit-full-screen", action: leaveFullScreen) }
 
     private var encoreMayExitByGesture: Bool { encoreLayout && !temporaryGuide && !showingInfo }
 
@@ -6424,7 +6079,7 @@ struct LiveTvView: View {
             }
             #else
             if encoreLayout, temporaryGuide {
-                encoreGuideTopBar
+                EncoreTouchGuideTopBar(exit: encoreExitControl, stop: encoreStopControl)
             } else if overlayVisible && encoreLayout {
                 encoreTouchOverlay(channel: channel, airing: airing)
             } else if overlayVisible {
@@ -6552,21 +6207,23 @@ struct LiveTvView: View {
             }
             #else
             if temporaryGuide {
-                GeometryReader { geometry in
-                    VStack {
-                        Spacer(minLength: 0)
-                        if encoreLayout {
-                            encoreGuideOverPicture.frame(height: max(220, geometry.size.height * 0.5))
-                        } else {
-                            // A lower third: the picture keeps most of the screen.
-                            touchGuidePanel {
-                                temporaryGuide = false
-                                overlayGeneration &+= 1
-                            }
-                            .frame(height: max(220, geometry.size.height * 0.42))
-                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                Group {
+                    if encoreLayout {
+                        EncoreTouchGuideOverPicture(hide: { temporaryGuide = false; overlayGeneration &+= 1 }) { encoreGuideTools } guide: { guideGrid }
+                    } else {
+                        GeometryReader { geometry in
+                            VStack {
+                                Spacer(minLength: 0)
+                                // A lower third: the picture keeps most of the screen.
+                                touchGuidePanel {
+                                    temporaryGuide = false
+                                    overlayGeneration &+= 1
+                                }
+                                .frame(height: max(220, geometry.size.height * 0.42))
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
+                            }.padding(12)
                         }
-                    }.padding(12)
+                    }
                 }
                 .transition(.move(edge: .bottom))
             }
@@ -6597,7 +6254,7 @@ struct LiveTvView: View {
             overlayVisible.toggle()
             overlayGeneration &+= 1
         }
-        .simultaneousGesture(leavesFullScreen)
+        .leavesFullScreenByGesture(allowed: encoreMayExitByGesture, leave: leaveFullScreen)
         .accessibilityAction(.escape) { if encoreLayout { leaveFullScreen() } else { fullscreen = false } }
         .animation(encoreLayout ? .easeOut(duration: 0.25) : nil, value: temporaryGuide)
         #endif

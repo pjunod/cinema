@@ -8,10 +8,13 @@ import AVFoundation
 /// Answers by path: `/items/70` serves the item. Everything else is 404.
 private final class EncoreTouchHTTP: URLProtocol {
     static var routes: [String: Data] = [:]
+    /// The path the server takes its time over: nothing answers it.
+    static var silent: String?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let path = request.url?.path ?? ""
+        if let silent = Self.silent, path.hasSuffix(silent) { return }
         let body = Self.routes.first { path.hasSuffix($0.key) }?.value
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: body == nil ? 404 : 200, httpVersion: nil,
                                                               headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
@@ -42,6 +45,7 @@ final class EncoreTouchScreensTests: XCTestCase {
     private var usedChannels = false
     private let savedTheme = UserDefaults.standard.string(forKey: "plurx.theme")
     private let savedView = UserDefaults.standard.string(forKey: "plurx.libraryPresentation")
+    private let savedExpanded = UserDefaults.standard.object(forKey: EncoreLiveGuideSize.expandedKey)
     private static let origin = "https://encore-touch.test"
 
     override func setUp() {
@@ -49,6 +53,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         Session.shared.setCredentials(origin: Self.origin, token: "fixture-bearer")
         UserDefaults.standard.set("marquee", forKey: "plurx.theme")
         UserDefaults.standard.removeObject(forKey: "plurx.libraryPresentation")
+        UserDefaults.standard.removeObject(forKey: EncoreLiveGuideSize.expandedKey)
     }
 
     override func tearDown() {
@@ -56,6 +61,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         windows.forEach { $0.isHidden = true }
         windows = []
         EncoreTouchHTTP.routes = [:]
+        EncoreTouchHTTP.silent = nil
         Session.shared.setCredentials(origin: "", token: nil)
         suites.forEach { UserDefaults.standard.removePersistentDomain(forName: $0) }
         UserDefaults.standard.set(savedTheme, forKey: "plurx.theme")
@@ -63,6 +69,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: EncoreShellMetrics.sidebarKey)
         UserDefaults.standard.removeObject(forKey: EncoreTouchSettingsView.categoryKey)
         UserDefaults.standard.removeObject(forKey: "plurx.channelsView")
+        UserDefaults.standard.set(savedExpanded, forKey: EncoreLiveGuideSize.expandedKey)
         UserDefaults.standard.removeObject(forKey: ViewerDestinationHost.olderContainerKey)
         LiveTvBrowseView.testingStart = nil
     }
@@ -224,11 +231,12 @@ final class EncoreTouchScreensTests: XCTestCase {
         // Live TV's own views already say On now and Guide.
         XCTAssertNil(page["channels:channels-view-on-now"])
         XCTAssertNil(page["channels:channels-view-guide"])
-        XCTAssertEqual(page["channels:channel-watch"]?.label, "Watch")
-        XCTAssertNotNil(page["channels:channel-from-start"])
+        XCTAssertEqual(page["channels:channel-watch"]?.label, "Watch Harbor Nights")
+        XCTAssertNil(page["channels:channel-stop"], "Nothing plays")
+        XCTAssertNil(page["channels:guide-size"], "With no picture there is no size to choose")
         press("channels:channel-more", on: screen)
         wait("More opens") { screen.navigation.activeScope == EncoreChannelsState.panelScope && self.choices(screen).contains("Refresh channels") }
-        XCTAssertTrue(choices(screen).isSuperset(of: ["Edit channel", "Open The Long Tide", "Remove from favorites", "Report a problem"]))
+        XCTAssertTrue(choices(screen).isSuperset(of: ["Edit channel", "Watch from start", "Open The Long Tide", "Remove from favorites", "Report a problem"]))
         XCTAssertTrue(choices(screen).contains("Channel guide"))
         screen.window.rootViewController?.dismiss(animated: false)
         wait("More closes") { screen.navigation.activeScope != EncoreChannelsState.panelScope }
@@ -259,6 +267,13 @@ final class EncoreTouchScreensTests: XCTestCase {
         XCTAssertNotNil(controls(tab)["channels:channels-view-guide"], "The tab's switch is its only one")
         settle(1.5)
         try snapshot(tab, "channels-tab")
+        watchHarbor(LibraryChannelPlayerController.shared.channels[0])
+        wait("It plays here as in Live TV") { self.controls(tab)["channels:channel-stop"] != nil }
+        XCTAssertEqual(controls(tab)["channels:guide-size"]?.label, "Expand list")
+        settle(1)
+        standInForVideo(tab.window)
+        try snapshot(tab, "channels-tab-playing")
+        stopChannel()
     }
 
     /// Asked for from anywhere, Channels opens inside Live TV, in the
@@ -425,19 +440,25 @@ final class EncoreTouchScreensTests: XCTestCase {
         watchHarbor(channels[0])
         wait("The page follows the channel") { self.controls(screen)["channels:channel-full"] != nil }
         XCTAssertEqual(controls(screen)["channels:channel-play"]?.label, "Pause")
-        XCTAssertNotNil(controls(screen)["channels:channel-more"])
+        for control in ["stop", "mute", "full", "more"] { XCTAssertNotNil(controls(screen)["channels:channel-" + control], control) }
+        XCTAssertNil(controls(screen)["channels:channel-captions"], "No tracks, no Captions")
         settle(1.5)
         standInForVideo(screen.window)
+        XCTAssertTrue(!isPad || hasAmberButton(screen), "Full screen is the main action")
         try snapshot(screen, "channels-playing")
-        if !isPad {
-            // Full screen is drawn with the phone on its side.
-            screen.window.frame = CGRect(x: 0, y: 0, width: 874, height: 402)
-            settle(1)
-        }
+        turn(screen)
+        standInForVideo(screen.window)
+        for control in ["play", "stop", "mute", "full"] { XCTAssertNotNil(controls(screen)["channels:channel-" + control], "Turned: " + control) }
+        try snapshot(screen, isPad ? "channels-playing-portrait" : "channels-playing-sideways")
+        // Full screen is drawn with the window on its side.
+        if isPad { turn(screen, back: true) }
         press("channels:channel-full", on: screen)
         wait("Full screen opens") { screen.window.rootViewController?.presentedViewController != nil && self.controls(screen)["channels:player-play"] != nil }
         XCTAssertEqual(controls(screen)["channels:player-play"]?.label, "Pause")
         XCTAssertNil(controls(screen)["channels:player-record"])
+        XCTAssertEqual(controls(screen)["channels:player-close"]?.label, "Exit full screen", "The way out is in words")
+        for control in ["stop", "mute", "from-start", "guide", "more"] { XCTAssertNotNil(controls(screen)["channels:player-" + control], control) }
+        XCTAssertNil(controls(screen)["channels:player-captions"], "No tracks, no Captions")
         standInForVideo(screen.window)
         try snapshot(screen, "channel-playing")
         // The controls hide themselves; open it afresh for More.
@@ -446,8 +467,185 @@ final class EncoreTouchScreensTests: XCTestCase {
         press("channels:channel-full", on: screen)
         press("channels:player-more", on: screen)
         wait("Full screen's More opens") { self.choices(screen).contains("Stop watching") }
-        XCTAssertFalse(choices(screen).contains("Edit channel"))
+        XCTAssertTrue(choices(screen).isSuperset(of: ["Edit channel", "Watch from start", "Open The Long Tide", "Remove from favorites", "Report a problem"]))
         XCTAssertFalse(choices(screen).contains { $0 == "Automatic" || $0 == "Off" }, "No subtitle tracks, so no subtitle choices")
+        stopChannel()
+    }
+
+    private func turn(_ screen: Screen, back: Bool = false) {
+        screen.window.frame = isPad ? CGRect(origin: .zero, size: back ? channelsSize! : Self.portrait) : CGRect(x: 0, y: 0, width: 874, height: 402)
+        settle(2)
+    }
+
+    private func videos(_ screen: Screen) -> [UIView] {
+        func visit(_ view: UIView) -> [UIView] { (view.layer.sublayers?.contains { $0 is AVPlayerLayer } == true || view.layer is AVPlayerLayer ? [view] : []) + view.subviews.flatMap(visit) }
+        return visit(screen.window)
+    }
+
+    /// Harbor Nights on the page, playing.
+    private func showPlaying(_ model: AppModel? = nil) throws -> Screen {
+        stopChannel()
+        let channels = serveChannels()
+        let screen = try showChannels(model ?? fixtureModel())
+        wait("The channels are listed") { self.controls(screen)["channels:row:harbor"] != nil }
+        watchHarbor(channels[0])
+        wait("The page follows the channel") { self.controls(screen)["channels:channel-full"] != nil }
+        settle(1)
+        return screen
+    }
+
+    /// Expand and Show picture are one button. The picture shrinks to the
+    /// strip and stays the same view; the strip keeps every control.
+    func testTheGuideTakesThePicturesRoomAndGivesItBack() throws {
+        let screen = try showPlaying()
+        let before = try XCTUnwrap(videos(screen).first, "The picture is on the page"), tall = before.bounds.height
+        XCTAssertEqual(controls(screen)["channels:guide-size"]?.label, "Expand list")
+        chooseFromMore("Channel guide", on: screen)
+        wait("The bar is the guide's") { self.controls(screen)["channels:guide-size"]?.label == "Expand guide" }
+        settle(1.5)
+        try snapshot(screen, "channels-playing-guide")
+        press("channels:guide-size", on: screen)
+        wait("The way back is named") { self.controls(screen)["channels:guide-size"]?.label == "Show picture" }
+        settle(1)
+        for control in ["play", "stop", "mute", "full"] { XCTAssertNotNil(controls(screen)["channels:channel-" + control], "The strip keeps " + control) }
+        let after = try XCTUnwrap(videos(screen).first)
+        XCTAssertTrue(before === after, "The picture is moved, not made again")
+        XCTAssertLessThan(after.bounds.height, tall * 0.6)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: "plurx.liveTvGuideExpanded"), "Live TV opens the same way")
+        standInForVideo(screen.window)
+        try snapshot(screen, "channels-expanded")
+        if isPad {
+            turn(screen)
+            standInForVideo(screen.window)
+            try snapshot(screen, "channels-expanded-portrait")
+            turn(screen, back: true)
+        }
+        press("channels:guide-size", on: screen)
+        wait("The picture is back") { self.controls(screen)["channels:guide-size"]?.label == "Expand guide" }
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: "plurx.liveTvGuideExpanded"))
+        XCTAssertNotNil(LibraryChannelPlayerController.shared.watching)
+        stopChannel()
+    }
+
+    /// A stopped channel leaves a strip that offers it again.
+    func testAStoppedChannelIsOfferedAgain() throws {
+        let screen = try showPlaying()
+        press("channels:row:harbor", on: screen)
+        settle(1)
+        XCTAssertNil(presented(over: screen), "Only Full screen or the picture opens full screen")
+        press("channels:channel-stop", on: screen)
+        wait("The channel stops") { LibraryChannelPlayerController.shared.watching == nil }
+        wait("It is offered again") { self.controls(screen)["channels:channel-watch"]?.label == "Watch Harbor Nights again" }
+        XCTAssertNil(controls(screen)["channels:channel-play"], "No control of a picture that is gone")
+        XCTAssertTrue(videos(screen).isEmpty)
+        XCTAssertNotNil(controls(screen)["channels:channel-more"])
+        settle(1)
+        try snapshot(screen, "channels-stopped")
+        turn(screen)
+        try snapshot(screen, isPad ? "channels-stopped-portrait" : "channels-stopped-sideways")
+    }
+
+    /// While a channel is joined its place is kept, what needs its picture
+    /// waits, and Stop does not.
+    func testTheControlsWaitWhileAChannelIsJoined() throws {
+        stopChannel()
+        _ = serveChannels()
+        EncoreTouchHTTP.silent = "/resolve"
+        let screen = try showChannels(fixtureModel())
+        press("channels:row:northfield", on: screen)
+        wait("The join is under way") { LibraryChannelPlayerController.shared.busy }
+        wait("Stop is there from the press") { self.controls(screen)["channels:channel-stop"] != nil }
+        settle(1)
+        XCTAssertNil(controls(screen)["channels:channel-play"], "Pause waits")
+        XCTAssertNil(controls(screen)["channels:channel-full"], "So does Full screen")
+        try snapshot(screen, "channels-joining")
+        press("channels:channel-stop", on: screen)
+        wait("Stop ends the join") { !LibraryChannelPlayerController.shared.busy }
+        wait("And says which") { self.controls(screen)["channels:channel-watch"]?.label == "Watch Northfield Day again" }
+    }
+
+    /// The guide lies over the picture; the way out, Stop and Hide guide are
+    /// there with it, and Stop ends full screen too.
+    func testTheGuideOverAPictureThatFillsTheScreen() throws {
+        let screen = try showPlaying()
+        if !isPad { turn(screen) }
+        press("channels:channel-full", on: screen)
+        press("channels:player-guide", on: screen)
+        wait("The guide is up") { self.controls(screen)["channels:player-hide-guide"]?.label == "Hide guide" }
+        settle(2)
+        XCTAssertNotNil(controls(screen)["channels:player-close"])
+        XCTAssertNotNil(controls(screen)["channels:player-stop"])
+        XCTAssertNil(controls(screen)["channels:player-play"], "The guide has the controls' place")
+        standInForVideo(screen.window)
+        try snapshot(screen, "channel-playing-guide")
+        press("channels:player-hide-guide", on: screen)
+        wait("The controls are back") { self.controls(screen)["channels:player-play"] != nil }
+        XCTAssertNotNil(screen.window.rootViewController?.presentedViewController, "Hiding the guide stays in full screen")
+        if !isPad {
+            screen.window.frame = CGRect(origin: .zero, size: CGSize(width: 440, height: 956))
+            screen.window.rootViewController?.presentedViewController?.traitOverrides.verticalSizeClass = .regular
+            settle(1)
+            standInForVideo(screen.window)
+            try snapshot(screen, "channel-playing-upright")
+        }
+        press("channels:player-guide", on: screen)
+        press("channels:player-stop", on: screen)
+        wait("The channel stops") { LibraryChannelPlayerController.shared.watching == nil }
+        wait("Full screen goes with it") { self.controls(screen)["channels:channel-watch"]?.label == "Watch Harbor Nights again" }
+    }
+
+    /// The editor cannot open over a player, so full screen closes first and
+    /// the channel plays on.
+    func testEditingFromFullScreenLeavesItFirst() throws {
+        let screen = try showPlaying()
+        press("channels:channel-full", on: screen)
+        wait("Full screen opens") { self.controls(screen)["channels:player-more"] != nil }
+        settle(1.5)
+        press("channels:player-more", on: screen)
+        var edit: RemoteNavigationCoordinator.Entry?
+        wait("More offers it") { edit = self.controls(screen).values.first { $0.label == "Edit channel" }; return edit != nil }
+        settle(1.5)
+        let player = screen.window.rootViewController?.presentedViewController
+        edit?.activate()
+        wait("The editor replaces full screen") { self.presented(over: screen).map { $0 !== player } ?? false }
+        XCTAssertNotNil(LibraryChannelPlayerController.shared.watching)
+        screen.window.rootViewController?.dismiss(animated: false)
+        stopChannel()
+    }
+
+    /// A later programme is read in the place of what is on, and there is a
+    /// named way back. A phone has no such place and opens a panel.
+    func testALaterProgrammeIsReadBesideThePicture() throws {
+        stopChannel()
+        let channels = serveChannels(), controller = LibraryChannelPlayerController.shared, model = fixtureModel()
+        let state = EncoreChannelsState(), navigation = RemoteNavigationCoordinator(), captions = LiveTvCaptions(), pip = PictureInPictureController()
+        var loaded = false
+        Task { await controller.load(model: model); state.finishedLoading(); loaded = true }
+        wait("The channels are read") { loaded }
+        usedChannels = true
+        watchHarbor(channels[0])
+        let later = try XCTUnwrap(EncoreChannelsState.next(channels[0], in: controller.programmes, afterMs: harborEndsMs))
+        let page = EncoreChannelsTouchPage(
+            state: state, controller: controller, captions: captions, pictureInPicture: pip, fullscreen: .constant(false),
+            player: EncoreChannelTouchPlayer(pictureInPicture: pip, captions: captions, muted: false, toggleMute: {}, watchFromStart: { _, _ in },
+                                             openTitle: { _ in }, edit: { _ in }),
+            embedded: false, switcher: nil, newChannel: {})
+        let screen = try show(AnyView(page.remoteScope(navigation.activeScope).encoreEnvironment(true).environmentObject(model).environmentObject(navigation)),
+                              model: model, navigation: navigation, size: channelsSize)
+        wait("The channel is on the page") { self.controls(screen)["channels:channel-stop"] != nil }
+        state.read(later, onPage: isPad, navigation: navigation)
+        guard isPad else {
+            wait("The panel opens") { self.choices(screen).contains("Play now") }
+            return stopChannel()
+        }
+        wait("It is read on the page") { self.controls(screen)["channels:later-play"]?.label == "Play now" }
+        XCTAssertNotNil(controls(screen)["channels:channel-stop"], "The picture and its controls stay")
+        settle(1)
+        standInForVideo(screen.window)
+        try snapshot(screen, "channels-later")
+        press("channels:show-playing", on: screen)
+        wait("What is playing is back") { self.controls(screen)["channels:later-play"] == nil }
+        XCTAssertNotNil(controller.watching)
         stopChannel()
     }
 

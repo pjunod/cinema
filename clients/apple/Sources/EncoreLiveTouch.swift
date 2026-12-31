@@ -44,12 +44,14 @@ struct EncoreLiveLast {
     /// When the viewer stopped it; nil when it ended some other way.
     var stoppedAt: Int?
 
+    static func stopped(_ station: String, at: Int) -> String { "You stopped \(station) at \(liveTvTime(at))." }
+
     /// What the strip says. It claims a free tuner only once the server agreed.
     static func line(_ last: Self?, release: LiveTvRelease, hint: String) -> String {
         guard let last, let at = last.stoppedAt else {
             return release == .unconfirmed ? "The last channel's tuner may still be in use." : hint
         }
-        let stopped = "You stopped \(EncoreLiveText.station(last.channel)) at \(liveTvTime(at))."
+        let stopped = stopped(EncoreLiveText.station(last.channel), at: at)
         let words = switch release {
         case .none, .pending: [stopped, hint]
         case .confirmed: [stopped, "The tuner is free.", hint]
@@ -64,7 +66,19 @@ struct EncoreLiveGuideSize {
     let symbol: String
     /// Which way a drag on the bar means the same: up is negative.
     let direction: CGFloat
+    var remote: EncoreTouchControl.Remote? = nil
     let act: () -> Void
+
+    /// Whether the guide has the room the picture had. One choice for the
+    /// device, whichever kind of channel is on the page.
+    static let expandedKey = "plurx.liveTvGuideExpanded"
+
+    /// The page's own: gives the guide, or the list, the picture's room and back.
+    static func page(expanded: Binding<Bool>, guide: Bool, remote: EncoreTouchControl.Remote? = nil) -> Self {
+        expanded.wrappedValue
+            ? Self(label: "Show picture", symbol: "chevron.down", direction: 1, remote: remote) { expanded.wrappedValue = false }
+            : Self(label: guide ? "Expand guide" : "Expand list", symbol: "chevron.up", direction: -1, remote: remote) { expanded.wrappedValue = true }
+    }
 
     /// Far enough to be meant, and mostly vertical.
     static func acts(_ translation: CGSize, direction: CGFloat) -> Bool {
@@ -92,6 +106,7 @@ struct EncoreLiveGuideBar<Tools: View>: View {
                     .buttonStyle(EncoreLiveTouchActionStyle(height: 44))
                     .fixedSize()
                     .accessibilityIdentifier("live-guide-size")
+                    .remoteControl(size.remote, label: size.label, activate: size.act)
             }
         }
         .frame(minHeight: 56)

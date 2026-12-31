@@ -952,7 +952,7 @@ struct LibraryChannelsView: View {
     @State private var returnsToFullscreen = false
     private var encore: EncoreChannelsState { encoreState ?? ownEncoreState }
     #if os(iOS)
-    /// Live TV's views, which Encore's phone page draws under the picture.
+    /// Live TV's views, which Encore's page draws in their place.
     var switcher: AnyView?
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
@@ -1236,7 +1236,11 @@ struct LibraryChannelsView: View {
 
     /// The title's own page. Channels stops as the page takes its place.
     private func openTitle(_ itemId: Int) {
-        let open = { channelNavigation.navigate(to: .item(itemId)) }
+        leavingFullscreen { channelNavigation.navigate(to: .item(itemId)) }
+    }
+
+    /// Nothing opens under full screen, so it closes first.
+    private func leavingFullscreen(_ open: @escaping () -> Void) {
         if fullscreen { afterFullscreen = open; fullscreen = false } else { open() }
     }
 
@@ -1247,13 +1251,13 @@ struct LibraryChannelsView: View {
         EncoreChannelTouchPlayer(
             pictureInPicture: channelPictureInPicture, captions: channelCaptions, muted: channelMuted,
             toggleMute: { channelMuted.toggle(); controller.player.isMuted = channelMuted },
-            watchFromStart: watchFromStart, openTitle: openTitle)
+            watchFromStart: watchFromStart, openTitle: openTitle, edit: { channel in leavingFullscreen { editing = channel } })
     }
 
     private var encoreTouchPage: some View {
         EncoreChannelsTouchPage(state: encore, controller: controller, captions: channelCaptions,
                                 pictureInPicture: channelPictureInPicture, fullscreen: $fullscreen, player: touchPlayer,
-                                embedded: embedded, switcher: switcher, newChannel: { creating = true }, edit: { editing = $0 })
+                                embedded: embedded, switcher: switcher, newChannel: { creating = true })
     }
     #endif
 
