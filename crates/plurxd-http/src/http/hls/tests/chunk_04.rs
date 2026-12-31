@@ -1912,6 +1912,7 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
                 dolby_vision_profile: None,
                 fel: None,
                 may_wait_for_private_runway: false,
+                viewer: None,
             }),
             None,
         )

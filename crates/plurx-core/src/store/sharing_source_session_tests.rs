@@ -4276,6 +4276,12 @@ async fn sharing_source_designation_settled_anchor_re_elects_only_after_all_file
         // retirement refusal. They do not fabricate a physical stop receipt.
         store.sharing_txn(vec![("INSERT INTO analysis_requests(request_id,file_id,source_size,source_mtime,component,pipeline_version,video_identity,requested_generation,priority,trigger,force_rebuild,target_node_id,state,not_before_ms,created_at_ms,updated_at_ms) VALUES('designation-blocker',1,20,1000,'fragment_index','lifecycle-test','abcd','lifecycle-generation','normal','background',0,'voter','queued',0,1,1)".into(),vec![])]).await.expect("queued file work");
         assert_eq!(
+            designation_owner_for(&store, &request).await,
+            None,
+            "an unclaimed request holds no reader"
+        );
+        store.sharing_txn(vec![("UPDATE analysis_requests SET state='running',owner_node_id='voter',fence=fence+1,lease_expires_ms=9000000000000 WHERE request_id='designation-blocker'".into(),vec![])]).await.expect("claimed file work");
+        assert_eq!(
             designation_owner_for(&store, &request).await.as_deref(),
             Some("voter"),
             "unfinished claim blocks retirement"
@@ -4288,7 +4294,7 @@ async fn sharing_source_designation_settled_anchor_re_elects_only_after_all_file
         );
         // No actual reader was created by this fixture. Removing its injected
         // phase restores the proven no-spawn Source settlement above.
-        store.sharing_txn(vec![("UPDATE analysis_coordination_roles SET active_custody_id=NULL,physical_node_id=NULL,physical_fence=NULL WHERE request_id='designation-blocker'".into(),vec![])]).await.expect("remove injected fault");
+        store.sharing_txn(vec![("UPDATE analysis_coordination_roles SET active_custody_id=NULL,physical_node_id=NULL,physical_fence=NULL WHERE request_id='designation-blocker'".into(),vec![]),("DELETE FROM source_leases".into(),vec![])]).await.expect("remove injected fault");
         assert_eq!(designation_owner_for(&store, &request).await, None);
         let next = intent(&store, grant, &key, "new-designation").await;
         let SourceClaimOutcome::Acquired(next_binding) = store
@@ -4324,6 +4330,167 @@ async fn sharing_source_designation_settled_anchor_re_elects_only_after_all_file
             "new unresolved anchor cannot be replaced again"
         );
         assert_eq!(count(&store, "copy_source_designation_bindings").await, 2);
+    }
+}
+
+/// A file's index work can wait for days. While it only waits it reads nothing,
+/// so a file designated to a node that has left must still find a new owner.
+#[tokio::test]
+async fn waiting_file_work_does_not_keep_a_file_on_a_departed_owner() {
+    use crate::store::background_jobs::{
+        BackgroundJobStore, ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest,
+        JOB_LEASE_MS,
+    };
+
+    for (label, component, state) in [
+        ("queued index", "fragment_index", "queued"),
+        ("submitted index", "fragment_index", "submitted"),
+        ("queued subtitles", "subtitle_source", "queued"),
+    ] {
+        let store = SqliteStore::open_in_memory().expect("memory");
+        let (grant, key) = setup(&store).await;
+        let old = intent(&store, grant, &key, "departed-owner").await;
+        let SourceClaimOutcome::Acquired(binding) = store
+            .claim_source_media_session(&old, &proof())
+            .await
+            .expect("claim")
+        else {
+            panic!("fresh binding")
+        };
+        let assignment = store
+            .assign_source_dispatch(&binding, &key, &proof())
+            .await
+            .expect("assign")
+            .expect("actual assignment");
+        seal_fixture_owned_empty_ingress(&store, &assignment).await;
+        assert_eq!(
+            store
+                .settle_source_assigned_without_activation(&assignment)
+                .await
+                .expect("settled"),
+            SourceReleaseOutcome::Released
+        );
+        store
+            .sharing_txn(vec![
+                (
+                    "UPDATE copy_source_owner_designations SET owner_node_id='departed'".into(),
+                    vec![],
+                ),
+                (
+                    "INSERT INTO analysis_requests(request_id,file_id,source_size,source_mtime,component,pipeline_version,video_identity,requested_generation,priority,trigger,force_rebuild,target_node_id,state,not_before_ms,created_at_ms,updated_at_ms) VALUES('waiting',1,20,1000,$1,'waiting-test','abcd','waiting-generation','normal','background',0,'voter',$2,0,1,1)".into(),
+                    vec![component.to_owned().into(), state.to_owned().into()],
+                ),
+            ])
+            .await
+            .expect("waiting file work");
+        let job_id = Uuid::new_v4().to_string();
+        store
+            .enqueue_job(EnqueueJob {
+                id: job_id.clone(),
+                payload: JobPayload::FragmentIndexBuild {
+                    file_id: 1,
+                    source_generation: "source:1".into(),
+                    source_size: 20,
+                    source_mtime: 1000,
+                    source_sha256: "d".repeat(64),
+                    cache_key: "c".repeat(64),
+                    pipeline_digest: "a".repeat(64),
+                },
+                dedupe_key: "fragment:1".into(),
+                priority: 1,
+                not_before_ms: 1000,
+                now_ms: 1000,
+                request: JobRequest {
+                    scope: "user:1".into(),
+                    request_id: Uuid::new_v4().to_string(),
+                    request_digest: "b".repeat(64),
+                    consumer_kind: "analysis".into(),
+                    consumer_ref: "analysis:1".into(),
+                    target_node_id: None,
+                    deadline_ms: None,
+                    retain_identity: false,
+                },
+            })
+            .await
+            .expect("waiting job");
+        assert_eq!(designation_owner_for(&store, &old).await, None, "{label}");
+
+        // A claimed job reads the file, and keeps its lease if it is abandoned.
+        let claim = |revision, now_ms| ClaimJob {
+            job_id: job_id.clone(),
+            expected_revision: revision,
+            node_id: "voter".into(),
+            boot_id: Uuid::new_v4().to_string(),
+            claim_id: Uuid::new_v4().to_string(),
+            kind: JobKind::FragmentIndexBuild,
+            payload_version: 1,
+            now_ms,
+            dispatched_at_ms: now_ms,
+        };
+        let ClaimOutcome::Claimed { job } =
+            store.claim_job(claim(0, 1000)).await.expect("claim job")
+        else {
+            panic!("{label}: the job runs")
+        };
+        let next = intent(&store, grant, &key, "successor").await;
+        assert_eq!(
+            designation_owner_for(&store, &next).await.as_deref(),
+            Some("departed"),
+            "{label}: a running job blocks"
+        );
+        assert!(
+            !matches!(
+                store.claim_source_media_session(&next, &proof()).await,
+                Ok(SourceClaimOutcome::Acquired(_))
+            ),
+            "{label}: the claim uses the same rule as the lookup"
+        );
+        assert_eq!(count(&store, "source_leases").await, 1, "{label}");
+        let lapsed = job.updated_at_ms + JOB_LEASE_MS + 1;
+        store
+            .sharing_txn(vec![("UPDATE background_jobs SET state='queued',owner_node_id=NULL,owner_boot_id=NULL,claim_id=NULL,lease_expires_ms=NULL,updated_at_ms=$1".into(), vec![lapsed.into()])])
+            .await
+            .expect("abandoned job");
+        assert_eq!(count(&store, "source_leases").await, 1, "{label}");
+        assert_eq!(
+            designation_owner_for(&store, &next).await.as_deref(),
+            Some("departed"),
+            "{label}: an abandoned reader's lease blocks"
+        );
+        store
+            .sharing_txn(vec![("DELETE FROM source_leases".into(), vec![])])
+            .await
+            .expect("reader gone");
+
+        let SourceClaimOutcome::Acquired(_) = store
+            .claim_source_media_session(&next, &proof())
+            .await
+            .expect("re-election")
+        else {
+            panic!("{label}: a new owner serves the file")
+        };
+        assert_eq!(
+            store
+                .sharing_read(
+                    "SELECT json_array(owner_node_id,designation_epoch) AS payload FROM copy_source_owner_designations",
+                    vec![],
+                )
+                .await
+                .expect("designation"),
+            vec![r#"["voter",2]"#.to_owned()],
+            "{label}"
+        );
+        // The waiting job is untouched and can still be claimed.
+        assert!(
+            matches!(
+                store
+                    .claim_job(claim(job.revision, lapsed + 1))
+                    .await
+                    .expect("claim after re-election"),
+                ClaimOutcome::Claimed { .. }
+            ),
+            "{label}"
+        );
     }
 }
 

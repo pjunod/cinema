@@ -9624,8 +9624,9 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
             retry_after_seconds: SIDECAR_PENDING_RETRY_AFTER_SECS,
         };
     }
-    // This source's Dolby Vision pixel proof did not finish — a probe timed
-    // out, failed to start or exited non-zero. Nothing was learned about the
+    // A proof about this source did not finish: its Dolby Vision pixel proof (a
+    // probe timed out, failed to start or exited non-zero), or its check
+    // against the stored scan ran out of time. Nothing was learned about the
     // source and nothing was remembered, so the next start measures again:
     // the same "ask again" every client's create-retry ladder already reads
     // from `startup_timeout`. It used to be cached as "not Dolby Vision" and

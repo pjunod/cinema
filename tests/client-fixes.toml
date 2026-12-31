@@ -6962,12 +6962,13 @@ test = "clients/android/app/src/test/java/tv/plurx/app/player/SubtitlePolicyTest
 test_anchor = "fun androidDvDeliveryRequiredHlsSurvivesStartSeekTracksAndRecoveryBodies()"
 
 [[fixes]]
-# All three detail layouts use this lossless wire-ID path; the regression
-# fixture is the live episode ID that JavaScript previously rounded.
+# Every detail layout takes its artwork action from the one Manage menu, which
+# uses this lossless wire-ID path; the regression fixture is the live episode
+# ID that JavaScript previously rounded.
 id = "web.artwork-refresh-exact-item-id"
 commits = ["447a5f76"]
-source = "crates/plurxd/src/web/detail/preplay-selection.js"
-source_anchor = "onclick=\"refreshArtwork('${exactWireId(it)}',this)\""
+source = "crates/plurxd/src/web/detail/edit.js"
+source_anchor = "onclick=\"refreshArtwork('${wireId}',this)\""
 test = "tests/web/reader.test.js"
 test_anchor = "artwork refresh retains opaque 64-bit item identifiers in every detail layout"
 

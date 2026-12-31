@@ -3272,6 +3272,9 @@ async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
         .expect("split presentation")
         .master_text()
         .expect("rendered manifest");
+    // One long-lived encoder writes this rendition, so nothing here proves
+    // where its closed pictures fall.
+    assert!(!master.contains("INDEPENDENT-SEGMENTS"), "{master}");
     assert!(master.contains(&format!("video/{video_rendition_id}/index.m3u8")));
     assert!(master.contains(&format!("audio/{}/index.m3u8", soundtrack.rendition_id)));
     for (role, rendition, init_id) in [

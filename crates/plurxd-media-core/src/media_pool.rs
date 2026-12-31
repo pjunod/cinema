@@ -3742,12 +3742,23 @@ pub async fn local_quality_catalog(
     });
     // A deadline can leave usable catalog rows in progress. Receipts require
     // a completed local observation, so partial rows carry no measurements.
-    let (outputs, causes) = match tokio::time::timeout_at(deadline, work).await {
+    let (outputs, mut causes) = match tokio::time::timeout_at(deadline, work).await {
         Ok(Ok(resolved)) => (Some(resolved), Vec::new()),
         Ok(Err(cause)) => (None, vec![cause]),
         Err(_) => (None, vec![CatalogCause::LocalDeadline]),
     };
-    let complete = outputs.is_some();
+    let resolved_all = outputs.is_some();
+    // The resolver's own deadline for this source's facts can pass just before
+    // this one. That catalog is unfinished in the same way: it must neither
+    // refuse the title nor become a reusable fact. The rows it did resolve
+    // are whole.
+    let facts_pending = outputs
+        .as_ref()
+        .is_some_and(|resolved| resolved.source_facts_pending);
+    if facts_pending {
+        causes.push(CatalogCause::LocalDeadline);
+    }
+    let complete = resolved_all && !facts_pending;
     let binding = binding
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3760,7 +3771,7 @@ pub async fn local_quality_catalog(
         .into_iter()
         .take(32)
         .map(|candidate| {
-            let partial = !complete && !complete_descriptions.contains(&candidate.id);
+            let partial = !resolved_all && !complete_descriptions.contains(&candidate.id);
             WorkerQualityCandidate {
                 node_id: state.quality_node_id().to_owned(),
                 candidate,

@@ -1027,6 +1027,9 @@ async fn spawn_generation_with_input(
             at,
             Some(Box::new(GenerationResources {
                 _admission: permit.map(|permit| Box::new(permit) as Box<dyn Send>),
+                _job_admission: private_operation
+                    .as_ref()
+                    .and_then(|operation| operation.job_admission()),
                 _output: Arc::clone(&output),
                 _object_render: object_render,
             })),

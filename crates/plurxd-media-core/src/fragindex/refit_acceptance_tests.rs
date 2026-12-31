@@ -475,6 +475,7 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
     let stored = RefitCurveTable {
         title,
         superseded_at_ms: None,
+        created_at_ms: 0,
         scenes,
     };
     let table = Arc::new(
