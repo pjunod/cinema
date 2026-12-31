@@ -741,7 +741,7 @@ object Caps {
         null
     }
 
-    private fun currentDisplay(context: Context): Display? {
+    internal fun currentDisplay(context: Context): Display? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching { context.display }.getOrNull()?.let { return it }
         }

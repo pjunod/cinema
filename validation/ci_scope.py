@@ -147,6 +147,8 @@ APPLE_PATHS = (
 
 ANDROID_JVM_PATHS = (
     "clients/android/**",
+    # The app packages these for Settings → Help → Setup check.
+    "clients/linux-player/plurx_player/checks/**",
     # `make android` runs it on the APK the fast Android compile builds.
     "scripts/android-tv-feature-gate",
     "tests/contracts/native-api.json",
