@@ -3799,14 +3799,9 @@ mod tests {
         let start = sound.iter().position(|sample| sample.abs() > 1_000.0);
         let start = start.expect("the tone is heard");
         assert!(start.abs_diff(80_000) <= 85, "the tone starts at {start}");
-        // Each sample of a pure tone follows from the two before it, so any cut
-        // or inserted silence stands out. Clear of the resampler's ringing.
-        let turn = 2.0 * (2.0 * std::f64::consts::PI * 440.0 / 16_000.0).cos();
-        let broken = sound[start + 200..]
-            .windows(3)
-            .filter(|three| (three[0] + three[2] - turn * three[1]).abs() > 16.0)
-            .count();
-        assert_eq!(broken, 0, "the tone is cut");
+        // Clear of the resampler's ringing at the start.
+        let broken = crate::audio_window::tone_breaks(&sound[start + 200..]);
+        assert_eq!(broken, Vec::<usize>::new(), "the tone is cut");
         assert!(sound.iter().any(|sample| *sample > 8_000.0));
     }
 
