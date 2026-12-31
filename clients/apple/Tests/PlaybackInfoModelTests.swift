@@ -685,6 +685,24 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertNotNil(SentStreamKey(kind: "hls", id: "s", rendition: nil).accept(sent), "unknown rendition: not guessed")
     }
 
+    func testThePlayersOwnReadingsReachThePanel() {
+        let controller = PlayerController()
+        let source = PlayerPlaybackInfoSource(controller: controller, title: "T", openedAt: Date())
+        func item() -> AVPlayerItem { AVPlayerItem(url: URL(fileURLWithPath: "/dev/null")) }
+        let playing = item()
+        controller.player.replaceCurrentItem(with: playing)
+        XCTAssertNil(source.reading("finding"))
+        controller.pictureLag.attach(playing)
+        for index in 0..<2 {
+            _ = controller.pictureLag.observe(PictureLagSample(lagMs: 900, framesPerSecond: 24), nowMs: index * 2_000)
+        }
+        XCTAssertEqual(source.reading("finding")?.value, PictureLagSentence.sentence)
+        XCTAssertNil(source.reading("finding")?.note, "no quality menu, so nothing to suggest")
+        controller.player.replaceCurrentItem(with: item())
+        XCTAssertNil(source.reading("finding"), "gone with the item, before the next reading")
+        controller.stop()
+    }
+
     private func behind(_ kind: PlaybackSessionKind, state: PlaybackInfoState = .playing,
                         rungs: [Int] = [1080]) -> PlaybackInfoDocument {
         var value = snapshot(kind, state: state, readings: ["client_loaded", "stalls"])
@@ -736,6 +754,18 @@ final class PlaybackInfoModelTests: XCTestCase {
         let topic = try XCTUnwrap(without.topics.first { $0.page == .health })
         XCTAssertNil(topic.finding)
         XCTAssertEqual(topic.findingSpace, "The picture keeps falling behind during playback")
+
+        // A page that is full without the sentence keeps its screens with it.
+        for height in stride(from: CGFloat(300), through: 1_000, by: 20) {
+            func screens(_ document: PlaybackInfoDocument) -> [[String]] {
+                PlaybackInfoPager.screens(document.groups(.health), height: height).map { $0.map(\.id) }
+            }
+            var full = snapshot(.transcode)
+            full.readings["finding"] = nil
+            let before = screens(PlaybackInfoModel.build(full))
+            full.readings["finding"] = PictureLagSentence.reading(fallingBehind: true, rungs: [1080], pictureHeight: 2160)
+            XCTAssertEqual(before, screens(PlaybackInfoModel.build(full)), "\(height)")
+        }
 
         let rows = (0..<8).map { PlaybackInfoRow(id: "r\($0)", label: "R", value: "v") }
         let lead = PlaybackInfoStatement(text: "Sentence.", suggestion: "Suggestion.")

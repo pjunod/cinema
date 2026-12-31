@@ -479,7 +479,9 @@ struct PlaybackInfoStatement: Equatable {
     let text: String
     var suggestion: String? = nil
 
-    var spokenPhrase: String { ["Warning", text, suggestion].compactMap { $0 }.joined(separator: ", ") }
+    var spokenPhrase: String {
+        ["Warning, \(text.prefix(1).lowercased() + text.dropFirst())", suggestion].compactMap { $0 }.joined(separator: " ")
+    }
 }
 
 /// One group of a page: a comparison, rows, or both.
@@ -489,6 +491,9 @@ struct PlaybackInfoGroup: Equatable, Identifiable {
     let title: String?
     /// Drawn above the heading, inside the group, so it adds no focus stop.
     var lead: PlaybackInfoStatement? = nil
+    /// A television pages as if `lead` were there, so that a sentence coming or
+    /// going never moves a group to another screen or takes focus with it.
+    var leadSpace: PlaybackInfoStatement? = nil
     var comparison: PlaybackComparison? = nil
     var rows: [PlaybackInfoRow] = []
     /// A warning line under the group (the Shape warning).
@@ -672,6 +677,7 @@ enum PlaybackInfoModel {
         if !healthPlayer.isEmpty || finding != nil {
             healthGroups.append(PlaybackInfoGroup(id: "health.player", title: "Player",
                                                   lead: finding.map { PlaybackInfoStatement(text: "\($0.value).", suggestion: $0.note) },
+                                                  leadSpace: allowed.contains("finding") ? PictureLagSentence.space : nil,
                                                   rows: healthPlayer))
         }
         let network = [row("observed_rate"), row("stream_rate")].compactMap { $0 }

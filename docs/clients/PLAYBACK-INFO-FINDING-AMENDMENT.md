@@ -1,6 +1,6 @@
 # Playback info — one sentence when frames keep dropping
 
-**Status:** accepted by the owner 2026-12-21; built on web, Android and Apple (§8) · **Written:** 2026-12-21 ·
+**Status:** accepted by the owner 2026-12-21; built on web, Android and Apple; device checks open (§6, §8) · **Written:** 2026-12-21 ·
 **Owner:** Claude, effort `E-7E65CF2210` · **Amends:**
 [PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) §2.1, §2.4, §4 and §5
 
@@ -9,8 +9,8 @@ playback, or what the viewer could do about it. This amendment adds one
 sentence, and a second one with a suggestion when there is something useful to
 try. It starts with a single case: frames that keep dropping.
 
-The contract field, the web part and the Android part are built (§6). No real
-device has been checked yet.
+The contract field and all three clients are built (§6). Web and Android have not
+been checked on a real device. Apple has, with normal titles only (§8).
 
 ## 1. What the viewer sees
 
@@ -291,8 +291,12 @@ seconds of 4K.
 **How it is drawn.** The sentence appears when two readings in a row are at least
 0.5 seconds late. It goes after 30 seconds of playback without another such pair,
 as in §2; paused time and unread readings do not count. A new item clears it at
-once, and it is held back while the stream is changing. On an Apple TV the
-Playback health row always keeps the space for it.
+once. It is held back while the stream is changing, and during AirPlay and
+picture in picture. It is stricter than the log: an unread reading breaks the
+pair, and a picture that changes fewer than 10 times a second, or a stream with a
+prepared one decoding beside it, is not judged. So a slideshow does not raise it,
+and neither does a quality change. On an Apple TV the Playback health row always
+keeps the space for it, and its page is divided as if the sentence were there.
 
 **Still owed:**
 
