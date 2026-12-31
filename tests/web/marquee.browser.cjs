@@ -166,7 +166,13 @@ test("Marquee Home reaches rail arrows by Tab and hands off focus at each limit"
   const short='.mq-home [data-home-slot="next_up"]';
   const arrow=page.locator(short+" .railarrow.r");
   await arrow.waitFor();
-  await page.locator('.mq-home [data-home-slot="continue_watching"] .poster').last().focus();
+  // Focusing the last poster scrolls its row, which then gains a Scroll left
+  // button. That comes before the next row.
+  const above='.mq-home [data-home-slot="continue_watching"]';
+  await page.locator(above+" .poster").last().focus();
+  await page.locator(above+" .railarrow.l").waitFor();
+  await page.keyboard.press("Tab");
+  await checkFocus(page,above+" .railarrow.l");
   await page.keyboard.press("Tab");
   await checkFocus(page,arrow);
   // A Coming soon row can mix unlinked entries with actual destinations.
