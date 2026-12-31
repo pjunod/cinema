@@ -13,7 +13,7 @@ within budget while it filled.
 | Leftover | Where | Measured 2026-11-25 | Reclaimed by |
 |---|---|---|---|
 | Container job workspace | Docker volumes `<32 hex>` and `<32 hex>-env` | 47 G on `gha-lab6-general-02` (one volume 36 G), 13 G on lab5, 6 G on `gha-lab4-general-01` | the Linux janitor, every pass |
-| Apple job simulators | the runner user's `CoreSimulator/Devices` | 10 G of `gha-maca-apple-01`'s last 11 G | the macOS janitor, while that user's runners are idle |
+| Apple job simulators | the runner user's `CoreSimulator/Devices` | 10 G of `gha-maca-apple-01`'s last 11 G | the macOS janitor: all old ones while that user's runners are idle, else only those older than every running job |
 | Cluster test databases | `/tmp/.tmp*` of a host-mode job | 2.7 G on x1e, 2026-12-24 | for wrapped jobs (below), the job or its runner, else the next wrapped job |
 
 ## Container job workspace volumes
@@ -34,6 +34,17 @@ job's volumes and creating the container that mounts them. Other volumes,
 including the named BuildKit `_state` volumes and 64-hex anonymous volumes,
 are never touched.
 
+## Untagged images on a busy Linux runner
+
+Every retag leaves the previous image untagged, and the Docker reserve pass
+that would take it is skipped while a job container exists. So on such a pass
+the janitor removes images it has seen untagged for over four hours, longer
+than a job may run, and that no container uses. It counts from its own first
+sighting (`dangling-images` in its state directory), not the image's `Created`
+time, which a reproducible build backdates. It removes each with `docker rmi`
+and no `--force`; tagged images, containers, volumes and build cache are not
+touched.
+
 ## Apple job simulators
 
 Each Apple job creates `plurx CI iPhone|iPad|Apple TV <run>-<attempt>`, and
@@ -45,13 +56,23 @@ for the next job.
 
 The [macOS janitor](../../deploy/runner-janitor/macos/plurx-ci-janitor)
 deletes simulators with those names, acting as the runner daemon's
-`UserName`. It takes only devices whose directory has been untouched for
-three hours (`PLURX_JANITOR_SIMULATOR_AGE_SECONDS`), longer than any Apple
-job's 120-minute timeout. It also requires every runner daemon of that user to
-pass the idle test the cache reset uses (no child processes, `_work` quiet for
-two minutes). That test covers every runner plist, including ones the cache
-pass skips, and it runs again before each delete. A user with a busy daemon
-keeps its simulators until the next pass.
+`UserName`.
+
+**While every runner daemon of that user is idle** (no child processes,
+`_work` quiet for two minutes), it takes devices whose directory has been
+untouched for three hours (`PLURX_JANITOR_SIMULATOR_AGE_SECONDS`), longer than
+any Apple job's 120-minute timeout, and checks again before each delete.
+
+**While one is busy**, which on a two-slot Mac is nearly always, it takes only
+devices untouched since before every running job started. The runner makes a
+folder `<workdir_parent>/<random>/{act,hostexecutor,tmp}` for each host job
+before its first step and removes it after its last, so the oldest such
+folder's birth time predates any simulator a running job created, used or not.
+It deletes nothing unless every busy daemon has a process working in, or
+naming, one of those folders, no runner process is outside the daemons it
+knows, and every folder's age can be read. A dead job's leftover folder holds
+simulators back until it is older than the three hours. A dead job's
+simulators that are newer than a still-running job go once that job ends.
 
 ## Cluster test databases
 
@@ -96,6 +117,6 @@ locally, without the wrapper, to keep one.
 
 ## Reading it
 
-`last-run.json` carries `orphan_volumes` (Linux) and `orphan_simulators`
-(macOS), the number removed in the last pass. `--dry-run` names each one it
+`last-run.json` carries `orphan_volumes` and `dangling_images` (Linux) and
+`orphan_simulators` (macOS), the number removed in the last pass. `--dry-run` names each one it
 would remove.
