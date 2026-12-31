@@ -351,7 +351,7 @@ class RustGateTests(unittest.TestCase):
                          'python3 scripts/ci-cargo-jobs --profile archive >> "$GITHUB_ENV"')
         self.assertIn('python3 scripts/ci-cargo-jobs --report "$(( $(date +%s) - started ))"',
                       archive["Build the due crates' tests into one nextest archive"])
-        for path in (LANE, EFFORT):
+        for path in (LANE, EFFORT, CI):
             with self.subTest(workflow=path.name):
                 self.assertNotIn("CARGO_BUILD_JOBS", header(path, "rust_compile").split("    runs-on:", 1)[1])
                 sized = steps(path, "rust_compile")["Size Cargo parallelism from the container's limits"]
