@@ -29735,6 +29735,41 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         "{home}"
     );
 
+    // A row that is only a Shortcuts tile still sends its first page: the
+    // tile is drawn from its newest titles.
+    let row_key = format!("row:{row_id}");
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts"}, {"key": row_key, "hidden": true}], "shortcuts": [row_key]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert_eq!(home["shortcuts"][0]["key"], row_key, "{home}");
+    assert_eq!(home["rows"][row_id.to_string()]["total"], 1, "{home}");
+    assert_eq!(
+        home["rows"][row_id.to_string()]["items"]
+            .as_array()
+            .expect("items")
+            .len(),
+        1,
+        "{home}"
+    );
+    assert!(
+        home["layout"]
+            .as_array()
+            .expect("layout")
+            .iter()
+            .all(|e| e["key"] != row_key),
+        "{home}"
+    );
+    let (status, _) = call(&app, delete("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+
     // Customize Home says which listed rows are empty and why; Home leaves
     // them out. A row on a tag nobody has applied names that tag.
     let (status, empty_tag) = call(
