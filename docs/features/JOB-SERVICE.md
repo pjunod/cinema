@@ -157,6 +157,14 @@ retried. A coordinator that was already released, or that joined another
 coordinator for the same source, is history: it is listed as expected and
 offered no retry, and the single Retry answers `409`.
 
+A server that has to copy a finished index no reachable server holds asks for
+its rebuild and waits (`awaiting_artifact_repair`). It asks again every hour,
+and each request lasts two, so the rebuild keeps its place in the queue for as
+long as the server asks. When the last request runs out the rebuild ends
+`cancelled`, and a later request queues a new one. A rebuild whose request was
+cancelled before it ran out, as an administrator's cancel normally does, is
+not queued again while that request's receipt is kept, seven days at most.
+
 A failed or refused copy step (`copy_quarantine_retry`, `copy_gap_fill_retry`,
 `copy_publication_retry`, `copy_observation_refused`) is charged an attempt, records
 the copy engine's own code instead (for example `copy_child_failed`) when it has one, and

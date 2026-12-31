@@ -955,6 +955,148 @@ async fn background_jobs_one_fragment_build_keeps_remote_delivery_durable() {
     .await;
 }
 
+/// A rebuild of a published index that only ran out of time in the queue is
+/// asked for again: its copy still waits for it. One an administrator
+/// cancelled is not.
+#[tokio::test]
+async fn an_index_repair_that_expired_in_the_queue_is_asked_for_again() {
+    for_each_backend(|store, backend| async move {
+        const HOUR: i64 = 3_600_000;
+        let (_, file_id) = seed_file(&store, "expired-index-repair").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let source_sha256 = "a".repeat(64);
+        let pipeline_sha256 = "b".repeat(64);
+        let cache_key = plurx_core::store::cluster_fragment_index_key(
+            file_id,
+            file.size,
+            file.mtime,
+            &source_sha256,
+            &pipeline_sha256,
+        )
+        .expect("key");
+        let ask = |repair, now_ms| {
+            let input = EnqueueFragmentJob {
+                job: plurx_core::store::NewClusterFragmentIndexJob {
+                    cache_key: cache_key.clone(),
+                    file_id,
+                    source_size: file.size,
+                    source_mtime: file.mtime,
+                    source_sha256: source_sha256.clone(),
+                    pipeline_sha256: pipeline_sha256.clone(),
+                    priority: "normal".into(),
+                    trigger: "background".into(),
+                    target_node_id: String::new(),
+                    not_before_ms: now_ms,
+                    created_at_ms: now_ms,
+                },
+                analysis_request: None,
+                repair,
+                now_ms,
+            };
+            let store = store.clone();
+            async move { store.enqueue_fragment_job(input).await.expect("enqueue") }
+        };
+        let EnqueueOutcome::Accepted { job_id, .. } = ask(false, 1_000).await else {
+            panic!("{backend}: build")
+        };
+        let ClaimOutcome::Claimed { job } = store
+            .claim_job(ClaimJob {
+                job_id,
+                expected_revision: 0,
+                node_id: "node-a".into(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::FragmentIndexBuild,
+                payload_version: 1,
+                now_ms: 1_001,
+                dispatched_at_ms: 1_001,
+            })
+            .await
+            .expect("claim")
+        else {
+            panic!("{backend}: not claimed")
+        };
+        let artifact = plurx_core::store::ClusterFragmentIndexArtifact {
+            cache_key: cache_key.clone(),
+            file_id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            source_sha256: source_sha256.clone(),
+            pipeline_sha256: pipeline_sha256.clone(),
+            blob_sha256: "d".repeat(64),
+            bytes: 100,
+            built_by_node_id: "node-a".into(),
+            built_at_ms: 1_003,
+        };
+        assert!(matches!(
+            store
+                .publish_fragment_job(PublishFragmentJob {
+                    token: job.token.expect("token"),
+                    artifact,
+                    now_ms: 1_002,
+                })
+                .await
+                .expect("publish"),
+            JobPublishOutcome::Published { .. }
+        ));
+        store
+            .forget_cluster_fragment_index_location(&cache_key, "node-a")
+            .await
+            .expect("lose the only holder");
+
+        // Asked for through the turn of two hours, with upkeep just before
+        // each new request: the build keeps its place.
+        let first = ask(true, 2 * HOUR + 1_200_000).await;
+        let EnqueueOutcome::Accepted { job_id: queued, .. } = first else {
+            panic!("{backend}: repair: {first:?}")
+        };
+        let mut last = 0;
+        for now_ms in [3 * HOUR + 8_000, 4 * HOUR + 25_000] {
+            store.maintain_jobs(now_ms - 1).await.expect("upkeep");
+            let joined = ask(true, now_ms).await;
+            let EnqueueOutcome::Accepted { job_id, .. } = joined else {
+                panic!("{backend}: renewal: {joined:?}")
+            };
+            assert_eq!(job_id, queued, "{backend}: the build lost its place");
+            last = now_ms;
+        }
+
+        // The copy's server stops asking for longer than that.
+        let end = last + 2 * HOUR;
+        store.maintain_jobs(end).await.expect("upkeep");
+        let expired = store
+            .background_job(&queued)
+            .await
+            .expect("read")
+            .expect("job");
+        assert_eq!(expired.state, JobState::Cancelled, "{backend}");
+        let automatic = ask(false, end + 1).await;
+        assert!(
+            !matches!(automatic, EnqueueOutcome::Accepted { .. }),
+            "{backend}: only a repair is let through: {automatic:?}"
+        );
+        let again = ask(true, end + 1).await;
+        let EnqueueOutcome::Accepted { job_id, .. } = again else {
+            panic!("{backend}: a repair that expired was refused: {again:?}")
+        };
+        assert_ne!(job_id, queued, "{backend}");
+
+        store
+            .cancel_job(CancelJob {
+                job_id,
+                now_ms: end + 2,
+            })
+            .await
+            .expect("cancel");
+        let refused = ask(true, end + HOUR).await;
+        assert!(
+            matches!(refused, EnqueueOutcome::DomainTerminal),
+            "{backend}: a cancelled repair came back: {refused:?}"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn background_jobs_fragment_targets_share_claims_and_keep_domain_history() {
     for_each_backend(|store, backend| async move {

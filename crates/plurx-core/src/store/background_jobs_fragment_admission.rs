@@ -129,7 +129,10 @@ pub(super) fn prepare(input: &EnqueueFragmentJob) -> Result<(EnqueueJob, String)
             deadline_ms: if retain_identity {
                 None
             } else if input.repair {
-                Some(input.now_ms.saturating_add(3_600_000))
+                // Two of the hours its request is named by: a copy that is
+                // still waiting asks under the next hour's name before this
+                // one ends, so the build keeps its place in the queue.
+                Some(input.now_ms.saturating_add(7_200_000))
             } else {
                 Some(input.now_ms.saturating_add(86_400_000))
             },
