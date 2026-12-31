@@ -458,26 +458,35 @@ async fn assigned_libraries_list_only_imports_whose_switch_is_on() {
         assert_eq!(listed(&body, "libraries"), expected, "{cinema} {plex}");
     }
 
-    // With a Cinema import assigned too, Cinema off leaves it out. With
-    // Cinema on it is listed, so its unreachable Source's live proof
-    // refuses the index, exactly as before.
+    // With a Cinema import assigned too, each import follows its own switch.
+    // Its unreachable Source is not asked, so it cannot refuse the index.
     let cinema = f.cinema_import("12").await;
     for (on_cinema, on_plex) in MATRIX {
         f.switches(on_cinema, on_plex).await;
         let (status, code, body) = f.get("/api/v1/shared/libraries").await;
-        if on_cinema || !on_plex {
+        if !on_cinema && !on_plex {
             assert_eq!(
                 (status, code),
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Some("sharing_body_authority_unavailable")
-                ),
-                "{on_cinema} {on_plex}"
+                )
             );
-        } else {
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert_eq!(listed(&body, "libraries"), vec![f.plex]);
-            assert!(!listed(&body, "libraries").contains(&cinema));
+            continue;
         }
+        assert_eq!(status, StatusCode::OK, "{on_cinema} {on_plex}: {body}");
+        let mut expected = Vec::new();
+        if on_cinema {
+            expected.push(cinema);
+        }
+        if on_plex {
+            expected.push(f.plex);
+        }
+        expected.sort();
+        assert_eq!(
+            listed(&body, "libraries"),
+            expected,
+            "{on_cinema} {on_plex}"
+        );
     }
 }
