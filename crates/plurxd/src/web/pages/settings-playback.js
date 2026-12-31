@@ -657,7 +657,7 @@ function hdrDisplayPeakCard(){
     <details><summary>PQ highlight comparison</summary>
       <p class="hint">Play this synthetic BT.2020 PQ video on your HDR display. Each column has a 90% left half and 100% right half. Pick the highest labeled step whose two halves you can still tell apart. The labels run left to right.</p>
       <video controls muted playsinline loop preload="none" aria-label="PQ highlight pairs from 100 to 4000 nits" style="width:100%;max-width:1024px" src="${HDR_PEAK_PATTERN_URI}"></video>
-      <table style="width:100%;max-width:1024px;table-layout:fixed"><tr>${[100,200,400,600,1000,1600,2000,2500,3000,4000].map(n=>`<th scope="col">${n}</th>`).join("")}</tr></table>
+      <div class="hdr-peak-labels">${[100,200,400,600,1000,1600,2000,2500,3000,4000].map(n=>`<span>${n}</span>`).join("")}</div>
       <p class="hint">Values are nits in the encoded signal. Requires HEVC Main10 playback and actual HDR output. This app cannot verify HDR presentation; browsers may reject this clip or tone-map it to SDR. If that happens or HDR output is uncertain, keep Auto or use a known sustained display specification. This visual comparison is not an optical calibration.</p>
     </details><div class="err" id="hdr-peak-error" role="status"></div>`,{local:true});
 }

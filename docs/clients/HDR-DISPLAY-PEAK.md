@@ -2,7 +2,7 @@
 
 **Status:** client candidate compiled; independent review and regression
 execution pending; Apple setting added in PR #1891, simulator-tested, not
-device-verified · **Written:** 2026-10-22 · **Updated:** 2026-11-23.
+device-verified · **Written:** 2026-10-22 · **Updated:** 2026-12-30.
 
 Companion to [the display-targeted HDR10-E build](../streaming/DISPLAY-TARGETED-DV-BUILD.md)
 (the server policy and phased delivery). This document describes the client
@@ -155,7 +155,8 @@ clients/android/gradlew -p clients/android :app:testDebugUnitTest --tests 'tv.pl
 
 `hdr-display-peak.test.js` exercises Unknown, local persistence/provenance,
 incumbent/new-playback separation, storage refusal, embedded `nclx` tags, and
-that the comparison labels match the generator's steps and the clip's width.
+that the comparison labels, the generator's steps and the embedded clip's hash
+stay together.
 `CapsPolicyTest` covers invalid Android reports, overrides, serialized provenance
 and retained capabilities.
 
