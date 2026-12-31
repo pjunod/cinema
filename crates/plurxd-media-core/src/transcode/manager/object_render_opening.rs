@@ -4,6 +4,9 @@
 //! time of the first picture the copy writes. That picture is the keyframe a
 //! seek lands on, before the requested start, and its decode time can precede
 //! the film's zero. Both tracks then open together and neither is stretched.
+
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use plurx_core::segplan::packet_clock::{PictureClockParser, SourcePictureObservation};
 use plurx_core::transcode::VodSourceClock;
 

@@ -1410,7 +1410,6 @@ mod manager_native_cra_resume;
 #[path = "transcode/manager/native_fel.rs"]
 mod manager_native_fel;
 #[cfg(any(target_os = "linux", test))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[path = "transcode/manager/object_render_opening.rs"]
 mod manager_object_render_opening;
 #[path = "transcode/manager/plan.rs"]
