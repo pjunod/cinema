@@ -9,11 +9,16 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "plurx")
+
+/** Where edits run, one at a time and in the order they were asked for. */
+private val settingsEdits = Dispatchers.Default.limitedParallelism(1)
 
 /** How many searches a profile keeps. */
 private const val RECENT_SEARCHES = 8
@@ -61,7 +66,6 @@ class SettingsStore(private val context: Context) {
         val LIBRARY_PRESENTATION = stringPreferencesKey("library_presentation")
         val LIBRARY_PRESENCE = stringPreferencesKey("library_presence")
         val POSTER_SIZE = stringPreferencesKey("poster_size")
-        val HOME_GROUPING = stringPreferencesKey("home_grouping")
         val PLAYBACK_QUALITY = stringPreferencesKey("playback_quality")
         val HDR_DISPLAY_PEAK = stringPreferencesKey("hdr_display_peak")
         val SUBTITLE_READINESS = stringPreferencesKey("subtitle_readiness")
@@ -81,12 +85,19 @@ class SettingsStore(private val context: Context) {
         val LIVE_TV_VIEW = stringPreferencesKey("live_tv_view")
         val LIVE_TV_LAYOUT = stringPreferencesKey("live_tv_layout")
         val LIVE_TV_MOBILE_GUIDE = stringPreferencesKey("live_tv_mobile_guide")
+        val LIVE_TV_GUIDE_EXPANDED = booleanPreferencesKey("live_tv_guide_expanded")
         val PREPARED_REPLACEMENT = booleanPreferencesKey("prepared_replacement")
         val CLOSE_BEHAVIOUR = stringPreferencesKey("close_behaviour")
         val BEDSIDE_ON_TENT = booleanPreferencesKey("bedside_on_tent")
         val NEARBY_SIGN_IN = booleanPreferencesKey("nearby_sign_in")
         val NEARBY_SIGN_IN_MUTED_UNTIL = longPreferencesKey("nearby_sign_in_muted_until")
     }
+
+    /** DataStore runs an edit on its caller's dispatcher, and every later edit in
+     *  the process waits for it. A caller whose dispatcher has stopped would hold
+     *  them all, so none runs on the caller's. */
+    private suspend fun edit(change: suspend (MutablePreferences) -> Unit): Preferences =
+        withContext(settingsEdits) { context.dataStore.edit(change) }
 
     val flow: Flow<Saved> = context.dataStore.data.map { p ->
         Saved(
@@ -105,7 +116,6 @@ class SettingsStore(private val context: Context) {
                 posterSize = PosterSize.fromStorage(p[Keys.POSTER_SIZE]),
                 libraryPresentation = LibraryPresentation.fromStorage(p[Keys.LIBRARY_PRESENTATION]),
                 libraryPresence = LibraryPresence.fromStorage(p[Keys.LIBRARY_PRESENCE]),
-                homeGrouping = HomeGrouping.fromStorage(p[Keys.HOME_GROUPING]),
                 playbackQuality = PlaybackQuality.fromStorage(p[Keys.PLAYBACK_QUALITY]),
                 hdrDisplayPeak = HdrDisplayPeak.fromStorage(p[Keys.HDR_DISPLAY_PEAK]),
                 subtitleReadiness = SubtitleReadiness.fromStorage(p[Keys.SUBTITLE_READINESS]),
@@ -137,7 +147,7 @@ class SettingsStore(private val context: Context) {
      * chooses its pin, so [pinned] replaces the stored one either way.
      */
     suspend fun saveOrigin(origin: String, instanceId: String?, presentNodes: Boolean = false, pinned: ClusterNode? = null) {
-        context.dataStore.edit { p ->
+        edit { p ->
             SavedCluster.point(p, sameCluster = sameCluster(p[Keys.INSTANCE_ID], instanceId), origin = origin,
                 previousOrigin = p[Keys.ORIGIN])
             SavedCluster.present(p, presentNodes, pinned)
@@ -160,7 +170,7 @@ class SettingsStore(private val context: Context) {
      * deliberately keeps it; that is the whole difference from [saveOrigin].
      */
     suspend fun saveServerIdentity(origin: String, instanceId: String?, expectedOrigin: String? = null) {
-        context.dataStore.edit { p ->
+        edit { p ->
             if (expectedOrigin != null && p[Keys.ORIGIN] != expectedOrigin) return@edit
             SavedCluster.moved(p, p[Keys.ORIGIN])
             p[Keys.ORIGIN] = origin
@@ -170,7 +180,7 @@ class SettingsStore(private val context: Context) {
 
     /** The session moved to another verified node of the same cluster. */
     suspend fun recordWorkingOrigin(origin: String) {
-        context.dataStore.edit { p ->
+        edit { p ->
             SavedCluster.moved(p, p[Keys.ORIGIN])
             p[Keys.ORIGIN] = origin
         }
@@ -178,18 +188,18 @@ class SettingsStore(private val context: Context) {
 
     /** The nodes the cluster last listed, for a launch when `origin` is down. */
     suspend fun saveClusterNodes(nodes: List<ClusterNode>) {
-        context.dataStore.edit { SavedCluster.nodes(it, nodes) }
+        edit { SavedCluster.nodes(it, nodes) }
     }
 
     /** What the server says about `present_nodes`. A stored pin is kept either
      *  way; the one returned is in force. */
     suspend fun savePresentNodes(presentNodes: Boolean): ClusterNode? =
-        SavedCluster.read(context.dataStore.edit { SavedCluster.present(it, presentNodes, SavedCluster.read(it).pinnedNode) })
+        SavedCluster.read(edit { SavedCluster.present(it, presentNodes, SavedCluster.read(it).pinnedNode) })
             .pinInForce
 
     /** The cluster's own label for the pinned node replaces a discovered one. */
     suspend fun relabelPin(label: String) {
-        context.dataStore.edit { p ->
+        edit { p ->
             val saved = SavedCluster.read(p)
             saved.pinnedNode?.let { SavedCluster.present(p, saved.presentNodes, it.copy(label = label)) }
         }
@@ -197,7 +207,7 @@ class SettingsStore(private val context: Context) {
 
     /** Forget the server entirely — origin, identity, and credentials in one write. */
     suspend fun clearServer() {
-        context.dataStore.edit { p ->
+        edit { p ->
             p.forgetSearches(p[Keys.INSTANCE_ID], viewer = null)
             SavedCluster.clear(p)
             p.remove(Keys.ORIGIN)
@@ -209,7 +219,7 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun saveSession(origin: String, token: String, username: String, userId: Long) {
-        context.dataStore.edit { p ->
+        edit { p ->
             SavedCluster.moved(p, p[Keys.ORIGIN])
             p[Keys.ORIGIN] = origin
             p[Keys.TOKEN] = token
@@ -221,7 +231,7 @@ class SettingsStore(private val context: Context) {
     /** Drop the token (sign out) but keep the origin so the login screen is pre-filled. */
     /** Signs out: the session goes, and with it what this viewer searched for. */
     suspend fun clearToken() {
-        context.dataStore.edit { p ->
+        edit { p ->
             p.forgetSearches(p[Keys.INSTANCE_ID], p[Keys.USER_ID])
             p.remove(Keys.TOKEN)
         }
@@ -235,7 +245,7 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun saveLangs(audio: String, sub: String) {
-        context.dataStore.edit { p ->
+        edit { p ->
             p[Keys.AUDIO_LANG] = audio
             p[Keys.SUB_LANG] = sub
         }
@@ -245,14 +255,14 @@ class SettingsStore(private val context: Context) {
     val liveTvView: Flow<String?> = context.dataStore.data.map { it[Keys.LIVE_TV_VIEW] }
 
     suspend fun saveLiveTvView(storage: String) {
-        context.dataStore.edit { it[Keys.LIVE_TV_VIEW] = storage }
+        edit { it[Keys.LIVE_TV_VIEW] = storage }
     }
 
     /** Television presentation only; the phone list/grid choice stays separate. */
     val liveTvLayout: Flow<String?> = context.dataStore.data.map { it[Keys.LIVE_TV_LAYOUT] }
 
     suspend fun saveLiveTvLayout(storage: String) {
-        context.dataStore.edit { it[Keys.LIVE_TV_LAYOUT] = storage }
+        edit { it[Keys.LIVE_TV_LAYOUT] = storage }
     }
 
     /** What [profile] searched for and found on this device, the latest first. A query is one line. */
@@ -262,7 +272,7 @@ class SettingsStore(private val context: Context) {
     /** Puts [query] first; null forgets them all. */
     suspend fun rememberSearch(profile: String, query: String?) {
         val key = stringPreferencesKey(RECENT_SEARCHES_KEY + profile)
-        context.dataStore.edit { p ->
+        edit { p ->
             if (query == null) p.remove(key)
             else p[key] = (listOf(query) + p[key].orEmpty().lines().filter { it.isNotBlank() && !it.equals(query, ignoreCase = true) }).take(RECENT_SEARCHES).joinToString("\n")
         }
@@ -271,25 +281,31 @@ class SettingsStore(private val context: Context) {
     val liveTvMobileGuide: Flow<String?> = context.dataStore.data.map { it[Keys.LIVE_TV_MOBILE_GUIDE] }
 
     suspend fun saveLiveTvMobileGuide(storage: String) {
-        context.dataStore.edit { it[Keys.LIVE_TV_MOBILE_GUIDE] = storage }
+        edit { it[Keys.LIVE_TV_MOBILE_GUIDE] = storage }
+    }
+
+    /** Whether Live TV's guide has the page on this device, with the picture in a strip over it. */
+    val liveTvGuideExpanded: Flow<Boolean> = context.dataStore.data.map { it[Keys.LIVE_TV_GUIDE_EXPANDED] ?: false }
+
+    suspend fun saveLiveTvGuideExpanded(expanded: Boolean) {
+        context.dataStore.edit { it[Keys.LIVE_TV_GUIDE_EXPANDED] = expanded }
     }
 
     /** When "Not me" on the nearby sign-in card stops hiding it. */
     val nearbySignInMutedUntil: Flow<Long> = context.dataStore.data.map { it[Keys.NEARBY_SIGN_IN_MUTED_UNTIL] ?: 0L }
 
     suspend fun saveNearbySignInMutedUntil(epochMs: Long) {
-        context.dataStore.edit { it[Keys.NEARBY_SIGN_IN_MUTED_UNTIL] = epochMs }
+        edit { it[Keys.NEARBY_SIGN_IN_MUTED_UNTIL] = epochMs }
     }
 
     suspend fun saveViewerPreferences(value: ViewerPreferences) {
-        context.dataStore.edit { p ->
+        edit { p ->
             p[Keys.THEME] = value.theme.storageValue
             p[Keys.VIEWER_LAYOUT] = value.layout.storageValue
             p[Keys.APPEARANCE] = value.appearance.storageValue
             p[Keys.POSTER_SIZE] = value.posterSize.storageValue
             p[Keys.LIBRARY_PRESENTATION] = value.libraryPresentation.storageValue
             p[Keys.LIBRARY_PRESENCE] = value.libraryPresence.storageValue
-            p[Keys.HOME_GROUPING] = value.homeGrouping.storageValue
             p[Keys.PLAYBACK_QUALITY] = value.playbackQuality.storageValue
             p[Keys.HDR_DISPLAY_PEAK] = value.hdrDisplayPeak.storageValue
             p[Keys.SUBTITLE_READINESS] = value.subtitleReadiness.storageValue

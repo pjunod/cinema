@@ -1441,6 +1441,12 @@ its own language. **Compare it as UTF-8 bytes** — that is SQLite's BINARY
 collation — and not with a locale-aware or case-insensitive compare, which
 disagrees with the server on accented and non-Latin titles.
 
+`resolution` is a size class, not a pixel count: the greatest standard height
+(2160, 1440, 1080, 720, 480, or the short edge below that) among the item's
+files. Both edges decide it, so a 3840×1600 film is `2160`. `media.height` is
+the same number. A client labels it and never needs the width; the exact raster
+is `width` and `height` on each file.
+
 `resolution` is carried by movies and home videos only, and the `resolution`
 sort ranks every other kind at -1 — the value a merging client reads from an
 absent `resolution`. That includes a root-level photo in a Home library, which
@@ -3207,7 +3213,12 @@ for the title's quality measurement), `preparing` (the processed trial) or
 `declined`; staged is the `prepare` action and active is
 `effective_processing`, so neither repeats here. A staged successor the server
 takes back before the switch (its capacity was needed, or it expired) is
-reported as `declined` with its reason. The reason code `dv_no_full_layer`
+reported as `declined` with its reason. The reason code `capacity_busy`, sent
+only with `preparing`, means the upgrade is waiting: neither this server nor a
+peer has room for it now. It is retried while the session plays, `reason` says
+what is busy, and there is no `processing_skip` meanwhile, because nothing has
+been refused for this play. A client that keeps the last stage when a response
+omits it must drop this one. The reason code `dv_no_full_layer`
 means a complete scan ruled out full-layer reconstruction. The web player
 shows the explanation in Playback info without a decline badge. The layer
 may be minimal or inconsistent. Only `el_kind: "mel"` confirms MEL.
@@ -3215,7 +3226,7 @@ may be minimal or inconsistent. Only `el_kind: "mel"` confirms MEL.
 `{type: "job", kind, file_id, job_id?}` (the title scan, named for View job),
 `{type: "slot_trial"}` or `{type: "awaiting_first_frame"}`. It rides its own
 private header, so an older ingress drops it and the response is what it was.
-`processing_skip` is unchanged and still carries the reason text.
+`processing_skip` is otherwise unchanged and still carries the reason text.
 
 The request reports what the client is doing — `demand` (`active` · `hold` ·
 `end`), `position_ms`, `buffered_from_ms` (absent means *no contiguity
@@ -3778,9 +3789,9 @@ valid URL, the only way forward is to release and start over.
 | POST | `/api/v1/rows/preview` | bearer | `{spec, limit?}` → a page and `total` before saving |
 | PATCH / DELETE | `/api/v1/rows/{id}` | bearer, editable | Edit `{title?, spec?}` or delete |
 | GET | `/api/v1/rows/{id}/items` | bearer | A row's result ("See all"): `{items, total, offset, limit}` |
-| GET | `/api/v1/home/rows` | bearer | What Home draws: `{layout:[{key, kind, row_id}], rows:{id:{title, items, total}}}`, visible entries only, empty rows left out. Built-in keys: `continue_watching`, `next_up`, `binging` (the binge plans rail, drawn from `GET /binge`), `watchlist`, `favorites`, `recently_added`, `coming_soon`, `libraries` |
-| GET / PUT / DELETE | `/api/v1/home/layout` | bearer | The reader's order with hidden entries: `{entries:[{key, hidden}], source:"user"\|"household"\|"builtin", rows, can_manage_household, is_admin}`. Each of `rows` is a saved row plus `matching` (playable titles it matches now) and `empty_tags:[{id, name, editable}]` (when `matching` is 0, the tags its rule needs that no title carries), so Customize Home can say why a row is not on Home (`POST /rows` and `PATCH /rows/{id}` answer with the same shape); PUT `{entries}`; DELETE returns to the household default |
-| PUT / DELETE | `/api/v1/home/default-layout` | admin | The household default Home order (household rows only) |
+| GET | `/api/v1/home/rows` | bearer | What Home draws ([HOME-LIBRARY-PLACEMENT.md](features/HOME-LIBRARY-PLACEMENT.md) §2): `{layout:[{key, kind, row_id, …}], shortcuts:[{key, kind, …}], rows:{id:{title, items, total}}}`, visible entries only, empty rows left out. `kind` is `builtin` (`continue_watching`, `next_up`, `binging` — the binge plans rail, drawn from `GET /binge` — `watchlist`, `favorites`, `recently_added`, `coming_soon`), `row` (`row_id`), `library` (`library_id`; drawn from `/home/previews`), `shared_library` (`import_id`, `library_id`, `source_name`; drawn from the shared catalogue) or `shortcuts` (the tiles in `shortcuts`, present only when there are any). A tile is a `library`, `shared_library`, `row` or `destination` (`dest:live_tv`, `dest:recordings`, `dest:channels`) and carries `title` and `library_kind` where this server knows them. One `{key:"libraries", kind:"builtin"}` entry precedes the first `library` row for app builds that predate per-library rows; a current client ignores it |
+| GET / PUT / DELETE | `/api/v1/home/layout` | bearer | The reader's order with hidden entries: `{entries:[{key, hidden}], shortcuts:[key], libraries:[{key, scope:"local"\|"shared", library_id, name, kind, import_id, source_name, place:"off"\|"shortcut"\|"row"}], destinations:[key], source:"user"\|"household"\|"builtin", rows, can_manage_household, is_admin}`. `entries` holds every built-in, visible row and library (`library:<id>`, `shared:<import>:<library>`); a library's `place` is `shortcut` when its key is in `shortcuts`, `row` when its entry is not hidden, else `off`. A shared library carries no `name` or `kind`. Each of `rows` is a saved row plus `matching` (playable titles it matches now) and `empty_tags:[{id, name, editable}]` (when `matching` is 0, the tags its rule needs that no title carries), so Customize Home can say why a row is not on Home (`POST /rows` and `PATCH /rows/{id}` answer with the same shape); PUT `{entries, shortcuts}` (`shortcuts` omitted keeps the ones in force; 400 for an unknown key, a row or library the caller does not have, or a library that is both a visible entry and a shortcut); DELETE returns to the household default |
+| PUT / DELETE | `/api/v1/home/default-layout` | admin | The household default Home order, library places and shortcuts (household rows only) |
 | GET / PUT | `/api/v1/users/{id}/grants` | admin | `{grants:["manage_tags"]}` |
 
 `POST …/publication` requires a `book` item and a `.epub` file, then parses

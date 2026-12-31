@@ -306,7 +306,8 @@ pub struct SourceCatalogueItem {
     pub genres: Vec<String>,
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,
-    /// Best stored file height of a movie or episode. Sent only to a
+    /// Best standard file height (`mediafacts::standard_height`) of a movie or
+    /// episode. Sent only to a
     /// receiver that asked for browse v2, which accepts the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<i32>,
@@ -407,7 +408,7 @@ pub struct SourceCatalogueRecord {
     pub backdrop_filename: Option<String>,
     #[serde(default)]
     pub updated_at: Option<i64>,
-    /// Best stored file height; presented only to browse v2 receivers.
+    /// Best standard file height; presented only to browse v2 receivers.
     #[serde(default)]
     pub resolution: Option<i32>,
 }

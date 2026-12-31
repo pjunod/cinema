@@ -576,10 +576,7 @@ class EncoreDeviceWalkTest {
                 expect("no words about focus under a finger") { screen().nodes.none { "FOCUSED" in it.label } }
                 if (view == LiveTvView.Channels) expect("one channel is counted as one") { screen().nodes.any { it.label.startsWith("1 scheduled channel ·") } }
                 if (view == LiveTvView.Guide && tapOn("live-programme") { "The Tide Report" in it.label && it.tappable }) sheet("live-programme", scope(), ticked = false)
-                if (tablet && view == LiveTvView.OnNow) {
-                    toEnd("live-onnow-picture-end", .3f, to = .6f)
-                    toEnd("live-onnow-end", .85f, from = .6f)
-                } else toEnd("live-${view.name.lowercase()}-end", if (tablet) .7f else .5f)
+                toEnd("live-${view.name.lowercase()}-end", if (tablet) .7f else .5f)
             }
             if (tapOn("live-onnow-again") { it.label == LiveTvView.OnNow.label && it.role == Role.Tab }) {
                 val live = scope()
