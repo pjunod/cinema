@@ -73,26 +73,72 @@ function homeSharedShelf(p,key,libraryRow){
       wall:()=>`<div class="grid shared-grid">${cards}</div>`,cards:()=>cards});
   }catch(e){return "";}  // A Source that changed under the page draws nothing.
 }
-// What one Shortcuts tile says and opens, or null when it cannot be opened.
+// A Shortcuts tile is a picture of what it opens (HOME-LIBRARY-PLACEMENT.md
+// §2.1): the newest titles' artwork under its name, or its icon when there
+// is none.
+const HOME_TILE_ICONS={
+  library:'<rect x="4" y="4" width="4" height="16" rx="1"/><rect x="10" y="4" width="4" height="16" rx="1"/><path d="M17 6l3 13"/>',
+  row:'<rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/>',
+  "dest:live_tv":'<rect x="3" y="7" width="18" height="12" rx="2"/><path d="M8 3l4 4 4-4"/>',
+  "dest:recordings":'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor"/>',
+  "dest:channels":'<path d="M4 7h16M4 12h16M4 17h10"/>'};
+const HOME_TILE_POSTERS=["movie","show","book","audiobook"];
+// A title's picture for a tile, or "" when it has none.
+function homeTileSource(it){
+  const src=(typeof gridPosterSource==="function"?gridPosterSource(it):it.poster)||it.backdrop
+    ||(it.kind==="photo"?`/api/v1/items/${Number(it.id)}/photo?size=thumb`:"");
+  return src?`<img loading="lazy" decoding="async" src="${esc(tok(src))}" alt="">`:"";
+}
+// The pictures a tile shows, newest first: up to three posters side by side
+// when the newest title with artwork has a poster, otherwise that one picture.
+function homeTileArt(items,source=homeTileSource){
+  const drawn=[];
+  for(const it of items||[]){
+    let html="";
+    try{html=source(it);}catch(e){/* A Source that changed under the page: no picture. */}
+    if(!html) continue;
+    const poster=HOME_TILE_POSTERS.includes(it.kind);
+    if(!drawn.length&&!poster) return [html];
+    if(poster) drawn.push(html);
+    if(drawn.length===3) break;
+  }
+  return drawn;
+}
+function homeTileCount(total){
+  const n=Number(total);
+  return Number.isSafeInteger(n)&&n>0?`${n.toLocaleString()} ${n===1?"title":"titles"}`:"";
+}
+// What one Shortcuts tile says, shows and opens, or null when it cannot be opened.
 function homeShortcut(p,s){
   if(s.kind==="library"){
     const library=(p.libs||[]).find(l=>l.id===s.library_id);
-    return {title:s.title||(library&&library.name)||"Library",sub:"On this server",href:`#/library/${Number(s.library_id)}`};
+    const section=(p.sections||[]).find(x=>x.key===String(s.library_id));
+    return {title:s.title||(library&&library.name)||"Library",sub:"On this server",href:`#/library/${Number(s.library_id)}`,
+      icon:"library",art:homeTileArt(section&&section.items)};
   }
   if(s.kind==="shared_library"){
     const shared=p.shared&&p.shared[s.key];
     if(!shared) return null;
-    return {title:shared.name||s.source_name,sub:shared.name?`From ${s.source_name}`:"",href:sharedCatalogueHref(shared.ref,"library")};
+    return {title:shared.name||s.source_name,sub:shared.name?`From ${s.source_name}`:"",href:sharedCatalogueHref(shared.ref,"library"),
+      icon:"library",art:homeTileArt(shared.items,item=>SHARED_ARTWORK.markup(item,shared.ref,p.sharedCapture))};
   }
   if(s.kind==="destination"){
     const d=HOME_DESTINATIONS[s.key];
-    return d&&featureVisible(d.feature)?{title:d.title,sub:"",href:d.href}:null;
+    return d&&featureVisible(d.feature)?{title:d.title,sub:"",href:d.href,icon:s.key,art:[]}:null;
   }
-  return s.kind==="row"?{title:s.title,sub:"",href:`#/row/${Number(s.row_id)}`}:null;
+  if(s.kind!=="row") return null;
+  const row=p.homeRows&&p.homeRows.rows&&p.homeRows.rows[s.row_id];
+  return {title:s.title,sub:homeTileCount(row&&row.total),href:`#/row/${Number(s.row_id)}`,icon:"row",art:homeTileArt(row&&row.items)};
+}
+function homeShortcutTile(t){
+  const picture=t.art.length
+    ?`<span class="shortcut-art" data-count="${t.art.length}" aria-hidden="true">${t.art.join("")}</span>`
+    :`<svg class="shortcut-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${HOME_TILE_ICONS[t.icon]||HOME_TILE_ICONS.library}</svg>`;
+  return `<a class="shortcut-tile${t.art.length?"":" shortcut-plain"}" href="${esc(t.href)}">${picture}<span class="shortcut-label"><strong>${esc(t.title)}</strong>${t.sub?`<span>${esc(t.sub)}</span>`:""}</span></a>`;
 }
 function homeShortcutsRail(p){
   const tiles=((p.homeRows&&p.homeRows.shortcuts)||[]).map(s=>homeShortcut(p,s)).filter(Boolean);
-  return tiles.length?rail("Shortcuts",tiles.map(t=>`<a class="card shortcut-tile" href="${esc(t.href)}"><strong>${esc(t.title)}</strong>${t.sub?`<span class="muted">${esc(t.sub)}</span>`:""}</a>`).join(""),"shortcuts"):"";
+  return tiles.length?rail("Shortcuts",tiles.map(homeShortcutTile).join(""),"shortcuts"):"";
 }
 // Every Home layout's shelves, in the reader's order, one region slot each.
 // A slot is emitted even when empty so a region that lands later (lists,

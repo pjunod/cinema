@@ -19,6 +19,7 @@ function setup() {
     localStorage: { getItem: () => null, setItem() {} },
     ME: { id: 1, is_admin: false },
     esc: String,
+    tok: String,
     card: (item) => `<card ${item.id}>`,
     grid: () => "<grid>",
     rail: (heading, cards) => `<rail>${heading}|${cards}</rail>`,
@@ -84,7 +85,7 @@ test("Home draws library rows and shortcuts, and ignores the key `libraries`", (
     sections: [
       { key: "1", name: "Movies", href: "#/library/1", total: 2, items: [{ id: 10 }] },
       { key: "2", name: "Empty", href: "#/library/2", total: 0, items: [] },
-      { key: "4", name: "Clips", href: "#/library/4", total: 1, items: [{ id: 40 }] },
+      { key: "4", name: "Clips", href: "#/library/4", total: 1, items: [{ id: 40, kind: "video", backdrop: "/art/40" }] },
     ],
     shared: {},
     homeRows: {
@@ -98,8 +99,37 @@ test("Home draws library rows and shortcuts, and ignores the key `libraries`", (
   const html = run("homeRegions(page,s=>`<lib ${s.title} ${s.href}>`)");
   assert.equal((html.match(/<lib /g) || []).length, 1, "only the row with titles; `libraries` draws nothing");
   assert.match(html, /<lib Movies #\/library\/1>/);
-  assert.match(html, /href="#\/library\/4"><strong>Clips<\/strong><span class="muted">On this server/);
-  assert.match(html, /href="#\/live-tv"/);
+  assert.match(html, /<a class="shortcut-tile" href="#\/library\/4"><span class="shortcut-art" data-count="1" aria-hidden="true"><img [^>]*src="\/art\/40" alt=""><\/span><span class="shortcut-label"><strong>Clips<\/strong><span>On this server/);
+  assert.match(html, /<a class="shortcut-tile shortcut-plain" href="#\/live-tv"><svg class="shortcut-icon" aria-hidden="true"/,
+    "a destination is a tile with its icon");
   assert.doesNotMatch(html, /#\/recordings/, "a switched-off destination has no tile");
   assert.ok(html.indexOf("Shortcuts|") < html.indexOf("<lib "), "drawn in the layout's order");
+});
+
+test("a tile shows its newest titles: three posters, or one picture", () => {
+  const { run } = setup();
+  const art = (items) => JSON.parse(run(`JSON.stringify(homeTileArt(${JSON.stringify(items)},it=>it.art||""))`));
+  const movie = (n, has = true) => ({ kind: "movie", art: has ? `p${n}` : "" });
+  assert.deepEqual(art([movie(1), movie(2, false), movie(3), movie(4), movie(5)]), ["p1", "p3", "p4"],
+    "titles without artwork are skipped; three posters at most");
+  assert.deepEqual(art([movie(1)]), ["p1"]);
+  assert.deepEqual(art([{ kind: "video", art: "v1" }, { kind: "video", art: "v2" }]), ["v1"],
+    "a library of clips shows its newest one whole");
+  assert.deepEqual(art([{ kind: "show", art: "s1" }, { kind: "folder", art: "f1" }, { kind: "book", art: "b1" }]), ["s1", "b1"],
+    "posters are not mixed with other pictures");
+  assert.deepEqual(art([movie(1, false)]), []);
+  assert.deepEqual(art(undefined), []);
+  assert.deepEqual(JSON.parse(run(`JSON.stringify(homeTileArt([{kind:"movie"}],()=>{throw new Error("changed")}))`)), [],
+    "a Source that changed under the page draws no picture");
+});
+
+test("a custom row's tile is drawn from the page the server sends for it", () => {
+  const { context, run } = setup();
+  context.page = { libs: [], sections: [], shared: {}, homeRows: { layout: [{ key: "shortcuts", kind: "shortcuts" }],
+    shortcuts: [{ key: "row:3", kind: "row", row_id: 3, title: "Date night" }, { key: "row:5", kind: "row", row_id: 5, title: "Empty" }],
+    rows: { 3: { title: "Date night", total: 12, items: [{ id: 7, kind: "movie", poster: "/art/7" }, { id: 8, kind: "movie", poster: "/art/8" }] } } } };
+  const html = run("homeShortcutsRail(page)");
+  assert.match(html, /href="#\/row\/3"><span class="shortcut-art" data-count="2" aria-hidden="true"><img [^>]*src="\/art\/7" alt=""><img [^>]*src="\/art\/8" alt=""><\/span><span class="shortcut-label"><strong>Date night<\/strong><span>12 titles<\/span>/);
+  assert.match(html, /<a class="shortcut-tile shortcut-plain" href="#\/row\/5"><svg [^>]*>.*?<\/svg><span class="shortcut-label"><strong>Empty<\/strong><\/span><\/a>/,
+    "a row with nothing in it keeps a full tile");
 });
