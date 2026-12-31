@@ -165,11 +165,20 @@ export_for_test_support! {
 
 /// Why a held source could not be checked against its scan. Running out of
 /// time says nothing about the source, so only that is a "try again"; every
-/// other failure keeps asking for a rescan.
+/// other failure keeps asking for a rescan. FFprobe's own stderr, which a
+/// damaged file fills, is kept apart as the tool's log.
 pub(super) fn held_source_unverified(error: &crate::decode_facts::DecodeFactError) -> String {
-    let message = format!("the held source could not be verified against its scan: {error}");
+    use crate::decode_facts::DecodeFactError;
+    let what = "the held source could not be verified against its scan";
+    let message = match error {
+        DecodeFactError::Failed(code, log) => with_helper_log(
+            &format!("{what}: bound FFprobe failed ({code:?})"),
+            Some(log),
+        ),
+        error => format!("{what}: {error}"),
+    };
     match error {
-        crate::decode_facts::DecodeFactError::Deadline => source_proof_pending_error(message),
+        DecodeFactError::Deadline => source_proof_pending_error(message),
         _ => vod_refusal_error("vod_source_rescan_required", message),
     }
 }

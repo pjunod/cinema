@@ -240,14 +240,17 @@ class EvidenceWorkflowCase(unittest.TestCase):
         # in one day with this workflow never having run, the third of them
         # carrying a fix for what the first had shipped to the fleet. Draft is
         # the only gate on the cheap jobs, so an unlabelled PR is never an
-        # unchecked one. The one label the lane reads is `lane`, the request
-        # for the full run (docs/ci/REQUESTED-LANE.md), and `scripts/land`
-        # refuses a head whose promotion gate that request never made green.
+        # unchecked one. The lane reads two labels (docs/ci/REQUESTED-LANE.md):
+        # `lane`, the request for the full run, without which `scripts/land`
+        # refuses the head, and `lane-apple`, which counts only on ci-fleet's
+        # own `lane-batch/` branches and never opens the promotion gate.
         self.assertNotIn("'fast-lane'", fast)
-        self.assertEqual(fast.count("labels.*.name"), 1)
+        self.assertEqual(fast.count("labels.*.name"), 2)
         self.assertIn("contains(github.event.pull_request.labels.*.name, 'lane')", fast)
         paperwork = fast[fast.index("\n  paperwork:\n"):fast.index("\n  scope:\n")]
         self.assertIn("contains(github.event.pull_request.labels.*.name, 'lane')", paperwork)
+        self.assertIn("(contains(github.event.pull_request.labels.*.name, 'lane-apple') && "
+                      "startsWith(github.event.pull_request.head.ref, 'lane-batch/'))", " ".join(paperwork.split()))
         # Without a label event, paperwork has no label condition at all.
         self.assertIn("(github.event.action != 'labeled' && github.event.action != 'label_updated') ||",
                       paperwork)
@@ -536,7 +539,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("sample.bodyBytes != load.bytesLoaded", composite)
         self.assertIn("dataSource.setTransferListener(transferListener)", android_builder)
         self.assertIn(".playerInputAdapter(", android_screen)
-        self.assertIn("PlayerInputPolicy.route(surface, state(), input)", android_adapter)
+        self.assertIn("PlayerInputPolicy.route(surface, state(input), input)", android_adapter)
         self.assertIn("PlayerInputState.Hidden ->", android_policy)
         self.assertNotIn("HiddenSeekAccumulator", android_screen)
         self.assertIn("nextBaseMs = Self.sessionMediaOriginMs(hls, requestedStartMs: startMs)", apple)

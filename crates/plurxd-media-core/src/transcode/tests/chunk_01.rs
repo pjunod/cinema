@@ -5112,3 +5112,25 @@ async fn local_vod_text_plan_uses_retained_engine_font_authority() {
         "new font decisions cannot mutate the retained recipe"
     );
 }
+
+/// A damaged source fails the held probe with FFprobe's own stderr. The refusal
+/// keeps it for the server's log, apart from the sentence a viewer may read.
+#[test]
+fn a_failed_held_probe_keeps_ffprobe_stderr_out_of_the_viewer_sentence() {
+    use crate::decode_facts::DecodeFactError;
+    let stderr = "[matroska,webm @ 0x55d0a1] EBML header parsing failed";
+    let refusal =
+        super::errors::held_source_unverified(&DecodeFactError::Failed(Some(1), stderr.into()));
+    assert!(refusal.contains(stderr), "{refusal}");
+    assert_eq!(
+        vod_refusal(without_helper_log(&refusal)),
+        Some((
+            "vod_source_rescan_required",
+            "the held source could not be verified against its scan: bound FFprobe failed (Some(1))"
+        ))
+    );
+    let changed = super::errors::held_source_unverified(&DecodeFactError::SourceChanged);
+    assert_eq!(without_helper_log(&changed), changed);
+    let late = super::errors::held_source_unverified(&DecodeFactError::Deadline);
+    assert!(is_source_proof_pending_error(&late), "{late}");
+}

@@ -96,6 +96,18 @@ It runs two ways, with one aggregate:
   lapsed, a submitted pass and a pass queued for a day do not hold the scan
   back. A viewer's demand never waits for the pass.
 
+The maintenance walk tries the titles that still need their scan first. A title
+reopened over the aggregate it already has (an M7 evaluation) keeps the
+generation it was scanned under, so by revision alone it would stand ahead of
+every title scanned never. Each maintenance turn therefore offers the waiting
+scans first and the reopened titles behind them (`TitleMaintenanceCursor`).
+When more than a page of scans waits, the reopened titles follow only after a
+lap over the scans that newly claimed none. A scan that cannot start, because
+its disk is busy or its file unreadable, is passed over. A scan that was
+claimed and handed back, also for a probe's preemption, stands behind the
+reopened titles until one has been tried. While further scans can be claimed,
+reopened titles wait.
+
 A standalone scan reads through the budgeted source bridge, and a failed read
 there means the scanner saw truncated input, so no aggregate from that run is
 published. How the attempt settles depends on the failure. A read the source

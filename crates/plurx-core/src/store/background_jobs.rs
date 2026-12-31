@@ -26,7 +26,7 @@ pub use super::background_jobs_library::{
 use super::background_jobs_maintenance::{CANCEL_WAITER_SQL, MAINTENANCE_NEEDED, MAINTENANCE_SQL};
 pub use super::background_jobs_migration::JobMigrationStatus;
 pub use super::background_jobs_observation::{
-    analysis_lane_draining_sql, failure_is_file_verdict, job_drain_key, job_group, job_pause_key,
+    analysis_lane_draining_sql, failure_is_settled, job_drain_key, job_group, job_pause_key,
     kind_supports_retry, summarize_activity, ActivitySummary, BlockedFacts, CauseActivity,
     FailureCause, FinishedActivity, FinishedAttempt, GroupActivity, GroupState, JobChurn,
     JobListCursor, JobListPage, JobListQuery, JobListRow, JobListState, JobOverviewObservation,
@@ -4330,14 +4330,16 @@ pub trait BackgroundJobStore: Send + Sync {
         after: i64,
         now_ms: i64,
     ) -> Result<Vec<super::dv_title_jobs::TitleDemand>, StoreError> {
-        self.dv_title_demands_through(scanner, None, after, i64::MAX, now_ms)
+        self.dv_title_demands_through(scanner, None, None, after, i64::MAX, now_ms)
             .await
     }
-    /// Page the current maintenance demands in a fixed (after, through] revision range.
+    /// Page the current maintenance demands in a fixed (after, through] revision range,
+    /// of one kind of work or of both.
     async fn dv_title_demands_through(
         &self,
         scanner: &str,
         generation: Option<i64>,
+        work: Option<super::dv_title_jobs::TitleWork>,
         after: i64,
         through: i64,
         now_ms: i64,
@@ -6061,11 +6063,15 @@ LIMIT 1
         &self,
         scanner: &str,
         generation: Option<i64>,
+        work: Option<super::dv_title_jobs::TitleWork>,
         after: i64,
         through: i64,
         now_ms: i64,
     ) -> Result<Vec<super::dv_title_jobs::TitleDemand>, StoreError> {
-        super::dv_title_jobs::demands(self, scanner, generation, after, through, now_ms, None).await
+        super::dv_title_jobs::demands(
+            self, scanner, generation, work, after, through, now_ms, None,
+        )
+        .await
     }
     async fn dv_title_demand_for_file(
         &self,
@@ -6078,6 +6084,7 @@ LIMIT 1
             self,
             scanner,
             Some(generation),
+            None,
             0,
             i64::MAX,
             now_ms,
