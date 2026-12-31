@@ -63,7 +63,7 @@ class StatusFoldCase(unittest.TestCase):
         self.assertIn("**Updated:** 2026-11-20", page)
         self.assertLess(page.index("New:"), page.index("Old:"))
         self.assertLess(page.index("Old:"), page.index("## 2026-11-10"))
-        self.assertTrue(page.rstrip().endswith("## Older efforts — where each one now lives"))
+        self.assertTrue(page.rstrip().endswith(FOLD.OLDER_EFFORTS))
         self.assertNotIn("not an entry", page)
 
     def test_a_badly_named_or_shaped_entry_is_refused(self):

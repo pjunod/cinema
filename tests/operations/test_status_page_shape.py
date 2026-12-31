@@ -6,8 +6,8 @@ the fold itself, not the committed page, because the page is rewritten after
 merge and may lag its folder for one landing.
 
 docs/ci/LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md §3.4 (M6): older sections
-move verbatim into their subject folder's status history, and `STATUS.md`
-keeps one row per moved section. A move is only safe if the guard in
+move verbatim into their subject folder's status history, and
+`docs/status/INDEX.md` keeps one row per moved section. A move is only safe if the guard in
 `test_status_pr_claims.py` reads the documents the prose moved into —
 otherwise the check's reach shrinks silently while the diff looks like a
 tidy-up.
@@ -18,6 +18,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import sys
+import tempfile
 from pathlib import Path
 import posixpath
 import re
@@ -27,9 +28,8 @@ from test_status_pr_claims import STATUS_PAGES
 
 ROOT = Path(__file__).resolve().parents[2]
 STATUS = ROOT / "docs/status/STATUS.md"
-# Five recent efforts in full plus one index row per moved section. Lowered
-# from 400 on 2026-10-17 so the page an agent reads at the start of a session
-# stays small; when an append crosses it, move the oldest effort out.
+# The current efforts and a link to the index of moved ones. Lowered from 400
+# on 2026-10-17 so the page an agent reads at the start of a session stays small; when an append crosses it, move the oldest effort out.
 MAX_LINES = 180
 
 
@@ -72,6 +72,21 @@ class StatusPageShapeCase(unittest.TestCase):
             "docs/status/STATUS.md has outgrown its page: move the oldest docs/status/ entries "
             "into their folder's STATUS-HISTORY.md and leave a row in docs/status/INDEX.md",
         )
+
+    def test_archiving_an_entry_shortens_the_page(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            status = root / FOLD.STATUS_DIR
+            status.mkdir(parents=True)
+            index = root / FOLD.STATUS_INDEX
+            index.write_text("## Older efforts\n\n| First recorded | Effort | Now in |\n|---|---|---|\n", encoding="utf-8")
+            for day in ("01", "02"):
+                (status / f"2026-01-{day}-effort.md").write_text(f"- **2026-01-{day} · Effort:** x\n", encoding="utf-8")
+            before = FOLD.render_status(root).count("\n")
+            (status / "2026-01-01-effort.md").unlink()
+            with index.open("a", encoding="utf-8") as rows:
+                rows.write("| 2026-01-01 | Effort | [history](../ci/STATUS-HISTORY.md) |\n")
+            self.assertLess(FOLD.render_status(root).count("\n"), before)
 
     def test_every_status_entry_is_one_dated_bullet_or_section(self):
         entries = FOLD.status_entries(ROOT)  # raises FoldError naming the file

@@ -49,6 +49,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATUS_DIR = "docs/status"
 STATUS_PAGE = "docs/status/STATUS.md"
 STATUS_INDEX = "docs/status/INDEX.md"
+OLDER_EFFORTS = "**Older efforts:** [INDEX.md](INDEX.md) says where each one now lives."
 # The folder before the root layout cleanup. An entry a branch still adds there
 # would never be folded, so the fold refuses it instead of losing it.
 RETIRED_STATUS_DIR = "status.d"
@@ -120,7 +121,9 @@ def render_status(root: Path) -> str:
     parts.extend(sections)
     index = root / STATUS_INDEX
     if index.exists():
-        parts.append(index.read_text(encoding="utf-8").strip())
+        # A link, not the rows: with them, archiving an entry took one line off
+        # the page and put one back, so the page could only grow.
+        parts.append(OLDER_EFFORTS)
     return "\n\n".join(parts) + "\n"
 
 
