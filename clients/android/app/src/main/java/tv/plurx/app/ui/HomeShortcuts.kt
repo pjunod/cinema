@@ -67,6 +67,9 @@ import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.SurfaceHi
 
+/** Stable handle on the icon a tile with no artwork draws, for the row's device test. */
+internal const val SHORTCUT_ICON_TAG = "shortcut-icon"
+
 /** The companion-remote id of a tile. */
 internal fun shortcutRemoteKey(tile: ShortcutTile): String = "shortcut:" + tile.key
 
@@ -168,7 +171,7 @@ private fun BoxScope.ShortcutCardFace(tile: ShortcutTile) {
     } else {
         Icon(
             shortcutIcon(tile.target), contentDescription = null, tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.align(Alignment.TopStart).padding(12.dp).size(40.dp),
+            modifier = Modifier.align(Alignment.TopStart).padding(12.dp).size(40.dp).testTag(SHORTCUT_ICON_TAG),
         )
     }
     Column(Modifier.align(Alignment.BottomStart).padding(horizontal = 12.dp, vertical = 8.dp)) {
