@@ -287,6 +287,18 @@ test('Reservations keep unknown task and memory peaks distinct from reserved min
   assert.match(older,/<section class="card system-card" id="system-resources" hidden>/,'an older server with no limits yet shows nothing');
   assert.doesNotMatch(older,/Admitting|Cannot admit|Reservations/);
 });
+test('Reservations say whether video producers are isolated, and why not',()=>{
+  const h=harness();
+  const card=producer_containment=>h.systemResourcesCard({platform:'linux',resource_ownership:{state:'available',producer_containment}},null);
+  assert.match(card({available:true,reason:null}),/<span>Process isolation<\/span><span>Available · supported video producers run in bounded cgroups<\/span>/);
+  const off=card({available:false,reason:'native containment requires <Landlock>'});
+  assert.match(off,/<span>Process isolation<\/span><span>Off · video producers run as ordinary processes: native containment requires &lt;Landlock&gt;<\/span>/);
+  assert.doesNotMatch(off,/<Landlock>|system-bad/);
+  assert.match(card({available:false,reason:null}),/ordinary processes: <span class="system-warn">Unknown<\/span>/);
+  assert.match(card({}),/<span>Process isolation<\/span><span><span class="system-warn">Unknown<\/span>/);
+  assert.doesNotMatch(card(null),/Process isolation/,'an unprobed node claims nothing');
+  assert.doesNotMatch(card(undefined),/Process isolation/,'an older server claims nothing');
+});
 test('macOS shows the limits and one line, not empty capacity tables',()=>{
   const h=harness();
   const html=h.systemResourcesCard({platform:'macos',resource_ownership:{state:'not_installed',accounting:null}},{transcode_capacity_revision:3,transcode_capacity_settings:{hardware_sessions:{state:'automatic'},software_pool_threads:{state:'automatic'}}});

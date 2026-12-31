@@ -558,7 +558,7 @@ function resourceCopyCleanupRow(holds){
 // Snapshot of the actual node owner, as one row. Unknown observations and
 // missing owners stay visible; nothing here starts work or changes settings.
 function resourceReservationsRow(owner){
-  const ledger=owner.accounting, custody=owner.unreconciled_custody, plan=owner.planning, history=owner.history, latest=history&&history.latest, cleanup=owner.copy_cleanup;
+  const ledger=owner.accounting, custody=owner.unreconciled_custody, plan=owner.planning, containment=owner.producer_containment, history=owner.history, latest=history&&history.latest, cleanup=owner.copy_cleanup;
   const held=ledger?resourceCount(ledger.held):null, uncertain=ledger?resourceCount(ledger.unknown_held):null;
   const summary=!ledger?'<span class="system-warn">Accounting is unknown</span>'
     :`${held===null?'<span class="system-warn">Unknown</span> held':held?`${held.toLocaleString("en-US")} held`:"None held"}${uncertain===null?' · <span class="system-warn">uncertain Unknown</span>':uncertain?` · <span class="system-warn">${uncertain.toLocaleString("en-US")} uncertain</span>`:""}`;
@@ -581,6 +581,7 @@ function resourceReservationsRow(owner){
       :plan===null?["Planning work","Unavailable; no empty inventory is implied"]:null,
     Array.isArray(cleanup)&&!cleanup.length?["Copy cleanup","None held"]:null,
     ["Startup custody",custody===true?'<span class="system-warn">Unreconciled</span> · held and charged; only that job’s resources are withheld, everything else serves':custody===false?"Nothing unreconciled":"Unknown"],
+    containment?["Process isolation",containment.available===true?"Available · supported video producers run in bounded cgroups":containment.available===false?`Off · video producers run as ordinary processes: ${containment.reason?esc(containment.reason):resourceUnknown()}`:resourceUnknown()]:null,
     ["Service history",history?`${resourcePlural(history.classes,"class","classes")} · ${resourceCount(history.recent_classes)===null?resourceUnknown():esc(history.recent_classes)} recent · ${history.storage?esc(history.storage):resourceUnknown()}`:"Unknown"],
     latest?["Latest sample",latestText]:history?["Latest sample","None recorded"]:null,
   ]);

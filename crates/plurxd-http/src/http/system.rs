@@ -378,6 +378,9 @@ pub struct ResourceOwnershipDto {
     pub unreconciled_custody: Option<bool>,
     /// Rows of ended work, which `unreconciled_custody` leaves out.
     pub ended_custody: Option<plurx_core::adaptive_resources::runtime::EndedCustodyDiagnostics>,
+    /// Whether startup found a cgroup root for finite producers, and why not.
+    pub producer_containment:
+        Option<plurx_core::adaptive_resources::runtime::ProducerContainmentDiagnostics>,
     pub accounting: Option<plurx_core::adaptive_resources::LedgerSnapshot>,
     pub history: Option<plurx_core::resource_history::HistoryDiagnostics>,
     pub planning: Option<plurx_core::adaptive_resources::runtime::PlanningOwnershipDiagnostics>,
@@ -395,6 +398,7 @@ impl ResourceOwnershipDto {
                 scope,
                 unreconciled_custody: None,
                 ended_custody: None,
+                producer_containment: None,
                 accounting: None,
                 history: None,
                 planning: None,
@@ -404,6 +408,7 @@ impl ResourceOwnershipDto {
         };
         let unreconciled_custody = Some(runtime.has_unreconciled_custody());
         let ended_custody = Some(runtime.ended_custody());
+        let producer_containment = runtime.producer_containment();
         #[cfg(target_os = "linux")]
         let local_direct_service = state.transcode.local_direct_service(Instant::now());
         #[cfg(not(target_os = "linux"))]
@@ -414,6 +419,7 @@ impl ResourceOwnershipDto {
                 scope,
                 unreconciled_custody,
                 ended_custody,
+                producer_containment,
                 accounting: Some(accounting),
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
@@ -425,6 +431,7 @@ impl ResourceOwnershipDto {
                 scope,
                 unreconciled_custody,
                 ended_custody,
+                producer_containment,
                 accounting: None,
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
