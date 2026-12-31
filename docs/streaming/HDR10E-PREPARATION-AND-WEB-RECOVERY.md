@@ -349,19 +349,24 @@ look reads this node's admission pools, its reconstruction slot and the peers'
 cached advertisements; it opens no source and writes no row. A trial starts
 only on room it saw. When this node is full but a peer advertises room, only
 the peer is asked, and that includes another play holding this node's one
-reconstruction slot. Each trial that is refused anyway widens the spacing to
-the next: 15, 30, 60, 120, 240, then 300 s. A look that finds nobody free, or
-finds this node free after it was full, clears that spacing, so new room is
-tried at once. Because an
-advertisement and the last refused bundle are estimates, a wait that has asked
-nobody for 300 s runs one trial regardless.
+reconstruction slot. This node and each peer worker keep a spacing of their
+own: every refusal of room a look had seen there widens it, 15, 30, 60, 120,
+240, then 300 s. Room that comes and goes does not shorten it, and one place's
+refusals do not hold back another, so a place that has refused nothing is tried
+on the first look that sees room. Because an advertisement and the last refused
+bundle are estimates, a wait that has asked nobody for 300 s runs one trial
+regardless; a refusal of room no look had seen widens nothing.
 
 A peer attempt leaves one `media_resource_requests` row and up to three attempt
 rows with their operations. They are never pruned (a trigger refuses the
 delete), which is why a peer is asked only on advertised room or once per
-300 s. A worker that ran the trial and could not produce the recipe is not
-asked again by this session; the others still are. While an earlier attempt is
-neither confirmed closed nor 60 s old, no peer is asked.
+300 s. A worker that ran the trial and could not produce the recipe is asked
+once more after 300 s, because the same answer also covers its own reads and
+deadlines; after a second one this session does not ask it again. While an
+earlier attempt is neither confirmed closed nor 90 s old, no peer is asked: its
+own deadline is 60 s, and the rest covers the worker's cleanup and the
+difference between the two clocks. When refusals have used more than 2 s of the
+trial's 8 s, the next peer is asked on the next look, with a budget of its own.
 
 ## Review and acceptance
 

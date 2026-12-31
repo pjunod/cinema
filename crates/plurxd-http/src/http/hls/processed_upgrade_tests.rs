@@ -771,6 +771,8 @@ pub(in crate::http::hls) enum PeerAnswer {
     Staged,
     /// The worker ran the trial and could not produce the recipe.
     RecipeUnverified,
+    /// The worker had no room after all.
+    Refused,
     /// The attempt failed and its close was never confirmed.
     LeftOpen(plurx_core::playback_principal::PlaybackPrincipal),
 }
@@ -791,10 +793,13 @@ pub(in crate::http::hls) async fn with_peer_answer<F: std::future::Future>(
         match &answer {
             PeerAnswer::Staged => Ok(super::super::preparation::PreparationStageOutcome::Staged),
             PeerAnswer::RecipeUnverified => {
-                assert!(refused_for_good(Some("processed_recipe_unverified")));
-                run.refuse_worker(workers[0].worker);
+                assert!(recipe_unverified(Some("processed_recipe_unverified")));
+                run.recipe_refused(workers[0].worker);
                 Err("the worker could not verify the recipe".into())
             }
+            PeerAnswer::Refused => Err(DeferredFelPeerFailure::AdmissionRefused(
+                "the worker is full".into(),
+            )),
             PeerAnswer::LeftOpen(principal) => {
                 run.peer_request_opened(PeerRequest {
                     key: plurx_core::store::adaptive_resource_attempts::RequestKey {
@@ -802,7 +807,7 @@ pub(in crate::http::hls) async fn with_peer_answer<F: std::future::Future>(
                         request_incarnation_id: uuid::Uuid::new_v4(),
                     },
                     principal: principal.clone(),
-                    expires: std::time::Instant::now() + PEER_REQUEST_LIFETIME,
+                    expires: peer_request_expiry(std::time::Instant::now()),
                 });
                 Err("the attempt was not confirmed closed".into())
             }
@@ -818,40 +823,52 @@ fn waiting_memory(session: &str) -> SharedCapacityMemory {
     }
 }
 
-/// The earlier peer request passes its lifetime.
-pub(in crate::http::hls) fn expire_peer_request(session: &str) {
-    waiting_memory(session)
-        .lock()
-        .expect("memory")
-        .open_request
-        .as_mut()
-        .expect("an open request")
-        .expires = std::time::Instant::now();
+/// `passed` goes by for everything the waiting upgrade is spacing out.
+pub(in crate::http::hls) fn time_passes(session: &str, passed: std::time::Duration) {
+    let earlier = |at: &mut std::time::Instant| {
+        *at = at.checked_sub(passed).expect("a time still ahead");
+    };
+    if let Some(Entry::Waiting {
+        capacity: Some(wait),
+        ..
+    }) = lock().get_mut(session)
+    {
+        earlier(&mut wait.not_before);
+    }
+    let memory = waiting_memory(session);
+    let mut memory = memory.lock().expect("memory");
+    memory.next_trial.iter_mut().for_each(earlier);
+    memory
+        .workers
+        .iter_mut()
+        .for_each(|known| earlier(&mut known.ask_after));
+    if let Some(request) = memory.open_request.as_mut() {
+        earlier(&mut request.expires);
+    }
 }
 
 #[test]
-fn only_a_failed_recipe_costs_a_session_its_worker() {
-    assert!(refused_for_good(Some("processed_recipe_unverified")));
+fn only_an_unproduced_recipe_counts_against_a_worker() {
+    assert!(recipe_unverified(Some("processed_recipe_unverified")));
     for passing in [
         Some("processed_worker_capacity"),
         Some("processed_cleanup_pending"),
         None,
     ] {
-        assert!(!refused_for_good(passing), "{passing:?}");
+        assert!(!recipe_unverified(passing), "{passing:?}");
     }
 }
 
-/// Let the waiting upgrade look for room at the next exchange, whatever
-/// spacing its last trial left.
+/// Let the waiting upgrade look for room at the next exchange, one look
+/// spacing later.
 pub(in crate::http::hls) fn make_look_due(session: &str) {
-    match lock().get_mut(session) {
+    match lock().get(session) {
         Some(Entry::Waiting {
-            capacity: Some(wait),
-            ..
-        }) => wait.not_before = std::time::Instant::now(),
+            capacity: Some(_), ..
+        }) => {}
         _ => panic!("the upgrade waits for capacity"),
     }
-    waiting_memory(session).lock().expect("memory").next_trial = None;
+    time_passes(session, CAPACITY_LOOK_SPACING);
 }
 
 /// 2026-12-30: a film resumed on Apple TV was refused because another play
@@ -869,7 +886,7 @@ fn a_capacity_refusal_waits_with_its_reason_for_as_long_as_the_session_plays() {
             (None, None),
             "a started trial clears the reason of the wait before it"
         );
-        assert_eq!(run.trial_refused().as_secs(), expected);
+        assert_eq!(run.refused_here().as_secs(), expected);
         run.capacity_busy("other work holds the threads");
         assert_eq!(finish_upgrade_run(intent, run, CAPACITY_BUSY), "displaced");
         // Neither exchange nor commit looks again before it is due.
@@ -951,7 +968,10 @@ fn a_trial_runs_only_on_room_a_look_saw_or_when_none_has_asked_for_long() {
     };
     let start = std::time::Instant::now();
     let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
-    let local = |ask_busy_peers| TrialPlan::Local { ask_busy_peers };
+    let local = |ask_busy_peers, room_seen| TrialPlan::Local {
+        ask_busy_peers,
+        room_seen,
+    };
     let peers = |reason: &str, ask_busy_peers| TrialPlan::PeersOnly {
         local_reason: reason.to_owned(),
         ask_busy_peers,
@@ -959,7 +979,10 @@ fn a_trial_runs_only_on_room_a_look_saw_or_when_none_has_asked_for_long() {
 
     // A first trial needs nothing known.
     let mut memory = CapacityMemory::default();
-    assert_eq!(memory.plan(look(None, true, None), start), local(false));
+    assert_eq!(
+        memory.plan(look(None, true, None), start),
+        local(false, true)
+    );
     // Another play's reconstruction holds the slot: a peer with room is asked
     // at once, and a busy or absent one is not.
     assert_eq!(
@@ -990,36 +1013,141 @@ fn a_trial_runs_only_on_room_a_look_saw_or_when_none_has_asked_for_long() {
         local_reason: Some("threads".to_owned()),
         ..Default::default()
     };
-    // Room that was there and refused: spaced.
+    // Room that was there and refused: spaced, but a peer with room is not
+    // held back by it.
     assert_eq!(
         memory.plan(look(None, true, None), at(30)),
         TrialPlan::Wait("threads".to_owned())
     );
-    assert_eq!(memory.plan(look(None, true, None), at(60)), local(false));
-    // Nobody has room, then this node does: tried at once.
     assert_eq!(
-        memory.plan(look(None, false, Some(Busy)), at(30)),
-        TrialPlan::Wait("threads".to_owned())
-    );
-    assert_eq!(memory.plan(look(None, true, None), at(45)), local(false));
-    // This node is full and a peer is not.
-    assert_eq!(
-        memory.plan(look(None, false, Some(Free)), at(45)),
+        memory.plan(look(None, true, Some(Free)), at(30)),
         peers("threads", false)
     );
-    // That peer refused, then this node frees up: the peer's spacing does not
-    // hold this node back, once.
-    memory.next_trial = Some(at(105));
-    assert_eq!(memory.plan(look(None, true, None), at(60)), local(false));
     assert_eq!(
-        memory.plan(look(None, true, None), at(75)),
+        memory.plan(look(None, true, None), at(60)),
+        local(false, true)
+    );
+    // Nobody has room, then a peer does.
+    assert_eq!(
+        memory.plan(look(None, false, Some(Busy)), at(75)),
         TrialPlan::Wait("threads".to_owned())
+    );
+    assert_eq!(
+        memory.plan(look(None, false, Some(Free)), at(90)),
+        peers("threads", false)
     );
     // The estimates have said no for long enough: ask for real.
     assert_eq!(
         memory.plan(look(None, false, Some(Busy)), at(300)),
-        local(true)
+        local(true, false)
     );
+
+    // A peer the last trial had no time for goes first, once it has room.
+    let mut memory = CapacityMemory {
+        peer_first: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        memory.plan(look(None, true, Some(Busy)), start),
+        local(false, true)
+    );
+    assert!(matches!(
+        memory.plan(look(None, true, Some(Free)), start),
+        TrialPlan::PeersOnly { .. }
+    ));
+    assert_eq!(
+        memory.plan(look(None, true, Some(Free)), start),
+        local(false, true)
+    );
+}
+
+/// Room that comes and goes but always refuses keeps the spacing its refusals
+/// earned, at a peer and here; the other place, and room that has refused
+/// nothing, is still tried on the first look that sees it.
+#[test]
+fn flapping_room_that_refuses_keeps_its_spacing() {
+    use crate::media_pool::PeerRoom::{Busy, Free};
+    let start = std::time::Instant::now();
+    let looks = || (0..120u64).map(|look| (look, look * 15));
+    let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
+    let expected = [0, 30, 60, 120, 240, 480, 780, 1080, 1380, 1680];
+
+    // Every other look sees room.
+    let peer = uuid::Uuid::new_v4();
+    let mut memory = CapacityMemory::default();
+    let mut asked = Vec::new();
+    for (look, seconds) in looks() {
+        let room = if look % 2 == 0 { Free } else { Busy };
+        let plan = memory.plan(
+            CapacityLook {
+                slot_held: Some("slot".to_owned()),
+                permits_free: true,
+                peers: memory.may_ask(peer, at(seconds)).then_some(room),
+            },
+            at(seconds),
+        );
+        if matches!(plan, TrialPlan::PeersOnly { .. }) {
+            asked.push(seconds);
+            memory.asked_at = Some(at(seconds));
+            memory.peer_failed(peer, at(seconds));
+        }
+    }
+    assert_eq!(asked, expected);
+    // Neither another peer nor this node waits for that one.
+    assert!(memory.may_ask(uuid::Uuid::new_v4(), at(1_690)));
+    let free_here = || CapacityLook {
+        slot_held: None,
+        permits_free: true,
+        peers: None,
+    };
+    assert_eq!(
+        memory.plan(free_here(), at(1_690)),
+        TrialPlan::Local {
+            ask_busy_peers: false,
+            room_seen: true
+        }
+    );
+
+    let mut memory = CapacityMemory::default();
+    let mut tried = Vec::new();
+    for (look, seconds) in looks() {
+        let plan = memory.plan(
+            CapacityLook {
+                slot_held: None,
+                permits_free: look % 2 == 0,
+                peers: None,
+            },
+            at(seconds),
+        );
+        if let TrialPlan::Local { room_seen, .. } = plan {
+            memory.asked_at = Some(at(seconds));
+            if room_seen {
+                tried.push(seconds);
+                memory.refused_here(at(seconds));
+            }
+        }
+    }
+    assert_eq!(tried, expected);
+}
+
+/// One such answer may be a slow cold trial, and the worker may be the only
+/// peer there is.
+#[test]
+fn a_worker_is_excluded_for_good_only_by_its_second_unproduced_recipe() {
+    let start = std::time::Instant::now();
+    let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
+    let (worker, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let mut memory = CapacityMemory::default();
+    assert!(memory.may_ask(worker, start));
+    memory.recipe_refused(worker, start);
+    assert!(!memory.may_ask(worker, at(299)));
+    assert!(memory.may_ask(worker, at(300)));
+    // A capacity refusal in between neither counts as one nor clears one.
+    memory.peer_failed(worker, at(300));
+    assert!(memory.may_ask(worker, at(315)));
+    memory.recipe_refused(worker, at(315));
+    assert!(!memory.may_ask(worker, at(86_400)));
+    assert!(memory.may_ask(other, start));
 }
 
 #[test]
