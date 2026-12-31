@@ -1240,6 +1240,15 @@ async fn lattices(
     Ok(out)
 }
 
+/// Why a node did not admit the FEL qualification's graph.
+#[derive(Debug)]
+pub(crate) enum AdmissionRefusal {
+    /// Something holds what it needs for now.
+    Busy(String),
+    /// This node's settings never leave room for it.
+    OverBudget(String),
+}
+
 /// What the title job did about the FEL qualification.
 #[derive(Debug)]
 pub(crate) enum Qualification {
@@ -1253,6 +1262,9 @@ pub(crate) enum Qualification {
     /// The node's reconstruction slot or the GPU is busy; the verdict stays
     /// missing and the next play asks again.
     Busy,
+    /// The node's processor or GPU allowance is smaller than the measurement
+    /// needs, so not even an idle node could make it.
+    OverBudget,
     Stored(q::FelVerdict),
 }
 
@@ -1642,10 +1654,14 @@ async fn qualify_with_mode(
         .await
     {
         Ok(admitted) => admitted,
-        Err(reason) => {
+        Err(refusal) => {
+            let (reason, outcome) = match refusal {
+                AdmissionRefusal::Busy(reason) => (reason, Qualification::Busy),
+                AdmissionRefusal::OverBudget(reason) => (reason, Qualification::OverBudget),
+            };
             tracing::debug!(target: "plurxd::dv", file_id = file.id, %reason,
                 "FEL qualification deferred");
-            return Ok(Qualification::Busy);
+            return Ok(outcome);
         }
     };
     // Owned at once, with nothing fallible between the admit and the guard.
@@ -2852,7 +2868,8 @@ mod tests {
     /// defers the exact request before measurement and releases its slot;
     /// nine threads admit the unchanged graph without downshifting its work.
     #[tokio::test]
-    async fn qualification_source_reader_graph_is_busy_at_eight_threads_and_admitted_at_nine() {
+    async fn qualification_source_reader_graph_is_over_budget_at_eight_threads_and_admitted_at_nine(
+    ) {
         fn admitted_measurement<'a>(
             sample: &'a Sample<'a>,
         ) -> std::pin::Pin<
@@ -2916,7 +2933,8 @@ mod tests {
             let entered = state.runtime_cache_dir.join("measurement-entered").exists();
             let pending = q::pending_recipes(&stored, file.size, file.mtime);
             if threads == 8 || threads == 14 {
-                assert!(matches!(result, Qualification::Busy), "{result:?}");
+                // Nothing else holds the node: it can never fit the graph.
+                assert!(matches!(result, Qualification::OverBudget), "{result:?}");
                 assert!(
                     !entered,
                     "insufficient pool cannot start the renderer graph"

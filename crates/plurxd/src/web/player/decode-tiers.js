@@ -575,7 +575,7 @@ function hdrDisplayPeakCaps(){
   try{
     const value=localStorage.getItem("plurx.hdrDisplayPeak");
     const peak=Number(value);
-    return [400,600,1000,1600,2000,4000].includes(peak)
+    return [400,500,600,800,1000,1400,1600,2000,2500,3000,4000,5000].includes(peak)
       ?{max_nits:peak,peak_source:"viewer"}:{};
   }catch(e){return {};}
 }

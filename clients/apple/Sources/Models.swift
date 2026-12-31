@@ -450,15 +450,22 @@ enum PlaybackQuality: String, CaseIterable, Identifiable {
 /// Android client's storage values and wording. Apple has no display report
 /// to derive a number from (EDR headroom is a ratio, not nits), so `.auto`
 /// means the peak is unknown and the server serves the unmapped master grade.
-/// A chosen value is sent as `display.max_nits` with `peak_source: "viewer"`.
+/// The choices are the server's display targets; a value it lacks would be
+/// rounded down. A chosen value is sent as `display.max_nits` with `peak_source: "viewer"`.
 enum HDRDisplayPeak: String, CaseIterable, Identifiable {
     case auto
     case nits400 = "400"
+    case nits500 = "500"
     case nits600 = "600"
+    case nits800 = "800"
     case nits1000 = "1000"
+    case nits1400 = "1400"
     case nits1600 = "1600"
     case nits2000 = "2000"
+    case nits2500 = "2500"
+    case nits3000 = "3000"
     case nits4000 = "4000"
+    case nits5000 = "5000"
 
     var id: String { rawValue }
     var storageValue: String { rawValue }
@@ -1239,7 +1246,7 @@ struct EffectiveProcessingReport: Equatable, Codable {
             if let string = try? decoder.singleValueContainer().decode(String.self) { name = string; return }
             let values = try decoder.container(keyedBy: Keys.self)
             let nits = try values.decode(Target.self, forKey: .target).nits
-            guard [100, 400, 600, 1000, 1600, 2000, 4000].contains(nits) else {
+            guard nits == 100 || HDRDisplayPeak.allCases.contains(where: { $0.nits == nits }) else {
                 throw DecodingError.dataCorruptedError(forKey: .target, in: values, debugDescription: "unsupported display target")
             }
             name = "DisplayTargetMapping:\(nits)"
