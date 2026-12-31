@@ -3638,7 +3638,7 @@ catalog|settings@1280x860|dom|div.px-pop > div#profilemenu.amenu|1
 catalog|settings@1280x860|dom|div.px-user > div.px-pop|1
 catalog|settings@1280x860|dom|div.row > button.ghost.sm[aria-expanded=false text]|3
 catalog|settings@1280x860|dom|div.row > button.ghost.sm[text]|8
-catalog|settings@1280x860|dom|div.row > button.ghost.sm[type=button text]|3
+catalog|settings@1280x860|dom|div.row > button.ghost.sm[type=button text]|4
 catalog|settings@1280x860|dom|div.row > button.sm[text]|1
 catalog|settings@1280x860|dom|div.setfields > div|1
 catalog|settings@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|1
@@ -3734,13 +3734,14 @@ catalog|settings@1280x860|focus|036|button.ghost.sm "Re-fetch all metadata & art
 catalog|settings@1280x860|focus|037|button.ghost.sm "Configure ⌄"
 catalog|settings@1280x860|focus|038|button.ghost.sm "Scan"
 catalog|settings@1280x860|focus|039|button.ghost.sm "Add File"
-catalog|settings@1280x860|focus|040|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
-catalog|settings@1280x860|focus|041|button.ghost.sm "Configure ⌄"
-catalog|settings@1280x860|focus|042|input#source-readers-per-root
-catalog|settings@1280x860|focus|043|button.ghost.sm "Load roots and domains"
-catalog|settings@1280x860|focus|044|button.ghost "Load library roots"
-catalog|settings@1280x860|focus|045|button.ghost "Save storage domains"
-catalog|settings@1280x860|focus|046|<wrap>
+catalog|settings@1280x860|focus|040|button.ghost.sm "List shows that look like one series split
+catalog|settings@1280x860|focus|041|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
+catalog|settings@1280x860|focus|042|button.ghost.sm "Configure ⌄"
+catalog|settings@1280x860|focus|043|input#source-readers-per-root
+catalog|settings@1280x860|focus|044|button.ghost.sm "Load roots and domains"
+catalog|settings@1280x860|focus|045|button.ghost "Load library roots"
+catalog|settings@1280x860|focus|046|button.ghost "Save storage domains"
+catalog|settings@1280x860|focus|047|<wrap>
 catalog|settings@1280x860|req|GET /api/v1/activity|2
 catalog|settings@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|settings@1280x860|req|GET /api/v1/dv-conversions|1
@@ -3831,7 +3832,7 @@ catalog|settings@390x780|dom|div.px-pop > div#profilemenu.amenu|1
 catalog|settings@390x780|dom|div.px-user > div.px-pop|1
 catalog|settings@390x780|dom|div.row > button.ghost.sm[aria-expanded=false text]|3
 catalog|settings@390x780|dom|div.row > button.ghost.sm[text]|8
-catalog|settings@390x780|dom|div.row > button.ghost.sm[type=button text]|3
+catalog|settings@390x780|dom|div.row > button.ghost.sm[type=button text]|4
 catalog|settings@390x780|dom|div.row > button.sm[text]|1
 catalog|settings@390x780|dom|div.setfields > div|1
 catalog|settings@390x780|dom|div.setfoot > button.primary.sm[disabled text]|1
@@ -3920,20 +3921,21 @@ catalog|settings@390x780|focus|029|button.ghost.sm "Re-fetch all metadata & artw
 catalog|settings@390x780|focus|030|button.ghost.sm "Configure ⌄"
 catalog|settings@390x780|focus|031|button.ghost.sm "Scan"
 catalog|settings@390x780|focus|032|button.ghost.sm "Add File"
-catalog|settings@390x780|focus|033|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
-catalog|settings@390x780|focus|034|button.ghost.sm "Configure ⌄"
-catalog|settings@390x780|focus|035|input#source-readers-per-root
-catalog|settings@390x780|focus|036|button.ghost.sm "Load roots and domains"
-catalog|settings@390x780|focus|037|button.ghost "Load library roots"
-catalog|settings@390x780|focus|038|button.ghost "Save storage domains"
-catalog|settings@390x780|focus|039|a.px-tab "Home"
-catalog|settings@390x780|focus|040|a.px-tab "Channels"
-catalog|settings@390x780|focus|041|a.px-tab "Recordings"
-catalog|settings@390x780|focus|042|button.px-tab "Libraries"
-catalog|settings@390x780|focus|043|button.px-tab "Search"
-catalog|settings@390x780|focus|044|a.px-tab "Shared"
-catalog|settings@390x780|focus|045|a.px-tab "Activity"
-catalog|settings@390x780|focus|046|<wrap>
+catalog|settings@390x780|focus|033|button.ghost.sm "List shows that look like one series split
+catalog|settings@390x780|focus|034|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
+catalog|settings@390x780|focus|035|button.ghost.sm "Configure ⌄"
+catalog|settings@390x780|focus|036|input#source-readers-per-root
+catalog|settings@390x780|focus|037|button.ghost.sm "Load roots and domains"
+catalog|settings@390x780|focus|038|button.ghost "Load library roots"
+catalog|settings@390x780|focus|039|button.ghost "Save storage domains"
+catalog|settings@390x780|focus|040|a.px-tab "Home"
+catalog|settings@390x780|focus|041|a.px-tab "Channels"
+catalog|settings@390x780|focus|042|a.px-tab "Recordings"
+catalog|settings@390x780|focus|043|button.px-tab "Libraries"
+catalog|settings@390x780|focus|044|button.px-tab "Search"
+catalog|settings@390x780|focus|045|a.px-tab "Shared"
+catalog|settings@390x780|focus|046|a.px-tab "Activity"
+catalog|settings@390x780|focus|047|<wrap>
 catalog|settings@390x780|req|GET /api/v1/activity|2
 catalog|settings@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|settings@390x780|req|GET /api/v1/dv-conversions|1
@@ -6967,7 +6969,7 @@ classic|settings@1280x860|dom|div.layout-frame > main#main|1
 classic|settings@1280x860|dom|div.paths > span.pathchip[text]|3
 classic|settings@1280x860|dom|div.row > button.ghost.sm[aria-expanded=false text]|3
 classic|settings@1280x860|dom|div.row > button.ghost.sm[text]|8
-classic|settings@1280x860|dom|div.row > button.ghost.sm[type=button text]|3
+classic|settings@1280x860|dom|div.row > button.ghost.sm[type=button text]|4
 classic|settings@1280x860|dom|div.row > button.sm[text]|1
 classic|settings@1280x860|dom|div.setfields > div|1
 classic|settings@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|1
@@ -7068,13 +7070,14 @@ classic|settings@1280x860|focus|036|button.ghost.sm "Re-fetch all metadata & art
 classic|settings@1280x860|focus|037|button.ghost.sm "Configure ⌄"
 classic|settings@1280x860|focus|038|button.ghost.sm "Scan"
 classic|settings@1280x860|focus|039|button.ghost.sm "Add File"
-classic|settings@1280x860|focus|040|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
-classic|settings@1280x860|focus|041|button.ghost.sm "Configure ⌄"
-classic|settings@1280x860|focus|042|input#source-readers-per-root
-classic|settings@1280x860|focus|043|button.ghost.sm "Load roots and domains"
-classic|settings@1280x860|focus|044|button.ghost "Load library roots"
-classic|settings@1280x860|focus|045|button.ghost "Save storage domains"
-classic|settings@1280x860|focus|046|<wrap>
+classic|settings@1280x860|focus|040|button.ghost.sm "List shows that look like one series split
+classic|settings@1280x860|focus|041|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
+classic|settings@1280x860|focus|042|button.ghost.sm "Configure ⌄"
+classic|settings@1280x860|focus|043|input#source-readers-per-root
+classic|settings@1280x860|focus|044|button.ghost.sm "Load roots and domains"
+classic|settings@1280x860|focus|045|button.ghost "Load library roots"
+classic|settings@1280x860|focus|046|button.ghost "Save storage domains"
+classic|settings@1280x860|focus|047|<wrap>
 classic|settings@1280x860|req|GET /api/v1/activity|2
 classic|settings@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|settings@1280x860|req|GET /api/v1/dv-conversions|1
@@ -7138,7 +7141,7 @@ classic|settings@390x780|dom|div.layout-frame > main#main|1
 classic|settings@390x780|dom|div.paths > span.pathchip[text]|3
 classic|settings@390x780|dom|div.row > button.ghost.sm[aria-expanded=false text]|3
 classic|settings@390x780|dom|div.row > button.ghost.sm[text]|8
-classic|settings@390x780|dom|div.row > button.ghost.sm[type=button text]|3
+classic|settings@390x780|dom|div.row > button.ghost.sm[type=button text]|4
 classic|settings@390x780|dom|div.row > button.sm[text]|1
 classic|settings@390x780|dom|div.setfields > div|1
 classic|settings@390x780|dom|div.setfoot > button.primary.sm[disabled text]|1
@@ -7238,13 +7241,14 @@ classic|settings@390x780|focus|035|button.ghost.sm "Re-fetch all metadata & artw
 classic|settings@390x780|focus|036|button.ghost.sm "Configure ⌄"
 classic|settings@390x780|focus|037|button.ghost.sm "Scan"
 classic|settings@390x780|focus|038|button.ghost.sm "Add File"
-classic|settings@390x780|focus|039|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
-classic|settings@390x780|focus|040|button.ghost.sm "Configure ⌄"
-classic|settings@390x780|focus|041|input#source-readers-per-root
-classic|settings@390x780|focus|042|button.ghost.sm "Load roots and domains"
-classic|settings@390x780|focus|043|button.ghost "Load library roots"
-classic|settings@390x780|focus|044|button.ghost "Save storage domains"
-classic|settings@390x780|focus|045|<wrap>
+classic|settings@390x780|focus|039|button.ghost.sm "List shows that look like one series split
+classic|settings@390x780|focus|040|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
+classic|settings@390x780|focus|041|button.ghost.sm "Configure ⌄"
+classic|settings@390x780|focus|042|input#source-readers-per-root
+classic|settings@390x780|focus|043|button.ghost.sm "Load roots and domains"
+classic|settings@390x780|focus|044|button.ghost "Load library roots"
+classic|settings@390x780|focus|045|button.ghost "Save storage domains"
+classic|settings@390x780|focus|046|<wrap>
 classic|settings@390x780|req|GET /api/v1/activity|2
 classic|settings@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|settings@390x780|req|GET /api/v1/dv-conversions|1
@@ -11233,7 +11237,7 @@ marquee|settings@1280x860|dom|div.mq-top-lead > a.mq-brand.mq-top-brand|1
 marquee|settings@1280x860|dom|div.paths > span.pathchip[text]|3
 marquee|settings@1280x860|dom|div.row > button.ghost.sm[aria-expanded=false text]|3
 marquee|settings@1280x860|dom|div.row > button.ghost.sm[text]|8
-marquee|settings@1280x860|dom|div.row > button.ghost.sm[type=button text]|3
+marquee|settings@1280x860|dom|div.row > button.ghost.sm[type=button text]|4
 marquee|settings@1280x860|dom|div.row > button.sm[text]|1
 marquee|settings@1280x860|dom|div.setfields > div|1
 marquee|settings@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|1
@@ -11338,13 +11342,14 @@ marquee|settings@1280x860|focus|037|button.ghost.sm "Re-fetch all metadata & art
 marquee|settings@1280x860|focus|038|button.ghost.sm "Configure ⌄"
 marquee|settings@1280x860|focus|039|button.ghost.sm "Scan"
 marquee|settings@1280x860|focus|040|button.ghost.sm "Add File"
-marquee|settings@1280x860|focus|041|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
-marquee|settings@1280x860|focus|042|button.ghost.sm "Configure ⌄"
-marquee|settings@1280x860|focus|043|input#source-readers-per-root
-marquee|settings@1280x860|focus|044|button.ghost.sm "Load roots and domains"
-marquee|settings@1280x860|focus|045|button.ghost "Load library roots"
-marquee|settings@1280x860|focus|046|button.ghost "Save storage domains"
-marquee|settings@1280x860|focus|047|<wrap>
+marquee|settings@1280x860|focus|041|button.ghost.sm "List shows that look like one series split
+marquee|settings@1280x860|focus|042|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
+marquee|settings@1280x860|focus|043|button.ghost.sm "Configure ⌄"
+marquee|settings@1280x860|focus|044|input#source-readers-per-root
+marquee|settings@1280x860|focus|045|button.ghost.sm "Load roots and domains"
+marquee|settings@1280x860|focus|046|button.ghost "Load library roots"
+marquee|settings@1280x860|focus|047|button.ghost "Save storage domains"
+marquee|settings@1280x860|focus|048|<wrap>
 marquee|settings@1280x860|req|GET /api/v1/activity|2
 marquee|settings@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|settings@1280x860|req|GET /api/v1/dv-conversions|1
@@ -11443,7 +11448,7 @@ marquee|settings@390x780|dom|div.mq-top-lead > a.mq-brand.mq-top-brand|1
 marquee|settings@390x780|dom|div.paths > span.pathchip[text]|3
 marquee|settings@390x780|dom|div.row > button.ghost.sm[aria-expanded=false text]|3
 marquee|settings@390x780|dom|div.row > button.ghost.sm[text]|8
-marquee|settings@390x780|dom|div.row > button.ghost.sm[type=button text]|3
+marquee|settings@390x780|dom|div.row > button.ghost.sm[type=button text]|4
 marquee|settings@390x780|dom|div.row > button.sm[text]|1
 marquee|settings@390x780|dom|div.setfields > div|1
 marquee|settings@390x780|dom|div.setfoot > button.primary.sm[disabled text]|1
@@ -11538,17 +11543,18 @@ marquee|settings@390x780|focus|027|button.ghost.sm "Re-fetch all metadata & artw
 marquee|settings@390x780|focus|028|button.ghost.sm "Configure ⌄"
 marquee|settings@390x780|focus|029|button.ghost.sm "Scan"
 marquee|settings@390x780|focus|030|button.ghost.sm "Add File"
-marquee|settings@390x780|focus|031|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
-marquee|settings@390x780|focus|032|button.ghost.sm "Configure ⌄"
-marquee|settings@390x780|focus|033|input#source-readers-per-root
-marquee|settings@390x780|focus|034|button.ghost.sm "Load roots and domains"
-marquee|settings@390x780|focus|035|button.ghost "Load library roots"
-marquee|settings@390x780|focus|036|button.ghost "Save storage domains"
-marquee|settings@390x780|focus|037|a.mq-link.mq-bar-item "Home"
-marquee|settings@390x780|focus|038|button.mq-link.mq-bar-item "Libraries"
-marquee|settings@390x780|focus|039|a.mq-link.mq-bar-item "Live TV"
-marquee|settings@390x780|focus|040|button.mq-link.mq-bar-item "Search"
-marquee|settings@390x780|focus|041|<wrap>
+marquee|settings@390x780|focus|031|button.ghost.sm "List shows that look like one series split
+marquee|settings@390x780|focus|032|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
+marquee|settings@390x780|focus|033|button.ghost.sm "Configure ⌄"
+marquee|settings@390x780|focus|034|input#source-readers-per-root
+marquee|settings@390x780|focus|035|button.ghost.sm "Load roots and domains"
+marquee|settings@390x780|focus|036|button.ghost "Load library roots"
+marquee|settings@390x780|focus|037|button.ghost "Save storage domains"
+marquee|settings@390x780|focus|038|a.mq-link.mq-bar-item "Home"
+marquee|settings@390x780|focus|039|button.mq-link.mq-bar-item "Libraries"
+marquee|settings@390x780|focus|040|a.mq-link.mq-bar-item "Live TV"
+marquee|settings@390x780|focus|041|button.mq-link.mq-bar-item "Search"
+marquee|settings@390x780|focus|042|<wrap>
 marquee|settings@390x780|req|GET /api/v1/activity|2
 marquee|settings@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|settings@390x780|req|GET /api/v1/dv-conversions|1
@@ -14980,7 +14986,7 @@ meridian|settings@1280x860|dom|div.md-shell > nav.md-bottom[aria-label=*]|1
 meridian|settings@1280x860|dom|div.paths > span.pathchip[text]|3
 meridian|settings@1280x860|dom|div.row > button.ghost.sm[aria-expanded=false text]|3
 meridian|settings@1280x860|dom|div.row > button.ghost.sm[text]|8
-meridian|settings@1280x860|dom|div.row > button.ghost.sm[type=button text]|3
+meridian|settings@1280x860|dom|div.row > button.ghost.sm[type=button text]|4
 meridian|settings@1280x860|dom|div.row > button.sm[text]|1
 meridian|settings@1280x860|dom|div.setfields > div|1
 meridian|settings@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|1
@@ -15084,13 +15090,14 @@ meridian|settings@1280x860|focus|037|button.ghost.sm "Re-fetch all metadata & ar
 meridian|settings@1280x860|focus|038|button.ghost.sm "Configure ⌄"
 meridian|settings@1280x860|focus|039|button.ghost.sm "Scan"
 meridian|settings@1280x860|focus|040|button.ghost.sm "Add File"
-meridian|settings@1280x860|focus|041|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
-meridian|settings@1280x860|focus|042|button.ghost.sm "Configure ⌄"
-meridian|settings@1280x860|focus|043|input#source-readers-per-root
-meridian|settings@1280x860|focus|044|button.ghost.sm "Load roots and domains"
-meridian|settings@1280x860|focus|045|button.ghost "Load library roots"
-meridian|settings@1280x860|focus|046|button.ghost "Save storage domains"
-meridian|settings@1280x860|focus|047|<wrap>
+meridian|settings@1280x860|focus|041|button.ghost.sm "List shows that look like one series split
+meridian|settings@1280x860|focus|042|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
+meridian|settings@1280x860|focus|043|button.ghost.sm "Configure ⌄"
+meridian|settings@1280x860|focus|044|input#source-readers-per-root
+meridian|settings@1280x860|focus|045|button.ghost.sm "Load roots and domains"
+meridian|settings@1280x860|focus|046|button.ghost "Load library roots"
+meridian|settings@1280x860|focus|047|button.ghost "Save storage domains"
+meridian|settings@1280x860|focus|048|<wrap>
 meridian|settings@1280x860|req|GET /api/v1/activity|2
 meridian|settings@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|settings@1280x860|req|GET /api/v1/dv-conversions|1
@@ -15166,7 +15173,7 @@ meridian|settings@390x780|dom|div.md-shell > nav.md-bottom[aria-label=*]|1
 meridian|settings@390x780|dom|div.paths > span.pathchip[text]|3
 meridian|settings@390x780|dom|div.row > button.ghost.sm[aria-expanded=false text]|3
 meridian|settings@390x780|dom|div.row > button.ghost.sm[text]|8
-meridian|settings@390x780|dom|div.row > button.ghost.sm[type=button text]|3
+meridian|settings@390x780|dom|div.row > button.ghost.sm[type=button text]|4
 meridian|settings@390x780|dom|div.row > button.sm[text]|1
 meridian|settings@390x780|dom|div.setfields > div|1
 meridian|settings@390x780|dom|div.setfoot > button.primary.sm[disabled text]|1
@@ -15260,17 +15267,18 @@ meridian|settings@390x780|focus|027|button.ghost.sm "Re-fetch all metadata & art
 meridian|settings@390x780|focus|028|button.ghost.sm "Configure ⌄"
 meridian|settings@390x780|focus|029|button.ghost.sm "Scan"
 meridian|settings@390x780|focus|030|button.ghost.sm "Add File"
-meridian|settings@390x780|focus|031|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
-meridian|settings@390x780|focus|032|button.ghost.sm "Configure ⌄"
-meridian|settings@390x780|focus|033|input#source-readers-per-root
-meridian|settings@390x780|focus|034|button.ghost.sm "Load roots and domains"
-meridian|settings@390x780|focus|035|button.ghost "Load library roots"
-meridian|settings@390x780|focus|036|button.ghost "Save storage domains"
-meridian|settings@390x780|focus|037|a "Home"
-meridian|settings@390x780|focus|038|button.ghost "Libraries"
-meridian|settings@390x780|focus|039|button.ghost "Search"
-meridian|settings@390x780|focus|040|button.ghost "More"
-meridian|settings@390x780|focus|041|<wrap>
+meridian|settings@390x780|focus|031|button.ghost.sm "List shows that look like one series split
+meridian|settings@390x780|focus|032|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
+meridian|settings@390x780|focus|033|button.ghost.sm "Configure ⌄"
+meridian|settings@390x780|focus|034|input#source-readers-per-root
+meridian|settings@390x780|focus|035|button.ghost.sm "Load roots and domains"
+meridian|settings@390x780|focus|036|button.ghost "Load library roots"
+meridian|settings@390x780|focus|037|button.ghost "Save storage domains"
+meridian|settings@390x780|focus|038|a "Home"
+meridian|settings@390x780|focus|039|button.ghost "Libraries"
+meridian|settings@390x780|focus|040|button.ghost "Search"
+meridian|settings@390x780|focus|041|button.ghost "More"
+meridian|settings@390x780|focus|042|<wrap>
 meridian|settings@390x780|req|GET /api/v1/activity|2
 meridian|settings@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|settings@390x780|req|GET /api/v1/dv-conversions|1
@@ -18355,7 +18363,7 @@ theater|settings@1280x860|dom|div.layout-frame > nav.th-pills[aria-label=*]|1
 theater|settings@1280x860|dom|div.paths > span.pathchip[text]|3
 theater|settings@1280x860|dom|div.row > button.ghost.sm[aria-expanded=false text]|3
 theater|settings@1280x860|dom|div.row > button.ghost.sm[text]|8
-theater|settings@1280x860|dom|div.row > button.ghost.sm[type=button text]|3
+theater|settings@1280x860|dom|div.row > button.ghost.sm[type=button text]|4
 theater|settings@1280x860|dom|div.row > button.sm[text]|1
 theater|settings@1280x860|dom|div.setfields > div|1
 theater|settings@1280x860|dom|div.setfoot > button.primary.sm[disabled text]|1
@@ -18461,13 +18469,14 @@ theater|settings@1280x860|focus|036|button.ghost.sm "Re-fetch all metadata & art
 theater|settings@1280x860|focus|037|button.ghost.sm "Configure ⌄"
 theater|settings@1280x860|focus|038|button.ghost.sm "Scan"
 theater|settings@1280x860|focus|039|button.ghost.sm "Add File"
-theater|settings@1280x860|focus|040|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
-theater|settings@1280x860|focus|041|button.ghost.sm "Configure ⌄"
-theater|settings@1280x860|focus|042|input#source-readers-per-root
-theater|settings@1280x860|focus|043|button.ghost.sm "Load roots and domains"
-theater|settings@1280x860|focus|044|button.ghost "Load library roots"
-theater|settings@1280x860|focus|045|button.ghost "Save storage domains"
-theater|settings@1280x860|focus|046|<wrap>
+theater|settings@1280x860|focus|040|button.ghost.sm "List shows that look like one series split
+theater|settings@1280x860|focus|041|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
+theater|settings@1280x860|focus|042|button.ghost.sm "Configure ⌄"
+theater|settings@1280x860|focus|043|input#source-readers-per-root
+theater|settings@1280x860|focus|044|button.ghost.sm "Load roots and domains"
+theater|settings@1280x860|focus|045|button.ghost "Load library roots"
+theater|settings@1280x860|focus|046|button.ghost "Save storage domains"
+theater|settings@1280x860|focus|047|<wrap>
 theater|settings@1280x860|req|GET /api/v1/activity|2
 theater|settings@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|settings@1280x860|req|GET /api/v1/dv-conversions|1
@@ -18528,7 +18537,7 @@ theater|settings@390x780|dom|div.layout-frame > nav.th-pills[aria-label=*]|1
 theater|settings@390x780|dom|div.paths > span.pathchip[text]|3
 theater|settings@390x780|dom|div.row > button.ghost.sm[aria-expanded=false text]|3
 theater|settings@390x780|dom|div.row > button.ghost.sm[text]|8
-theater|settings@390x780|dom|div.row > button.ghost.sm[type=button text]|3
+theater|settings@390x780|dom|div.row > button.ghost.sm[type=button text]|4
 theater|settings@390x780|dom|div.row > button.sm[text]|1
 theater|settings@390x780|dom|div.setfields > div|1
 theater|settings@390x780|dom|div.setfoot > button.primary.sm[disabled text]|1
@@ -18627,20 +18636,21 @@ theater|settings@390x780|focus|029|button.ghost.sm "Re-fetch all metadata & artw
 theater|settings@390x780|focus|030|button.ghost.sm "Configure ⌄"
 theater|settings@390x780|focus|031|button.ghost.sm "Scan"
 theater|settings@390x780|focus|032|button.ghost.sm "Add File"
-theater|settings@390x780|focus|033|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
-theater|settings@390x780|focus|034|button.ghost.sm "Configure ⌄"
-theater|settings@390x780|focus|035|input#source-readers-per-root
-theater|settings@390x780|focus|036|button.ghost.sm "Load roots and domains"
-theater|settings@390x780|focus|037|button.ghost "Load library roots"
-theater|settings@390x780|focus|038|button.ghost "Save storage domains"
-theater|settings@390x780|focus|039|a "Home"
-theater|settings@390x780|focus|040|a "Shared libraries"
-theater|settings@390x780|focus|041|a "Live TV"
-theater|settings@390x780|focus|042|a "Recordings"
-theater|settings@390x780|focus|043|a "Library channels"
-theater|settings@390x780|focus|044|a "Activity"
-theater|settings@390x780|focus|045|a.on "Settings"
-theater|settings@390x780|focus|046|<wrap>
+theater|settings@390x780|focus|033|button.ghost.sm "List shows that look like one series split
+theater|settings@390x780|focus|034|button.ghost.sm "Re-fetch all metadata & artwork (incl. seas
+theater|settings@390x780|focus|035|button.ghost.sm "Configure ⌄"
+theater|settings@390x780|focus|036|input#source-readers-per-root
+theater|settings@390x780|focus|037|button.ghost.sm "Load roots and domains"
+theater|settings@390x780|focus|038|button.ghost "Load library roots"
+theater|settings@390x780|focus|039|button.ghost "Save storage domains"
+theater|settings@390x780|focus|040|a "Home"
+theater|settings@390x780|focus|041|a "Shared libraries"
+theater|settings@390x780|focus|042|a "Live TV"
+theater|settings@390x780|focus|043|a "Recordings"
+theater|settings@390x780|focus|044|a "Library channels"
+theater|settings@390x780|focus|045|a "Activity"
+theater|settings@390x780|focus|046|a.on "Settings"
+theater|settings@390x780|focus|047|<wrap>
 theater|settings@390x780|req|GET /api/v1/activity|2
 theater|settings@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|settings@390x780|req|GET /api/v1/dv-conversions|1

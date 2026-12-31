@@ -858,7 +858,13 @@ patch description remains the historical/local contract; row 19 stays
   applied. The snapshot could predate a committed vote, and the joining node
   stopped with "sharing membership outcome remains unresolved". The
   `a_membership_outcome_waits_for_metrics_that_show_it_applied` test covers it.
-  Files: `src/network/management.rs`.
+  A member whose intent outlived its leader repeats the request with the
+  `X-RECONCILE-MEMBERSHIP` header. The leader then proves the membership and
+  releases the intent, or refuses when the membership is not in place; it never
+  proposes one, so a member removed in the meantime is not added again. The
+  `a_restarted_voter_has_the_leader_release_its_leftover_membership_intent`
+  test in `crates/plurx-core/src/cluster/migration/tests.rs` covers it.
+  Files: `src/network/management.rs`, `src/lib.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
 upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34, 36, 41 and 43: the
