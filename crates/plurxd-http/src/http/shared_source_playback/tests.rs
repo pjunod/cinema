@@ -1063,6 +1063,98 @@ async fn sharing_source_http_uninvoked_g0_cleanup_retains_failed_release_and_ret
         .expect("restore assignment");
     fixture.shutdown().await;
 }
+/// Run the owner's startup recovery until no Source binding is held.
+pub(super) async fn recover_held_bindings(
+    fixture: &RealSourceStartFixture,
+    restarted: &crate::state::AppState,
+    within: std::time::Duration,
+) -> bool {
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let recovery = tokio::spawn(super::superseded::reconcile_loop(
+        restarted.clone(),
+        shutdown.clone(),
+    ));
+    let settled = tokio::time::timeout(within, async {
+        while fixture.held_source_bindings().await != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok();
+    shutdown.cancel();
+    recovery.await.expect("recovery owner joined");
+    settled
+}
+/// The process died after its claim committed and before it assigned an
+/// owner. No later process had an entry for it, so its slot was spent for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_owner_restart_releases_a_claim_no_owner_was_assigned() {
+    Box::pin(unassigned_claim_across_restart(false)).await;
+}
+/// The same claim after an older build's maintenance deleted its request row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_owner_restart_releases_an_unassigned_claim_without_its_request() {
+    Box::pin(unassigned_claim_across_restart(true)).await;
+}
+async fn unassigned_claim_across_restart(request_deleted: bool) {
+    let fixture = real_source_start_fixture().await;
+    let client = fixture.selected.local_client().expect("actual voter");
+    // Neither the assignment nor the live process's own cleanup commits:
+    // what the Store holds is what a process that died there leaves.
+    client.execute("CREATE TRIGGER fixture_source_assignment_failure BEFORE UPDATE OF dispatch_generation ON sharing_source_session_bindings WHEN NEW.dispatch_generation=1 BEGIN SELECT RAISE(ABORT,'fixture assignment unavailable'); END", hiqlite::params![]).await.expect("actual failed assignment");
+    client.execute("CREATE TRIGGER fixture_source_g0_release_failure BEFORE UPDATE OF reservation_state ON sharing_source_session_bindings WHEN NEW.reservation_state='released' BEGIN SELECT RAISE(ABORT,'fixture release unavailable'); END", hiqlite::params![]).await.expect("actual failed cleanup");
+    let start = |state: crate::state::AppState| {
+        fixture_start(
+            axum::extract::State(state),
+            fixture.headers.clone(),
+            axum::extract::Path((
+                fixture.reference.item_id.as_str().to_owned(),
+                fixture.reference.file_id.as_str().to_owned(),
+            )),
+            axum::body::Body::from(fixture.request.clone()),
+        )
+    };
+    start((*fixture.state).clone())
+        .await
+        .expect_err("failed assignment");
+    for trigger in [
+        "DROP TRIGGER fixture_source_assignment_failure",
+        "DROP TRIGGER fixture_source_g0_release_failure",
+    ] {
+        client
+            .execute(trigger, hiqlite::params![])
+            .await
+            .expect("restore Store writes");
+    }
+    if request_deleted {
+        client
+            .execute("DELETE FROM media_session_requests", hiqlite::params![])
+            .await
+            .expect("an older member's maintenance");
+    }
+    // The claiming process is still the published one: its claim stays.
+    assert!(
+        !recover_held_bindings(
+            &fixture,
+            &fixture.state,
+            std::time::Duration::from_millis(500)
+        )
+        .await,
+        "a live process keeps its own claim"
+    );
+    let restarted = Box::pin(fixture.restarted_state()).await;
+    assert!(
+        recover_held_bindings(&fixture, &restarted, std::time::Duration::from_secs(8)).await,
+        "the replacement process releases the claim"
+    );
+    // Released is final: the same request never starts again.
+    start((*restarted).clone())
+        .await
+        .expect_err("a late Start of the released request");
+    assert_eq!(fixture.held_source_bindings().await, 0);
+    drop(restarted);
+    fixture.shutdown().await;
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_http_lost_start_end_uses_actual_assignment_without_inventing_session() {
     Box::pin(actual_lost_start_end()).await;

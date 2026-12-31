@@ -8,7 +8,7 @@ use std::{sync::Arc, time::Duration};
 
 use super::super::{
     real_source_start_fixture_with,
-    tests::{actual_resource_request, live_source_owner},
+    tests::{actual_resource_request, live_source_owner, recover_held_bindings},
     RealSourceStartFixture, SourceFixtureMode,
 };
 
@@ -809,6 +809,51 @@ async fn direct_reconcile_on_boot_change() {
     .expect("the applied boot event reclaims direct custody without an End");
     shutdown.cancel();
     recovery.await.expect("recovery owner joined");
+    fixture.shutdown().await;
+}
+
+/// An older build's maintenance deleted the request row of a playback that
+/// was still held. The release reads that row, so no restart ever freed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_owner_restart_settles_without_the_request_row() {
+    Box::pin(direct_restart_without_request()).await;
+}
+
+async fn direct_restart_without_request() {
+    let fixture = Box::pin(stable_direct_fixture()).await;
+    let session = Box::pin(started(&fixture)).await;
+    fixture
+        .selected
+        .local_client()
+        .expect("actual voter")
+        .execute("DELETE FROM media_session_requests", hiqlite::params![])
+        .await
+        .expect("an older member's maintenance");
+    let restarted = Box::pin(fixture.restarted_state()).await;
+    assert!(
+        recover_held_bindings(&fixture, &restarted, Duration::from_secs(8)).await,
+        "the replacement process settles the playback"
+    );
+    // The receiver's late End still gets its receipt, for its own lineage.
+    let replacement = peer(&restarted, None).await;
+    let response = actual_resource_request(
+        replacement.address,
+        true,
+        &direct_url(replacement.address, &fixture, &session, "end"),
+        fixture.headers.clone(),
+        serde_json::to_vec(&session.known).expect("known Source lineage"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+        .await
+        .expect("End body");
+    let receipt: Value = serde_json::from_slice(&bytes).expect("End receipt");
+    assert_eq!(receipt["settled"], true);
+    for field in ["incarnation_id", "session_id", "control_epoch"] {
+        assert_eq!(receipt[field], session.known[field]);
+    }
+    replacement.stop().await;
     fixture.shutdown().await;
 }
 
