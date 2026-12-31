@@ -1948,6 +1948,18 @@ impl From<&str> for DeferredFelPeerFailure {
 }
 
 #[cfg(target_os = "linux")]
+impl From<ApiError> for DeferredFelPeerFailure {
+    fn from(error: ApiError) -> Self {
+        let detail = format!("{error:?}");
+        if error.code() == Some(crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED) {
+            Self::AdmissionRefused(detail)
+        } else {
+            Self::Unverified(detail)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl From<String> for DeferredFelPeerFailure {
     fn from(detail: String) -> Self {
         Self::Unverified(detail)
@@ -2172,30 +2184,15 @@ async fn stage_remote_fel_after_capacity_refusal(
                 .await
                 .map_err(DeferredFelPeerFailure::Unverified);
             }
-            Err(AdaptiveOriginFailure::SettledDeferredFelCapacity(error)) => {
-                last_refusal = Some(format!("{error:?}"));
+            Err(AdaptiveOriginFailure::SettledDeferredFelRefusal(error)) => {
+                last_refusal = Some(DeferredFelPeerFailure::from(error));
             }
             Err(AdaptiveOriginFailure::NextWorker(error) | AdaptiveOriginFailure::Hold(error)) => {
-                return Err(
-                    if error.code()
-                        == Some(crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED)
-                    {
-                        DeferredFelPeerFailure::AdmissionRefused(format!("{error:?}"))
-                    } else {
-                        DeferredFelPeerFailure::Unverified(format!("{error:?}"))
-                    },
-                );
+                return Err(error.into());
             }
         }
     }
-    Err(last_refusal.map_or_else(
-        || {
-            DeferredFelPeerFailure::Unverified(
-                "deferred FEL worker quote is no longer current".into(),
-            )
-        },
-        DeferredFelPeerFailure::AdmissionRefused,
-    ))
+    Err(last_refusal.unwrap_or_else(|| "deferred FEL worker quote is no longer current".into()))
 }
 
 #[cfg(target_os = "linux")]

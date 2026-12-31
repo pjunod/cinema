@@ -1269,6 +1269,45 @@ async fn admitted_h264_document_proves_prearmed_hevc_root_never_entered() {
     assert!(receipt.joined_root().is_none());
 }
 
+/// A worker plans the same unproven HEVC scan an ordinary start plays. An
+/// admitted probe that never asked still refuses.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn admitted_hevc_without_a_progressive_proof_keeps_its_unknown_scan() {
+    let refinement = uuid::Uuid::new_v4();
+    let completion = match admitted_static_probe_fixture_with_refinement(
+        14,
+        false,
+        AdmittedProbePurpose::Decoder,
+        Some(refinement),
+    )
+    .await
+    {
+        Ok(completion) => completion,
+        Err(failure) => panic!("unproven HEVC scan lost its probe: {}", failure.error),
+    };
+    assert!(completion.matches_refinement_arm(Some(refinement)));
+    assert!(completion
+        .refinement
+        .as_ref()
+        .expect("original refinement closure")
+        .joined_root()
+        .is_some());
+    let (_, facts) = completion.output.expect("facts of an unproven scan");
+    assert_eq!(facts.codec(), Some("hevc"));
+    assert_eq!(facts.scan_type(), ScanType::Unknown);
+
+    let unasked =
+        match admitted_static_probe_fixture(14, false, AdmittedProbePurpose::Decoder).await {
+            Ok(completion) => completion,
+            Err(failure) => panic!("unasked refinement lost its close: {}", failure.error),
+        };
+    assert!(matches!(
+        unasked.output,
+        Err(DecodeFactError::InvalidFacts(_))
+    ));
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires the packaged static FFprobe and independently authored Progressive Profile 7 control"]

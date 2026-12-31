@@ -6424,6 +6424,9 @@ struct FreshFactSeed {
     facts: Result<DecodeFacts, DecodeFactError>,
     key: CacheKey,
     replace_cached: bool,
+    /// The one admitted scan refinement already joined. Facts that are still
+    /// `Unknown` are then final, as they are after an ordinary refinement.
+    scan_settled: bool,
 }
 
 struct CollectedProbe {
@@ -6797,6 +6800,7 @@ impl DecodeFactCache {
             facts: prepared.facts,
             key: prepared.key,
             replace_cached: false,
+            scan_settled: false,
         });
         self.get_or_probe(probe, source, catalog, selected_stream, budget, cancelled)
             .await
@@ -6942,8 +6946,18 @@ impl DecodeFactCache {
             #[cfg(not(target_os = "linux"))]
             let refinement = skipped();
 
+            #[cfg(target_os = "linux")]
+            let scan_settled = refinement
+                .as_ref()
+                .and_then(FixedProbeRefinementClosed::joined_root)
+                .is_some();
+            #[cfg(not(target_os = "linux"))]
+            let scan_settled = false;
+            // Many HEVC streams set no progressive flags. A refinement that
+            // ran and proved nothing leaves the scan type Unknown, which every
+            // ordinary start plans with; only an unasked one is refused here.
             // The original P plan still has no interlace measurement root.
-            if needs_hevc_scan_refinement(&facts)
+            if (needs_hevc_scan_refinement(&facts) && !scan_settled)
                 || matches!(facts.scan_type(), ScanType::Interlaced(_))
             {
                 return Ok((
@@ -6955,17 +6969,13 @@ impl DecodeFactCache {
                 ));
             }
             let mut decoder_source = source;
-            #[cfg(target_os = "linux")]
-            let replace_cached = refinement
-                .as_ref()
-                .and_then(FixedProbeRefinementClosed::joined_root)
-                .is_some();
-            #[cfg(not(target_os = "linux"))]
-            let replace_cached = false;
+            // Only a proof replaces what an earlier probe cached.
+            let replace_cached = scan_settled && !needs_hevc_scan_refinement(&facts);
             decoder_source.seed = Some(FreshFactSeed {
                 facts: Ok(facts),
                 key,
                 replace_cached,
+                scan_settled,
             });
             let refined = self
                 .get_or_probe_inner(
@@ -8235,7 +8245,7 @@ async fn collect_platform(
     if let Some(seed) = seed {
         if admitted_original_collector
             && seed.facts.as_ref().is_ok_and(|facts| {
-                needs_hevc_scan_refinement(facts)
+                (needs_hevc_scan_refinement(facts) && !seed.scan_settled)
                     || matches!(facts.scan_type(), ScanType::Interlaced(_))
             })
         {
@@ -8243,15 +8253,20 @@ async fn collect_platform(
                 "selected source requires additional native probe roots".to_owned(),
             ));
         }
-        let facts = refine_scan_type(
-            probe,
-            source_fd,
-            seed.facts?,
-            launch_deadline,
-            cancelled,
-            work,
-        )
-        .await?;
+        let facts = if seed.scan_settled {
+            // Asking again would start a child the admitted plan never armed.
+            seed.facts?
+        } else {
+            refine_scan_type(
+                probe,
+                source_fd,
+                seed.facts?,
+                launch_deadline,
+                cancelled,
+                work,
+            )
+            .await?
+        };
         drop(source_offset);
         return projection.finish(Ok(facts), &[], &probe.reporter);
     }
