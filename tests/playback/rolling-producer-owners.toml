@@ -3284,7 +3284,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # catalogue:audio-sample-entry stored-probe walk beside the field-order walk;
 # it runs under the same JobManager lifetime, holds its own walk lease and
 # ends for good once its done-stamp is set. No process.
-"crates/plurxd-app/src/job_manager.rs" = 28
+# 28 -> 29 (stranded Dolby Vision films): settling a lost conversion watches
+# its file and slot leases, as a cleanup pass does, and aborts the watcher
+# when it returns. No process.
+"crates/plurxd-app/src/job_manager.rs" = 29
 "crates/plurxd-app/src/library_search.rs" = 6
 "crates/plurxd-app/src/library_search/semantic.rs" = 3
 "crates/plurxd-app/src/library_search/semantic_work.rs" = 1
@@ -3294,6 +3297,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-app/src/sharing_asset_client.rs" = 1
 "crates/plurxd-app/src/sharing_client.rs" = 4
 "crates/plurxd-app/src/sharing_playback_client.rs" = 3
+# Stranded films, test-only: the joined runs of a publication stopped at each step.
+"crates/plurxd-app/src/state/dv_lost_tests.rs" = 1
 "crates/plurxd-app/src/state/output_preparation_drain_tests.rs" = 2
 "crates/plurxd-app/src/state/store_metrics_tests.rs" = 1
 "crates/plurxd-app/src/state/tests.rs" = 17
@@ -3458,7 +3463,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/copyseg.rs" = 7
 "crates/plurxd-media-core/src/decode_facts/tests.rs" = 1
 # Main 7dfcde82b merge: the effort's admitted opener jobs plus main's media-pool fence test task (4 -> 5).
-"crates/plurxd-media-core/src/dv_disk.rs" = 17
+"crates/plurxd-media-core/src/dv_disk.rs" = 16
+"crates/plurxd-media-core/src/dv_disk/exclusive_rename.rs" = 1
+# Whether the folder of a lost film is gone: one awaited look at the directory, bounded by its call. No process.
+"crates/plurxd-media-core/src/dv_disk/lost.rs" = 1
+"crates/plurxd-media-core/src/dv_disk/publication_tests.rs" = 1
 "crates/plurxd-media-core/src/dv_disk/tests.rs" = 3
 "crates/plurxd-media-core/src/dv_runtime.rs" = 2
 "crates/plurxd-media-core/src/dv_segment.rs" = 12
@@ -5449,6 +5458,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-app/src/sharing_client.rs" = 10
 "crates/plurxd-app/src/sharing_direct_client.rs" = 5
 "crates/plurxd-app/src/sharing_playback_client.rs" = 11
+# Stranded films, test-only: 50 ms so that a file time moves on before a rename.
+"crates/plurxd-app/src/state/dv_lost_tests.rs" = 1
 "crates/plurxd-app/src/state/fragment_index_validation_tests.rs" = 1
 "crates/plurxd-app/src/state/output_preparation_drain_tests.rs" = 10
 "crates/plurxd-app/src/state/tests.rs" = 43
@@ -5557,7 +5568,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/tests/route_view.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 13
 "crates/plurxd-http/src/http/images/tests.rs" = 5
-"crates/plurxd-http/src/http/images_worker.rs" = 4
+"crates/plurxd-http/src/http/images_worker.rs" = 8
 "crates/plurxd-http/src/http/internal_activity.rs" = 4
 "crates/plurxd-http/src/http/internal_auth_revocation.rs" = 6
 "crates/plurxd-http/src/http/internal_clock.rs" = 12
@@ -5682,7 +5693,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/decode_facts/tests.rs" = 6
 "crates/plurxd-media-core/src/dv_disk.rs" = 7
 "crates/plurxd-media-core/src/dv_disk/capacity.rs" = 7
-"crates/plurxd-media-core/src/dv_disk/capacity_tests.rs" = 6
+"crates/plurxd-media-core/src/dv_disk/capacity_tests.rs" = 16
 "crates/plurxd-media-core/src/dv_disk/tests.rs" = 4
 "crates/plurxd-media-core/src/dv_runtime.rs" = 8
 "crates/plurxd-media-core/src/dv_segment.rs" = 15
@@ -5710,7 +5721,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # wait after the first live packet drops the timer before sink cancellation.
 "crates/plurxd-media-core/src/live_tv/dvr/tests.rs" = 14
 "crates/plurxd-media-core/src/live_tv/resource.rs" = 8
-"crates/plurxd-media-core/src/live_tv/tests.rs" = 105
+"crates/plurxd-media-core/src/live_tv/tests.rs" = 109
 "crates/plurxd-media-core/src/live_tv/videotoolbox_tests.rs" = 4
 "crates/plurxd-media-core/src/macos_video.rs" = 8
 "crates/plurxd-media-core/src/macos_video/p5.rs" = 1
@@ -5874,7 +5885,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 22
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 47
 "crates/plurxd-media-core/src/vod/tests/copied_audio.rs" = 2
-"crates/plurxd-media-core/src/vod/tests/copy_preparation.rs" = 14
+"crates/plurxd-media-core/src/vod/tests/copy_preparation.rs" = 16
 "crates/plurxd-media-core/src/vod/tests/encoded_preparation.rs" = 1
 # Both test binaries wait for a held child to exit with a bounded deadline.
 "crates/plurxd-media-core/src/vod/tests/finite_software.rs" = 7
@@ -10102,7 +10113,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd-admission/src/waitpool.rs" = 2
 "crates/plurxd-http/src/background_jobs/daemon_tests.rs" = 1
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 1
-"crates/plurxd-http/src/http/images_worker.rs" = 1
+"crates/plurxd-http/src/http/images_worker.rs" = 2
 "crates/plurxd-http/src/http/remote/owner.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 2
 "crates/plurxd-http/src/lib.rs" = 1
@@ -10110,6 +10121,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd-http/src/sharing_node.rs" = 1
 "crates/plurxd-media-core/src/dv_disk.rs" = 1
 "crates/plurxd-media-core/src/dv_disk/capacity_tests.rs" = 1
+"crates/plurxd-media-core/src/dv_disk/nfs_lab.rs" = 1
 "crates/plurxd-media-core/src/dv_segment.rs" = 1
 "crates/plurxd-media-core/src/dv_segment/window_run.rs" = 2
 "crates/plurxd-media-core/src/ffmpeg/tests.rs" = 3

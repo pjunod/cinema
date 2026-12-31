@@ -16758,6 +16758,52 @@ async fn dv_disk_admin_api_queues_once_and_reports_durable_progress() {
         orphaned["recovery_guards"]["orphans"][0]["recovery_path"],
         recovery_path
     );
+    // The deletion left a record, which is told only once it is in trouble.
+    assert_eq!(orphaned["lost_conversions"], json!([]));
+    let path = "/dv-api/profile7.mkv";
+    assert!(state
+        .store
+        .settle_dv_lost_conversion(file, path, Some("the folder is empty"))
+        .await
+        .expect("trouble"));
+    let (_, lost) = call(&app, get("/api/v1/dv-conversions", Some(&admin))).await;
+    assert_eq!(
+        lost["lost_conversions"],
+        json!([{ "path": path, "reason": "the folder is empty" }])
+    );
+    assert_eq!(lost["lost_conversions_truncated"], false);
+    // One more than a page, and then a page.
+    let limit = plurx_core::store::DV_LOST_CONVERSION_READ_MAX;
+    for film in 0..limit {
+        let path = format!("/dv-api/{film}.mkv");
+        let file = state
+            .store
+            .upsert_file(movie, &path, 8_000, 100, &probe)
+            .await
+            .expect("file");
+        state
+            .store
+            .queue_dv_conversion(file, 1)
+            .await
+            .expect("queued");
+        state.store.delete_files(&[file]).await.expect("deleted");
+        assert!(state
+            .store
+            .settle_dv_lost_conversion(file, &path, Some("the folder is empty"))
+            .await
+            .expect("trouble"));
+    }
+    for is_truncated in [true, false] {
+        let (_, lost) = call(&app, get("/api/v1/dv-conversions", Some(&admin))).await;
+        let listed = lost["lost_conversions"].as_array().expect("list");
+        assert_eq!(listed.len() as i64, limit);
+        assert_eq!(lost["lost_conversions_truncated"], is_truncated);
+        state
+            .store
+            .settle_dv_lost_conversion(file, path, None)
+            .await
+            .expect("settled");
+    }
 }
 
 #[tokio::test]

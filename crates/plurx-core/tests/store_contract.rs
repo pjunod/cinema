@@ -123,6 +123,8 @@ mod claim_selection;
 mod delegation;
 #[path = "store_contract/device_sign_ins.rs"]
 mod device_sign_ins;
+#[path = "store_contract/dv_lost_conversions.rs"]
+mod dv_lost_conversions;
 #[path = "store_contract/dv_refit_jobs.rs"]
 mod dv_refit_jobs;
 #[path = "store_contract/dv_title_jobs.rs"]
@@ -267,7 +269,7 @@ use plurx_core::store::{
     ReconcileOutcome, RootFingerprintStatus, SeriesHintOutcome, SqliteStore, Store,
     ANALYSIS_LIFECYCLE_METRICS, ANALYSIS_METRIC_COMPONENTS, ANALYSIS_METRIC_PRIORITIES,
     ANALYSIS_METRIC_STATES, ANALYSIS_METRIC_TRIGGERS, DV_CONVERSION_LEDGER_READ_MAX,
-    DV_RECOVERY_GUARD_READ_MAX,
+    DV_ORIGINAL_KEPT_ANYWAY, DV_RECOVERY_GUARD_READ_MAX,
 };
 #[cfg(feature = "hiqlite-contract-tests")]
 use plurx_core::store::{
@@ -440,7 +442,7 @@ const DV_CONVERSION_METHODS: &[&str] = &[
     "queue_dv_conversion",
     "queue_library_dv_conversion_batch",
     "dv_conversion_candidates",
-    "dv_committed_cleanup_candidate",
+    "dv_committed_cleanup_candidates",
     "dv_recovery_guard",
     "dv_recovery_guard_by_id",
     "dv_recovery_guard_orphans",
@@ -456,6 +458,10 @@ const DV_CONVERSION_METHODS: &[&str] = &[
     "mark_dv_conversion_committed_with_guard",
     "advance_dv_recovery_guard",
     "delete_dv_recovery_guard",
+    "dv_lost_conversions",
+    "settle_dv_lost_conversion",
+    "retire_dv_recovery_guard_intent",
+    "note_dv_conversion_held",
     "mark_dv_conversion_failed",
 ];
 const USER_METHODS: &[&str] = &[
@@ -1252,6 +1258,9 @@ const FENCED_PUBLICATION_METHODS: &[&str] = &[
     "mark_dv_conversion_committed_with_guard_fenced",
     "advance_dv_recovery_guard_fenced",
     "delete_dv_recovery_guard_fenced",
+    "settle_dv_lost_conversion_fenced",
+    "retire_dv_recovery_guard_intent_fenced",
+    "note_dv_conversion_held_fenced",
     "mark_dv_conversion_failed_fenced",
 ];
 const METRICS_METHODS: &[&str] = &[
@@ -1413,6 +1422,33 @@ impl StrandedFieldOrder {
                 );
             }
         }
+    }
+
+    /// Delete a row behind the Store, with the cascades that the Store has.
+    async fn delete(&self, table: &str, id: i64) {
+        let deleted = match self {
+            Self::Sqlite(path) => {
+                let connection = rusqlite::Connection::open(path).expect("raw SQLite connection");
+                connection
+                    .busy_timeout(Duration::from_secs(5))
+                    .expect("raw SQLite busy timeout");
+                connection
+                    .pragma_update(None, "foreign_keys", true)
+                    .expect("raw SQLite cascades");
+                connection
+                    .execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])
+                    .expect("raw SQLite deletion")
+            }
+            #[cfg(feature = "hiqlite-contract-tests")]
+            Self::Hiqlite(client) => client
+                .execute(
+                    format!("DELETE FROM {table} WHERE id = $1"),
+                    hiqlite::params!(id),
+                )
+                .await
+                .expect("raw replicated deletion"),
+        };
+        assert_eq!(deleted, 1, "{table}");
     }
 }
 
@@ -16052,6 +16088,22 @@ async fn replicated_v5_store_migrates_atomically_through_v11_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             // The Dolby Vision columns are v19's, so a fixture claiming an
             // earlier version has to give them back. Every fixture here is
@@ -17381,6 +17433,22 @@ async fn replicated_v23_store_migrates_the_conversion_ledger_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "CREATE TABLE dv_conversions (
@@ -18507,6 +18575,22 @@ async fn replicated_v6_store_migrates_atomically_to_v11_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -18710,6 +18794,22 @@ async fn replicated_v7_store_migrates_atomically_to_v11_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -18899,6 +18999,22 @@ async fn replicated_v8_store_migrates_exactly_to_v11_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -19092,6 +19208,22 @@ async fn replicated_v9_store_migrates_exactly_to_v11_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -19364,6 +19496,22 @@ async fn replicated_v10_store_migrates_exactly_to_current_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -19596,6 +19744,22 @@ async fn replicated_v11_and_v12_migrations_are_atomic_restartable_and_stepwise()
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -19826,6 +19990,22 @@ async fn replicated_v11_and_v12_migrations_are_atomic_restartable_and_stepwise()
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -20348,6 +20528,22 @@ async fn replicated_analysis_schema_bootstrap_and_stale_marker_retries_are_idemp
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             ("DROP TABLE media_session_preparations", hiqlite::params!()),
             (
@@ -22098,6 +22294,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "device_sign_ins",
             "dv_active_area",
             "dv_conversions",
+            "dv_lost_conversions",
             "dv_recovery_guards",
             "dvr_recordings",
             "dvr_reminders",
@@ -24555,23 +24752,36 @@ fn contract_inventory_matches_every_store_method() {
     // BACKGROUND_JOB_METHODS, covered on both backends by the supersession
     // case in store_contract/dv_refit_jobs.rs.
     // No new trait or supertrait of `Store`.
-    // 721 -> 722: `offer_library_work` admits the scan request every node's DVR
+    // 721 -> 725: `note_dv_conversion_held` and `retire_dv_recovery_guard_intent`
+    // on `DvConversionStore`, each with its fenced form. Named in
+    // DV_CONVERSION_METHODS and FENCED_PUBLICATION_METHODS, covered by
+    // dv_conversion_contract_runs_through_dyn_store and its fenced sibling. No
+    // new trait or supertrait of `Store`.
+    // 725 -> 728: what the deletion of a film leaves of its unfinished Dolby
+    // Vision conversion. `dv_lost_conversions` pages the records that the
+    // delete triggers write; `settle_dv_lost_conversion` ends one or says why
+    // it cannot be ended yet, and `settle_dv_lost_conversion_fenced` does so
+    // under the lease. Covered on both backends by
+    // dv_lost_conversions::lost_dv_conversions_are_paged_noted_and_settled_only_under_the_lease.
+    // No new trait or supertrait of `Store`.
+    // 728 -> 729: `offer_library_work` admits the scan request every node's DVR
     // sweep repeats, once per interval. Named in BACKGROUND_JOB_METHODS, covered
     // on both backends by
     // background_library_offers_from_every_node_run_once_per_interval. No new
     // trait or supertrait of `Store`.
-    // 722 -> 723: `title_logos` reads the logos of a whole page of titles in
+    // 729 -> 730: `title_logos` reads the logos of a whole page of titles in
     // one statement, for Home. Named in MEDIA_METHODS, covered on both
     // backends by title_logos_follow_the_current_match_and_are_asked_once.
-    // 723 -> 724: `want_reader_for_analysis_coordination` asks for a reader
+    // No new trait or supertrait of `Store`.
+    // 730 -> 731: `want_reader_for_analysis_coordination` asks for a reader
     // for the copy index a viewer's start wants. Named in
     // BACKGROUND_JOB_METHODS, covered on both backends by
     // reader_turns::a_plays_copy_index_gets_the_next_reader_on_every_backend.
-    // 724 -> 725: `user_has_open_adaptive_playback` says why an account's
+    // 731 -> 732: `user_has_open_adaptive_playback` says why an account's
     // deletion was refused. Named in USER_METHODS, covered on both backends by
     // account_retirement_rejects_active_adaptive_work_and_keeps_closed_receipts
     // and deleting_an_account_keeps_closed_adaptive_history_and_every_fence.
-    // 725 -> 727: renew_analysis_coordination and analysis_phase_turn_is_over, the
+    // 732 -> 734: renew_analysis_coordination and analysis_phase_turn_is_over, the
     // charge and the slice of a play's copy index. Exercised by
     // reader_turns::an_index_build_does_not_pay_for_a_plays_index_on_every_backend and
     // reader_turns::a_plays_index_stops_after_its_slice_when_others_wait_on_every_backend.
@@ -24586,7 +24796,7 @@ fn contract_inventory_matches_every_store_method() {
     // IDs and file paths for the duplicate-show finder. Named in MEDIA_METHODS,
     // covered on both backends by scan_identity_repair_contract. No new trait or
     // supertrait of `Store`.
-    assert_eq!(declared.len(), 730, "review the Store method count");
+    assert_eq!(declared.len(), 737, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -39324,6 +39534,10 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
             .await
             .expect("verified"));
         assert!(store
+            .note_dv_conversion_held(p7, Some(DV_ORIGINAL_KEPT_ANYWAY))
+            .await
+            .expect("overridden setting"));
+        assert!(store
             .mark_dv_conversion_committed(p7, Some("/contract/dv/p7.mkv.p7.orig"), 60_000, 105,)
             .await
             .expect("committed"));
@@ -39337,6 +39551,10 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
             .await
             .expect("second guardless cleanup candidate verified"));
         assert!(store
+            .note_dv_conversion_held(p7_race, Some("any other reason"))
+            .await
+            .expect("held reason before the commit"));
+        assert!(store
             .mark_dv_conversion_committed(
                 p7_race,
                 Some("/contract/dv/p7-race.mkv.p7.orig"),
@@ -39346,6 +39564,10 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
             .await
             .expect("second guardless cleanup candidate committed"));
 
+        for (file, error) in [(p7, Some(DV_ORIGINAL_KEPT_ANYWAY)), (p7_race, None)] {
+            let row = store.dv_conversion(file).await.expect("ledger");
+            assert_eq!(row.expect("row").error.as_deref(), error, "{backend}");
+        }
         let row = store.dv_conversion(p7).await.expect("ledger").expect("row");
         assert_eq!(row.state, DvConversionState::Committed, "{backend}");
         assert_eq!(row.el_type.as_deref(), Some("mel"), "{backend}");
@@ -39354,10 +39576,33 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
             .await
             .expect("terminal row"));
 
-        assert!(store
-            .mark_dv_conversion_running(p7_second, 81_000)
-            .await
-            .expect("second cleanup candidate running"));
+        // A queued or interrupted row can wait too, and says so until it runs.
+        for state in [DvConversionState::Queued, DvConversionState::Running] {
+            assert!(store
+                .note_dv_conversion_held(p7_second, Some("waits"))
+                .await
+                .expect("note an unstarted row"));
+            let row = store
+                .dv_conversion(p7_second)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(
+                (row.state, row.error.as_deref()),
+                (state, Some("waits")),
+                "{backend}"
+            );
+            assert!(store
+                .mark_dv_conversion_running(p7_second, 81_000)
+                .await
+                .expect("second cleanup candidate running"));
+            let row = store
+                .dv_conversion(p7_second)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(row.error, None, "{backend}");
+        }
         assert!(store
             .mark_dv_conversion_verified(p7_second, Some("fel"), 61_000)
             .await
@@ -39405,6 +39650,51 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
             )
             .await
             .expect("competing guard intent loses"));
+        // A row that will keep its original after all, before anything moved.
+        assert!(!store
+            .retire_dv_recovery_guard_intent(p7_second, &format!("competing-{guard_id}"))
+            .await
+            .expect("another guard's intent stays"));
+        assert!(store
+            .retire_dv_recovery_guard_intent(p7_second, &guard_id)
+            .await
+            .expect("retire recovery guard intent"));
+        assert_eq!(
+            store
+                .dv_recovery_guard_by_id(&guard_id)
+                .await
+                .expect("retired guard lookup"),
+            None,
+            "{backend}: a retired intent is not left as an orphan"
+        );
+        assert!(store
+            .note_dv_conversion_held(p7_second, Some("held for a reason"))
+            .await
+            .expect("held reason"));
+        let held = store
+            .dv_conversion(p7_second)
+            .await
+            .expect("held ledger")
+            .expect("held row");
+        assert_eq!(held.state, DvConversionState::Verified, "{backend}");
+        assert_eq!(
+            held.error.as_deref(),
+            Some("held for a reason"),
+            "{backend}"
+        );
+        assert!(held.recovery_guard.is_none(), "{backend}");
+        assert!(store
+            .note_dv_conversion_held(p7_second, None)
+            .await
+            .expect("clear held reason"));
+        assert!(!store
+            .note_dv_conversion_held(p7, Some("too late"))
+            .await
+            .expect("only a verified row is held"));
+        assert!(store
+            .begin_dv_recovery_guard(p7_second, &guard_id, &recovery_path, 106)
+            .await
+            .expect("record the intent again"));
         let guarded = store
             .dv_conversion(p7_second)
             .await
@@ -39450,38 +39740,45 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
             .await
             .expect("attached guard cannot advance"));
 
-        let first_cleanup = store
-            .dv_committed_cleanup_candidate(0)
+        let cleanups = store
+            .dv_committed_cleanup_candidates(0, 10)
             .await
-            .expect("first cleanup candidate")
-            .expect("first committed row");
-        assert_eq!(first_cleanup, p7, "{backend}");
-        let second_cleanup = store
-            .dv_committed_cleanup_candidate(first_cleanup)
-            .await
-            .expect("second cleanup candidate")
-            .expect("second committed row");
-        assert_eq!(second_cleanup, p7_race, "{backend}");
+            .expect("cleanup candidates");
         assert_eq!(
-            store
-                .dv_committed_cleanup_candidate(second_cleanup)
+            cleanups.iter().map(|row| row.file_id).collect::<Vec<_>>(),
+            [p7, p7_race],
+            "{backend}: committed rows, in order, but none that has a guard"
+        );
+        for cleanup in &cleanups {
+            let row = store
+                .dv_conversion(cleanup.file_id)
                 .await
-                .expect("exhausted cleanup cursor"),
-            None,
-            "{backend}: cleanup selector never wraps implicitly"
-        );
-        assert_eq!(
-            store
-                .dv_committed_cleanup_candidate(0)
+                .expect("committed ledger")
+                .expect("committed row");
+            let file = store
+                .get_file(cleanup.file_id)
                 .await
-                .expect("caller-driven cleanup wrap"),
-            Some(first_cleanup),
-            "{backend}: caller can wrap cleanup selection back to zero"
-        );
-        assert_ne!(
-            second_cleanup, p7_second,
-            "{backend}: an active recovery guard owns guarded committed scratch"
-        );
+                .expect("committed file")
+                .expect("committed file row");
+            assert_eq!(cleanup.queued_at_ms, row.queued_at_ms, "{backend}");
+            assert_eq!(cleanup.finished_at_ms, row.finished_at_ms, "{backend}");
+            assert_eq!(Some(cleanup.path.as_str()), file.path.to_str(), "{backend}");
+        }
+        for (after, limit, expected) in [
+            (0, 1, &cleanups[..1]),
+            (p7, 1, &cleanups[1..]),
+            (p7_race, 10, &[]),
+            (0, 0, &[]),
+        ] {
+            assert_eq!(
+                store
+                    .dv_committed_cleanup_candidates(after, limit)
+                    .await
+                    .expect("cleanup page"),
+                expected,
+                "{backend}: after {after}, at most {limit}; it never wraps by itself"
+            );
+        }
 
         assert_eq!(
             store
@@ -39791,14 +40088,6 @@ async fn dv_recovery_guard_fenced_contract_runs_through_dyn_store() {
                 .expect("queue fenced guard conversion"),
             QueueDvConversionOutcome::Queued(_)
         ));
-        assert!(store
-            .mark_dv_conversion_running(file_id, 80_000)
-            .await
-            .expect("running fenced guard conversion"));
-        assert!(store
-            .mark_dv_conversion_verified(file_id, Some("fel"), 60_000)
-            .await
-            .expect("verified fenced guard conversion"));
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -39816,6 +40105,23 @@ async fn dv_recovery_guard_fenced_contract_runs_through_dyn_store() {
         let guard_id = format!("fenced-guard-{backend}");
         let recovery_path = format!("/contract/dv-fenced-{backend}/.guard.mkv");
         let mut current = first.clone();
+        // The worker says why a row waits before it starts it.
+        for _ in ["queued", "running"] {
+            let replacement = publication_successor(&current);
+            assert!(store
+                .note_dv_conversion_held_fenced(file_id, Some("waits"), &current, &replacement)
+                .await
+                .expect("fenced reason of an unstarted row"));
+            current = replacement;
+            assert!(store
+                .mark_dv_conversion_running(file_id, 80_000)
+                .await
+                .expect("running fenced guard conversion"));
+        }
+        assert!(store
+            .mark_dv_conversion_verified(file_id, Some("fel"), 60_000)
+            .await
+            .expect("verified fenced guard conversion"));
         let replacement = publication_successor(&current);
         assert!(store
             .begin_dv_recovery_guard_fenced(
@@ -39842,6 +40148,39 @@ async fn dv_recovery_guard_fenced_contract_runs_through_dyn_store() {
                 .await,
             Err(StoreError::FenceRejected { .. })
         ));
+        let replacement = publication_successor(&current);
+        assert!(store
+            .retire_dv_recovery_guard_intent_fenced(file_id, &guard_id, &current, &replacement)
+            .await
+            .expect("fenced guard intent retirement"));
+        assert_eq!(
+            store
+                .dv_recovery_guard_by_id(&guard_id)
+                .await
+                .expect("retired guard lookup"),
+            None,
+            "{backend}"
+        );
+        current = replacement;
+        let replacement = publication_successor(&current);
+        assert!(store
+            .note_dv_conversion_held_fenced(file_id, Some("held"), &current, &replacement)
+            .await
+            .expect("fenced held reason"));
+        current = replacement;
+        let replacement = publication_successor(&current);
+        assert!(store
+            .begin_dv_recovery_guard_fenced(
+                file_id,
+                &guard_id,
+                &recovery_path,
+                now,
+                &current,
+                &replacement,
+            )
+            .await
+            .expect("fenced guard intent again"));
+        current = replacement;
         let replacement = publication_successor(&current);
         assert!(store
             .mark_dv_conversion_committed_with_guard_fenced(
@@ -39891,6 +40230,71 @@ async fn dv_recovery_guard_fenced_contract_runs_through_dyn_store() {
             .delete_dv_recovery_guard_fenced(&guard_id, &current, &replacement)
             .await
             .expect("fenced guard ledger deletion"));
+        current = replacement;
+
+        // One that keeps its original against the setting still says so.
+        let path = format!("/contract/dv-fenced-{backend}/kept.mkv");
+        let probe = ProbeResult {
+            container: Some("mkv".to_owned()),
+            dolby_vision: DolbyVisionFacts {
+                profile: Some(7),
+                level: Some(6),
+                bl_compat_id: Some(6),
+                el_present: Some(true),
+                rpu_present: Some(true),
+                in_band_only: false,
+            },
+            ..Default::default()
+        };
+        let kept = store
+            .upsert_file(item, &path, 80_000, 1, &probe)
+            .await
+            .expect("kept file");
+        assert!(matches!(
+            store.queue_dv_conversion(kept, 1).await.expect("queue"),
+            QueueDvConversionOutcome::Queued(_)
+        ));
+        assert!(store
+            .mark_dv_conversion_running(kept, 80_000)
+            .await
+            .expect("running"));
+        assert!(store
+            .mark_dv_conversion_verified(kept, Some("fel"), 60_000)
+            .await
+            .expect("verified"));
+        let replacement = publication_successor(&current);
+        assert!(store
+            .note_dv_conversion_held_fenced(
+                kept,
+                Some(DV_ORIGINAL_KEPT_ANYWAY),
+                &current,
+                &replacement,
+            )
+            .await
+            .expect("overridden setting"));
+        current = replacement;
+        let replacement = publication_successor(&current);
+        let original = format!("{path}.p7.orig");
+        assert!(store
+            .mark_dv_conversion_committed_fenced(
+                kept,
+                Some(&original),
+                60_000,
+                now,
+                &current,
+                &replacement,
+            )
+            .await
+            .expect("fenced commit"));
+        let row = store.dv_conversion(kept).await.expect("ledger");
+        let row = row.expect("row");
+        assert_eq!(row.state, DvConversionState::Committed, "{backend}");
+        assert_eq!(row.original_path, Some(original), "{backend}");
+        assert_eq!(
+            row.error.as_deref(),
+            Some(DV_ORIGINAL_KEPT_ANYWAY),
+            "{backend}"
+        );
     })
     .await;
 }
