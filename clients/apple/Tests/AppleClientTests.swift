@@ -5158,6 +5158,7 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(RemoteSkipInterval.seconds(requested: -5), 10)
         XCTAssertEqual(RemoteSkipInterval.seconds(requested: .nan), 10)
         XCTAssertEqual(RemoteSkipInterval.seconds(requested: .infinity), 10)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: 1e18), 86_400, "an absurd distance cannot overflow the film clock")
 
         let source = try playerControllerSource()
         for command in ["commands.skipBackwardCommand.addTarget", "commands.skipForwardCommand.addTarget"] {

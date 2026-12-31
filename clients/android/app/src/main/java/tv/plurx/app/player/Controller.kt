@@ -1199,8 +1199,8 @@ class Controller internal constructor(
     /** The film as the system session presents it: the same clock, length
      * and seek entry points the player screen uses. */
     private val sessionFilm = object : FilmTransport {
-        override fun positionMs(): Long = playbackIntent.positionForPlaybackIntent(realPosition())
-        override fun durationMs(): Long = plan.durationMs
+        override fun positionMs(): Long = positionForPlaybackIntent()
+        override fun durationMs(): Long = plan.durationMs.takeIf { it > 0 } ?: knownDurationMs() ?: 0L
         override fun seekTo(filmMs: Long) = this@Controller.seekTo(filmMs)
         override fun seekBy(deltaMs: Long) = this@Controller.seekBy(deltaMs)
     }
@@ -9536,11 +9536,14 @@ internal fun autoViewerTransport(delegate: Player, isCurrent: () -> Boolean, fil
 
     override fun seekTo(positionMs: Long) { if (isCurrent()) film.seekTo(positionMs) }
     override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
-        // An unset position asks for the item's default position, which is
-        // the delegate's to resolve.
-        if (positionMs == C.TIME_UNSET) super.seekTo(mediaItemIndex, positionMs)
-        else if (isCurrent()) film.seekTo(positionMs)
+        // An unset position asks for the item's default position. A film's
+        // is its start; a growing delivery's would be its newest edge.
+        if (isCurrent()) film.seekTo(if (positionMs == C.TIME_UNSET) 0L else positionMs)
     }
+    override fun seekToDefaultPosition() { if (isCurrent()) film.seekTo(0L) }
+    override fun seekToDefaultPosition(mediaItemIndex: Int) { if (isCurrent()) film.seekTo(0L) }
+    override fun seekToPrevious() { if (isCurrent()) film.seekTo(0L) }
+    override fun seekToPreviousMediaItem() { if (isCurrent()) film.seekTo(0L) }
     override fun seekBack() { if (isCurrent()) film.seekBy(-PlayerInputPolicy.SKIP_STEP_MS) }
     override fun seekForward() { if (isCurrent()) film.seekBy(PlayerInputPolicy.SKIP_STEP_MS) }
     override fun getSeekBackIncrement(): Long = PlayerInputPolicy.SKIP_STEP_MS

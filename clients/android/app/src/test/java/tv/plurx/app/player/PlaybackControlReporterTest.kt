@@ -1990,9 +1990,18 @@ class DisplayAwareAutoEvidenceTest {
         assertEquals(7_000L, filmBufferedPositionMs(5_000L, 2_000L, 0L))
         assertEquals(6_000L, filmBufferedPositionMs(5_000L, 2_000L, 6_000L))
         assertEquals(5_000L, filmBufferedPositionMs(5_000L, -1L, 6_000L))
+        // A film's default position is its start. The delegate's would be
+        // the newest edge of a growing delivery, or an unpublished jump.
         forwarded.clear()
+        seeks.clear()
         wrapper.seekTo(0, androidx.media3.common.C.TIME_UNSET)
-        assertEquals(listOf("seekTo"), forwarded, "the default position is the delegate's to resolve")
+        wrapper.seekToDefaultPosition()
+        wrapper.seekToDefaultPosition(0)
+        wrapper.seekToPrevious()
+        wrapper.seekToPreviousMediaItem()
+        assertEquals(List(5) { "to 0" }, seeks)
+        assertTrue(forwarded.none { it.startsWith("seek") }, "no default or previous seek reaches the delegate: $forwarded")
+        seeks.clear()
         current = false
         wrapper.play()
         wrapper.pause()
@@ -2002,7 +2011,7 @@ class DisplayAwareAutoEvidenceTest {
         wrapper.seekForward()
         assertEquals(listOf(true, false, false, true), commands)
         assertTrue(intent.playbackRequested, "stale wrapper cannot pause the successor")
-        assertEquals(4, seeks.size, "stale wrapper cannot seek the successor")
+        assertEquals(0, seeks.size, "stale wrapper cannot seek the successor")
 
         val manifest = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1.000000,\nseg00000.m4s\n#EXTINF:1.000000,\nseg00001.m4s\n#EXT-X-ENDLIST\n"
         assertTrue(autoImmutableVodPlaylist(manifest.toByteArray()))
