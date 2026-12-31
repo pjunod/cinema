@@ -1,8 +1,0 @@
-# Up from the rows, or from Retry above them, could pass Resume.
-[[fixes]]
-id = "apple.tv-encore-home-up-reaches-resume"
-commits = ["80f0a4deb8189c4cb621dbdbc7610d894c19f4e6"]
-source = "clients/apple/Sources/EncoreTVHome.swift"
-source_anchor = ".overlay(alignment: .top) { bandReturn.offset(y: -30) }"
-test = "clients/apple/UITests/TVEncoreBrowseNavigationTests.swift"
-test_anchor = "func testUpFromRetryReachesResume() throws {"
