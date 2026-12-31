@@ -90,6 +90,7 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 | [S11-INTERNAL-ROLLING-CELLS-2026-10-02.md](S11-INTERNAL-ROLLING-CELLS-2026-10-02.md) | Sanitized source/digest ledger for 16 internal rolling cells, failed attempts and public/film/device qualification limits. | done |
 | [Process output and probe bounds](PROCESS-OUTPUT-CAPTURE-AND-SCAN-PROBE-BOUNDS.md) | DV Profile 5 refusal and dead media-origin probe; `output_job_owned` repair, caller audit and bounded library scan probe. | built |
 | [MEDIA-BODY-BUFFERS.md](MEDIA-BODY-BUFFERS.md) | Storage-read sizing and implemented HLS batch coordination with unchanged 4 KiB delivery proof; ownership, regression contracts and remaining throughput evidence. | open |
+| [SLOW-DELIVERY-LOG.md](SLOW-DELIVERY-LOG.md) | The log line for a video piece that reaches a device slower than it plays, and how to read its connection figures. | live |
 | [MEDIA-WRITE-STALL-GUARD.md](MEDIA-WRITE-STALL-GUARD.md) | HLS pump timers free handles, not sockets; transport write-stall guard, disabled by default with Developer prerequisites. | open |
 | [DV-STRIP-TRIAL-PROBE.md](DV-STRIP-TRIAL-PROBE.md) | Two-second per-file `dovi_rpu=strip` trial, unit-type fallback for unreadable SEI and `probe_json` verdict consumed by argv builders. | open |
 | [ENCODED-VOD-HOLD-AND-RELEASE.md](ENCODED-VOD-HOLD-AND-RELEASE.md) | SIGSTOP hold past encoded ahead horizon, low-water release via `Admissions::live_is_waiting`, scheduler tests first. | open |

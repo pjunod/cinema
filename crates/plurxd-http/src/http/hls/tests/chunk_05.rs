@@ -839,6 +839,43 @@ async fn a_vod_body_counts_its_delivered_bytes_where_they_leave() {
     );
 }
 
+/// A slow link is judged against how long the bytes play, so the VOD answer
+/// has to carry its plan's duration out with it.
+#[tokio::test]
+async fn a_vod_range_carries_its_share_of_the_playing_time() {
+    let dir = crate::test_tempdir().expect("VOD HTTP directory");
+    let fixture = HlsDeliveryFixture::publish(dir.path(), "rolling-unused").await;
+    let session_id = "vod-playing-time";
+    let owner = install_vod_http_session(&fixture, dir.path(), session_id).await;
+    let path = dir.path().join("timed.m4s");
+    tokio::fs::write(&path, vec![7_u8; 8 * 1024])
+        .await
+        .expect("VOD object");
+    let mut ready = vod_ready(&path, 8 * 1024).await;
+    ready.observed_media_duration_ms = Some(6_000);
+    let headers = RelayHeaders {
+        range: Some("bytes=0-4095".to_owned()),
+        ..RelayHeaders::default()
+    };
+    let response = vod_segment_response(
+        &fixture.state,
+        session_id,
+        "seg00004.m4s",
+        &headers,
+        ready,
+        owner,
+    )
+    .await
+    .expect("VOD response");
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let response =
+        super::super::slow_delivery::mark(response, session_id, "seg00004.m4s");
+    assert_eq!(
+        super::super::slow_delivery::marked(&response),
+        Some(("seg00004.m4s".to_owned(), Some(Duration::from_secs(3))))
+    );
+}
+
 /// An abandoned body credits exactly what the client actually took.
 ///
 /// A viewer who walks away mid-segment must not leave behind a rate built
@@ -1598,6 +1635,13 @@ async fn an_abandoned_segment_body_is_recorded_as_response_dropped() {
     )
     .await
     .expect("segment response");
+    let (object, playing_time) =
+        super::super::slow_delivery::marked(&response).expect("a watched video piece");
+    assert_eq!(object, "seg00002.m4s");
+    assert!(
+        playing_time.is_some_and(|time| !time.is_zero()),
+        "a rolling segment knows how long it plays: {playing_time:?}"
+    );
     let mut stream = response.into_body().into_data_stream();
     let first = stream
         .next()
