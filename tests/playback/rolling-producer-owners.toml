@@ -5584,7 +5584,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Split negotiation bounds the existing quorum capability observation
 # inside the public start deadline.
 # The sixteenth bounds the wait for a client named after the trial; test-only.
-"crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 16
+# The seventeenth delays one fake trial, so its refusal comes late; test-only.
+"crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 17
 "crates/plurxd-http/src/http/hls/tests/relayed_read_hold.rs" = 5
 "crates/plurxd-http/src/http/hls/tests/route_view.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 13
