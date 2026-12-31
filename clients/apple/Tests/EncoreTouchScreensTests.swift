@@ -860,6 +860,43 @@ final class EncoreTouchScreensTests: XCTestCase {
         await controller.stop()
     }
 
+    /// A stop that comes while a join gives back the session before it: the
+    /// channel being joined does not start after all.
+    func testAStopWhileTheLastSessionIsGivenBackStartsNothing() async throws {
+        let channels = serveChannels(), now = Int64(Date().timeIntervalSince1970 * 1_000)
+        serve(LibraryChannelResolved(
+            source: "local", channelId: "harbor", definitionRevision: 1, generationId: "g",
+            occurrence: LibraryChannelOccurrence(cycle: 0, ordinal: 1), serverNowMs: now, startsAtMs: now - 60_000, endsAtMs: now + 3_600_000,
+            itemId: 501, fileId: 501, positionMs: 60_000,
+            capabilities: LibraryChannelCapabilities(joinSchedule: true, watchFromStart: true, seekWhileFollowing: false, record: false)),
+              at: "/library-channels/harbor/resolve")
+        serve(Decision(fileId: 501, method: "direct_play", playUrl: "/file"), at: "/files/501/decision")
+        func answer(_ session: String, join: Int) {
+            serve(LibraryChannelSession(
+                playback: HlsStart(sessionId: session, playlistUrl: "/hls/\(session)/index.m3u8"),
+                libraryChannel: LibraryChannelPlaybackPurpose(channelId: "harbor", generationId: "g", cycle: 0, ordinal: 1, tuneSequence: UInt64(join),
+                                                              startsAtMs: now - 60_000, endsAtMs: now + 3_600_000)), at: "/library-channels/harbor/sessions")
+        }
+        let controller = LibraryChannelPlayerController(), model = fixtureModel()
+        defer { withExtendedLifetime(model) {} }
+        await controller.load(model: model) // stops once
+        answer("first", join: 2)
+        await controller.tune(channels[0])
+        XCTAssertEqual(controller.watching?.id, "harbor")
+
+        EncoreTouchHTTP.silent = ["/hls/first"]
+        answer("second", join: 3)
+        let join = Task { await controller.tune(channels[0]) }
+        for _ in 0..<3_000 where !EncoreTouchHTTP.isHeld("/hls/first") { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(EncoreTouchHTTP.isHeld("/hls/first"), "The session before is given back")
+        await controller.stop()
+        EncoreTouchHTTP.release("/hls/first")
+        await join.value
+        XCTAssertNil(controller.watching)
+        XCTAssertNil(controller.player.currentItem)
+        XCTAssertFalse(controller.busy)
+    }
+
     /// A stopped channel that is deleted is not offered again.
     func testADeletedChannelIsNotOfferedAgain() throws {
         let screen = try showPlaying()

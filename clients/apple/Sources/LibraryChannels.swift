@@ -466,6 +466,8 @@ final class LibraryChannelPlayerController: ObservableObject {
             let oldSession = sessionId
             sessionId = started.playback.sessionId
             if let oldSession { await model.endHlsSession(oldSession) }
+            // Stopped or tuned again meanwhile, and that has the new session to end.
+            guard expected == tuneSequence else { return }
             resolved = occurrence
             watching = channel
             title = programmes.first(where: {
