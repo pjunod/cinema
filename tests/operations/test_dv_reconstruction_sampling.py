@@ -189,7 +189,8 @@ class DvReconstructionSamplingTests(unittest.TestCase):
         segment = (ROOT / "crates/plurxd-media-core/src/dv_segment.rs").read_text()
         exit_error = segment[segment.index("fn helper_exit_error("):]
         exit_error = exit_error[:exit_error.index("\n}\n")]
-        self.assertIn('"{name} refused segment: {stderr}"', exit_error)
+        self.assertIn('"{name} refused segment{detail}"', exit_error)
+        self.assertIn('format!(": {detail}")', exit_error)
         self.assertIn("stderr.trim()", exit_error)
         call = segment.index("Err(helper_exit_error(name, status.code(), &stderr))")
         self.assertIn("String::from_utf8_lossy(&stderr)", segment[call - 200:call])

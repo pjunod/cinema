@@ -163,6 +163,26 @@ export_for_test_support! {
     }
 }
 
+/// Why a held source could not be checked against its scan. Running out of
+/// time says nothing about the source, so only that is a "try again"; every
+/// other failure keeps asking for a rescan. FFprobe's own stderr, which a
+/// damaged file fills, is kept apart as the tool's log.
+pub(super) fn held_source_unverified(error: &crate::decode_facts::DecodeFactError) -> String {
+    use crate::decode_facts::DecodeFactError;
+    let what = "the held source could not be verified against its scan";
+    let message = match error {
+        DecodeFactError::Failed(code, log) => with_helper_log(
+            &format!("{what}: bound FFprobe failed ({code:?})"),
+            Some(log),
+        ),
+        error => format!("{what}: {error}"),
+    };
+    match error {
+        DecodeFactError::Deadline => source_proof_pending_error(message),
+        _ => vod_refusal_error("vod_source_rescan_required", message),
+    }
+}
+
 /// A subset of [`is_start_infrastructure_error`], so every consumer of that
 /// class keeps treating an unfinished proof as transient.
 pub fn is_source_proof_pending_error(error: &str) -> bool {
@@ -203,6 +223,26 @@ pub fn vod_refusal(error: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((code, message))
+}
+
+/// Separates what a media tool's failure says from the tool's own log.
+const HELPER_LOG: &str = "; helper log: ";
+
+/// A media tool's failure with its own stderr. Those lines can name the
+/// server's executables, libraries and devices, so they are for the log;
+/// [`without_helper_log`] is what a viewer may read.
+pub fn with_helper_log(what: &str, log: Option<&str>) -> String {
+    match log {
+        Some(log) => format!("{what}{HELPER_LOG}{log}"),
+        None => what.to_owned(),
+    }
+}
+
+/// `reason` up to the tool log [`with_helper_log`] added, if any.
+pub fn without_helper_log(reason: &str) -> &str {
+    reason
+        .split_once(HELPER_LOG)
+        .map_or(reason, |(what, _)| what)
 }
 
 /// Process-private continuation data for a missing exact FEL quality receipt.

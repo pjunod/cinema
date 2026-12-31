@@ -73,11 +73,11 @@ async fn read_fel_identity_file(path: &std::path::Path) -> Result<String, String
 #[cfg(target_os = "linux")]
 fn may_prefer_prepared_native_fel(req: &SessionRequest) -> bool {
     req.start_seconds == 0.0
-        && req
-            .audio_delivery
-            .as_ref()
-            .and_then(crate::copyseg::selected_split_eac3_channels)
-            .is_none()
+        // The prepared head carries AAC.
+        && req.audio_delivery.as_ref().is_none_or(|delivery| {
+            crate::copyseg::selected_split_audio(delivery, true)
+                == Some(crate::copyseg::SplitAudioEncode::Aac)
+        })
         && may_start_native_fel(req)
 }
 
@@ -116,7 +116,7 @@ fn native_fel_start_preference(
 
 #[cfg(target_os = "linux")]
 fn may_start_native_fel(req: &SessionRequest) -> bool {
-    use plurx_core::playback::{audio::AudioAction, candidate::CandidateRoute};
+    use plurx_core::playback::candidate::CandidateRoute;
 
     req.native_fel_split_requested()
         && req.presentation == Presentation::Vod
@@ -140,10 +140,10 @@ fn may_start_native_fel(req: &SessionRequest) -> bool {
                 dual_layer_as_copied: false
             }
         )
-        && req.audio_delivery.as_ref().is_none_or(|delivery| {
-            matches!(&delivery.action, AudioAction::Encode { codec, .. } if codec == "aac")
-                || crate::copyseg::selected_split_eac3_channels(delivery).is_some()
-        })
+        && req
+            .audio_delivery
+            .as_ref()
+            .is_none_or(|delivery| crate::copyseg::selected_split_audio(delivery, true).is_some())
         && req.candidate_context.as_ref().is_some_and(|context| {
             context.retained_output.is_none()
                 && context.selected_candidate.identity_matches()
@@ -1418,6 +1418,24 @@ impl TranscodeManager {
                         Some(VerdictState::Current(verdict)) if !verdict.admitted
                     )
             });
+        // One player keeps its sound through the splice. A soundtrack the
+        // splice cannot carry sends the title to a player replacement instead,
+        // so say so where that choice is made.
+        #[cfg(target_os = "linux")]
+        if let Some(delivery) = req.audio_delivery.as_ref().filter(|delivery| {
+            takeover.is_none()
+                && req.native_fel_split_requested()
+                && crate::copyseg::selected_split_audio(delivery, true).is_none()
+                && planned_source
+                    .is_some_and(|source| source.file.dolby_vision.el_present == Some(true))
+        }) {
+            tracing::info!(
+                target: "plurxd::transcode",
+                file_id = req.file_id,
+                audio = delivery.codec().unwrap_or("source copy"),
+                "native FEL splice cannot carry this soundtrack; using an ordinary start"
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         let initial_native_fel = false;
         #[cfg(target_os = "linux")]
@@ -2408,7 +2426,7 @@ impl TranscodeManager {
             };
         }
         let Some(bucket) = display.and_then(|display| display.hdr10_target_bucket()) else {
-            return Ok((None, Some("your display did not report a supported HDR peak (400–4999 nits), so the master grade is sent".into())));
+            return Ok((None, Some("your display did not report a supported HDR peak (400–5000 nits), so the master grade is sent".into())));
         };
         match DvDisplayTarget::for_title(
             bucket,
@@ -3052,8 +3070,9 @@ impl TranscodeManager {
             crate::transcode::QualificationSlot,
             crate::dv_segment::RendererDecode,
         ),
-        String,
+        crate::source_probe::fel_qualification::AdmissionRefusal,
     > {
+        use crate::source_probe::fel_qualification::AdmissionRefusal;
         // NVIDIA can encode the composed picture while the helper decodes
         // in software. Charge that exact graph's decoder workers instead of
         // claiming an unproved NVDEC route or borrowing a GPU-decoded receipt.
@@ -3065,12 +3084,28 @@ impl TranscodeManager {
             ) + crate::source_probe::fel_qualification::CONSUMER_THREADS,
             decoder_threads: Some(crate::dv_segment::STREAMING_DECODER_THREADS),
         };
+        // The floor admission itself applies, beside the threads this job
+        // already holds: below that no wait would help.
+        let needed =
+            crate::vodencode::frozen_admission_floor(&resources, Some(1)) + admission.cpu_threads();
+        let budget = self.software_budget().await;
+        if needed > budget {
+            return Err(AdmissionRefusal::OverBudget(format!(
+                "it needs {needed} processor threads and this node allows {budget}"
+            )));
+        }
+        if self.max_hw_sessions().await == 0 {
+            return Err(AdmissionRefusal::OverBudget(
+                "this node allows no GPU sessions".into(),
+            ));
+        }
         let slot = self
             .try_qualification_slot(preempt)
-            .ok_or_else(Self::reconstruction_slot_busy)?;
+            .ok_or_else(|| AdmissionRefusal::Busy(Self::reconstruction_slot_busy()))?;
         drop(
             self.extend_fragment_admission(admission, &resources, Some(1))
-                .await?,
+                .await
+                .map_err(AdmissionRefusal::Busy)?,
         );
         Ok((slot, decode))
     }
@@ -7930,7 +7965,8 @@ impl TranscodeManager {
                         kind,
                         waited_ms,
                         elapsed_ms,
-                        "complete output preparation queued"
+                        queued = job.is_some(),
+                        "complete output preparation enqueue finished"
                     );
                     if let Some((job_id, created)) = job {
                         self.record_queued_output(&work.session_id, job_id, created)

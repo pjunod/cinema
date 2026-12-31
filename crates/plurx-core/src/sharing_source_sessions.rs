@@ -329,8 +329,8 @@ pub enum SourceCapacity {
     SourceSlots,
     GrantSlots,
     PendingStarts,
-    RetainedBindings,
-    RetainedRequests,
+    /// The grant resolved its whole allowance of Starts inside one day.
+    GrantWindow,
 }
 
 /// Exact retries retain the original incarnation, including after retirement.
@@ -355,6 +355,24 @@ pub enum SourceReleaseOutcome {
     Released,
     ExactReplay,
     Refused,
+}
+
+/// The identity an End names when this Source holds nothing for it: no
+/// binding, assignment, custody or retained entry. Untrusted wire fields; the
+/// Store authenticates the credential and checks the absence itself.
+#[derive(Clone)]
+pub struct UnadmittedSourceRequest {
+    pub credential_hash: String,
+    pub viewer_key: String,
+    pub request_id: String,
+    pub request_fingerprint: String,
+    pub playback_id: String,
+    pub source_server_id: Uuid,
+    pub catalogue_epoch: Uuid,
+    pub library_id: SourceId,
+    pub item_id: SourceId,
+    pub file_id: SourceId,
+    pub file_revision: FileRevision,
 }
 
 /// An actual local worker's committed assignment. A retained binding or a

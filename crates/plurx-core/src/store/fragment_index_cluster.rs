@@ -2427,7 +2427,7 @@ pub(crate) fn settle_retired_engine_request_sql() -> String {
 
 /// Terminal codes that say newer demand replaced the request, so running it
 /// again can only end the same way.
-const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
+pub(crate) const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
     "'pipeline_superseded', 'publication_superseded', 'source_superseded', 'source_changed', \
      'source_deleted'";
 
@@ -2440,22 +2440,32 @@ const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
 /// another source revision and is requested anew. The history shows
 /// `unsupported` as its own disposition and the other two as `expected`.
 ///
-/// Only an index build's request carries that verdict. A copy coordinator
-/// (its pipeline version is not an engine digest) reads no file and no step
-/// of it ends this way, so the code on one is not a verdict and does not
-/// retire it: [`analysis_file_verdict_sql`].
+/// Only an index build's request carries that verdict. No step of a copy
+/// coordinator (its pipeline version is not an engine digest) ends this way,
+/// so the code on one is not a verdict and does not retire it. A coordinator
+/// has its own, [`COPY_VERDICT_ANALYSIS_CODE_SQL`]:
+/// [`analysis_file_verdict_sql`].
 const FILE_VERDICT_ANALYSIS_CODES_SQL: &str =
     "'unsupported', 'source_video_short', 'source_video_damaged'";
 
+/// The one verdict a copy coordinator reaches about the file: every read was
+/// served, and the video between two of its keyframes is longer than a copy
+/// playlist's segment may span. Every read of this revision stops at the same
+/// place, whatever soundtrack it carries. `copy_target_exceeded` is no such
+/// verdict: there the soundtrack made the segment over-long, and the next read
+/// may be asked for another one. An older node writes it for both.
+const COPY_VERDICT_ANALYSIS_CODE_SQL: &str = "'copy_keyframes_too_far'";
+
 /// A terminal request, over the `analysis_requests` row aliased `row`, whose
-/// last error is a verdict about the file: the code on anything but a copy
-/// coordinator.
+/// last error is a verdict about the file: an index build's codes on anything
+/// but a copy coordinator, and the coordinator's own code on one.
 fn analysis_file_verdict_sql(row: &str) -> String {
     let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
     format!(
-        "(COALESCE({row}.last_error_code, '') IN ({FILE_VERDICT_ANALYSIS_CODES_SQL}) \
-          AND NOT ({row}.component = 'fragment_index' \
-            AND {row}.pipeline_version GLOB '{coordinator}*'))"
+        "(CASE WHEN {row}.component = 'fragment_index' \
+            AND {row}.pipeline_version GLOB '{coordinator}*' \
+          THEN COALESCE({row}.last_error_code, '') IN ({COPY_VERDICT_ANALYSIS_CODE_SQL}) \
+          ELSE COALESCE({row}.last_error_code, '') IN ({FILE_VERDICT_ANALYSIS_CODES_SQL}) END)"
     )
 }
 
@@ -2486,6 +2496,8 @@ pub(crate) fn analysis_failure_actionable_sql(row: &str, live: &str) -> String {
           AND NOT {verdict} \
           AND NOT {unclaimable} \
           AND NOT {settled} \
+          AND NOT ({row}.component = 'fragment_index' AND EXISTS (SELECT 1 FROM settings \
+            WHERE key = '{REMOVED_TARGET_FENCE_PREFIX}' || {row}.target_node_id)) \
           AND EXISTS (SELECT 1 FROM files source WHERE source.id = {row}.file_id \
             AND source.size = {row}.source_size AND source.mtime = {row}.source_mtime))"
     )
@@ -4316,12 +4328,27 @@ pub const FRAGMENT_PRUNE_CANDIDATES: &str = "SELECT j.cache_key AS cache_key
                   ORDER BY MIN(j.updated_at_ms), j.cache_key LIMIT $2";
 
 /// Production retention statement, shared by both backends and plan tests.
+///
+/// Every node runs this on its serial apply path, so it seeks the keys in the
+/// JSON array `$1` and never reads the retained history. Each voter has its own
+/// planner statistics, which may be missing or date from a small table, so the
+/// join order and both lookups are fixed here.
+///
+/// The array must be the whole result of `FRAGMENT_PRUNE_CANDIDATES` for the
+/// same cutoff and limit. Those are the `limit` keys with the oldest eligible
+/// job, so no other key held one of the `limit` oldest rows when they were
+/// read. A candidate that became ineligible since is skipped, and other keys
+/// wait for the next pass.
 #[doc(hidden)]
 pub const FRAGMENT_PRUNE_TERMINAL_JOBS: &str = "DELETE FROM cluster_fragment_index_jobs
+              INDEXED BY sqlite_autoindex_cluster_fragment_index_jobs_1
               WHERE (cache_key, target_node_id) IN (
                 SELECT terminal_job.cache_key, terminal_job.target_node_id
-                  FROM cluster_fragment_index_jobs terminal_job
-                 WHERE (terminal_job.state IN ('ready', 'cancelled') OR (
+                  FROM json_each($1) candidate
+                  CROSS JOIN cluster_fragment_index_jobs terminal_job
+                    INDEXED BY sqlite_autoindex_cluster_fragment_index_jobs_1
+                 WHERE terminal_job.cache_key = candidate.value
+                   AND (terminal_job.state IN ('ready', 'cancelled') OR (
                    terminal_job.state = 'failed' AND (
                      terminal_job.last_error_code = 'publication_superseded'
                      OR NOT EXISTS (SELECT 1 FROM files current_file
@@ -4332,7 +4359,7 @@ pub const FRAGMENT_PRUNE_TERMINAL_JOBS: &str = "DELETE FROM cluster_fragment_ind
                        WHERE request.result_cache_key = terminal_job.cache_key
                          AND request.target_node_id = terminal_job.target_node_id
                          AND request.force_rebuild = 1))))
-                   AND terminal_job.updated_at_ms < $1
+                   AND terminal_job.updated_at_ms < $2
                    AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_artifacts artifact
                      WHERE artifact.cache_key = terminal_job.cache_key)
                    AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_heads head
@@ -4342,13 +4369,13 @@ pub const FRAGMENT_PRUNE_TERMINAL_JOBS: &str = "DELETE FROM cluster_fragment_ind
                    AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_jobs active_job
                      WHERE active_job.cache_key = terminal_job.cache_key
                        AND (active_job.state IN ('queued', 'running')
-                         OR active_job.updated_at_ms >= $1))
+                         OR active_job.updated_at_ms >= $2))
                    AND NOT EXISTS (SELECT 1 FROM analysis_requests active_request
                      WHERE active_request.result_cache_key = terminal_job.cache_key
                        AND active_request.state IN ('queued', 'running', 'submitted'))
                  ORDER BY terminal_job.updated_at_ms, terminal_job.cache_key,
                           terminal_job.target_node_id
-                 LIMIT $2
+                 LIMIT $3
               )";
 
 #[cfg(test)]

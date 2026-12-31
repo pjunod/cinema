@@ -18,16 +18,46 @@ pub use split::{
     RollingSplitVideoFacts,
 };
 
-pub fn selected_split_eac3_channels(
+/// The encoded soundtrack a split rendition carries beside its video.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SplitAudioEncode {
+    #[default]
+    Aac,
+    Eac3 {
+        channels: u16,
+    },
+    Flac {
+        channels: u16,
+    },
+}
+
+/// `None` for sound this writer cannot carry as its own rendition. FLAC keeps
+/// the two speaker maps whose encode is qualified in fragmented MP4; the split
+/// moves those packets unchanged. It is qualified beside the native Dolby
+/// Vision splice alone, so any other split start keeps that sound muxed.
+pub fn selected_split_audio(
     delivery: &plurx_core::playback::audio::AudioDelivery,
-) -> Option<u16> {
-    match &delivery.action {
-        plurx_core::playback::audio::AudioAction::Encode {
-            codec,
-            channels,
-            sample_rate: 48_000,
-            ..
-        } if codec == "eac3" => Some(u16::from(*channels)),
+    native_splice: bool,
+) -> Option<SplitAudioEncode> {
+    let plurx_core::playback::audio::AudioAction::Encode {
+        codec,
+        channels,
+        layout,
+        sample_rate,
+        ..
+    } = &delivery.action
+    else {
+        return None;
+    };
+    let channels = u16::from(*channels);
+    match (codec.as_str(), sample_rate, layout.as_deref(), channels) {
+        ("aac", ..) => Some(SplitAudioEncode::Aac),
+        ("eac3", 48_000, ..) => Some(SplitAudioEncode::Eac3 { channels }),
+        ("flac", 48_000, Some("5.1(side)"), 6) | ("flac", 48_000, Some("7.1"), 8)
+            if native_splice =>
+        {
+            Some(SplitAudioEncode::Flac { channels })
+        }
         _ => None,
     }
 }
@@ -40,17 +70,25 @@ pub struct SplitAudioFacts {
 
 pub fn project_split_tracks(
     init: Init,
-    eac3_channels: Option<u16>,
+    audio: SplitAudioEncode,
 ) -> Result<(fmp4::track_projection::CopyTrackProjection, SplitAudioFacts), fmp4::Fmp4Error> {
     use fmp4::track_projection::CopyTrackProjection;
 
-    let (tracks, codec, channels) = if let Some(channels) = eac3_channels {
-        let (tracks, facts) = CopyTrackProjection::new_with_eac3(init, channels)?;
-        (tracks, facts.codec, facts.channels)
-    } else {
-        let tracks = CopyTrackProjection::new(init)?;
-        let facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
-        (tracks, facts.codec, facts.channels)
+    let (tracks, codec, channels) = match audio {
+        SplitAudioEncode::Eac3 { channels } => {
+            let (tracks, facts) = CopyTrackProjection::new_with_eac3(init, channels)?;
+            (tracks, facts.codec, facts.channels)
+        }
+        SplitAudioEncode::Flac { channels } => (
+            CopyTrackProjection::new_with_flac(init, channels)?,
+            "fLaC",
+            channels,
+        ),
+        SplitAudioEncode::Aac => {
+            let tracks = CopyTrackProjection::new(init)?;
+            let facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
+            (tracks, facts.codec, facts.channels)
+        }
     };
     Ok((tracks, SplitAudioFacts { codec, channels }))
 }
@@ -67,10 +105,10 @@ pub struct UnprocessedSplitAuthor {
 impl UnprocessedSplitAuthor {
     pub fn new(
         init: Init,
-        eac3_channels: Option<u16>,
+        audio: SplitAudioEncode,
         in_band_hdr10: bool,
     ) -> Result<Self, fmp4::Fmp4Error> {
-        let (tracks, audio_facts) = project_split_tracks(init, eac3_channels)?;
+        let (tracks, audio_facts) = project_split_tracks(init, audio)?;
         let video_format = in_band_hdr10
             .then(|| fmp4::video_splice::SpliceVideoFormat::new_hdr10(tracks.video_init()))
             .transpose()?

@@ -2524,10 +2524,126 @@ fn every_vod_ineligibility_reaches_the_wire_as_a_typed_refusal() {
             } => {
                 assert_eq!(actual_status, status, "{code}");
                 assert_eq!(actual_code, code, "{code}");
-                assert_eq!(message, "named reason", "{code}");
+                // An attestation's reason names server files, so it is logged
+                // and the client is told only what the code means.
+                assert_eq!(
+                    message == "named reason",
+                    code != "vod_engine_unattested",
+                    "{code}: {message}"
+                );
             }
             other => panic!("{code} was not typed: {other:?}"),
         }
+    }
+}
+
+/// A start's error crosses many layers as plain text, and an operating system
+/// error can name the source, cache or tool file it stopped on. Every class of
+/// start error keeps its status and code; none shows the client that path, and
+/// a sentence without one still reaches the client as written.
+#[test]
+fn a_failed_start_never_names_a_server_path_to_the_client() {
+    use crate::transcode::{start_infrastructure_error, vod_refusal_error, with_helper_log};
+    let held = "the source could not be held for encoded preparation: opening";
+    let denied = "Permission denied (os error 13)";
+    for (error, status, code) in [
+        (
+            vod_refusal_error(
+                "vod_source_rescan_required",
+                format!("{held} /srv/media/Film (2026)/Film.mkv: {denied}"),
+            ),
+            StatusCode::CONFLICT,
+            Some("vod_source_rescan_required"),
+        ),
+        (
+            vod_refusal_error(
+                "vod_source_rescan_required",
+                format!("{held} D:\\srv\\Film.mkv: {denied}"),
+            ),
+            StatusCode::CONFLICT,
+            Some("vod_source_rescan_required"),
+        ),
+        (
+            vod_refusal_error(
+                "vod_source_rescan_required",
+                format!("{held} \\\\nas\\srv\\Film.mkv: {denied}"),
+            ),
+            StatusCode::CONFLICT,
+            Some("vod_source_rescan_required"),
+        ),
+        (
+            start_infrastructure_error(format!("opening /srv/cache/7.vtt: {denied}")),
+            StatusCode::SERVICE_UNAVAILABLE,
+            None,
+        ),
+        (
+            format!("catalog_input_unavailable: opening /srv/media/Film.mkv: {denied}"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("quality_catalog_unavailable"),
+        ),
+        (
+            "this server's media tools cannot do that: /srv/bin/ffmpeg has no subtitles filter"
+                .to_owned(),
+            StatusCode::NOT_IMPLEMENTED,
+            Some("unsupported_build"),
+        ),
+        (
+            format!("request_id already used by /srv/cache/7: {denied}"),
+            StatusCode::CONFLICT,
+            None,
+        ),
+        (
+            format!("invalid stall reopen: /srv/cache/7: {denied}"),
+            StatusCode::BAD_REQUEST,
+            None,
+        ),
+        (
+            format!(
+                "{}/srv/cache/7.vtt: {denied}",
+                crate::subtitles::SIDECAR_PENDING_PREFIX
+            ),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("startup_timeout"),
+        ),
+        (
+            vod_refusal_error(
+                "vod_source_rescan_required",
+                format!("{held} /original/300 srv.mkv: {denied}"),
+            ),
+            StatusCode::CONFLICT,
+            Some("vod_source_rescan_required"),
+        ),
+        (
+            vod_refusal_error(
+                "vod_source_unsupported",
+                with_helper_log("the source is damaged", Some("/srv/bin/ffmpeg: bad data")),
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("vod_source_unsupported"),
+        ),
+    ] {
+        let refused = session_start_error(42, error.clone());
+        assert_eq!(refused.code(), code, "{error}");
+        let shown = match &refused {
+            ApiError::Typed { message, .. }
+            | ApiError::TypedRetry { message, .. }
+            | ApiError::Conflict(message)
+            | ApiError::BadRequest(message)
+            | ApiError::ServiceUnavailable(message) => message.clone(),
+            other => panic!("unexpected class for {error}: {other:?}"),
+        };
+        assert!(
+            !shown.is_empty() && !shown.contains("srv") && !shown.contains("helper log"),
+            "{error} was shown as: {shown}"
+        );
+        assert_eq!(refused.into_response().status(), status, "{error}");
+    }
+
+    let plain = "the stored probe differs from the source at /streams/0/r_frame_rate \
+                 value, /streams/1/<unknown-field>/size missing at 24000/1001 and/or BL/EL; reanalyze this item before playback";
+    match session_start_error(42, vod_refusal_error("vod_source_rescan_required", plain)) {
+        ApiError::Typed { message, .. } => assert_eq!(message, plain),
+        other => panic!("not a typed refusal: {other:?}"),
     }
 }
 

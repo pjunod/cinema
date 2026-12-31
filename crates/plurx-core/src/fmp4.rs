@@ -418,6 +418,31 @@ fn eac3_48khz_sample_entry_facts(init: &Init) -> Result<DolbyAudioSampleEntryFac
     Ok(facts)
 }
 
+/// Channel count of a 48 kHz FLAC init, proved by the STREAMINFO its `dfLa`
+/// carries. AudioSampleEntry can only repeat it. The encoder keeps a 16-bit
+/// source at 16 bits and writes any deeper one at 24.
+fn flac_48khz_sample_entry_channels(init: &Init) -> Result<u16, Fmp4Error> {
+    let (kind, sample_rate, config) = audio_sample_entry(init)?;
+    if kind != *b"fLaC" || sample_rate != (48_000 << 16) || init.tracks[0].timescale != 48_000 {
+        return malformed("split FLAC needs a 48 kHz sample entry and media clock");
+    }
+    let config = &init.bytes[only_audio_box(&init.bytes, config, b"dfLa")?];
+    // FLAC in ISOBMFF 3.3.2: version and flags, then metadata blocks, of which
+    // STREAMINFO (type 0, 34 bytes) is first.
+    let [0, 0, 0, 0, first, 0, 0, 34, info @ ..] = config else {
+        return malformed("split FLAC has no leading STREAMINFO");
+    };
+    if first & 0x7f != 0 || info.len() < 34 {
+        return malformed("split FLAC has no leading STREAMINFO");
+    }
+    // 20 bits of rate, 3 of channels - 1, 5 of bits per sample - 1.
+    let format = be_u32(info, 10);
+    if format >> 12 != 48_000 || !matches!((format >> 4) & 31, 15 | 23) {
+        return malformed("split FLAC is not 16-bit or 24-bit at 48 kHz");
+    }
+    Ok(((format >> 9) & 7) as u16 + 1)
+}
+
 fn ec3_config_facts(config: &[u8]) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
     // An independent substream can carry a different audio service. Until the
     // rendition can name one explicitly, require a single service.

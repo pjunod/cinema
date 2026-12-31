@@ -365,12 +365,26 @@ pub fn kind_supports_retry(kind: &str) -> bool {
 pub(crate) const RETRYABLE_KINDS_SQL: &str =
     "('transcode_prepare','fragment_index_build','artifact_hydrate','dv_refit')";
 
-/// Whether a failed job's last error is a verdict about its file, not about
-/// the run: the work ran to completion on good reads and the answer is that
-/// this revision of the file cannot be done. The verdict settles that
-/// revision. Running it again gives the same answer, so it is not a failure
-/// to attend to and takes no retry; a changed file is a new revision under a
-/// new key and gets new work.
+/// Whether a failed job's last error settles the work, so it is not a failure
+/// to attend to and takes no retry. Either newer work replaced the job, or
+/// the error is a verdict about its file, not about the run.
+///
+/// Replaced:
+///
+/// - `fragment_index_build` / `publication_superseded`, `pipeline_superseded`,
+///   `source_superseded`, `source_deleted`: a newer index serves the file, or
+///   the engine or the file the job names is no longer the current one. The
+///   request it ran for ends under the same code, and
+///   `analysis_failure_actionable_sql` reads it the same way.
+///   `source_changed` is not one of them: the worker also reports it when the
+///   file's own metadata moved while its size and time did not, and then
+///   nothing queues the index again. Once the catalogue holds another
+///   revision, `source_replaced_sql` retires that job like any other.
+///
+/// A verdict: the work ran to completion on good reads and the answer is that
+/// this revision of the file cannot be done. Running it again gives the same
+/// answer; a changed file is a new revision under a new key and gets new
+/// work.
 ///
 /// - `fragment_index_build` / `unsupported`: the indexer's
 ///   [`IndexRefusal::Unsupported`](crate::segplan::IndexRefusal), "the build
@@ -387,33 +401,125 @@ pub(crate) const RETRYABLE_KINDS_SQL: &str =
 /// - `media_probe` / `probe_refused`: FFprobe ran to completion and refused
 ///   the file ([`ProbeError::is_file_verdict`](crate::error::ProbeError)). A
 ///   probe that could not run retries as `probe_failed`.
+/// - `audio_packet_prepare` / `audio_packet_source_invalid`: the packet census
+///   read the whole track of an unchanged file without an error, and its
+///   packets do not form a timeline a source copy can be proven against.
+/// - `dv_title_scan` / `title_scan_refused`: the scanner read the whole
+///   selected video of an unchanged file without an error and refused its
+///   content. A changed file or another scanner demands the title again. A
+///   scan that could not finish retries under its own code.
 #[must_use]
-pub fn failure_is_file_verdict(kind: &str, code: &str) -> bool {
+pub fn failure_is_settled(kind: &str, code: &str) -> bool {
     matches!(
         (kind, code),
         (
             "fragment_index_build",
-            "unsupported" | "source_video_short" | "source_video_damaged"
+            "unsupported"
+                | "source_video_short"
+                | "source_video_damaged"
+                | "publication_superseded"
+                | "pipeline_superseded"
+                | "source_superseded"
+                | "source_deleted"
         ) | ("media_probe", "probe_refused")
+            | ("audio_packet_prepare", "audio_packet_source_invalid")
+            | ("dv_title_scan", "title_scan_refused")
     )
 }
 
-/// [`failure_is_file_verdict`] as a SQL condition over the kind column
+/// [`failure_is_settled`] as a SQL condition over the kind column
 /// `$kind` and the error code column `$code` (NULL is no verdict); a test
 /// holds the two equal.
-macro_rules! file_verdict_sql {
+macro_rules! settled_failure_sql {
     ($kind:literal, $code:literal) => {
         concat!(
             "((",
             $kind,
             " = 'fragment_index_build' AND COALESCE(",
             $code,
-            ", '') IN ('unsupported','source_video_short','source_video_damaged'))",
+            ", '') IN ('unsupported','source_video_short','source_video_damaged',",
+            "'publication_superseded','pipeline_superseded','source_superseded','source_deleted'))",
             " OR (",
             $kind,
             " = 'media_probe' AND COALESCE(",
             $code,
-            ", '') = 'probe_refused'))"
+            ", '') = 'probe_refused')",
+            " OR (",
+            $kind,
+            " = 'audio_packet_prepare' AND COALESCE(",
+            $code,
+            ", '') = 'audio_packet_source_invalid')",
+            " OR (",
+            $kind,
+            " = 'dv_title_scan' AND COALESCE(",
+            $code,
+            ", '') = 'title_scan_refused'))"
+        )
+    };
+}
+
+/// Whether the job aliased `$job` hydrates artwork that no location row
+/// advertises any more. Such a copy has no source and the administrator retry
+/// refuses it (`source_changed`), so its failure is not one to attend to; the
+/// artwork's own derivative job makes it again when it is wanted.
+macro_rules! artwork_unheld_sql {
+    ($job:literal) => {
+        concat!(
+            "(",
+            $job,
+            ".kind = 'artifact_hydrate' AND substr(json_extract(",
+            $job,
+            ".payload_json, '$.artifact_key'), 1, 8) = 'artwork:' AND NOT EXISTS (",
+            "SELECT 1 FROM background_artwork_locations held WHERE held.artifact_key = substr(json_extract(",
+            $job,
+            ".payload_json, '$.artifact_key'), 9)))"
+        )
+    };
+}
+
+/// Whether the payload of the job aliased `$job` names a node fenced as
+/// removed. It makes something only that node could use, so its failure is not
+/// one to attend to and the administrator retry refuses it. The same fence
+/// settles a failed analysis request (`analysis_failure_actionable_sql`).
+macro_rules! departed_target_sql {
+    ($job:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM settings WHERE key = 'internal.cluster_job_owner_removed.' || ",
+            "COALESCE(json_extract(",
+            $job,
+            ".payload_json, '$.target_node_id'), json_extract(",
+            $job,
+            ".payload_json, '$.intent.target_node_id')))"
+        )
+    };
+}
+
+/// Whether the job aliased `$job` reads a revision of a file the catalogue no
+/// longer holds: the file was replaced or removed, so nothing can use what the
+/// job would make, and the file as it is now gets work of its own. The rule a
+/// failed request is judged by says the same (`analysis_failure_actionable_sql`).
+/// A `subtitle_extract` names its revision through its request.
+macro_rules! source_replaced_sql {
+    ($job:literal) => {
+        concat!(
+            "((",
+            $job,
+            ".kind = 'fragment_index_build' AND NOT EXISTS (SELECT 1 FROM files source ",
+            "WHERE source.id = json_extract(",
+            $job,
+            ".payload_json, '$.file_id') AND source.size = json_extract(",
+            $job,
+            ".payload_json, '$.source_size') AND source.mtime = json_extract(",
+            $job,
+            ".payload_json, '$.source_mtime'))) OR (",
+            $job,
+            ".kind = 'subtitle_extract' AND json_extract(",
+            $job,
+            ".payload_json, '$.track') IS NULL AND NOT EXISTS (SELECT 1 FROM analysis_requests asked ",
+            "JOIN files source ON source.id = asked.file_id AND source.size = asked.source_size ",
+            "AND source.mtime = asked.source_mtime WHERE asked.request_id = json_extract(",
+            $job,
+            ".payload_json, '$.source_generation'))))"
         )
     };
 }
@@ -930,6 +1036,8 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
 /// `title_qualification_continuation` is here because a title turn hands
 /// back under it only after storing its verdict or finding nothing due
 /// (`hand_back_code` in the title worker): the job waits for its own work.
+/// The `title_yielded_*` and `title_playback_released` codes are the title
+/// worker's own reasons for stopping a turn (`yielding`).
 macro_rules! transient_yield_sql {
     ($code:literal) => {
         concat!(
@@ -937,7 +1045,8 @@ macro_rules! transient_yield_sql {
             $code, " LIKE '%busy' OR ", $code,
             " IN ('lease_lost','pass_deadline','worker_retired','retention_capacity','waiting_for_playback_capacity',",
             "'awaiting_artifact_repair','cache_maintenance','source_changed','source_attestation_timeout',",
-            "'library_turn_limit','title_qualification_continuation'))"
+            "'library_turn_limit','title_qualification_continuation','title_playback_released',",
+            "'title_yielded_to_probe','title_yielded_to_own_playback','title_yielded_to_playback_title'))"
         )
     };
 }
@@ -1011,10 +1120,14 @@ pub(super) fn kind_queue_sql() -> String {
 FROM (SELECT job.kind, job.state, job.created_at_ms, job.last_error_code, {blocked} AS blocked
   FROM background_jobs job
   WHERE job.state IN ('queued','running','cancelling')
-     OR (job.state = 'failed' AND job.updated_at_ms > json_extract($1, '$.failed_after_ms')))
+     OR (job.state = 'failed' AND job.updated_at_ms > json_extract($1, '$.failed_after_ms')
+       AND NOT {unheld} AND NOT {departed} AND NOT {replaced}))
 GROUP BY kind ORDER BY kind LIMIT 128"#,
         blocked = blocked_sql(),
-        verdict = file_verdict_sql!("kind", "last_error_code"),
+        verdict = settled_failure_sql!("kind", "last_error_code"),
+        unheld = artwork_unheld_sql!("job"),
+        departed = departed_target_sql!("job"),
+        replaced = source_replaced_sql!("job"),
     )
 }
 
@@ -1124,25 +1237,6 @@ pub(crate) const SUPERSEDING_RUN_STATES_SQL: &str = "('succeeded','failed')";
 /// is nothing to copy, so it supersedes an earlier failure to copy it.
 pub const ARTWORK_NOT_HELD: &str = "artwork_not_held";
 
-/// Whether the job aliased `$job` hydrates artwork that no location row
-/// advertises any more. Such a copy has no source and the administrator retry
-/// refuses it (`source_changed`), so its failure is not one to attend to; the
-/// artwork's own derivative job makes it again when it is wanted.
-macro_rules! artwork_unheld_sql {
-    ($job:literal) => {
-        concat!(
-            "(",
-            $job,
-            ".kind = 'artifact_hydrate' AND substr(json_extract(",
-            $job,
-            ".payload_json, '$.artifact_key'), 1, 8) = 'artwork:' AND NOT EXISTS (",
-            "SELECT 1 FROM background_artwork_locations held WHERE held.artifact_key = substr(json_extract(",
-            $job,
-            ".payload_json, '$.artifact_key'), 9)))"
-        )
-    };
-}
-
 /// The newest later run of each failed or cancelled job: the one predicate
 /// for "has a retry". `originals` names a CTE or table of those jobs with
 /// the `background_jobs` columns `id, kind, dedupe_key, created_at_ms,
@@ -1187,6 +1281,11 @@ macro_rules! artwork_unheld_sql {
 ///   operation that replaces a failed one never repeats its key. A cancelled
 ///   one is passed over: it ran nothing, and must not bring back a failure an
 ///   operation before it had fixed.
+/// - `subtitle_extract` also: a newer `subtitle_source` request for the same
+///   revision of the file. An administrator's retry and a new engine each
+///   make a request of their own, whose id is the job's key, so the run that
+///   replaces a failed one never repeats its key. A cancelled one is passed
+///   over.
 ///
 /// A job whose newest later run succeeded is superseded; one whose newest
 /// later run is queued or running has a live retry. The lookups seek on
@@ -1255,6 +1354,19 @@ pub(super) fn later_run_ctes(originals: &str) -> String {
     AND json_extract(run.payload_json, '$.target_node_id') = json_extract(original.payload_json, '$.target_node_id')
     AND json_extract(run.payload_json, '$.model_id') = json_extract(original.payload_json, '$.model_id')
   WHERE original.kind IN ('subtitle_text_model_operation','subtitle_model_operation')
+  UNION ALL
+  SELECT original.id, (SELECT linked.job_id FROM background_job_waiters linked
+      WHERE linked.request_scope = 'subtitle' AND linked.request_id = request.request_id),
+    CASE request.state WHEN 'submitted' THEN 'running' WHEN 'ready' THEN 'succeeded' ELSE request.state END,
+    request.created_at_ms, request.state IN ('ready','failed')
+  FROM {originals} original CROSS JOIN analysis_requests own
+      ON own.request_id = json_extract(original.payload_json, '$.source_generation')
+    CROSS JOIN analysis_requests request ON request.file_id = own.file_id
+    AND request.source_size = own.source_size AND request.source_mtime = own.source_mtime
+    AND request.component = 'subtitle_source' AND request.request_id != own.request_id
+    AND request.created_at_ms > own.created_at_ms AND request.state != 'cancelled'
+  WHERE original.kind = 'subtitle_extract'
+    AND json_extract(original.payload_json, '$.track') IS NULL
 ), newest_run AS (
   SELECT original_id, job_id, run_state, supersedes, MAX(at_ms) AS at_ms FROM run_of GROUP BY original_id
 )"#
@@ -1263,9 +1375,10 @@ pub(super) fn later_run_ctes(originals: &str) -> String {
 
 /// Every retained failed job no later run has superseded (see
 /// [`SUPERSEDING_RUN_STATES_SQL`]), by kind and last error code, at most
-/// `$.cause_limit` rows; see [`FailureCause`]. A failure that is a verdict
-/// about the file ([`failure_is_file_verdict`]) is a settled outcome and is
-/// not a cause, nor is a copy of artwork nobody holds (`artwork_unheld_sql`).
+/// `$.cause_limit` rows; see [`FailureCause`]. A settled failure
+/// ([`failure_is_settled`]) is not a cause, nor is a copy of artwork nobody
+/// holds (`artwork_unheld_sql`), work only a removed node could use
+/// (`departed_target_sql`) or work on a replaced file (`source_replaced_sql`).
 pub(super) fn causes_sql() -> String {
     let runs = later_run_ctes("originals");
     format!(
@@ -1278,7 +1391,7 @@ pub(super) fn causes_sql() -> String {
     (SELECT attempt.owner_node_id FROM background_job_attempts attempt WHERE attempt.job_id = originals.id
       ORDER BY attempt.fence DESC LIMIT 1) AS node
   FROM originals LEFT JOIN newest_run run ON run.original_id = originals.id
-  WHERE COALESCE(run.supersedes, 0) = 0 AND NOT {unheld}
+  WHERE COALESCE(run.supersedes, 0) = 0 AND NOT {unheld} AND NOT {departed} AND NOT {replaced}
 )
 SELECT json_object('kind', kind, 'code', code, 'count', COUNT(*), 'last_ms', MAX(updated_at_ms),
     'retry_pending', SUM(run_state IS NULL OR run_state NOT IN ('queued','running')),
@@ -1286,8 +1399,10 @@ SELECT json_object('kind', kind, 'code', code, 'count', COUNT(*), 'last_ms', MAX
     'nodes', json_group_array(DISTINCT COALESCE(node, ''))) AS result_json
 FROM counted GROUP BY kind, code ORDER BY COUNT(*) DESC, kind, code
 LIMIT json_extract($1, '$.cause_limit')"#,
-        verdict = file_verdict_sql!("kind", "last_error_code"),
+        verdict = settled_failure_sql!("kind", "last_error_code"),
         unheld = artwork_unheld_sql!("originals"),
+        departed = departed_target_sql!("originals"),
+        replaced = source_replaced_sql!("originals"),
     )
 }
 
@@ -1494,8 +1609,7 @@ pub struct JobListQuery {
     #[serde(default)]
     pub without_superseded: bool,
     /// Only kinds the administrator retry takes ([`kind_supports_retry`]),
-    /// and no failure that is a verdict about the file
-    /// ([`failure_is_file_verdict`]).
+    /// and no settled failure ([`failure_is_settled`]).
     #[serde(default)]
     pub retryable_only: bool,
     pub offset: usize,
@@ -1646,10 +1760,12 @@ pub(super) fn job_list_sql(state: Option<JobListState>, front: &str, run_filters
   WHERE (json_extract($1, '$.without_live_retry') = 0 OR run.run_state IS NULL
       OR run.run_state NOT IN ('queued','running'))
     AND (json_extract($1, '$.without_superseded') = 0
-      OR (COALESCE(run.supersedes, 0) = 0 AND NOT {unheld}))
+      OR (COALESCE(run.supersedes, 0) = 0 AND NOT {unheld} AND NOT {departed} AND NOT {replaced}))
 ), paged AS (SELECT * FROM matching ORDER BY {order} {page})"#,
             originals = originals("filtered"),
             unheld = artwork_unheld_sql!("filtered"),
+            departed = departed_target_sql!("filtered"),
+            replaced = source_replaced_sql!("filtered"),
         )
     } else if finished_rows {
         format!(
@@ -1709,7 +1825,7 @@ SELECT json_object('job', {job_json}, 'title', x_title, 'library', x_library, 'i
       THEN json_object('job_id', x_retry_job, 'state', x_retry_state) END)) AS result_json
 FROM paged ORDER BY {order}"#,
         fragment_artifact_join = fragment_hydration_artifact_join!(),
-        verdict = file_verdict_sql!("job.kind", "job.last_error_code"),
+        verdict = settled_failure_sql!("job.kind", "job.last_error_code"),
     )
 }
 
@@ -1752,60 +1868,97 @@ mod activity_tests {
         }
     }
 
-    /// The SQL file-verdict condition and [`failure_is_file_verdict`] agree
+    /// The SQL settled condition and [`failure_is_settled`] agree
     /// for every kind against each verdict code, another code and none.
     #[test]
-    fn file_verdict_sql_matches_the_rust_rule_for_every_kind() {
+    fn settled_failure_sql_matches_the_rust_rule_for_every_kind() {
         let connection = rusqlite::Connection::open_in_memory().expect("sqlite");
-        let sql = format!("SELECT {}", file_verdict_sql!("?1", "?2"));
+        let sql = format!("SELECT {}", settled_failure_sql!("?1", "?2"));
         for kind in JOB_METRIC_KINDS.iter().copied().chain(["future_kind"]) {
             for code in [
                 Some("unsupported"),
                 Some("source_video_short"),
                 Some("source_video_damaged"),
+                Some("publication_superseded"),
                 Some("index_video_shortfall"),
                 Some("index_process_failed"),
                 Some("probe_refused"),
                 Some("probe_failed"),
+                Some("audio_packet_source_invalid"),
+                Some("audio_packet_prepare_failed"),
+                Some("publication_superseded"),
+                Some("pipeline_superseded"),
+                Some("source_superseded"),
+                Some("source_changed"),
+                Some("source_deleted"),
+                Some("publication_refused"),
+                Some("title_scan_refused"),
+                Some("title_scan_failed"),
                 None,
             ] {
-                let verdict: bool = connection
+                let settled: bool = connection
                     .query_row(&sql, rusqlite::params![kind, code], |row| row.get(0))
-                    .expect("verdict");
+                    .expect("settled");
                 assert_eq!(
-                    verdict,
-                    super::failure_is_file_verdict(kind, code.unwrap_or("")),
+                    settled,
+                    super::failure_is_settled(kind, code.unwrap_or("")),
                     "{kind} {code:?}"
                 );
             }
         }
-        assert!(super::failure_is_file_verdict(
+        assert!(super::failure_is_settled(
             "fragment_index_build",
             "unsupported"
         ));
-        assert!(super::failure_is_file_verdict(
+        assert!(super::failure_is_settled(
             "fragment_index_build",
             "source_video_short"
         ));
-        assert!(super::failure_is_file_verdict(
+        assert!(super::failure_is_settled(
             "fragment_index_build",
             "source_video_damaged"
         ));
-        assert!(!super::failure_is_file_verdict(
+        assert!(!super::failure_is_settled(
             "fragment_index_build",
             "index_video_shortfall"
         ));
-        assert!(!super::failure_is_file_verdict(
+        assert!(!super::failure_is_settled(
             "fragment_index_build",
             "index_process_failed"
         ));
-        assert!(super::failure_is_file_verdict(
-            "media_probe",
-            "probe_refused"
+        assert!(super::failure_is_settled("media_probe", "probe_refused"));
+        assert!(!super::failure_is_settled("media_probe", "unsupported"));
+        assert!(super::failure_is_settled(
+            "audio_packet_prepare",
+            "audio_packet_source_invalid"
         ));
-        assert!(!super::failure_is_file_verdict(
-            "media_probe",
-            "unsupported"
+        assert!(!super::failure_is_settled(
+            "audio_packet_prepare",
+            "audio_packet_prepare_failed"
+        ));
+        assert!(super::failure_is_settled(
+            "fragment_index_build",
+            "publication_superseded"
+        ));
+        for code in crate::store::fragment_index_cluster::SUPERSEDED_ANALYSIS_CODES_SQL.split(',') {
+            let code = code.trim().trim_matches('\'');
+            assert_eq!(
+                super::failure_is_settled("fragment_index_build", code),
+                code != "source_changed",
+                "a build's job follows its request's rule for {code}"
+            );
+        }
+        assert!(!super::failure_is_settled(
+            "fragment_index_build",
+            "publication_refused"
+        ));
+        assert!(super::failure_is_settled(
+            "dv_title_scan",
+            "title_scan_refused"
+        ));
+        assert!(!super::failure_is_settled(
+            "dv_title_scan",
+            "title_scan_failed"
         ));
     }
 

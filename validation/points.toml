@@ -576,6 +576,7 @@ paths = [
   "crates/plurx-core/src/store/mod.rs",
   "crates/plurx-core/src/store/adaptive_resource_attempts.rs",
   "crates/plurx-core/src/store/adaptive_resource_attempts/**",
+  "crates/plurx-core/src/store/duplicate_shows.rs",
   "crates/plurx-core/src/store/scan_identity_repair.rs",
   "crates/plurx-core/src/store/dv_conversion.rs",
   "crates/plurx-core/src/store/hiqlite_dv_conversion.rs",
@@ -634,6 +635,7 @@ paths = [
   "crates/plurx-core/src/store/dv_title_jobs{,_v2,_v3,_v4}.sql",
   "crates/plurx-core/src/store/dv_levels_jobs.rs",
   "crates/plurx-core/src/store/dv_active_area.rs",
+  "crates/plurx-core/src/store/dv_lost_conversions.rs",
   "crates/plurx-core/src/store/hdr10plus_generation_jobs.rs",
   "crates/plurx-core/src/store/audio_equivalence_jobs.rs",
   "crates/plurx-core/src/store/dv_refit_jobs{,_tests}.rs",
@@ -660,6 +662,7 @@ paths = [
   "crates/plurx-core/src/store/renditionplan.rs",
   "crates/plurx-core/tests/store_contract.rs",
   "crates/plurx-core/tests/store_contract/dv_title_jobs.rs",
+  "crates/plurx-core/tests/store_contract/dv_lost_conversions.rs",
   "crates/plurx-core/tests/store_contract/dv_refit_jobs.rs",
   "crates/plurx-core/tests/store_contract/reader_turns.rs",
   "crates/plurx-core/tests/store_contract/dv_title_probe_provenance.rs",
@@ -705,6 +708,7 @@ paths = [
   "crates/plurx-core/src/store/hiqlite_import.rs",
   "crates/plurx-core/src/store/offload.rs",
   "crates/plurx-core/src/store/binge.rs",
+  "crates/plurx-core/src/store/catalog_guard.rs",
   "crates/plurx-core/src/store/object_set.rs",
   "crates/plurx-core/src/store/sqlite/mod.rs",
   # K-05 section 3.9: poisoned-connection recovery and the boot integrity
@@ -737,6 +741,8 @@ paths = [
   "crates/plurx-core/src/store/background_job_maintenance_indexes.rs",
   "crates/plurx-core/src/store/background_queue_upkeep{,_tests}.rs",
   "crates/plurx-core/src/store/background_queue_upkeep.sql",
+  "crates/plurx-core/src/store/analysis_ready_interest.rs",
+  "crates/plurx-core/src/store/analysis_ready_interest.sql",
   "crates/plurx-core/src/store/job_file_lookup_tests.rs",
   "crates/plurx-core/src/store/reader_turns.rs",
   "crates/plurx-core/src/store/background_job_waiter_indexes.rs",
@@ -771,6 +777,7 @@ paths = [
   "crates/plurxd-http/src/startup_tests.rs",
   "crates/plurxd/src/startup_fixtures.rs",
   "crates/plurxd-app/src/state/analysis_rate_tests.rs",
+  "crates/plurxd-app/src/state/dv_lost_tests.rs",
   "crates/plurxd-app/src/state/tests.rs",
   "docker/Dockerfile.store-shard",
   "docker/Dockerfile.store-shard-runtime",
@@ -858,6 +865,7 @@ paths = [
   "crates/plurx-core/src/store/dv_refit_jobs_v2.sql",
   "crates/plurx-core/src/store/dv_m7_{attempts,outcomes,receipts}.rs",
   "crates/plurx-core/tests/store_contract/dv_title_jobs.rs",
+  "crates/plurx-core/tests/store_contract/dv_lost_conversions.rs",
   "crates/plurx-core/tests/store_contract/dv_refit_jobs.rs",
   "crates/plurx-core/src/store/hiqlite_media.rs",
   "crates/plurx-core/src/store/hiqlite_publication.rs",
@@ -995,6 +1003,10 @@ paths = [
   "crates/plurx-core/src/cluster/membership_types.rs",
   "crates/plurx-core/src/cluster/timing.rs",
   "crates/plurx-core/src/cluster/membership/**",
+  "crates/plurx-core/src/cluster/replica_check.rs",
+  "crates/plurx-core/src/cluster/replica_check/**",
+  "crates/plurx-core/tests/store_contract/replica_checks.rs",
+  "docs/cluster/REPLICA-CONTENT-CHECK.md",
   "crates/plurxd-cluster/src/cluster.rs",
   "crates/plurxd-http/src/cluster/**",
   "tests/operations/test_cluster_facade_ratchet.py",
@@ -1122,6 +1134,7 @@ paths = [
   "crates/plurxd-http/src/startup_tests.rs",
   "crates/plurxd/src/startup_fixtures.rs",
   "crates/plurxd-app/src/state/analysis_rate_tests.rs",
+  "crates/plurxd-app/src/state/dv_lost_tests.rs",
   "crates/plurxd-app/src/state/tests.rs",
   "crates/plurxd-admission/src/admission.rs",
   "crates/plurxd-admission/src/request_helpers.rs",
@@ -1321,6 +1334,8 @@ paths = [
   "crates/plurxd-media-core/src/dv_disk/tests.rs",
   "crates/plurxd-media-core/src/dv_disk/recovery_guard_fixture.rs",
   "crates/plurxd-media-core/src/dv_disk/capacity_tests.rs",
+  "crates/plurxd-media-core/src/dv_disk/publication_tests.rs",
+  "crates/plurxd-media-core/src/dv_disk/nfs_lab.rs",
   "crates/plurxd-http/src/http/system/tests.rs",
   "crates/plurxd-http/src/http/test_agents.rs",
   "crates/plurxd-http/src/http/tests.rs",
@@ -1331,6 +1346,7 @@ paths = [
   "crates/plurxd-http/src/http/desktop_control.rs",
   "crates/plurxd-http/src/http/desktop_control/tests.rs",
   "crates/plurxd-app/src/state/analysis_rate_tests.rs",
+  "crates/plurxd-app/src/state/dv_lost_tests.rs",
   "crates/plurxd-app/src/state/tests.rs",
   "crates/plurxd-media-core/src/telemetry/mod.rs",
   "crates/plurxd-http/src/telemetry/tests.rs",
@@ -1372,6 +1388,15 @@ paths = [
   "crates/plurxd-media-core/src/dv_disk.rs",
   "crates/plurxd-media-core/src/dv_disk_refit.rs",
   "crates/plurxd-media-core/src/dv_disk/capacity.rs",
+  "crates/plurxd-media-core/src/dv_disk/verified.rs",
+  "crates/plurxd-media-core/src/dv_disk/exclusive_rename.rs",
+  "crates/plurxd-media-core/src/dv_disk/exclusive_rename_refusal.rs",
+  "crates/plurxd-media-core/src/dv_disk/link_move.rs",
+  "crates/plurxd-media-core/src/dv_disk/lost.rs",
+  "crates/plurxd-media-core/src/dv_disk/names.rs",
+  "scripts/dv-nfs-lab.py",
+  "scripts/dv-nfs-lab.example.json",
+  "tests/operations/test_dv_nfs_lab.py",
   "crates/plurxd-media/src/planning.rs",
   "crates/plurxd-media-core/src/media_sessions.rs",
   "crates/plurxd-media-core/src/media_sessions/**",
@@ -1383,6 +1408,7 @@ paths = [
   "crates/plurxd-http/src/http/dv_disk.rs",
   # Settings › Maintenance: each job's last-run record and Run now.
   "crates/plurxd-app/src/maintenance_runs.rs",
+  "crates/plurxd-app/src/dv_visits.rs",
   "crates/plurxd-http/src/http/{maintenance,maintenance_tests}.rs",
   # On-request chapter thumbnails: one bounded ffmpeg per chapter, node-local
   # cache, counted for the Developer card. Runtime work with no producer.
@@ -2364,6 +2390,7 @@ paths = [
   "crates/plurx-core/src/store/sharing_receiver_sessions.rs",
   "crates/plurx-core/tests/store_contract/sharing_receiver_sessions.rs",
   "crates/plurx-core/src/sharing_source_sessions.rs",
+  "crates/plurx-core/src/store/catalog_guard.rs",
   "crates/plurx-core/src/store/sharing_source_sessions.rs",
   "crates/plurx-core/src/store/sharing_source_layout.rs",
   "crates/plurx-core/src/store/sharing_source_ingress_custody.rs",
@@ -2501,7 +2528,6 @@ paths = [
   "tests/sharing/**",
   "crates/plurxd/tests/sharing_daemon_restart.rs",
   "docs/features/SHARED-LIBRARIES-*.md",
-  "scripts/sharing-restart-native",
 ]
 checks = ["rust-gate", "rust-gate-ci", "unit-core", "cluster-auth", "database-upgrades", "credential-encryption", "web-static"]
 depends_on = ["identity.access", "cluster.auth", "persistence.upgrades"]
@@ -2546,7 +2572,7 @@ timeout_seconds = 600
 id = "diagnostics.reports"
 title = "Bounded private incident reports"
 contract = "Diagnostic reports use a closed schema and bounded archives without playback authority or secret fields."
-paths = ["crates/plurx-core/src/diagnostics.rs", "crates/plurx-core/examples/diagnostic-inspect.rs", "crates/plurx-core/tests/fixtures/diagnostics-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-events-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json", "scripts/diagnostics-codes", "tests/operations/test_diagnostics_codes.py", "tests/web/diagnostics-requests.test.js", "tests/web/diagnostics-support-browser.cjs", "crates/plurxd/src/web/core/diagnostics-wire.js", "tests/web/diagnostics-wire.test.js", "tests/web/diagnostics-recorder.test.js", "crates/plurxd/src/web/core/diagnostics-*.js", "crates/plurxd/src/web/pages/diagnostics.js", "scripts/remote-diagnostics-status", "crates/plurxd-telemetry/src/diagnostics.rs", "crates/plurxd-http/src/http/diagnostics.rs", "crates/plurxd-telemetry/src/session_correlation.rs", "crates/plurxd-media-core/src/diagnostics/mod.rs", "crates/plurxd-http/src/diagnostics/snapshot_lifecycle_tests.rs", "crates/plurxd-telemetry/src/diagnostics_delivery.rs", "crates/plurxd-http/src/http/diagnostics_delivery.rs", "crates/plurx-support/**", "clients/apple/Sources/Diagnostic*.swift", "clients/apple/Tests/Diagnostic*.swift", "clients/android/app/src/main/java/tv/plurx/app/diagnostics/Diagnostic*.kt", "clients/android/app/src/test/java/tv/plurx/app/diagnostics/Diagnostic*.kt"]
+paths = ["crates/plurx-core/src/diagnostics.rs", "crates/plurx-core/examples/diagnostic-inspect.rs", "crates/plurx-core/tests/fixtures/diagnostics-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-events-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json", "scripts/diagnostics-codes", "tests/operations/test_diagnostics_codes.py", "tests/web/diagnostics-requests.test.js", "tests/web/diagnostics-support-browser.cjs", "crates/plurxd/src/web/core/diagnostics-wire.js", "tests/web/diagnostics-wire.test.js", "tests/web/diagnostics-recorder.test.js", "crates/plurxd/src/web/core/diagnostics-*.js", "crates/plurxd/src/web/pages/diagnostics.js", "scripts/remote-diagnostics-status", "crates/plurxd-telemetry/src/diagnostics.rs", "crates/plurxd-telemetry/src/diagnostics/history.rs", "crates/plurxd-http/src/http/diagnostics.rs", "crates/plurxd-telemetry/src/session_correlation.rs", "crates/plurxd-media-core/src/diagnostics/mod.rs", "crates/plurxd-http/src/diagnostics/snapshot_lifecycle_tests.rs", "crates/plurxd-telemetry/src/diagnostics_delivery.rs", "crates/plurxd-http/src/http/diagnostics_delivery.rs", "crates/plurx-support/**", "clients/apple/Sources/Diagnostic*.swift", "clients/apple/Tests/Diagnostic*.swift", "clients/android/app/src/main/java/tv/plurx/app/diagnostics/Diagnostic*.kt", "clients/android/app/src/test/java/tv/plurx/app/diagnostics/Diagnostic*.kt"]
 checks = ["diagnostics-contract", "rust-gate"]
 
 [[points]]

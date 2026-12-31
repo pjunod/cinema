@@ -850,6 +850,41 @@ fn d6_unknown_aspect_fallback_lands_below_the_starved_rung_instead_of_refusing()
         row(720, CandidateRoute::Encode),
         row(480, CandidateRoute::Encode),
     ];
+    // A reopen for another audio output keeps the picture: the asked height and
+    // grade, though the catalog lists SDR first and another height is proven.
+    let mut hdr = row(720, CandidateRoute::Encode);
+    hdr.grade = plurx_core::transcode::OutputGrade::Hdr10;
+    let mut graded = offered.clone();
+    graded.push(hdr);
+    let reopen = |reason, copy, height| CreateSession {
+        reopen_reason: reason,
+        copy: Some(copy),
+        height,
+        ..bare_create()
+    };
+    let route = Some(crate::transcode::ReopenReason::Route);
+    let kept = |body: CreateSession, hdr10| {
+        route_reopen_encode_candidate(&graded, &body, hdr10)
+            .map(|row| (row.target_height, row.grade))
+    };
+    use plurx_core::transcode::OutputGrade::{Hdr10, Sdr};
+    assert_eq!(kept(reopen(route, false, Some(720)), true), Some((720, Hdr10)));
+    assert_eq!(kept(reopen(route, false, Some(720)), false), Some((720, Sdr)));
+    assert_eq!(kept(reopen(route, false, Some(900)), false), None);
+    assert_eq!(kept(reopen(route, false, None), false), None);
+    // The intent alone names the height, and outranks an older body height.
+    for body_height in [None, Some(480)] {
+        let mut named = reopen(route, false, body_height);
+        named.intent = serde_json::from_value(serde_json::json!({
+            "lifetime_id":"viewer","recipe_revision":1,"destination_revision":1,
+            "transport_revision":1,"selection":{"quality":{"mode":"auto","height":720},
+            "codec":"auto","dynamic_range":"auto","audio_track":null,"audio_offset_ms":0,
+            "subtitles":{"mode":"off"}}}))
+        .expect("intent");
+        assert_eq!(kept(named, true), Some((720, Hdr10)));
+    }
+    assert_eq!(kept(reopen(route, true, Some(720)), false), None);
+    assert_eq!(kept(reopen(None, false, Some(720)), false), None);
     let mut stale_processed = row(1080, CandidateRoute::Encode);
     stale_processed.processed_dv = true;
     stale_processed.planned_codec = Some("hevc".into());
@@ -8389,6 +8424,123 @@ async fn ordinary_decision_and_create_catalogs_share_selected_audio_identity() {
             );
         }
     }
+}
+
+/// macOS compiles its source parser after the server is already serving. A
+/// title whose scan needs that parser has no Encode rung until it is ready,
+/// which must read as "ask again": the empty catalog used to count as complete,
+/// so the create answered a final `candidate_encode_route_unavailable`.
+#[tokio::test]
+async fn a_catalog_waiting_for_probe_discovery_is_incomplete_not_a_refusal() {
+    use plurxd_media_core::system_info::{DecodeProbeBinding, SystemInfo};
+    let (binding, discoverer) = DecodeProbeBinding::discovering();
+    let root = crate::test_temp_path(format!("plurx-discovering-{}", uuid::Uuid::new_v4()));
+    let store: std::sync::Arc<dyn plurx_core::store::Store> = std::sync::Arc::new(
+        plurx_core::store::SqliteStore::open_in_memory().expect("store"),
+    );
+    let state = crate::test_state::new(
+        "test".to_owned(),
+        std::sync::Arc::clone(&store),
+        crate::state::Dirs {
+            artwork: root.join("artwork"),
+            transcode: root.join("transcode"),
+            cache: root.join("cache"),
+            subs: root.join("subs"),
+            runtime_cache: root.join("runtime"),
+            renditions: root.join("renditions"),
+        },
+        "test-node".to_owned(),
+        Default::default(),
+        SystemInfo {
+            decode_probe_identity: binding,
+            ..Default::default()
+        },
+        std::sync::Arc::new(crate::logbuf::LogBuffer::new(64)),
+    );
+    let library = store
+        .create_library(&plurx_core::domain::NewLibrary {
+            name: "discovering".into(),
+            kind: plurx_core::domain::LibraryKind::Movies,
+            paths: vec![],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&plurx_core::domain::NewItem {
+            library_id: library.id,
+            kind: plurx_core::domain::ItemKind::Movie,
+            parent_id: None,
+            title: "HEVC with no recorded scan".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let probe = plurx_core::scan::probe::parse_probe_json(&serde_json::json!({
+        "format":{"duration":"12.0"},"streams":[{
+            "index":0,"codec_type":"video","codec_name":"hevc","profile":"Main",
+            "width":1920,"height":1080,"pix_fmt":"yuv420p","sample_aspect_ratio":"1:1",
+            "avg_frame_rate":"24/1","r_frame_rate":"24/1","color_transfer":"bt709",
+            "color_primaries":"bt709","color_space":"bt709","color_range":"tv"
+        }]
+    }));
+    let file_id = store
+        .upsert_file(item, "/library/unscanned-hevc.mp4", 100, 1, &probe)
+        .await
+        .expect("file");
+    let request = crate::media_pool::QualityCatalogRequest {
+        audio_claim: None,
+        audio_delivery: None,
+        file_id,
+        source_size: 100,
+        source_mtime: 1,
+        caps: serde_json::from_value(serde_json::json!({
+            "v":2,"containers":["mp4"],"transports":["hls"],
+            "video":[{"codec":"h264","present":["sdr"]}]
+        }))
+        .expect("caps"),
+        copy_contract: None,
+        audio_index: None,
+        audio_offset_ms: 0,
+        subtitle_burn: None,
+        presentation: crate::transcode::Presentation::Vod,
+    };
+    // The caller's own deadline is far away, so only the resolver's bound on
+    // waiting for discovery can end this first read.
+    let resolve = || {
+        crate::media_pool::local_quality_catalog(
+            &state,
+            &request,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            crate::media_pool::CatalogSource::Quorum(None),
+        )
+    };
+    let encodes = |result: &crate::media_pool::QualityCatalogResult| {
+        result
+            .candidates
+            .iter()
+            .filter(|row| {
+                row.candidate.route == plurx_core::playback::candidate::CandidateRoute::Encode
+            })
+            .count()
+    };
+    let waiting = resolve().await;
+    assert_eq!(encodes(&waiting), 0, "fixture: the scan is not known yet");
+    assert!(!waiting.complete, "an unfinished catalog is not a verdict");
+    assert_eq!(
+        waiting.causes,
+        vec![crate::media_pool::CatalogCause::LocalDeadline]
+    );
+
+    // Discovery settles (here: as failed, which plans from stored facts).
+    discoverer.complete(Err(
+        crate::decode_facts::DecodePlanFallbackReason::ProbeFailed,
+    ));
+    let settled = resolve().await;
+    assert!(settled.complete, "{:?}", settled.causes);
+    assert!(encodes(&settled) > 0, "the same request now has a route");
 }
 
 #[tokio::test]

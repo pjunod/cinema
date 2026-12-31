@@ -2827,6 +2827,462 @@ async fn vod_working_set_pressure_reclaims_space_from_other_renditions() {
     run_cross_rendition_pressure(false, false).await;
 }
 
+/// 2026-12-28: a film's ahead-fill stopped at the 8 GB budget while the
+/// budget was held by renditions nobody was watching, and nothing asked for
+/// that space until the player's own buffer ran down to a blocked GET.
+#[cfg(unix)]
+async fn run_ahead_fill_pressure(donor_watched: bool) {
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let mut viewer = synthetic_rendition(base.path()).await;
+    Arc::get_mut(&mut viewer)
+        .expect("unshared")
+        .working_set_budget = 128;
+    viewer.attach_reader("viewer", 0).await;
+    viewer
+        .dir
+        .materialize(&mut *viewer.manifest.lock().await, 0, &[0; 32], now_ms())
+        .await
+        .expect("viewer window");
+    let child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("fake running producer");
+    viewer.slot.attach(child, 0).await;
+    viewer.slot.produced(0).await;
+
+    let mut donor = synthetic_rendition(&base.path().join("donor")).await;
+    Arc::get_mut(&mut donor).expect("unshared").key = "other-title".to_owned();
+    let cold = donor.plan.len() as u32 - 1;
+    donor
+        .dir
+        .materialize(
+            &mut *donor.manifest.lock().await,
+            cold,
+            &[0; 160],
+            now_ms(),
+        )
+        .await
+        .expect("donor contribution");
+    if donor_watched {
+        donor.attach_reader("donor-reader", 0).await;
+        *donor.dormant_since.lock().expect("dormant lock") = None;
+        assert!(!donor.reader_windows().await[0].covers(cold));
+    } else {
+        *donor.dormant_since.lock().expect("dormant lock") =
+            Some(Instant::now() - Duration::from_secs(1));
+    }
+    *viewer.dormant_since.lock().expect("dormant lock") = None;
+    {
+        let mut renditions = serve.shared.renditions.lock().await;
+        renditions.insert(viewer.key.clone(), Arc::clone(&viewer));
+        renditions.insert(donor.key.clone(), Arc::clone(&donor));
+    }
+    serve.shared.working_set.store(192, Relaxed);
+    assert_eq!(serve.shared.pool.blocked_on(&viewer.key), None);
+
+    driver_pass(&serve.shared, &viewer).await;
+    let _settled = tokio::time::timeout(
+        Duration::from_secs(4),
+        serve.shared.working_set_reclaim.lock(),
+    )
+    .await
+    .expect("the sweep settles without periodic maintenance");
+
+    assert!(viewer
+        .manifest
+        .lock()
+        .await
+        .state(0)
+        .expect("planned")
+        .is_materialized());
+    assert_eq!(
+        serve.shared.working_set.load(Relaxed),
+        if donor_watched { 192 } else { 32 },
+        "watched donor: {donor_watched}"
+    );
+    assert_eq!(
+        serve
+            .shared
+            .renditions
+            .lock()
+            .await
+            .contains_key(&donor.key),
+        donor_watched
+    );
+    if !donor_watched {
+        tokio::time::timeout(Duration::from_secs(4), viewer.wake.notified())
+            .await
+            .expect("released space wakes the waiting ahead-fill");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ahead_fill_at_the_budget_releases_only_unwatched_renditions() {
+    run_ahead_fill_pressure(false).await;
+    run_ahead_fill_pressure(true).await;
+}
+
+/// 2026-12-30: Avatar never started on an iPad. The node's budget was full, and
+/// a player that is still waiting for the init has no segment GET, so nothing
+/// was freed, nothing started and no reason was recorded for a minute.
+#[cfg(unix)]
+async fn run_opening_pressure(donor_watched: bool, waits_for_init: bool, prepares: bool) {
+    use futures_util::FutureExt;
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let mut viewer = synthetic_rendition(base.path()).await;
+    Arc::get_mut(&mut viewer)
+        .expect("unshared")
+        .working_set_budget = 128;
+    viewer.attach_reader("viewer", 3).await;
+    if prepares {
+        // A quality change opens its successor the same way.
+        viewer
+            .readers
+            .lock()
+            .await
+            .get_mut("viewer")
+            .expect("attached viewer")
+            .preparation_frontier = Some(3);
+    }
+
+    let mut donor = synthetic_rendition(&base.path().join("donor")).await;
+    Arc::get_mut(&mut donor).expect("unshared").key = "other-title".to_owned();
+    let cold = donor.plan.len() as u32 - 1;
+    donor
+        .dir
+        .materialize(
+            &mut *donor.manifest.lock().await,
+            cold,
+            &[0; 160],
+            now_ms(),
+        )
+        .await
+        .expect("donor contribution");
+    if donor_watched {
+        donor.attach_reader("donor-reader", 0).await;
+        assert!(!donor.reader_windows().await[0].covers(cold));
+    } else {
+        *donor.dormant_since.lock().expect("dormant lock") =
+            Some(Instant::now() - Duration::from_secs(1));
+    }
+    {
+        let mut renditions = serve.shared.renditions.lock().await;
+        renditions.insert(viewer.key.clone(), Arc::clone(&viewer));
+        renditions.insert(donor.key.clone(), Arc::clone(&donor));
+    }
+    serve.shared.working_set.store(160, Relaxed);
+    if waits_for_init {
+        // The player's own request, answered "not yet, retry": the state a
+        // film's start is in between two playlist attempts.
+        assert!(matches!(
+            serve
+                .serve_init(
+                    &viewer,
+                    Duration::from_millis(20),
+                    Arc::new(crate::meter::Meter::new()),
+                )
+                .await,
+            Err(VodError::Pending { .. })
+        ));
+    }
+    assert_eq!(serve.shared.pool.blocked_on(&viewer.key), None);
+    // The request's own kick, so that only freed space can wake it below.
+    let _ = viewer.wake.notified().now_or_never();
+
+    driver_pass(&serve.shared, &viewer).await;
+    let settled = tokio::time::timeout(
+        Duration::from_secs(4),
+        serve.shared.working_set_reclaim.lock(),
+    )
+    .await
+    .expect("the sweep settles without periodic maintenance");
+    drop(settled);
+    assert_eq!(viewer.gen_epoch.load(Relaxed), 0, "no room to start in yet");
+
+    if !waits_for_init {
+        assert_eq!(serve.shared.working_set.load(Relaxed), 160);
+        assert!(viewer.capacity_hold.lock().expect("hold").is_none());
+        assert!(viewer.space_hold_since.lock().expect("hold").is_none());
+        return;
+    }
+    assert!(
+        matches!(
+            *viewer.capacity_hold.lock().expect("hold"),
+            Some(crate::prodsched::Hold::NoRoom { .. })
+        ),
+        "the status names the reason the start is waiting"
+    );
+    assert!(viewer.space_hold_since.lock().expect("hold").is_some());
+    assert_eq!(
+        serve.shared.working_set.load(Relaxed),
+        0,
+        "watched donor: {donor_watched}"
+    );
+    assert_eq!(
+        serve
+            .shared
+            .renditions
+            .lock()
+            .await
+            .contains_key(&donor.key),
+        donor_watched,
+        "a watched title gives up only what its viewer is nowhere near"
+    );
+    tokio::time::timeout(Duration::from_secs(4), viewer.wake.notified())
+        .await
+        .expect("released space wakes the waiting start");
+
+    driver_pass(&serve.shared, &viewer).await;
+    assert_eq!(viewer.gen_epoch.load(Relaxed), 1, "the film starts");
+    assert!(viewer.capacity_hold.lock().expect("hold").is_none());
+    assert!(viewer.space_hold_since.lock().expect("hold").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_player_waiting_for_the_init_at_a_full_budget_frees_space_and_starts() {
+    run_opening_pressure(false, true, false).await;
+    run_opening_pressure(true, true, false).await;
+    run_opening_pressure(false, true, true).await;
+    run_opening_pressure(false, false, false).await;
+}
+
+/// One line per change in the hold, not one per driver pass, and a viewer who
+/// starts waiting during a hold nobody was waiting on is still named.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_held_for_space_is_logged_when_it_changes_and_not_every_pass() {
+    let logs = Arc::new(crate::logbuf::LogBuffer::new(64));
+    let _capture = crate::logbuf::capture_for_test(&logs);
+    let lines = |needle: &str| {
+        logs.tail("info", 64)
+            .into_iter()
+            .filter(|line| line.message.contains(needle))
+            .count()
+    };
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let mut viewer = synthetic_rendition(base.path()).await;
+    Arc::get_mut(&mut viewer)
+        .expect("unshared")
+        .working_set_budget = 128;
+    let hold = crate::prodsched::Hold::WorkingSetFull { free_bytes: 96 };
+    serve.shared.working_set.store(160, Relaxed);
+    let ahead = [Demand::idle_at(3)];
+    report_space_hold(&serve.shared, &viewer, &ahead, hold);
+    report_space_hold(&serve.shared, &viewer, &ahead, hold);
+    assert_eq!(lines("held for working-set space"), 1);
+
+    // Nothing on the node can be freed, so the hold outlasts several passes.
+    viewer.attach_reader("viewer", 3).await;
+    let _init = serve
+        .shared
+        .arm_materialize_watchdog(&viewer, INIT_DEMAND_INDEX)
+        .expect("init demand");
+    for _ in 0..3 {
+        driver_pass(&serve.shared, &viewer).await;
+    }
+    assert_eq!(lines("held for working-set space"), 2);
+    assert_eq!(lines("stopped waiting for working-set space"), 0);
+
+    serve.shared.working_set.store(0, Relaxed);
+    driver_pass(&serve.shared, &viewer).await;
+    assert_eq!(lines("held for working-set space"), 2);
+    assert_eq!(lines("stopped waiting for working-set space"), 1);
+}
+
+/// Hold segment 0 for a scheduled continuous-quality transition.
+#[cfg(unix)]
+async fn reserve_first_segment(store: &Arc<SqliteStore>, rendition: &Rendition, bytes: u64) {
+    use plurx_core::playback::continuous_quality::{
+        QualityAttachment, QualityInterval, QualityLedger, QualityOperation,
+        QualityTransitionRequest,
+    };
+    let generation = uuid::Uuid::new_v4().to_string();
+    let session = uuid::Uuid::new_v4().to_string();
+    activate_control_route(store, &session, &generation).await;
+    let entry = rendition.plan.entry(0).expect("entry");
+    let interval = QualityInterval {
+        artifact_id: "d".repeat(64),
+        rendition_id: rendition.key.clone(),
+        timescale: rendition.timescale,
+        from_tick: entry.start_ticks,
+        through_tick: entry.end_ticks(),
+        byte_length: bytes,
+    };
+    let attachment = QualityAttachment {
+        client_instance_id: uuid::Uuid::new_v4().to_string(),
+        lifetime_id: session,
+        attachment_id: uuid::Uuid::new_v4().to_string(),
+        family_id: "c".repeat(64),
+    };
+    let mut ledger = QualityLedger::new(generation.clone(), 1, attachment.clone()).expect("ledger");
+    let transaction = uuid::Uuid::new_v4().to_string();
+    let mut request = QualityTransitionRequest {
+        version: 1,
+        generation,
+        control_epoch: 1,
+        sequence: 1,
+        attachment,
+        transaction_id: transaction.clone(),
+        operation: QualityOperation::Prepare {
+            intent_revision: 1,
+            target_rendition_id: rendition.key.clone(),
+        },
+    };
+    ledger.apply(&request, now_ms()).expect("prepare");
+    ledger
+        .ready(&transaction, vec![interval.clone()])
+        .expect("ready");
+    request.sequence = 2;
+    request.operation = QualityOperation::Scheduled {
+        intervals: vec![interval],
+    };
+    ledger.apply(&request, now_ms()).expect("scheduled");
+    assert!(store
+        .write_quality_ledger(&ledger, "node-a", 0, now_ms())
+        .await
+        .expect("reserve"));
+}
+
+/// One film larger than the budget: the space is held by parts this viewer
+/// has already left behind, with no other rendition on the node.
+#[cfg(unix)]
+async fn run_own_media_pressure(
+    trial: bool,
+    played: &[usize],
+    first_is_reserved: bool,
+) -> (Arc<Rendition>, Arc<VodServe>, tempfile::TempDir) {
+    let base = crate::test_tempdir().expect("base");
+    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let serve = local_serve(base.path().to_path_buf(), store.clone());
+    let mut viewer = synthetic_rendition(base.path()).await;
+    {
+        let viewer = Arc::get_mut(&mut viewer).expect("unshared");
+        viewer.working_set_budget = 128;
+        viewer.key = "b".repeat(64);
+    }
+    if first_is_reserved {
+        reserve_first_segment(&store, &viewer, played[0] as u64).await;
+    }
+    let last = viewer.plan.len() as u32 - 1;
+    viewer.attach_reader("viewer", last - 1).await;
+    if trial {
+        viewer
+            .readers
+            .lock()
+            .await
+            .get_mut("viewer")
+            .expect("attached viewer")
+            .nonpreemptive_trial = true;
+    }
+    let mut media = vec![(last - 1, 32)];
+    for (index, bytes) in played.iter().enumerate() {
+        assert!(!viewer.reader_windows().await[0].covers(index as u32));
+        media.push((index as u32, *bytes));
+    }
+    for (index, bytes) in media {
+        viewer
+            .dir
+            .materialize(
+                &mut *viewer.manifest.lock().await,
+                index,
+                &vec![0; bytes],
+                now_ms(),
+            )
+            .await
+            .expect("viewer media");
+    }
+    let child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("fake running producer");
+    viewer.slot.attach(child, last - 1).await;
+    viewer.slot.produced(last - 1).await;
+    serve
+        .shared
+        .renditions
+        .lock()
+        .await
+        .insert(viewer.key.clone(), Arc::clone(&viewer));
+    serve.shared.working_set.store(192, Relaxed);
+    assert_eq!(serve.shared.pool.blocked_on(&viewer.key), None);
+    driver_pass(&serve.shared, &viewer).await;
+    (viewer, serve, base)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ahead_fill_at_the_budget_releases_the_films_own_played_media() {
+    let (viewer, serve, _base) = run_own_media_pressure(false, &[160], false).await;
+    let last = viewer.plan.len() as u32 - 1;
+    {
+        let manifest = viewer.manifest.lock().await;
+        assert!(!manifest.state(0).expect("planned").is_materialized());
+        assert!(manifest.state(last - 1).expect("planned").is_materialized());
+    }
+    assert_eq!(serve.shared.working_set.load(Relaxed), 32);
+    assert!(
+        matches!(viewer.slot.belief().await, Producer::Running { .. }),
+        "the viewer's producer keeps its process"
+    );
+
+    let (trial, serve, _base) = run_own_media_pressure(true, &[160], false).await;
+    assert!(trial
+        .manifest
+        .lock()
+        .await
+        .state(0)
+        .expect("planned")
+        .is_materialized());
+    assert_eq!(serve.shared.working_set.load(Relaxed), 192);
+}
+
+/// Most of the budget is held where ahead-fill may not touch it. Reusing the
+/// one segment that just left the window would pay an encoder start and stop
+/// for one new segment, over and over.
+#[cfg(unix)]
+#[tokio::test]
+async fn ahead_fill_does_not_trade_single_segments_at_the_budget() {
+    let (viewer, serve, _base) = run_own_media_pressure(false, &[8], false).await;
+    assert!(viewer
+        .manifest
+        .lock()
+        .await
+        .state(0)
+        .expect("planned")
+        .is_materialized());
+    assert_eq!(serve.shared.working_set.load(Relaxed), 192);
+    assert!(matches!(
+        viewer.slot.belief().await,
+        Producer::Absent { .. }
+    ));
+}
+
+/// Reserved media cannot be given up, so it does not make the one free
+/// segment beside it worth an encoder start.
+#[cfg(unix)]
+#[tokio::test]
+async fn ahead_fill_does_not_count_reserved_media_as_room() {
+    let (viewer, serve, _base) = run_own_media_pressure(false, &[120, 8], true).await;
+    {
+        let manifest = viewer.manifest.lock().await;
+        for index in [0, 1] {
+            assert!(manifest.state(index).expect("planned").is_materialized());
+        }
+    }
+    assert_eq!(serve.shared.working_set.load(Relaxed), 192);
+    assert!(matches!(
+        viewer.slot.belief().await,
+        Producer::Absent { .. }
+    ));
+}
+
 #[tokio::test]
 async fn vod_working_set_pressure_keeps_a_second_request_when_the_first_reader_leaves() {
     let base = crate::test_tempdir().expect("base");

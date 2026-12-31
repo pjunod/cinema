@@ -88,7 +88,7 @@ function recomposeItemPresentation(page){
   const panels=Array.from(main.querySelectorAll(".version"));
   const incoming=Array.from(template.content.querySelectorAll(".version"));
   if(panels.length===incoming.length)panels.forEach((node,index)=>incoming[index].replaceWith(node));
-  for(const node of Array.from(main.querySelectorAll('.preplay,[id^="subtitle-"],[id^="dv-file-"]'))){
+  for(const node of Array.from(main.querySelectorAll('.preplay,[id^="subtitle-"],[id^="dv-file-"],[id^="dv-offer-"]'))){
     const replacement=node.id?template.content.querySelector("#"+CSS.escape(node.id)):null;
     if(replacement&&replacement!==node)replacement.replaceWith(node);
   }
@@ -180,8 +180,10 @@ function railSync(box){
   // scrollLeft rarely lands exactly on the end, and testing for equality
   // leaves a live arrow at the last position of every rail.
   const max=strip.scrollWidth-strip.clientWidth;
+  const focused=document.activeElement;
   box.classList.toggle("can-l", strip.scrollLeft>1);
   box.classList.toggle("can-r", strip.scrollLeft<max-1);
+  if(box.closest(".mq-home")) marqueeRailArrows(box,focused);
 }
 // Called after any render that emits rails. Idempotent: a re-render replaces
 // the elements, so the flag rides on the node and dies with it — no listener

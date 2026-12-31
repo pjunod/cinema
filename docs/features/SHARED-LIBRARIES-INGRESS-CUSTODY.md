@@ -137,10 +137,96 @@ does not settle custody.
   the close. If a node stops heartbeating, End remains unresolved until
   there is a close receipt or fresh proof of a replacement boot.
 - Start, media and Register never take this path.
-- A request this node never assigned finds no row.
+- A request this node never assigned finds no row here. Its End settles
+  through the fence below instead.
 - A forwarded control or ACK takes this path only when its signed authority
   names this node under the exact boot the ledger routes to, and every
   identity field agrees with the durable rows.
+
+### End of a request the Source never admitted
+
+A receiver records that it dispatched a Start before the first byte leaves,
+so it owes an End for a Start that never arrived, or that a since-restarted
+Source process refused before its claim. No entry, pin or durable row names
+that request. Absence alone cannot settle it, because the Start could still
+be on its way to a claim.
+
+The Source makes the absence permanent. `fence_unadmitted_source_request`
+writes the request into `sharing_source_session_bindings` already released.
+A claim needs that same owner and request row, so exactly one of the two
+commits. If the fence commits, no Start for the request is ever admitted and
+the End gets a settled receipt, the same one on every replay from any member.
+If a claim committed first, the End stays a retryable 503 and its next
+attempt finds that claim's route.
+
+- The End is authenticated by its grant credential, or by the one the grant's
+  last rotation replaced: a receiver ends with the credential it dispatched
+  with. A credential two rotations old names nothing and stays refused. An
+  ended grant or a changed file does not refuse the End, because this is
+  cleanup, not admission.
+- A process that failed the Start before its claim, or whose claim has an
+  unknown outcome and no row, settles the End through the same fence. Its own
+  memory cannot rule out a claim on another member.
+- An ingress sends the End to the candidate it pinned for the Start while that
+  candidate's boot is still published. If the boot was replaced, or the
+  candidate holds nothing for the request, the fence settles it. The ingress
+  drops the pin once the End settles.
+- An End that names a published lineage is not settled this way. A missing
+  row contradicts it and proves nothing about that playback.
+- A grant writes at most 1,024 fences a day. A fence is never deleted.
+- A Start that the Store refused, or that found an older claim in its place,
+  owns nothing in its process. Its End goes to the Store like any other: to
+  the older claim if there is one, or to the fence.
+
+## Amendment 2026-12-30: what the Source keeps
+
+The Source used to refuse every new Start, from every grant, once
+`sharing_source_session_bindings` held 4,096 rows. Nothing deletes a released
+row, so a server would have reached that for good after 4,096 Starts.
+
+**A released binding is kept forever.** It is the only durable proof that its
+request can never start again. Age cannot replace it: a receiver's retry
+clock stops while its machine sleeps, so a Start can arrive days after its
+End, and it carries no time of its own. Deleting the row would make that Start
+claimable. This covers fences too, which were pruned after 24 hours.
+Custody and designation rows stay with their binding.
+
+**Growth is bounded by rate instead of by total.**
+
+| Bound | Limit | Clears |
+|---|---|---|
+| Held bindings | 8 per Source, 4 per grant | on release |
+| Resolved Starts and fences | 4,096 per grant in 24 hours | as they age past a day |
+| Fences | 1,024 per grant in 24 hours | as they age past a day |
+
+Because history has no size limit, no Start, Locate or End query may walk it.
+Each finds a binding by key, by reservation, or from a table that holds only
+recent work. A test reads the query plans.
+
+**Session maintenance and bindings.** Maintenance deletes a settled request
+row after an hour (failed) or a day (resolved), and an ended media route after
+a day.
+- While the binding is held, both rows stay whatever their age. The guarded
+  release reads them, so deleting either would leave the slot held forever.
+- After release, the binding answers alone. A late End gets the same settled
+  receipt from any member, in any boot, with or without the request row. A
+  late Start is refused as retired.
+- So an owner may never hear that End. A failed Start whose release it could
+  not confirm keeps one of its 8 registry slots; when they are full, the next
+  Start retries those releases first.
+- With the request row gone, the published session and control epoch cannot be
+  checked. The incarnation, which only the Source mints, must still match, and
+  the receipt echoes the rest. A different incarnation is a conflict.
+- A file can move to another owner node after its anchor's request row is
+  gone. The row used to be required, so such a file stayed with its first
+  owner.
+
+During a rolling upgrade, a member on the older build still refuses at 4,096
+rows, still deletes the rows of a held binding, and still deletes fences older
+than a day when it writes one. All three end when the last member is
+upgraded. A binding whose request row an older build already deleted stays
+held; this change does not repair it. Nor does it free a claim whose process
+died between claiming and assigning an owner.
 
 ## Options considered
 

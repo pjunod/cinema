@@ -211,6 +211,10 @@ impl VodServe {
             drop(root_admission);
             rendition.kick();
             let serve = VodServe::callback_handle(shared);
+            // This enum is the owner's final decision. Generic lifecycle
+            // telemetry has no viewer identity and cannot attribute it.
+            crate::telemetry::diagnostics(Arc::clone(&serve.shared.store))
+                .producer_ended(&session_id, cause.durable_reason());
             serve.emit_lifecycle(
                 &session_id,
                 file_id,
@@ -946,7 +950,10 @@ impl VodServe {
                 return init_ready;
             }
         }
-        false
+        // The film ends inside the interval, and all of it to the end is here.
+        // An interval that starts past the end matched no entry above.
+        Self::set_runway_frontier(rendition, reader_id, None).await;
+        init_ready && !rendition.plan.entries.is_empty()
     }
 
     /// VOD-native health for the web diagnostics. Like the live session

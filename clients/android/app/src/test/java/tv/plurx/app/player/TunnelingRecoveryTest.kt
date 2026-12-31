@@ -215,6 +215,68 @@ class TunnelingRecoveryTest {
     }
 
     @Test
+    fun aTunnelledStartIsOverdueOnItsOwnClock() {
+        val tunneling = recovery()
+        tunneling.opened(AudioPathKind.Decoded, tunneled = true)
+        fun at(nowMs: Long, requested: Boolean = true, bufferedMs: Long = 12_000, owner: Any = player) =
+            tunneling.startOverdue(owner, requested, selectorTunneling = true, 0, bufferedMs, nowMs)
+        // The wait begins with media in hand, not with the first sample.
+        assertNull(at(0, bufferedMs = 1_000))
+        assertNull(at(5_000))
+        assertNull(at(12_999))
+        // Another player's question neither answers nor restarts it.
+        assertNull(at(12_999, owner = Any()))
+        assertEquals(AudioPathKind.Decoded, at(13_000))
+        // Paused, the wait is over; playing again starts a new one.
+        assertNull(at(14_000, requested = false))
+        assertNull(at(15_000))
+        assertNull(at(22_999))
+        assertEquals(AudioPathKind.Decoded, at(23_000))
+    }
+
+    @Test
+    fun aStartThatPlaysOrIsNotTunnelledIsNeverOverdue() {
+        for (tunneled in listOf(true, false)) {
+            val tunneling = recovery()
+            tunneling.opened(AudioPathKind.Decoded, tunneled = tunneled)
+            if (tunneled) {
+                tunneling.progress(player, positionMs = 1_000, playing = true, renderedFrames = 24)
+                tunneling.progress(player, positionMs = 1_500, playing = true, renderedFrames = 36)
+            }
+            for (now in 0L..60_000L step 1_000) {
+                assertNull(tunneling.startOverdue(player, true, tunneled, 1_500, 30_000, now))
+            }
+        }
+    }
+
+    @Test
+    fun onlyMedia3sStuckWhilePlayingIsATunnelledStartThatNeverMoved() {
+        // Media3 wraps it: ExoPlaybackException "Unexpected runtime error".
+        fun error(cause: Throwable?) = Exception("Unexpected runtime error", cause)
+        fun stuck(type: Int) = androidx.media3.common.util.StuckPlayerException(type, 10_000)
+        val playing = androidx.media3.common.util.StuckPlayerException.STUCK_PLAYING_NO_PROGRESS
+        assertTrue(isStuckPlaying(error(stuck(playing))))
+        assertTrue(isStuckPlaying(error(RuntimeException(stuck(playing)))))
+        for (other in 0..4) if (other != playing) assertFalse(isStuckPlaying(error(stuck(other))))
+        assertFalse(isStuckPlaying(error(null)))
+    }
+
+    /** AM9 Pro, 2026-12-30: a quality pressed during the freeze ended in "Playback stopped" or a longer freeze. */
+    @Test
+    fun aPendingQualityChangeDoesNotPutOffTheUntunnelledRetry() {
+        val source = java.io.File("src/main/java/tv/plurx/app/player/Controller.kt").readText()
+        val failed = source.substringAfter("private suspend fun handlePlayerError(")
+        assertTrue(failed.indexOf("stuckTunneledStart(error)") in
+            0 until failed.indexOf("stallGuard.defersPredecessorRecovery("))
+        val overdue = source.substringAfter("private fun retryOverdueTunneledStart(").substringBefore("\n    }\n")
+        assertFalse(overdue.contains("defersPredecessorRecovery"))
+        assertTrue(overdue.contains("!stallGuard.requestPending"))
+        // The sampling loop asks on every pass, whatever reset the stall tracker.
+        assertTrue(source.substringAfter("stallWatchdogJob = scope.launch {")
+            .substringBefore("openStallTracker.sample(").contains("retryOverdueTunneledStart(observedAtMs)"))
+    }
+
+    @Test
     fun aReopenForgetsTheOldTrackAndItsTimeline() {
         val tunneling = recovery()
         // Opened deep into the film; a remux reopen restarts the player's timeline at zero.

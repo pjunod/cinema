@@ -2649,6 +2649,156 @@ mod tests {
             .any(|row| row.id == selected));
     }
 
+    /// The web player's HLS engine adds to its audio claim at the create, so it
+    /// cannot name the decision's copy row there. Its session still needs an
+    /// identity, or Auto has nothing to step from.
+    #[tokio::test]
+    async fn an_auto_copy_that_names_no_row_is_bound_to_its_own_copy_row() {
+        use super::super::create::{resolve_plan, CreateSession, PlanInputs};
+        let (state, user, file, _root) = actual_intake_state().await;
+        let plan = |codec: &str, quality: serde_json::Value, stalled: bool, audio: Option<i64>| {
+            let mut body: CreateSession = serde_json::from_value(serde_json::json!({
+                "playback_id": "auto-copy", "copy": true, "quality_auto": true, "audio": audio,
+                "caps": {"v":2,"video":[{"codec":codec,"present":["sdr"]}],
+                    "containers":["mp4"],"transports":["hls"],"audio":["aac"]},
+                "intent": {"lifetime_id":"viewer","recipe_revision":1,"destination_revision":1,
+                    "transport_revision":1,"selection":{"quality":quality,"codec":"auto",
+                    "dynamic_range":"auto","audio_track":null,"audio_offset_ms":0,
+                    "subtitles":{"mode":"off"}}},
+            }))
+            .expect("web create");
+            if stalled {
+                body.previous_session_id = Some(uuid::Uuid::new_v4().to_string());
+                body.reopen_reason = Some(crate::transcode::ReopenReason::Stall);
+            }
+            let inputs = PlanInputs {
+                snapshot: None,
+                state: &state,
+                user_id: user.id,
+                file_id: file.id,
+                source: Some(&file),
+                network_prior: None,
+                network_identity: None,
+                incumbent_receipt: None,
+            };
+            resolve_plan(inputs, None, body)
+        };
+        let resolve = |codec: &str, quality: serde_json::Value, stalled: bool| {
+            plan(codec, quality, stalled, None)
+        };
+        let auto = serde_json::json!({"mode":"auto"});
+        let bound = resolve("h264", auto.clone(), false)
+            .await
+            .expect("unnamed Auto copy");
+        let context = bound.request.candidate_context.as_ref().expect("bound row");
+        assert_eq!(context.selected_candidate.route, CandidateRoute::Remux);
+        let named = resolve(
+            "h264",
+            serde_json::json!({"mode":"auto","candidate_id":context.candidate_id}),
+            false,
+        )
+        .await
+        .expect("the same copy, named");
+        let named_context = named.request.candidate_context.as_ref().expect("named row");
+        assert_eq!(context.candidate_id, named_context.candidate_id);
+        assert_eq!(context.owner_node_id, named_context.owner_node_id);
+        assert_eq!(bound.request.audio_index, named.request.audio_index);
+        assert_ne!(
+            bound.intent_fingerprint, named.intent_fingerprint,
+            "a name is the client's intent; the server's choice is not"
+        );
+        // A retry of one request may find the catalogue in another state. The
+        // claim must read as the intent that was sent, whatever was bound.
+        let mut unbound = bound.request.clone();
+        unbound.candidate_context = None;
+        unbound.audio_index = None;
+        unbound.audio_claim = unbound
+            .audio_claim
+            .and_then(plurx_core::playback::audio::AudioClaim::without_muxed_copy);
+        assert_eq!(
+            bound.intent_fingerprint,
+            unbound.durable_intent_fingerprint(
+                &plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id }
+            )
+        );
+        // A negative index names no track, bound or not.
+        assert_eq!(
+            bound.intent_fingerprint,
+            plan("h264", auto.clone(), false, Some(-1))
+                .await
+                .expect("a negative track")
+                .intent_fingerprint
+        );
+        // Original is not Auto, a client that cannot decode the source has no
+        // copy row, and a stall reopen is stepped down by the manager: none is
+        // bound, refused, or turned into an encode.
+        for (codec, quality, stalled) in [
+            ("h264", serde_json::json!({"mode":"original"}), false),
+            ("vp9", auto.clone(), false),
+            ("h264", auto, true),
+        ] {
+            let request = resolve(codec, quality, stalled)
+                .await
+                .expect("unbound")
+                .request;
+            assert!(request.candidate_context.is_none(), "{codec} {stalled}");
+            assert!(matches!(
+                request.kind,
+                crate::transcode::SessionKind::Copy { .. }
+            ));
+        }
+    }
+
+    /// Another audio output moves an encode row's id, so the web player cannot
+    /// name it. The picture must stay where it was, even when another height
+    /// is the one Auto would choose afresh.
+    #[tokio::test]
+    async fn a_route_reopen_that_names_no_row_keeps_its_height() {
+        use super::super::create::{resolve_plan, CreateSession, PlanInputs};
+        let (state, user, file, _root) = actual_intake_state().await;
+        let resolve = |height: i64, route: bool| {
+            let mut body: CreateSession = serde_json::from_value(serde_json::json!({
+                "playback_id": "route-reopen", "quality_auto": true, "height": height,
+                "caps": {"v":2,"video":[{"codec":"h264","present":["sdr"]}],
+                    "containers":["mp4"],"transports":["hls"],"audio":["aac"]},
+                "intent": {"lifetime_id":"viewer","recipe_revision":1,"destination_revision":1,
+                    "transport_revision":1,"selection":{"quality":{"mode":"auto","height":height},
+                    "codec":"auto","dynamic_range":"auto","audio_track":null,"audio_offset_ms":0,
+                    "subtitles":{"mode":"off"}}},
+            }))
+            .expect("web create");
+            if route {
+                // The web player names the picture in the Auto intent alone.
+                body.height = None;
+                body.previous_session_id = Some(uuid::Uuid::new_v4().to_string());
+                body.reopen_reason = Some(crate::transcode::ReopenReason::Route);
+            }
+            let inputs = PlanInputs {
+                snapshot: None,
+                state: &state,
+                user_id: user.id,
+                file_id: file.id,
+                source: Some(&file),
+                network_prior: None,
+                network_identity: None,
+                incumbent_receipt: None,
+            };
+            resolve_plan(inputs, None, body)
+        };
+        let picked = |plan: &crate::transcode::source_playback::ResolvedPlan| {
+            let row = plan.selected_candidate.as_ref().expect("encode row");
+            assert_eq!(row.route, CandidateRoute::Encode);
+            (row.target_height, row.recipe_digest)
+        };
+        let (high, recipe) = picked(&resolve(1080, true).await.expect("1080"));
+        assert_eq!(high, 1080);
+        state.transcode.prove_candidate_production_for_test(recipe);
+        let fresh = resolve(480, false).await.expect("fresh Auto");
+        assert_eq!(picked(&fresh).0, 1080, "Auto afresh takes the proven row");
+        let reopened = resolve(480, true).await.expect("route reopen");
+        assert_eq!(picked(&reopened).0, 480, "only the audio changed");
+    }
+
     #[test]
     fn d6_link_starved_catalog_starts_below_the_measured_rung_and_never_empties() {
         use plurx_core::domain::{NetworkPrior, NETWORK_PRIOR_STARVED_TTL_MS};

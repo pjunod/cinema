@@ -276,11 +276,11 @@ hidden working directory and any staged original alone: the next leased worker
 re-probes the artifacts and either completes the verified publication or
 restores a recoverable source. It never treats staged originals as scratch.
 
-If a retained `.p7.orig` already exists, publication refuses to overwrite it.
-Move or verify that file yourself before retrying. With **Keep original** off,
-the staged Profile 7 file is deleted only after the Profile 8 path has been
-published and re-probed. A verification failure leaves the public source
-untouched and records the mismatch for the retry control.
+Publication never overwrites an existing `.p7.orig`: the row waits until you
+move that file. With **Keep original** off, the staged
+Profile 7 file is deleted only after the Profile 8 path was re-probed.
+[What holds or ends a finished conversion](API.md#held-and-ended-conversions)
+covers Off, changed films and older builds.
 
 The destructive path also keeps a hard link inside its owned hidden working
 directory: `.<source>.plurx-dv-<file-id>/replacement.p81.public-proof`. Its
@@ -2582,17 +2582,17 @@ for the identified one-hour idle and sixty-second loaded receipt still owed.
 Since 2026-10-04 (#793) the observation feeds a clock guard. Settings →
 Cluster → Cluster settings → *Enforce clock guard* (the
 replicated setting `cluster.clock_guard_enforced`, default off) decides
-whether it refuses anything; each node re-reads the setting every 10
-seconds, and a node whose read fails keeps its current mode. **Off** (the
-default): every guarded decision is admitted and `/readyz` ignores the
-clock. **On**: session
+whether it refuses anything; each node re-reads it every 10 seconds and
+keeps its mode if the read fails. **Off**: every guarded decision is
+admitted and `/readyz` ignores the clock. **On**: session
 takeover, the expired-session scan and membership changes are refused while
 the clock roster is not fully observed or an offset is outside the 2,000 ms
 bound, and `/readyz` answers 503 `clock unbounded` after two consecutive
-violating rounds; startup is never refused. Fenced removal of the member that
-is down still works. Whether this switch stays awaits Paul's ruling; see the
-[enforcement plan](cluster/CLOCK-SKEW-ENFORCEMENT-IMPLEMENTATION.md)'s
-2026-10-04 note. These series say which mode a node is in and what it did:
+violating rounds. Fenced removal of the member that is down still works.
+Leave it on to add a voter: the joiner waits to be measured. That, and
+whether the switch stays (Paul's ruling), is in the
+[enforcement plan](cluster/CLOCK-SKEW-ENFORCEMENT-IMPLEMENTATION.md).
+These series say which mode a node is in and what it did:
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
@@ -3022,20 +3022,20 @@ before you restart the node.
 #### Daily cluster check
 
 1. Open **Settings → Cluster**, press **Refresh**, and read the server
-   verdict before reading individual ready badges.
+   verdict before the ready badges.
 2. Confirm the committed voter count and quorum, one leader and term, maximum
    apply lag of zero, and a fresh oldest sample.
 3. Confirm every voter reports an open, locked, error-free WAL whose durable
    index matches its last log index. Read any recorded unclean start or recovery
-   result; a recovered old event is evidence, while a current WAL error is a
-   blocker.
-4. Confirm recent snapshot build/install outcomes are successful when present.
-   "None observed" is not by itself corruption; pair it with Raft/WAL state and
-   the snapshot counters in `/metrics`.
-5. Confirm active owned media sessions and the proxy's direct-play connection
-   count are understood before maintenance.
+   result; a recovered old event is evidence, a current WAL error a blocker.
+4. Confirm recent snapshot builds and installs succeeded. "None observed" alone
+   is not corruption; check Raft/WAL state and the counters in `/metrics`.
+5. Check [**Database comparison**](cluster/REPLICA-CONTENT-CHECK.md#reports)
+   is recent and equal.
+6. Before maintenance, account for active owned media sessions and the proxy's
+   direct-play connections.
 
-Raw checks remain useful when the admin page cannot load:
+When the admin page cannot load:
 
 ```bash
 curl -fsS "$PLURX_NODE/healthz"
@@ -4968,14 +4968,15 @@ renditions, subtitle caches and live playback scratch: an absent row means
 50 GiB and zero refuses new cache writes. Per-title VOD admission still has
 its own eligibility threshold; it never grants additional physical capacity.
 
-**Turning a kind off.** Every node, on every pre-transcode loop tick, cancels
+**Turning a kind off.** Every node, once a minute, cancels
 up to 32 queued rows of each disabled kind without claiming them. Each is
 counted in `plurx_output_preparation_drained_total{kind}` and logged
 (`cancelled queued output preparation the output-preparation setting no longer admits`) with its job id. A row
 claimed meanwhile goes to `cancelling` and is settled by its executor's
 heartbeat, or by store upkeep at lease expiry. Activity shows them cancelled.
-Copies whose footprint is over `cache.max_gb` go too, as do rows on the old 2×
-cap (`plurx_output_preparation_{oversized,superseded}_copy_drained_total`).
+Copies whose footprint, and encodes whose 2× source, is over `cache.max_gb` go
+too, as do old 2×-cap copies (`plurx_output_preparation_*_drained_total`).
+`producer_pass` says why other rows stay queued.
 
 **Stop.** A running preparation publishes itself as the producer in Activity.
 Stop there cancels the job on the node that answers the request. It does not
@@ -5627,7 +5628,7 @@ curl -s $HOST/metrics | grep plurx_live_tv
 | `plurx_live_tv_session_ends_total{reason="terminal"}` | sessions that ended in a terminal state |
 | `plurx_live_tv_relay_bytes_total` | bytes this node relayed for Live TV resources |
 | `plurx_live_tv_start_plan_total{source="cold"\|"joined"\|"warm_agreed"\|"warm_disagreed"}` | where each viewer's plan came from. `warm_*` is a channel watched again within its cached facts' life (20 minutes, or the end of the programme): its FFmpeg starts on the tuner's first bytes and nothing is published until this tune's probe agrees. A `warm_disagreed` that is not rare means the facts outlive the broadcast's format |
-| `plurx_live_tv_orphans{kind="process"\|"scratch"}` | ended sessions whose cleanup this node is still retrying: `process` holds an FFmpeg whose exit is unconfirmed (and its encoder slot), `scratch` only a directory. Both should return to 0; a `process` that stays up is a stuck child worth a look on the box |
+| `plurx_live_tv_orphans{kind="process"\|"scratch"}` | ended sessions still being cleaned up: `process` is an FFmpeg whose exit is unconfirmed (and its encoder slot), `scratch` a directory. Both should return to 0. A restart drain waits for every `process`. Stalled scratch or a failing exit check can keep one after FFmpeg has gone: check both, then restart by hand |
 | `plurx_dvr_sink_failures_total{reason="disk_write_failed"\|"disk_write_timeout"\|"disk_write_backlog"}` | capture attempts ended by one sink's disk path; a rising counter does not mean the shared tuner transport failed |
 
 Sessions and starts are **per process**. On a cluster, add each node's numbers;

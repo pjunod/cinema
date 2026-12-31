@@ -21,7 +21,7 @@ use forwarding::{AuthenticationHeaders, SourceHeaders};
 #[path = "shared_source_ingress.rs"]
 mod ingress;
 use ingress::{
-    apply_forward_custody, execute_forward_unassigned_cleanup, preferred_owner,
+    apply_forward_custody, end_unadmitted, execute_forward_unassigned_cleanup, preferred_owner,
     prepare_forward_start, resolve_forward_route, source_forward_locality,
     validate_retained_forward, LocatedSource, OwnerCandidate, SourceFilesystem,
 };
@@ -311,6 +311,8 @@ struct SourceStartIdentity {
     public_recipe_hash: [u8; 32],
     recipe: Vec<u8>,
     receiver_range: bool,
+    /// What an End needs to settle this request if its Start never claims.
+    unadmitted: plurx_core::sharing_source_sessions::UnadmittedSourceRequest,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SourceStartFailure {
@@ -337,7 +339,33 @@ enum SourceStartFailure {
     /// Only the Store's exact atomic no-claim proof constructs this result.
     RetargetUnassigned,
 }
+/// Starts one process may own at once.
+const REGISTRY_SLOTS: usize = 8;
 impl SourceStartRegistry {
+    /// Retry the releases that failed Starts still owe, when they are about to
+    /// refuse a new one. The supervisor tries each once, and its End may have
+    /// been answered from the released binding without coming here.
+    async fn settle_owed(&self, state: &crate::state::AppState) {
+        let owed: Vec<_> = {
+            let entries = self.entries.lock().expect("Source HTTP starts");
+            if entries.len() < REGISTRY_SLOTS {
+                return;
+            }
+            entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        *entry.result.lock().expect("Source HTTP outcome"),
+                        Some(Err(_))
+                    ) && !entry.actual_finished()
+                })
+                .cloned()
+                .collect()
+        };
+        for entry in owed {
+            let _ = entry.release_uninvoked(state).await;
+        }
+    }
     // This object is installed on one actual manager. No global pointer map,
     // rotating credential hash or user-supplied authority keys a retained task.
     fn register(
@@ -359,6 +387,7 @@ impl SourceStartRegistry {
                 .map_err(|_| SourceStartFailure::Conflict)?,
             recipe: input.canonical_recipe.clone(),
             receiver_range: receiver_presentation::range_bound(input),
+            unadmitted: ingress::unadmitted_request(authenticated_hash, viewer, input),
         };
         let mut entries = self.entries.lock().expect("Source HTTP starts");
         // Bookkeeping capacity follows in-process ownership. An entry leaves
@@ -389,7 +418,7 @@ impl SourceStartRegistry {
             entry.remember_authenticated_hash(authenticated_hash)?;
             return Ok((std::sync::Arc::clone(entry), false));
         }
-        if entries.len() >= 8 {
+        if entries.len() >= REGISTRY_SLOTS {
             return Err(SourceStartFailure::Capacity);
         }
         let entry = std::sync::Arc::new(SourceStartEntry {
@@ -459,6 +488,7 @@ impl SourceEndOwner {
 #[derive(Clone, Copy)]
 struct SourceDirectTerminal {
     incarnation_id: Uuid,
+    confirmation_id: Uuid,
 }
 
 impl SourceStartRegistry {
@@ -503,6 +533,7 @@ impl SourceStartEntry {
                 .lock()
                 .expect("Source direct terminal observation") = Some(SourceDirectTerminal {
                 incarnation_id: owned.assignment.binding().incarnation_id(),
+                confirmation_id: superseded::confirmation(&owned.assignment),
             });
             result.replace(Err(SourceStartFailure::Unavailable))
         };
@@ -518,7 +549,7 @@ impl SourceStartEntry {
             session_id: published.as_ref().map(|p| p.session_id),
             control_epoch: published.as_ref().map(|p| p.control_epoch),
             state: "settled",
-            confirmation_id: Uuid::new_v4(),
+            confirmation_id: terminal.confirmation_id,
             settled: true,
         }
     }
@@ -583,17 +614,50 @@ impl SourceStartEntry {
                     .lock()
                     .expect("Source cleanup confirmation")
                     .is_some()
-                    || (matches!(
-                        *self.task.joined.lock().expect("Source joined task"),
-                        Some(SourceStartTaskJoined::Returned)
-                    ) && matches!(
-                        *self.task.stage.lock().expect("Source start stage"),
-                        SourceStartTaskStage::Registered
-                            | SourceStartTaskStage::ReadingIntent { .. }
-                            | SourceStartTaskStage::IntentReady { .. }
-                    ))
+                    || self.failed_before_claim()
             }
         })
+    }
+    /// The joined Start returned without a claim of its own: it never sent
+    /// one, or the Store's answer wrote nothing for it. This process owns
+    /// nothing for it, which says nothing about another member or an earlier
+    /// boot: only the Store can settle its End.
+    fn failed_before_claim(&self) -> bool {
+        matches!(
+            *self.task.joined.lock().expect("Source joined task"),
+            Some(SourceStartTaskJoined::Returned)
+        ) && matches!(
+            *self.task.stage.lock().expect("Source start stage"),
+            SourceStartTaskStage::Registered
+                | SourceStartTaskStage::ReadingIntent { .. }
+                | SourceStartTaskStage::IntentReady { .. }
+                | SourceStartTaskStage::Unclaimed { .. }
+        )
+    }
+    /// End's release. A claim whose outcome is unknown may have written no row
+    /// to release; fencing the request then proves it never will. Only an End
+    /// may do that, since it also refuses every later Start of the request.
+    async fn end_uninvoked(
+        &self,
+        state: &crate::state::AppState,
+    ) -> Result<(Uuid, Uuid), SourceStartFailure> {
+        let released = self.release_uninvoked(state).await;
+        let uncertain = match &*self.task.cleanup.lock().expect("uninvoked Source custody") {
+            Some(SourceUninvokedCleanup::UncertainG0 {
+                planned_incarnation,
+                ..
+            }) if released.is_err() => *planned_incarnation,
+            _ => return released,
+        };
+        ingress::settle_unadmitted(state, &self.identity.unadmitted, &self.identity.reference)
+            .await?;
+        let confirmation = *self
+            .task
+            .cleanup_confirmation
+            .lock()
+            .expect("Source cleanup confirmation")
+            .get_or_insert_with(Uuid::new_v4);
+        Ok((uncertain, confirmation))
     }
     async fn release_uninvoked(
         &self,
@@ -621,7 +685,10 @@ impl SourceStartEntry {
                 .expect("Source cleanup confirmation");
             confirmation.get_or_insert_with(|| match &cleanup {
                 SourceUninvokedCleanup::G1(assignment) => superseded::confirmation(assignment),
-                _ => Uuid::new_v4(),
+                SourceUninvokedCleanup::G0(_) | SourceUninvokedCleanup::UncertainG0 { .. } => {
+                    superseded::never_dispatched_confirmation(cleanup.incarnation())
+                }
+                SourceUninvokedCleanup::Unclaimed { .. } => Uuid::new_v4(),
             });
         }
         Ok((
@@ -712,6 +779,7 @@ impl SourceStartEntry {
             );
             if !failed
                 || (!self.actual_settled()
+                    && !self.failed_before_claim()
                     && self
                         .task
                         .cleanup
@@ -752,8 +820,15 @@ impl SourceStartEntry {
                                 .map_err(|_| SourceStartFailure::Unresolved)?;
                             entry.changed.notify_waiters();
                         }
-                        let (incarnation_id, confirmation_id) =
-                            entry.release_uninvoked(&state).await?;
+                        if entry.failed_before_claim() {
+                            return ingress::settle_unadmitted(
+                                &state,
+                                &entry.identity.unadmitted,
+                                &entry.identity.reference,
+                            )
+                            .await;
+                        }
+                        let (incarnation_id, confirmation_id) = entry.end_uninvoked(&state).await?;
                         return Ok(SourceEndReceipt {
                             reference: entry.identity.reference.clone(),
                             request_id: entry.identity.request_id,
@@ -1216,6 +1291,14 @@ async fn status(
             .source_http_starts
             .cleanup_entry(&hash, &viewer, &input.start),
     };
+    // An entry that claimed nothing cannot speak for a published lineage.
+    let entry = entry.and_then(|entry| {
+        if input.known.is_some() && entry.failed_before_claim() {
+            Err(SourceStartFailure::Unresolved)
+        } else {
+            Ok(entry)
+        }
+    });
     let entry = match entry {
         Ok(entry) => Ok(entry),
         // Cleanup-only observation of a superseded boot's incarnation: the
@@ -1389,7 +1472,14 @@ async fn end(
     let entry = match state
         .source_http_starts
         .cleanup_entry(&hash, &viewer, &input.start)
-    {
+        .and_then(|entry| {
+            // An entry that claimed nothing knows nothing about the request.
+            if entry.failed_before_claim() {
+                Err(SourceStartFailure::Unresolved)
+            } else {
+                Ok(entry)
+            }
+        }) {
         Ok(entry) => entry,
         // No entry in this process. A superseded boot of this node may have
         // owned it; that settles from durable rows, anything else refuses.
@@ -2294,6 +2384,10 @@ async fn start(
     let target = input.reference.clone();
     receiver_presentation::require_receiver_for_start(&input, &headers)
         .map_err(refusal("receiver_presentation"))?;
+    // Bounded by the client's clock; a cleanup it cuts short stays owed.
+    let _ = clock
+        .answer(state.source_http_starts.settle_owed(&state))
+        .await;
     let (entry, new) = state
         .source_http_starts
         .register(grant, &viewer, &input, &authenticated_hash)
@@ -2637,9 +2731,27 @@ async fn own_start(
         SourceClaimOutcome::Acquired(binding) => binding,
         // A committed old claim/replay without this retained HTTP owner is an
         // unresolved restart outcome, never evidence of no physical activation.
-        SourceClaimOutcome::InFlight(_)
-        | SourceClaimOutcome::Resolved { .. }
-        | SourceClaimOutcome::Retired(_) => return Err(SourceStartFailure::Unresolved),
+        // An older claim's row holds the request, so this one wrote nothing.
+        // Its End must reach that claim, not wait on this entry.
+        SourceClaimOutcome::InFlight(binding) | SourceClaimOutcome::Resolved { binding, .. } => {
+            if binding.incarnation_id() != planned_incarnation {
+                entry.retain_stage(SourceStartTaskStage::Unclaimed {
+                    planned_incarnation,
+                });
+            }
+            return Err(SourceStartFailure::Unresolved);
+        }
+        // The request already ended under another incarnation (an End settled
+        // it before this claim, or this is a late replay). The Store wrote
+        // nothing for the planned one, so there is no row to release.
+        SourceClaimOutcome::Retired(binding) => {
+            if binding.incarnation_id() != planned_incarnation {
+                entry.retain_stage(SourceStartTaskStage::Unclaimed {
+                    planned_incarnation,
+                });
+            }
+            return Err(SourceStartFailure::Unresolved);
+        }
         // Each of these is the Store's own answer for this fresh planned
         // incarnation, and none of them wrote a binding for it. A replayed
         // answer may name another incarnation's row for the same request;

@@ -2388,6 +2388,68 @@ async fn retention_prunes_only_terminal_artifacts_without_recent_holders() {
         .is_some());
 }
 
+/// The delete is given candidate keys, but its limit counts rows. Keys with
+/// several targets and equal times must still lose exactly the oldest rows.
+#[tokio::test]
+async fn retention_removes_the_oldest_rows_across_targets_and_equal_times() {
+    async fn rows(store: &SqliteStore) -> Vec<(i64, String, String)> {
+        store
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT updated_at_ms, cache_key, target_node_id
+                       FROM cluster_fragment_index_jobs
+                      ORDER BY updated_at_ms, cache_key, target_node_id",
+                )?;
+                let rows = statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+            .expect("remaining jobs")
+    }
+    for limit in 1..=4 {
+        let store = SqliteStore::open_in_memory().expect("store");
+        seed_files(&store).await;
+        store
+            .with_conn(|conn| {
+                for (key, target, updated) in [
+                    ("a", "one", 30),
+                    ("a", "two", 10),
+                    ("b", "one", 10),
+                    ("b", "two", 10),
+                    ("b", "three", 20),
+                    ("c", "one", 10),
+                    ("d", "one", 20),
+                    ("d", "two", 40),
+                    ("e", "one", 5),
+                ] {
+                    conn.execute(
+                        "INSERT INTO cluster_fragment_index_jobs
+                          (cache_key, target_node_id, file_id, source_size, source_mtime,
+                           source_sha256, pipeline_sha256, state, not_before_ms,
+                           created_at_ms, updated_at_ms)
+                         VALUES (?1, ?2, 1, 100, 10, 'source', 'pipeline', 'cancelled', 0, 1, ?3)",
+                        params![key, target, updated],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed jobs");
+        let mut expected = rows(&store).await;
+        assert_eq!(expected.len(), 9);
+        while !expected.is_empty() {
+            store
+                .prune_cluster_fragment_indexes(100, limit)
+                .await
+                .expect("prune");
+            expected.drain(..expected.len().min(limit as usize));
+            assert_eq!(rows(&store).await, expected, "limit {limit}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn content_analysis_retry_survives_foreground_rediscovery_and_six_hours() {
     let store = SqliteStore::open_in_memory().expect("store");

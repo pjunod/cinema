@@ -9,10 +9,16 @@
 // daemon child, so the launcher rule in clippy.toml does not apply.
 #![allow(clippy::disallowed_methods)]
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    plurx_cluster_check::runtime_builder()
+        .build()
+        .context("build the cluster-check runtime")?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     match plurx_cluster_check::run(std::env::args().collect::<Vec<_>>()).await {
         Ok(()) => Ok(()),
         Err(error) if plurx_cluster_check::is_port_collision(&error) => {

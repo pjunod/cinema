@@ -172,6 +172,12 @@ impl CountedClient {
         self.client.local_db_applied_mark().ok()
     }
 
+    /// Hiqlite patch 45: this node's database pinned at each entry that
+    /// inserts into the registered table. `None` for a remote client.
+    pub(crate) fn local_applied_cuts(&self) -> Option<hiqlite::AppliedCutReceiver> {
+        self.client.local_db_applied_cuts().ok()
+    }
+
     /// Stop this node’s election timer while stopping (Hiqlite patch 30).
     pub fn disable_local_db_elections(&self) -> Result<(), hiqlite::Error> {
         self.client.disable_local_db_elections()

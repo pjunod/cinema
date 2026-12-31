@@ -2598,7 +2598,7 @@ assert.equal(context.ACT_TIMER, null);
         measure = jobs["rust_coverage"]
         self.assertIn("runs-on: [ci-nonvoter-heavy-amd64]\n", measure)
         self.assertNotIn("    container:", measure)
-        self.assertIn("timeout-minutes: 240", measure)
+        self.assertIn("timeout-minutes: 180", measure)
         self.assertIn("needs.scope.outputs.measure_coverage == 'true'", measure)
         self.assertIn("scripts/unit-coverage --qualification", measure)
         # Coverage selects the cache on the host before launching the pinned image.
@@ -3653,7 +3653,7 @@ assert.equal(context.ACT_TIMER, null);
         # 13 snapshot-metrics regressions, plus the two snapshot-builder cleanup
         # contracts from the dead-Raft-core exit (10af9426b) and the two
         # generation-odd restore/install contracts from patch 27 (88b29a2fc).
-        self.assertIn("PLURX_EXPECT_TEST_COUNT=17", snapshot_metrics[0])
+        self.assertIn("PLURX_EXPECT_TEST_COUNT=18", snapshot_metrics[0])
         self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', workflow)
 
     def test_split_cluster_lanes_execute_and_propagate_the_exact_inventory(self):
@@ -4725,7 +4725,7 @@ assert.equal(context.ACT_TIMER, null);
 
         self.assertEqual(len(contract_commands), 7)
         self.assertEqual(contract_commands[0], 'test "$(uname -s)" = Linux')
-        self.assertIn("PLURX_EXPECT_TEST_COUNT=86", contract_commands[1])
+        self.assertIn("PLURX_EXPECT_TEST_COUNT=87", contract_commands[1])
         self.assertIn("PLURX_EXPECT_TEST_NAMES=", contract_commands[1])
         self.assertIn("scripts/require-test-count", contract_commands[1])
         self.assertIn("transport_recovery --lib", contract_commands[1])

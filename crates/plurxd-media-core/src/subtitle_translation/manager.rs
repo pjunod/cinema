@@ -259,14 +259,97 @@ pub async fn reconcile_after_demand(state: &Manager<'_>, operation_id: &str, use
     if !matches!(
         tokio::time::timeout(
             Duration::from_secs(4),
-            reconcile_producer(state, operation_id, user_id)
+            reconcile_producer(state, operation_id, user_id, Incumbent::Keeps)
         )
         .await,
-        Ok(Ok(()))
+        Ok(Ok(_))
     ) {
         tracing::debug!("caption producer reconciliation deferred");
     }
     state.worker.models.translation.wake.notify_one();
+}
+
+/// How long a requested finish may gain nothing on a live producer before an
+/// idle peer takes it. A takeover restarts this clock, so two nodes cannot
+/// pass one finish back and forth faster than this, nor fill its requester's
+/// receipt quota with moves.
+const FINISH_WAIT_LIMIT_MS: i64 = 30 * 60 * 1000;
+
+/// The limit while the finish holds captions that a move would discard. The
+/// producer's whole-file hash makes them transferable and needs no heavy turn,
+/// so only a hash that failed or was lost to a restart takes this long.
+const UNTRANSFERABLE_WAIT_LIMIT_MS: i64 = 2 * 60 * 60 * 1000;
+
+/// Whether a live, accepting producer keeps the operation it holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Incumbent {
+    Keeps,
+    /// The finish waited past its limit and this node is idle,
+    /// so the producer keeps it only while a job of it is running.
+    YieldsWaitingFinish,
+}
+
+/// Whether this node could start a peer's finish at once: no viewer job, a
+/// free heavy turn, and no translation work of its own.
+async fn idle_for_a_peer_finish(state: &Manager<'_>) -> Result<bool, StoreError> {
+    if state.worker.models.translation.viewer_is_running()
+        || !state.worker.transcode.heavy_turn_is_free()
+    {
+        return Ok(false);
+    }
+    Ok(read(
+        state.worker.store.as_ref(),
+        TranslationQuery::WorkerOperations {
+            node_id: state.worker.node_id.to_owned(),
+            after: None,
+        },
+    )
+    .await?
+    .is_empty())
+}
+
+/// A producer can be live yet busy for hours with other heavy work, while a
+/// peer has nothing to do. An idle node takes the longest-waiting finish it
+/// can run, one per sweep; the store's fence settles a race between peers.
+async fn take_waiting_finish(state: &Manager<'_>, peers: &[Value]) -> Result<(), StoreError> {
+    let now = crate::clock::clock_ms();
+    let mut waiting: Vec<_> = peers
+        .iter()
+        .filter_map(|op| {
+            let limit = if op["untransferable"] == false {
+                FINISH_WAIT_LIMIT_MS
+            } else {
+                UNTRANSFERABLE_WAIT_LIMIT_MS
+            };
+            let since = number(&op["waiting_since_ms"])
+                .filter(|since| now.saturating_sub(*since) > limit)?;
+            Some((
+                since,
+                op["operation_id"].as_str()?,
+                number(&op["requested_by"])?,
+            ))
+        })
+        .collect();
+    if waiting.is_empty() || !idle_for_a_peer_finish(state).await? {
+        return Ok(());
+    }
+    waiting.sort_unstable();
+    for (since, id, user) in waiting {
+        let taken = tokio::time::timeout(
+            Duration::from_secs(4),
+            reconcile_producer(state, id, user, Incumbent::YieldsWaitingFinish),
+        )
+        .await;
+        if matches!(taken, Ok(Ok(true))) {
+            tracing::info!(
+                operation_id = id,
+                waited_ms = crate::clock::clock_ms().saturating_sub(since),
+                "took a requested subtitle finish that waited on a busy peer"
+            );
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// A finish can outlive both its viewers and its original producer. Probe the
@@ -280,7 +363,7 @@ pub async fn reconcile_peer_finishes(state: &Manager<'_>) -> Result<(), StoreErr
         },
     )
     .await?;
-    stream::iter(peers)
+    stream::iter(&peers)
         .for_each_concurrent(4, |op| async move {
             if let (Some(id), Some(user)) =
                 (op["operation_id"].as_str(), number(&op["requested_by"]))
@@ -289,16 +372,18 @@ pub async fn reconcile_peer_finishes(state: &Manager<'_>) -> Result<(), StoreErr
             }
         })
         .await;
-    Ok(())
+    take_waiting_finish(state, &peers).await
 }
 
 /// A fresh accepted Create/Demand may recover only its own operation on this
 /// qualified receiver. Root Stop epochs, viewer demands and cached bytes stay intact.
+/// Returns whether this node now holds the operation because of this call.
 async fn reconcile_producer(
     state: &Manager<'_>,
     operation_id: &str,
     user_id: i64,
-) -> Result<(), StoreError> {
+    incumbent: Incumbent,
+) -> Result<bool, StoreError> {
     // Only a node that may run the preparation takes the work; a learner
     // never does (owner, 2026-12-19). Viewer demand reaches this path
     // without the library sweep's execution check.
@@ -308,7 +393,7 @@ async fn reconcile_producer(
         .may_execute_job(JobKind::SubtitleTranslationPrepare)
         .await
     {
-        return Ok(());
+        return Ok(false);
     }
     let Some(op) = read(
         state.worker.store.as_ref(),
@@ -318,7 +403,7 @@ async fn reconcile_producer(
     )
     .await?
     .pop() else {
-        return Ok(());
+        return Ok(false);
     };
     if op["cached_complete"] == true
         || matches!(
@@ -326,19 +411,19 @@ async fn reconcile_producer(
             Some("stopped" | "failed" | "complete")
         )
     {
-        return Ok(());
+        return Ok(false);
     }
     let Some(epoch) = number(&op["operation_epoch"]) else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(view) = number(&op["view_revision"]) else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(target) = op["target_node_id"].as_str() else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(preparation) = op["preparation_job_id"].as_str() else {
-        return Ok(());
+        return Ok(false);
     };
     if target != state.worker.node_id {
         // A learner never keeps AI subtitle work (owner, 2026-12-19), even
@@ -346,32 +431,37 @@ async fn reconcile_producer(
         // does not count: the fenced retarget below moves the work to this
         // voter. A failed roster read defers, like a failed peer read.
         let Ok(learner) = state.owners.learner(target).await else {
-            return Ok(());
+            return Ok(false);
         };
         if !learner {
             let Ok(outcome) = state.owners.owner(target).await else {
-                return Ok(());
+                return Ok(false);
             };
-            if !incumbent_unavailable(outcome, crate::clock::clock_ms()) {
-                return Ok(());
+            let yields = incumbent == Incumbent::YieldsWaitingFinish
+                && !matches!(
+                    op["active_job"]["state"].as_str(),
+                    Some("running" | "cancelling")
+                );
+            if !yields && !incumbent_unavailable(outcome, crate::clock::clock_ms()) {
+                return Ok(false);
             }
         }
     } else if op["preparation_state"] == "queued"
         || op["preparation_state"] == "running"
             && op["preparation_owner_boot_id"] == state.worker.models.boot_id.as_str()
     {
-        return Ok(());
+        return Ok(false);
     }
     let Some(file_id) = number(&op["file_id"]) else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(file) = state.worker.store.get_file(file_id).await? else {
-        return Ok(());
+        return Ok(false);
     };
     if op["source_size"].as_str() != Some(file.size.to_string().as_str())
         || op["source_mtime"].as_str() != Some(file.mtime.to_string().as_str())
     {
-        return Ok(());
+        return Ok(false);
     }
     let profile: TranslationProfile = serde_json::from_value(op["profile"].clone())
         .map_err(|_| StoreError::Task("worker_observation_unavailable".into()))?;
@@ -394,7 +484,7 @@ async fn reconcile_producer(
             )
             .await?
             {
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -402,7 +492,7 @@ async fn reconcile_producer(
         .await
         .is_err()
     {
-        return Ok(());
+        return Ok(false);
     }
     let now = crate::clock::clock_ms();
     let action = TranslationAction::Retarget {
@@ -430,10 +520,11 @@ async fn reconcile_producer(
             action,
         })
         .await?;
-    if result["outcome"] == "accepted" {
+    let accepted = result["outcome"] == "accepted";
+    if accepted {
         state.worker.models.translation.wake.notify_one();
     }
-    Ok(())
+    Ok(accepted)
 }
 
 async fn queue_range(
@@ -598,7 +689,8 @@ pub(super) async fn schedule_operations(
                 {
                     // A restarted producer re-attests this operation through
                     // the same fenced source preparation as a viewer retry.
-                    reconcile_producer(state, &operation_id, requested_by).await?;
+                    reconcile_producer(state, &operation_id, requested_by, Incumbent::Keeps)
+                        .await?;
                 }
                 continue;
             }
@@ -1335,7 +1427,8 @@ pub async fn worker_pass(
 pub enum FinishPass {
     /// Nothing to finish.
     Idle,
-    /// A finish waits for a viewer's job, a disk reader or capacity.
+    /// A finish waits for a viewer's job, a disk reader or capacity, or ended
+    /// without progress.
     Blocked,
     /// A finish ran, or its state changed.
     Ran,
@@ -1564,7 +1657,17 @@ async fn finish_on_heavy_turn(
         return Ok(FinishPass::Blocked);
     }
     tracing::info!(job_id = %job.id, outcome = ?ran, "requested subtitle finish ran on its heavy turn");
-    Ok(FinishPass::Ran)
+    Ok(finish_ended(ran))
+}
+
+/// What a finish that reached its claim means for the next pass. One that
+/// ended without a range (refused, displaced, failed) is not retried a second
+/// later: whatever stopped it is usually still there.
+fn finish_ended(ran: Ran) -> FinishPass {
+    match ran {
+        Ran::Progressed => FinishPass::Ran,
+        Ran::Refused | Ran::Settled => FinishPass::Blocked,
+    }
 }
 
 /// Whether a viewer's admission may carry on into its next job: the node is
@@ -2188,6 +2291,13 @@ mod tests {
         .await
         .expect("the finish yields to the viewer");
         assert!(viewer.is_some(), "and the viewer has its turn");
+    }
+
+    #[test]
+    fn a_finish_without_progress_is_not_retried_at_once() {
+        assert_eq!(finish_ended(Ran::Progressed), FinishPass::Ran);
+        assert_eq!(finish_ended(Ran::Settled), FinishPass::Blocked);
+        assert_eq!(finish_ended(Ran::Refused), FinishPass::Blocked);
     }
 
     /// A finish that waits for the node's heavy turn asks for no reader: the

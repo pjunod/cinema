@@ -227,6 +227,7 @@ impl VodServe {
             Arc<crate::ffmpeg::EncodedExecutable>,
             crate::ffmpeg::EncodedEngine,
         ),
+        job_admission: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>,
         still_idle: impl Fn() -> bool,
     ) -> Result<super::copy_preparation::PreparedCopyOutput, crate::background_jobs::PreparationError>
     {
@@ -245,6 +246,7 @@ impl VodServe {
             deadline,
             admissions,
             media_engine,
+            Some(job_admission),
             still_idle,
         )
         .await
@@ -283,6 +285,7 @@ impl VodServe {
             deadline,
             admissions,
             media_engine,
+            None, // each producer owns its own encode permit
             still_idle,
         )
         .await
@@ -303,6 +306,7 @@ impl VodServe {
             Arc<crate::ffmpeg::EncodedExecutable>,
             crate::ffmpeg::EncodedEngine,
         ),
+        job_admission: Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
         still_idle: impl Fn() -> bool,
     ) -> Result<super::copy_preparation::PreparedCopyOutput, crate::background_jobs::PreparationError>
     {
@@ -336,6 +340,9 @@ impl VodServe {
         )
         .await
         .ok_or(PreparationError::Yield("retention_capacity"))?;
+        if let Some(admission) = job_admission {
+            allowance.admit_job(admission);
+        }
         let mut storage_run =
             super::preparation_storage::ConstructionOwner::new(Arc::clone(&allowance));
         let (attachment, logical, _) = self

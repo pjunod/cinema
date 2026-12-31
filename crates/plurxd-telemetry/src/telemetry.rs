@@ -1449,6 +1449,14 @@ pub fn record_superseded_copy_preparation_drained() {
     SUPERSEDED_COPY_PREPARATION_DRAINS.fetch_add(1, Ordering::Relaxed);
 }
 
+static OVERSIZED_ENCODED_PREPARATION_DRAINS: AtomicU64 = AtomicU64::new(0);
+
+/// A queued encoded preparation cancelled because its reservation is larger
+/// than the retained-output budget, so no claim could ever admit it.
+pub fn record_oversized_encoded_preparation_drained() {
+    OVERSIZED_ENCODED_PREPARATION_DRAINS.fetch_add(1, Ordering::Relaxed);
+}
+
 fn render_output_preparation_drains(out: &mut String) {
     render_counters(
         out,
@@ -1467,6 +1475,11 @@ fn render_output_preparation_drains(out: &mut String) {
     out.push_str(&format!(
         "# HELP {name} Queued copy preparation rows cancelled because they ask for more than their footprint, the former twice-the-source cap (reason copy_cap_superseded).\n# TYPE {name} counter\n{name} {}\n",
         SUPERSEDED_COPY_PREPARATION_DRAINS.load(Ordering::Relaxed)
+    ));
+    let name = "plurx_output_preparation_oversized_encoded_drained_total";
+    out.push_str(&format!(
+        "# HELP {name} Queued encoded preparation rows cancelled because their reservation is larger than the retained-output budget (reason encoded_larger_than_output_budget).\n# TYPE {name} counter\n{name} {}\n",
+        OVERSIZED_ENCODED_PREPARATION_DRAINS.load(Ordering::Relaxed)
     ));
 }
 
@@ -1715,7 +1728,7 @@ impl JobQueue {
     }
 }
 
-struct TelemetrySink {
+pub(crate) struct TelemetrySink {
     diagnostics: Arc<crate::diagnostics::Recorder>,
     queue: Arc<JobQueue>,
     /// The batch the writer is currently responsible for.
@@ -1781,7 +1794,7 @@ fn ensure_sink(store: Arc<dyn Store>) -> Arc<TelemetrySink> {
 }
 
 fn new_sink(metrics: &'static QueueMetrics) -> Arc<TelemetrySink> {
-    Arc::new(TelemetrySink {
+    let sink = Arc::new(TelemetrySink {
         diagnostics: Arc::new(crate::diagnostics::Recorder::default()),
         queue: Arc::new(JobQueue::new(metrics)),
         inflight: Mutex::new(None),
@@ -1794,7 +1807,9 @@ fn new_sink(metrics: &'static QueueMetrics) -> Arc<TelemetrySink> {
             read_at: None,
         }),
         metrics,
-    })
+    });
+    let _ = sink.diagnostics.writer.set(Arc::downgrade(&sink));
+    sink
 }
 
 /// Seed settings before the listener accepts the first telemetry producer.
@@ -2150,7 +2165,8 @@ fn classify(event: &PlaybackEvent) -> EventClass {
         // `start_attempt` / `start_presented` are the server's own record of
         // one start (G1). They are rare, one per create, and consecutive ones
         // from one session would otherwise be coalesced as samples.
-        "ttff"
+        crate::diagnostics::HISTORY_EVENT
+        | "ttff"
         | "session_start"
         | "stall"
         | "stall_end"
@@ -2187,6 +2203,16 @@ pub fn emit_with_network(
     METRICS.record_from(&event, client);
     let sink = sink_for(store);
     sink.diagnostics.observe(&event);
+    enqueue(&sink, event, network);
+}
+
+// Durable report rows share the bounded writer, shutdown and retention switch.
+// Re-entering emit here would project our own evidence as a new observation.
+pub(crate) fn enqueue_report(sink: &TelemetrySink, event: PlaybackEvent) {
+    enqueue(sink, event, None);
+}
+
+fn enqueue(sink: &TelemetrySink, event: PlaybackEvent, network: Option<NetworkIdentity>) {
     let class = classify(&event);
     if sink.draining.load(Ordering::Acquire) && class == EventClass::Sample {
         sink.metrics

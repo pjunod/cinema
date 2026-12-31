@@ -3441,6 +3441,15 @@ async fn prepared_interval_refuses_a_split_whose_children_are_not_published() {
     }
 }
 
+/// A processed projection needs a GPU encode, so this guards the wiring only:
+/// the claim comes from the recipe, never from a constant.
+#[test]
+fn a_projected_master_takes_its_independent_segments_claim_from_the_recipe() {
+    let source = include_str!("../serve/encoded_split.rs");
+    assert_eq!(source.matches("independent_segments:").count(), 1);
+    assert!(source.contains("encoding.segments_start_closed()"));
+}
+
 /// An independently produced soundtrack is not in the video producer's
 /// segments, so the interval is ready only once both cover it.
 #[tokio::test]
@@ -3497,6 +3506,32 @@ async fn prepared_interval_requires_every_producer_of_a_companion() {
     fill_prepared_entries(&audio, &[21]).await;
     assert!(ready().await);
     assert_eq!(audio_frontier().await, None, "readiness retires private demand");
+
+    // A runway asked for past the film's end is whole once the film is.
+    let last = video.plan.entries.len() as u32 - 1;
+    let film_end = ticks_to_ms(
+        video.plan.entry(last).expect("the last entry").end_ticks(),
+        video.plan.timescale,
+    );
+    let tail_start = (video.plan.entry(last - 1).expect("tail entry").start_ticks * 1_000)
+        .div_ceil(u64::from(video.plan.timescale)) as i64;
+    let covers = |interval: std::ops::Range<i64>| {
+        let (serve, video, delivery) = (&serve, &video, &delivery);
+        async move {
+            serve
+                .prepared_producers_cover(video, "video-reader", None, delivery, &interval)
+                .await
+        }
+    };
+    let tail = tail_start..film_end + 7_000;
+    fill_prepared_entries(&video, &[last - 1]).await;
+    assert!(!covers(tail.clone()).await, "the last entry is missing");
+    fill_prepared_entries(&video, &[last]).await;
+    assert!(covers(tail).await);
+    assert!(
+        !covers(film_end + 1_000..film_end + 7_000).await,
+        "nothing plays past the end"
+    );
 }
 
 #[tokio::test]

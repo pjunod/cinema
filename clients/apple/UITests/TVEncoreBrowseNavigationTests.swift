@@ -59,6 +59,152 @@ final class TVEncoreBrowseNavigationTests: TVNavigationTestCase {
         assertFocus(resume, in: app, context: "Encore Home Down from the tab", captureOnSuccess: false)
     }
 
+    /// Home is the only tab whose page runs behind the bar. Its rows and its
+    /// focus are the same after another tab as they were on arrival.
+    func testHomeIsWholeAfterAnotherTab() throws {
+        let server = try TVNavigationServer(showcase: true)
+        defer { server.stop() }
+        let app = try openHome(server)
+        defer { app.terminate() }
+        let resume = app.buttons["theater-play"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 20), app.debugDescription)
+        assertFocus(resume, in: app, context: "Encore Home before another tab")
+
+        remote.press(.up)
+        let home = app.viewerTab("Home"), live = app.viewerTab("Live TV")
+        assertFocus(home, in: app, context: "Encore Home tab", captureOnSuccess: false)
+        for tab in [app.viewerTab("Movies"), live] {
+            remote.press(.right)
+            assertFocus(tab, in: app, context: "Encore walks to Live TV", captureOnSuccess: false)
+        }
+        remote.press(.select)
+        // Select moves focus into the page, and Back returns it to the tab.
+        waitUntil("Focus enters Live TV", app: app, timeout: 15) {
+            app.buttons["live-view-on-now"].exists && !live.hasFocus
+        }
+        remote.press(.menu)
+        assertFocus(live, in: app, context: "Encore Back to the Live TV tab", captureOnSuccess: false)
+        for tab in [app.viewerTab("Movies"), home] {
+            remote.press(.left)
+            assertFocus(tab, in: app, context: "Encore walks back Home", captureOnSuccess: false)
+        }
+        assertFocus(home, in: app, context: "Encore back on the Home tab", captureOnSuccess: false)
+        remote.press(.select)
+        assertFocus(resume, in: app, context: "Encore Home after another tab", timeout: 10)
+
+        // The page reaches the foot of the screen, so the first row is whole.
+        XCTAssertGreaterThanOrEqual(app.otherElements["root-screen-Home"].frame.maxY, 1020)
+        // Every row down, every row back up. The two Ups follow each other as
+        // fast as the remote sends them.
+        let second = card("The Ninth Orchard", in: app)
+        let poster = app.buttons.matching(NSPredicate(format: "label == %@", "4K, Harbor of Glass, 2025")).firstMatch
+        for lap in 1...4 {
+            remote.press(.down)
+            waitUntil("Down shrinks the band, lap \(lap)", app: app, timeout: 5) { !resume.exists }
+            if lap == 1 { remote.press(.right) }
+            assertFocus(second, in: app, context: "Encore Home first row, lap \(lap)")
+            remote.press(.down)
+            assertFocus(poster, in: app, context: "Encore Home second row, lap \(lap)")
+            remote.press(.up)
+            if lap == 1 { assertFocus(second, in: app, context: "Encore Home first row again", captureOnSuccess: false) }
+            remote.press(.up)
+            assertFocus(resume, in: app, context: "Encore Home Up to Resume, lap \(lap)")
+        }
+    }
+
+    /// A Home that could not refresh keeps its titles and offers Retry above
+    /// them; Resume is still the next Up.
+    func testUpFromRetryReachesResume() throws {
+        let server = try TVNavigationServer(showcase: true)
+        defer { server.stop() }
+        let app = try openHome(server)
+        defer { app.terminate() }
+        let resume = app.buttons["theater-play"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 20), app.debugDescription)
+        assertFocus(resume, in: app, context: "Encore Home before it fails", captureOnSuccess: false)
+        server.setHomeFailure(true)
+        remote.press(.home)
+        waitUntil("Home leaves", app: app, timeout: 10) { app.state != .runningForeground }
+        app.activate()
+        let retry = app.buttons["home:retry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 15), app.debugDescription)
+        assertFocus(resume, in: app, context: "Encore Home that could not refresh")
+        remote.press(.down)
+        assertFocus(retry, in: app, context: "Encore Home Down to Retry")
+        remote.press(.down)
+        waitUntil("Down shrinks the band", app: app, timeout: 5) { !resume.exists }
+        XCTAssertFalse(retry.hasFocus)
+        remote.press(.up)
+        assertFocus(retry, in: app, context: "Encore Home Up to Retry")
+        remote.press(.up)
+        assertFocus(resume, in: app, context: "Encore Home Up from Retry")
+    }
+
+    /// Drawing all of Home for a press is what made it lag behind the remote.
+    /// A refresh may draw it at any time, so one quiet move is the proof.
+    func testAMoveAlongARowDoesNotDrawThePage() throws {
+        let server = try TVNavigationServer(fullHome: true)
+        defer { server.stop() }
+        let app = openSignIn(origin: try server.start(), layout: .encore, posterSize: "m", theme: "marquee",
+                             defaults: ["plurx.uiReportHomeDraws": "YES"])
+        signInToFixture(in: app)
+        defer { app.terminate() }
+        assertFocus(app.buttons["theater-play"], in: app, context: "Home before its rows", captureOnSuccess: false)
+        remote.press(.down)
+        let band = app.otherElements["home-band-browse"]
+        func draws() throws -> Int { try XCTUnwrap(Int(band.value as? String ?? ""), app.debugDescription) }
+        waitForBand("Harbor of Glass", in: app)
+        var before = try draws(), each: [Int] = []
+        for title in ["The Ninth Orchard", "Paper Lanterns", "Cold Meridian", "Salt and Copper"] {
+            remote.press(.right)
+            waitForBand(title, in: app)
+            let now = try draws()
+            each.append(now - before)
+            before = now
+        }
+        XCTAssertEqual(each.min(), 0, "Page draws for each move: \(each)")
+    }
+
+    /// Every heading on Libraries is one press from the titles beside it,
+    /// wherever along the row the viewer is.
+    func testLibrariesHeadingsAreReachedFromAnywhereInARow() throws {
+        let server = try TVNavigationServer(includeShows: true, playableShared: true, fullHome: true)
+        defer { server.stop() }
+        let app = try openHome(server)
+        defer { app.terminate() }
+        let libraries = app.viewerTab("Libraries")
+        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        assertFocus(app.buttons["theater-play"], in: app, context: "Home before Libraries", captureOnSuccess: false)
+        remote.press(.up)
+        remote.press(.right)
+        assertFocus(libraries, in: app, context: "Libraries tab", captureOnSuccess: false)
+        remote.press(.select)
+        let movies = app.buttons["library-open-category:movie"], shows = app.buttons["library-open-category:show"]
+        let grouping = app.buttons["Group by"]
+        assertFocus(movies, in: app, context: "Libraries arrival")
+        remote.press(.up)
+        assertFocus(grouping, in: app, context: "Up from the first See All reaches Group by")
+        remote.press(.select)
+        XCTAssertTrue(app.buttons["choice:share"].waitForExistence(timeout: 5), app.debugDescription)
+        remote.press(.menu)
+        assertFocus(grouping, in: app, context: "Closing Group by returns to it", captureOnSuccess: false)
+        remote.press(.down)
+        assertFocus(movies, in: app, context: "Down from Group by", captureOnSuccess: false)
+        remote.press(.down)
+        waitUntil("Down enters the movies", app: app, timeout: 5) { !movies.hasFocus }
+        for _ in 0..<5 { remote.press(.right) }
+        remote.press(.down)
+        assertFocus(shows, in: app, context: "Down from far along the movies reaches the next See All")
+        remote.press(.up)
+        waitUntil("Up returns to the movies", app: app, timeout: 5) { !shows.hasFocus }
+        remote.press(.up)
+        assertFocus(movies, in: app, context: "Up from far along the movies reaches their See All")
+        remote.press(.up)
+        assertFocus(grouping, in: app, context: "Up again reaches Group by")
+        remote.press(.up)
+        assertFocus(libraries, in: app, context: "Up from Group by reaches the tab")
+    }
+
     func testTheLibraryOpensOnItsFirstTitleAndReturnsToTheOpenedOne() throws {
         let server = try TVNavigationServer(showcase: true)
         defer { server.stop() }

@@ -120,7 +120,7 @@ async fn check(store: Planned) {
     let fit = crate::transcode::dv_refit::FIT_VERSION;
     let quick = crate::transcode::dv_refit_quick::QUICK_FIT_VERSION;
 
-    super::demands(&store, &scanner, Some(1), 0, i64::MAX, 1_000, None)
+    super::demands(&store, &scanner, Some(1), None, 0, i64::MAX, 1_000, None)
         .await
         .expect("title demand");
     let page = store.take();

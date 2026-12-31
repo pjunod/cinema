@@ -1,6 +1,671 @@
 version = 1
 enforce_after = "e8a910f"
 
+# A quality picked during a frozen tunnelled start ended the playback (AM9 Pro).
+[[fixes]]
+id = "android.frozen-tunnelled-start-outlives-quality-pick"
+commits = ["675857a593ba7a0ccae83845334cebc78305170a"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/TunnelingRecovery.kt"
+source_anchor = "fun startOverdue("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/TunnelingRecoveryTest.kt"
+test_anchor = "fun aTunnelledStartIsOverdueOnItsOwnClock()"
+
+# Android did not compile: Channels' full screen called the input adapter without its surface.
+[[fixes]]
+id = "android.channels-input-surface"
+commits = ["d4750e2c63e126021bf28d08b1fbaf8e9bb184b1"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/EncoreChannelFullscreen.kt"
+source_anchor = "surface = if (touch) LiveTvInputSurface.Touch else LiveTvInputSurface.TenFoot"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTest.kt"
+test_anchor = "fun selectingWhatIsPlayingFillsTheScreenAndBackReturnsToItsRowStillPlaying()"
+
+# After a title ended the player asked the ended session for its status every two seconds and got 410 each time.
+[[fixes]]
+id = "android.ended-session-status-poll"
+commits = ["cd20e9f9cc721c76fef1e2b4b54b63fd2f06db8d"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "if (refusalStatusOf(failure) == 410) return@launch"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RefusedCreateIncumbentTest.kt"
+test_anchor = "fun anEndedSessionIsNotAskedForItsStatusAgain()"
+
+# A lossless 7.1 block did not fit the decoder's 32 KiB buffer, so playback ended.
+[[fixes]]
+id = "android.flac-block-fits-the-decoder"
+commits = ["5ca3fa52ae033ce188209cf4e3b5a7f0c703c525"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedFrameRenderersFactory.kt"
+source_anchor = "internal fun flacMaxInputSize(streamInfo: ByteArray?): Int? {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/FlacInputSizeTest.kt"
+test_anchor = "fun everyPlayersSoundRendererAsksForThatRoom()"
+
+# Android got lossy sound because the app never declared the lossless layouts it plays.
+[[fixes]]
+id = "android.lossless-flac"
+commits = ["c83c844bb034ae66b0e37d95e8f9b7f51276178c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
+source_anchor = "internal fun flacEvidence(decoderChannels: Int?): AudioSinkEvidence {"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun flacIsClaimedLosslessUpToWhatTheDecoderTakesOnEveryRoute()"
+
+[[fixes]]
+id = "android.tv-live-back-single-owner"
+commits = ["a623fe89a47f60c0f640c2d0b2e5fa8ff891e8fe"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvKeyAdapter.kt"
+source_anchor = "if (surface == LiveTvInputSurface.TenFoot && event.key == Key.Back) return@onPreviewKeyEvent false"
+test = "clients/android/app/src/androidTest/java/tv/plurx/app/livetv/LiveTvFullscreenFocusTest.kt"
+test_anchor = 'assertFalse("one Back should keep the picture fullscreen", shown("■ Stop"))'
+
+# Left from Watch jumped to the channel beside the button.
+[[fixes]]
+id = "apple.channels-return-focus"
+commits = ["cf38b3b5b0d853c50e06f18689ec5cc694e2ce19"]
+source = "clients/apple/Sources/EncoreChannels.swift"
+source_anchor = "case .action, .retry, .openTitle: break"
+test = "clients/apple/UITests/TVEncoreLiveNavigationTests.swift"
+test_anchor = "press(.left, reaches: row(\"northfield\"), \"Encore Left returns to the same channel\", in: app)"
+
+# Only the Apple TV build declared the lossless layouts; iPhone and iPad got lossy sound.
+[[fixes]]
+id = "apple.iphone-ipad-lossless-flac"
+commits = ["23f60b89a7707766067e845b5437ac2a1eba571e"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = 'tested: ["5.1(side)", "7.1"])'
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testAudioSinkClaimFollowsTheRouteAndNeverClaimsPassthrough()"
+
+[[fixes]]
+id = "apple.library-rows-offscreen-jump"
+commits = ["aa5592a7dcc71a5f6d5d26a01a1ab330b5f20a77"]
+source = "clients/apple/Sources/LibraryView.swift"
+source_anchor = "// Outermost: a lazy stack finds a row it has not built yet"
+test = "clients/apple/UITests/LibraryRowsNavigationTests.swift"
+test_anchor = "func testEncoreLettersScrollToTheirRows() throws {"
+
+# A subtitle chosen while a direct-play title was still opening went back to Off, and its replacement stream carried none.
+[[fixes]]
+id = "apple.subtitle-choice-during-direct-open"
+commits = ["b78b96dbc3e4789c693dc12a5165f4269f51fecf"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "return isDirectPlayback && recipeRevision.needsReopen"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testSavedSubtitleChosenDuringDirectFirstOpenSurvivesIt() async throws {"
+
+# Every press on Encore's Home redrew the page, and the remote ran ahead.
+[[fixes]]
+id = "apple.tv-encore-home-redraws-per-press"
+commits = ["00d6bb2b397a5f1f288189972ee0e3da41fea912"]
+source = "clients/apple/Sources/EncoreTVHome.swift"
+source_anchor = "@State private var follower = EncoreTVFollower()"
+test = "clients/apple/UITests/TVEncoreBrowseNavigationTests.swift"
+test_anchor = "func testAMoveAlongARowDoesNotDrawThePage() throws {"
+
+# Up from the rows, or from Retry above them, could pass Resume.
+[[fixes]]
+id = "apple.tv-encore-home-up-reaches-resume"
+commits = ["80f0a4deb8189c4cb621dbdbc7610d894c19f4e6"]
+source = "clients/apple/Sources/EncoreTVHome.swift"
+source_anchor = ".overlay(alignment: .top) { bandReturn.offset(y: -30) }"
+test = "clients/apple/UITests/TVEncoreBrowseNavigationTests.swift"
+test_anchor = "func testUpFromRetryReachesResume() throws {"
+
+# Encore's Home came back from another tab 180 pt short, its rows cut.
+[[fixes]]
+id = "apple.tv-encore-home-whole-after-another-tab"
+commits = ["6b09029fb80189062e450f7cb4bea422fa06893c"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = ".padding(.top, barInset(tab))"
+test = "clients/apple/UITests/TVEncoreBrowseNavigationTests.swift"
+test_anchor = "func testHomeIsWholeAfterAnotherTab() throws {"
+
+# Up and Down passed Group by and See All on Libraries.
+[[fixes]]
+id = "apple.tv-libraries-headings-reachable"
+commits = ["e23d1df81d8e2944d5744f598da2cda0b281f619"]
+source = "clients/apple/Sources/Components.swift"
+source_anchor = ".modifier(TVHeadingFocusSection(active: seeAll != nil))"
+test = "clients/apple/UITests/TVEncoreBrowseNavigationTests.swift"
+test_anchor = "func testLibrariesHeadingsAreReachedFromAnywhereInARow() throws {"
+
+# Full screen named the next channel while its buttons acted on the last one.
+[[fixes]]
+id = "android.encore-channel-controls-follow-change"
+commits = ["263590ce2d6f89300bef4ea25b21f5d77ead5e29"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/EncoreLibraryChannels.kt"
+source_anchor = "if (at.busy || (at.watching != null && at.watching.id != next.id)) tuning.tune(next, full = false) else tuning.arrived()"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTest.kt"
+test_anchor = "fun whileAChannelIsJoinedTheControlsAreAboutThatOne()"
+
+# A waiting channel step could start after another channel was chosen by name.
+[[fixes]]
+id = "apple.encore-channel-last-choice-starts"
+commits = ["fd14a88c6c3478d1acaae908734dde55fdd9f4f0", "b4497e9646ae9a77410ef65fb0a29506159259a5", "c7babd2b48ba86f07be9cf6460b3e9f120e14626"]
+source = "clients/apple/Sources/EncoreChannelsWatch.swift"
+source_anchor = "start(channel, turn: begin(channel), join: join)"
+test = "clients/apple/Tests/EncoreChannelsTests.swift"
+test_anchor = "func testAChannelChosenByNameReplacesAStepThatIsWaiting()"
+
+# A shared show never offered to browse its seasons.
+[[fixes]]
+id = "android.shared-show-offers-seasons"
+commits = ["0e4179463d3369fdf18437934383910e2d2dcc40"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/SharedLibraryModels.kt"
+source_anchor = "val hasChildren get() = kind in setOf(\"show\", \"series\","
+test = "clients/android/app/src/test/java/tv/plurx/app/data/SharedLibraryTest.kt"
+test_anchor = "fun aSharedShowAndItsSeasonsHaveChildren()"
+
+# Most channel rows had no poster; only the focused and playing channels got one.
+[[fixes]]
+id = "android.encore-channel-row-posters"
+commits = ["181d65aa272e252db55eadc0969fd74ada7e3cd8"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/EncoreLibraryChannels.kt"
+source_anchor = "details.WantVisible(rows) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTest.kt"
+test_anchor = "fun everyRowOnScreenIsAskedAboutOnceAndNoOther()"
+
+# Home's Resume and Start over on a featured shared title only opened its page.
+[[fixes]]
+id = "android.featured-shared-title-starts-from-home"
+commits = ["ead537e47b6a6ad3e3a0285fc6a04f480443e236"]
+source = "clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt"
+source_anchor = "vm.startSharedOnArrival(id, startOver)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedTitlePageTest.kt"
+test_anchor = "fun resumeAndStartOverOnAFeaturedSharedTitleStartIt()"
+
+# A companion remote going down a phone's Libraries page skipped the offline server's Try again.
+[[fixes]]
+id = "android.offline-server-try-again-fills-card"
+commits = ["5f93e9bdc53fa9263fd16031a9e88e1024d94881"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibrariesOverview.kt"
+source_anchor = "Modifier.fillMaxWidth().remoteAction(remoteName, \"Try again\")"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/EncoreSharedLibrariesTest.kt"
+test_anchor = "fun aCompanionRefreshesAnOfflineServerOnAPhone()"
+
+# Every shared poster took a 15 MB buffer, so a grid of them could exhaust a television's memory.
+[[fixes]]
+id = "android.shared-artwork-buffer-own-size"
+commits = ["dbf30ae64beafecd9cca7475cb594f566121eb5f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/SharedArtwork.kt"
+source_anchor = "val (bytes, length) = readSharedArtwork(body.source(), body.contentLength())"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/SharedArtworkTest.kt"
+test_anchor = "fun aPictureTakesABufferNearItsOwnSizeNotTheWholeLimit()"
+
+# Encore's Channels printed the player's own messages, and a join it made by itself failed without saying so.
+[[fixes]]
+id = "android.encore-channel-messages-viewer-words"
+commits = ["3540cecdb0a63f9d95ce9e4c0897b9fecd861acf"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/EncoreLibraryChannels.kt"
+source_anchor = "if (tuning.attempt != null || tuning.failure != null) return@LaunchedEffect"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTest.kt"
+test_anchor = "fun aJoinThePlayerMadeThatFailsSaysSoInThePicturesPlace()"
+
+# On a television the focused round Back button stood on a square.
+[[fixes]]
+id = "android.encore-focus-tint-keeps-shape"
+commits = ["a320adff90a8677cafeacc3fd82319f347497fce"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/EncoreTv.kt"
+source_anchor = "// The press and focus tint of what is clickable inside would otherwise fill the corners."
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/EncoreLibraryTest.kt"
+test_anchor = "fun focusOnBackKeepsToItsCircle()"
+
+# A shared title's server was drawn apart from the player heading's pills, up into them.
+[[fixes]]
+id = "android.shared-player-server-among-pills"
+commits = ["1129f2942838dd61d593d960530d69fde6ab74f5"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/MarqueePlayerHeading.kt"
+source_anchor = "from?.let { EncoreFromPill(it) }"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/EncoreSharedPlayerTest.kt"
+test_anchor = "fun aTabletHasTheSamePlayer()"
+
+# Load more and Refresh list stood at the end of a shared library's titles although the grid reads on by itself.
+[[fixes]]
+id = "android.shared-grid-ends-clean"
+commits = ["745b10bb320e44b7955a5b0ad7548a464745565c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt"
+source_anchor = "if (again || refreshing) item(key = \"foot\""
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedLibraryGridTest.kt"
+test_anchor = "fun aListThatEndsHasNothingAfterItsLastTitle()"
+
+# On an upright phone More fell onto a second line and what follows cut the title and "Paused" short.
+[[fixes]]
+id = "android.channel-fullscreen-controls-upright-phone"
+commits = ["b2486b84074667271c5d3efd90787c1e519fd6b6"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/EncoreLiveTv.kt"
+source_anchor = "val narrow = touch && LocalConfiguration.current.screenWidthDp < 480"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTouchTest.kt"
+test_anchor = "fun fullScreenFitsAnUprightPhone()"
+
+# With two or more libraries from one server, Libraries said it could not be reached and Search missed titles.
+[[fixes]]
+id = "android.one-sharing-server-in-turn"
+commits = ["1226bf17b41f675495254535c6a279ee3be62dec"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/SharedLibraryClient.kt"
+source_anchor = "return turns.getOrPut(path.split('/')[2]) { Mutex() }.withLock {"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/EncoreSharedLibrariesTest.kt"
+test_anchor = "fun everyLibraryOfOneServerIsReadAndSearched()"
+
+# Scrolling a shared library fast stopped it at 60 titles and said the server could not be reached.
+[[fixes]]
+id = "android.replaced-shared-request-is-not-a-failure"
+commits = ["c7b550bed672e0a2277d6ac3194179ac5946271d"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/SharedLibraryClient.kt"
+source_anchor = "catch (failure: IOException) { ensureActive(); throw failure }"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/SharedCatalogueActionsTest.kt"
+test_anchor = "fun aRequestItsCallerLeftIsCancelledNotFailed()"
+
+# A tablet drew a channel's full-screen picture small, up and to the left.
+[[fixes]]
+id = "android.channel-fullscreen-picture-screen-size"
+commits = ["c5de5a0caa65e84d77f78c1d811a8478c233a03b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/EncoreChannelFullscreen.kt"
+source_anchor = "key(constraints) { picture() }"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTouchTest.kt"
+test_anchor = "fun theFullScreenPictureIsMadeForTheSizeItIsDrawnAt()"
+
+# A channel programme whose file was gone said only that it could not play.
+[[fixes]]
+id = "android.channel-lost-file-is-said"
+commits = ["6feae02e7b92a1c59dbeac3b971c70bbb8109e65"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/LibraryChannelStartFailure.kt"
+source_anchor = "\"scheduled_media_unavailable\", \"vod_source_rescan_required\" ->"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTest.kt"
+test_anchor = "fun aRefusalIsSaidWithoutItsCodes()"
+
+# No library channel could start: the player was given the playlist path without the server.
+[[fixes]]
+id = "android.channel-playlist-server-address"
+commits = ["cab433ac954f5c40014d1fc5f7fd057d0bbafd45"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/LibraryChannelPlayer.kt"
+source_anchor = "MediaItem.Builder().setUri(Session.url(started.playback.playlist_url))"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/LibraryChannelRequestsTest.kt"
+test_anchor = "fun joiningAChannelPlaysThePlaylistOfTheServerItIsOn()"
+
+# A channel could not be previewed, made or changed: fields at their defaults were not sent.
+[[fixes]]
+id = "android.channel-recipe-sends-every-field"
+commits = ["b8565f2c139011a017c3de6bfaf2730f4b9d852e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/LibraryChannels.kt"
+source_anchor = "@EncodeDefault(EncodeDefault.Mode.ALWAYS) val match_all_in_scope: Boolean = false,"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/LibraryChannelRequestsTest.kt"
+test_anchor = "fun aRecipeIsSentWithEveryFieldTheServerRequires()"
+
+# Delete channel removed a channel at once, with no question.
+[[fixes]]
+id = "android.encore-channel-delete-asks-first"
+commits = ["679169611f5ee2b2874eb574b5d5dc330daf73a6"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/LibraryChannelsScreen.kt"
+source_anchor = "onClick = { if (encore) confirmDelete = true else delete() })"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTouchTest.kt"
+test_anchor = "fun deletingAChannelAsksFirst()"
+
+# Full screen did not say a paused channel had moved on, and named a started programme as next.
+[[fixes]]
+id = "android.fullscreen-paused-channel-moved-on"
+commits = ["40dfb166573a8eeaa4135ca715f40db48ad8689c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/EncoreChannelFullscreen.kt"
+source_anchor = "LaunchedEffect(moved != null) { if (moved != null) controls = true }"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTouchTest.kt"
+test_anchor = "fun fullScreenSaysThatAPausedChannelMovedOn()"
+
+# A server without live television showed a view switch holding only Channels.
+[[fixes]]
+id = "android.no-view-switch-for-one-view"
+commits = ["b00baeb7f79316aef74ee4ccc868f4820d6e634a"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/EncoreLiveTvTouch.kt"
+source_anchor = "if (views.size < 2) return"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTouchTest.kt"
+test_anchor = "fun aServerWithOnlyChannelsHasNoViewsToSwitchBetween()"
+
+# Try again did not look like the main action when a channel could not play.
+[[fixes]]
+id = "android.channel-retry-is-the-main-action"
+commits = ["8643ab22b2e938515631a62fd9431bc01ed7b559"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/EncoreLibraryChannels.kt"
+source_anchor = "add(EncoreControl(Icons.Filled.Refresh, \"Try again\", primary = true)"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTouchTest.kt"
+test_anchor = "fun tryAgainIsTheMainActionWhereAProgrammeCannotPlay()"
+
+# A shared start that failed or waited was described in other words than on Apple, and a second failure read like the first.
+[[fixes]]
+id = "android.shared-start-failure-words"
+commits = ["ca69740854001837143809b6ac01474ccca24319"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/EncorePlayer.kt"
+source_anchor = "stillFailing && (!started || unanswered || errorCode == null) -> \"$serverName is still not answering\" to kept"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/EncoreSharedPlayerTest.kt"
+test_anchor = "fun aStopBlamesWhatStopped()"
+
+# Delete channel removed a channel at once, with no question.
+[[fixes]]
+id = "apple.encore-channel-delete-asks-first"
+commits = ["06e5f32e50f002836c8e3a0d70247e68b18f9344"]
+source = "clients/apple/Sources/LibraryChannels.swift"
+source_anchor = "EncoreDeleteChannelButton(channel: channel, asking: $confirmingDelete) { Task { await deleteChannel() } }"
+test = "clients/apple/Tests/EncoreChannelsTests.swift"
+test_anchor = "func testDeletingAChannelAsksFirst()"
+
+# A shared show had no way to its seasons.
+[[fixes]]
+id = "apple.shared-show-offers-seasons"
+commits = ["865f290ad1d1eba930fb42a3f0423e9f94527bea"]
+source = "clients/apple/Sources/SharedLibraryModels.swift"
+source_anchor = "var hasChildren: Bool { [\"show\", \"series\","
+test = "clients/apple/Tests/SharedLibraryTests.swift"
+test_anchor = "func testAShowOffersItsSeasons()"
+
+# A page with more than four shared pictures left the rest blank.
+[[fixes]]
+id = "apple.shared-pictures-wait-their-turn"
+commits = ["1af33d6e908f2fc9a6945f6c9309101dfc8e0b73"]
+source = "clients/apple/Sources/SharedArtwork.swift"
+source_anchor = "catch SharedArtworkError.capacity { try await Task.sleep(for: .milliseconds(150)) }"
+test = "clients/apple/Tests/SharedArtworkTests.swift"
+test_anchor = "func testAPictureRefusedForWantOfRoomWaitsForItsTurn()"
+
+# Home's shared Continue Watching kept the old row after a shared title stopped.
+[[fixes]]
+id = "apple.shared-history-read-after-stop"
+commits = ["fb59f72adc99e5ed185b3384db6001a5aed435d4"]
+source = "clients/apple/Sources/AppModel.swift"
+source_anchor = "// Its history is not in the Home load below.\n        loadShared()"
+test = "clients/apple/Tests/EncoreSharedTitleTests.swift"
+test_anchor = "func testStoppingShowsTheNewPlaceOnThePageAndItsCards()"
+
+# The last row of Live TV's On now list was below the bottom of an Apple TV.
+[[fixes]]
+id = "apple.tv-on-now-last-row-on-screen"
+commits = ["ffb9d7b2e3bf9405c3536e0739564210bf93fa0f"]
+source = "clients/apple/Sources/EncoreLive.swift"
+source_anchor = "height: max(0, min(geometry.size.height, UIScreen.main.bounds.height - geometry.frame(in: .global).minY)),"
+test = "clients/apple/UITests/TVEncoreLiveNavigationTests.swift"
+test_anchor = "func testTheSwitcherReachesTheFourViewsAndBackLeavesThem()"
+
+# A bright band was left under Encore's player controls on Apple TV.
+[[fixes]]
+id = "apple.tv-player-shade-reaches-screen-edge"
+commits = ["6d68febed0f1cf4738164507d959bbd8014a54ba"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = "Color.clear.overlay(alignment: .bottom) { shade }"
+test = "clients/apple/Tests/EncorePlayerLiveTests.swift"
+test_anchor = "func testTheShadeUnderTheControlsReachesTheScreenEdge()"
+
+# Try again after a failed shared start dropped the chosen tracks, quality and starting place.
+[[fixes]]
+id = "apple.shared-retry-keeps-choices-and-place"
+commits = ["edcb94631318239f1718961c6f8c8a2327e652b9"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = "continuing: SharedPlaybackContinuation(retrying: plan), current: permit)"
+test = "clients/apple/UITests/TVEncorePlayerNavigationTests.swift"
+test_anchor = "func testASharedTitlePlaysInTheSamePlayer()"
+
+# When the other server stopped sending, the player sat on a still picture with no way out offered.
+[[fixes]]
+id = "apple.shared-quiet-server-offers-a-way-out"
+commits = ["f9df5ffea2e5c8193037375f9dc615550cb35a7a"]
+source = "clients/apple/Sources/EncoreSharedPlayer.swift"
+source_anchor = "return attached ? (dry ? .failed : .playing) : lost ? .failed : .over"
+test = "clients/apple/Tests/EncorePlayerLiveTests.swift"
+test_anchor = "func testAServerThatGoesQuietIsToldFromOneThatIsSending()"
+
+# Encore's Channels printed pause, interruption and request errors, and a join the player made by itself failed silently on Apple TV.
+[[fixes]]
+id = "apple.encore-channel-messages-viewer-words"
+commits = ["36622eb0c88414690e093117671a5bb4cdb929ad"]
+source = "clients/apple/Sources/EncoreChannels.swift"
+source_anchor = "func adoptFailedJoin(_ problem: LibraryChannelProblem?, controller: LibraryChannelPlayerController) {"
+test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
+test_anchor = "func testAJoinThePlayerMadeByItselfFailsInThePicturesPlace()"
+
+# Try again did not look like the main action when a channel could not play or load.
+[[fixes]]
+id = "apple.channel-retry-is-the-main-action"
+commits = ["054762f288f909168d82634715211afe6796e3bc"]
+source = "clients/apple/Sources/EncoreChannelsTouch.swift"
+source_anchor = "control(\"channel-retry\", \"Try again\", \"arrow.clockwise\", primary: true, stacked: false)"
+test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
+test_anchor = "func testAProgrammeThatCannotPlay()"
+
+# The companion remote's Try again on a shared title could do nothing for good.
+[[fixes]]
+id = "apple.shared-title-remote-try-again"
+commits = ["1b34c3ac6749e960557e9af6469a2c5e9531d6d9"]
+source = "clients/apple/Sources/EncoreSharedTitle.swift"
+source_anchor = "private func retry() { reload(false) }"
+test = "clients/apple/Tests/EncoreSharedTitleTests.swift"
+test_anchor = "func testTryAgainHeldFromABusyPageStillAsksOnceThePageIsReady()"
+
+# Inside Live TV on a phone, Channels showed a second On now and Guide switch under the first.
+[[fixes]]
+id = "apple.phone-channel-guide-under-more"
+commits = ["935b6f1b2309d2b4d727cbfd1afc9a18f835abc4"]
+source = "clients/apple/Sources/EncoreChannelsTouch.swift"
+source_anchor = "private var guideInMore: Bool { switcher != nil && !wide }"
+test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
+test_anchor = "func testChannels()"
+
+# Screens reading one sharing server at once were refused as busy, so libraries and pictures were missing.
+[[fixes]]
+id = "apple.one-sharing-server-in-turn"
+commits = ["014ecff5a56e4a940a3a5d83787139f6fef29735"]
+source = "clients/apple/Sources/SharedLibraryClient.swift"
+source_anchor = "await SharedServerTurns.shared.take(server)"
+test = "clients/apple/Tests/SharedLibraryTests.swift"
+test_anchor = "func testOneSharingServersReadsTakeTurnsAndServersLoadSideBySide()"
+
+# A shared library's card on a television wrapped its count and server over two lines and left a dot hanging.
+[[fixes]]
+id = "android.encore-shared-television-card-lines"
+commits = ["32760a1159df89affca8f184d4e3d6ac251b1f4e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibrariesOverview.kt"
+source_anchor = "if (card.shared != null) CountLine(card, MaterialTheme.typography.labelMedium, stacked = true)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/EncoreSharedLibrariesTest.kt"
+test_anchor = "fun aTelevisionsCardPutsItsServerUnderItsCount()"
+
+# Resume on Home, then Back before a slow server answered: the title started playing the next time it was opened.
+[[fixes]]
+id = "android.encore-shared-start-left-behind"
+commits = ["a0c9295b146dd48955931036c95b69c61844a9bf"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SharedDetailScreen.kt"
+source_anchor = "onDispose { if (activity?.isChangingConfigurations != true) vm.dropSharedStart(itemId) }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedTitlePageTest.kt"
+test_anchor = "fun aStartLeftBeforeThePageLoadedDoesNotStartLater()"
+
+# After a second failed start, Try again went back to where the last start began and lost the viewer's place.
+[[fixes]]
+id = "apple.encore-shared-place-through-failed-retry"
+commits = ["b6d44e9704c94d014d2ad103b38b8d69d01a2046"]
+source = "clients/apple/Sources/EncoreSharedPlayer.swift"
+source_anchor = "if EncoreSharedStall.clockIsThePlace(starved: starved, retrying: retrying, attached: controller.playback != nil) {"
+test = "clients/apple/Tests/EncorePlayerLiveTests.swift"
+test_anchor = "func testTheKeptPlaceIsNotReadFromAPlayerThatHoldsNothing()"
+
+# A copied or shared Playback info report named what the viewer was watching.
+[[fixes]]
+id = "web.playback-report-without-title"
+commits = ["a9be4a9f857544e0f500cf3647bc86a57067c736"]
+source = "crates/plurxd/src/web/player/stats.js"
+source_anchor = 'const lines=["Playback info",'
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "a copied report never names what is playing; the panel still does"
+
+[[fixes]]
+id = "apple.playback-report-without-title"
+commits = []
+supplements = "web.playback-report-without-title"
+source = "clients/apple/Sources/PlaybackInfoModel.swift"
+source_anchor = 'var lines = ["Playback info",'
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testTheSharedReportNeverNamesWhatIsPlaying()"
+
+# Android's report also gave the library file's name.
+[[fixes]]
+id = "android.playback-report-without-title-or-file"
+commits = []
+supplements = "web.playback-report-without-title"
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = 'private val REPORT_WITHHELD = setOf("source_file")'
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun theSharedReportNeverNamesWhatIsPlaying()"
+
+# So did the share sheet's subject.
+[[fixes]]
+id = "android.playback-share-subject-without-title"
+commits = []
+supplements = "web.playback-report-without-title"
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "putExtra(Intent.EXTRA_SUBJECT, PLAYBACK_INFO_REPORT_HEADING)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoShareTest.kt"
+test_anchor = "fun nothingHandedToAnotherAppNamesWhatIsPlaying()"
+
+# A downloaded subtitle's track name is the film's release name.
+[[fixes]]
+id = "web.playback-report-without-subtitle-release"
+commits = ["36f34ba1f8ecec307d074916a61290b77dd187d4"]
+source = "crates/plurxd/src/web/player/stats.js"
+source_anchor = "function playbackInfoReportSubtitle(value){"
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "a copied report leaves out a downloaded subtitle's release name; the panel keeps it"
+
+[[fixes]]
+id = "apple.playback-report-without-subtitle-release"
+commits = []
+supplements = "web.playback-report-without-subtitle-release"
+source = "clients/apple/Sources/PlaybackInfoModel.swift"
+source_anchor = "private static func reportedSubtitle(_ value: String) -> String {"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testTheSharedReportLeavesOutADownloadedSubtitlesReleaseName()"
+
+[[fixes]]
+id = "android.playback-report-without-subtitle-release"
+commits = []
+supplements = "web.playback-report-without-subtitle-release"
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "private fun reportedSubtitle(value: String): String ="
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun theSharedReportLeavesOutADownloadedSubtitlesReleaseName()"
+
+[[fixes]]
+id = "web.earlier-playback"
+commits = ["82b17fcc84396338eee7e8b24ae85d310d222baf"]
+source = "crates/plurxd/src/web/pages/diagnostics.js"
+source_anchor = "function diagnosticIncident(run)"
+test = "tests/web/diagnostics-archive-browser.cjs"
+test_anchor = "assert.equal(new Set(history.map(e=>e.facts.correlation)).size,2);"
+
+[[fixes]]
+id = "apple.encore-tablet-playback"
+commits = ["93505fbca5bdf3f4265d76777708da2fabb854b0"]
+source = "clients/apple/Sources/EncorePlayer.swift"
+source_anchor = "enum EncoreSubtitlePlacement {"
+test = "clients/apple/Tests/EncorePlayerLayoutTests.swift"
+test_anchor = "func testSubtitlePickerStaysAboveItsButtonAndCapsOnlyTheTrackViewport() {"
+
+[[fixes]]
+id = "android.encore-tablet-playback"
+commits = ["65c196c699612578a6d146d04720dde06cdc7586"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/EncoreSubtitlePicker.kt"
+source_anchor = "internal fun EncoreSubtitlePicker(trigger: Rect, choices: List<RemoteChoice>, onClose: () -> Unit) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/EncorePlayerTest.kt"
+test_anchor = "fun touchSubtitlesReopenAtTheSelectionAndOffAndCloseStayInReach() {"
+
+# The HDR display peak choices jumped from 2000 to 4000 nits, and the server rounded a 3000-nit TV down to 2000.
+[[fixes]]
+id = "web.hdr-display-peak-levels"
+commits = ["2e11e8e95cf14bd648e90cd58627ecaca3c5d4e8"]
+source = "crates/plurxd/src/web/pages/settings-playback.js"
+source_anchor = "[\"auto\",\"400\",\"500\",\"600\",\"800\""
+test = "tests/web/hdr-display-peak.test.js"
+test_anchor = "the native helper and every client use exactly the server's display targets"
+
+# mpv answered nothing while it opened a caption address the server was still preparing, so a quality change with captions ended the film.
+[[fixes]]
+id = "linux-player.captions-hold-control"
+commits = ["5f67cb7c9f070c46a44ffaa9408a8fd6080ec6a5"]
+source = "clients/linux-player/plurx_player/captions.py"
+source_anchor = "class CaptionFiles:"
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_quality_change_plays_on_while_the_server_prepares_captions(self):"
+
+# One commit spans all three clients. Apple and Android exercise the same
+# recent-session rule in DiagnosticCaptureTests and DiagnosticCaptureTest.
+[[fixes]]
+id = "web.retry-report"
+commits = ["787ebcab9be66d68d0cb9d95d9abc53c9437737f"]
+source = "crates/plurxd/src/web/pages/diagnostics.js"
+source_anchor = "const [correlation,...related]=labels;"
+test = "tests/web/diagnostics-requests.test.js"
+test_anchor = "report requests both retry sessions and falls back once on a legacy server"
+
+# The cause is opt-in. A reader must reject unknown text without weakening
+# validation of an older snapshot.
+[[fixes]]
+id = "apple.typed-session-end"
+commits = ["386618a6703f7c4d20864bab9b9a793b0593997a"]
+source = "clients/apple/Sources/DiagnosticRecorder.swift"
+source_anchor = "&& (facts[\"terminal_cause\"] == nil || (domain == \"producer\" && kind == \"terminal\"))"
+test = "clients/apple/Tests/DiagnosticWireTests.swift"
+test_anchor = "func testSharedEventFixturesPreserveCodecLayersAndRefusePrivateFields() throws {"
+
+# After an output change the player named an encode row by the old AAC layout, which the create's catalogue no longer held.
+[[fixes]]
+id = "web.encode-row-output-change"
+commits = ["ebbaab4c361d5cf3f15696f0f9ea436be0fc2d89"]
+source = "crates/plurxd/src/web/player/session.js"
+source_anchor = "p.abr.catalogAacClaimKey===PlaybackPolicy.aacClaimKey(audioSinks)"
+test = "tests/playback/web-policy.test.js"
+test_anchor = "an output change plans another encode"
+
+# The same reopen carried neither the height nor the grade that was playing, so the server chose the picture afresh.
+[[fixes]]
+id = "web.encode-row-output-change-picture"
+commits = ["4f788256e78990f6ee8da34763d3acf899f81d9d"]
+source = "crates/plurxd/src/web/player/decode-tiers.js"
+source_anchor = "opts.playing=playingEncodePicture(p);"
+test = "tests/playback/web-policy.test.js"
+test_anchor = "an output change reopens an encode at the height and grade it was playing"
+
+# Safari got an Atmos film's folded 7.1 bed because the web player never declared the 7.1.4 layout it plays.
+[[fixes]]
+id = "web.safari-atmos-heights"
+commits = ["9e8297a944ef1a18689e3ce017b4634d87c90215"]
+source = "crates/plurxd/src/web/player/decode-tiers.js"
+source_anchor = "function browserHeightSinks(transport, channels){"
+test = "tests/playback/web-policy.test.js"
+test_anchor = "only a qualified Safari on native HLS and a wide output claims the 7.1.4 render"
+
+# Safari was refused (409 candidate_identity_absent): it named the decision's copy row under the wider HLS audio claim.
+[[fixes]]
+id = "web.safari-copy-claim-identity"
+commits = ["a8d1476c1e375bca2e3766d7f7269484e2996959"]
+source = "crates/plurxd/src/web/player/session.js"
+source_anchor = "function qualityCandidateNameable(p,candidate,audioSinks){"
+test = "tests/playback/web-policy.test.js"
+test_anchor = "Safari's create names a copy row only under the audio claim that planned it"
+
+# Safari got lossy 5.1 because the web player never declared the lossless layouts it plays.
+[[fixes]]
+id = "web.safari-lossless-flac"
+commits = ["b1bb95ab411af230e5c9e9899d261c344b2babd8"]
+source = "crates/plurxd/src/web/player/decode-tiers.js"
+source_anchor = "function browserLosslessLayouts(transport){"
+test = "tests/playback/web-policy.test.js"
+test_anchor = "only a qualified Safari claims the lossless encode, and only on an HLS engine"
+
+# A prepared switch in Safari stopped picture and sound for a third of a second, while the unmuted player's sound output started.
+[[fixes]]
+id = "web.safari-swap-sound-start"
+commits = ["cf2b00627fa4a990791e7766c3f413f47273b81c", "54f9fb42fa028dafefcf55f2d6dcabe6780be6a2", "ab92f7d9fd7847f13a71d127ce46aec0d35fd913"]
+source = "crates/plurxd/src/web/player/prepared-replacement.js"
+source_anchor = "async function startPreparedSound(state,v,spare,live){"
+test = "tests/playback/native-forward-alignment.test.js"
+test_anchor = "a native successor starts its sound inaudibly before the swap and on the incumbent's frame"
+
+# A failed shared start told every viewer the sharing host could not confirm it, whoever had failed.
+[[fixes]]
+id = "web.shared-start-names-whose-failure"
+commits = ["01fe7f325845ecbadbb0439226f457749ca6d6e3"]
+source = "crates/plurxd/src/web/core/shared-decision.js"
+source_anchor = "sharing_start_receiver_refused:"
+test = "tests/web/shared-decision.test.js"
+test_anchor = "fixture start_refusals: only the shared retry class reaches the create ladder"
+
 # A viewer waiting for AI captions asks every second until they cover the
 # playhead, which a finished run beginning ahead of it does not.
 [[fixes]]
@@ -6297,12 +6962,13 @@ test = "clients/android/app/src/test/java/tv/plurx/app/player/SubtitlePolicyTest
 test_anchor = "fun androidDvDeliveryRequiredHlsSurvivesStartSeekTracksAndRecoveryBodies()"
 
 [[fixes]]
-# All three detail layouts use this lossless wire-ID path; the regression
-# fixture is the live episode ID that JavaScript previously rounded.
+# Every detail layout takes its artwork action from the one Manage menu, which
+# uses this lossless wire-ID path; the regression fixture is the live episode
+# ID that JavaScript previously rounded.
 id = "web.artwork-refresh-exact-item-id"
 commits = ["447a5f76"]
-source = "crates/plurxd/src/web/detail/preplay-selection.js"
-source_anchor = "onclick=\"refreshArtwork('${exactWireId(it)}',this)\""
+source = "crates/plurxd/src/web/detail/edit.js"
+source_anchor = "onclick=\"refreshArtwork('${wireId}',this)\""
 test = "tests/web/reader.test.js"
 test_anchor = "artwork refresh retains opaque 64-bit item identifiers in every detail layout"
 
@@ -7561,7 +8227,7 @@ test_anchor = "refuses"
 id = "sharing.isolate-presenter-fixtures-from-account-bootstrap"
 commits = ["741f8764"]
 source = "clients/apple/Sources/AppModel.swift"
-source_anchor = "init(startServices: Bool = true, settings: SettingsStore = SettingsStore(),"
+source_anchor = "init(startServices: Bool, settings: SettingsStore = SettingsStore(),"
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "testTheRowEighteenSitesLogOnceAndDrawNothing"
 

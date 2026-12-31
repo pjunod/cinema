@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -224,16 +225,29 @@ def logged(args, *, env, log):
             raise
 
 
-def campaign_script(commit, digest, epoch, native, fixture_ip, qualification=False):
+def campaign_script(commit, digest, epoch, native, fixture_ip, qualification=False, part=None):
     distribution = 'debian' if qualification else 'ubuntu'
     version = '12' if qualification else '24.04'
     ffmpeg = '8' if qualification else '6'
     packages = PACKAGES.removesuffix(' ffmpeg') if qualification else PACKAGES
     flags = ' --qualification' if qualification else ' --native' if native else ''
+    if part is not None:
+        flags += ' --part ' + shlex.quote(part)
     # Inputs below are generated hex/integer identities, never shell text from callers.
     return f"""set -euo pipefail
 # Match the Linux allowlist in resource_custody/storage.rs before any work.
 install -d -m 700 "$TMPDIR"
+# Ownership tests build fixtures inside this source copy, run as root, and
+# refuse a parent directory that another user owns or can write. The runner user
+# extracted the copy, so hand it to root; cleanup restores the runner user.
+chown -R 0:0 "$PWD"
+chmod -R go-w "$PWD"
+directory="$PWD/crates"
+while :; do
+  test ! -L "$directory" && test "$(stat -c %u "$directory")" = 0 && test "$((0$(stat -c %a "$directory") & 022))" = 0 || {{ echo "source parent $directory must be a real directory that only root can write: $(stat -c '%u:%g %a' "$directory")" >&2; exit 1; }}
+  test "$directory" != / || break
+  directory="$(dirname "$directory")"
+done
 case "$(stat -f -c %t "$TMPDIR")" in ef53|58465342|9123683e|2fc12fc1) ;; *) echo "TMPDIR $TMPDIR is not a supported local durable filesystem: $(stat -f -c '%t %T' "$TMPDIR")" >&2; exit 1;; esac
 . /etc/os-release
 test "$ID" = {distribution} && test "$VERSION_ID" = {version}
@@ -375,7 +389,7 @@ def execute(args):
                     raise ValueError("CGNAT network isolation/ownership mismatch")
                 bootstrap = root / "bootstrap.sh"
                 bootstrap.write_text(campaign_script(commit, digest, epoch, args.native, fixture_ip,
-                                                     qualification))
+                                                     qualification, getattr(args, "part", None)))
                 record["status"] = "running"
                 write_receipt(receipt, record)
                 print(f"unit-coverage: {commit}; receipts and full log: {root}", flush=True)
@@ -447,6 +461,7 @@ def main():
     corpus = parser.add_mutually_exclusive_group()
     corpus.add_argument("--native", action="store_true")
     corpus.add_argument("--qualification", action="store_true")
+    parser.add_argument("--part", help="measure one part of the qualification corpus (campaign.py --part)")
     args = parser.parse_args()
 
     def interrupt(_number, _frame):

@@ -60,7 +60,7 @@ internal object SharedSharingPackedInvitation {
             val server = uuid(); val epoch = uuid(); val id = uuid(); val secret = encode(raw(32))
             val expiry = take(6).fold(0L) { sum, value -> (sum shl 8) or value.toLong() }
             val name = string(); val end = string(); val count = byte()
-            require(count in 1..4)
+            require(count >= 1)
             val endpoints = mutableListOf<String>(); val network = mutableListOf<String>()
             repeat(count) {
                 val flags = byte(); require(flags <= 7)

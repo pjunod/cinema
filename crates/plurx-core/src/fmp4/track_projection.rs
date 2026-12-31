@@ -3,10 +3,10 @@
 
 use super::video_splice::{check_track_boxes, unsupported, write_single_track_fragment};
 use super::{
-    aac_lc_sample_entry_facts, be_u32, children, eac3_48khz_sample_entry_facts, malformed, mp4_box,
-    parse_moof, peek_box_before, replace_dolby_file_type_brand, track_id_in_trak,
-    DolbyAudioSampleEntryFacts, Fmp4Error, Fragment, FragmentReader, Init, Plan, TrackFragment,
-    TrackKind, Unit, MAX_BOX_BYTES,
+    aac_lc_sample_entry_facts, be_u32, children, eac3_48khz_sample_entry_facts,
+    flac_48khz_sample_entry_channels, malformed, mp4_box, parse_moof, peek_box_before,
+    replace_dolby_file_type_brand, track_id_in_trak, DolbyAudioSampleEntryFacts, Fmp4Error,
+    Fragment, FragmentReader, Init, Plan, TrackFragment, TrackKind, Unit, MAX_BOX_BYTES,
 };
 
 pub struct CopyTrackProjection {
@@ -62,6 +62,17 @@ impl CopyTrackProjection {
             ));
         }
         Ok((projection, facts))
+    }
+
+    /// Preserve the lossless encode selected before the native FEL writer started.
+    pub fn new_with_flac(multiplexed: Init, channels: u16) -> Result<Self, Fmp4Error> {
+        let projection = Self::project(multiplexed)?;
+        if flac_48khz_sample_entry_channels(projection.audio_init())? != channels {
+            return Err(unsupported(
+                "split FLAC init differs from the selected encode",
+            ));
+        }
+        Ok(projection)
     }
 
     pub(super) fn project(multiplexed: Init) -> Result<Self, Fmp4Error> {

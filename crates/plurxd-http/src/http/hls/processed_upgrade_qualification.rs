@@ -263,7 +263,7 @@ impl Check {
         let generation = wait.intent.incarnation_id.clone();
         let reason: String = reason
             .chars()
-            .filter(|c| !c.is_control())
+            .map(|c| if c.is_control() { ' ' } else { c })
             .take(512)
             .collect();
         tracing::info!(
@@ -320,6 +320,7 @@ impl Check {
                 cancelled: self.cancelled.clone(),
                 presented_at: self.presented_at,
                 expected_owner_epoch: Some(owner_epoch),
+                viewer_moves: 0,
             },
         ))
     }
