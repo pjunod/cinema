@@ -339,11 +339,29 @@ successor, until commit, abort or rejection.
 
 When the capacity stays held (another play has it, or this viewer's stream
 cannot yield yet) and no peer takes the work, the upgrade waits instead of
-declining. The next trial starts on a rendering exchange at least 15 s later,
-then 30 s, then every 60 s, and may claim the incumbent's permit again. The
-viewer reads `preparing` with the reason meanwhile. A bundle larger than the
-node's whole software budget is still declined, because no released permit can
-admit it.
+declining, for as long as the session plays. The viewer reads `preparing` with
+the reason meanwhile. A bundle larger than the node's whole software budget, or
+one that needs a GPU slot on a node allowed none, is still declined when no
+peer takes it, because no released permit can admit it.
+
+A rendering exchange at least 15 s after the last look checks for room. The
+look reads this node's admission pools, its reconstruction slot and the peers'
+cached advertisements; it opens no source and writes no row. A trial starts
+only on room it saw. When this node is full but a peer advertises room, only
+the peer is asked, and that includes another play holding this node's one
+reconstruction slot. Each trial that is refused anyway widens the spacing to
+the next: 15, 30, 60, 120, 240, then 300 s. A look that finds nobody free, or
+finds this node free after it was full, clears that spacing, so new room is
+tried at once. Because an
+advertisement and the last refused bundle are estimates, a wait that has asked
+nobody for 300 s runs one trial regardless.
+
+A peer attempt leaves one `media_resource_requests` row and up to three attempt
+rows with their operations. They are never pruned (a trigger refuses the
+delete), which is why a peer is asked only on advertised room or once per
+300 s. A worker that ran the trial and could not produce the recipe is not
+asked again by this session; the others still are. While an earlier attempt is
+neither confirmed closed nor 60 s old, no peer is asked.
 
 ## Review and acceptance
 

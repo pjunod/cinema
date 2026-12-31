@@ -203,9 +203,11 @@ function enhancementStatusFromWire(raw,generation){
 }
 function nextEnhancementStatus(previous,status,processing,expectsFel,acceptedReply=false){
   if(processing&&(!expectsFel||processing.fel_contributed===true)) return null;
-  // A successful reply can retire a wait that never reached preparation.
+  // A successful reply can retire a wait that never reached preparation,
+  // including one for capacity, whose reason no longer holds.
   // Preparing can span publication and the later presentation receipt.
-  if(acceptedReply&&!status&&(previous?.stage==="first_frame"||previous?.stage==="qualifying")) return null;
+  if(acceptedReply&&!status&&(previous?.stage==="first_frame"||previous?.stage==="qualifying"
+    ||previous?.reason_code==="capacity_busy")) return null;
   // A server preparation update can arrive after this browser refused the
   // same handoff. A newly accepted offer sets its own status directly.
   if(previous?.stage==="declined"&&previous.client_decline&&status?.stage!=="declined") return previous;

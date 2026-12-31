@@ -216,9 +216,10 @@ impl ProcessedTrialAdmission {
         *self.needed.lock().expect("trial admission")
     }
 
-    /// Whether the bundle is larger than this node's whole software budget.
-    /// Both refusals carry the same capacity code, because a peer may still
-    /// take either; only this one no released permit can ever answer.
+    /// Whether the bundle is larger than this node's whole software budget,
+    /// or needs a GPU slot on a node allowed none. These carry the same
+    /// capacity code as a held permit, because a peer may still take either;
+    /// but no released permit can ever answer them.
     pub fn never_fits(&self) -> bool {
         self.never_fits.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -259,6 +260,9 @@ pub async fn admit_processed_trial(
     let claim = scoped.as_ref().and_then(|scope| scope.claim());
     let claimed = claim.as_ref().is_some_and(|claim| !claim.is_closed());
     let result = match claim.as_ref().filter(|claim| !claim.is_closed()) {
+        // No release raises a limit of zero, so this is as final as a bundle
+        // over the whole budget.
+        _ if resources.hardware_slot && hardware_limit == 0 => Err(true),
         Some(claim) => match claim.token() {
             Some(token) => try_admit_frozen_bundle(
                 admissions,
@@ -3455,6 +3459,25 @@ mod source_copy_admission_tests {
             .await;
         assert!(matches!(refused, Err(true)));
         assert!(small.never_fits(), "a budget below the bundle is final");
+        let no_gpu = Arc::new(ProcessedTrialAdmission::default());
+        let refused = PROCESSED_TRIAL_ADMISSION
+            .scope(
+                Arc::clone(&no_gpu),
+                admit_processed_trial(
+                    &admissions,
+                    0,
+                    11,
+                    &trial,
+                    Instant::now() + std::time::Duration::from_secs(1),
+                ),
+            )
+            .await;
+        assert!(matches!(refused, Err(true)));
+        assert!(no_gpu.never_fits(), "a node allowed no GPU slot is final");
+        assert!(
+            no_gpu.needed().is_none(),
+            "no incumbent is asked to yield for it"
+        );
         drop(incumbent);
         let token = admissions.reserve_for_handoff(&trial, std::time::Duration::from_secs(5));
         assert!(

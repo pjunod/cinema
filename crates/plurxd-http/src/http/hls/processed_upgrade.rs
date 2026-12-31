@@ -46,16 +46,24 @@ pub(super) use qualification::tests::pending_qualification_fixture;
 /// not appeared by then is not one an upgrade should be spent on; the entry is
 /// dropped at the next registration, not by a timer.
 const FIRST_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
-/// How long an upgrade refused for capacity is kept between two rendering
-/// exchanges. Its viewer has already been seen presenting the session, so a
-/// pause longer than [`FIRST_FRAME_WINDOW`] does not end it; a release or a
-/// newer session does.
-const CAPACITY_WAIT_RETENTION: std::time::Duration = std::time::Duration::from_secs(3_600);
-/// The first and the longest spacing between trials refused for capacity. A
-/// trial opens the source and may ask every eligible peer, and exchanges
-/// arrive every few seconds.
+/// How long an upgrade refused for capacity is kept without a rendering
+/// exchange. Its viewer has already been seen presenting the session, so no
+/// pause and no busy spell ends it; a release or a newer session does. This
+/// only bounds an entry whose session vanished without either.
+const CAPACITY_WAIT_RETENTION: std::time::Duration = std::time::Duration::from_secs(86_400);
+/// The spacing between two looks at whether this node or a peer has room. A
+/// look reads the admission pools and the peers' cached advertisements only.
+const CAPACITY_LOOK_SPACING: std::time::Duration = std::time::Duration::from_secs(15);
+/// The first and the longest spacing after a trial refused for capacity that
+/// a look had seen free. A trial opens the source and may ask peers, and each
+/// peer asked leaves request rows that are never pruned.
 const CAPACITY_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(15);
-const CAPACITY_RETRY_LONGEST: std::time::Duration = std::time::Duration::from_secs(60);
+const CAPACITY_RETRY_LONGEST: std::time::Duration = std::time::Duration::from_secs(300);
+/// How long after claiming a peer request its worker may still act on it.
+#[cfg(any(target_os = "linux", test))]
+const PEER_REQUEST_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
+/// Peers asked for one upgrade trial.
+const PEERS_PER_TRIAL: usize = 3;
 /// Longer than any staged successor's own deadline, whose settlement is the
 /// last thing that can still decline it.
 const STAGED_RETENTION: std::time::Duration = std::time::Duration::from_secs(900);
@@ -194,19 +202,118 @@ pub(in crate::http) struct UpgradeIntent {
 
 /// What a waiting upgrade keeps from a trial refused for capacity.
 struct CapacityWait {
-    /// No exchange starts another trial before this.
+    /// No exchange looks for room again before this.
     not_before: std::time::Instant,
-    /// Trials refused for capacity in a row, this one included.
-    refusals: u32,
     /// Why, for the viewer, until the next trial.
     report: ProcessingSkip,
 }
 
-/// The spacing after `refusals` consecutive capacity refusals.
+/// The spacing after `refusals` trials refused for capacity.
 fn capacity_retry_delay(refusals: u32) -> std::time::Duration {
     CAPACITY_RETRY_FIRST
         .saturating_mul(1 << refusals.saturating_sub(1).min(8))
         .min(CAPACITY_RETRY_LONGEST)
+}
+
+/// A request a peer may still be working on.
+#[derive(Clone)]
+struct PeerRequest {
+    key: plurx_core::store::adaptive_resource_attempts::RequestKey,
+    principal: plurx_core::playback_principal::PlaybackPrincipal,
+    expires: std::time::Instant,
+}
+
+/// What one session's upgrade has learned about capacity. It outlives each
+/// run and wait, and ends with the session.
+#[derive(Default)]
+struct CapacityMemory {
+    /// Trials refused for capacity.
+    refusals: u32,
+    /// When a trial last asked, or the session first waited without one.
+    asked_at: Option<std::time::Instant>,
+    /// No trial starts on room seen before this.
+    next_trial: Option<std::time::Instant>,
+    /// Whether the last look found this node full.
+    local_blocked: bool,
+    /// The bundle this node last refused, and why.
+    needed: Option<crate::admission::TranscodeResourceEstimate>,
+    local_reason: Option<String>,
+    /// Workers whose own trial could not produce this session's recipe. A
+    /// restarted worker has a new identity and may be asked again.
+    refused_workers: Vec<uuid::Uuid>,
+    /// The last peer request, until every attempt of it is closed.
+    open_request: Option<PeerRequest>,
+}
+
+type SharedCapacityMemory = Arc<std::sync::Mutex<CapacityMemory>>;
+
+/// What a look at this node and its peers found, without a trial.
+struct CapacityLook {
+    /// Why this node's reconstruction slot cannot be had.
+    slot_held: Option<String>,
+    /// Whether the last refused bundle could be admitted here now.
+    permits_free: bool,
+    /// The best room any peer this session may ask advertises.
+    peers: Option<crate::media_pool::PeerRoom>,
+}
+
+/// Where the next trial runs, if one is worth its cost.
+#[derive(Debug, PartialEq, Eq)]
+enum TrialPlan {
+    /// Here first, then at a peer.
+    Local { ask_busy_peers: bool },
+    /// This node cannot take it, for this reason, but a peer may.
+    PeersOnly {
+        local_reason: String,
+        ask_busy_peers: bool,
+    },
+    /// Nobody has room.
+    Wait(String),
+}
+
+impl CapacityMemory {
+    fn plan(&mut self, look: CapacityLook, now: std::time::Instant) -> TrialPlan {
+        use crate::media_pool::PeerRoom;
+        // An advertisement and the last refused bundle are estimates. When
+        // they have said no for this long, one trial asks for real.
+        let overdue = self
+            .asked_at
+            .is_some_and(|at| now.duration_since(at) >= CAPACITY_RETRY_LONGEST);
+        let slot_held = look.slot_held.is_some();
+        let known_reason = self
+            .local_reason
+            .clone()
+            .unwrap_or_else(|| "other work holds this server's capacity".to_owned());
+        let blocked = look
+            .slot_held
+            .or_else(|| (!look.permits_free).then(|| known_reason.clone()));
+        // The spacing after a peer's refusal does not hold back this node.
+        let freed = self.local_blocked && blocked.is_none();
+        self.local_blocked = blocked.is_some();
+        let due = overdue || freed || self.next_trial.is_none_or(|at| now >= at);
+        let peer_free = look.peers.is_some_and(|room| room != PeerRoom::Busy);
+        let ask_busy_peers = overdue;
+        match blocked {
+            None if due => TrialPlan::Local { ask_busy_peers },
+            Some(local_reason)
+                if due && peer_free || overdue && slot_held && look.peers.is_some() =>
+            {
+                TrialPlan::PeersOnly {
+                    local_reason,
+                    ask_busy_peers,
+                }
+            }
+            Some(_) if overdue && !slot_held => TrialPlan::Local { ask_busy_peers },
+            blocked => {
+                self.asked_at.get_or_insert(now);
+                if blocked.is_some() && !peer_free {
+                    // Room that appears after this is news: it is tried at once.
+                    self.next_trial = None;
+                }
+                TrialPlan::Wait(blocked.unwrap_or(known_reason))
+            }
+        }
+    }
 }
 
 enum Entry {
@@ -215,6 +322,7 @@ enum Entry {
         registered: std::time::Instant,
         remote_owner_epoch: Option<i64>,
         capacity: Option<CapacityWait>,
+        memory: SharedCapacityMemory,
     },
     AwaitingQualification(Box<qualification::AwaitingQualification>),
     Skipped {
@@ -228,6 +336,8 @@ enum Entry {
         claim: u64,
         cancelled: tokio_util::sync::CancellationToken,
         report: Option<ProcessingSkip>,
+        /// Why it last waited for capacity, until a trial starts.
+        capacity: Option<ProcessingSkip>,
     },
     /// The upgrade's successor is staged and the session still plays the
     /// ordinary picture. Kept so that a successor this server takes back
@@ -314,10 +424,6 @@ fn recorded_skip(session: &str, generation: &str) -> Option<ProcessingSkip> {
             | Entry::Staged {
                 report: Some(report),
                 ..
-            }
-            | Entry::Waiting {
-                capacity: Some(CapacityWait { report, .. }),
-                ..
             },
         ) if report.generation == generation => Some(report.clone()),
         Some(Entry::AwaitingQualification(wait)) if wait.report.generation == generation => {
@@ -360,14 +466,18 @@ pub(in crate::http) fn enhancement_status(
         blocking,
     };
     Some(match entry {
-        // Tried and refused for capacity: still pending, with the reason.
+        // Refused for capacity: still pending, with the reason.
         Entry::Waiting {
-            capacity: Some(wait),
+            capacity: Some(CapacityWait { report, .. }),
+            ..
+        }
+        | Entry::Running {
+            capacity: Some(report),
             ..
         } => status(
             "preparing",
             Some(CAPACITY_BUSY),
-            Some(&viewer_reason(&wait.report.reason)),
+            Some(&viewer_reason(&report.reason)),
             None,
         ),
         Entry::Waiting { .. } => status(
@@ -550,6 +660,7 @@ fn register_waiting(intent: UpgradeIntent, remote_owner_epoch: Option<i64>) {
             registered: now,
             remote_owner_epoch,
             capacity: None,
+            memory: SharedCapacityMemory::default(),
         },
     );
 }
@@ -594,6 +705,7 @@ fn take_waiting(
         registered,
         remote_owner_epoch,
         capacity,
+        ..
     }) = entries.get(session_id)
     else {
         return None;
@@ -604,7 +716,7 @@ fn take_waiting(
     {
         return None;
     }
-    if registered.elapsed() >= waiting_window(capacity) {
+    if capacity.is_none() && registered.elapsed() >= FIRST_FRAME_WINDOW {
         entries.remove(session_id);
         return None;
     }
@@ -618,6 +730,7 @@ fn take_waiting(
         intent,
         remote_owner_epoch,
         capacity,
+        memory,
         ..
     }) = entries.remove(session_id)
     else {
@@ -633,6 +746,7 @@ fn take_waiting(
             claim,
             cancelled: cancelled.clone(),
             report: None,
+            capacity: capacity.map(|wait| wait.report),
         },
     );
     Some((
@@ -643,7 +757,7 @@ fn take_waiting(
             cancelled,
             presented_at: std::time::Instant::now(),
             expected_owner_epoch: remote_owner_epoch,
-            capacity_refusals: capacity.map_or(0, |wait| wait.refusals),
+            memory,
         },
     ))
 }
@@ -659,8 +773,7 @@ pub(in crate::http) struct UpgradeRun {
     /// start for this long; see [`viewer_film_time_ms`].
     presented_at: std::time::Instant,
     expected_owner_epoch: Option<i64>,
-    /// Trials of this upgrade refused for capacity just before this run.
-    capacity_refusals: u32,
+    memory: SharedCapacityMemory,
 }
 
 /// A reason as the registry keeps it.
@@ -771,60 +884,26 @@ impl UpgradeRun {
     /// if the entry is still this run's. A run resumed from a completed
     /// qualification waits again too: its intent already carries the
     /// qualified request, and dropping it would turn a displacement into the
-    /// terminal skip its report describes.
+    /// terminal skip its report describes. A run displaced before its trial
+    /// began is still waiting for capacity, and says so.
     fn wait_again(&self, intent: Box<UpgradeIntent>) {
-        let mut entries = lock();
-        if matches!(entries.get(&self.session_id),
-            Some(Entry::Running { claim, .. }) if *claim == self.claim)
-        {
-            entries.insert(
-                self.session_id.clone(),
-                Entry::Waiting {
-                    intent,
-                    registered: std::time::Instant::now(),
-                    remote_owner_epoch: self.expected_owner_epoch,
-                    capacity: None,
-                },
-            );
-        }
+        self.wait(intent, std::time::Duration::ZERO);
     }
 
-    /// The trial was refused for capacity that other work holds. Keep why on
-    /// the running entry; [`Self::wait_for_capacity`] carries it to the wait.
-    fn capacity_busy(&self, reason: &str) {
-        let reason = bounded_reason(reason);
-        if let Some(Entry::Running {
-            incarnation_id,
-            claim,
-            report,
-            ..
-        }) = lock().get_mut(&self.session_id)
-        {
-            if *claim == self.claim {
-                *report = Some(ProcessingSkip {
-                    generation: incarnation_id.clone(),
-                    reason,
-                });
-            }
-        }
-    }
-
-    /// [`Self::wait_again`] after a capacity refusal: the next trial waits
-    /// for a rendering exchange past a delay that grows to
-    /// [`CAPACITY_RETRY_LONGEST`], and the viewer keeps reading why.
-    fn wait_for_capacity(&self, intent: Box<UpgradeIntent>) {
+    fn wait(&self, intent: Box<UpgradeIntent>, spacing: std::time::Duration) {
         let mut entries = lock();
-        let Some(Entry::Running { claim, report, .. }) = entries.get_mut(&self.session_id) else {
+        let Some(Entry::Running {
+            claim, capacity, ..
+        }) = entries.get_mut(&self.session_id)
+        else {
             return;
         };
         if *claim != self.claim {
             return;
         }
         let now = std::time::Instant::now();
-        let refusals = self.capacity_refusals.saturating_add(1);
-        let capacity = report.take().map(|report| CapacityWait {
-            not_before: now + capacity_retry_delay(refusals),
-            refusals,
+        let capacity = capacity.take().map(|report| CapacityWait {
+            not_before: now + spacing,
             report,
         });
         entries.insert(
@@ -834,8 +913,80 @@ impl UpgradeRun {
                 registered: now,
                 remote_owner_epoch: self.expected_owner_epoch,
                 capacity,
+                memory: Arc::clone(&self.memory),
             },
         );
+    }
+
+    fn memory(&self) -> std::sync::MutexGuard<'_, CapacityMemory> {
+        self.memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A trial starts, here or at a peer: what the viewer read about the wait
+    /// before it no longer holds.
+    fn trial_started(&self) {
+        self.memory().asked_at = Some(std::time::Instant::now());
+        if let Some(Entry::Running {
+            claim, capacity, ..
+        }) = lock().get_mut(&self.session_id)
+        {
+            if *claim == self.claim {
+                *capacity = None;
+            }
+        }
+    }
+
+    /// `worker` ran this session's trial and could not produce its recipe.
+    #[cfg(any(target_os = "linux", test))]
+    fn refuse_worker(&self, worker: uuid::Uuid) {
+        let mut memory = self.memory();
+        if !memory.refused_workers.contains(&worker) {
+            memory.refused_workers.push(worker);
+        }
+    }
+
+    /// A peer may act on this request until its attempts close or it expires.
+    #[cfg(any(target_os = "linux", test))]
+    fn peer_request_opened(&self, request: PeerRequest) {
+        self.memory().open_request = Some(request);
+    }
+
+    /// Nobody has capacity for the upgrade. Keep why on the running entry;
+    /// [`Self::wait_for_capacity`] carries it to the wait.
+    fn capacity_busy(&self, reason: &str) {
+        let reason = bounded_reason(reason);
+        if let Some(Entry::Running {
+            incarnation_id,
+            claim,
+            capacity,
+            ..
+        }) = lock().get_mut(&self.session_id)
+        {
+            if *claim == self.claim {
+                *capacity = Some(ProcessingSkip {
+                    generation: incarnation_id.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+
+    /// A trial was refused for capacity: the next one on room that a look
+    /// sees waits for a delay that grows to [`CAPACITY_RETRY_LONGEST`].
+    fn trial_refused(&self) -> std::time::Duration {
+        let mut memory = self.memory();
+        memory.refusals = memory.refusals.saturating_add(1);
+        let delay = capacity_retry_delay(memory.refusals);
+        memory.next_trial = Some(std::time::Instant::now() + delay);
+        delay
+    }
+
+    /// Wait for capacity: a rendering exchange looks for room again after
+    /// [`CAPACITY_LOOK_SPACING`], and the viewer keeps reading why.
+    fn wait_for_capacity(&self, intent: Box<UpgradeIntent>) {
+        self.wait(intent, CAPACITY_LOOK_SPACING);
     }
 
     fn skipped(&self, reason: &str) {
@@ -988,6 +1139,8 @@ pub(in crate::http) fn note_rendering(state: &AppState, route: &MediaSessionRout
 /// Profile 8.1 upgrade for a session that is still presenting stays waiting:
 /// the exchange proves the viewer is here, so its first-frame window restarts,
 /// and no trial, planning or preparation slot is spent until the slot frees.
+/// An Automatic upgrade is not held: a peer may have a slot for it, and
+/// [`plan_upgrade`] looks for one before spending anything.
 /// Returns whether the upgrade was held.
 #[cfg(target_os = "linux")]
 pub(in crate::http) fn hold_while_reconstruction_busy(
@@ -1002,7 +1155,11 @@ pub(in crate::http) fn hold_while_reconstruction_busy(
     else {
         return false;
     };
-    if intent.user_id != user_id || intent.incarnation_id != incarnation_id || intent.hdr10_intent {
+    if intent.user_id != user_id
+        || intent.incarnation_id != incarnation_id
+        || intent.hdr10_intent
+        || intent.auto_policy
+    {
         return false;
     }
     *registered = std::time::Instant::now();
@@ -1038,12 +1195,107 @@ fn start_upgrade_claim(
     run: UpgradeRun,
     pending: Option<super::preparation::PendingCandidateGuard>,
 ) {
-    crate::playback_control::record_processed_upgrade("scheduled");
     let state = state.clone();
     tokio::spawn(async move {
-        let outcome = run_upgrade(&state, &intent, &run, pending).await;
+        let plan = plan_upgrade(&state, &intent, &run).await;
+        if let TrialPlan::Wait(reason) = plan {
+            tracing::debug!(target: "plurxd::http::hls",
+                session = %crate::transcode::session_log_id(&intent.session_id), %reason,
+                "processed upgrade keeps waiting: no capacity here or at a peer");
+            run.capacity_busy(&reason);
+            run.wait_for_capacity(intent);
+            return;
+        }
+        crate::playback_control::record_processed_upgrade("scheduled");
+        let outcome = run_upgrade(&state, &intent, &run, pending, plan).await;
         finish_upgrade_run(intent, run, outcome);
     });
+}
+
+/// The peers this session may ask now, best first. None while an earlier
+/// request may still be running at one: two workers would hold capacity for
+/// one viewer.
+async fn usable_peers(
+    state: &AppState,
+    intent: &UpgradeIntent,
+    run: &UpgradeRun,
+) -> Vec<crate::media_pool::DeferredFelPeer> {
+    // Only Automatic may leave this node, and only for a FEL reconstruction.
+    if !intent.auto_policy || intent.hdr10_intent || peer_request_open(state, run).await {
+        return Vec::new();
+    }
+    let needed = run.memory().needed;
+    let mut peers = state
+        .media_pool
+        .deferred_fel_peers(&state.node_id, needed.as_ref())
+        .await;
+    let memory = run.memory();
+    peers.retain(|peer| !memory.refused_workers.contains(&peer.worker));
+    peers
+}
+
+/// Whether every attempt of a peer request is recorded closed. A request
+/// that cannot be read is not.
+pub(super) async fn peer_request_closed(
+    state: &AppState,
+    key: &plurx_core::store::adaptive_resource_attempts::RequestKey,
+    principal: &plurx_core::playback_principal::PlaybackPrincipal,
+) -> bool {
+    use plurx_core::store::adaptive_resource_attempts::AttemptPhase;
+    matches!(
+        state.store.adaptive_request_status(key, principal).await,
+        Ok(Some(status)) if status
+            .attempts
+            .iter()
+            .all(|attempt| attempt.phase == AttemptPhase::Closed)
+    )
+}
+
+/// Whether this session's last peer request is neither confirmed closed nor
+/// past its lifetime.
+async fn peer_request_open(state: &AppState, run: &UpgradeRun) -> bool {
+    let Some(request) = run.memory().open_request.clone() else {
+        return false;
+    };
+    let settled = std::time::Instant::now() >= request.expires
+        || peer_request_closed(state, &request.key, &request.principal).await;
+    if settled {
+        run.memory().open_request = None;
+    }
+    !settled
+}
+
+/// Look for room here and at the peers, and decide whether a trial is worth
+/// its cost: opening the source here, and permanent request rows at a peer.
+async fn plan_upgrade(state: &AppState, intent: &UpgradeIntent, run: &UpgradeRun) -> TrialPlan {
+    #[cfg(target_os = "linux")]
+    let slot_held = (!intent.hdr10_intent)
+        .then(|| state.transcode.reconstruction_slot_refusal())
+        .flatten();
+    #[cfg(not(target_os = "linux"))]
+    let slot_held = None;
+    let needed = run.memory().needed;
+    let permits_free = match needed.as_ref() {
+        Some(needed) => {
+            state
+                .transcode
+                .processed_trial_may_fit(&intent.session_id, needed)
+                .await
+        }
+        None => true,
+    };
+    let peers = usable_peers(state, intent, run)
+        .await
+        .first()
+        .map(|peer| peer.room);
+    run.memory().plan(
+        CapacityLook {
+            slot_held,
+            permits_free,
+            peers,
+        },
+        std::time::Instant::now(),
+    )
 }
 
 /// Finish through the same displacement lifecycle regardless of whether the
@@ -1066,6 +1318,10 @@ pub(super) fn finish_upgrade_run(
         run.skipped("the current play did not produce an eligible enhancement stream");
     } else if outcome == "staged" {
         run.staged();
+    } else if matches!(outcome, SLOT_HELD | STORE_UNAVAILABLE | CAPACITY_BUSY) {
+        // The session ended during a retryable outcome: nothing waits, and
+        // the internal label is not an outcome of its own.
+        outcome = "displaced";
     }
     crate::playback_control::record_processed_upgrade(outcome);
     drop(run);
@@ -1083,7 +1339,7 @@ const STORE_UNAVAILABLE: &str = "store_unavailable";
 
 /// The trial was refused for capacity other work holds, and no peer took it:
 /// the node's state, not a verdict on the session. The upgrade waits for a
-/// later exchange, spaced by [`capacity_retry_delay`].
+/// later exchange that sees room; see [`CapacityMemory::plan`].
 const CAPACITY_BUSY: &str = "capacity_busy";
 
 /// What the trial step answers; see [`run_upgrade_with`].
@@ -1096,12 +1352,14 @@ async fn run_upgrade(
     intent: &UpgradeIntent,
     run: &UpgradeRun,
     pending: Option<super::preparation::PendingCandidateGuard>,
+    plan: TrialPlan,
 ) -> &'static str {
     run_upgrade_with_claim(
         state,
         intent,
         run,
         pending,
+        plan,
         |request, recovery, hdr10_pictures_only| async move {
             state
                 .transcode
@@ -1409,6 +1667,7 @@ where
         intent,
         run,
         None,
+        plan_upgrade(state, intent, run).await,
         |request, recovery, _| run_trial(request, recovery),
         |incarnation, needed| async move {
             state
@@ -1441,6 +1700,7 @@ where
         intent,
         run,
         None,
+        plan_upgrade(state, intent, run).await,
         |request, recovery, _| run_trial(request, recovery),
         claim_incumbent,
     )
@@ -1452,6 +1712,7 @@ async fn run_upgrade_with_claim<F, Fut, C, CFut>(
     intent: &UpgradeIntent,
     run: &UpgradeRun,
     pending: Option<super::preparation::PendingCandidateGuard>,
+    plan: TrialPlan,
     mut run_trial: F,
     claim_incumbent: C,
 ) -> &'static str
@@ -1465,6 +1726,17 @@ where
     C: FnOnce(String, crate::admission::TranscodeResourceEstimate) -> CFut,
     CFut: std::future::Future<Output = Option<crate::vodserve::IncumbentPermitClaim>>,
 {
+    let (peers_only, ask_busy_peers) = match plan {
+        TrialPlan::Local { ask_busy_peers } => (None, ask_busy_peers),
+        TrialPlan::PeersOnly {
+            local_reason,
+            ask_busy_peers,
+        } => (Some(local_reason), ask_busy_peers),
+        TrialPlan::Wait(reason) => {
+            run.capacity_busy(&reason);
+            return CAPACITY_BUSY;
+        }
+    };
     let session = crate::transcode::session_log_id(&intent.session_id);
     // One preparation slot per playback: a viewer's own change in flight wins,
     // and a viewer's change arriving during the trial cancels this one.
@@ -1655,7 +1927,6 @@ where
             .saturating_add(prime_lead),
         source.duration_ms,
     );
-    #[cfg(target_os = "linux")]
     let peer_budget = crate::media_pool::CreateStartupBudget::new_with_clock(
         trial_budget_ms as u64,
         &state.cluster.clock(),
@@ -1664,10 +1935,16 @@ where
     trial_request.start_seconds = verified_ms as f64 / 1_000.0;
     let superseded = pending.cancellation_token();
     let admission = Arc::new(crate::vodencode::ProcessedTrialAdmission::default());
-    let trial = tokio::select! {
-        () = superseded.cancelled() => return "cancelled",
-        trial = crate::vodencode::PROCESSED_TRIAL_ADMISSION
-            .scope(Arc::clone(&admission), run_trial(trial_request, recovery.clone(), hdr10_pictures_only)) => trial,
+    run.trial_started();
+    let trial = if let Some(local_reason) = peers_only.as_ref() {
+        // This node was seen to be full: only a peer is asked.
+        Err(local_reason.clone())
+    } else {
+        tokio::select! {
+            () = superseded.cancelled() => return "cancelled",
+            trial = crate::vodencode::PROCESSED_TRIAL_ADMISSION
+                .scope(Arc::clone(&admission), run_trial(trial_request, recovery.clone(), hdr10_pictures_only)) => trial,
+        }
     };
     // Refused for capacity this viewer's own incumbent holds: claim that
     // permit through the predecessor-yield handoff, and only once it is in
@@ -1750,26 +2027,36 @@ where
                     "processed upgrade waits: the store did not answer its planning read in time");
                 return STORE_UNAVAILABLE;
             }
-            // Read before a peer's answer is added to the reason. A bundle
-            // larger than the whole budget is the one capacity refusal that
-            // no released permit answers.
-            let capacity_busy = crate::transcode::vod_refusal(&reason).is_some_and(|(code, _)| {
-                code == crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED
-            }) && !admission.never_fits();
-            #[cfg(target_os = "linux")]
-            let reason = if let Some((_, local_reason)) = crate::transcode::vod_refusal(&reason)
-                .filter(|(code, _)| {
-                    *code == crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED
-                }) {
-                use super::preparation::PreparationStageOutcome;
-                if !intent.auto_policy {
-                    local_reason.to_owned()
-                } else {
+            // Read before a peer's answer is added to the reason. A bundle no
+            // released permit answers is the one capacity refusal that is
+            // final here; peers are asked for either.
+            let local_reason = if peers_only.is_some() {
+                Some(reason.clone())
+            } else {
+                crate::transcode::vod_refusal(&reason)
+                    .filter(|(code, _)| {
+                        *code == crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED
+                    })
+                    .map(|(_, message)| message.to_owned())
+            };
+            let capacity_busy = local_reason.is_some() && !admission.never_fits();
+            if peers_only.is_none() {
+                if let Some(local_reason) = local_reason.as_ref() {
+                    let mut memory = run.memory();
+                    memory.local_reason = Some(local_reason.clone());
+                    if let Some(needed) = admission.needed() {
+                        memory.needed = Some(needed);
+                    }
+                }
+            }
+            let reason = match local_reason {
+                Some(local_reason) if intent.auto_policy => {
+                    use super::preparation::PreparationStageOutcome;
                     // The remote successor owns no local yield. Return any
                     // parked producer to the incumbent before considering a peer.
                     drop(incumbent_claim.take());
                     let remote = peer_budget
-                        .scope(stage_remote_fel_after_capacity_refusal(
+                        .scope(ask_peers(
                             state,
                             intent,
                             run,
@@ -1778,6 +2065,7 @@ where
                             &predecessor,
                             &source,
                             projected.as_ref(),
+                            ask_busy_peers,
                         ))
                         .await;
                     match remote {
@@ -1798,12 +2086,13 @@ where
                         }
                     }
                 }
-            } else {
-                reason
+                #[cfg(target_os = "linux")]
+                Some(local_reason) => local_reason,
+                _ => reason,
             };
-            // A busy reconstruction slot needs no spacing: `note_rendering`
-            // holds the upgrade until that slot frees. Once a peer has been
-            // asked too, it waits as held capacity below.
+            // A busy reconstruction slot that no peer may answer needs no
+            // spacing: `note_rendering` holds the upgrade until it frees. An
+            // Automatic upgrade waits as held capacity below.
             #[cfg(target_os = "linux")]
             if crate::transcode::TranscodeManager::is_reconstruction_slot_busy(&reason) {
                 // Another playback took this worker's reconstruction slot
@@ -1815,7 +2104,7 @@ where
             }
             if capacity_busy {
                 tracing::info!(target: "plurxd::http::hls", session = %session, %reason,
-                    retry_after_s = capacity_retry_delay(run.capacity_refusals.saturating_add(1)).as_secs(),
+                    retry_after_s = run.trial_refused().as_secs(),
                     "processed upgrade waits: other work holds this node's capacity");
                 run.capacity_busy(&reason);
                 return CAPACITY_BUSY;
@@ -2060,15 +2349,19 @@ where
     run.finish_staging(staged)
 }
 
-#[cfg(target_os = "linux")]
+// Off Linux no peer can be asked, so only tests make most of these.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum DeferredFelPeerFailure {
     NotEvaluated(String),
     NoEligibleOffer,
+    /// Every eligible peer advertises that it is full.
+    PeersBusy,
+    /// An earlier attempt may still hold a peer's capacity.
+    EarlierAttemptOpen,
     AdmissionRefused(String),
     Unverified(String),
 }
 
-#[cfg(target_os = "linux")]
 impl DeferredFelPeerFailure {
     fn explanation(&self) -> (&'static str, &str) {
         match self {
@@ -2079,6 +2372,14 @@ impl DeferredFelPeerFailure {
             Self::NoEligibleOffer => (
                 "No eligible peer advertised same-quality FEL preparation.",
                 "no eligible worker advertises deferred FEL preparation",
+            ),
+            Self::PeersBusy => (
+                "Every eligible peer is busy too.",
+                "every eligible worker advertises too little free capacity",
+            ),
+            Self::EarlierAttemptOpen => (
+                "An earlier attempt at a peer has not finished closing.",
+                "the previous deferred FEL request is neither closed nor expired",
             ),
             Self::AdmissionRefused(detail) => {
                 ("An eligible peer also refused FEL admission.", detail)
@@ -2091,17 +2392,116 @@ impl DeferredFelPeerFailure {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl From<&str> for DeferredFelPeerFailure {
     fn from(detail: &str) -> Self {
         Self::Unverified(detail.to_owned())
     }
 }
 
-#[cfg(target_os = "linux")]
 impl From<String> for DeferredFelPeerFailure {
     fn from(detail: String) -> Self {
         Self::Unverified(detail)
+    }
+}
+
+/// Whether a worker answered that it ran the trial and could not produce this
+/// session's recipe. It has no code for the reads and deadlines that also end
+/// there, so one of those costs the session that worker too.
+#[cfg(any(target_os = "linux", test))]
+fn refused_for_good(code: Option<&str>) -> bool {
+    code == Some(crate::media_sessions::ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED)
+}
+
+/// A test's own answer for the peers a trial selected.
+#[cfg(test)]
+type PeerStep = Arc<
+    dyn Fn(
+            &UpgradeRun,
+            &[crate::media_pool::DeferredFelPeer],
+        ) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+tokio::task_local! {
+    static PEER_STEP: PeerStep;
+}
+
+/// The peers this trial asks, in order.
+async fn select_peers(
+    state: &AppState,
+    intent: &UpgradeIntent,
+    run: &UpgradeRun,
+    ask_busy_peers: bool,
+) -> Result<Vec<crate::media_pool::DeferredFelPeer>, DeferredFelPeerFailure> {
+    if peer_request_open(state, run).await {
+        return Err(DeferredFelPeerFailure::EarlierAttemptOpen);
+    }
+    let mut workers = usable_peers(state, intent, run).await;
+    if workers.is_empty() {
+        return Err(DeferredFelPeerFailure::NoEligibleOffer);
+    }
+    if !ask_busy_peers {
+        workers.retain(|peer| peer.room != crate::media_pool::PeerRoom::Busy);
+        if workers.is_empty() {
+            return Err(DeferredFelPeerFailure::PeersBusy);
+        }
+    }
+    workers.truncate(PEERS_PER_TRIAL);
+    Ok(workers)
+}
+
+/// Stage the successor at a peer with room for it.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+#[allow(clippy::too_many_arguments)]
+async fn ask_peers(
+    state: &AppState,
+    intent: &UpgradeIntent,
+    run: &UpgradeRun,
+    pending: &super::preparation::PendingCandidateGuard,
+    route: &MediaSessionRoute,
+    predecessor: &RemoteStartRequest,
+    source: &MediaFile,
+    projected: Option<&plurx_core::playback::candidate::QualityCandidate>,
+    ask_busy_peers: bool,
+) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
+    #[cfg(test)]
+    if let Ok(step) = PEER_STEP.try_with(Arc::clone) {
+        return step(
+            run,
+            &select_peers(state, intent, run, ask_busy_peers).await?,
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = crate::media_pool::create_preparation_deadline().ok_or_else(|| {
+            DeferredFelPeerFailure::NotEvaluated(
+                "the original deferred FEL preparation cutoff is absent".into(),
+            )
+        })?;
+        crate::media_pool::create_remote_grant(deadline)
+            .map_err(|error| DeferredFelPeerFailure::NotEvaluated(error.to_string()))?;
+        let workers = select_peers(state, intent, run, ask_busy_peers).await?;
+        stage_remote_fel_after_capacity_refusal(
+            state,
+            intent,
+            run,
+            pending,
+            route,
+            predecessor,
+            source,
+            projected,
+            deadline,
+            workers,
+        )
+        .await
+    }
+    // No build but Linux prepares FEL at a peer.
+    #[cfg(not(target_os = "linux"))]
+    {
+        select_peers(state, intent, run, ask_busy_peers).await?;
+        Err(DeferredFelPeerFailure::NoEligibleOffer)
     }
 }
 
@@ -2116,24 +2516,12 @@ async fn stage_remote_fel_after_capacity_refusal(
     predecessor: &RemoteStartRequest,
     source: &MediaFile,
     projected: Option<&plurx_core::playback::candidate::QualityCandidate>,
+    deadline: tokio::time::Instant,
+    workers: Vec<crate::media_pool::DeferredFelPeer>,
 ) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
     use crate::media_sessions::AdaptivePreparePurpose;
     use plurx_core::transcode::dv_processing::DvDestination;
 
-    let deadline = crate::media_pool::create_preparation_deadline().ok_or_else(|| {
-        DeferredFelPeerFailure::NotEvaluated(
-            "the original deferred FEL preparation cutoff is absent".into(),
-        )
-    })?;
-    crate::media_pool::create_remote_grant(deadline)
-        .map_err(|error| DeferredFelPeerFailure::NotEvaluated(error.to_string()))?;
-    let workers = state
-        .media_pool
-        .adaptive_fel_workers(&crate::media_pool::MediaPoolDeps::from(state), true)
-        .await;
-    if workers.is_empty() {
-        return Err(DeferredFelPeerFailure::NoEligibleOffer);
-    }
     let planning = state
         .store
         .playback_planning_snapshot(source.id, &crate::transcode::QUALITY_PLANNING_KEYS)
@@ -2238,7 +2626,9 @@ async fn stage_remote_fel_after_capacity_refusal(
         .map_err(|error| error.to_string())?
         .map(|desired| desired.revision);
     let now_ms = crate::media_sessions::unix_ms();
-    let claim_expiry = now_ms.saturating_add(60_000);
+    let claim_expiry =
+        now_ms.saturating_add(i64::try_from(PEER_REQUEST_LIFETIME.as_millis()).unwrap_or(i64::MAX));
+    let expires = std::time::Instant::now() + PEER_REQUEST_LIFETIME;
     let (mut guard, acquired) = super::session_guard::MediaSessionRequestGuard::claim(
         state.clone(),
         route.principal.clone(),
@@ -2271,7 +2661,12 @@ async fn stage_remote_fel_after_capacity_refusal(
 
     let mut context = None;
     let mut last_refusal = None;
-    for owner in workers {
+    for crate::media_pool::DeferredFelPeer {
+        node_id: owner,
+        worker,
+        ..
+    } in workers
+    {
         if pending.cancelled() || tokio::time::Instant::now() >= deadline {
             break;
         }
@@ -2282,6 +2677,9 @@ async fn stage_remote_fel_after_capacity_refusal(
         else {
             continue;
         };
+        if quote.owner_id != worker {
+            continue;
+        }
         let selected = super::create::prepare_adaptive_origin(
             state,
             &mut context,
@@ -2302,8 +2700,13 @@ async fn stage_remote_fel_after_capacity_refusal(
             AdaptivePreparePurpose::DeferredFel,
         )
         .await;
-        if context.is_some() {
+        if let Some(context) = context.as_ref() {
             guard.disarm();
+            run.peer_request_opened(PeerRequest {
+                key: context.binding.key.clone(),
+                principal: context.binding.principal.clone(),
+                expires,
+            });
         }
         match selected {
             Ok(prepared) => {
@@ -2316,6 +2719,7 @@ async fn stage_remote_fel_after_capacity_refusal(
                     predecessor,
                     source,
                     &owner,
+                    worker,
                     prepared,
                     requested_ms,
                     deadline,
@@ -2327,6 +2731,9 @@ async fn stage_remote_fel_after_capacity_refusal(
                 last_refusal = Some(format!("{error:?}"));
             }
             Err(AdaptiveOriginFailure::NextWorker(error) | AdaptiveOriginFailure::Hold(error)) => {
+                if refused_for_good(error.code()) {
+                    run.refuse_worker(worker);
+                }
                 return Err(
                     if error.code()
                         == Some(crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED)
@@ -2360,6 +2767,7 @@ async fn stage_verified_remote_fel(
     predecessor: &RemoteStartRequest,
     source: &MediaFile,
     owner: &str,
+    worker: uuid::Uuid,
     prepared: super::create::AdaptiveOriginPrepared,
     requested_ms: i64,
     deadline: tokio::time::Instant,
@@ -2399,7 +2807,10 @@ async fn stage_verified_remote_fel(
             &catalog.candidate,
             AdmissionStage::AfterTrial,
         )
-        .await?;
+        .await
+        // This playback's own evidence is against the recipe that worker
+        // makes, however much capacity it has.
+        .inspect_err(|_| run.refuse_worker(worker))?;
         let verified_entry = requested_ms..end;
         let (rendezvous_ms, _) = tokio::time::timeout_at(
             deadline,

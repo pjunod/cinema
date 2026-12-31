@@ -17,6 +17,7 @@ pub(super) struct AwaitingQualification {
     pub(super) recorded: std::time::Instant,
     pub(super) cancelled: tokio_util::sync::CancellationToken,
     presented_at: std::time::Instant,
+    memory: SharedCapacityMemory,
     selection: Option<ClientSelection>,
     checking: Option<u64>,
     /// When this viewer's live demand on its title's scan was last renewed.
@@ -145,6 +146,7 @@ pub(super) fn retain(
             recorded: std::time::Instant::now(),
             cancelled: run.cancelled.clone(),
             presented_at: run.presented_at,
+            memory: Arc::clone(&run.memory),
             selection: None,
             checking: None,
             #[cfg(target_os = "linux")]
@@ -171,6 +173,7 @@ struct Check {
     wait: PendingFelQualification,
     cancelled: tokio_util::sync::CancellationToken,
     presented_at: std::time::Instant,
+    memory: SharedCapacityMemory,
 }
 
 fn same_accepted_selection(before: &ClientSelection, after: &ClientSelection, target: u32) -> bool {
@@ -248,6 +251,7 @@ impl Check {
             wait: wait.wait.clone(),
             cancelled: wait.cancelled.clone(),
             presented_at: wait.presented_at,
+            memory: Arc::clone(&wait.memory),
         })
     }
 
@@ -310,6 +314,7 @@ impl Check {
                 claim: self.claim,
                 cancelled: self.cancelled.clone(),
                 report: Some(report),
+                capacity: None,
             },
         );
         Some((
@@ -320,7 +325,7 @@ impl Check {
                 cancelled: self.cancelled.clone(),
                 presented_at: self.presented_at,
                 expected_owner_epoch: Some(owner_epoch),
-                capacity_refusals: 0,
+                memory: Arc::clone(&self.memory),
             },
         ))
     }

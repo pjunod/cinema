@@ -155,6 +155,11 @@ fn an_upgrade_is_scheduled_only_by_its_own_sessions_first_frame() {
 #[test]
 fn a_busy_reconstruction_slot_holds_the_waiting_upgrade_without_running_it() {
     let (_, session, incarnation) = waiting(81);
+    // An Automatic upgrade may find a peer with a slot, so it is not held.
+    assert!(!hold_while_reconstruction_busy(81, &session, &incarnation));
+    if let Some(Entry::Waiting { intent, .. }) = lock().get_mut(&session) {
+        intent.auto_policy = false;
+    }
     // Another viewer or generation proves nothing about this session.
     assert!(!hold_while_reconstruction_busy(82, &session, &incarnation));
     assert!(!hold_while_reconstruction_busy(
@@ -667,32 +672,115 @@ fn an_upgrade_displaced_by_another_preparation_waits_for_the_free_slot() {
     assert!(!is_waiting(&session) && !is_running(&session));
 }
 
-/// 2026-12-30: a film resumed on Apple TV was refused because another play
-/// held the CPU threads, and stayed on the ordinary picture for good.
+/// What the peers a trial selected answer, in place of the Linux-only
+/// placement ([`super::stage_remote_fel_after_capacity_refusal`]).
+#[derive(Clone)]
+pub(in crate::http::hls) enum PeerAnswer {
+    Staged,
+    /// The worker ran the trial and could not produce the recipe.
+    RecipeUnverified,
+    /// The attempt failed and its close was never confirmed.
+    LeftOpen(plurx_core::playback_principal::PlaybackPrincipal),
+}
+
+/// Run `upgrade` with its peer step answering `answer`, and record the peers
+/// each trial selected.
+pub(in crate::http::hls) async fn with_peer_answer<F: std::future::Future>(
+    answer: PeerAnswer,
+    asked: &Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    upgrade: F,
+) -> F::Output {
+    let asked = Arc::clone(asked);
+    let step: PeerStep = Arc::new(move |run, workers| {
+        asked
+            .lock()
+            .expect("asked")
+            .push(workers.iter().map(|peer| peer.node_id.clone()).collect());
+        match &answer {
+            PeerAnswer::Staged => Ok(super::super::preparation::PreparationStageOutcome::Staged),
+            PeerAnswer::RecipeUnverified => {
+                assert!(refused_for_good(Some("processed_recipe_unverified")));
+                run.refuse_worker(workers[0].worker);
+                Err("the worker could not verify the recipe".into())
+            }
+            PeerAnswer::LeftOpen(principal) => {
+                run.peer_request_opened(PeerRequest {
+                    key: plurx_core::store::adaptive_resource_attempts::RequestKey {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        request_incarnation_id: uuid::Uuid::new_v4(),
+                    },
+                    principal: principal.clone(),
+                    expires: std::time::Instant::now() + PEER_REQUEST_LIFETIME,
+                });
+                Err("the attempt was not confirmed closed".into())
+            }
+        }
+    });
+    PEER_STEP.scope(step, upgrade).await
+}
+
+fn waiting_memory(session: &str) -> SharedCapacityMemory {
+    match lock().get(session) {
+        Some(Entry::Waiting { memory, .. }) => Arc::clone(memory),
+        _ => panic!("the upgrade waits"),
+    }
+}
+
+/// The earlier peer request passes its lifetime.
+pub(in crate::http::hls) fn expire_peer_request(session: &str) {
+    waiting_memory(session)
+        .lock()
+        .expect("memory")
+        .open_request
+        .as_mut()
+        .expect("an open request")
+        .expires = std::time::Instant::now();
+}
+
 #[test]
-fn a_capacity_refusal_waits_with_its_reason_and_retries_at_a_bounded_spacing() {
-    let make_due = |session: &str| match lock().get_mut(session) {
+fn only_a_failed_recipe_costs_a_session_its_worker() {
+    assert!(refused_for_good(Some("processed_recipe_unverified")));
+    for passing in [
+        Some("processed_worker_capacity"),
+        Some("processed_cleanup_pending"),
+        None,
+    ] {
+        assert!(!refused_for_good(passing), "{passing:?}");
+    }
+}
+
+/// Let the waiting upgrade look for room at the next exchange, whatever
+/// spacing its last trial left.
+pub(in crate::http::hls) fn make_look_due(session: &str) {
+    match lock().get_mut(session) {
         Some(Entry::Waiting {
             capacity: Some(wait),
             ..
         }) => wait.not_before = std::time::Instant::now(),
         _ => panic!("the upgrade waits for capacity"),
-    };
-    let spacing = |session: &str| match lock().get(session) {
-        Some(Entry::Waiting {
-            registered,
-            capacity: Some(wait),
-            ..
-        }) => wait.not_before.duration_since(*registered).as_secs(),
-        _ => panic!("the upgrade waits for capacity"),
-    };
+    }
+    waiting_memory(session).lock().expect("memory").next_trial = None;
+}
+
+/// 2026-12-30: a film resumed on Apple TV was refused because another play
+/// held the CPU threads, and stayed on the ordinary picture for good.
+#[test]
+fn a_capacity_refusal_waits_with_its_reason_for_as_long_as_the_session_plays() {
     let (_, session, incarnation) = waiting(73);
-    for expected in [15, 30, 60, 60] {
+    for expected in [15, 30, 60, 120, 240, 300, 300] {
         let (intent, run) = take_on_rendering(73, &session, &incarnation).expect("due");
+        run.trial_started();
+        let trial = enhancement_status(&session, &incarnation).expect("running");
+        assert_eq!(trial.stage, "preparing");
+        assert_eq!(
+            (trial.reason_code, trial.reason),
+            (None, None),
+            "a started trial clears the reason of the wait before it"
+        );
+        assert_eq!(run.trial_refused().as_secs(), expected);
         run.capacity_busy("other work holds the threads");
         assert_eq!(finish_upgrade_run(intent, run, CAPACITY_BUSY), "displaced");
-        assert_eq!(spacing(&session), expected);
-        // Neither exchange nor commit starts another trial before it is due.
+        // Neither exchange nor commit looks again before it is due.
         assert!(take_on_rendering(73, &session, &incarnation).is_none());
         assert!(take_on_first_frame(73, &session).is_none());
         assert!(is_waiting(&session));
@@ -708,26 +796,138 @@ fn a_capacity_refusal_waits_with_its_reason_and_retries_at_a_bounded_spacing() {
             EnhancementStatus::from_owner_wire(wire.as_bytes(), &incarnation),
             Some(status)
         );
-        assert_eq!(
-            processing_skip(&session, &incarnation).map(|skip| skip.reason),
-            Some("other work holds the threads".to_owned())
-        );
-        make_due(&session);
+        // Nothing was refused for this play: a client must not read both
+        // "preparing" and "not used for this play".
+        assert!(processing_skip(&session, &incarnation).is_none());
+        make_look_due(&session);
     }
-    // The viewer was seen presenting, so a long pause does not end the wait.
-    match lock().get(&session) {
-        Some(Entry::Waiting { capacity, .. }) => {
-            assert_eq!(super::waiting_window(capacity), CAPACITY_WAIT_RETENTION);
-            assert_eq!(super::waiting_window(&None), FIRST_FRAME_WINDOW);
+    // No busy spell ends the wait, however long ago it began.
+    if let Some(Entry::Waiting { registered, .. }) = lock().get_mut(&session) {
+        if let Some(old) = std::time::Instant::now().checked_sub(FIRST_FRAME_WINDOW * 60) {
+            *registered = old;
         }
-        _ => panic!("the upgrade waits for capacity"),
     }
-    // A release during the retried trial ends it.
+    let (intent, run) = take_on_rendering(73, &session, &incarnation).expect("still waiting");
+    // A look that finds nobody free keeps the reason and starts no trial.
+    let looking = enhancement_status(&session, &incarnation).expect("looking");
+    assert_eq!(looking.reason_code.as_deref(), Some("capacity_busy"));
+    run.wait_for_capacity(intent);
+    assert!(is_waiting(&session));
+    make_look_due(&session);
+    // The session's release ends it, and the internal label is not recorded.
     let (intent, run) = take_on_rendering(73, &session, &incarnation).expect("due");
     cancel_for_session(&session);
     run.capacity_busy("other work holds the threads");
-    finish_upgrade_run(intent, run, CAPACITY_BUSY);
+    assert_eq!(finish_upgrade_run(intent, run, CAPACITY_BUSY), "displaced");
     assert!(!is_waiting(&session) && !is_running(&session));
+}
+
+#[test]
+fn a_quality_pick_during_a_wait_takes_the_slot_and_the_wait_goes_on() {
+    let (playback, session, incarnation) = waiting(74);
+    let (intent, run) = take_on_rendering(74, &session, &incarnation).expect("due");
+    run.capacity_busy("other work holds the threads");
+    finish_upgrade_run(intent, run, CAPACITY_BUSY);
+    make_look_due(&session);
+    // The viewer's own change holds the playback's one preparation slot.
+    let pick = super::super::preparation::begin_processed_upgrade(
+        &playback,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .expect("the slot is free");
+    assert!(take_on_rendering(74, &session, &incarnation).is_none());
+    assert!(is_waiting(&session));
+    drop(pick);
+    // A pick that lands during a look displaces it: the wait and its reason
+    // stay, and the next exchange looks again.
+    let (intent, run) = take_on_rendering(74, &session, &incarnation).expect("slot freed");
+    assert_eq!(finish_upgrade_run(intent, run, "cancelled"), "displaced");
+    let status = enhancement_status(&session, &incarnation).expect("still pending");
+    assert_eq!(status.reason_code.as_deref(), Some("capacity_busy"));
+    assert!(take_on_rendering(74, &session, &incarnation).is_some());
+}
+
+/// The cost of a wait: trials run on room that a look saw, at a growing
+/// spacing, or once per [`CAPACITY_RETRY_LONGEST`] when nobody has any.
+#[test]
+fn a_trial_runs_only_on_room_a_look_saw_or_when_none_has_asked_for_long() {
+    use crate::media_pool::PeerRoom::{self, Busy, Free};
+    let look = |slot: Option<&str>, permits_free: bool, peers: Option<PeerRoom>| CapacityLook {
+        slot_held: slot.map(str::to_owned),
+        permits_free,
+        peers,
+    };
+    let start = std::time::Instant::now();
+    let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
+    let local = |ask_busy_peers| TrialPlan::Local { ask_busy_peers };
+    let peers = |reason: &str, ask_busy_peers| TrialPlan::PeersOnly {
+        local_reason: reason.to_owned(),
+        ask_busy_peers,
+    };
+
+    // A first trial needs nothing known.
+    let mut memory = CapacityMemory::default();
+    assert_eq!(memory.plan(look(None, true, None), start), local(false));
+    // Another play's reconstruction holds the slot: a peer with room is asked
+    // at once, and a busy or absent one is not.
+    assert_eq!(
+        memory.plan(look(Some("slot"), true, Some(Free)), start),
+        peers("slot", false)
+    );
+    for nobody in [None, Some(Busy)] {
+        let mut memory = CapacityMemory::default();
+        assert_eq!(
+            memory.plan(look(Some("slot"), true, nobody), start),
+            TrialPlan::Wait("slot".to_owned())
+        );
+        // The first look starts the clock of the unconditional trial.
+        assert_eq!(memory.asked_at, Some(start));
+        assert_eq!(
+            memory.plan(look(Some("slot"), true, nobody), at(300)),
+            match nobody {
+                Some(_) => peers("slot", true),
+                None => TrialPlan::Wait("slot".to_owned()),
+            }
+        );
+    }
+
+    let mut memory = CapacityMemory {
+        refusals: 3,
+        asked_at: Some(start),
+        next_trial: Some(at(60)),
+        local_reason: Some("threads".to_owned()),
+        ..Default::default()
+    };
+    // Room that was there and refused: spaced.
+    assert_eq!(
+        memory.plan(look(None, true, None), at(30)),
+        TrialPlan::Wait("threads".to_owned())
+    );
+    assert_eq!(memory.plan(look(None, true, None), at(60)), local(false));
+    // Nobody has room, then this node does: tried at once.
+    assert_eq!(
+        memory.plan(look(None, false, Some(Busy)), at(30)),
+        TrialPlan::Wait("threads".to_owned())
+    );
+    assert_eq!(memory.plan(look(None, true, None), at(45)), local(false));
+    // This node is full and a peer is not.
+    assert_eq!(
+        memory.plan(look(None, false, Some(Free)), at(45)),
+        peers("threads", false)
+    );
+    // That peer refused, then this node frees up: the peer's spacing does not
+    // hold this node back, once.
+    memory.next_trial = Some(at(105));
+    assert_eq!(memory.plan(look(None, true, None), at(60)), local(false));
+    assert_eq!(
+        memory.plan(look(None, true, None), at(75)),
+        TrialPlan::Wait("threads".to_owned())
+    );
+    // The estimates have said no for long enough: ask for real.
+    assert_eq!(
+        memory.plan(look(None, false, Some(Busy)), at(300)),
+        local(true)
+    );
 }
 
 #[test]
