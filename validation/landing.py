@@ -89,6 +89,9 @@ UNTESTED_TRAILER = "Landed-Untested"
 # it to that run; until then it is ignored, neither a pass nor a failure.
 BATCH_CONTEXT = GATE_CONTEXT + " (batch)"
 LANE_BOT = "ci-fleet-lane"
+# Forgejo's own Actions user. It is not an account, so the statuses API shows
+# `creator: null` for what the workflow engine posts and an account otherwise.
+ACTIONS_USER_ID = -2
 LANE_WORKFLOW = "main-fast-lane.yml"
 GATE_JOB = "Main promotion gate"
 BATCH_BRANCH = "lane-batch/"
@@ -409,6 +412,15 @@ def missing_trailers(message: str, trailers: tuple[str, ...]) -> tuple[str, ...]
 # -- the gate ------------------------------------------------------------------------
 
 
+def posted_by_actions(status: dict) -> bool:
+    """Whether the workflow engine posted this status, and not an account or a token of one."""
+
+    if "creator" not in status:
+        return False
+    creator = status["creator"]
+    return creator is None or (isinstance(creator, dict) and creator.get("id") == ACTIONS_USER_ID)
+
+
 def gate_state(statuses: list[dict]) -> tuple[str, str]:
     """(state, where to look) of the promotion gate among a commit's statuses.
 
@@ -417,12 +429,13 @@ def gate_state(statuses: list[dict]) -> tuple[str, str]:
     requested run is the receipt, and a later cheap or label-event run on
     the same head posts a newer `skipped` gate that must not hide it.
     Otherwise the latest status says where the gate stands. A batch status
-    (BATCH_CONTEXT) is not read here: `batch_pass` decides it.
+    (BATCH_CONTEXT) is not read here: `batch_pass` decides it. Nor is one an
+    account posted under the gate's name: only the lane's own run reports it.
     """
 
     gates = [
         status for status in statuses
-        if str(status.get("context") or "") != BATCH_CONTEXT
+        if posted_by_actions(status) and str(status.get("context") or "") != BATCH_CONTEXT
         and (str(status.get("context") or "") == GATE_CONTEXT
              or str(status.get("context") or "").startswith(GATE_CONTEXT + " ("))
     ]

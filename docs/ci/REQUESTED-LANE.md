@@ -36,7 +36,9 @@ head you mean to land, when you ask for it.
 4. **Land it:** `scripts/land <pr> --head <sha>`, never the raw merge API. The
    script requires a green `Main promotion gate` on that exact head; one green
    requested run is the receipt, even if a later cheap or label event on the
-   same head posted a newer `skipped` gate. It lands with the description (its
+   same head posted a newer `skipped` gate. Only a status that Forgejo Actions
+   posted itself (`creator` is null) is the gate; one that an account posted
+   under its name is not read. It lands with the description (its
    `Regression-Test:` lines) and `Reviewed-on:` in the landing commit and reads
    the landing commit back. An `effort/` or `integration/*-into-main`
    promotion needs more than the green lane: it lands only with

@@ -293,7 +293,7 @@ class LandingCase(unittest.TestCase):
         self.p = Promotion(self)
         self.said: list[str] = []
         self.forge = Mock()
-        self.forge.statuses.return_value = [{"context": landing.GATE_CONTEXT, "status": "success",
+        self.forge.statuses.return_value = [{"context": landing.GATE_CONTEXT, "status": "success", "creator": None,
                                              "updated_at": "2026-12-09T00:00:00Z", "id": 1}]
         self.forge.effort_qualification.side_effect = (
             lambda number, head, main, root, run_id: landing_proof(self.p, number, head, main, root, run_id))

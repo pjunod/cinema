@@ -142,7 +142,7 @@ class FakeForge:
         paperwork = {"id": 1, "context": "main fast lane / paperwork (pull_request)", "status": "success"}
         if self.gate is None:
             return [paperwork]
-        return [paperwork, {"id": 2, "context": GATE, "status": self.gate,
+        return [paperwork, {"id": 2, "context": GATE, "status": self.gate, "creator": None,
                             "target_url": "https://forge.example/owner/repo/actions/runs/9"}]
 
     def merge(self, number: int, head: str, title: str, message: str) -> None:
@@ -321,24 +321,44 @@ class LandCase(LandFixture):
                 self.assertEqual(forge.asked, [self.head])
 
     def test_the_gate_is_the_latest_status_of_its_own_context(self):
-        old = {"id": 5, "context": GATE, "status": "failure", "updated_at": "2026-11-15T10:00:00Z"}
-        new = {"id": 9, "context": GATE, "status": "success", "updated_at": "2026-11-15T11:00:00Z",
+        old = {"id": 5, "context": GATE, "status": "failure", "creator": None, "updated_at": "2026-11-15T10:00:00Z"}
+        new = {"id": 9, "context": GATE, "status": "success", "creator": None, "updated_at": "2026-11-15T11:00:00Z",
                "target_url": "u"}
         other = {"id": 99, "context": "main fast lane / paperwork (pull_request)", "status": "failure"}
         self.assertEqual(landing.gate_state([old, other, new]), ("success", "u"))
         self.assertEqual(landing.gate_state([new, old])[0], "success")
         self.assertEqual(landing.gate_state([other]), ("missing", ""))
-        self.assertEqual(landing.gate_state([{"context": "main fast lane / Main promotion gate", "status": "pending"}])[0],
+        self.assertEqual(landing.gate_state([{"context": "main fast lane / Main promotion gate", "status": "pending", "creator": None}])[0],
                          "pending")
+
+    def test_a_gate_status_that_actions_did_not_post_is_not_the_gate(self):
+        # Forgejo shows `creator: null` for what its workflow engine posts, and the account otherwise.
+        def gate(state, **creator):
+            return {"id": 9, "context": GATE, "status": state, "updated_at": "2026-12-30T11:00:00Z", **creator}
+
+        skipped = {**gate("skipped", creator=None), "id": 5, "updated_at": "2026-12-30T10:00:00Z"}
+        self.assertEqual(landing.gate_state([gate("success", creator=None)])[0], "success")
+        self.assertEqual(landing.gate_state([gate("success", creator={"id": -2, "login": "forgejo-actions"})])[0], "success")
+        for creator in ({"id": 1, "login": "pjunod"}, {"id": 7, "login": landing.LANE_BOT},
+                        {"id": 8, "login": "forgejo-actions"}, {}, "", False):
+            for state in ("success", "failure"):
+                with self.subTest(creator=creator, state=state):
+                    self.assertEqual(landing.gate_state([gate(state, creator=creator)]), ("missing", ""))
+                    self.assertEqual(landing.gate_state([gate(state, creator=creator), skipped])[0], "skipped")
+        self.assertEqual(landing.gate_state([gate("success")]), ("missing", ""))  # nothing said about who posted it
+        forge = self.forge(gate="skipped")
+        genuine = forge.statuses(self.head)
+        forge.statuses = lambda _sha: [gate("success", creator={"id": 1, "login": "pjunod"}), *genuine]
+        self.assertIn("was skipped", self.refused(forge))
 
     def test_one_green_requested_run_of_the_head_is_its_receipt(self):
         # docs/ci/REQUESTED-LANE.md: a later cheap or label-event run on the
         # same head posts a newer skipped (or failed) gate; the pass stands.
-        green = {"id": 5, "context": GATE, "status": "success", "updated_at": "2026-11-15T10:00:00Z",
+        green = {"id": 5, "context": GATE, "status": "success", "creator": None, "updated_at": "2026-11-15T10:00:00Z",
                  "target_url": "green"}
-        skipped = {"id": 9, "context": GATE, "status": "skipped", "updated_at": "2026-11-15T11:00:00Z",
+        skipped = {"id": 9, "context": GATE, "status": "skipped", "creator": None, "updated_at": "2026-11-15T11:00:00Z",
                    "target_url": "skipped"}
-        failed = {"id": 12, "context": GATE + " (pull_request)", "status": "failure",
+        failed = {"id": 12, "context": GATE + " (pull_request)", "status": "failure", "creator": None,
                   "updated_at": "2026-11-15T12:00:00Z", "target_url": "failed"}
         self.assertEqual(landing.gate_state([green, skipped]), ("success", "green"))
         self.assertEqual(landing.gate_state([skipped, failed, green]), ("success", "green"))
@@ -553,9 +573,9 @@ class LandCase(LandFixture):
     def test_the_gate_is_read_from_every_status_of_the_head(self):
         # The combined /status view keeps only the newest status per context:
         # a later skipped gate would hide the requested run's green one.
-        pages = [[{"id": 9, "context": GATE, "status": "skipped"}] + [{"id": 100 + i, "context": "other", "status": "success"}
+        pages = [[{"id": 9, "context": GATE, "status": "skipped", "creator": None}] + [{"id": 100 + i, "context": "other", "status": "success"}
                                                                        for i in range(49)],
-                 [{"id": 5, "context": GATE, "status": "success"}]]
+                 [{"id": 5, "context": GATE, "status": "success", "creator": None}]]
 
         def opener(request, timeout=None):
             response = mock.MagicMock()
@@ -795,7 +815,7 @@ class BatchCase(LandFixture):
                     "state": "closed", **(batch_pull or {})}
         statuses = [status or self.batch_status()]
         if solo is not None:
-            statuses.append({"id": 40, "context": GATE, "status": solo})
+            statuses.append({"id": 40, "context": GATE, "status": solo, "creator": None})
         forge = BatchForge(self.repo, member, the_pull, the_run, jobs, statuses,
                            self.batch_head if fetched is None else fetched)
         return forge

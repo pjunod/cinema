@@ -61,7 +61,7 @@ class FakeForge:
         self.asked.append(sha)
         rows = [{"id": 1, "context": "main fast lane / paperwork (pull_request)", "status": "success"}]
         if self.gate is not None:
-            rows.append({"id": 2, "context": GATE, "status": self.gate,
+            rows.append({"id": 2, "context": GATE, "status": self.gate, "creator": None,
                          "target_url": "/owner/repo/actions/runs/9/jobs/8"})
         return rows
 
