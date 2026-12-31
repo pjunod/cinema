@@ -1418,7 +1418,7 @@ impl TranscodeManager {
                     .lock()
                     .expect("Source worker state")
                     .retirement_requested
-                    || !backing.is_live()
+                    || (!backing.is_live() && !owner.gate.ticks_held())
                 {
                     break;
                 }
@@ -1462,6 +1462,10 @@ impl TranscodeManager {
                     _=renewal.tick()=>{
                         #[cfg(any(test, feature = "test-support"))]
                         owner.gate.ticked();
+                        #[cfg(any(test, feature = "test-support"))]
+                        let Ok(_tick) = owner.gate.tick_hold.try_lock() else {
+                            continue;
+                        };
                         if backing.activity_expired() || backing.production.refresh_read_bank().await.is_err() {break;}
                         // The lease is renewed only for an object proven
                         // unchanged. One that could not be read just now is
