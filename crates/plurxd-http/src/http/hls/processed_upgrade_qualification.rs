@@ -337,6 +337,7 @@ impl Check {
                 presented_at: self.presented_at,
                 expected_owner_epoch: Some(owner_epoch),
                 memory: Arc::clone(&self.memory),
+                viewer_moves: 0,
             },
         ))
     }

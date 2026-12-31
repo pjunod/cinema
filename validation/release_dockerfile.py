@@ -162,6 +162,9 @@ def _sees_daemon_sources(text: str) -> bool:
             # RPU payloads and their manifests, data only.
             if path == "crates/plurx-core/tests/fixtures/dv-synthetic":
                 continue
+            # The helper RPU padding control rewrites this one test clip.
+            if path == "crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4":
+                continue
             if path in ("", ".") or path.split("/")[0] in _DAEMON_SOURCES:
                 return True
     return False

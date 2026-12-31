@@ -54,7 +54,7 @@ struct HomeLayoutEntry: Decodable, Hashable {
     var rowId: Int? = nil
 }
 
-struct HomeRowBody: Decodable {
+struct HomeRowBody: Decodable, Equatable {
     var title: String = ""
     var total: Int = 0
     var items: [Item] = []

@@ -60,7 +60,8 @@ them correct as the disk changes.
   indexes one file by absolute server path under a library root, without a
   walk and without Curator, and links to the item or says why it was refused
   (`POST /api/v1/libraries/:id/files`).
-- **Fix Match.** An admin presses **Fix Match** on a movie or series page,
+- **Fix Match.** An admin picks **Fix Match** from a movie or series page's
+  **Manage** menu,
   searches TMDB (`Title (year)` or `tmdb:12345`), picks a result and applies it.
   It covers every version of a movie, or the series and its episodes; metadata
   and artwork refresh under the scan lease, and a page that changed since
@@ -94,7 +95,7 @@ them correct as the disk changes.
   watch history stay, greyed with an **Offloaded** badge, and **Get it back**
   asks Curator to fetch it again. See [INTEGRATION.md](INTEGRATION.md).
 - **Refresh art:** re-fetch metadata and artwork for a library (backfilling
-  season posters), or for one item from **⟳ Refresh artwork**
+  season posters), or for one item from **Refresh artwork** in its **Manage** menu
   (`POST /api/v1/items/:id/refresh-artwork`, admin). Always forced, since "the
   poster is wrong" is why it is pressed. Not offered for provider-less kinds.
 - **Self-healing artwork.** Poster attempts are recorded with their reason; a

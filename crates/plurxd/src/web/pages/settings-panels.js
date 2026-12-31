@@ -372,12 +372,15 @@ function dvOrphanRowsHtml(dv){
   const guards=dv&&dv.recovery_guards||{}, summary=guards.summary||{};
   const orphans=Array.isArray(guards.orphans)?guards.orphans:[];
   const orphaned=Math.max(0,Number(summary.orphaned||0),orphans.length);
-  if(!orphaned) return "";
+  const lost=Array.isArray(dv&&dv.lost_conversions)?dv.lost_conversions:[];
+  if(!orphaned&&!lost.length) return "";
+  const lostHtml=lost.length?`<div class="mt-boxhead"><b>Conversions of removed films</b><span>These films left the library before their conversion ended, and their files could not be put right yet.</span></div>
+    <table class="mt-checks"><colgroup><col style="width:40%"><col style="width:60%"></colgroup><thead><tr><th>Film</th><th>Reason</th></tr></thead><tbody>${lost.map(film=>`<tr><td><code>${esc(film.path||"unknown")}</code></td><td>${esc(film.reason||"unknown")}</td></tr>`).join("")}</tbody></table>${dv.lost_conversions_truncated?`<div class="mt-boxnote">Showing the first ${lost.length}. There are more.</div>`:""}`:"";
   const rows=orphans.map(guard=>`<tr><td>${esc(guard.state||"unknown")}</td><td><code>${esc(guard.source_path||"unknown")}</code></td><td><code>${esc(guard.recovery_path||"unknown")}</code></td><td><code>${esc(guard.guard_id||"unknown")}</code></td></tr>`).join("");
-  const missing=orphans.length?"":`<div class="mt-boxnote bad">${orphaned} orphaned, but this bounded snapshot returned no records.</div>`;
+  const missing=orphans.length||!orphaned?"":`<div class="mt-boxnote bad">${orphaned} orphaned, but this bounded snapshot returned no records.</div>`;
   const truncated=guards.orphans_truncated?`<div class="mt-boxnote">Showing ${orphans.length} of ${orphaned} orphaned records.</div>`:"";
-  return `<tr class="mt-drawer" id="dv-orphans"><td colspan="4"><div class="mt-box"><div class="mt-boxhead"><b>Orphaned recovery records</b><span>Leave these paths alone: the recovery worker verifies and retires each one.</span></div>
-    ${rows?`<table class="mt-checks"><colgroup><col style="width:16%"><col style="width:32%"><col style="width:32%"><col style="width:20%"></colgroup><thead><tr><th>State</th><th>Former source</th><th>Recovery path</th><th>Guard</th></tr></thead><tbody>${rows}</tbody></table>`:""}${missing}${truncated}</div></td></tr>`;
+  return `<tr class="mt-drawer" id="dv-orphans"><td colspan="4"><div class="mt-box">${lostHtml}${orphaned?`<div class="mt-boxhead"><b>Orphaned recovery records</b><span>Leave these paths alone: the recovery worker verifies and retires each one.</span></div>
+    `:""}${rows?`<table class="mt-checks"><colgroup><col style="width:16%"><col style="width:32%"><col style="width:32%"><col style="width:20%"></colgroup><thead><tr><th>State</th><th>Former source</th><th>Recovery path</th><th>Guard</th></tr></thead><tbody>${rows}</tbody></table>`:""}${missing}${truncated}</div></td></tr>`;
 }
 // Called on the settings tick with a fresh /dv-conversions snapshot.
 function paintMaintenanceDv(snapshot){
@@ -442,7 +445,7 @@ function maintenanceBody(saved,dv,readiness,info){
     maintRow({name:"Keep playback measurements",what:"Feeds the Playback summary on System. Stored on this node only.",field:"telemetry_retain_days",
       control:maintSelect("telemetry_retain_days",TELEMETRY_DAYS,settings.telemetry_retain_days,"Keep playback measurements")}),
     maintGroup("Dolby Vision conversion",maintDvTools(dv)),
-    maintRow({name:"Keep the Profile 7 original",what:"Left beside the converted file as .p7.orig.",field:"dv_disk_keep_original",
+    maintRow({name:"Keep the Profile 7 original",what:"Left beside the converted file as .p7.orig. Always kept on NFS shares that refuse renames that never replace a file.",field:"dv_disk_keep_original",
       control:maintSwitch("dv_disk_keep_original",!!settings.dv_disk_keep_original,"Keep the Profile 7 original")}),
     maintRow({id:"dv-parallel-row",name:"Files converted at once",what:"On this node. A file is never converted by two nodes.",field:"dv_disk_convert_parallel",
       control:maintSelect("dv_disk_convert_parallel",[1,2,3,4,5,6,7,8].map(n=>[n,String(n)]),settings.dv_disk_convert_parallel||1,"Files converted at once"),
@@ -609,6 +612,8 @@ function libRow(l,status,dv){
         <button class="ghost sm" onclick="scanLib(${l.id})">Scan</button>
         ${l.kind==="recordings"?"":`<button type="button" class="ghost sm" onclick="openAddLibraryFile(this)"
           data-library-id="${esc(l.id_text??l.id)}">Add File</button>`}
+        ${l.kind==="shows"?`<button type="button" class="ghost sm" onclick="openDuplicateShows(this)"
+          data-library-id="${esc(l.id_text??l.id)}" title="List shows that look like one series split into several entries">Find duplicates</button>`:""}
         <button class="ghost sm" onclick="refreshLib(${l.id})"${provider?"":' disabled title="This kind of library has no metadata provider"'} title="Re-fetch all metadata & artwork (incl. season posters)">Refresh art</button>
         <button class="ghost sm" aria-expanded="${open?"true":"false"}"${open?` aria-controls="libdrawer-${l.id}"`:""} onclick="openLibDrawer(${l.id})">Configure ${open?"⌃":"⌄"}</button></div></td></tr>${open?libDrawerHtml(l,dv):""}`;
 }

@@ -403,7 +403,7 @@ async fn an_upgrade_started_before_the_first_exchange_leaves_the_runway_lead() {
 }
 
 /// The exchange that names the client also decides whether its runway may be
-/// rendered now. Staging's budget is fixed and its refusal final, so a paused
+/// rendered now. Staging's budget is fixed, so a paused
 /// viewer, a far one and a client that never waits keep the ordinary wait.
 #[tokio::test]
 async fn a_client_named_after_the_trial_starts_its_runway_only_while_playing_toward_it() {
@@ -413,7 +413,8 @@ async fn a_client_named_after_the_trial_starts_its_runway_only_while_playing_tow
     for (case, platform, (demand, render_state), floor_ms, starts) in [
         ("apple", ClientPlatform::Apple, playing, 40_000, true),
         ("android", ClientPlatform::Android, playing, 40_000, true),
-        ("web", ClientPlatform::Web, playing, 40_000, false),
+        ("web", ClientPlatform::Web, playing, 40_000, true),
+        ("linux", ClientPlatform::Linux, playing, 40_000, false),
         ("paused", ClientPlatform::Apple, paused, 40_000, false),
         ("far", ClientPlatform::Apple, playing, 90_000, false),
     ] {
@@ -1471,8 +1472,7 @@ impl FullNode {
             self.user_id, &self.session, &self.route.incarnation_id)?;
         intent.auto_policy = true;
         let state = &self.fixture.state;
-        let outcome = super::processed_upgrade::tests::with_peer_answer(answer, &self.asked,
-            super::processed_upgrade::run_upgrade_with(state, &intent, &run,
+        let outcome = super::processed_upgrade::run_upgrade_with_peers(state, &intent, &run,
                 |request, _recovery| {
                     self.trials.lock().expect("trials").push(request.start_seconds);
                     async move {
@@ -1482,7 +1482,7 @@ impl FullNode {
                             std::time::Instant::now() + std::time::Duration::from_secs(1)).await?;
                         Err("the test stops after admission".to_owned())
                     }
-                })).await;
+                }, &super::processed_upgrade::tests::AnsweringPeers { answer, asked: &self.asked }).await;
         if outcome == "staged" {
             // The successor the peer step's answer stands for.
             let (successor, _, _) =
@@ -1964,6 +1964,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
             dolby_vision_profile: profile81.then_some(8),
             fel: Some(true),
             may_wait_for_private_runway: false,
+            viewer: None,
         }),
         None,
     )
@@ -2343,6 +2344,7 @@ async fn staging_a_processing_delivery_registers_an_upgrade_successor() {
             dolby_vision_profile: None,
             fel: None,
             may_wait_for_private_runway: false,
+            viewer: None,
         }),
         None,
     );

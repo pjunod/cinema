@@ -51,7 +51,7 @@ internal data class SharedSharingEndpointFields(val id: String = java.util.UUID.
         require(row.remote_grant_id?.let(PlaybackFileContext::canonicalUuid) ?: true)
         require(row.state != "active" || row.remote_grant_id != null)
         require(listOf(row.assignment_generation, row.lifecycle_generation, row.endpoint_generation).all { it >= 1 })
-        require(row.endpoints.size in 1..4 && SharedSharingValidation.code(pairing_code))
+        require(row.endpoints.isNotEmpty() && SharedSharingValidation.code(pairing_code))
     }
 }
 /**
@@ -144,7 +144,7 @@ internal class SharedSharingAssignmentMatrix(row: SharedSharingImportSummary,
 
 internal object SharedSharingValidation {
     fun ids(values: List<String>) { require(values.size <= 64 && values.toSet().size == values.size && values.all(PlaybackFileContext::canonicalId)) }
-    fun invitation(value: String): Boolean = value.matches(Regex("^(cinema-share-v1:[A-Za-z0-9_-]{1,10923}|cinema-connect-v1:[A-Za-z0-9_-]{1,15000})$"))
+    fun invitation(value: String): Boolean = value.matches(Regex("^(cinema-share-v1:[A-Za-z0-9_-]{1,32768}|cinema-connect-v1:[A-Za-z0-9_-]{1,65535})$"))
     private const val COMPACT_PREFIX = "cinema-connect-qr1:"
     /** Version 40 at low correction, the most bytes one QR code can hold. */
     private const val COMPACT_MAX_LENGTH = 2953

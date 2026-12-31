@@ -1,8 +1,0 @@
-# Safari got an Atmos film's folded 7.1 bed because the web player never declared the 7.1.4 layout it plays.
-[[fixes]]
-id = "web.safari-atmos-heights"
-commits = ["9e8297a944ef1a18689e3ce017b4634d87c90215"]
-source = "crates/plurxd/src/web/player/decode-tiers.js"
-source_anchor = "function browserHeightSinks(transport, channels){"
-test = "tests/playback/web-policy.test.js"
-test_anchor = "only a qualified Safari on native HLS and a wide output claims the 7.1.4 render"

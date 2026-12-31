@@ -61,7 +61,7 @@ test('a targeted processed stream shows both rows, sub-rows in contract order an
 });
 
 test('a stream that is not targeted says why in words',()=>{
-  const reason='your display did not report a supported HDR peak (400–4999 nits), so the master grade is sent';
+  const reason='your display did not report a supported HDR peak (400–5000 nits), so the master grade is sent';
   const context=setup(processed,report({dv_metadata:metadata('None','None; delivered as HDR10'),
     display_target:{...target({state:'not_targeted',reason},`Not targeted — ${reason}`),
       reported_peak:null,reported_peak_text:'Not reported'}}));

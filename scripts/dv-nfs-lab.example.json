@@ -1,0 +1,15 @@
+{
+  "schema": "dv-nfs-lab-v1",
+  "simulate": false,
+  "server": {
+    "run": ["ssh", "operator@nfs-server.example"],
+    "address": "192.0.2.10",
+    "export": "/srv/dv-nfs-lab",
+    "restart": "systemctl restart nfs-server"
+  },
+  "clients": [
+    {"run": ["ssh", "operator@client-a.example"], "mount": "/mnt/dv-nfs-lab", "work": "/var/tmp/dv-nfs-lab"},
+    {"run": ["ssh", "operator@client-b.example"], "mount": "/mnt/dv-nfs-lab", "work": "/var/tmp/dv-nfs-lab"}
+  ],
+  "binary": "/path/to/target/debug/deps/plurxd_media_core-0123456789abcdef"
+}

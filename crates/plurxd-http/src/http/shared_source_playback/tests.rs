@@ -1022,6 +1022,20 @@ async fn sharing_source_http_uninvoked_g0_cleanup_retains_failed_release_and_ret
         )
         .await
         .expect("restore cleanup");
+    // Nobody asks this process for that End again. A registry with a free
+    // slot leaves the release owed; a full one collects it for the next Start.
+    let registry = &fixture.state.source_http_starts;
+    registry.settle_owed(&fixture.state).await;
+    assert!(!entry.actual_finished());
+    let fill = |slots: usize| {
+        let mut entries = registry.entries.lock().expect("registry slots");
+        entries.resize(slots, std::sync::Arc::clone(&entry));
+    };
+    fill(REGISTRY_SLOTS);
+    registry.settle_owed(&fixture.state).await;
+    fill(1);
+    assert!(entry.actual_finished());
+    assert_eq!(fixture.held_source_bindings().await, 0);
     let recovered = entry.end(std::sync::Arc::clone(&fixture.state));
     let receipt = recovered
         .wait(Instant::now() + Duration::from_secs(2))
@@ -5553,6 +5567,20 @@ async fn actual_source_end_after_owner_restart() {
     let recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
     let request = recipe["session"]["request_id"].as_str().expect("request");
     let end = format!("{}/{request}/end", sessions(address));
+    // The receiver's first Start is delivered again, late. The older claim
+    // still holds the request, so this process owns nothing for it and must
+    // not answer the End from its own failed attempt.
+    let late = Box::pin(actual_resource_request(
+        address,
+        true,
+        &sessions(address),
+        fixture.headers.clone(),
+        fixture.request.clone(),
+    ))
+    .await;
+    assert!(!late.status().is_success(), "{}", late.status());
+    drop(late);
+    assert_eq!(fixture.held_source_bindings().await, 1);
     // A receiver that received the Start names its lineage on End and
     // accepts only a receipt that echoes it.
     let control_epoch = decoded
@@ -5941,6 +5969,80 @@ async fn actual_source_http_end() {
         .expect("lost Start recipe cleanup retry");
     assert_eq!(second.status(), StatusCode::OK);
     assert_eq!(second.bytes().await.expect("same actual receipt"), first);
+    // The same boot drops the entry from its bounded cache, and days later
+    // maintenance deletes the request row. The released binding still answers.
+    fixture
+        .state
+        .source_http_starts
+        .settled
+        .lock()
+        .expect("settled cache")
+        .clear();
+    let end = |body: Vec<u8>| {
+        client
+            .post(format!("{operation}/end"))
+            .headers(fixture.headers.clone())
+            .header("connection", "close")
+            .body(body)
+            .send()
+    };
+    let first: Value = serde_json::from_slice(&first).expect("receipt");
+    // Revoking the grant cleared the stored response, so no row names the
+    // session any more: an End that does not name it gets none back.
+    let mut unnamed = first.clone();
+    for lineage in ["session_id", "control_epoch"] {
+        unnamed
+            .as_object_mut()
+            .expect("receipt object")
+            .remove(lineage);
+    }
+    for row in ["kept", "pruned"] {
+        if row == "pruned" {
+            fixture
+                .state
+                .store
+                .maintain_media_sessions(crate::state::clock_ms() + 3 * 24 * 60 * 60 * 1000)
+                .await
+                .expect("days of maintenance");
+        }
+        for (body, expected) in [
+            (known_body.clone(), &first),
+            (fixture.request.to_vec(), &unnamed),
+        ] {
+            let late = end(body).await.expect("late End");
+            assert_eq!(late.status(), StatusCode::OK, "request row {row}");
+            assert_eq!(&late.json::<Value>().await.expect("receipt"), expected);
+        }
+        let mut stranger = request.clone();
+        stranger["incarnation_id"] = json!(Uuid::new_v4());
+        let refused = end(serde_json::to_vec(&stranger).expect("other lineage"))
+            .await
+            .expect("other lineage");
+        assert_eq!(refused.status(), StatusCode::CONFLICT, "request row {row}");
+    }
+    // Any other member answers it too, without asking the owner.
+    let mut other = (*fixture.state).clone();
+    other.node_id = "another-member".into();
+    let path = operation
+        .split_once("/sharing/")
+        .map(|(_, path)| format!("/sharing/{path}/end"))
+        .expect("operation path");
+    let headers = forwarding::SourceHeaders::from(fixture.headers.clone());
+    let body = axum::body::Bytes::from(known_body.clone());
+    let body = ingress::receiver_effective_body(&other, &headers, &path, &body)
+        .await
+        .expect("the recipe an ingress routes");
+    let route = resolve_forward_route(
+        &other,
+        &headers,
+        &path,
+        &body,
+        &crate::SharingConnectionCancellation::new(),
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("another member's route");
+    assert!(matches!(route, forwarding::ForwardRoute::Local));
     let mut wrong_headers = fixture.headers.clone();
     wrong_headers.insert(
         "cinemashare-viewer",
