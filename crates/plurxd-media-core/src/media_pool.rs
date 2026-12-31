@@ -5377,7 +5377,7 @@ mod tests {
     /// The detached window is bounded: an owner still working at its owner
     /// deadline is dropped there, and its armed guards clean up as for any
     /// failure.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_owned_create_ends_at_its_owner_deadline() {
         let budget = CreateStartupBudget::new(10_000);
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
