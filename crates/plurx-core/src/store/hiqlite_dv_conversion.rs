@@ -8,16 +8,18 @@ use hiqlite::Row;
 use serde::Deserialize;
 
 use super::dv_conversion::{
-    eligibility_reason, validate_recovery_guard_identity, DV_CONVERSIONS_QUEUE_INDEX,
-    DV_CONVERSIONS_RECOVERY_GUARD_INDEX, DV_CONVERSIONS_SCHEMA, DV_QUEUE_ADMISSION_TRIGGER,
-    DV_RECOVERY_GUARDS_FILE_INDEX, DV_RECOVERY_GUARDS_SCHEMA,
+    eligibility_reason, held_reason, validate_recovery_guard_identity, DV_CONVERSIONS_QUEUE_INDEX,
+    DV_CONVERSIONS_RECOVERY_GUARD_INDEX, DV_CONVERSIONS_SCHEMA, DV_ORIGINAL_KEPT_ANYWAY,
+    DV_QUEUE_ADMISSION_TRIGGER, DV_RECOVERY_GUARDS_FILE_INDEX, DV_RECOVERY_GUARDS_SCHEMA,
 };
+use super::dv_lost_conversions::page;
 use super::hiqlite::{database_error, timeout_store, validate_sql, HiqliteAuthStore};
 use super::{
-    keys, DvConversion, DvConversionCandidate, DvConversionMode, DvConversionProgress,
-    DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState, DvConversionStore,
-    DvRecoveryGuard, DvRecoveryGuardSnapshot, DvRecoveryGuardState, DvRecoveryGuardSummary,
-    QueueDvConversionOutcome, DV_CONVERSION_LEDGER_READ_MAX, DV_CONVERSION_MODE_DISABLED_REASON,
+    keys, DvCommittedCleanup, DvConversion, DvConversionCandidate, DvConversionMode,
+    DvConversionProgress, DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState,
+    DvConversionStore, DvLostConversion, DvRecoveryGuard, DvRecoveryGuardSnapshot,
+    DvRecoveryGuardState, DvRecoveryGuardSummary, QueueDvConversionOutcome,
+    DV_CONVERSION_LEDGER_READ_MAX, DV_CONVERSION_MODE_DISABLED_REASON,
     DV_CONVERSION_QUEUE_BATCH_MAX, DV_RECOVERY_GUARD_READ_MAX,
 };
 use crate::error::StoreError;
@@ -471,6 +473,19 @@ impl From<&mut Row<'_>> for CandidateRow {
             library_id: row.get("library_id"),
             state: row.get("state"),
         }
+    }
+}
+
+struct CommittedCleanupRow(DvCommittedCleanup);
+
+impl From<&mut Row<'_>> for CommittedCleanupRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self(DvCommittedCleanup {
+            file_id: row.get("file_id"),
+            path: row.get("path"),
+            queued_at_ms: row.get("queued_at_ms"),
+            finished_at_ms: row.get("finished_at_ms"),
+        })
     }
 }
 
@@ -1038,24 +1053,30 @@ impl DvConversionStore for HiqliteAuthStore {
             .collect()
     }
 
-    async fn dv_committed_cleanup_candidate(
+    async fn dv_committed_cleanup_candidates(
         &self,
         after_file_id: i64,
-    ) -> Result<Option<i64>, StoreError> {
+        limit: i64,
+    ) -> Result<Vec<DvCommittedCleanup>, StoreError> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
         Ok(self
             .client()
-            .query_consistent_map::<PresentRow, _>(
-                "dv_committed_cleanup_candidate",
-                "SELECT file_id AS present FROM dv_conversions
-                  WHERE file_id > $1 AND state = 'committed'
-                    AND recovery_guard_id IS NULL
-                  ORDER BY file_id LIMIT 1",
-                params!(after_file_id),
+            .query_consistent_map::<CommittedCleanupRow, _>(
+                "dv_committed_cleanup_candidates",
+                "SELECT d.file_id, f.path, d.queued_at_ms, d.finished_at_ms
+                   FROM dv_conversions d
+                   JOIN files f ON f.id = d.file_id
+                  WHERE d.file_id > $1 AND d.state = 'committed'
+                    AND d.recovery_guard_id IS NULL
+                  ORDER BY d.file_id LIMIT $2",
+                params!(after_file_id, limit),
             )
             .await?
             .into_iter()
-            .next()
-            .map(|row| row.present))
+            .map(|row| row.0)
+            .collect())
     }
 
     async fn dv_recovery_guard(&self, file_id: i64) -> Result<Option<DvRecoveryGuard>, StoreError> {
@@ -1445,10 +1466,16 @@ impl DvConversionStore for HiqliteAuthStore {
                 "mark_dv_conversion_committed",
                 "UPDATE dv_conversions
                     SET state = 'committed', original_path = $1, bytes_after = $2,
-                        error = NULL, finished_at_ms = $3
-                  WHERE file_id = $4 AND state = 'verified'
+                        finished_at_ms = $3, error = CASE WHEN error = $4 THEN error END
+                  WHERE file_id = $5 AND state = 'verified'
                     AND recovery_guard_id IS NULL",
-                params!(original_path, bytes_after, finished_at_ms, file_id),
+                params!(
+                    original_path,
+                    bytes_after,
+                    finished_at_ms,
+                    DV_ORIGINAL_KEPT_ANYWAY,
+                    file_id
+                ),
             )
             .await?
             == 1)
@@ -1582,6 +1609,96 @@ impl DvConversionStore for HiqliteAuthStore {
                     AND NOT EXISTS (SELECT 1 FROM dv_conversions d
                                     WHERE d.recovery_guard_id = $1)",
                 params!(guard_id),
+            )
+            .await?
+            == 1)
+    }
+
+    async fn dv_lost_conversions(
+        &self,
+        after: (i64, &str),
+        limit: i64,
+        only_problems: bool,
+    ) -> Result<Vec<DvLostConversion>, StoreError> {
+        page(self, after, limit, only_problems).await
+    }
+
+    async fn settle_dv_lost_conversion(
+        &self,
+        file_id: i64,
+        source_path: &str,
+        problem: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let changed = match held_reason(problem) {
+            Some(problem) => {
+                self.client()
+                    .execute(
+                        "settle_dv_lost_conversion",
+                        "UPDATE dv_lost_conversions SET problem = $1
+                          WHERE file_id = $2 AND source_path = $3",
+                        params!(problem, file_id, source_path),
+                    )
+                    .await?
+            }
+            None => {
+                self.client()
+                    .execute(
+                        "settle_dv_lost_conversion",
+                        "DELETE FROM dv_lost_conversions WHERE file_id = $1 AND source_path = $2",
+                        params!(file_id, source_path),
+                    )
+                    .await?
+            }
+        };
+        Ok(changed == 1)
+    }
+
+    async fn retire_dv_recovery_guard_intent(
+        &self,
+        file_id: i64,
+        guard_id: &str,
+    ) -> Result<bool, StoreError> {
+        let results = self
+            .client()
+            .txn(
+                "retire_dv_recovery_guard_intent",
+                [
+                    (
+                        "UPDATE dv_conversions SET recovery_guard_id = NULL
+                          WHERE file_id = $1 AND recovery_guard_id = $2 AND state = 'verified'
+                            AND EXISTS (SELECT 1 FROM dv_recovery_guards g
+                              WHERE g.guard_id = $2 AND g.file_id = $1 AND g.state = 'intent')",
+                        params!(file_id, guard_id),
+                    ),
+                    (
+                        "DELETE FROM dv_recovery_guards
+                          WHERE file_id = $1 AND guard_id = $2 AND state = 'intent'
+                            AND NOT EXISTS (SELECT 1 FROM dv_conversions d
+                              WHERE d.recovery_guard_id = $2)",
+                        params!(file_id, guard_id),
+                    ),
+                ],
+            )
+            .await?;
+        let changed = results
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
+        Ok(changed.first().copied() == Some(1))
+    }
+
+    async fn note_dv_conversion_held(
+        &self,
+        file_id: i64,
+        reason: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .client()
+            .execute(
+                "note_dv_conversion_held",
+                "UPDATE dv_conversions SET error = $1
+                  WHERE file_id = $2 AND state IN ('queued', 'running', 'verified')",
+                params!(held_reason(reason), file_id),
             )
             .await?
             == 1)

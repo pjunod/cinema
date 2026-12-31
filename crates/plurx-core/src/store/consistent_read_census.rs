@@ -100,7 +100,9 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // deleted account ID mark checks its shape and marker: five more.
     // The queue upkeep command checks its committed statements: one more.
     // The trigger that settles an answered request's waiter checks its text.
-    ("hiqlite.rs", 141),
+    // The table of lost Dolby Vision conversions checks its committed shape:
+    // one more.
+    ("hiqlite.rs", 142),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -653,6 +655,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
     ("dv_active_area_schema", STARTUP),
+    ("dv_lost_conversions_schema", STARTUP),
     ("dv_m7_attempt_schema", STARTUP),
     ("dv_m7_outcome_schema", STARTUP),
     ("dv_m7_supersession_schema", STARTUP),

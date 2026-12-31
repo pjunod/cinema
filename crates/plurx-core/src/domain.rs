@@ -730,7 +730,7 @@ impl ScanType {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct MediaFile {
     pub id: i64,
     pub item_id: i64,

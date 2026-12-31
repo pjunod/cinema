@@ -11718,10 +11718,16 @@ async fn upgrading_ends_a_build_whose_request_was_already_answered() {
     };
     let store = open();
     let connection = rusqlite::Connection::open(&path).expect("connection");
-    super::queue_fixture::source_extensions_fixture::rewind_empty_plex_to_v181(&connection);
+    super::queue_fixture::source_extensions_fixture::rewind_empty_plex_to_v182(&connection);
     connection
         .execute_batch(
-            "DROP TRIGGER analysis_ready_settles_build_interest; PRAGMA user_version=180;",
+            // The lost Dolby Vision conversions are v182, above the trigger.
+            "DROP TRIGGER dv_lost_conversions_library_delete;
+             DROP TRIGGER dv_lost_conversions_item_delete;
+             DROP TRIGGER dv_lost_conversions_file_delete;
+             DROP TABLE dv_lost_conversions;
+             DROP TRIGGER analysis_ready_settles_build_interest;
+             PRAGMA user_version=180;",
         )
         .expect("v180 catalogue");
     drop(connection);

@@ -916,12 +916,13 @@ async fn v6_rebuild_preserves_everything() {
     // v179 records turns at a full disk's readers.
     // v180 tells the queue maintenance write which rows are due.
     // v181 settles a queued build's waiter with its answered request.
-    // v182 links a Plex account per user (Plex source connector); v183 and
-    // v184 record Plex imports and Plex playback sessions; v185 keeps each
-    // Plex server's catalogue epoch; v186-v188 add the Plex session's player
+    // v182 records what a deletion leaves of an unfinished DV conversion.
+    // v183 links a Plex account per user (Plex source connector); v184 and
+    // v185 record Plex imports and Plex playback sessions; v186 keeps each
+    // Plex server's catalogue epoch; v187-v189 add the Plex session's player
     // key, predecessor and playing account.
     assert_eq!(
-        version, 188,
+        version, 189,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

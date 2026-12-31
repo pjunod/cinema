@@ -254,6 +254,19 @@ impl SourceReadBudget {
         }
     }
 
+    /// The same owner for one read that may fail or be cancelled alone. Byte
+    /// receipts are spent in one shared ledger, so this adds no credit; the
+    /// owner's own token, which is a job's claim, outlives the read.
+    #[cfg(target_os = "linux")]
+    pub fn for_one_read(&self) -> Arc<Self> {
+        Self::new_scoped(
+            Arc::clone(&self.store),
+            self.owner.clone(),
+            self.cancel.child_token(),
+            self.analysis_phase.clone(),
+        )
+    }
+
     /// The existing operation supervisor retains this exact receipt and must
     /// release it explicitly after every read/bridge joins. The budget owns no
     /// cleanup actor and never treats Drop or lease expiry as completion.

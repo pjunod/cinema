@@ -2893,6 +2893,7 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_subtitle_translation_indexes(admission)),
         |store, admission, _| Box::pin(store.install_waiter_consumer_index(admission)),
         |store, admission, _| Box::pin(store.install_dv_active_area_schema(admission)),
+        |store, admission, _| Box::pin(store.install_dv_lost_conversions_schema(admission)),
         |store, admission, _| Box::pin(store.install_maintenance_indexes(admission)),
         |store, admission, _| Box::pin(store.install_queue_upkeep(admission)),
         // Binge first: the version-2 watch-signal triggers read its tables.
@@ -6931,6 +6932,49 @@ impl HiqliteAuthStore {
         ))
     }
 
+    async fn has_dv_lost_conversions_schema(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: verify the committed record table and its delete triggers before any deletion relies on them.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "dv_lost_conversions_schema",
+                super::dv_lost_conversions::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|row| (row.name, row.sql))
+            .collect::<Vec<_>>();
+        super::dv_lost_conversions::has_schema(&shape)
+    }
+
+    /// The record that a deletion leaves of an unfinished Dolby Vision
+    /// conversion: an additive table and its delete triggers. Every replica
+    /// runs the triggers, whichever node asked for the deletion.
+    async fn install_dv_lost_conversions_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_dv_lost_conversions_schema().await? {
+            return Ok(());
+        }
+        let statements = super::dv_lost_conversions::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.has_dv_lost_conversions_schema().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "lost DV conversion schema install did not settle".into(),
+        ))
+    }
+
     async fn custody_retention_schema_version(&self) -> Result<Option<i64>, StoreError> {
         let rows = self
             .client()
@@ -9080,6 +9124,8 @@ impl HiqliteAuthStore {
             ),
             ("DELETE FROM sharing_endpoint_manifest".into(), params!()),
             ("DELETE FROM libraries WHERE true".to_owned(), params!()),
+            // Last: the deletions above leave these.
+            ("DELETE FROM dv_lost_conversions".to_owned(), params!()),
             (CREDENTIAL_MUTATION_INTENT_BEGIN_SQL.to_owned(), params!()),
             ("DELETE FROM tokens WHERE true".to_owned(), params!()),
             ("DELETE FROM api_keys".to_owned(), params!()),

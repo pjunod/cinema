@@ -2607,6 +2607,22 @@ const TABLES: &[TablePlan] = &[
         sealed_columns: &[],
         parent_first: false,
     },
+    // A film may still be away from its path: the cluster must put it back.
+    TablePlan {
+        name: "dv_lost_conversions",
+        columns: &[
+            "file_id",
+            "source_path",
+            "library_id",
+            "library_paths",
+            "problem",
+        ],
+        order_by: "file_id, source_path",
+        minimum_schema: super::dv_lost_conversions::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
     TablePlan {
         name: "job_leases",
         columns: &[
