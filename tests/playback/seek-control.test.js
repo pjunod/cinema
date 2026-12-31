@@ -462,6 +462,7 @@ function stallDiagnosisHarness() {
     "function clientLog(row){logs.push(row);}function toast(){}",
     "function playbackStallActions(){return ['retry','close'];}",
     "function raisePlaybackSurface(kind,row){surfaces.push({kind,...row});}",
+    "function playbackSurfaceStep(){}function playbackSurfaceGeneration(){return null;}",
     source("hlsStartupIncomplete"),source("playbackAttemptTerminallyStopped"),
     source("retireHlsTerminalAttempt"),source("stopPlayerForExhaustion"),source("stallDiagnose"),
     "return {diagnose:stallDiagnose};",

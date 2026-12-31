@@ -194,7 +194,7 @@ function enableCaptionReplacement(h) {
     PLAY_OPEN_GATE: { begin: () => ({}), current: () => true },
     cancelNextEpisodePreparation() {}, beginPlaybackPreparation: () => ({ finish() {} }),
     samePlaybackFile: (p, id) => p?.fileId === id, playbackSelection: p => p.preplay,
-    rememberPlaybackTransportIntent() {}, showSessionOpenFailure: () => true,
+    rememberPlaybackTransportIntent() {}, returnToAttachedAttempt() {}, showSessionOpenFailure: () => true,
   });
   vm.runInContext(source("player/decode-tiers.js", "beginPlayAttempt"), c);
 }

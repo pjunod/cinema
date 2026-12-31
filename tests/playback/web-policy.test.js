@@ -3653,6 +3653,7 @@ test("the stall-recovery prompt stops the player before it raises", () => {
     "PLAYER", "document", "pausePlaybackInternally", "stopPlayerTimers",
     "retireHlsTerminalAttempt", "raisePlaybackSurface", "clientLog",
     [
+      "function playbackSurfaceStep(){} function playbackSurfaceGeneration(){return null;}",
       shippedSource("playbackStallActions"),
       shippedSource("playbackExhaustedActions"),
       shippedSource("finishPlaybackSeekTelemetry"),

@@ -402,7 +402,7 @@ proof by itself; those later controls supply the causal evidence.
 The original native deadline concludes `observation_unavailable` when fresh,
 owned decode/clock progress conflicts with silent callbacks. It withdraws only
 that owner/generation/intent's observational progress claims and shows a
-nonblocking Try again / Close notice. It does not pause, retire or stop loading,
+nonblocking notice. It does not pause, retire or stop loading,
 certify presentation, or settle a seek. Actual freezes and authoritative errors
 retain normal bounded recovery. Web, Swift and Kotlin share the withdrawal
 contract; regressions are drafted, not run. Final review and native runtime

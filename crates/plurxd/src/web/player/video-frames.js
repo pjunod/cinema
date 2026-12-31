@@ -102,7 +102,7 @@ function requestPlaybackVideoFrame(video,callback){
 function describePlaybackVideoFrameRequest(video){
   const owner=PLAYBACK_VIDEO_FRAMES.get(video),request=owner&&owner.request;
   return `request=${request?Math.round(performance.now()-request.at)+"ms":"none"};seeking=${request?.whileSeeking?"yes":"no"};`
-    +`subscribers=${owner?owner.subscribers.size:0};generation=${owner?owner.generation:0};ready=${video.readyState}`;
+    +`subscribers=${owner?owner.subscribers.size:0};generation=${owner?owner.generation:0};cancel_failed=${owner?.cancelFailed?"yes":"no"};ready=${video.readyState}`;
 }
 function cancelPlaybackVideoFrame(video,token){
   const owner=PLAYBACK_VIDEO_FRAMES.get(video);

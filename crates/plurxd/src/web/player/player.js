@@ -672,7 +672,7 @@ function diagnoseHlsStartup(player){
     detail:`The browser rejected Play (${episode.playRejection.name}). Retry to issue a new playback request.`};
   if(episode?.state==='observation_unavailable')return {
     title:'Playback observation is unavailable.',
-    detail:'The movie clock and decoder advanced, but the browser did not deliver frame observations before the startup deadline. Playback continues.'};
+    detail:'The movie clock and decoder advanced, but the browser did not deliver frame observations before the startup deadline. Playback continues. If the picture is missing, close the player and open the title again.'};
   const failure=episode&&episode.latestFailure;
   const explained=failure&&PlaybackPolicy.streamFailureOverlay(failure,Date.now());
   if(episode?.transport==='native'&&episode.state==='exhausted'&&failure?.message) return {

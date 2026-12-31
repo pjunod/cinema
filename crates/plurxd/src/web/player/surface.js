@@ -28,12 +28,12 @@ const SURFACE_ACTION_LABELS=Object.freeze({keep_waiting:"Keep waiting",retry:"Tr
 // a fault raised while a replacement is being prepared already belongs to the
 // replacement and a predecessor keeps its own.
 function playbackSurfaceGeneration(p){ return (p&&p.attemptId)||null; }
-// A refused change leaves the stream that was already attached. Every fault about
+// A refused change leaves the media that was already attached. Every fault about
 // an attempt that never took the picture goes with that attempt, and the player
-// names the attached one again, so its own samples reach the presenter.
-function returnToAttachedAttempt(p){
-  const attempt=p&&p.mediaAttachment&&p.mediaAttachment.attempt;
-  if(!attempt||!attempt.id||attempt.id===p.attemptId) return;
+// names the attached one again.
+function returnToAttachedAttempt(p,attachment=p&&p.mediaAttachment){
+  const attempt=attachment&&attachment.attempt;
+  if(!attempt||!attempt.id) return;
   const refused=new Set(PLAYBACK_SURFACE.state.faults.map(fault=>fault.attached));
   refused.delete(null); refused.delete(attempt.id);
   for(const generation of refused) playbackSurfaceStep({retire:generation});
@@ -156,6 +156,9 @@ function stopPlayerForExhaustion(){
   const v=document.getElementById("video");
   if(v) pausePlaybackInternally(v,"recovery_exhausted");
   stopPlayerTimers();
+  // Nothing samples the picture any more, so its last sample may not outvote
+  // the prompt that says why it stopped.
+  playbackSurfaceStep({presenting:false,attached:playbackSurfaceGeneration(p)});
 }
 function retireHlsTerminalAttempt(p){
   clearEffectiveProcessing(p);
