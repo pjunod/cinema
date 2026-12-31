@@ -1,0 +1,8 @@
+# One caller that stopped part-way held every later settings save, so a search was not remembered.
+[[fixes]]
+id = "android.settings-edit-outlives-its-caller"
+commits = ["47305ae0b0745749e469244966322941caa55bde"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/SettingsStore.kt"
+source_anchor = "withContext(settingsEdits) { context.dataStore.edit(change) }"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/SettingsStoreEditTest.kt"
+test_anchor = "fun anEditWhoseCallerStoppedDoesNotHoldTheNextOne()"
