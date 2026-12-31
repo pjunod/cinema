@@ -1408,6 +1408,19 @@ function attachSession(v, t, info, wantSec){
 // hardware slot held for nobody — every time a player closes or replaces its
 // stream. `keepalive` is what makes it survive the page going away, and is
 // also why the route authenticates by session id rather than by header.
+// Release once `settled` answers. A page that goes away first sends it then.
+const WAITING_RELEASES=new Map();
+function releaseSessionAfter(sessionId,settled,token){
+  WAITING_RELEASES.set(sessionId,token);
+  settled.catch(()=>{}).then(()=>{
+    if(WAITING_RELEASES.delete(sessionId))releaseSession(sessionId,token);
+  });
+}
+function releaseWaitingSessions(){
+  for(const [sessionId,token] of [...WAITING_RELEASES]){
+    WAITING_RELEASES.delete(sessionId);releaseSession(sessionId,token);
+  }
+}
 function releaseSession(sessionId,token=TOKEN){
   if(!sessionId) return;
   const current=typeof PLAYER==="undefined"?null:PLAYER;

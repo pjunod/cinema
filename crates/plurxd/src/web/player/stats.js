@@ -1580,6 +1580,13 @@ function closePlayer(options={}){
   const progressPlayer=play.pendingIntent?play.pendingIntent.predecessor:
     play.failedPreparation?play.failedPreparation.predecessor:(PLAYER?.mediaPredecessor||PLAYER);
   const finalProgress=progressPlayer?.fileId?reportProgress(progressPlayer.fileId,false,progressPlayer):Promise.resolve();
+  // A shared session takes positions only until it is released, so the one these
+  // beats name is released once they are answered: this beat, or the one it
+  // found already on its way. A page going away cannot wait for an answer.
+  const beatContext=progressPlayer?.fileContext;
+  const beatSession=options.pageHide!==true&&beatContext?.source_ref?.kind==="shared"?beatContext.session_id:null;
+  const beatToken=beatSession?TOKEN:null;
+  const beatSettled=beatSession?Promise.allSettled([finalProgress,SHARED_DECISION.progressSettled(beatContext)]):null;
   if(PLAYER&&PLAYER.libraryChannel&&!PLAYER.libraryChannelReplacing){
     LIBRARY_CHANNEL_RETURN={channelId:PLAYER.libraryChannel.channel_id};
     LIBRARY_CHANNEL_TUNE.stop();
@@ -1648,14 +1655,8 @@ function closePlayer(options={}){
   // the restored authoritative source, rather than its disposed successor.
   video=document.getElementById("video")||video;
   resetMediaSource(video);
-  // A shared session takes positions only until it is released, so the one the
-  // last beat names is released after that beat is answered. A page that is
-  // going away cannot wait for the answer.
-  const beatSession=options.pageHide!==true&&progressPlayer?.fileContext?.source_ref?.kind==="shared"
-    ?progressPlayer.fileContext.session_id:null;
-  const closingToken=beatSession?TOKEN:null;
   for(const id of closingSessions){
-    if(id===beatSession)Promise.resolve(finalProgress).catch(()=>{}).then(()=>releaseSession(id,closingToken));
+    if(id===beatSession)releaseSessionAfter(id,beatSettled,beatToken);
     else releaseSession(id);
   }
   // The attempt is over, so every fault about it is about nothing. §3.6: the

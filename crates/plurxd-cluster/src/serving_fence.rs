@@ -1158,8 +1158,8 @@ impl ServingFence {
     /// [`Self::accepting_new_media`], waiting out a loss of quorum authority
     /// until `deadline`. For work only this node can do: most losses last under
     /// a second, and turning it away meanwhile refuses the viewer for good.
-    /// Nothing is admitted while the authority is gone. A planned outage is not
-    /// waited for: it ends with this node going away.
+    /// Nothing is admitted while the authority is gone. A planned outage already
+    /// begun is not waited for: it ends with this node going away.
     pub async fn accepting_new_media_before(&self, deadline: tokio::time::Instant) -> bool {
         // Subscribed before the first look, so no recovery falls in between.
         let mut serving = self.subscribe();

@@ -873,6 +873,7 @@ function handlePlaybackPlaying(v,p){
 // End even a page entering bfcache: restoring it restores the closed modal,
 // rather than a decoder whose server session was retired while it was frozen.
 function closeVodForPageHide(){
+  releaseWaitingSessions();
   const p=PLAYER;
   const preparation=/** @type {typeof beginPlaybackPreparation & {active?:unknown}} */ (beginPlaybackPreparation);
   if(!(document.getElementById("modal")?.classList.contains("open")

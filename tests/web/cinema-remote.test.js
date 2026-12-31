@@ -208,7 +208,10 @@ function vodPageHideHarness(){
     "pausePlaybackInternally","rememberPlaybackTransportIntent",
     "resetPlaybackTransportEvents","resetMediaSource","destroyHlsInstance","teardownHls","retirePlaybackPredecessor"])
     vm.runInContext(shipped(name,"player/decode-margin.js"),h.context);
-  vm.runInContext(shipped("releaseSession","player/directed-change.js"),h.context);
+  vm.runInContext("const WAITING_RELEASES=new Map();",h.context);
+  for(const name of ["releaseSession","releaseSessionAfter","releaseWaitingSessions"])
+    vm.runInContext(shipped(name,"player/directed-change.js"),h.context);
+  h.context.SHARED_DECISION={progressSettled:()=>Promise.resolve()};
   vm.runInContext(shipped("closePlayer","player/stats.js"),h.context);
   vm.runInContext(shipped("closeVodForPageHide","player/transport.js"),h.context);
   vm.runInContext(shipped("wirePlayer","player/transport.js"),h.context);

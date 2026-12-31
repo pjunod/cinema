@@ -166,6 +166,8 @@ const SHARED_DECISION=(()=>{
     const c=accepted.get(context);if(!c||!authorized(c)||!context.session_id)fail();playbackFileContext(context);
     const state=c.watch;if(!state||state.busy)return false;
     const position_ms=integer(position),duration_ms=duration==null?null:integer(duration);if(typeof watched!=="boolean")fail();
+    /** @type {(value?:unknown)=>void} */let settle=()=>{};
+    state.saving=new Promise(resolve=>{settle=resolve;});
     state.busy=true;
     try{
       if(state.resync){await resync(context,c,state);return false;}
@@ -183,7 +185,11 @@ const SHARED_DECISION=(()=>{
         state.pending=null;state.resync=true;await resync(context,c,state);return false;
       }
       if(state.pending===pending)state.pending=null;return pending.position_ms===position_ms&&pending.duration_ms===duration_ms&&pending.watched===watched;
-    }finally{state.busy=false;}
+    }finally{state.busy=false;settle();}
+  }
+  // Resolves once no beat of this title is on its way, whatever became of it.
+  function progressSettled(context){
+    const state=accepted.get(context)?.watch;return state?.busy?state.saving:Promise.resolve();
   }
   function query(value){
     if(!value||typeof value!=="object"||Array.isArray(value))fail();const q={...value};
@@ -215,6 +221,6 @@ const SHARED_DECISION=(()=>{
     if((bound?accepted.get(context):contexts.get(context))!==c||!valid())fail();const result=validate(raw,base);
     Object.defineProperty(result,"_capsSnapshot",{value:snapshot,enumerable:false});return result;
   }
-  return Object.freeze({details,decision,start,successor,progress,retire});
+  return Object.freeze({details,decision,start,successor,progress,progressSettled,retire});
 })();
 function sharedDecisionRetire(){SHARED_DECISION.retire();}
