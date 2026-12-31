@@ -490,3 +490,33 @@ async fn assigned_libraries_list_only_imports_whose_switch_is_on() {
         );
     }
 }
+
+/// Home lists the same imports, from what this server holds: each follows its
+/// own switch, and one that is off hides its libraries without refusing Home.
+#[tokio::test]
+async fn home_places_only_imports_whose_switch_is_on() {
+    let f = fixture().await;
+    let cinema = f.cinema_import("12").await;
+    for (on_cinema, on_plex) in MATRIX {
+        f.switches(on_cinema, on_plex).await;
+        let (status, _, mut body) = f.get("/api/v1/home/layout").await;
+        assert_eq!(status, StatusCode::OK, "{on_cinema} {on_plex}: {body}");
+        body["libraries"]
+            .as_array_mut()
+            .expect("libraries")
+            .retain(|library| library["scope"] == "shared");
+        let mut expected = Vec::new();
+        if on_cinema {
+            expected.push(cinema);
+        }
+        if on_plex {
+            expected.push(f.plex);
+        }
+        expected.sort();
+        assert_eq!(
+            listed(&body, "libraries"),
+            expected,
+            "{on_cinema} {on_plex}"
+        );
+    }
+}

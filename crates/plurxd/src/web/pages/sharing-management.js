@@ -978,7 +978,7 @@ async function sharingWork(work,action=""){
     }
   }
 }
-const SHARING_SAVED=Object.freeze({approve:"Pairing approved. Whoever accepted it becomes a viewer, and can add others on their own Cinema.",scope:"Libraries saved.",matrix:"Viewers saved. They find it under Shared libraries.",rotate:"Credential replaced.",endpoints:"Source addresses saved. Connectivity has not been tested.",network:"Tailscale account saved.",disconnect:"Share deleted.",revoke:"Share deleted."});
+const SHARING_SAVED=Object.freeze({approve:"Pairing approved. Whoever accepted it becomes a viewer, and can add others on their own Cinema.",scope:"Libraries saved.",matrix:"Viewers saved. They find it under Libraries.",rotate:"Credential replaced.",endpoints:"Source addresses saved. Connectivity has not been tested.",network:"Tailscale account saved.",disconnect:"Share deleted.",revoke:"Share deleted."});
 async function sharingOpen(mode,index=0,draft=null){
   sharingQRStop();sharingStopConnection();
   const s=SHARING_MANAGEMENT;if(!s||s.busy||!sharingCurrent(s.capture))return;
@@ -1117,7 +1117,7 @@ function sharingEditorHTML(e){
   }else if(["rotate","disconnect","revoke"].includes(e.mode))content=`<p>${e.mode==="rotate"?"Replace this Source credential?":e.mode==="disconnect"?"Disconnect this Source and stop using its shared libraries?":"Revoke this recipient's library access?"}</p>`;
   const addresses=["manifest","endpoints"].includes(e.mode),inviting=e.mode==="invite",feedbackAtEnd=addresses||inviting,saving=e.busy&&e.action==="save";
   const error=e.error?`<p role="alert">${addresses&&!e.saved?(e.sent?"Save not confirmed. ":"Addresses not saved. "):inviting?(e.sent?"Invitation creation not confirmed. ":"Invitation not created. "):""}${esc(e.error)}</p>`:"";
-  const status=e.saved?(addresses?"Addresses saved. Connectivity has not been tested.":["import","repair"].includes(e.mode)?"Import saved.":e.mode==="approve"?"Pairing approved. Whoever accepted it becomes a viewer within a few seconds, and can add others on their Cinema.":e.mode==="matrix"?"Viewer assignments saved. Open Shared libraries to browse.":"Saved."):saving?(inviting?"Creating invitation…":["import","repair"].includes(e.mode)?"Checking connection and importing invitation…":"Saving…"):e.waitingConnection?"Waiting for the private connection. The invitation has not been imported yet.":"";
+  const status=e.saved?(addresses?"Addresses saved. Connectivity has not been tested.":["import","repair"].includes(e.mode)?"Import saved.":e.mode==="approve"?"Pairing approved. Whoever accepted it becomes a viewer within a few seconds, and can add others on their Cinema.":e.mode==="matrix"?"Viewer assignments saved. Open Libraries to browse.":"Saved."):saving?(inviting?"Creating invitation…":["import","repair"].includes(e.mode)?"Checking connection and importing invitation…":"Saving…"):e.waitingConnection?"Waiting for the private connection. The invitation has not been imported yet.":"";
   const feedback=`<div id="sharing-editor-feedback" tabindex="-1">${error}<p role="status" aria-live="polite">${esc(status)}</p></div>`;
   const importing=["import","repair"].includes(e.mode);
   const saveLabel=addresses?(e.saved?"Saved":saving?"Saving…":"Save"):inviting?(saving?"Creating…":"Create invitation"):e.mode==="approve"?"Approve pairing":importing?(e.waitingConnection?"Waiting for connection…":e.connection?"Try connection again":"Import invitation"):"Save";

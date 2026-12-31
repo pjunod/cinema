@@ -7,13 +7,13 @@ final class PictureLagTests: XCTestCase {
 
     private func attached() -> PictureLagMonitor {
         var monitor = PictureLagMonitor()
-        monitor.attach(ObjectIdentifier(item))
+        monitor.attach(item)
         return monitor
     }
 
     private func feed(_ monitor: inout PictureLagMonitor, _ lags: [Int?], from start: Int = 0) -> [PictureLagMonitor.Report] {
         lags.enumerated().compactMap { index, lag in
-            monitor.observe(PictureLagSample(lagMs: lag), nowMs: start + index * 2_000)
+            monitor.observe(PictureLagSample(lagMs: lag, framesPerSecond: 24), nowMs: start + index * 2_000)
         }
     }
 
@@ -107,10 +107,111 @@ final class PictureLagTests: XCTestCase {
         var monitor = attached()
         _ = feed(&monitor, [2_000, 2_000])
         let next = Item()
-        XCTAssertFalse(monitor.follows(ObjectIdentifier(next)))
-        monitor.attach(ObjectIdentifier(next))
+        XCTAssertFalse(monitor.follows(next))
+        monitor.attach(next)
         XCTAssertFalse(monitor.isBehind)
         XCTAssertNil(monitor.finish(), "nothing was read from the new item")
+    }
+
+    // MARK: The sentence in Playback info (PLAYBACK-INFO-FINDING-AMENDMENT.md §8)
+
+    func testTheSentenceNeedsTwoLateReadingsInARow() {
+        var monitor = attached()
+        _ = feed(&monitor, [900, 20, 900, 20, 900])
+        XCTAssertFalse(monitor.keepsFallingBehind)
+        _ = feed(&monitor, [900], from: 10_000)
+        XCTAssertTrue(monitor.keepsFallingBehind)
+    }
+
+    /// Every real title on an iPhone Air and an Apple TV 4K stayed at 42 ms or less.
+    func testNormalPlaybackNeverShowsTheSentence() {
+        var monitor = attached()
+        for index in 0..<900 {
+            _ = monitor.observe(PictureLagSample(lagMs: index % 43, framesPerSecond: 24), nowMs: index * 2_000)
+            XCTAssertFalse(monitor.keepsFallingBehind)
+        }
+    }
+
+    func testTheSentenceGoesAfterThirtySecondsOfNormalPlayback() {
+        var monitor = attached()
+        _ = feed(&monitor, [900, 900])
+        // The log's spell ends after two good readings; the sentence stays.
+        _ = feed(&monitor, Array(repeating: 20, count: 14), from: 4_000)
+        XCTAssertFalse(monitor.isBehind)
+        XCTAssertTrue(monitor.keepsFallingBehind)
+        _ = feed(&monitor, [20], from: 32_000)
+        XCTAssertFalse(monitor.keepsFallingBehind)
+    }
+
+    func testAnotherPairStartsTheThirtySecondsAgain() {
+        var monitor = attached()
+        _ = feed(&monitor, [900, 900] + Array(repeating: 20, count: 10) + [900, 900])
+        _ = feed(&monitor, Array(repeating: 20, count: 14), from: 28_000)
+        XCTAssertTrue(monitor.keepsFallingBehind)
+        _ = feed(&monitor, [20], from: 56_000)
+        XCTAssertFalse(monitor.keepsFallingBehind)
+    }
+
+    func testAPauseAndAnUnreadPictureDoNotRetireTheSentence() {
+        var monitor = attached()
+        _ = feed(&monitor, [900, 900])
+        for pause in 1...20 {
+            _ = monitor.isDue(nowMs: pause * 60_000, eligible: false)
+            _ = feed(&monitor, [20], from: pause * 60_000 + 30_000)
+        }
+        XCTAssertTrue(monitor.keepsFallingBehind, "paused time is not normal playback")
+        _ = feed(&monitor, Array(repeating: nil, count: 60), from: 1_300_000)
+        XCTAssertTrue(monitor.keepsFallingBehind, "a picture that cannot be read has not caught up")
+    }
+
+    func testAnotherItemClearsTheSentenceAtOnce() {
+        var monitor = attached()
+        _ = feed(&monitor, [900, 900])
+        XCTAssertTrue(monitor.showsSentence(for: item, held: false))
+        XCTAssertFalse(monitor.showsSentence(for: item, held: true), "changing stream, AirPlay or picture in picture")
+        let next = Item()
+        XCTAssertFalse(monitor.showsSentence(for: next, held: false), "before its first reading")
+        XCTAssertFalse(monitor.showsSentence(for: nil, held: false))
+        monitor.attach(next)
+        XCTAssertFalse(monitor.keepsFallingBehind)
+    }
+
+    /// A slideshow or a screen recording holds each frame for seconds. The log
+    /// may call that late; the sentence may not.
+    func testFramesThatAreHeldAreNotAPictureFallingBehind() {
+        var held = attached()
+        _ = feed(&held, [1_800, nil, 2_100, nil, 1_900])
+        XCTAssertFalse(held.keepsFallingBehind, "an unread reading breaks the pair")
+        for fps in [0.5, 2, 9.9, 0, nil] as [Double?] {
+            var slow = attached()
+            for index in 0..<20 {
+                _ = slow.observe(PictureLagSample(lagMs: 900, framesPerSecond: fps), nowMs: index * 2_000)
+            }
+            XCTAssertTrue(slow.isBehind, "the log is unchanged")
+            XCTAssertFalse(slow.keepsFallingBehind, "\(String(describing: fps)) fps")
+        }
+    }
+
+    func testAPreparedStreamsLoadIsNotBlamedOnThisOne() {
+        var monitor = attached()
+        for index in 0..<20 {
+            _ = monitor.observe(PictureLagSample(lagMs: 900, framesPerSecond: 24), nowMs: index * 2_000, alone: false)
+        }
+        XCTAssertFalse(monitor.keepsFallingBehind)
+        _ = feed(&monitor, [900], from: 40_000)
+        XCTAssertFalse(monitor.keepsFallingBehind, "the pair starts again")
+    }
+
+    func testTheSuggestionNeedsALowerQualityInTheMenu() {
+        func reading(_ rungs: [Int], _ height: Int) -> PlaybackInfoReading? {
+            PictureLagSentence.reading(fallingBehind: true, rungs: rungs, pictureHeight: height)
+        }
+        XCTAssertEqual(reading([2160, 1080], 2160)?.note, "Try a lower quality.")
+        XCTAssertNil(reading([2160, 1080], 1080)?.note, "none is lower than what plays")
+        XCTAssertNil(reading([], 2160)?.note)
+        XCTAssertNil(reading([1080], 0)?.note, "the picture size is not known")
+        XCTAssertEqual(reading([], 2160)?.value, "The picture keeps falling behind during playback")
+        XCTAssertNil(PictureLagSentence.reading(fallingBehind: false, rungs: [1080], pictureHeight: 2160))
     }
 
     func testTheLogLineFitsAndCarriesNoTitle() throws {

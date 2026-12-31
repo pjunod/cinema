@@ -737,13 +737,11 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # that leaves a saved server nothing answers at (59).
 # Encore's shared title page adds two more, its shared player one and its
 # Channels five. Nothing else in the runner moves.
-# Reviewed required-journey addition: the five TVFocusNavigationTests journeys;
-# selection, parsing and simulator are unchanged.
-# Reviewed required-journey addition: four Encore Home and Libraries journeys;
-# selection, parsing and simulator are unchanged.
-# Reviewed required-journey addition: the Encore player's About journey;
-# selection, parsing and simulator are unchanged.
-CASE_RUNNER_SHA256 = 'dad119b8305c11875b77641bccf068bb9ba19f34318d93795097ea1f8dd96e07'
+# Reviewed required-journey additions: the five TVFocusNavigationTests journeys,
+# the one that presses the remote while the recording rule's options open, four
+# Encore Home and Libraries journeys and the Encore player's About journey (78
+# in all); selection, parsing and simulator are unchanged.
+CASE_RUNNER_SHA256 = '467d5bf27f1baae92be5b9152011beab523ea95a6992392b811c69a9db876491'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing

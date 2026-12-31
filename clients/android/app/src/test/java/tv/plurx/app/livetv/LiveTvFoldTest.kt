@@ -48,7 +48,7 @@ class LiveTvFoldTest {
         LiveTvSeed.apply(watching = 0) { it.copy(paused = true) }
         rig.settle()
         rig.tap(if (encore) "Full screen" else "Fullscreen")
-        assertTrue("full screen", rig.shows("Channels"))
+        assertTrue("full screen", rig.shows(if (encore) "Exit full screen" else "Channels"))
         // The hinge crosses the middle, 446 dp down, at two pixels to a dp.
         compose.runOnIdle { fold = WindowFold(FoldState.HalfOpened, FoldAxis.Horizontal, 0, 892, 824, 892) }
         rig.settle()

@@ -13,14 +13,16 @@ function harness(read,absent=[]){
  const context=vm.createContext({TextDecoder,Uint8Array,URLSearchParams,URL,AbortController,AUTH_GENERATION:1,PAGE_RENDER_GENERATION:1,TOKEN:"login-a",API:"/api/v1",location:{hash:"#/shared",href:"https://b.test/#/shared"},
   PLAYBACK_FILE_UUID:/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,HTMLButtonElement:class{},
   esc:v=>String(v).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),fmtDur:String,fmtSize:String,langName:String,
-  api:async(path)=>{requests.push(path);const response=await read(path);Object.defineProperty(response,"url",{value:new URL("/api/v1"+path,"https://b.test").href});return response;},layoutChrome(){},setPagePhase(){},
+  featureVisible:()=>true,
+  // The Libraries page's local section has its own test; here there is none.
+  api:async(path)=>{if(path==="/home/previews")return {libraries:[]};requests.push(path);const response=await read(path);Object.defineProperty(response,"url",{value:new URL("/api/v1"+path,"https://b.test").href});return response;},layoutChrome(){},setPagePhase(){},
   document:{getElementById(id){if(absent.includes(id))return null;if(!elements.has(id))elements.set(id,{innerHTML:"",dataset:{},value:"",textContent:"",hidden:false,more:null,querySelector(){return this.more;},querySelectorAll(){return [];},insertAdjacentHTML(where,html){this.innerHTML+=html;},appendChild(button){this.more=button;button.remove=()=>{this.more=null;};}});return elements.get(id);},createElement(){return {dataset:{}};}}
  });
  vm.runInContext(artworkSource,context);
  for(const detailSource of detailSources)vm.runInContext(detailSource,context);
  vm.runInContext(hdrLabelSource,context);
  vm.runInContext(resumeSource,context);
- vm.runInContext(source+"\nthis.shared={id:sharedCatalogueId,key:sharedCatalogueGroupKey,href:sharedCatalogueHref,route:sharedCatalogueRoute,item:sharedCatalogueItemHtml,unreachable:sharedCatalogueUnreachableHtml,detail:sharedCatalogueDetailHtml,libbar:sharedCatalogueLibbarHtml,read:sharedCatalogueRead,view:viewSharedCatalogue,page:sharedCatalogueLoadPage};",context);
+ vm.runInContext(source+"\nthis.shared={id:sharedCatalogueId,key:sharedCatalogueGroupKey,href:sharedCatalogueHref,route:sharedCatalogueRoute,item:sharedCatalogueItemHtml,unreachable:sharedCatalogueUnreachableHtml,detail:sharedCatalogueDetailHtml,libbar:sharedCatalogueLibbarHtml,read:sharedCatalogueRead,view:viewSharedCatalogue,home:sharedCatalogueHome,page:sharedCatalogueLoadPage};",context);
  return {context,h:context.shared,elements,requests,capture(){return {generation:1,auth:1,token:"login-a",origin:"/api/v1",route:"#/shared"};}};
 }
 function reply(value){return new Response(JSON.stringify(value),{headers:{"content-type":"application/json"}});}
@@ -308,7 +310,7 @@ test("a library page with sorts and a total shows the Sort select and the item c
  assert.match(bar,/id="shared-search"/);assert.match(bar,/id="shared-query"[^>]*value="x"/);assert.match(bar,/Search this library/);
  assert.equal(fixture.elements.get("libcount").textContent,"412 items");
  const page=fixture.elements.get("shared-catalogue").innerHTML;
- assert.match(page,/phtitle">Movies<span class="pill acc sx-src">Anna/);assert.match(page,/Home/);assert.match(page,/Shared libraries/);
+ assert.match(page,/phtitle">Movies<span class="pill acc sx-src">Anna/);assert.match(page,/Home/);assert.match(page,/href="#\/libraries">Libraries</);
  assert.match(fixture.elements.get("shared-items").innerHTML,/class="t">One/);
 });
 test("a v1 Source that lists only title sorting and gives no total hides the Sort select and counts what it loaded",async()=>{
@@ -345,12 +347,12 @@ test("cards use the local format with resolution badge, watched mark and progres
 });
 test("the item page offers Resume and Start over when partly watched and disables Play when not deliverable",()=>{
  const f=harness(),file={file_id:"7",reference:{item:ref,file_id:"7"},duration_ms:7200000,height:2160,width:3840,video_codec:"hevc"};
- const trail={source:"Anna",crumbs:[{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{href:"#/shared/library/x",label:"Movies"},{label:"Film"}]};
+ const trail={source:"Anna",crumbs:[{href:"#/",label:"Home"},{href:"#/libraries",label:"Libraries"},{href:"#/shared/library/x",label:"Movies"},{label:"Film"}]};
  const make=(watch,status="available",files=[file])=>f.h.detail({item:{source:"shared",reference:ref,title:"Film",kind:"movie"},files,delivery_status:status,watch},ref,null,trail);
  const resume=make({position_ms:600000,watched:false});
  assert.match(resume,/class="btnplay" data-shared-play="0">▶ Resume · 600000</);assert.match(resume,/data-shared-start="1">Start over/);assert.match(resume,/Mark watched/);assert.match(resume,/class="playinfo"/);
  assert.match(resume,/Shared by Anna/);assert.match(resume,/class="hero shared-detail"/);assert.match(resume,/class="dhead"/);assert.match(resume,/class="vbadges"/);
- assert.match(resume,/Home<\/a><span class="sep">\/<\/span><a href="#\/shared">Shared libraries<\/a><span class="sep">\/<\/span><a href="#\/shared\/library\/x">Movies<\/a><span class="sep">\/<\/span><span class="cur">Film/);
+ assert.match(resume,/Home<\/a><span class="sep">\/<\/span><a href="#\/libraries">Libraries<\/a><span class="sep">\/<\/span><a href="#\/shared\/library\/x">Movies<\/a><span class="sep">\/<\/span><span class="cur">Film/);
  assert.ok(!resume.includes("Play this version"),"one file has no per-version button");
  const fresh=make({position_ms:0,watched:false});assert.match(fresh,/▶ Play</);assert.ok(!fresh.includes("Start over")&&!fresh.includes("Resume"));
  const seen=make({position_ms:600000,watched:true});assert.match(seen,/▶ Play</);assert.ok(!seen.includes("Start over"));assert.match(seen,/Mark unwatched/);
@@ -451,6 +453,20 @@ test("a shared Plex server without the viewer's link shows the marker and a link
  const page=harness(shareSource(async()=>{throw new Error("must not be read");},[{...ref,availability:"account_link_required"}]));page.context.location.hash=libraryHref("");
  await page.h.view(1);assert.match(page.elements.get("shared-catalogue").innerHTML,/Link Plex account/);
  assert.ok(!page.requests.some(path=>path.startsWith("/shared/imports/")));
+});
+test("Home keeps the tile of a shared Plex server without the viewer's link, leaves its row out and reads nothing of it",async()=>{
+ const rows=[{...ref,source_name:"Friend's Plex",availability:"account_link_required"},{...other,source_name:"Online",availability:"unverified"}];
+ const fixture=harness(async path=>{
+  if(path==="/shared/libraries")return reply({libraries:rows});
+  if(path.includes(ref.import_id))throw new Error("must not be read");
+  if(path.includes("/items?"))return reply({...other,items:[movie(other,"Good title")],next_cursor:null,total:1});
+  return reply({...other,libraries:[{library_id:other.library_id,name:"Good library"}]});
+ });
+ const entry=(key,row)=>({key,kind:"shared_library",import_id:row.import_id,library_id:row.library_id,source_name:row.source_name});
+ const found=[];
+ await fixture.h.home({layout:[entry("waiting-row",rows[0]),entry("row",rows[1])],shortcuts:[entry("waiting-tile",rows[0])]},fixture.capture(),(key,library)=>found.push([key,library.name,library.items?.length]));
+ assert.deepEqual(found.sort(),[["row","Good library",1],["waiting-tile","",undefined]]);
+ assert.ok(!fixture.requests.some(path=>path.includes(ref.import_id)));
 });
 test("a catalogue read refused for the viewer's own Plex account says why and offers the right action",async()=>{
  const cases=[["sharing_plex_viewer_link_required",/link a Plex account it is shared with/,/>Link Plex account</],

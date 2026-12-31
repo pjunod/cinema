@@ -326,6 +326,10 @@ struct PlayerPlaybackInfoSource {
         case "stalls":
             return PlaybackStatsReadings.interruptionsText(accessLog: snapshot.accessStalls, player: controller.stalls)
                 .map { PlaybackInfoReading(value: $0.text) }
+        case "finding":
+            return PictureLagSentence.reading(fallingBehind: controller.pictureKeepsFallingBehind,
+                                              rungs: controller.qualityRungs.map(\.height),
+                                              pictureHeight: Int(controller.presentationSize.height))
         case "subtitles":
             let subtitle = selectedSubtitleParts
             return PlaybackInfoReading(value: subtitle.name, note: subtitle.delivery)

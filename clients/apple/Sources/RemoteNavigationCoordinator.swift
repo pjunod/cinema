@@ -129,6 +129,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
         case .sharedItem(let reference, _): return "item:shared:" + [reference.importId, reference.serverId, reference.catalogueEpoch, reference.libraryId, reference.itemId].joined(separator: "|")
         // The same surfaces are restricted when they are a tab's own root.
         case .page: return "restricted"
+        case .customRow(let id, _): return "library:row:\(id)"
         }
     }
     var rootScope: String {

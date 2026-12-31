@@ -30,6 +30,7 @@ import tv.plurx.app.data.SharedLibraryClient
 import tv.plurx.app.data.SharedPlexAccountLink
 import tv.plurx.app.data.SharedServers
 import tv.plurx.app.data.SharedTitles
+import tv.plurx.app.data.sharedKey
 
 private const val PHONE = "w412dp-h892dp-port-xhdpi"
 
@@ -163,6 +164,20 @@ class EncoreSharedLibrariesTest {
         rig.press(Key.DirectionCenter)
         rig.await("Films, 312 movies, From Juniper")
         assertFalse(rig.shows(SharedPlexAccountLink.MESSAGE))
+    }
+
+    /** On Home its tile stays, unnamed and not marked away; its row holds nothing. */
+    @Test fun homeDoesNotReadAServerThatWaitsForAPlexAccount() {
+        SharedTitles.signIn()
+        servers["Juniper"].linkRequired = true
+        servers["Lakehouse"].titles = listOf(SharedServers.Title("1", "Paper Lanterns"))
+        val (waiting, linked) = listOf("Juniper", "Lakehouse").map { name -> servers[name].library.let { sharedKey(it.import_id, it.library_id) } }
+        var home = HomeShared()
+        runBlocking { readHomeShared(SharedLibraryClient.forTest(servers.transport), setOf(waiting, linked), setOf(waiting, linked), home) { home = it } }
+        assertEquals("" to "Juniper", home.libraries.getValue(waiting).let { it.name to it.sourceName })
+        assertEquals(emptySet<String>(), home.away)
+        assertEquals(setOf(linked), home.items.keys)
+        assertTrue(servers.asked.none { servers["Juniper"].library.import_id in it })
     }
 
     @Test @Config(qualifiers = PHONE) fun aPhonesCardSaysToLinkAPlexAccount() {

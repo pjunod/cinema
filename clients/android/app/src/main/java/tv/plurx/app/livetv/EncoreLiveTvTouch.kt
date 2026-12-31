@@ -8,24 +8,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.VolumeOff
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Fullscreen
-import androidx.compose.material.icons.filled.MoreHoriz
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -41,8 +34,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tv.plurx.app.remote.RemoteChoice
@@ -78,9 +71,13 @@ internal fun EncoreLiveTvSegments(shown: LiveTvView, onView: (LiveTvView) -> Uni
 
 /** Live, or paused behind it, on the picture's corner. */
 @Composable
-internal fun BoxScope.EncoreLiveBadge(paused: Boolean, live: String = "LIVE", dot: Boolean = true) {
+internal fun BoxScope.EncoreLiveBadge(paused: Boolean, live: String = "LIVE", dot: Boolean = true, inset: Dp = 16.dp) =
+    EncoreLiveTag(paused, Modifier.align(Alignment.TopStart).padding(inset), live, dot)
+
+@Composable
+internal fun EncoreLiveTag(paused: Boolean, modifier: Modifier = Modifier, live: String = "LIVE", dot: Boolean = true) {
     Row(
-        Modifier.align(Alignment.TopStart).padding(16.dp).background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.72f), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
+        modifier.background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.72f), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (dot) Box(Modifier.size(7.dp).background(if (paused) Color.White else MaterialTheme.colorScheme.error, CircleShape))
@@ -112,61 +109,36 @@ internal fun BoxScope.EncorePictureTitle(
     }
 }
 
-/** The picture's place while a channel is on its way. */
-@Composable
-internal fun EncorePictureWait(message: String, modifier: Modifier = Modifier) {
-    Box(modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black), contentAlignment = Alignment.Center) {
-        Text(message, color = Color.White, fontSize = 15.sp, lineHeight = 21.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(24.dp))
-    }
-}
-
-/** One button under a picture; [primary] is the page's one main action, in amber. */
-internal class EncoreControl(val icon: ImageVector, val label: String, val primary: Boolean = false, val enabled: Boolean = true, val act: () -> Unit)
+/** One button under a picture; [primary] is the page's one main action, in amber. [markOnly] shows its icon alone and is called by its label. */
+internal class EncoreControl(
+    val icon: ImageVector, val label: String, val primary: Boolean = false, val enabled: Boolean = true, val markOnly: Boolean = false, val act: () -> Unit,
+)
 
 /** The buttons under a picture: the name under its mark on a phone, beside it on a tablet. */
 @Composable
 internal fun EncoreControlRow(controls: List<EncoreControl>, stacked: Boolean, modifier: Modifier = Modifier) {
     EncoreFitRow(modifier.fillMaxWidth(), gap = if (stacked) 8.dp else 12.dp) {
-        controls.forEach { control ->
-            val shape = encoreCorner()
-            // A phone's main action stands on one line, and wider than its neighbours.
-            val under = stacked && !control.primary
-            val ink = if (control.primary) Palette.onAccent else OnBg
-            val frame = Modifier.height(if (stacked) 56.dp else 48.dp).clip(shape).background(if (control.primary) Palette.accentFill else SurfaceHi)
-                .then(if (control.primary) Modifier else Modifier.border(1.dp, Outline, shape))
-                .clickable(enabled = control.enabled, role = Role.Button, onClick = control.act).alpha(if (control.enabled) 1f else 0.45f)
-                .padding(horizontal = if (under) 4.dp else if (control.primary && stacked) 22.dp else 10.dp)
-            val text = @Composable { Text(control.label, color = ink, fontSize = if (under) 12.sp else 15.sp, fontWeight = if (control.primary) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1) }
-            if (under) Column(frame, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)) {
-                Icon(control.icon, contentDescription = null, tint = ink, modifier = Modifier.size(20.dp)); text()
-            } else Row(frame, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)) {
-                Icon(control.icon, contentDescription = null, tint = ink, modifier = Modifier.size(20.dp)); text()
-            }
-        }
+        controls.forEach { EncoreControlButton(it, stacked) }
     }
 }
 
-/** Live TV's Pause, Mute, Full screen and More. */
 @Composable
-internal fun EncoreLiveControls(
-    playing: Boolean,
-    paused: Boolean,
-    muted: Boolean,
-    stacked: Boolean,
-    onTogglePause: () -> Unit,
-    onToggleMute: () -> Unit,
-    onFullscreen: () -> Unit,
-    onMore: () -> Unit,
-    modifier: Modifier = Modifier,
-) = EncoreControlRow(
-    listOf(
-        EncoreControl(if (paused) Icons.Filled.PlayArrow else Icons.Filled.Pause, if (paused) "Play live" else "Pause", enabled = playing, act = onTogglePause),
-        EncoreControl(if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp, if (muted) "Unmute" else "Mute", enabled = playing, act = onToggleMute),
-        EncoreControl(Icons.Filled.Fullscreen, "Full screen", enabled = playing, act = onFullscreen),
-        EncoreControl(Icons.Filled.MoreHoriz, "More", act = onMore),
-    ),
-    stacked, modifier,
-)
+internal fun EncoreControlButton(control: EncoreControl, stacked: Boolean) {
+    val shape = encoreCorner()
+    // A phone's main action stands on one line, and wider than its neighbours.
+    val under = stacked && !control.primary && !control.markOnly
+    val ink = if (control.primary) Palette.onAccent else OnBg
+    // Large text makes a taller button, never a cut word.
+    val frame = Modifier.sizeIn(minWidth = 48.dp, minHeight = if (stacked) 56.dp else 48.dp).clip(shape).background(if (control.primary) Palette.accentFill else SurfaceHi)
+        .then(if (control.primary) Modifier else Modifier.border(1.dp, Outline, shape))
+        .clickable(enabled = control.enabled, role = Role.Button, onClick = control.act).alpha(if (control.enabled) 1f else 0.45f)
+        .padding(horizontal = if (control.markOnly) 14.dp else if (under) 4.dp else if (control.primary && stacked) 22.dp else 10.dp)
+    val mark = @Composable { Icon(control.icon, contentDescription = control.label.takeIf { control.markOnly }, tint = ink, modifier = Modifier.size(20.dp)) }
+    val text = @Composable { Text(control.label, color = ink, fontSize = if (under) 12.sp else 15.sp, fontWeight = if (control.primary) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1) }
+    if (control.markOnly) Box(frame, contentAlignment = Alignment.Center) { mark() }
+    else if (under) Column(frame, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)) { mark(); text() }
+    else Row(frame, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)) { mark(); text() }
+}
 
 /** What is on and what follows it, beside a tablet's channel list. */
 @Composable
@@ -218,7 +190,6 @@ internal fun encoreLiveMore(
     onMute: (() -> Unit)? = null,
     onInfo: (() -> Unit)? = null,
     onPip: (() -> Unit)? = null,
-    onStop: (() -> Unit)? = null,
     onSearch: (() -> Unit)? = null,
     favoritesOnly: Boolean = false,
     onFavorites: (() -> Unit)? = null,
@@ -234,7 +205,6 @@ internal fun encoreLiveMore(
         onInfo?.let { add("info", "Playback info", act = it) }
         onPip?.let { add("pip", "Picture in picture", act = it) }
     }
-    if (state.playing || state.busy && state.watching != null) onStop?.let { add("stop", "Stop", "Frees the tuner", it) }
     dvr.indicatorLabel()?.let { add("activity", "Recording activity", it, onActivity) }
     if (!state.busy) add("refresh", "Refresh channels", act = onRefresh)
     add("protected", if (hideProtected) "Show protected channels" else "Hide protected channels", "Channels this server cannot play", onProtected)

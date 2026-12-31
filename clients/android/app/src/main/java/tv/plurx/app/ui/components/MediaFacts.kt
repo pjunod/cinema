@@ -340,14 +340,11 @@ internal fun itemResolutionFact(height: Long?): MediaFact? {
  * Uses both edges so 1080×1920 stays 1080p and cropped 3840-wide video stays 4K.
  */
 internal fun resolutionLabel(width: Long?, height: Long?): String? {
-    val w = width?.takeIf { it > 0 }
-    val h = height?.takeIf { it > 0 }
-    val shortEdge = when {
-        w != null && h != null -> min(w, h)
-        h != null -> h
-        else -> w
-    } ?: return null
-    val longEdge = if (w != null && h != null) maxOf(w, h) else shortEdge
+    // A width alone says nothing: read as the short edge, 1920 would be 4K.
+    val h = height?.takeIf { it > 0 } ?: return null
+    val w = width?.takeIf { it > 0 } ?: h
+    val shortEdge = min(w, h)
+    val longEdge = maxOf(w, h)
     return when {
         longEdge >= 3_200 || shortEdge >= 1_700 -> "4K"
         longEdge >= 2_300 || shortEdge >= 1_300 -> "1440p"

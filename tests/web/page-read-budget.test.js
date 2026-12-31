@@ -108,7 +108,7 @@ test("saving a new row twice sends one create and moving it saves one entry", as
     location: {hash: "#/"},
   });
   vm.runInContext(source + `
-    HOME_EDIT={entries:[{key:"recently_added",hidden:false}],rows:[]};
+    HOME_EDIT={entries:[{key:"recently_added",hidden:false}],shortcuts:[],libraries:[],destinations:[],rows:[]};
     ROW_EDIT={id:null,title:"Trips",scope:"private",spec:{all_of:[{tag:7}]},saving:false};
   `, context);
 
@@ -136,28 +136,21 @@ test("saving a new row twice sends one create and moving it saves one entry", as
   assert.equal(renders, rendersBeforeNavigation, "a save that finishes after navigation cannot refresh the new route");
 });
 
-test("Home uses one fixed preview batch and preserves category grouping", async () => {
+test("Home uses one fixed preview batch and keeps every library its own section", async () => {
   const libraries = Array.from({ length: 14 }, (_, index) => ({
     id: index + 1,
     name: `Library ${index + 1}`,
     kind: index % 2 === 0 ? "movies" : "shows",
   }));
-  const homeGroup = () => "category";
-  const libCategory = (lib) => lib.kind === "movies"
-    ? { key: "movie", name: "Movies" }
-    : { key: "show", name: "TV Shows" };
-  const catOrder = (key) => key === "movie" ? 0 : 1;
   const buildHomeSections = new Function(
-    "homeGroup", "libCategory", "catOrder",
     `${shippedSource("buildHomeSections")}; return buildHomeSections;`,
-  )(homeGroup, libCategory, catOrder);
+  )();
   const page = buildHomeSections({ libraries: libraries.map((library) => ({
     library, items: [{ id: library.id * 10 }], total: 1,
   })) });
-  assert.deepEqual(page.sections.map((section) => section.key), ["movie", "show"]);
-  assert.equal(page.sections[0].total, 7);
-  assert.deepEqual(page.sections[0].items.map((item) => item.id), [10, 30, 50, 70, 90, 110, 130]);
-  assert.deepEqual(page.sections[1].items.map((item) => item.id), [20, 40, 60, 80, 100, 120, 140]);
+  assert.deepEqual(page.sections.map((section) => section.key), libraries.map((library) => String(library.id)));
+  assert.equal(page.sections[13].href, "#/library/14");
+  assert.equal(page.sections[13].total, 1);
   const source = shippedSource("viewHome");
   assert.match(source, /api\("\/hubs"\)/);
   assert.match(source, /api\("\/home\/previews"\)/);
@@ -673,13 +666,14 @@ test("Home render generations refuse out-of-order route completions", async () =
   const phases = [];
   const api = (url) => new Promise((resolve, reject) => requests.push({ url, resolve, reject }));
   const harness = new Function(
-    "document", "location", "api", "homeGroup", "buildHomeSections", "layoutChrome", "layoutView", "wireRails", "restoreScroll", "setPagePhase", "registerLayoutPresentation", "homeRowsArrived", "bingeHomeRail", "bingeWatchHome", "titleLogoKeep",
+    "document", "location", "api", "buildHomeSections", "layoutChrome", "layoutView", "wireRails", "restoreScroll", "setPagePhase", "registerLayoutPresentation", "homeRowsArrived", "bingeHomeRail", "bingeWatchHome", "titleLogoKeep",
     `let PAGE_RENDER_GENERATION=0,PHOTO_SET=[],LB_AT=-1;
      ${shippedTopLevelSource("viewHome")};
+     ${shippedTopLevelSource("homeHydrateShared")};
      return {viewHome,navigate:(hash)=>{location.hash=hash;PAGE_RENDER_GENERATION++;}};`,
   )(
-    document, location, api, () => "share",
-    (batch, group) => ({ libs: batch.libraries.map((row) => row.library), group, sections: batch.libraries }),
+    document, location, api,
+    (batch) => ({ libs: batch.libraries.map((row) => row.library), sections: batch.libraries }),
     (_, inner) => { main.innerHTML = inner; }, (_, page) => JSON.stringify(page),
     () => {}, () => {}, (_, generation, phase) => phases.push({ generation, phase }), () => {},
     (page, value) => { page.homeRows = value; return false; },

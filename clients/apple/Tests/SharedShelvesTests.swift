@@ -302,6 +302,25 @@ final class SharedShelvesTests: XCTestCase {
         XCTAssertFalse(model.sharedServers[0].linkRequired)
     }
 
+    /// On Home its tile stays, under its server's name; its row holds nothing.
+    func testHomeDoesNotReadAServerThatWaitsForAPlexAccount() async throws {
+        var waiting = Self.juniper(); waiting.state = .linkRequired
+        let linked = Self.lakehouse()
+        serve(Servers(peers: [waiting, linked]))
+        let model = model()
+        func entry(_ peer: Peer) throws -> HomeLayoutEntry {
+            let library = try XCTUnwrap(peer.libraries.first).id
+            return HomeLayoutEntry(key: "shared:\(peer.importId):\(library)", importId: peer.importId, sharedLibraryId: library)
+        }
+        let entries = [try entry(waiting), try entry(linked)]
+        await model.loadHomeShared(HomeRows(layout: entries, shortcuts: entries))
+        let tile = try XCTUnwrap(model.homeShared[entries[0].key])
+        XCTAssertFalse(tile.named)
+        XCTAssertEqual(tile.items, [])
+        XCTAssertEqual(model.homeShared[entries[1].key]?.named, true)
+        XCTAssertFalse(SharedShelvesHTTP.requests.contains { $0.contains(waiting.importId) })
+    }
+
     func testASlowServerHoldsUpNothingElse() async throws {
         var slow = Self.juniper(); slow.delay = 4
         serve(Servers(peers: [slow, Self.lakehouse()]))
