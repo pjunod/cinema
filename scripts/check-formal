@@ -1375,10 +1375,16 @@ def mapping_inputs(mapping: dict[str, Any], package: str = "durable-jobs") -> tu
         except RunnerError as exc:
             drift.append(str(exc))
 
+    source_mapping = mapping.get("source_mapping")
+    if "review_basis" in mapping or (isinstance(source_mapping, dict) and "review_basis" in source_mapping):
+        # One line that every review edited made every two such branches conflict.
+        drift.append(
+            "review_basis is retired; record the review as its own file, "
+            f"{package_spec(package)['model_dir']}/reviews/<YYYY-MM-DD>-<slug>.md (formal/README.md)"
+        )
     if package == "worker-refinement":
         drift.extend(worker_correspondence_inputs(mapping, hashes))
         return drift, hashes
-    source_mapping = mapping.get("source_mapping")
     if not isinstance(source_mapping, dict) or source_mapping.get("status") != "reviewed":
         drift.append("authority source mapping is pending review")
         return drift, hashes
@@ -1588,8 +1594,9 @@ def item_pins(package: str, write: bool) -> int:
     """Report each source row whose item pin is absent or stale; --write records the current pins.
 
     Writing a pin is not the review: `check-mapping` names the items that
-    drifted, the reviewer reads those items, and the mapping's review basis
-    says what was concluded. This command only does the arithmetic.
+    drifted, the reviewer reads those items, and a new file in the package's
+    reviews/ folder says what was concluded. This command only does the
+    arithmetic.
     """
     spec = package_spec(package)
     mapping_path = repo_file(spec["mapping"], "runner mapping")

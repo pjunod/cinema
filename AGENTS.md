@@ -41,6 +41,10 @@ decides what a session costs. Every agent working here, Claude or GPT:
   edit instead of reading the whole file first. Status goes in your effort's
   own `docs/status/<YYYY-MM-DD>-<slug>.md`; `docs/status/STATUS.md` is
   generated from those files ([docs/status/README.md](docs/status/README.md)).
+- **A formal mapping review is a new file**,
+  `formal/<package>/reviews/<YYYY-MM-DD>-<slug>.md`, never a field in
+  `mapping.json` or a section on a shared page
+  ([formal/README.md](formal/README.md#how-to-record-a-review)).
 - **Never edit `CHANGELOG.md`.** A pull request into `main` carries its entries
   in its description, one `Changelog: <Section> — <entry>` line each (or
   `Changelog: none`); paperwork refuses a description without the field and a
