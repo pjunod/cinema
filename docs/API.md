@@ -1441,6 +1441,12 @@ its own language. **Compare it as UTF-8 bytes** — that is SQLite's BINARY
 collation — and not with a locale-aware or case-insensitive compare, which
 disagrees with the server on accented and non-Latin titles.
 
+`resolution` is a size class, not a pixel count: the greatest standard height
+(2160, 1440, 1080, 720, 480, or the short edge below that) among the item's
+files. Both edges decide it, so a 3840×1600 film is `2160`. `media.height` is
+the same number. A client labels it and never needs the width; the exact raster
+is `width` and `height` on each file.
+
 `resolution` is carried by movies and home videos only, and the `resolution`
 sort ranks every other kind at -1 — the value a merging client reads from an
 absent `resolution`. That includes a root-level photo in a Home library, which

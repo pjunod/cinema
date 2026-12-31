@@ -16,6 +16,75 @@
 use crate::domain::AudioStream;
 use serde::Serialize;
 
+/// The standard picture height a coded raster belongs to, as SQL over a `files`
+/// row whose columns carry the literal prefix `$f` (`""` or `"f."`).
+///
+/// This is the one rule for what a title's `resolution` is. A bare pixel height
+/// cannot say it: a 2.40:1 film is 3840x1600, which is a 2160p picture that
+/// reads as 1440p or 1080p by height alone. So both edges decide, with the
+/// thresholds the file badges use (`resLabel` in `web/detail/helpers.js`), and
+/// what comes out is the nominal height (2160, 1440, 1080, 720, 480). Below
+/// those it is the short edge itself, and unknown stays NULL.
+///
+/// SQL, not Rust, because library pages sort and page by it. [`standard_height`]
+/// is the same rule for a file already in memory; a test holds them together.
+macro_rules! standard_height_sql {
+    ($f:literal) => {
+        concat!(
+            "(CASE WHEN COALESCE(", $f, "height, 0) <= 0 THEN NULL",
+            " WHEN MAX(COALESCE(", $f, "width, 0), ", $f, "height) >= 3200",
+            " OR ", $crate::mediafacts::standard_height_sql!(@short $f), " >= 1700 THEN 2160",
+            " WHEN MAX(COALESCE(", $f, "width, 0), ", $f, "height) >= 2300",
+            " OR ", $crate::mediafacts::standard_height_sql!(@short $f), " >= 1300 THEN 1440",
+            " WHEN MAX(COALESCE(", $f, "width, 0), ", $f, "height) >= 1600",
+            " OR ", $crate::mediafacts::standard_height_sql!(@short $f), " >= 900 THEN 1080",
+            " WHEN MAX(COALESCE(", $f, "width, 0), ", $f, "height) >= 1100",
+            " OR ", $crate::mediafacts::standard_height_sql!(@short $f), " >= 650 THEN 720",
+            " WHEN MAX(COALESCE(", $f, "width, 0), ", $f, "height) >= 700",
+            " OR ", $crate::mediafacts::standard_height_sql!(@short $f), " >= 400 THEN 480",
+            " ELSE ", $crate::mediafacts::standard_height_sql!(@short $f), " END)"
+        )
+    };
+    // The short edge; the height alone when the width is unknown.
+    (@short $f:literal) => {
+        concat!(
+            "(CASE WHEN COALESCE(", $f, "width, 0) > 0 THEN MIN(", $f, "width, ", $f,
+            "height) ELSE ", $f, "height END)"
+        )
+    };
+}
+pub(crate) use standard_height_sql;
+
+/// `ORDER BY` for one item's files, best version first. The files list a client
+/// opens and plays from and the one file [`MediaFacts`] describes both use it,
+/// so a card never advertises a different version from the one its page opens.
+/// The path makes it total.
+macro_rules! best_file_order_sql {
+    () => {
+        concat!(
+            "COALESCE(",
+            $crate::mediafacts::standard_height_sql!(""),
+            ", 0) DESC, COALESCE(height, 0) DESC, COALESCE(bitrate, 0) DESC, path ASC"
+        )
+    };
+}
+pub(crate) use best_file_order_sql;
+
+/// [`standard_height_sql`] for a file already in memory.
+pub fn standard_height(width: Option<i64>, height: Option<i64>) -> Option<i64> {
+    let height = height.filter(|h| *h > 0)?;
+    let width = width.filter(|w| *w > 0).unwrap_or(height);
+    let (short, long) = (width.min(height), width.max(height));
+    Some(match () {
+        () if long >= 3_200 || short >= 1_700 => 2_160,
+        () if long >= 2_300 || short >= 1_300 => 1_440,
+        () if long >= 1_600 || short >= 900 => 1_080,
+        () if long >= 1_100 || short >= 650 => 720,
+        () if long >= 700 || short >= 400 => 480,
+        () => short,
+    })
+}
+
 /// One item's aggregate row: the totals over all its files, plus the columns
 /// of the single **best** file (see [`MediaFacts`] for what "best" means and
 /// why the descriptive fields all come from one file rather than a union).
@@ -45,11 +114,11 @@ pub struct FactsRow {
 ///   Sum, not max — the question these answer is "what does this title cost me
 ///   on disk", and a two-version movie costs both versions.
 /// * `video` / `height` / `dr` / `audio` / `container` all describe **one**
-///   file: the best one. Best = greatest height (the same rule the existing
-///   `resolution` badge uses via `MAX(height)`, so the two can never disagree),
-///   then greatest bitrate (a remux beats a re-encode at equal height), then
-///   greatest size, then lowest file id — the last two only so the answer is
-///   stable across page loads instead of flickering between equal versions.
+///   file: the best one, first under `best_file_order_sql`. That is greatest
+///   standard height (the rule the `resolution` badge uses, so the two can
+///   never disagree), then the taller raster, then greatest bitrate (a remux
+///   beats a re-encode at equal height), then path, so the answer is stable
+///   across page loads and is the version the item's own page opens on.
 /// * They come from one file *together*, never a per-field union across files.
 ///   A union would let the block claim "2160p · DV · TrueHD 7.1" for an item
 ///   where no single file is all three, and a client that offers to play what
@@ -62,8 +131,9 @@ pub struct MediaFacts {
     pub bytes: i64,
     /// Best file's video codec, display-cased: "HEVC", "H.264", "AV1".
     pub video: Option<String>,
-    /// Best file's height in pixels — equal to the list's `resolution` by
-    /// construction, since both are the maximum height over the item's files.
+    /// Best file's standard height (2160 for a 3840x1600 film) — equal to the
+    /// list's `resolution` by construction: both are the greatest
+    /// `standard_height_sql` over the item's files.
     pub height: Option<i64>,
     /// Best file's coarse HDR type, spelled exactly as `MediaFile.hdr` and
     /// `FileDto.hdr` spell it: `dolby_vision` | `hdr10` | `hlg`, absent for
