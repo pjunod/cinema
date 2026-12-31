@@ -463,6 +463,25 @@ impl Event {
         valid(self.facts.len() <= 16, "fact count")?;
         for (k, v) in &self.facts {
             let allowed = match k.as_str() {
+                "terminal_cause" => {
+                    self.domain == "producer"
+                        && self.kind == "terminal"
+                        && v.as_str().is_some_and(|s| {
+                            [
+                                "client_release",
+                                "superseded",
+                                "admin_stop",
+                                "revoked",
+                                "replaced",
+                                "authority_fenced",
+                                "control_expired",
+                                "startup_expired",
+                                "pause_expired",
+                                "unknown",
+                            ]
+                            .contains(&s)
+                        })
+                }
                 "duration_ms"
                 | "playhead_ms"
                 | "headroom_ms"
