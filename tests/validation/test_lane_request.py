@@ -9,12 +9,13 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from validation.lane_request import LABEL_ACTIONS, requested, scope  # noqa: E402
+from validation.lane_request import LABEL_ACTIONS, family, requested, scope  # noqa: E402
 
 WORKFLOW = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
 SCOPE_LINES = ["rust=true", "apple=false", "web_layout=true", "docs_only=false"]
@@ -115,6 +116,72 @@ class RequestedCase(unittest.TestCase):
                                     env={**os.environ, "GITHUB_EVENT_PATH": str(path)})
         self.assertIn("lane_requested=true", result.stdout.splitlines())
         self.assertIn("rust=true", result.stdout.splitlines())
+
+
+def batch_event(labels=("lane-apple",), ref="lane-batch/b-7", **options):
+    payload = event(labels=labels, **options)
+    payload["pull_request"]["head"] = {"ref": ref}
+    return payload
+
+
+class FamilyCase(unittest.TestCase):
+    """A combined run of the Apple job alone (docs/ci/REQUESTED-LANE.md, "Job families")."""
+
+    COMPILE = ["rust=true", "web_layout=true", "android_jvm=true", "apple=true", "desktop_macos=false"]
+
+    def test_only_a_ready_batch_pull_request_with_the_family_label_alone_asks_for_it(self):
+        self.assertEqual(family(batch_event()), "apple")
+        for payload in (batch_event(ref="claude/x"), batch_event(labels=("lane-apple", "lane")),
+                        batch_event(labels=()), batch_event(draft=True), batch_event(action="synchronized"),
+                        event(labels=("lane-apple",)), {}, None):
+            with self.subTest(payload=payload):
+                self.assertEqual(family(payload), "")
+
+    def test_a_family_run_keeps_the_apple_surfaces_and_switches_every_other_off(self):
+        values = dict(line.split("=", 1) for line in scope(self.COMPILE, batch_event(), AFFECTED))
+        self.assertEqual((values.pop("lane_family"), values.pop("lane_requested"), values.pop("apple")),
+                         ("apple", "true", "true"))
+        self.assertEqual(set(values.values()), {"false"}, values)
+        self.assertIn("rust_units", values)
+        self.assertIn("preflight", values)
+
+    def test_the_label_on_an_ordinary_branch_changes_nothing(self):
+        plain = scope(self.COMPILE, batch_event(ref="claude/x", labels=()), AFFECTED)
+        self.assertEqual(scope(self.COMPILE, batch_event(ref="claude/x"), AFFECTED), plain)
+
+    def test_a_requested_run_is_never_a_family_run_and_the_reverse(self):
+        for payload in (batch_event(), batch_event(labels=("lane", "lane-apple"))):
+            values = dict(line.split("=", 1) for line in scope(self.COMPILE, payload, AFFECTED))
+            self.assertEqual(values["lane_family"] == "", requested(payload))
+
+    def test_a_family_run_can_never_open_the_promotion_gate(self):
+        self.assertIn("needs.scope.outputs.lane_family == ''", condition("promotion_gate"))
+        self.assertIn("needs.scope.outputs.lane_family == 'apple'", condition("family_gate"))
+        self.assertIn("lane_family: ${{ steps.scope.outputs.lane_family }}", job_block("scope"))
+
+    def test_the_label_starts_the_workflow_only_on_a_batch_branch(self):
+        self.assertRegex(" ".join(condition("paperwork").split()),
+                         r"contains\(github\.event\.pull_request\.labels\.\*\.name, 'lane-apple'\) && "
+                         r"startsWith\(github\.event\.pull_request\.head\.ref, 'lane-batch/'\)")
+
+    def gate(self, **change) -> int:
+        block = job_block("family_gate")
+        script = textwrap.dedent(block.split("        run: |\n", 1)[1].split("      - name:", 1)[0])
+        env = {"PAPERWORK_RESULT": "success", "SCOPE_RESULT": "success", "STRUCTURE_RESULT": "success",
+               "APPLE_RESULT": "success", "APPLE_RECEIPTS_RESULT": "success", "APPLE_ALL_ADOPTED": "false", **change}
+        self.assertEqual(set(re.findall(r"^          ([A-Z_]+):", block, re.M)), set(env))
+        return subprocess.run(["bash", "-e", "-c", script], env={**os.environ, **env}, capture_output=True).returncode
+
+    def test_the_family_gate_passes_only_on_apple_work_that_ran_or_was_adopted(self):
+        self.assertEqual(self.gate(), 0)
+        self.assertEqual(self.gate(APPLE_RESULT="skipped", APPLE_ALL_ADOPTED="true"), 0)
+        for change in ({"APPLE_RESULT": "failure"}, {"APPLE_RESULT": "cancelled"}, {"APPLE_RESULT": "skipped"},
+                       {"APPLE_RESULT": "skipped", "APPLE_RECEIPTS_RESULT": "failure", "APPLE_ALL_ADOPTED": "true"},
+                       {"APPLE_RESULT": "skipped", "APPLE_RECEIPTS_RESULT": "skipped", "APPLE_ALL_ADOPTED": ""},
+                       {"APPLE_RESULT": ""}, {"PAPERWORK_RESULT": "failure"}, {"SCOPE_RESULT": "skipped"},
+                       {"STRUCTURE_RESULT": "failure"}):
+            with self.subTest(change=change):
+                self.assertNotEqual(self.gate(**change), 0)
 
 
 class WorkflowCase(unittest.TestCase):
