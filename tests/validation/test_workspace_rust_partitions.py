@@ -237,7 +237,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 commands.append(command)
                 self.assertTrue(check)
                 scratch = Path(env["TMPDIR"])
-                self.assertEqual(scratch.parent, root / "target")
+                self.assertEqual(scratch.parent, output)
                 self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
                 filesystem.assert_called_once_with(str(scratch))
                 disk.assert_called_once_with(str(scratch))
@@ -259,7 +259,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 self.assertEqual(partition, name)
                 self.assertNotIn(release.workspace.RUNNER_VARIABLE, env)
                 scratch = Path(env["TMPDIR"])
-                self.assertEqual(scratch.parent, root / "target")
+                self.assertEqual(scratch.parent, output)
                 scratch.joinpath("fixture").touch()
                 output.joinpath("daemon-cases.json").write_text(json.dumps(self.daemon_cases(name)))
 
@@ -290,12 +290,26 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 expected_receipt["daemon_cases"] = self.daemon_cases(name)
             self.assertEqual(receipt, expected_receipt)
 
+    def test_scratch_leaves_room_for_a_daemon_socket_in_the_ci_checkout(self):
+        # crates/plurxd/tests/sharing_daemon_restart.rs refuses a longer path.
+        socket = "/xxxx/r/sharing-node/tailscaled.sock"
+        output = Path("/workspace/noirr/plurx") / release.OUTPUT.relative_to(release.workspace.ROOT)
+        with tempfile.TemporaryDirectory() as temp:
+            for name in release.PARTITIONS:
+                with self.subTest(name), \
+                        patch.object(release, "identity", return_value={}), \
+                        patch.object(release, "OUTPUT", Path(temp) / name), \
+                        patch.object(release, "require_custody_filesystem",
+                                     side_effect=InterruptedError) as filesystem:
+                    with self.assertRaises(InterruptedError):
+                        release.run_partition(name)
+                    scratch = output / Path(filesystem.call_args.args[0]).name
+                    self.assertLessEqual(len(f"{scratch}{socket}"), 103)
+
     def test_unsupported_checkout_scratch_fails_before_cargo_and_cleans_up(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            output = root / "target/validation/official-rust"
+            output = Path(temp) / "official-rust"
             with patch.object(release, "identity", return_value={}), \
-                    patch.object(release.workspace, "ROOT", root), \
                     patch.object(release, "OUTPUT", output), \
                     patch.object(release.sys, "platform", "linux"), \
                     patch.object(release.subprocess, "check_output", return_value="794c7630 overlayfs") as stat, \
@@ -307,20 +321,6 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
             run.assert_not_called()
             compiled_targets.assert_not_called()
             self.assertEqual(list(output.iterdir()), [])
-            self.assertEqual([path.name for path in (root / "target").iterdir()], ["validation"])
-
-    def test_partition_scratch_leaves_room_for_a_fixture_socket(self):
-        """`sharing_daemon_restart` refuses a socket path over 103 characters."""
-        with patch.object(release, "identity", return_value={}), \
-                patch.object(release.workspace, "ROOT", Path("/workspace/noirr/plurx")), \
-                patch.object(Path, "mkdir"), \
-                patch.object(release.tempfile, "TemporaryDirectory", side_effect=RuntimeError) as scratch:
-            with self.assertRaises(RuntimeError):
-                release.run_partition("core")
-        made = scratch.call_args.kwargs
-        directory = made["dir"] / (made["prefix"] + "x" * 8)
-        socket = directory / "tgJW/r/sharing-node/tailscaled.sock"
-        self.assertLessEqual(len(str(socket)), 103)
 
     def test_runner_only_executes_assigned_binary_and_rejects_a_failed_target(self):
         with tempfile.TemporaryDirectory() as temp:
