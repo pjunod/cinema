@@ -127,8 +127,37 @@ struct EncoreAboutShelfText: View {
 #if os(iOS)
 enum EncoreAboutSheetMetrics {
     static let barHeight: CGFloat = 34
-    /// The words' room: a phone on its side has little, everything else more.
-    static func height(compact: Bool) -> CGFloat { compact ? 132 : 188 }
+    /// The most room the words take: a phone on its side has little,
+    /// everything else more. Shorter words take only what they need.
+    static func limit(compact: Bool) -> CGFloat { compact ? 132 : 240 }
+    /// The words' room for their own height, within the limit.
+    static func height(natural: CGFloat, compact: Bool) -> CGFloat {
+        let limit = limit(compact: compact)
+        return natural > 0 ? min(natural, limit) : limit
+    }
+    /// How far the picture rises with the words: as far as they show, while
+    /// there is empty screen above it under the heading. A picture that fills
+    /// the screen, as on a phone on its side, has none and stays put.
+    static func lift(revealed: CGFloat, bounds: CGSize, videoAspect: CGFloat?, top: CGFloat) -> CGFloat {
+        guard revealed > 0, bounds.width > 0, bounds.height > 0, let videoAspect, videoAspect > 0 else { return 0 }
+        let picture = PlaybackInfoRefit.aspectFit(aspect: videoAspect, in: CGRect(origin: .zero, size: bounds))
+        return max(0, min(revealed, picture.minY - top))
+    }
+    /// The heading's height under the top safe area.
+    static let heading: CGFloat = 64
+    /// Lines of words stay a readable length on a wide screen.
+    static let readableWidth: CGFloat = 640
+}
+
+/// How much of the words is showing, for the player to lift the picture by.
+struct EncoreAboutRevealed: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct EncoreAboutSheetHeight: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 /// The bar at the foot of the controls and the words it pulls up. The bar
@@ -144,8 +173,11 @@ struct EncoreAboutSheet: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var drag: CGFloat?
+    @State private var natural: CGFloat = 0
 
-    private var height: CGFloat { EncoreAboutSheetMetrics.height(compact: verticalSizeClass == .compact) }
+    private var compact: Bool { verticalSizeClass == .compact }
+    private var height: CGFloat { EncoreAboutSheetMetrics.height(natural: natural, compact: compact) }
+    private var scrolls: Bool { natural > EncoreAboutSheetMetrics.limit(compact: compact) }
     private var shown: CGFloat {
         EncorePlayerAbout.revealed(open: open, translation: drag ?? 0, height: height)
     }
@@ -160,6 +192,7 @@ struct EncoreAboutSheet: View {
                 .opacity(shown > 0 ? 1 : 0)
                 .accessibilityHidden(!open)
         }
+        .preference(key: EncoreAboutRevealed.self, value: shown)
     }
 
     private var bar: some View {
@@ -199,48 +232,67 @@ struct EncoreAboutSheet: View {
         .accessibilityIdentifier("player-about")
     }
 
+    /// The title and its facts with Start over beside them, then the synopsis
+    /// across the whole width. Words longer than their room scroll, and fade
+    /// at the foot so a cut line reads as more to come.
     private var words: some View {
-        HStack(alignment: .top, spacing: 16) {
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(text.title).font(.system(size: 15, weight: .bold)).lineLimit(2)
-                    if let facts = text.facts {
-                        Text(facts).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.75)).lineLimit(2)
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(text.title).font(.system(size: 16, weight: .bold)).lineLimit(2)
+                        if let facts = text.facts {
+                            Text(facts).font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.72)).lineLimit(2)
+                        }
                     }
-                    Text(text.synopsis)
-                        .font(.system(size: 14))
-                        .lineSpacing(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // Not there at all while the words are away, so nothing reaches it.
+                    if let startOver, shown > 0 {
+                        Button(action: startOver) { Label("Start over", systemImage: "arrow.counterclockwise") }
+                            .buttonStyle(EncoreAboutSheetButtonStyle())
+                            .accessibilityIdentifier("player-about-start-over")
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("player-about-text")
+                .frame(minHeight: 44)
+                Text(text.synopsis)
+                    .font(.system(size: 14))
+                    .lineSpacing(3)
+                    .foregroundStyle(.white.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: EncoreAboutSheetMetrics.readableWidth, alignment: .leading)
             }
-            if let startOver {
-                Button("Start over", action: startOver)
-                    .buttonStyle(EncoreAboutSheetButtonStyle())
-                    .accessibilityIdentifier("player-about-start-over")
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 8).padding(.bottom, scrolls ? 18 : 10)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("player-about-text")
+            .background(GeometryReader { Color.clear.preference(key: EncoreAboutSheetHeight.self, value: $0.size.height) })
+        }
+        .scrollDisabled(!scrolls)
+        .onPreferenceChange(EncoreAboutSheetHeight.self) { natural = $0 }
+        .mask {
+            LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: scrolls ? 0.82 : 1),
+                                   .init(color: scrolls ? .clear : .black, location: 1)],
+                           startPoint: .top, endPoint: .bottom)
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 12)
-        .padding(.top, 6).padding(.bottom, 8)
+        .padding(.horizontal, 2)
     }
 }
 
-/// An action beside the words, 44 pt tall.
+/// An action beside the title: a small pill in a 44 pt touch target.
 struct EncoreAboutSheetButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 14, weight: .semibold))
+            .font(.system(size: 13, weight: .semibold))
             .lineLimit(1).fixedSize()
             .foregroundStyle(.white)
-            .padding(.horizontal, 16)
-            .frame(minHeight: 44)
+            .padding(.horizontal, 12)
+            .frame(height: 34)
             .background(Palette.playerChrome.opacity(0.68), in: Capsule())
             .overlay { Capsule().stroke(.white.opacity(0.3), lineWidth: 1) }
-            .contentShape(Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }

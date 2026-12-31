@@ -888,6 +888,10 @@ struct PlayerView: View {
     @EnvironmentObject private var remotePlayback: RemotePlaybackAdapter
     @State private var remoteOwner = UUID()
     @State private var encoreBottomStrip: CGFloat = 0
+    #if os(iOS)
+    /// How much of About's words is showing under the controls.
+    @State private var aboutRevealed: CGFloat = 0
+    #endif
     @State private var remoteTrackMenu: CinemaRemoteTrackKind?
     @State private var networkPreview = RemotePreviewOwnership()
     @Environment(\.dismiss) private var dismiss
@@ -1009,7 +1013,7 @@ struct PlayerView: View {
                     controller.updatePresentationTarget(widthPx: width, heightPx: height)
                 },
                 captionClearance: playbackInfoCaptionClearance,
-                bottomChromeHeight: showStats || pictureInPicture.isActive ? 0 : encoreBottomStrip
+                bottomChromeHeight: showStats || pictureInPicture.isActive ? 0 : max(0, encoreBottomStrip - aboutLift)
             )
                 .ignoresSafeArea()
                 // The panel refits the picture by transform alone, so the
@@ -1149,6 +1153,9 @@ struct PlayerView: View {
         .marqueeDarkGround()
         #if os(iOS)
         .onPreferenceChange(EncoreBottomStripHeight.self) { encoreBottomStrip = $0 }
+        #if os(iOS)
+        .onPreferenceChange(EncoreAboutRevealed.self) { aboutRevealed = $0 }
+        #endif
         .modifier(EncoreSubtitlePresentation(presented: compactSubtitles, scope: remoteScope + ":tracks",
                                              trackCount: controller.subtitles.count, choices: { panelChoices(.subtitles) },
                                              onDismiss: finishTrackPanel))
@@ -1885,10 +1892,25 @@ struct PlayerView: View {
         return size.width > 0 && size.height > 0 ? size.width / size.height : nil
     }
 
+    private var aboutLift: CGFloat {
+        #if os(iOS)
+        EncoreAboutSheetMetrics.lift(revealed: controlsVisible ? aboutRevealed : 0, bounds: playerFrame.size,
+                                     videoAspect: playbackVideoAspect,
+                                     top: playerFrame.safeTop + EncoreAboutSheetMetrics.heading)
+        #else
+        0
+        #endif
+    }
+
     /// The picture's refit while the panel is open; identity otherwise and on
     /// a television, where the picture stays full-bleed.
     private var playbackInfoRefit: PlaybackInfoRefit {
-        guard showStats, !lifecycle.isTearingDown else { return .identity }
+        guard !lifecycle.isTearingDown else { return .identity }
+        guard showStats else {
+            // About's words push the controls up; the picture goes with them
+            // where there is room, so nothing more of it is covered.
+            return aboutLift > 0 ? PlaybackInfoRefit(scale: 1, offset: CGSize(width: 0, height: -aboutLift)) : .identity
+        }
         return PlaybackInfoRefit.fit(bounds: playerFrame.size, videoAspect: playbackVideoAspect,
                                      into: playbackInfoLayout.pictureRegion)
     }

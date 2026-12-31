@@ -45,6 +45,26 @@ final class EncorePlayerAboutTests: XCTestCase {
         XCTAssertTrue(EncorePlayerAbout.settles(open: true, translation: 6, predicted: 9))
     }
 
+    #if os(iOS)
+    func testTheWordsTakeTheirOwnHeightUpToALimit() {
+        XCTAssertEqual(EncoreAboutSheetMetrics.height(natural: 90, compact: false), 90)
+        XCTAssertEqual(EncoreAboutSheetMetrics.height(natural: 400, compact: false), 240)
+        XCTAssertEqual(EncoreAboutSheetMetrics.height(natural: 400, compact: true), 132)
+        // Before they are measured the drag still has somewhere to go.
+        XCTAssertEqual(EncoreAboutSheetMetrics.height(natural: 0, compact: true), 132)
+    }
+
+    func testThePictureRisesWithTheWordsOnlyIntoEmptyScreen() {
+        let upright = CGSize(width: 400, height: 870), side = CGSize(width: 870, height: 400)
+        // A 16:9 picture upright is 225 tall with 322 empty above it.
+        XCTAssertEqual(EncoreAboutSheetMetrics.lift(revealed: 150, bounds: upright, videoAspect: 16.0 / 9, top: 120), 150)
+        XCTAssertEqual(EncoreAboutSheetMetrics.lift(revealed: 240, bounds: upright, videoAspect: 16.0 / 9, top: 120), 202.5)
+        XCTAssertEqual(EncoreAboutSheetMetrics.lift(revealed: 132, bounds: side, videoAspect: 16.0 / 9, top: 64), 0)
+        XCTAssertEqual(EncoreAboutSheetMetrics.lift(revealed: 0, bounds: upright, videoAspect: 16.0 / 9, top: 120), 0)
+        XCTAssertEqual(EncoreAboutSheetMetrics.lift(revealed: 150, bounds: upright, videoAspect: nil, top: 120), 0)
+    }
+    #endif
+
     func testTheAboutControlsAreNotPlacesFocusReturnsTo() {
         for control in [PlayerControl.about, .aboutStartOver] {
             XCTAssertTrue(control.isAboutControl)
