@@ -11567,7 +11567,7 @@ impl MembershipManager {
     /// deletes the intent. Nothing here releases it.
     ///
     /// An intent whose change is not applied is left to the join or promotion
-    /// that owns it, because repeating that request could propose the change.
+    /// that owns it.
     async fn settle_membership_intent(&self, raft_id: u64) -> Result<(), MembershipError> {
         let inner = self.replicated_inner()?;
         let applied = inner.local_metrics.membership_snapshot();
@@ -11601,8 +11601,8 @@ impl MembershipManager {
         if local.first().is_none_or(|row| row.count == 0) {
             return Ok(());
         }
-        // This replica may trail a leader that is removing the member. Asking
-        // then could add it again, so the leader's own rows decide.
+        // This replica may trail a leader that released the intent or is
+        // removing the member, so the leader's own rows decide.
         let Some(intent) = inner
             .client
             .query_consistent_map::<MembershipIntentRow, _>(
@@ -11635,7 +11635,9 @@ impl MembershipManager {
         ) else {
             return Err(MembershipError::LeaderUnavailable);
         };
-        match request_member_admission(&leader.addr_api, &inner.secrets.api, route, node).await {
+        match request_member_admission(&leader.addr_api, &inner.secrets.api, route, node, true)
+            .await
+        {
             Ok(()) => {
                 tracing::info!(
                     raft_id,
@@ -11657,9 +11659,18 @@ impl MembershipManager {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<(), MembershipError> {
-        let raft_id = self.replicated_inner()?.identity.raft_id;
+        let inner = self.replicated_inner()?;
+        let raft_id = inner.identity.raft_id;
         loop {
-            let Err(error) = self.settle_membership_intent(raft_id).await else {
+            // The membership may be replicated here and not yet applied.
+            let settled = if inner.local_metrics.membership_snapshot().committed {
+                self.settle_membership_intent(raft_id).await
+            } else {
+                Err(MembershipError::Internal(
+                    "this node has not applied its cluster membership".into(),
+                ))
+            };
+            let Err(error) = settled else {
                 return Ok(());
             };
             let retry = tokio::time::Instant::now() + MEMBERSHIP_INTENT_RETRY_INTERVAL;
@@ -14255,7 +14266,8 @@ enum MembershipChangeOutcome {
     Indeterminate,
 }
 
-enum MembershipChangeFailure {
+#[derive(Debug)]
+pub(super) enum MembershipChangeFailure {
     /// The request could not be constructed before any proposal was sent, so
     /// the caller can roll its pending removal fence back.
     Rejected(MembershipError),
@@ -14722,14 +14734,17 @@ async fn request_learner_promotion(
     api_secret: &str,
     node: &Node,
 ) -> Result<(), MembershipChangeFailure> {
-    request_member_admission(leader_api, api_secret, "become_member", node).await
+    request_member_admission(leader_api, api_secret, "become_member", node, false).await
 }
 
-async fn request_member_admission(
+/// `reconcile` asks the leader to prove a membership that is already in place
+/// and to propose nothing if it is not.
+pub(super) async fn request_member_admission(
     leader_api: &str,
     api_secret: &str,
     route: &str,
     node: &Node,
+    reconcile: bool,
 ) -> Result<(), MembershipChangeFailure> {
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
@@ -14739,8 +14754,11 @@ async fn request_member_admission(
         .map_err(|error| {
             MembershipChangeFailure::Rejected(MembershipError::Internal(error.to_string()))
         })?;
-    let response = client
-        .post(format!("https://{leader_api}/cluster/{route}/sqlite"))
+    let mut request = client.post(format!("https://{leader_api}/cluster/{route}/sqlite"));
+    if reconcile {
+        request = request.header(hiqlite::HEADER_NAME_RECONCILE_MEMBERSHIP, "1");
+    }
+    let response = request
         .header("X-API-SECRET", api_secret)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .json(&PromoteLearnerRequest {

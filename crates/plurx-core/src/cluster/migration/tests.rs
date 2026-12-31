@@ -6466,6 +6466,15 @@ fn a_restarted_voter_has_the_leader_release_its_leftover_membership_intent() {
 }
 
 #[cfg(feature = "hiqlite-store")]
+fn membership_entry(client: &Client) -> Option<(u64, u64, u64)> {
+    client
+        .local_db_raft_metrics()
+        .expect("local metrics")
+        .membership_snapshot()
+        .membership_log
+}
+
+#[cfg(feature = "hiqlite-store")]
 async fn leftover_membership_intent_fixture() {
     install_default_crypto_provider();
     let observed = startup_observer::MeasuredPeers::default();
@@ -6534,6 +6543,7 @@ async fn leftover_membership_intent_fixture() {
             .await
             .expect("leave the intent of a committed membership change");
         assert_eq!(changed, 1);
+        let before = membership_entry(&source_client);
         joined.shutdown().await.expect("stop the second voter");
         observed.stop_node(&joined.identity.node_id).await;
         // The stopped node holds its data-directory lock until it is dropped.
@@ -6554,7 +6564,52 @@ async fn leftover_membership_intent_fixture() {
             0,
             "the leader proved the {operation} outcome and released its intent"
         );
+        assert_eq!(
+            membership_entry(&source_client),
+            before,
+            "releasing the {operation} intent proposed a membership change"
+        );
     }
+
+    // A node removed while its request was on the way must stay removed, even
+    // with an intent that would let an ordinary request propose it.
+    source_client
+        .execute(
+            "INSERT INTO cluster_sharing_membership_intents VALUES\
+             (99,'removed','lost-leader','learner','localhost:1','localhost:2',1)",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("leave the intent of a removed node");
+    let before = membership_entry(&source_client);
+    let metrics = source_client.metrics_db().await.expect("cluster metrics");
+    let leader = metrics
+        .membership_config
+        .membership()
+        .get_node(&metrics.current_leader.expect("a leader"))
+        .expect("leader node")
+        .addr_api
+        .clone();
+    let secrets = read_existing_secrets(source_dir.path()).expect("cluster secrets");
+    for route in ["add_learner", "become_member"] {
+        assert!(
+            crate::cluster::membership::request_member_admission(
+                &leader,
+                &secrets.api,
+                route,
+                &hiqlite::Node {
+                    id: 99,
+                    addr_api: "localhost:1".to_owned(),
+                    addr_raft: "localhost:2".to_owned(),
+                },
+                true,
+            )
+            .await
+            .is_err(),
+            "{route} reconciled a node that is not a member"
+        );
+    }
+    assert_eq!(membership_entry(&source_client), before);
 
     http_task.abort();
     joined.shutdown().await.expect("drain the second voter");

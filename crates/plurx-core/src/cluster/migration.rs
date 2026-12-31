@@ -645,7 +645,7 @@ async fn complete_startup_observation(
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        // A restart can find its vote replicated but not yet applied.
+        // The vote can have arrived from the leader after the first check.
         settle_intent().await?;
         // Promotion changes the roster identity; report the evidence again.
         startup_clock_advisory(&guard, "promotion");
