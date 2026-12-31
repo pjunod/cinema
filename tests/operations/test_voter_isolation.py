@@ -677,8 +677,13 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
             with self.subTest(workflow=path, job=name):
                 block = self.job(path, name)
                 self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", block), [self.HEAVY_CLASS_ROUTE])
-                self.assert_bounded_container_options(block.split("    steps:\n", 1)[0])
+                header = block.split("    steps:\n", 1)[0]
+                self.assert_bounded_container_options(header)
                 self.verifier(block)
+                # Unset, Cargo would start one compiler per CPU; the largest four do not fit in 20 GiB.
+                self.assertIn('      CARGO_BUILD_JOBS: "2"\n', header)
+                # The VM stops at 240 minutes, boot and image pull included. Stop first, or the evidence is lost.
+                self.assertLessEqual(int(re.findall(r"(?m)^    timeout-minutes: (\d+)$", header)[0]), 225)
         shards = self.job(".forgejo/workflows/store-shards.yml", "shard")
         # The shards run the shared binary in one-job CI Fleet VMs; no persistent runner carries the label.
         self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", shards)

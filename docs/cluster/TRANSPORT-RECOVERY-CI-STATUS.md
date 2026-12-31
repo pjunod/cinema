@@ -347,7 +347,8 @@ and a 30-minute aggregate retaining the existing
 builds the exact candidate first, then receives the remainder of a 13,800-
 second role budget so ten minutes remain for diagnostics and artifact upload.
 Role reports, journals, summaries, and logs are retained for 14 days even when
-the role fails.
+the role fails. Since the move to one-job VMs, which stop after 240 minutes, the
+role jobs have 225 minutes and a 12,600-second budget; the workflow is current.
 
 The aggregate runs under `always()`, rejects any unsuccessful prerequisite or
 download, and accepts only the two named artifacts from its own workflow run.

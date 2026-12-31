@@ -925,9 +925,12 @@ jobs:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     # A cold runner builds the command-profile dependency graph before the
-    # three-voter proof. Persistent non-voter caches shorten later runs.
+    # three-voter proof.
     # A one-job VM may start with a cold Cargo cache; 40 min was the longest passing run with a warm cache.
     timeout-minutes: 75
+    env:
+      # Two compilers: any two of the largest crates fit in 20 GiB (scripts/ci-cargo-jobs).
+      CARGO_BUILD_JOBS: "2"
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -1080,6 +1083,9 @@ jobs:
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     # A one-job VM may start with a cold Cargo cache; 14 min was the longest passing run with a warm cache.
     timeout-minutes: 45
+    env:
+      # Two compilers: any two of the largest crates fit in 20 GiB (scripts/ci-cargo-jobs).
+      CARGO_BUILD_JOBS: "2"
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -1155,7 +1161,7 @@ jobs:
   cluster_transport_recovery_voter:
     name: cluster transport recovery voter role
     # Cost gate, not data: no output or artifact of the contracts job is read.
-    # A 30 min contract failure stops two 225 min role campaigns, each
+    # A contract failure stops two 225 min role campaigns, each
     # holding a heavy VM, from starting for nothing.
     needs: [scope, structure, cluster_transport_recovery_contracts]
     if: >-
@@ -1173,6 +1179,9 @@ jobs:
     # The VM stops 14400 s after it starts, boot and image pull included, so
     # the job ends before that and still retains its evidence.
     timeout-minutes: 225
+    env:
+      # Two compilers: any two of the largest crates fit in 20 GiB (scripts/ci-cargo-jobs).
+      CARGO_BUILD_JOBS: "2"
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -1272,7 +1281,7 @@ jobs:
   cluster_transport_recovery_learner:
     name: cluster transport recovery learner role
     # Cost gate, not data: no output or artifact of the contracts job is read.
-    # A 30 min contract failure stops two 225 min role campaigns, each
+    # A contract failure stops two 225 min role campaigns, each
     # holding a heavy VM, from starting for nothing.
     needs: [scope, structure, cluster_transport_recovery_contracts]
     if: >-
@@ -1290,6 +1299,9 @@ jobs:
     # The VM stops 14400 s after it starts, boot and image pull included, so
     # the job ends before that and still retains its evidence.
     timeout-minutes: 225
+    env:
+      # Two compilers: any two of the largest crates fit in 20 GiB (scripts/ci-cargo-jobs).
+      CARGO_BUILD_JOBS: "2"
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -1405,6 +1417,9 @@ jobs:
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     # A one-job VM may start with a cold Cargo cache; 26 min was the longest passing run with a warm cache.
     timeout-minutes: 60
+    env:
+      # Two compilers: any two of the largest crates fit in 20 GiB (scripts/ci-cargo-jobs).
+      CARGO_BUILD_JOBS: "2"
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh

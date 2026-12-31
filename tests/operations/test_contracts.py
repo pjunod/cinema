@@ -6694,7 +6694,8 @@ assert.equal(context.ACT_TIMER, null);
             "FROM runtime-assets AS runtime", 1
         )[0]
         self.assertIn("libssl-dev", ci_stage)
-        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        jobs = {**workflow_job_blocks(".forgejo/workflows/ci.yml"),
+                "lineage": workflow_job_blocks(".forgejo/workflows/store-shards.yml")["lineage"]}
         checked, with_ffmpeg = set(), set()
         for name, block in jobs.items():
             # Only job containers execute native dependency actions. The coverage
@@ -6717,7 +6718,8 @@ assert.equal(context.ACT_TIMER, null);
                     with_ffmpeg.add(name)
                 else:
                     first_build = re.search(
-                        r"(?m)^ +(?:run: )?(?:cargo build |make |python3 -m validation\.job_scratch )", block)
+                        r"(?m)^ +(?:run: )?(?:cargo (?:build|test|clippy|check) |make |python3 -m validation\.job_scratch )", block)
+                    self.assertIsNotNone(first_build)
                     self.assertLess(block.index(dependency), first_build.start())
                 checked.add(name)
         media = {"check", "cluster_daemon", "web_layout", "vod_web"}
@@ -6725,7 +6727,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(checked, media | {
             "cluster_topology", "cluster_transport_recovery_contracts",
             "cluster_transport_recovery_voter", "cluster_transport_recovery_learner",
-            "cluster_transport_recovery",
+            "cluster_transport_recovery", "lineage",
         })
         action = read(".github/actions/rust-native-deps/action.yml")
         self.assertIn("pkg-config --exists openssl", action)

@@ -296,6 +296,9 @@ jobs:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     timeout-minutes: 90
+    env:
+      # Two compilers: any two of the largest crates fit in 20 GiB (scripts/ci-cargo-jobs).
+      CARGO_BUILD_JOBS: "2"
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh

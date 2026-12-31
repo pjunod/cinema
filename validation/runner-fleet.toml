@@ -74,9 +74,13 @@ voter_hosts = ["lab6", "lab4", "media2"]
 # Fleet policy's `hosts` list, which names nonvoter Firecracker workers only;
 # this repository checks that the label stays ephemeral and unrostered.
 # `ci-nonvoter-store` keeps the build; schema lineage and five cluster jobs run
-# in `ci-fleet-plurx-heavy-v1` VMs (the label classes below). The
+# in `ci-fleet-plurx-heavy-v1` VMs (the label classes below). The one-per-host
+# rule here does not cover VMs: CI Fleet reserves each VM's CPUs and memory on
+# its host instead, as it already does for `cluster_daemon`. Heavy VMs may share
+# a host with a production voter until every job has moved; CI Fleet then ranks
+# those hosts last. The
 # legacy `ci-store` rows below record the previously advertised labels on
-# `lab1`, `lab5` and the retired `lab2`. Store workflows now request `ci-nonvoter-store`;
+# `lab1`, `lab5` and the retired `lab2`. The Store build now requests `ci-nonvoter-store`;
 # legacy labels grant no eligibility for that alias. Record its two physical
 # nonvoter carriers only after actual registration and Store qualification.
 # See the retired lab2 entry below for what a false eligibility claim cost.
