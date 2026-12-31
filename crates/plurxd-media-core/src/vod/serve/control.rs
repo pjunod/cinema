@@ -91,6 +91,21 @@ impl VodServe {
         })
     }
 
+    /// What `session_id`'s own encoded rendition holds and could give back to
+    /// [`Self::claim_incumbent_permit`]; `None` when it holds no permit.
+    pub(crate) async fn held_encode_resources(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::admission::TranscodeResourceEstimate> {
+        let rendition = {
+            let sessions = self.shared.sessions.lock().await;
+            Arc::clone(sessions.get(session_id)?.live_rendition()?)
+        };
+        let encoding = rendition.recipe.encoding.as_ref()?;
+        crate::prodexec::holds_permit(rendition.slot.belief().await, true)
+            .then(|| encoding.resources())
+    }
+
     /// Where the viewer of `session_id` is now on the source timeline: the
     /// latest newly accepted control demand, advanced by that observation's
     /// age the way the delivery driver reads it
