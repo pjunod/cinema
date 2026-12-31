@@ -45,6 +45,43 @@ final class LiveTvTests: XCTestCase {
         XCTAssertNil(lease.current)
     }
 
+    /// The page once read this out of `message`, which a pause, a refresh and a
+    /// refused start all write over and a successful retry never cleared.
+    func testTheTunerIsCalledReleasedOnlyOnceTheServerSaysSo() async {
+        let requests = LiveTvMockRequests(result: started())
+        let controller = LiveTvPlayerController.testing(requests: requests, channels: [channel])
+        XCTAssertEqual(controller.release, .none)
+        await controller.watch(channel)
+        XCTAssertNil(controller.tuning, "it plays")
+        controller.setPaused(true)
+        requests.releaseFails = true
+        await controller.stop(saying: "")
+        XCTAssertEqual(controller.release, .unconfirmed)
+        XCTAssertTrue(controller.message.contains("Cleanup is unconfirmed"))
+        requests.releaseFails = false
+        await controller.stop(saying: "")
+        XCTAssertEqual(controller.release, .confirmed, "a retry that succeeds is believed")
+        XCTAssertEqual(controller.message, "", "nothing is left to say about a pause or a failed release")
+        await controller.watch(channel)
+        XCTAssertEqual(controller.release, .none, "the last session's tuner is not this one's")
+        await controller.stop()
+    }
+
+    func testTheChannelOnItsWayIsNamedUntilItPlaysOrFails() async {
+        let requests = LiveTvMockRequests(result: started())
+        requests.holdStart = true
+        let entered = expectation(description: "the start is under way")
+        requests.started = entered
+        let controller = LiveTvPlayerController.testing(requests: requests, channels: [channel])
+        let watching = Task { await controller.watch(channel) }
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertEqual(controller.tuning?.id, channel.id)
+        requests.continuation?.resume(throwing: LiveTvFailure(code: "tuner_capacity", ownerDecided: true, status: 409))
+        await watching.value
+        XCTAssertNil(controller.tuning)
+        XCTAssertEqual(controller.release, .confirmed)
+    }
+
     func testWatchableCapacityOfferNeedsAnExplicitCurrentAction() async throws {
         let offered = LiveTvChannel(id: "offered-id", guideNumber: "6.1", guideName: "Shared",
                                     favorite: false, drm: false, support: "ready",

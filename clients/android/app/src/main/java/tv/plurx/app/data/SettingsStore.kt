@@ -81,6 +81,7 @@ class SettingsStore(private val context: Context) {
         val LIVE_TV_VIEW = stringPreferencesKey("live_tv_view")
         val LIVE_TV_LAYOUT = stringPreferencesKey("live_tv_layout")
         val LIVE_TV_MOBILE_GUIDE = stringPreferencesKey("live_tv_mobile_guide")
+        val LIVE_TV_GUIDE_EXPANDED = booleanPreferencesKey("live_tv_guide_expanded")
         val PREPARED_REPLACEMENT = booleanPreferencesKey("prepared_replacement")
         val CLOSE_BEHAVIOUR = stringPreferencesKey("close_behaviour")
         val BEDSIDE_ON_TENT = booleanPreferencesKey("bedside_on_tent")
@@ -272,6 +273,13 @@ class SettingsStore(private val context: Context) {
 
     suspend fun saveLiveTvMobileGuide(storage: String) {
         context.dataStore.edit { it[Keys.LIVE_TV_MOBILE_GUIDE] = storage }
+    }
+
+    /** Whether Live TV's guide has the page on this device, with the picture in a strip over it. */
+    val liveTvGuideExpanded: Flow<Boolean> = context.dataStore.data.map { it[Keys.LIVE_TV_GUIDE_EXPANDED] ?: false }
+
+    suspend fun saveLiveTvGuideExpanded(expanded: Boolean) {
+        context.dataStore.edit { it[Keys.LIVE_TV_GUIDE_EXPANDED] = expanded }
     }
 
     /** When "Not me" on the nearby sign-in card stops hiding it. */

@@ -106,10 +106,13 @@ function piFrameRate(rate){
   if(!Number.isSafeInteger(n)||!Number.isSafeInteger(d)||n<=0||d<=0) return null;
   return `${(n/d).toFixed(3).replace(/0+$/,"").replace(/\.$/,"")} fps`;
 }
+// The size a viewer names a picture by: resLabel's, from both edges, so a
+// cropped 3840×1600 film is 4K here as on its card. Only the 4K/8K words differ.
 function piResWord(resolution){
-  const height=Number(String(resolution||"").split("×")[1]);
-  if(!(height>0)) return null;
-  return height>=4320?"8K":height>=2160?"4K":`${height}p`;
+  const [width,height]=String(resolution||"").split("×").map(Number);
+  if(!(width>0&&height>0)) return null;
+  const label=resLabel(width,height);
+  return label!=="2160p"?label:Math.max(width,height)>=6400||Math.min(width,height)>=4320?"8K":"4K";
 }
 // ---- the server's stream description ----
 function piLeaf(leaf,check){
@@ -222,8 +225,9 @@ function playbackInfoComparison(kind,source,sent,language){
   const cell=(table,id,side)=>(table.rows.find(row=>row.id===id)||{})[side]??null;
   let pictureChange=null;
   const changedPicture=picture.rows.filter(row=>row.changed&&(row.id==="resolution"||row.id==="range"));
-  if(changedPicture.length){
-    const side=key=>[piResWord(cell(picture,"resolution",key)),cell(picture,"range",key)].filter(Boolean).join(" ");
+  const side=key=>[piResWord(cell(picture,"resolution",key)),cell(picture,"range",key)].filter(Boolean).join(" ");
+  // Two sizes with one name are no change worth a line; the rows show them.
+  if(changedPicture.length&&side("source")!==side("sent")){
     pictureChange={from:side("source"),to:side("sent")};
   }else if(picture.rows.some(row=>row.changed&&row.id==="codec")){
     pictureChange={from:cell(picture,"codec","source"),to:cell(picture,"codec","sent")};

@@ -1,0 +1,8 @@
+# "Retry stop" went on saying the tuner might be in use after it had worked.
+[[fixes]]
+id = "apple.live-tv-release-is-the-servers-word"
+commits = ["1f5e95558451ee725d7d19cb35bc3e67bc92fa04"]
+source = "clients/apple/Sources/LiveTvView.swift"
+source_anchor = "enum LiveTvRelease"
+test = "clients/apple/Tests/LiveTvTests.swift"
+test_anchor = "func testTheTunerIsCalledReleasedOnlyOnceTheServerSaysSo()"
