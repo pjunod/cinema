@@ -1,8 +1,0 @@
-# A failed shared start told every viewer the sharing host could not confirm it, whoever had failed.
-[[fixes]]
-id = "web.shared-start-names-whose-failure"
-commits = ["01fe7f325845ecbadbb0439226f457749ca6d6e3"]
-source = "crates/plurxd/src/web/core/shared-decision.js"
-source_anchor = "sharing_start_receiver_refused:"
-test = "tests/web/shared-decision.test.js"
-test_anchor = "fixture start_refusals: only the shared retry class reaches the create ladder"

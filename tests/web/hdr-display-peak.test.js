@@ -56,6 +56,21 @@ test("comparison clip is an embedded hvc1 MP4 with BT2020 PQ limited-range nclx 
   const at=bytes.indexOf(Buffer.from("nclx"));assert.ok(at>0);
   assert.equal(bytes.readUInt16BE(at+4),9);assert.equal(bytes.readUInt16BE(at+6),16);assert.equal(bytes.readUInt16BE(at+8),9);assert.equal(bytes[at+10]&128,0);
 });
+test("comparison labels match the generator's steps, include 2500 and 3000, and fit the embedded clip",()=>{
+  const numbers=text=>text.split(",").map(value=>Number(value.trim()));
+  const page=fs.readFileSync(root+"pages/settings-playback.js","utf8");
+  const labels=numbers(page.match(/class="hdr-peak-labels">\$\{\[([\d,]+)\]\.map\(/)[1]);
+  const steps=numbers(fs.readFileSync("scripts/generate-hdr-peak-pattern","utf8").match(/^STEPS = \(([^)]+)\)$/m)[1]);
+  assert.deepEqual(labels,steps);
+  // The generator draws 128 pixels per step; the coded width shows how many steps the embedded clip holds.
+  const bytes=Buffer.from(page.match(/HDR_PEAK_PATTERN_URI="data:video\/mp4;base64,([^"]+)"/)[1],"base64");
+  assert.equal(bytes.readUInt16BE(bytes.indexOf(Buffer.from("hvc1\0\0\0\0\0\0"))+28),128*steps.length);
+  // Regenerated clip: update this hash together with STEPS and the documented code values.
+  assert.equal(require("node:crypto").createHash("sha256").update(bytes).digest("hex"),"582008e21fc83b504919ff59b33f50fa560831dba952d0029e45a5c86856f066");
+  assert.deepEqual(steps,[100,200,400,600,1000,1600,2000,2500,3000,4000]);
+  // A table would be restacked by the phone settings layout and slide off its columns.
+  assert.match(fs.readFileSync(root+"app.css","utf8"),/\.hdr-peak-labels\{[^}]*grid-auto-columns:minmax\(0,1fr\)/);
+});
 
 test("full-play quality reload passes its captured peak to the decision",async()=>{
   const h=harness(600),captured={capsSnapshot:h.caps()};h.save({value:"1600"});

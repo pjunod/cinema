@@ -1,8 +1,0 @@
-# Safari got lossy 5.1 because the web player never declared the lossless layouts it plays.
-[[fixes]]
-id = "web.safari-lossless-flac"
-commits = ["b1bb95ab411af230e5c9e9899d261c344b2babd8"]
-source = "crates/plurxd/src/web/player/decode-tiers.js"
-source_anchor = "function browserLosslessLayouts(transport){"
-test = "tests/playback/web-policy.test.js"
-test_anchor = "only a qualified Safari claims the lossless encode, and only on an HLS engine"

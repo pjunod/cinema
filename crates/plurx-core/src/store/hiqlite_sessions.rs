@@ -6955,6 +6955,15 @@ impl MediaSessionStore for HiqliteAuthStore {
             attempt_schema::ordinary_request_filter(adaptive_layout, "request", adaptive);
         let ordinary_route = attempt_schema::ordinary_route_filter("media_sessions", adaptive);
         let ordinary_route_alias = attempt_schema::ordinary_route_filter("session", adaptive);
+        let source_layout = adaptive_layout == attempt_schema::Layout::Principal;
+        let unheld_request = crate::store::sharing_source_sessions::unheld_filter(
+            "media_session_requests",
+            source_layout,
+        );
+        let unheld_request_alias =
+            crate::store::sharing_source_sessions::unheld_filter("request", source_layout);
+        let unheld_route =
+            crate::store::sharing_source_sessions::unheld_filter("media_sessions", source_layout);
         let ordinary_lease = attempt_schema::ordinary_lease_filter("lease", adaptive);
         let authority_guard = if adaptive {
             attempt_schema::ready_guard_for(
@@ -7011,11 +7020,11 @@ impl MediaSessionStore for HiqliteAuthStore {
                         AND session.playback_id = preparation.playback_id
                       WHERE session.incarnation_id IS NULL OR session.state != 'active')
                     OR EXISTS (SELECT 1 FROM media_session_requests
-                      WHERE {ordinary_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'starting' AND claim_expires_at_ms <= $2)
+                      WHERE {ordinary_request} AND {unheld_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'starting' AND claim_expires_at_ms <= $2)
                     OR EXISTS (SELECT 1 FROM media_session_requests
-                      WHERE {ordinary_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'failed' AND updated_at_ms < $3)
+                      WHERE {ordinary_request} AND {unheld_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'failed' AND updated_at_ms < $3)
                     OR EXISTS (SELECT 1 FROM media_session_requests request
-                      WHERE {ordinary_request_alias} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=request.incarnation_id) AND request.state = 'resolved' AND request.updated_at_ms < $4
+                      WHERE {ordinary_request_alias} AND {unheld_request_alias} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=request.incarnation_id) AND request.state = 'resolved' AND request.updated_at_ms < $4
                         AND NOT EXISTS (SELECT 1 FROM media_sessions session
                           WHERE session.incarnation_id = request.incarnation_id
                             AND session.{owner_column} = request.{owner_column}
@@ -7023,7 +7032,7 @@ impl MediaSessionStore for HiqliteAuthStore {
                             AND session.state = 'active'
                             AND session.lease_expires_at_ms > $2))
                     OR EXISTS (SELECT 1 FROM media_sessions
-                      WHERE {ordinary_route} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_sessions.incarnation_id) AND state = 'ended' AND updated_at_ms < $4)
+                      WHERE {ordinary_route} AND {unheld_route} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_sessions.incarnation_id) AND state = 'ended' AND updated_at_ms < $4)
                     OR EXISTS (SELECT 1 FROM quality_cancellation_receipts receipt
                       WHERE receipt.updated_at_ms < $5 AND NOT EXISTS (SELECT 1 FROM media_sessions parent
                         WHERE parent.incarnation_id = receipt.generation AND parent.state = 'active'))
@@ -7166,21 +7175,21 @@ impl MediaSessionStore for HiqliteAuthStore {
             (
                 format!("DELETE FROM media_session_requests WHERE rowid IN (
                    SELECT rowid FROM media_session_requests
-                    WHERE {ordinary_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'starting' AND claim_expires_at_ms <= $1
+                    WHERE {ordinary_request} AND {unheld_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'starting' AND claim_expires_at_ms <= $1
                     ORDER BY claim_expires_at_ms, rowid LIMIT $2)"),
                 params!(now_ms, MAINTENANCE_BATCH),
             ),
             (
                 format!("DELETE FROM media_session_requests WHERE rowid IN (
                    SELECT rowid FROM media_session_requests
-                    WHERE {ordinary_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'failed' AND updated_at_ms < $1
+                    WHERE {ordinary_request} AND {unheld_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'failed' AND updated_at_ms < $1
                     ORDER BY updated_at_ms, rowid LIMIT $2)"),
                 params!(failed_cutoff, MAINTENANCE_BATCH),
             ),
             (
                 format!("DELETE FROM media_session_requests WHERE rowid IN (
                    SELECT request.rowid FROM media_session_requests request
-                    WHERE {ordinary_request_alias} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=request.incarnation_id) AND request.state = 'resolved' AND request.updated_at_ms < $1
+                    WHERE {ordinary_request_alias} AND {unheld_request_alias} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=request.incarnation_id) AND request.state = 'resolved' AND request.updated_at_ms < $1
                       AND NOT EXISTS (SELECT 1 FROM media_sessions session
                         WHERE session.incarnation_id = request.incarnation_id
                             AND session.{owner_column} = request.{owner_column}
@@ -7233,7 +7242,7 @@ impl MediaSessionStore for HiqliteAuthStore {
             (
                 format!("DELETE FROM media_sessions WHERE rowid IN (
                    SELECT rowid FROM media_sessions
-                    WHERE {ordinary_route} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_sessions.incarnation_id) AND state = 'ended' AND updated_at_ms < $1
+                    WHERE {ordinary_route} AND {unheld_route} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_sessions.incarnation_id) AND state = 'ended' AND updated_at_ms < $1
                     ORDER BY updated_at_ms, rowid LIMIT $2)"),
                 params!(retained_cutoff, MAINTENANCE_BATCH),
             ),
