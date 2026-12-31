@@ -176,7 +176,14 @@ impl VodServe {
             let Some(key) = next else {
                 break;
             };
-            self.shared.purge_if_dormant(&key, Duration::ZERO).await;
+            // The purge waits for the rendition's producer to retire, in a
+            // task of its own that this deadline does not cancel.
+            tokio::time::timeout_at(
+                deadline.into(),
+                self.shared.purge_if_dormant(&key, Duration::ZERO),
+            )
+            .await
+            .map_err(|_| "ordinary rendition shutdown deadline elapsed")?;
             if self.shared.renditions.lock().await.contains_key(&key) {
                 return Err("a rendition still needs its original shutdown gate".into());
             }
@@ -196,7 +203,12 @@ impl VodServe {
             let Some((key, owner)) = next else {
                 break;
             };
-            self.shared.retry_finite_closing(key, owner).await;
+            tokio::time::timeout_at(
+                deadline.into(),
+                self.shared.retry_finite_closing(key, owner),
+            )
+            .await
+            .map_err(|_| "ordinary close shutdown deadline elapsed")?;
             if Instant::now() >= deadline {
                 return Err("ordinary close shutdown deadline elapsed".into());
             }
