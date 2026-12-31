@@ -17,10 +17,19 @@
 //!   parked tool still holds. It therefore ends the tool rather than park it.
 //!   A running `ffprobe` is not ended: the drain waits out its own deadline.
 //!
+//! Work in this process (hashing media, authoring and reading back fitted RPUs)
+//! runs on a blocking thread that holds the same claim until it has returned.
+//! It checks for a stop between small steps, on every platform. One that is
+//! asked to stop while inside a filesystem call gives its CPU permit back at
+//! once, because it computes nothing after that call ([`WorkerStop`]); its
+//! restart admission stays with it. A hash continues where it stopped; the RPU
+//! passes take seconds and start over.
+//!
 //! A conversion that cannot finish under these rules is *deferred*: its ledger
 //! row stays selectable. That is not a failure of the file. Its scratch goes,
 //! so the next attempt starts from the source again.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -40,10 +49,12 @@ pub(super) const DOVI_TOOL_THREADS: usize = 1;
 pub(super) const MKVMERGE_THREADS: usize = 1;
 /// The title scanner only demuxes; it opens no codec.
 pub(super) const TITLE_SCANNER_THREADS: usize = 1;
+/// In-process hashing and RPU work runs on one blocking thread.
+pub(super) const WORKER_THREADS: usize = 1;
 
 /// How long a tool may wait for capacity, and how long it may stay stopped.
 pub(super) const MAX_CAPACITY_WAIT: Duration = Duration::from_secs(18 * 60 * 60);
-/// How many times one tool may be ended for foreground work and started over.
+/// How many times one tool or RPU pass may be ended for foreground work and started over.
 pub(super) const MAX_TOOL_RESTARTS: usize = 3;
 /// How long a stop may stay unverified before the tool is ended instead.
 #[cfg(target_os = "linux")]
@@ -61,6 +72,13 @@ pub enum ConversionError {
 impl From<String> for ConversionError {
     fn from(reason: String) -> Self {
         Self::Failed(reason)
+    }
+}
+
+/// Publication and recovery report both alike: their row stays selectable.
+impl From<ConversionError> for String {
+    fn from(error: ConversionError) -> Self {
+        error.to_string()
     }
 }
 
@@ -91,7 +109,9 @@ pub enum ToolDemand {
 /// The node capacity conversion tools are admitted against.
 #[async_trait::async_trait]
 pub trait DvDiskCapacity: Send + Sync {
-    /// The restart admission alone, for a bounded `ffprobe`.
+    /// The restart admission alone, for a bounded `ffprobe`. It reads headers
+    /// and the first packets, twice per conversion: too little to refuse a
+    /// live start for, which any background permit does.
     async fn try_admit_probe(&self) -> Option<RestartAdmission>;
     /// A background permit for `threads`, clamped to this node's budget.
     async fn try_admit_threads(&self, threads: usize) -> Option<TranscodePermit>;
@@ -121,8 +141,8 @@ impl ToolAdmission {
         self.permit.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Give the CPU back. The caller has verified that the process stopped.
-    #[cfg(any(target_os = "linux", all(test, unix)))]
+    /// Give the CPU back. The caller has verified that the process stopped, or
+    /// that the worker thread computes nothing more.
     fn park(&self) -> bool {
         let mut permit = self.permit();
         if !matches!(*permit, Permit::Held(_)) {
@@ -231,17 +251,100 @@ pub(super) enum Interrupted {
     PauseExhausted,
 }
 
-/// Watch the node while a tool runs. Returns only when the tool must end.
-#[cfg(not(target_os = "linux"))]
-pub(super) async fn yield_to_demand(capacity: &dyn DvDiskCapacity) -> Interrupted {
+/// Wait until other work wants what a running claim holds.
+pub(super) async fn demanded(capacity: &dyn DvDiskCapacity) -> &'static str {
     loop {
         tokio::time::sleep(PRODUCER_POLL).await;
         match capacity.demand().await {
             ToolDemand::None => {}
-            ToolDemand::Park(reason) | ToolDemand::End(reason) => {
-                return Interrupted::Restart(reason)
-            }
+            ToolDemand::Park(reason) | ToolDemand::End(reason) => return reason,
         }
+    }
+}
+
+/// Watch the node while a tool runs. Returns only when the tool must end.
+#[cfg(not(target_os = "linux"))]
+pub(super) async fn yield_to_demand(capacity: &dyn DvDiskCapacity) -> Interrupted {
+    Interrupted::Restart(demanded(capacity).await)
+}
+
+/// How a worker thread is asked to stop, and whether it may be computing.
+///
+/// The thread announces that it computes, or stops doing so for a filesystem
+/// call, before it looks at the stop. [`Self::halt`] asks first and looks at
+/// the announcement second. So a thread that `halt` sees not computing sees
+/// the stop before it computes again.
+#[derive(Clone)]
+pub(super) struct WorkerStop {
+    asked: CancellationToken,
+    computing: Arc<AtomicBool>,
+}
+
+impl WorkerStop {
+    pub(super) fn new(asked: CancellationToken) -> Self {
+        Self {
+            asked,
+            computing: Arc::default(),
+        }
+    }
+
+    pub(super) fn is_asked(&self) -> bool {
+        self.asked.is_cancelled()
+    }
+
+    /// Go on computing, unless asked to stop. A thread calls this first, and
+    /// then at least once per few milliseconds of work.
+    pub(super) fn check(&self) -> Result<(), String> {
+        self.computing.store(true, Ordering::SeqCst);
+        if self.is_asked() {
+            return Err("stopped for other work".into());
+        }
+        Ok(())
+    }
+
+    /// Make one filesystem call, which may block for as long as the disk does.
+    pub(super) fn filesystem<T>(&self, call: impl FnOnce() -> T) -> Result<T, String> {
+        self.check()?;
+        self.computing.store(false, Ordering::SeqCst);
+        let result = call();
+        self.check()?;
+        Ok(result)
+    }
+
+    /// Ask the thread to stop. Its CPU goes back here if it is in a filesystem
+    /// call or has not started, and otherwise when it returns.
+    fn halt(&self, claim: &ToolAdmission) {
+        self.asked.cancel();
+        if !self.computing.load(Ordering::SeqCst) {
+            claim.park();
+        }
+    }
+}
+
+/// Await `worker`, whose thread holds `claim` and watches `stop`, and halt it
+/// when other work wants the node. A conversion that stops waiting for its
+/// worker halts it too.
+pub(super) async fn yield_worker<T>(
+    capacity: &dyn DvDiskCapacity,
+    claim: Arc<ToolAdmission>,
+    stop: &WorkerStop,
+    worker: impl std::future::Future<Output = T>,
+) -> T {
+    let halt = HaltOnDrop(stop, claim);
+    tokio::pin!(worker);
+    tokio::select! {
+        biased;
+        done = &mut worker => return done,
+        _ = demanded(capacity) => drop(halt),
+    }
+    worker.await
+}
+
+struct HaltOnDrop<'a>(&'a WorkerStop, Arc<ToolAdmission>);
+
+impl Drop for HaltOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.halt(&self.1);
     }
 }
 

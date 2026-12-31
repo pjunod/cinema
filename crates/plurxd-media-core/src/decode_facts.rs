@@ -9,6 +9,18 @@ mod source_reads;
 #[cfg(target_os = "linux")]
 mod source_session;
 
+/// Run a background read that stops, rather than ends, while playback needs
+/// the disk, under the same driver as the strict probe.
+#[cfg(target_os = "linux")]
+pub(crate) async fn pausing_for_playback<T>(
+    control: plurx_core::process::bounded::SourcePauseController,
+    budget: Arc<crate::background_jobs::SourceReadBudget>,
+    cancel: CancellationToken,
+    read: impl std::future::Future<Output = Result<T, DecodeFactError>>,
+) -> Result<T, DecodeFactError> {
+    source_session::run(control, false, Some(budget), cancel, read).await
+}
+
 struct DaemonSourceService {
     foreground: Option<crate::source_custody::SourceRequest>,
     background: Option<Arc<crate::background_jobs::SourceReadBudget>>,

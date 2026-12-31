@@ -464,6 +464,7 @@ pub(super) mod retained_support {
             closed: AtomicBool::new(false),
             warned_admission: AtomicBool::new(false),
             permit_wait_logged: AtomicBool::new(false),
+            space_hold_since: StdMutex::new(None),
             handoff: StdMutex::new(None),
             handoff_expiry_armed: AtomicBool::new(false),
             demand_since: StdMutex::new(DemandTable::legacy()),

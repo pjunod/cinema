@@ -377,16 +377,23 @@ the other rows      [card] [card] [card] …
   The band shrinks and shows whichever card focus rests on.
 - **Left / Right:** along the actions or the row. They stop at both ends.
 - **Up / Down between rows:** the card that row was left on.
-- **Up from the first row:** `Resume`, and the band grows back. **Up from the
-  actions:** the Home tab.
+- **Up from the first row:** `Resume`, and the band grows back, however quickly
+  the presses follow each other. When Home could not refresh, `Retry` is
+  between the two. **Up from the actions:** the Home tab.
 - **Select:** an action does what it says; a card opens its title. A title that
   is not in the library yet takes focus and opens nothing.
 - **Return from a title:** the control or card that opened it.
 - **Shared titles:** they are cards in Continue Watching; one that arrives
   late moves neither the focused card nor those before it.
 
-The Libraries page shows a shelf per shared library after your own; an
-unreachable server is one notice with `Try again`, reached with Up and Down
+The Libraries page starts with `Group by`, then a shelf per library, each with
+`See All` beside its title. `Group by` and every `See All` are stops of their
+own: from any card, however far along, Up reaches that shelf's `See All` and
+Down the next shelf's. Up from the first `See All` is `Group by`, and Up again
+the tab, with `Retry` between the two when the page could not refresh. The page
+arrives on your first library's `See All`, or on the one of yours last used.
+With only shared libraries there is no `Group by`.
+It shows a shelf per shared library after your own; an unreachable server is one notice with `Try again`, reached with Up and Down
 like any row.
 
 ### 2.4 Library

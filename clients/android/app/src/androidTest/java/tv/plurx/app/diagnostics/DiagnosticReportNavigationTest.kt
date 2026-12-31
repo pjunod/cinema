@@ -41,8 +41,10 @@ class DiagnosticReportNavigationTest {
         val url=requireNotNull(DiagnosticRuntime.state.value.localExportURL)
         val bitmap=diagnosticExportQR(url)
         val pixels=IntArray(bitmap.width*bitmap.height); bitmap.getPixels(pixels,0,bitmap.width,0,0,bitmap.width,bitmap.height)
-        val decoded=com.google.zxing.MultiFormatReader().decode(com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(com.google.zxing.RGBLuminanceSource(bitmap.width,bitmap.height,pixels))))
-        assertEquals(url,decoded.text)
+        // The link is random, and ZXing's search for the finder patterns misses about one clean code in thirty.
+        // This reader takes the bitmap as the upright code it is before it searches.
+        val decoded=tv.plurx.app.ui.sharingInvitationQRText(com.google.zxing.RGBLuminanceSource(bitmap.width,bitmap.height,pixels))
+        assertEquals(url,decoded)
         fun download(method: String): ByteArray {
             val connection=java.net.URL(url).openConnection() as java.net.HttpURLConnection
             connection.requestMethod=method; connection.connectTimeout=3000; connection.readTimeout=3000

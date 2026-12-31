@@ -1,8 +1,0 @@
-# mpv answered nothing while it opened a caption address the server was still preparing, so a quality change with captions ended the film.
-[[fixes]]
-id = "linux-player.captions-hold-control"
-commits = ["5f67cb7c9f070c46a44ffaa9408a8fd6080ec6a5"]
-source = "clients/linux-player/plurx_player/captions.py"
-source_anchor = "class CaptionFiles:"
-test = "clients/linux-player/tests/test_cinema_controls.py"
-test_anchor = "def test_quality_change_plays_on_while_the_server_prepares_captions(self):"

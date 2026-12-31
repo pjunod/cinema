@@ -229,11 +229,9 @@ suite. The eight affected integration targets run completely. Optional `--native
 adds twelve named software-media/storage tests, never hardware qualification.
 No corpus phase stops early based on the measured percentage.
 
-A qualification leaves `sharing_daemon_restart` out of the sharing phase,
-because sharing changes its egress inside a container. The campaign receipt
-names it under `left_to_native_workflow`. The test adds no coverage data, so
-since 2026-12-29 the report does not wait for its VM run. The standalone
-command still runs the test in the container.
+`sharing_daemon_restart` is an ordinary workspace test since 2026-12-30: it
+reaches its source through a stand-in for Cinema's own Tailscale node, so it
+needs no fixture address and runs in the default workspace phase.
 
 The core execution boundary was re-reviewed for `4805cb6cf` against the prior
 `2b3730f8` pin. Both archive computations cover all 525 inputs and reproduce the

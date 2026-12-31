@@ -95,6 +95,7 @@ import tv.plurx.app.livetv.LiveTvGridMetrics
 import tv.plurx.app.livetv.LiveTvGuide
 import tv.plurx.app.livetv.LiveTvGuideChannel
 import tv.plurx.app.livetv.LiveTvMobileSchedule
+import tv.plurx.app.livetv.LiveTvInputPolicy
 import tv.plurx.app.livetv.LiveTvProgramme
 import tv.plurx.app.livetv.encoreAiringLine
 import tv.plurx.app.livetv.encoreGuideDimensions
@@ -167,6 +168,18 @@ private class ChannelTuning(private val controller: LibraryChannelPlayer) {
         private set
     var failure by mutableStateOf<Failure?>(null)
 
+    /**
+     * The channel full screen is changing to, named there until it plays. Every
+     * way of changing channel over the picture goes through [go], so the last
+     * one chosen is the one that starts and the one the controls are about.
+     */
+    var going by mutableStateOf<LibraryChannel?>(null)
+        private set
+
+    fun go(channel: LibraryChannel) { if (channel.id != (going ?: controller.state.value.watching)?.id) going = channel }
+
+    fun arrived() { going = null }
+
     fun tune(channel: LibraryChannel, full: Boolean) {
         failure = null
         controller.tune(channel)
@@ -180,6 +193,15 @@ private class ChannelTuning(private val controller: LibraryChannelPlayer) {
 private fun rememberChannelTuning(controller: LibraryChannelPlayer, state: LibraryChannelPlayerState, onFull: () -> Unit): ChannelTuning {
     val tuning = remember(controller) { ChannelTuning(controller) }
     val full by rememberUpdatedState(onFull)
+    // A held key is one start: the channel it stops on.
+    LaunchedEffect(tuning.going) {
+        val next = tuning.going ?: return@LaunchedEffect
+        delay(LiveTvInputPolicy.CHANNEL_COALESCE_MS)
+        val at = controller.state.value
+        // Stopped meanwhile, or back on the one that is playing: nothing starts.
+        if (at.busy || (at.watching != null && at.watching.id != next.id)) tuning.tune(next, full = false) else tuning.arrived()
+    }
+    LaunchedEffect(state.watching?.id, state.busy) { if (!state.busy && tuning.going?.id == state.watching?.id) tuning.arrived() }
     LaunchedEffect(tuning.attempt) {
         val tried = tuning.attempt ?: return@LaunchedEffect
         val done = controller.state.first { !it.busy }
@@ -337,8 +359,9 @@ internal fun EncoreLibraryChannels(
         onWatchFromStart(programme.item_id, programme.file_id, back)
     }
     fun watch(channel: LibraryChannel) {
-        if (watching?.id == channel.id && failure == null) fullscreen = true
-        else if (schedule.joinable(channel)) tune(channel, full = guideOpen || fullscreen)
+        if (fullscreen) tuning.go(channel)
+        else if (watching?.id == channel.id && failure == null) fullscreen = true
+        else if (schedule.joinable(channel)) tune(channel, full = guideOpen)
     }
     chosen?.let { (channel, programme) ->
         val known = details[programme.item_id]
@@ -361,22 +384,23 @@ internal fun EncoreLibraryChannels(
         // The list has the favorite as it is now; the player has it as it was when it started.
         val current = state.channels.firstOrNull { it.id == watching.id } ?: watching
         EncoreChannelFullscreen(
-            state, current, state.channels.filter(schedule::joinable), schedule, details, covered = chosen != null,
+            state, current, tuning.going, state.channels.filter(schedule::joinable), schedule, details, covered = chosen != null,
             picture = { LibraryChannelPicture(controller) },
             guide = { at, close ->
                 val over = remember { ChannelGuideTimes() }
                 EncoreChannelGuide(
                     state.channels, state.programmes, schedule, over, guide, details, watching.id,
-                    onChannel = { close(); if (it.id != watching.id) tune(it) },
-                    onProgramme = { channel, programme -> choose(channel, programme, close) }, modifier = at,
+                    onChannel = { if (schedule.joinable(it)) { close(); tuning.go(it) } },
+                    // What is playing also takes the picture back from a change under way.
+                    onProgramme = { channel, programme -> choose(channel, programme) { close(); tuning.go(channel) } }, modifier = at,
                 )
             },
             onTogglePause = controller::togglePause,
-            onTune = { tune(it) },
+            onGo = tuning::go, onGone = tuning::arrived,
             onWatchFromStart = state.resolved?.let { resolved ->
                 { toRow(watching); controller.stop(); onWatchFromStart(resolved.item_id, resolved.file_id, watching.id) }
             },
-            onFavorite = { controller.setFavourite(current) },
+            onFavorite = controller::setFavourite,
             onStop = { toRow(watching); controller.stop() },
             onLeave = { toRow(watching) },
         )
@@ -616,13 +640,13 @@ internal fun EncoreLibraryChannelsTouch(
     if (fullscreen && watching != null) {
         val playing = current(watching.id) ?: watching
         EncoreChannelFullscreen(
-            state, playing, state.channels.filter(schedule::joinable), schedule, details, covered = chosen != null,
+            state, playing, tuning.going, state.channels.filter(schedule::joinable), schedule, details, covered = chosen != null,
             picture = { LibraryChannelPicture(controller) },
             guide = { _, _ -> },
             onTogglePause = controller::togglePause,
-            onTune = { tuning.tune(it, full = false) },
+            onGo = tuning::go, onGone = tuning::arrived,
             onWatchFromStart = fromStart?.let { start -> { fullscreen = false; start() } },
-            onFavorite = { controller.setFavourite(playing) },
+            onFavorite = controller::setFavourite,
             onStop = { fullscreen = false; controller.stop() },
             onLeave = { selectedId = watching.id; fullscreen = false },
         )

@@ -111,12 +111,16 @@ private struct RemoteRestrictedModifier: ViewModifier {
     }
 }
 
+/// Where a control is on screen. A reference, so that scrolling reports the new
+/// place without drawing the control again on every frame.
+private final class RemoteControlPlace { var frame = CGRect.zero }
+
 private struct RemoteControlModifier: ViewModifier {
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @Environment(\.remoteNavigationScope) private var scope
     @FocusState private var focused: Bool
     @State private var registration = UUID()
-    @State private var frame = CGRect.zero
+    @State private var place = RemoteControlPlace()
     let key: String
     let label: String
     let activate: () -> Void
@@ -129,7 +133,7 @@ private struct RemoteControlModifier: ViewModifier {
             .modifier(RemoteControlFocusBinding(focused: $focused, managesFocus: managesFocus))
             .simultaneousGesture(TapGesture().onEnded { if observesPhysicalActivation { navigation.physicalControlActivation(scope: scope) } })
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { value in
-                frame = value
+                place.frame = value
                 register()
             }
             .onChange(of: enabled) { _, _ in register() }
@@ -153,7 +157,7 @@ private struct RemoteControlModifier: ViewModifier {
     private func register() {
         guard enabled else { navigation.unregister(scope: scope, key: key, id: registration); return }
         navigation.register(scope: scope, key: key,
-                            entry: .init(id: registration, label: label, frame: frame, admission: admission, activate: activate))
+                            entry: .init(id: registration, label: label, frame: place.frame, admission: admission, activate: activate))
     }
 }
 

@@ -131,17 +131,26 @@ test("reader open, save, keepalive, and close retain opaque 64-bit route identif
 test("artwork refresh retains opaque 64-bit item identifiers in every detail layout", () => {
   const exactId = "6886412050810749299";
   assert.notEqual(String(Number(exactId)), exactId, "fixture exceeds JavaScript's safe integer range");
-  for (const name of ["classicItemBody", "catalogItemBody", "theaterItemBody"]) {
+  // Every layout's item page gets its admin tools from the one Manage menu,
+  // so the menu is where the identifier has to survive.
+  const sourceOf = (name) => {
     const start = INDEX.indexOf(`function ${name}(`);
     assert.notEqual(start, -1, `${name} is served`);
-    const body = INDEX.slice(start, INDEX.indexOf("\n}", start) + 2);
-    assert.match(
-      body,
-      /onclick="refreshArtwork\('\$\{exactWireId\(it\)\}',this\)"/,
-      `${name} passes the DTO's exact decimal id as a string`,
-    );
-    assert.doesNotMatch(body, /refreshArtwork\(\$\{it\.id\}/, `${name} never emits a rounded numeric id`);
+    return INDEX.slice(start, INDEX.indexOf("\n}", start) + 2);
+  };
+  for (const name of ["classicItemBody", "catalogItemBody", "theaterItemBody"]) {
+    const body = sourceOf(name);
+    assert.match(body, /pageHead\(trail,"",itemManageMenu\(p\)\)/, `${name} takes its admin tools from the Manage menu`);
+    assert.doesNotMatch(body, /refreshArtwork\(/, `${name} emits no artwork button of its own`);
   }
+  const menu = sourceOf("itemManageMenu");
+  assert.match(menu, /wireId=exactWireId\(it\)/, "the menu reads the DTO's exact decimal id");
+  assert.match(
+    menu,
+    /onclick="refreshArtwork\('\$\{wireId\}',this\)"/,
+    "the menu passes that id as a string",
+  );
+  assert.doesNotMatch(menu, /refreshArtwork\(\$\{it\.id\}/, "the menu never emits a rounded numeric id");
 });
 
 test("native handoff carries no bearer in its URL or durable browser storage", () => {

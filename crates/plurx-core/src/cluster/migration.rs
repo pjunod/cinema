@@ -3323,6 +3323,8 @@ fn apply_restore_image_changes(
             }
         }
     }
+    remap_dv_recovery_guards(&transaction, remaps)?;
+    remap_dv_lost_conversions(&transaction, remaps)?;
     clear_restored_coordination(&transaction)?;
     // Published DVR paths and their manifest must move together. An unchanged
     // old absolute manifest path would hide a valid restored recording.
@@ -3390,6 +3392,147 @@ fn apply_restore_image_changes(
         )));
     }
     Ok((remapped_files, remapped_libraries, remapped_dvr_recordings))
+}
+
+/// Every guard query joins a guard to its film by `source_path = files.path`,
+/// so a guard left at the old path would match no film after a remap, and its
+/// recovery copy would be sought where nothing is mounted.
+#[cfg(feature = "hiqlite-store")]
+fn remap_dv_recovery_guards(
+    transaction: &rusqlite::Transaction<'_>,
+    remaps: &[(PathBuf, PathBuf)],
+) -> Result<(), StoreError> {
+    let failed = |action: &str, error: rusqlite::Error| {
+        StoreError::Migration(format!("{action} Dolby Vision recovery guards: {error}"))
+    };
+    if !restored_table_exists(transaction, "dv_recovery_guards")? {
+        return Ok(());
+    }
+    let guards = transaction
+        .prepare(
+            "SELECT guard_id, source_path, recovery_path FROM dv_recovery_guards ORDER BY guard_id",
+        )
+        .and_then(|mut statement| {
+            let rows = statement.query_map((), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| failed("reading restored", error))?;
+    for (guard_id, source, recovery) in guards {
+        let (new_source, new_recovery) =
+            (remap_path(&source, remaps)?, remap_path(&recovery, remaps)?);
+        if (&new_source, &new_recovery) != (&source, &recovery) {
+            transaction
+                .execute(
+                    "UPDATE dv_recovery_guards SET source_path=?1, recovery_path=?2
+                      WHERE guard_id=?3",
+                    rusqlite::params![new_source, new_recovery, guard_id],
+                )
+                .map_err(|error| failed("remapping", error))?;
+        }
+    }
+    Ok(())
+}
+
+/// These name films that have no row any more: only this can bring them back
+/// from a working directory under the new mount.
+///
+/// Two of them can come to have one path. They are one then: a path and a file
+/// id name one working directory. As one may also get the old path of another,
+/// all are taken out before any is written.
+#[cfg(feature = "hiqlite-store")]
+fn remap_dv_lost_conversions(
+    transaction: &rusqlite::Transaction<'_>,
+    remaps: &[(PathBuf, PathBuf)],
+) -> Result<(), StoreError> {
+    #[derive(Default)]
+    struct Lost {
+        library_id: Option<i64>,
+        folders: Option<Vec<String>>,
+        problem: Option<String>,
+    }
+
+    let failed = |action: &str, error: String| {
+        StoreError::Migration(format!("{action} lost Dolby Vision conversions: {error}"))
+    };
+    if !restored_table_exists(transaction, "dv_lost_conversions")? {
+        return Ok(());
+    }
+    let records = transaction
+        .prepare(
+            "SELECT file_id, source_path, library_id, library_paths, problem
+               FROM dv_lost_conversions ORDER BY file_id, source_path",
+        )
+        .and_then(|mut statement| {
+            let rows = statement.query_map((), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| failed("reading restored", error.to_string()))?;
+    let mut remapped = std::collections::BTreeMap::<(i64, String), Lost>::new();
+    for (file_id, source, library_id, folders, problem) in records {
+        let lost = remapped
+            .entry((file_id, remap_path(&source, remaps)?))
+            .or_default();
+        lost.library_id = lost.library_id.or(library_id);
+        lost.problem = lost.problem.take().or(problem);
+        if let Some(folders) = folders {
+            let folders: Vec<String> = serde_json::from_str(&folders)
+                .map_err(|error| failed("decoding", error.to_string()))?;
+            let known = lost.folders.get_or_insert_default();
+            for folder in folders {
+                let folder = remap_path(&folder, remaps)?;
+                if !known.contains(&folder) {
+                    known.push(folder);
+                }
+            }
+        }
+    }
+    transaction
+        .execute("DELETE FROM dv_lost_conversions", ())
+        .map_err(|error| failed("remapping", error.to_string()))?;
+    for ((file_id, source), lost) in remapped {
+        let folders = lost
+            .folders
+            .map(|folders| serde_json::to_string(&folders))
+            .transpose()
+            .map_err(|error| failed("encoding", error.to_string()))?;
+        transaction
+            .execute(
+                "INSERT INTO dv_lost_conversions
+                        (file_id, source_path, library_id, library_paths, problem)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![file_id, source, lost.library_id, folders, lost.problem],
+            )
+            .map_err(|error| failed("remapping", error.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "hiqlite-store")]
+fn restored_table_exists(
+    transaction: &rusqlite::Transaction<'_>,
+    table: &str,
+) -> Result<bool, StoreError> {
+    transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )
+        .map_err(|error| StoreError::Migration(format!("checking restored {table}: {error}")))
 }
 
 #[cfg(feature = "hiqlite-store")]

@@ -11,10 +11,14 @@ struct FixtureServer {
 }
 impl FixtureServer {
     fn spawn(observation: Arc<crate::StartupObservationHttp>, router: axum::Router) -> Self {
+        // Before the spawn: a client may connect before the task is polled.
+        observation
+            .activate(router)
+            .expect("fixture router activation");
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             observation
-                .serve_normal(router, async move {
+                .serve_activated(async move {
                     let _ = stopped.await;
                 })
                 .await

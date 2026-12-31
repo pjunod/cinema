@@ -9,6 +9,22 @@ pub(in crate::resource_custody) mod process {
     /// `commit`, or `removal` after the first file.
     const FAIL: &str = "PLURX_CONTAINER_RESTART_FAIL";
 
+    /// The `mountinfo` line of the mount that shows the daemon its boot id.
+    const BOOT_ID_MOUNT: &str = "PLURX_CONTAINER_RESTART_BOOT_ID_MOUNT";
+    /// The inode of the daemon's time namespace.
+    const TIME_NAMESPACE: &str = "PLURX_CONTAINER_RESTART_TIME_NAMESPACE";
+
+    pub(in crate::resource_custody) fn mount_of_the_boot_id() -> Option<(u64, String)> {
+        let line = std::env::var(BOOT_ID_MOUNT).ok()?;
+        let id = line.split(' ').next().and_then(|id| id.parse().ok());
+        Some((id.expect("a mount id"), line))
+    }
+
+    pub(in crate::resource_custody) fn time_namespace() -> Option<u64> {
+        let inode = std::env::var(TIME_NAMESPACE).ok()?;
+        Some(inode.parse().expect("an inode"))
+    }
+
     fn fails(what: &str) -> bool {
         std::env::var(FAIL).is_ok_and(|fail| fail == what)
     }
@@ -100,6 +116,7 @@ fn directory(device: u64, inode: u64) -> Object {
         inode,
         mount: 7,
         length: 4096,
+        written: 100,
     }
 }
 
@@ -109,6 +126,7 @@ fn expected(device: u64) -> Expected {
         child_inode: Some(40),
         files: BTreeMap::from([("init.mp4".into(), (41, 900))]),
         unfinished: None,
+        rebooted: None,
     }
 }
 
@@ -118,6 +136,10 @@ impl Expected {
     pub(in crate::resource_custody) fn parts(&self) -> (Option<&[String; 2]>, bool) {
         let names = self.unfinished.as_ref().map(|(names, _)| names);
         (names, self.child_inode.is_some())
+    }
+
+    pub(in crate::resource_custody) fn names(&self) -> Vec<&str> {
+        self.files.keys().map(String::as_str).collect()
     }
 }
 
@@ -155,6 +177,90 @@ fn a_missing_output_is_removed_only_below_the_recorded_root() {
     // the same root inode, and may have been given the freed device number.
     assert!(!gone(OVERLAY, OVERLAY, 2, true));
     assert!(!gone(OVERLAY, OVERLAY + 1, 2, true));
+}
+
+/// A reboot may give a disk another number, and the number to another disk.
+#[test]
+fn after_a_reboot_the_inodes_alone_identify_the_output() {
+    let rebooted = |device| Expected {
+        rebooted: Some(200),
+        ..expected(device)
+    };
+    let gone = |inode, mount_point| {
+        rebooted(DISK).missing_is_removed(&Root {
+            object: directory(DISK, inode),
+            mount_point,
+        })
+    };
+    for device in [DISK, DISK + 1, OVERLAY] {
+        let (root, child) = (directory(device, 2), directory(device, 40));
+        assert!(rebooted(DISK).is_child(&root, &child));
+        assert!(!rebooted(DISK).is_child(&directory(device, 3), &child));
+        assert!(!rebooted(DISK).is_child(&root, &directory(device, 39)));
+        let other_mount = Object { mount: 8, ..child };
+        assert!(!rebooted(DISK).is_child(&root, &other_mount));
+    }
+    // Another disk can have the same inode there, or the directory below a
+    // disk that is not mounted.
+    for (inode, mount_point) in [(2, false), (2, true), (3, false)] {
+        assert!(!gone(inode, mount_point), "{inode} {mount_point}");
+    }
+    let removed = Expected {
+        child_inode: None,
+        ..rebooted(DISK)
+    };
+    assert!(
+        removed.missing_is_removed(&Root {
+            object: directory(DISK + 1, 2),
+            mount_point: false,
+        }),
+        "the journal itself has the removal"
+    );
+    assert!(expected(DISK).missing_is_removed(&Root {
+        object: directory(DISK, 2),
+        mount_point: true,
+    }));
+
+    // Contents that were not synced may be missing, but never more or other.
+    let child = directory(DISK, 40);
+    let file = |inode, length| Object {
+        directory: false,
+        regular: true,
+        inode,
+        length,
+        ..child
+    };
+    for (inode, length, before, after) in [
+        (41, 900, true, true),
+        (41, 0, false, true),
+        (41, 901, false, false),
+        (42, 900, false, false),
+    ] {
+        let file = file(inode, length);
+        assert_eq!(expected(DISK).is_file(&child, "init.mp4", &file), before);
+        assert_eq!(rebooted(DISK).is_file(&child, "init.mp4", &file), after);
+    }
+}
+
+/// Another boot id alone may be a container manager's, on the same kernel.
+#[test]
+fn a_producer_that_wrote_since_this_kernel_started_keeps_its_output() {
+    let rebooted = Expected {
+        rebooted: Some(200),
+        ..expected(DISK)
+    };
+    let written = |written| Object {
+        written,
+        ..directory(DISK, 40)
+    };
+    let (before, after) = (written(199), written(200));
+    assert!(rebooted.outlived_its_boot(&before, &[]));
+    assert!(!rebooted.outlived_its_boot(&after, &[]));
+    // The removal of another file, which a crash cut short, is newer.
+    assert!(rebooted.outlived_its_boot(&after, &[before, before]));
+    assert!(!rebooted.outlived_its_boot(&before, &[before, after]));
+    // The end of a namespace needs no such evidence.
+    assert!(expected(DISK).outlived_its_boot(&after, &[after]));
 }
 
 #[test]
