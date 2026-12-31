@@ -1,8 +1,0 @@
-# Encore's Home came back from another tab 180 pt short, its rows cut.
-[[fixes]]
-id = "apple.tv-encore-home-whole-after-another-tab"
-commits = ["6b09029fb80189062e450f7cb4bea422fa06893c"]
-source = "clients/apple/Sources/ViewerDestinationHost.swift"
-source_anchor = ".padding(.top, barInset(tab))"
-test = "clients/apple/UITests/TVEncoreBrowseNavigationTests.swift"
-test_anchor = "func testHomeIsWholeAfterAnotherTab() throws {"
