@@ -2949,8 +2949,10 @@ impl TranscodeManager {
             ) + crate::source_probe::fel_qualification::CONSUMER_THREADS,
             decoder_threads: Some(crate::dv_segment::STREAMING_DECODER_THREADS),
         };
-        // The floor admission itself applies: below it no wait would help.
-        let needed = crate::vodencode::frozen_admission_floor(&resources, Some(1));
+        // The floor admission itself applies, beside the threads this job
+        // already holds: below that no wait would help.
+        let needed =
+            crate::vodencode::frozen_admission_floor(&resources, Some(1)) + admission.cpu_threads();
         let budget = self.software_budget().await;
         if needed > budget {
             return Err(AdmissionRefusal::OverBudget(format!(
