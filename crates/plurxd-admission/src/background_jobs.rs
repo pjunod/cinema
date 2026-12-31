@@ -1320,7 +1320,8 @@ impl JobFence {
     /// End this claim. A due time that has passed by the time the settlement
     /// is made means "at once": the Store refuses one, and a refused
     /// settlement would hold the job until its lease ran out.
-    pub async fn settle(&self, mut settlement: JobSettlement) -> Result<bool, StoreError> {
+    pub async fn settle(&self, settlement: JobSettlement) -> Result<bool, StoreError> {
+        let mut settlement = settlement;
         let mut state = self.0.state.lock().await;
         if self.0.lost.is_cancelled() || Instant::now() >= *self.0.deadline.borrow() {
             return Ok(false);
