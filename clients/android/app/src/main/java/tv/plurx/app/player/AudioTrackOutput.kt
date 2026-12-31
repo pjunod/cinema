@@ -72,6 +72,9 @@ internal class AudioTrackOutputs<P : Any> {
         pending.remove(player)
     }
 
+    /** How the player's open track was configured; null while it has none. */
+    fun tunneled(player: P): Boolean? = current[player]?.tunneled
+
     fun summary(player: P, route: String?): String? =
         listOfNotNull(route, current[player]?.summary()).joinToString(" · ").ifEmpty { null }
 }

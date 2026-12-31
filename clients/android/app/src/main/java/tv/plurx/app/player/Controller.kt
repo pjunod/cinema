@@ -390,6 +390,7 @@ class Controller internal constructor(
     val selectedVideoCodecMime: String? get() = videoDecodersByPlayer[player]?.codecMimeType
     /** The decoder component the current player configured, for Playback info. */
     val selectedVideoDecoderName: String? get() = videoDecodersByPlayer[player]?.name
+    val selectedVideoDecoderHardware: Boolean? get() = videoDecodersByPlayer[player]?.hardwareAccelerated
 
     private val autoTransfersByPlayer = java.util.WeakHashMap<ExoPlayer, AutoTransferEvidence>().apply {
         put(builtPlayer.player, builtPlayer.autoTransfers)
@@ -996,6 +997,13 @@ class Controller internal constructor(
     private val audioTrackOutputs = AudioTrackOutputs<ExoPlayer>()
     private var activeRouteSummary by mutableStateOf(tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context)))
     val currentDeviceAudio: String? get() = audioTrackOutputs.summary(player, activeRouteSummary)
+
+    /**
+     * Whether playback is tunnelled now, from the sound track the player has
+     * open rather than the request or the selector's prediction
+     * ([tunnelingInEffect]). Null while no sound track is open.
+     */
+    val currentTunneling: Boolean? get() = audioTrackOutputs.tunneled(player)
 
     /** What this app decided about that output; the device did not report it. */
     val currentDeviceAudioNote: String?

@@ -732,6 +732,15 @@ object Caps {
         currentDisplay(context)?.hdrCapabilities?.desiredMaxLuminance
     } catch (_: Exception) { null }
 
+    /** The current display mode as playback info words it, or null when it cannot be read. */
+    internal fun displayOutput(context: Context): String? = try {
+        currentDisplay(context)?.mode?.let {
+            tv.plurx.app.player.displayOutputLabel(it.physicalWidth, it.physicalHeight, it.refreshRate)
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     private fun currentDisplay(context: Context): Display? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching { context.display }.getOrNull()?.let { return it }
