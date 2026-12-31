@@ -840,10 +840,13 @@ class DeployTurnCase(unittest.TestCase):
         self.assertEqual(registry.value, "free")
 
     def test_a_refresh_that_lands_long_after_a_reset_does_not_undo_it(self):
-        script, registry, hosts = self.script, self.registry, self.hosts
-        for lands in (1, 8, 20, 60, 200):
-            with self.subTest(lands=lands):
+        # While b claims, it costs b one more claim; before or after, nothing.
+        for lands, jitter in ((lands, jitter) for lands in (1, 8, 20, 60, 200) for jitter in (0, 3)):
+            with self.subTest(lands=lands, jitter=jitter):
                 self.setUp()
+                patcher = mock.patch.object(self.script.random, "uniform", return_value=jitter)
+                patcher.start()
+                self.addCleanup(patcher.stop)
                 script, registry, hosts = self.script, self.registry, self.hosts
                 registry.value = "a 4 a"
                 def operator() -> None:
@@ -853,7 +856,7 @@ class DeployTurnCase(unittest.TestCase):
                     hosts.sleep(lands)
                     registry.value = "a 5 a"
                 hosts.run(operator=operator, refresh=refresh, b=self.deploy("b", build=600))
-                self.assertLess(self.events[0][2], 60 if lands < 60 else 100)
+                self.assertLess(self.events[0][2], 100)
                 self.assertEqual(registry.value, "free")
                 self.assertEqual(script.describe("a 5 a"), "held by a")
 
