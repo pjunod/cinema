@@ -174,6 +174,8 @@ async function api(path, {method="GET", body=null, raw=false, signal=null, keepa
     // better sentence for a known cause needs to recognise the cause, and the
     // human-readable message is not a contract it can match on.
     error.code=code;
+    // An outage that says when to ask again; only a caller that waits reads it.
+    Object.assign(error,{retryAfter:res.headers?.get("retry-after")??null});
     // Preserve the wire refusal on the Error. Session creation can fail
     // before hls.js exists, so the XHR hook below will never see this body;
     // without carrying it through the rejected `openSession` promise the

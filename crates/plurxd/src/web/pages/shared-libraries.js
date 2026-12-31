@@ -68,8 +68,8 @@ function sharedCatalogueItemHtml(item,expected,capture=null,sourceName="",histor
   return `<a class="poster k-${kind}${!watched&&!prog?" unw":""}" href="${esc(sharedCatalogueHref(ref))}" title="${esc(item.title)}"><div class="artbox"><div class="art">${art||'<span class="shared-art-placeholder" aria-hidden="true">◇</span>'}</div>${watched}</div><div class="meta"><div class="t">${esc(item.title)}</div><div class="s"><span class="stxt">${esc(sub)}</span>${res}</div>${sourceName?`<div class="shared-card-source" title="${esc(sourceName)}">${esc(sourceName)}</div>`:""}</div>${prog}</a>`;
 }
 function sharedCatalogueSourcePill(name){return `<span class="pill acc sx-src">${esc(name)}</span>`;}
-function sharedCatalogueUnreachableHtml(name,admin,library=true){
-  return `<div class="empty" role="status"><strong>${esc(name)}${/s$/i.test(name)?"’":"’s"} Cinema isn’t reachable right now.</strong><br>${library?"This library comes back by itself when their Cinema reconnects.":"This comes back by itself when their Cinema reconnects."} <button class="ghost sm" onclick="render()">Try again</button>${admin?'<br><span class="hint">Admins can check the connection in <a href="#/settings/sharing">Settings → Sharing</a>.</span>':""}</div>`;
+function sharedCatalogueUnreachableHtml(name,admin){
+  return `<div class="empty" role="status"><strong>${esc(name)}${/s$/i.test(name)?"’":"’s"} Cinema isn’t reachable right now.</strong><br><button class="ghost sm" onclick="render()">Try again</button>${admin?'<br><span class="hint">Admins can check the connection in <a href="#/settings/sharing">Settings → Sharing</a>.</span>':""}</div>`;
 }
 function sharedCatalogueError(error){return `<div class="empty" role="status">Shared source unavailable. ${esc(error.message||"Try again.")} <button class="ghost sm" onclick="render()">Retry</button></div>`;}
 function sharedCatalogueSourceName(group){return typeof group.source_name==="string"&&group.source_name.trim()?group.source_name:"Shared source";}
@@ -226,7 +226,7 @@ async function sharedCatalogueIndex(groups,capture,paint,admin){
 async function sharedCatalogueItemPage(parsed,ref,base,capture,paint,trail){
   let detail;
   try{detail=await sharedCatalogueRead(`${base}/items/${ref.item_id}`,capture);}
-  catch(error){paint(pageHead(trail.crumbs.concat([{label:"Title"}]),"")+(error?.status===404?'<div class="empty" role="status">This title is no longer shared with you.</div>':sharedCatalogueUnreachableHtml(trail.source,trail.admin,false)));return;}
+  catch(error){paint(pageHead(trail.crumbs.concat([{label:"Title"}]),"")+(error?.status===404?'<div class="empty" role="status">This title is no longer shared with you.</div>':sharedCatalogueUnreachableHtml(trail.source,trail.admin)));return;}
   const item=detail.item,current=sharedCatalogueReference(item?.reference);
   if(sharedCatalogueGroupKey(current)!==sharedCatalogueGroupKey(ref)||current.library_id!==ref.library_id||current.item_id!==ref.item_id) throw new Error("Shared source changed");
   if(!Array.isArray(detail.files)||detail.files.length>64) throw new Error("Shared details unavailable");

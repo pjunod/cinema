@@ -2848,8 +2848,10 @@ may advance counters while preserving captured effective tuples; generation
 rewind, identity/lifecycle replacement or a lost assignment refuses the proof.
 The control client reloads the current sealed credential and approved endpoints,
 verifies TLS SPKI and Source identity before sending credentials, and checks
-current Source scope. Its whole operation has a one-second deadline and a
-separate 32-permit nonqueued admission pool. Approved numeric hints now race
+current Source scope. Its whole operation has a three-second deadline, which
+contains the Source handler's own second and the dial, and a separate
+32-permit nonqueued admission pool. A proof that could not be made in time is
+withheld as 503 with `Retry-After`; a refused one has no retry hint. Approved numeric hints now race
 bounded Quad100 resolution rather than waiting behind its one-second lookup.
 Each endpoint permits at most four distinct numeric targets, and a long list is dialled in
 groups of four endpoints;

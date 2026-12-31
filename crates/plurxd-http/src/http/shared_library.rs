@@ -72,10 +72,8 @@ async fn current_scope(
     })
     .await
     .map_err(|_| {
-        fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sharing_control_unavailable",
-        )
+        tracing::warn!(target: "plurx::sharing", "Source scope check missed its deadline");
+        retry_unavailable("sharing_control_unavailable")
     })?
 }
 fn fail(status: StatusCode, code: &'static str) -> ApiError {
@@ -147,10 +145,15 @@ pub(super) async fn authority<
                 plurx_core::cluster::membership_types::SharingMemberFloor::CatalogueItemIdentity,
             ),
         )
-        .await
-        .map_err(|_| retry_unavailable("sharing_member_floor_unavailable"))?
-        .map_err(|_| retry_unavailable("sharing_member_floor_unavailable"))?;
-        if !ready {
+        .await;
+        let withheld = match ready {
+            Ok(Ok(true)) => None,
+            Ok(Ok(false)) => Some("not_ready"),
+            Ok(Err(_)) => Some("read_error"),
+            Err(_) => Some("deadline"),
+        };
+        if let Some(reason) = withheld {
+            tracing::warn!(target: "plurx::sharing", reason, "Source member floor withheld a sharing request");
             return Err(retry_unavailable("sharing_member_floor_unavailable"));
         }
     }
@@ -1193,35 +1196,101 @@ async fn receiver_art_content_current(
     }
     Ok(())
 }
-async fn receiver_content_current(state: &AppState, authority: &ReceiverContentAuthority) -> bool {
-    use futures_util::{stream, StreamExt};
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        if !crate::sharing::enabled(state.store.as_ref()).await.ok()? {
-            return Some(false);
+/// Why a receiver body could not be proved current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentProofFailure {
+    /// A check answered: the login, the assignment or the Source's scope no
+    /// longer covers this body.
+    Refused,
+    /// A check could not be made in time. Nothing was found revoked, and the
+    /// body is withheld all the same.
+    Outage(&'static str),
+}
+impl ContentProofFailure {
+    /// Every body of this kind is withheld; an outage also says to ask again.
+    fn refusal(self) -> ApiError {
+        match self {
+            Self::Refused => fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sharing_body_authority_unavailable",
+            ),
+            Self::Outage(_) => retry_unavailable("sharing_body_authority_unavailable"),
         }
-        if !receiver_login_current(state, authority).await? {
-            return Some(false);
-        }
-        let mut checks = stream::iter(authority.sources.clone().into_iter().map(|source| {
-            let state = state.clone();
-            async move {
-                state
-                    .sharing
-                    .current_catalogue_scope(&state, &source.scope, source.items, source.files)
-                    .await
-            }
-        }))
-        .buffer_unordered(32);
-        while let Some(current) = checks.next().await {
-            if !current {
-                return Some(false);
-            }
-        }
-        // Local login/assignment may change during the remote checks.
-        receiver_login_current(state, authority).await
-    })
+    }
+}
+/// The proof's own bound. It contains one whole Source scope check
+/// ([`crate::sharing::SCOPE_PROOF_BOUND`]) and the local reads around it.
+const CONTENT_PROOF_BOUND: std::time::Duration = std::time::Duration::from_secs(4);
+async fn receiver_content_current(
+    state: &AppState,
+    authority: &ReceiverContentAuthority,
+) -> Result<(), ContentProofFailure> {
+    use ContentProofFailure::{Outage, Refused};
+    let started = std::time::Instant::now();
+    let proof = tokio::time::timeout(
+        CONTENT_PROOF_BOUND,
+        prove_receiver_content(state, authority),
+    )
     .await
-        == Ok(Some(true))
+    .unwrap_or(Err(Outage("deadline")));
+    if let Err(failure) = proof {
+        let step = match failure {
+            Refused => "refused",
+            Outage(step) => step,
+        };
+        tracing::warn!(target: "plurx::sharing", step, elapsed_ms = started.elapsed().as_millis() as u64, sources = authority.sources.len(), "receiver content proof failed");
+    }
+    proof
+}
+async fn receiver_local_current(
+    state: &AppState,
+    authority: &ReceiverContentAuthority,
+) -> Result<(), ContentProofFailure> {
+    use ContentProofFailure::{Outage, Refused};
+    match receiver_login_current(state, authority).await {
+        Some(true) => Ok(()),
+        Some(false) => Err(Refused),
+        None => Err(Outage("local_authority")),
+    }
+}
+async fn prove_receiver_content(
+    state: &AppState,
+    authority: &ReceiverContentAuthority,
+) -> Result<(), ContentProofFailure> {
+    use crate::sharing_client::PeerError;
+    use futures_util::{stream, StreamExt};
+    use ContentProofFailure::{Outage, Refused};
+    match crate::sharing::enabled(state.store.as_ref()).await {
+        Ok(true) => {}
+        Ok(false) => return Err(Refused),
+        Err(_) => return Err(Outage("local_switch")),
+    }
+    receiver_local_current(state, authority).await?;
+    let mut checks = stream::iter(authority.sources.clone().into_iter().map(|source| {
+        let state = state.clone();
+        async move {
+            state
+                .sharing
+                .current_catalogue_scope(&state, &source.scope, source.items, source.files)
+                .await
+        }
+    }))
+    .buffer_unordered(32);
+    // One Source that says no outweighs another that did not answer.
+    let mut outage = None;
+    while let Some(current) = checks.next().await {
+        match current {
+            Ok(true) => {}
+            Err(PeerError::Unavailable) => outage = Some(Outage("source_scope")),
+            Err(PeerError::Busy { .. }) => outage = Some(Outage("source_scope_busy")),
+            Ok(false) | Err(_) => return Err(Refused),
+        }
+    }
+    if let Some(outage) = outage {
+        return Err(outage);
+    }
+    // Local login/assignment may change during the remote checks.
+    receiver_local_current(state, authority).await
 }
 async fn receiver_json(
     state: &AppState,
@@ -1302,13 +1371,13 @@ async fn receiver_json_authorized(
         scopes,
         sources,
     };
-    // This also fences history reads whose import changed during a network read.
-    if !receiver_content_current(state, &authority).await {
-        return Err(fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sharing_body_authority_unavailable",
-        ));
-    }
+    // This fences history reads whose import changed during a network read. The
+    // live Source proof is `receiver_content_guard`'s, on the finished answer:
+    // it is on every route that gets here and refuses a body without this
+    // authority. Proving it here as well only cost each page a connection.
+    receiver_local_current(state, &authority)
+        .await
+        .map_err(ContentProofFailure::refusal)?;
     let mut response = bounded_json(value)?;
     response.extensions_mut().insert(authority);
     Ok(response)
@@ -1371,12 +1440,9 @@ pub(super) async fn attach_receiver_file_authority(
         scopes: vec![source.scope.clone()],
         sources: vec![source],
     };
-    if !receiver_content_current(state, &authority).await {
-        return Err(fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sharing_body_authority_unavailable",
-        ));
-    }
+    receiver_content_current(state, &authority)
+        .await
+        .map_err(ContentProofFailure::refusal)?;
     response.extensions_mut().insert(authority);
     Ok(())
 }
@@ -1414,12 +1480,8 @@ pub(super) async fn receiver_content_guard(
         )
         .into_response();
     };
-    if !receiver_content_current(&state, &authority).await {
-        return fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sharing_body_authority_unavailable",
-        )
-        .into_response();
+    if let Err(failure) = receiver_content_current(&state, &authority).await {
+        return failure.refusal().into_response();
     }
     response
 }
@@ -1519,10 +1581,16 @@ fn peer_failure(error: crate::sharing_client::PeerError) -> ApiError {
     ) {
         fail(StatusCode::TOO_MANY_REQUESTS, "sharing_metadata_capacity")
     } else {
-        fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sharing_source_unavailable",
-        )
+        let outage = matches!(error, crate::sharing_client::PeerError::Unavailable);
+        super::shared_receiver_playback::log_source_peer_failure("catalogue", "read", error);
+        if outage {
+            retry_unavailable("sharing_source_unavailable")
+        } else {
+            fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sharing_source_unavailable",
+            )
+        }
     }
 }
 /// A Source cursor refusal must stay a typed reopen result at B. Mapping it to

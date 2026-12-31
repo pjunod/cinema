@@ -329,6 +329,19 @@ test("a library page refuses an unassigned library and an unreachable Cinema kee
  const away=harness(shareSource(async()=>{throw new Error("offline");}));away.context.location.hash=libraryHref("");
  await away.h.view(1);assert.match(away.elements.get("shared-catalogue").innerHTML,/Anna’s Cinema isn’t reachable right now/);
 });
+test("a check that was only late is asked again once, as told; a refusal or a second outage is not",async()=>{
+ const late=(retryAfter="1")=>Object.assign(new Error("sharing body authority unavailable"),{status:503,code:"sharing_body_authority_unavailable",retryAfter});
+ const page=async failures=>{
+  const fixture=harness(shareSource(async()=>{if(failures.length)throw failures.shift();return reply({items:[movie(ref,"Arrival")],next_cursor:null,total:1});}));
+  const waits=[];fixture.context.setTimeout=(done,ms)=>{waits.push(ms);setImmediate(done);return 0;};fixture.context.clearTimeout=()=>{};
+  fixture.context.location.hash=libraryHref("");await fixture.h.view(1);
+  return {waits,reads:fixture.requests.filter(path=>path.includes("/items")).length,items:fixture.elements.get("shared-items")?.innerHTML||"",whole:fixture.elements.get("shared-catalogue").innerHTML};
+ };
+ const once=await page([late()]);assert.deepEqual(once.waits,[1000]);assert.equal(once.reads,2);
+ assert.match(once.items,/Arrival/);assert.doesNotMatch(once.whole,/reachable right now/);
+ const twice=await page([late(),late()]);assert.equal(twice.reads,2,"one retry, never a loop");assert.match(twice.whole,/isn’t reachable right now/);
+ const refused=await page([late(null)]);assert.equal(refused.reads,1);assert.deepEqual(refused.waits,[]);assert.match(refused.whole,/isn’t reachable right now/);
+});
 test("cards use the local format with resolution badge, watched mark and progress bar",()=>{
  const {h}=harness(),at=n=>({...ref,item_id:String(n)}),{item_id:_unused,...lib}=ref;
  const watched=h.item({...movie(at(1),"Seen",{year:2016,resolution:2160,watch:{watched:true,position_ms:0,duration_ms:1000}})},lib);

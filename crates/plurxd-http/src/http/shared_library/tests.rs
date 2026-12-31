@@ -3115,6 +3115,74 @@ async fn sharing_continue_http_keeps_offline_groups_separate_without_stale_title
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// A Source that does not answer in time was not found to refuse anything: the
+/// body is withheld, and the page is told to ask again. A lost assignment is a
+/// refusal and says no such thing.
+#[tokio::test]
+async fn sharing_receiver_tells_a_late_source_proof_from_a_refused_one() {
+    let _serial = BODY_FIXTURES.lock().await;
+    let (state, user, imports) = two_offline_sources().await;
+    let summary = state
+        .store
+        .sharing_imports()
+        .await
+        .expect("imports")
+        .into_iter()
+        .find(|import| import.id == imports[0])
+        .expect("import");
+    let source = receiver_scope(
+        &summary,
+        vec![source_id("12").expect("ID")],
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("scope");
+    let authority = ReceiverContentAuthority {
+        access: ReceiverAccess::Viewer,
+        hash: plurx_core::auth::hash_token(OFFLINE_VIEWER_TOKEN),
+        user,
+        scopes: vec![source.scope.clone()],
+        sources: vec![source],
+    };
+    let retry_after = |failure: ContentProofFailure| {
+        let response = failure.refusal().into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .cloned()
+    };
+    let late = receiver_content_current(&state, &authority)
+        .await
+        .expect_err("nobody answers for this Source");
+    assert_eq!(late, ContentProofFailure::Outage("source_scope"));
+    assert_eq!(retry_after(late).expect("asks again"), "1");
+    // Every scope check is in use: that says nothing about this grant either.
+    let mut held = Vec::new();
+    while let Some(permit) = state
+        .sharing
+        .scope_permit_within(std::time::Duration::ZERO)
+        .await
+    {
+        held.push(permit);
+    }
+    assert_eq!(
+        receiver_content_current(&state, &authority).await,
+        Err(ContentProofFailure::Outage("source_scope_busy"))
+    );
+    drop(held);
+    state
+        .store
+        .assign_share_viewers(imports[0], 2, Vec::new(), 2000)
+        .await
+        .expect("remove assignment");
+    let refused = receiver_content_current(&state, &authority)
+        .await
+        .expect_err("the assignment is gone");
+    assert_eq!(refused, ContentProofFailure::Refused);
+    assert_eq!(retry_after(refused), None);
+}
+
 /// The Source's own batch route, without the pinned connection in between.
 struct RoutedSource<'a>(&'a BodyFixture, usize);
 impl crate::sharing::series_titles::ParentRead for RoutedSource<'_> {

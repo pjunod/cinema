@@ -197,7 +197,7 @@ fn log_source_status_peer_failure(stage: &'static str, error: crate::sharing_cli
 /// What the Source answered when this receiver is about to tell its viewer
 /// only "unresolved". The viewer's message cannot tell one Source refusal
 /// from another; this line can.
-fn log_source_peer_failure(
+pub(super) fn log_source_peer_failure(
     operation: &'static str,
     stage: &'static str,
     error: crate::sharing_client::PeerError,
