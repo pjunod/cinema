@@ -3496,6 +3496,15 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
         node_id: &str,
     ) -> Result<bool, StoreError>;
 
+    /// The indexes cache pressure must leave on `node_id`: it holds the only
+    /// copy and another node is still owed it. Read from this node's own
+    /// replica, so a leaderless moment cannot stall the cache sweep.
+    async fn owed_cluster_fragment_index_copies(
+        &self,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, StoreError>;
+
     /// Remove a bounded set of terminal catalog generations that have not
     /// had a verified holder within the retention window. Returns artifact
     /// keys whose node-local bytes may now be removed.
@@ -4292,6 +4301,32 @@ fn class_from_code(code: u8) -> Option<CutClass> {
 /// Unconditional: empty generation keys have the same retention semantics.
 /// Every analysis_requests rebuild must recreate this lookup index.
 pub(crate) const ANALYSIS_RESULT_TARGET_FORCE_SCHEMA: &str = "CREATE INDEX IF NOT EXISTS analysis_requests_result_target_force ON analysis_requests(result_cache_key, target_node_id, force_rebuild);";
+
+/// How long a built index is held for a node that has not collected it, and
+/// how long that node keeps asking before a missing copy costs it attempts.
+/// A node that is off for good cannot hold cache space past this.
+pub const FRAGMENT_DELIVERY_HOLD_MS: i64 = 3 * 24 * 3_600_000;
+
+/// Indexes only `$1` still holds and another live node is owed. `$2` is now,
+/// `$3` the oldest a wait may have begun.
+pub(super) const OWED_FRAGMENT_COPIES: &str = "SELECT held.cache_key AS cache_key
+   FROM cluster_fragment_index_locations held
+  WHERE held.node_id = $1
+    AND held.cache_key IN (SELECT json_extract(waiter.result_ref, '$.artifact_key')
+          FROM background_job_waiters waiter
+         WHERE waiter.state = 'awaiting_hydration'
+           AND waiter.target_node_id != $1
+           AND (waiter.deadline_ms IS NULL OR waiter.deadline_ms > $2)
+           AND waiter.updated_at_ms > $3
+           AND CASE WHEN json_valid(waiter.result_ref)
+                 THEN json_extract(waiter.result_ref, '$.artifact_kind') = 'fragment_index'
+                 ELSE 0 END
+           AND NOT EXISTS (SELECT 1 FROM settings
+             WHERE key = 'internal.cluster_job_owner_removed.' || waiter.target_node_id))
+    AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_locations other
+         WHERE other.cache_key = held.cache_key AND other.node_id != $1
+           AND NOT EXISTS (SELECT 1 FROM settings
+             WHERE key = 'internal.cluster_job_owner_removed.' || other.node_id))";
 
 /// Production retention statement, shared by both backends and plan tests.
 /// A failed job is kept while its file is unchanged, as the verdict on that
