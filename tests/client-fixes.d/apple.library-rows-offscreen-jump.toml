@@ -1,7 +1,0 @@
-[[fixes]]
-id = "apple.library-rows-offscreen-jump"
-commits = ["aa5592a7dcc71a5f6d5d26a01a1ab330b5f20a77"]
-source = "clients/apple/Sources/LibraryView.swift"
-source_anchor = "// Outermost: a lazy stack finds a row it has not built yet"
-test = "clients/apple/UITests/LibraryRowsNavigationTests.swift"
-test_anchor = "func testEncoreLettersScrollToTheirRows() throws {"

@@ -915,8 +915,9 @@ async fn v6_rebuild_preserves_everything() {
     // v178 adds the speech engine receipts beside the model receipts.
     // v179 records turns at a full disk's readers.
     // v180 tells the queue maintenance write which rows are due.
+    // v181 settles a queued build's waiter with its answered request.
     assert_eq!(
-        version, 180,
+        version, 181,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

@@ -104,6 +104,9 @@ pub(crate) struct SharingManager {
     pub(crate) network_observation: Mutex<crate::sharing_network::NetworkObservation>,
     /// What the last cleanup pass could not finish.
     pub(crate) network_swept: Mutex<crate::sharing_network::Swept>,
+    /// The nodes with a recorded address that are missing from the roster, and
+    /// since when this process has seen that.
+    pub(crate) departed_since: Mutex<std::collections::BTreeMap<String, u64>>,
     /// The departed nodes' addresses whose devices Tailscale still had, and
     /// when it was asked.
     pub(crate) departed_addresses: Mutex<Option<(Vec<String>, i64)>>,
@@ -533,6 +536,7 @@ impl SharingManager {
             network_observation: Mutex::new(Default::default()),
             network_swept: Mutex::new(Default::default()),
             departed_addresses: Mutex::new(None),
+            departed_since: Mutex::new(Default::default()),
             network_holder_absent: Default::default(),
             network_holder_status: tokio::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1253,6 +1257,34 @@ struct PeerEndpointManifest {
     revision: i64,
     endpoints: Vec<plurx_core::sharing::Endpoint>,
 }
+/// What a Source's address list means for an import that has one already.
+#[derive(Debug, PartialEq, Eq)]
+enum Adoption {
+    Newer,
+    /// The same revision, of which this Cinema was sent only the first
+    /// addresses before its update; now it takes the others too.
+    Rest,
+    Known,
+}
+impl PeerEndpointManifest {
+    fn adoption(&self, import: &plurx_core::sharing::ImportSummary) -> Adoption {
+        use plurx_core::sharing::OLDER_CINEMA_ENDPOINTS;
+        let Some(observed) = import.observed_endpoint_revision else {
+            return Adoption::Newer;
+        };
+        let first = self.endpoints.get(..OLDER_CINEMA_ENDPOINTS);
+        if self.revision > observed {
+            Adoption::Newer
+        } else if self.revision == observed
+            && self.endpoints.len() > OLDER_CINEMA_ENDPOINTS
+            && first == Some(import.endpoints.as_slice())
+        {
+            Adoption::Rest
+        } else {
+            Adoption::Known
+        }
+    }
+}
 impl SharingManager {
     /// The end outbox: tell the Source that an import deleted here has ended.
     /// A `disabled` import that still holds its grant id has not been
@@ -1403,7 +1435,7 @@ impl SharingManager {
         {
             tracing::debug!(import_id = %import.summary.id, code = crate::http::sharing::peer_error_code(&error), "a share's first viewer is not assigned yet; retrying");
         }
-        let manifest: PeerEndpointManifest = peer.endpoints(&credentials.credential).await?;
+        let mut manifest: PeerEndpointManifest = peer.endpoints(&credentials.credential).await?;
         if manifest.server_id != source.server_id
             || manifest.catalogue_epoch != source.catalogue_epoch
         {
@@ -1413,13 +1445,13 @@ impl SharingManager {
         if manifest.revision < 1 {
             return Err(PeerError::InvalidResponse);
         }
-        if import
-            .summary
-            .observed_endpoint_revision
-            .is_some_and(|revision| manifest.revision <= revision)
-        {
-            return Ok(());
-        }
+        manifest.endpoints =
+            crate::sharing_handoff::storable_endpoints(state, manifest.endpoints).await;
+        let revision = match manifest.adoption(&import.summary) {
+            Adoption::Newer => Some(manifest.revision),
+            Adoption::Rest => None,
+            Adoption::Known => return Ok(()),
+        };
         self.ensure_current(state, &import.summary).await?;
         let result = state
             .store
@@ -1427,7 +1459,7 @@ impl SharingManager {
                 import.summary.id,
                 import.summary.endpoint_generation,
                 manifest.endpoints,
-                Some(manifest.revision),
+                revision,
                 clock_ms(),
             )
             .await
@@ -3585,6 +3617,46 @@ mod catalogue_cache_tests {
         assert!(cache.fresh(&key(2048), now).is_none());
         assert!(cache.entries.is_empty());
         assert_eq!(cache.bytes, 0);
+    }
+    #[test]
+    fn an_updated_cinema_takes_the_addresses_it_was_not_sent_before() {
+        use super::{Adoption, PeerEndpointManifest};
+        let endpoint = |last: u8| plurx_core::sharing::Endpoint {
+            ipv4: std::net::Ipv4Addr::new(100, 64, 0, last),
+            ipv6: None,
+            ts_fqdn: format!("node{last}.tail123.ts.net"),
+            port: 32443,
+            spki_sha256: format!("{last:x}").repeat(64),
+        };
+        let list = |count| (1..=count).map(endpoint).collect::<Vec<_>>();
+        let import = |observed, count| plurx_core::sharing::ImportSummary {
+            id: uuid::Uuid::new_v4(),
+            source_server_id: uuid::Uuid::new_v4(),
+            catalogue_epoch: uuid::Uuid::new_v4(),
+            source_name: "Fixture".into(),
+            claim_id: uuid::Uuid::new_v4(),
+            remote_grant_id: None,
+            state: "active".into(),
+            assignment_generation: 1,
+            lifecycle_generation: 1,
+            endpoint_generation: 1,
+            observed_endpoint_revision: observed,
+            endpoints: list(count),
+        };
+        let manifest = |count| PeerEndpointManifest {
+            server_id: uuid::Uuid::new_v4(),
+            catalogue_epoch: uuid::Uuid::new_v4(),
+            revision: 7,
+            endpoints: list(count),
+        };
+        assert_eq!(manifest(6).adoption(&import(None, 4)), Adoption::Newer);
+        assert_eq!(manifest(6).adoption(&import(Some(6), 4)), Adoption::Newer);
+        assert_eq!(manifest(6).adoption(&import(Some(7), 4)), Adoption::Rest);
+        assert_eq!(manifest(6).adoption(&import(Some(7), 6)), Adoption::Known);
+        // The administrator's own choice of addresses stays.
+        assert_eq!(manifest(6).adoption(&import(Some(7), 3)), Adoption::Known);
+        assert_eq!(manifest(4).adoption(&import(Some(7), 4)), Adoption::Known);
+        assert_eq!(manifest(6).adoption(&import(Some(8), 4)), Adoption::Known);
     }
     #[test]
     fn sharing_catalogue_cache_key_separates_full_authority_and_request() {

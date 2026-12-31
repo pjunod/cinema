@@ -98,8 +98,20 @@ impl Endpoint {
         Ok(())
     }
 }
+/// How many addresses a Cinema from before longer lists accepts. It refuses a
+/// longer list as a whole, so it is sent the first ones.
+pub const OLDER_CINEMA_ENDPOINTS: usize = 4;
+/// The decoded size of an invitation, and its text with and without network
+/// shares. They bound what a stranger's text can make this server hold, and
+/// are the only limit on how many addresses one carries (about a hundred).
+const INVITATION_BYTES: usize = 24 * 1024;
+const INVITATION_TEXT: usize = 32 * 1024;
+const CONNECTION_TEXT: usize = 65_535;
+/// What the address list may take of an invitation, leaving room for the rest.
+const ENDPOINTS_BYTES: usize = INVITATION_BYTES - 1024;
 pub fn validate_endpoints(endpoints: &[Endpoint]) -> Result<(), StoreError> {
-    if endpoints.is_empty() || endpoints.len() > 4 {
+    let bytes = serde_json::to_vec(endpoints).map_err(|_| invalid())?;
+    if endpoints.is_empty() || bytes.len() > ENDPOINTS_BYTES {
         return Err(invalid());
     }
     for e in endpoints {
@@ -490,7 +502,7 @@ impl Invitation {
             expires_at_ms: self.expires_at_ms,
         };
         let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&wire).map_err(|_| invalid())?);
-        if bytes.len() > 8192 {
+        if bytes.len() > INVITATION_BYTES {
             return Err(invalid());
         }
         Ok(Secret::from_cleartext(format!(
@@ -520,7 +532,7 @@ impl Invitation {
             .expose()
             .strip_prefix("cinema-share-v1:")
             .ok_or_else(invalid)?;
-        if encoded.len() > 10923 {
+        if encoded.len() > INVITATION_TEXT {
             return Err(invalid());
         }
         let bytes = zeroize::Zeroizing::new(
@@ -528,7 +540,7 @@ impl Invitation {
                 .decode(encoded)
                 .map_err(|_| invalid())?,
         );
-        if bytes.len() > 8192 {
+        if bytes.len() > INVITATION_BYTES {
             return Err(invalid());
         }
         let w: Wire = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
@@ -612,7 +624,7 @@ mod protocol_tests {
         assert!(!format!("{blob:?}").contains(blob.expose()));
         assert!(Invitation::parse(&Secret::from_cleartext(format!(
             "cinema-share-v1:{}",
-            "a".repeat(10924)
+            "a".repeat(INVITATION_TEXT + 1)
         )))
         .is_err());
     }
@@ -671,9 +683,6 @@ pub fn validate_network_invite_url(value: &str) -> Result<(), StoreError> {
 impl ConnectionInvitation {
     fn validate(&self) -> Result<Invitation, StoreError> {
         let inner = Invitation::parse(&self.invitation)?;
-        if self.network.len() > 4 {
-            return Err(invalid());
-        }
         let mut names = std::collections::HashSet::new();
         let mut urls = std::collections::HashSet::new();
         for share in &self.network {
@@ -708,7 +717,7 @@ impl ConnectionInvitation {
             .map_err(|_| invalid())?,
         );
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes.as_slice());
-        if encoded.len() > 15000 {
+        if encoded.len() > CONNECTION_TEXT {
             return Err(invalid());
         }
         Ok(Secret::from_cleartext(format!(
@@ -728,7 +737,7 @@ impl ConnectionInvitation {
             .expose()
             .strip_prefix("cinema-connect-v1:")
             .ok_or_else(invalid)?;
-        if encoded.len() > 15000 {
+        if encoded.len() > CONNECTION_TEXT {
             return Err(invalid());
         }
         let bytes = zeroize::Zeroizing::new(
@@ -886,7 +895,7 @@ mod connection_invitation_tests {
         }
         assert!(ConnectionInvitation::parse(&Secret::from_cleartext(format!(
             "cinema-connect-v1:{}",
-            "A".repeat(15001)
+            "A".repeat(CONNECTION_TEXT + 1)
         )))
         .is_err());
     }
