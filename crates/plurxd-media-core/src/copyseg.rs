@@ -38,7 +38,6 @@ use tokio::io::AsyncRead;
 #[cfg(test)]
 use plurx_core::copy_segmenter::hevc_promotion_failure;
 pub use plurx_core::copy_segmenter::{CopyPublicationSink, Limits, Outcome, PublishError};
-pub(crate) use plurxd_media::copyseg::selected_split_eac3_channels;
 #[cfg(not(feature = "test-support"))]
 pub(crate) use plurxd_media::copyseg::NativeSplitInitIds;
 #[cfg(feature = "test-support")]
@@ -52,6 +51,7 @@ use plurxd_media::copyseg::{
 };
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use plurxd_media::copyseg::{native_fel_windows, NativeSplitAuthor};
+pub(crate) use plurxd_media::copyseg::{selected_split_audio, SplitAudioEncode};
 pub use plurxd_media::copyseg::{summary, supports};
 #[cfg(target_os = "linux")]
 pub(crate) use plurxd_media::copyseg::{
@@ -526,7 +526,11 @@ fn native_fel_split_preserves_the_negotiated_eac3_soundtrack() {
         NativeSplitAuthor::new(init.clone()).is_err(),
         "AAC-only route"
     );
-    assert!(NativeSplitAuthor::with_selected_audio(init.clone(), Some(2)).is_err());
+    assert!(NativeSplitAuthor::with_selected_audio(
+        init.clone(),
+        SplitAudioEncode::Eac3 { channels: 2 }
+    )
+    .is_err());
     let entry = init
         .bytes
         .windows(4)
@@ -540,18 +544,170 @@ fn native_fel_split_preserves_the_negotiated_eac3_soundtrack() {
     let mut wrong_entry_rate = init.clone();
     wrong_entry_rate.bytes[entry + 28..entry + 32]
         .copy_from_slice(&(44_100_u32 << 16).to_be_bytes());
-    assert!(NativeSplitAuthor::with_selected_audio(wrong_entry_rate, Some(6)).is_err());
+    assert!(NativeSplitAuthor::with_selected_audio(
+        wrong_entry_rate,
+        SplitAudioEncode::Eac3 { channels: 6 }
+    )
+    .is_err());
     let mut wrong_decoder_rate = init.clone();
     wrong_decoder_rate.bytes[dec3 + 6] |= 1 << 6;
-    assert!(NativeSplitAuthor::with_selected_audio(wrong_decoder_rate, Some(6)).is_err());
+    assert!(NativeSplitAuthor::with_selected_audio(
+        wrong_decoder_rate,
+        SplitAudioEncode::Eac3 { channels: 6 }
+    )
+    .is_err());
     let mut author =
-        NativeSplitAuthor::with_selected_audio(init, Some(6)).expect("admit the selected encode");
+        NativeSplitAuthor::with_selected_audio(init, SplitAudioEncode::Eac3 { channels: 6 })
+            .expect("admit the selected encode");
     let ids = NativeSplitInitIds::of(&author).expect("publish verified split codecs");
     assert_eq!((ids.audio_codec, ids.audio_channels), ("ec-3", 6));
 
     let projected = author
         .segment(&opening.bytes, 1)
         .expect("project the same E-AC-3 packets");
+    let audio = &projected.audio.tracks[0];
+    assert_eq!(
+        audio.base_decode_time,
+        fragment
+            .track(audio.track_id)
+            .expect("original audio")
+            .base_decode_time
+    );
+    assert!(
+        projected
+            .audio
+            .samples_with_bytes(audio.track_id)
+            .into_iter()
+            .map(|(sample, bytes)| (sample.duration, bytes))
+            .eq(fragment
+                .samples_with_bytes(audio.track_id)
+                .into_iter()
+                .map(|(sample, bytes)| (sample.duration, bytes))),
+        "split playback must preserve the selected audio packets and times"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn native_fel_split_preserves_the_negotiated_flac_soundtrack() {
+    // 24-bit and 16-bit: the encoder follows the source.
+    for (sample_format, depth) in [("s32", 24), ("s16", 16)] {
+        assert_flac_split(sample_format, depth);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_native_splice_splits_flac() {
+    use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+
+    let split = |codec: &str, channels, layout: &str, native_splice| {
+        let delivery = AudioDelivery {
+            action: AudioAction::Encode {
+                codec: codec.into(),
+                channels,
+                layout: Some(layout.into()),
+                bitrate_kbps: 640,
+                sample_rate: 48_000,
+            },
+            downmix: None,
+            reason: String::new(),
+            source_index: None,
+        };
+        selected_split_audio(&delivery, native_splice)
+    };
+    for (channels, layout) in [(8, "7.1"), (6, "5.1(side)")] {
+        assert_eq!(split("flac", channels, layout, false), None, "{layout}");
+        assert_eq!(
+            split("flac", channels, layout, true),
+            Some(SplitAudioEncode::Flac {
+                channels: u16::from(channels)
+            })
+        );
+    }
+    let eac3 = Some(SplitAudioEncode::Eac3 { channels: 6 });
+    for native_splice in [false, true] {
+        assert_eq!(split("eac3", 6, "5.1(side)", native_splice), eac3);
+        assert_eq!(
+            split("aac", 2, "stereo", native_splice),
+            Some(SplitAudioEncode::Aac)
+        );
+    }
+
+    // Without the splice the author is left with AAC, and refuses this init, so
+    // the start keeps its muxed layout.
+    let mut reader = FragmentReader::new();
+    reader.push(&plurx_core::testfixtures::rolling_hdr10_with_flac("s32"));
+    let Some(Unit::Init(init)) = reader.next_unit().expect("FLAC fixture init") else {
+        panic!("missing fixture init");
+    };
+    assert!(plurxd_media::copyseg::project_split_tracks(
+        init.clone(),
+        SplitAudioEncode::Flac { channels: 8 }
+    )
+    .is_ok());
+    assert!(
+        plurxd_media::copyseg::project_split_tracks(init, SplitAudioEncode::default()).is_err()
+    );
+}
+
+#[cfg(test)]
+fn assert_flac_split(sample_format: &str, depth: u8) {
+    let mut reader = FragmentReader::new();
+    reader.push(&plurx_core::testfixtures::rolling_hdr10_with_flac(
+        sample_format,
+    ));
+    let Some(Unit::Init(mut init)) = reader.next_unit().expect("FLAC fixture init") else {
+        panic!("missing fixture init");
+    };
+    let record = fmp4::DolbyVisionRecord::new(8, 6, false, true, true, 1).expect("Profile 8.1");
+    fmp4::set_dolby_vision_record(&mut init, &record).expect("author fixture DV init");
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("FLAC fixture media") else {
+        panic!("missing fixture media");
+    };
+    let opening = fmp4::merge_retaining(std::slice::from_ref(&fragment), &init, 1, true)
+        .expect("join the fixture tracks");
+    let flac = |channels| SplitAudioEncode::Flac { channels };
+    let mut author = NativeSplitAuthor::with_selected_audio(init.clone(), flac(8))
+        .expect("admit the selected encode");
+    for other in [
+        SplitAudioEncode::Aac,
+        SplitAudioEncode::Eac3 { channels: 8 },
+        flac(6),
+    ] {
+        assert!(
+            NativeSplitAuthor::with_selected_audio(init.clone(), other).is_err(),
+            "{other:?} is not the selected encode"
+        );
+    }
+    // STREAMINFO: 20 bits of rate, 3 of channels - 1, 5 of bits - 1.
+    let config = init
+        .bytes
+        .windows(4)
+        .position(|tag| tag == b"dfLa")
+        .expect("decoder configuration");
+    let format = config + 4 + 4 + 4 + 10;
+    let bits = (init.bytes[format + 2] & 1) << 4 | init.bytes[format + 3] >> 4;
+    assert_eq!(bits + 1, depth, "the fixture is the depth it names");
+    for (at, mask, what) in [
+        (format, 0x01, "another rate"),
+        (format + 2, 0x02, "another channel count"),
+        (format + 3, 0x80, "another sample depth"),
+        (config + 8, 0x01, "no leading STREAMINFO"),
+    ] {
+        let mut wrong = init.clone();
+        wrong.bytes[at] ^= mask;
+        let refused = NativeSplitAuthor::with_selected_audio(wrong, flac(8))
+            .err()
+            .expect(what);
+        assert!(refused.to_string().contains("FLAC"), "{what}: {refused}");
+    }
+
+    let ids = NativeSplitInitIds::of(&author).expect("publish verified split codecs");
+    assert_eq!((ids.audio_codec, ids.audio_channels), ("fLaC", 8));
+    let projected = author
+        .segment(&opening.bytes, 1)
+        .expect("project the same FLAC packets");
     let audio = &projected.audio.tracks[0];
     assert_eq!(
         audio.base_decode_time,
@@ -587,8 +743,12 @@ fn linux_hdr10_split_keeps_one_hev1_init_and_continuous_eac3() {
     };
     let opening = fmp4::merge_retaining(std::slice::from_ref(&fragment), &init, 1, true)
         .expect("join fixture media");
-    let mut author = RollingSplitAuthor::new_unprocessed(init.clone(), Some(6), true)
-        .expect("author the Linux in-band presentation");
+    let mut author = RollingSplitAuthor::new_unprocessed(
+        init.clone(),
+        SplitAudioEncode::Eac3 { channels: 6 },
+        true,
+    )
+    .expect("author the Linux in-band presentation");
     let ids = author.init_ids().expect("verify the issued initialization");
     let facts = ids
         .video_facts
@@ -646,9 +806,13 @@ fn rolling_hdr10_split_preserves_the_negotiated_eac3_soundtrack() {
 
     let source_video =
         fmp4::copy_video_sample_entry_facts(&init).expect("source video sample entry");
-    assert!(RollingSplitAuthor::new(init.clone(), true, None).is_err());
-    assert!(RollingSplitAuthor::new(init.clone(), true, Some(2)).is_err());
-    let mut author = RollingSplitAuthor::new(init, true, Some(6)).expect("selected E-AC-3 encode");
+    assert!(RollingSplitAuthor::new(init.clone(), true, SplitAudioEncode::Aac).is_err());
+    assert!(
+        RollingSplitAuthor::new(init.clone(), true, SplitAudioEncode::Eac3 { channels: 2 })
+            .is_err()
+    );
+    let mut author = RollingSplitAuthor::new(init, true, SplitAudioEncode::Eac3 { channels: 6 })
+        .expect("selected E-AC-3 encode");
     let (video_init, _, audio_facts) = author.inits();
     let video_facts = RollingSplitVideoFacts::of(video_init).expect("verified video sample entry");
     assert_eq!(video_facts.range, VideoRange::Pq);
@@ -1209,7 +1373,7 @@ pub(crate) struct NativeSplitInventory {
     /// The source audio stream the copy carries, for the master's NAME,
     /// LANGUAGE and stable rendition id.
     audio_index: Option<i64>,
-    eac3_channels: Option<u16>,
+    split_audio: SplitAudioEncode,
     project_unprocessed: bool,
     prefer_hdr10_in_band: bool,
     init_ids: std::sync::OnceLock<NativeSplitInitIds>,
@@ -1343,8 +1507,8 @@ impl NativeSplitInventory {
         self
     }
 
-    pub(crate) fn with_eac3_channels(mut self, channels: Option<u16>) -> Self {
-        self.eac3_channels = channels;
+    pub(crate) fn with_split_audio(mut self, audio: SplitAudioEncode) -> Self {
+        self.split_audio = audio;
         self
     }
 
@@ -2662,7 +2826,7 @@ impl SessionDir {
             // video init exactly matches the previously issued identity.
             let in_band_author = in_band
                 .then(|| {
-                    RollingSplitAuthor::new_unprocessed(init.clone(), inventory.eac3_channels, true)
+                    RollingSplitAuthor::new_unprocessed(init.clone(), inventory.split_audio, true)
                         .and_then(|author| Ok((author.init_ids()?, author)))
                         .ok()
                         .filter(|(ids, _)| match &inventory.expected_layout {
@@ -2676,7 +2840,7 @@ impl SessionDir {
                     RollingSplitAuthor::new_for_issued(
                         init.clone(),
                         inventory.project_unprocessed,
-                        inventory.eac3_channels,
+                        inventory.split_audio,
                         match &inventory.expected_layout {
                             Some(RollingHlsLayout::SplitV1 { video, .. }) => Some(video.as_str()),
                             _ => None,

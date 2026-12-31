@@ -34,6 +34,7 @@ const AUDIO_INPUT_CLOCK_FD: i32 = 9;
 enum EncodedAudioClock {
     Aac,
     Eac3 { channels: u16 },
+    Flac { channels: u16 },
 }
 
 impl EncodedAudioClock {
@@ -41,6 +42,8 @@ impl EncodedAudioClock {
         match self {
             Self::Aac => 1024,
             Self::Eac3 { .. } => 1536,
+            // `push_audio_delivery_args` fixes the block size.
+            Self::Flac { .. } => 4096,
         }
     }
 
@@ -48,6 +51,8 @@ impl EncodedAudioClock {
         match self {
             Self::Aac => AAC_LC_INITIAL_PADDING,
             Self::Eac3 { .. } => EAC3_INITIAL_PADDING,
+            // Lossless blocks start on their first input sample.
+            Self::Flac { .. } => 0,
         }
     }
 
@@ -56,6 +61,9 @@ impl EncodedAudioClock {
             Self::Aac => CopyTrackProjection::new(init.clone()).map(|_| ()),
             Self::Eac3 { channels } => {
                 CopyTrackProjection::new_with_eac3(init.clone(), channels).map(|_| ())
+            }
+            Self::Flac { channels } => {
+                CopyTrackProjection::new_with_flac(init.clone(), channels).map(|_| ())
             }
         }
         .map_err(|error| error.to_string())
@@ -352,6 +360,16 @@ fn preflight_args(args: &[String]) -> Result<(Vec<String>, EncodedAudioClock), S
                 .filter(|channels| (1..=6).contains(channels))
                 .ok_or("native CRA Resume does not have a qualified E-AC-3 channel layout")?;
             EncodedAudioClock::Eac3 { channels }
+        }
+        Some("flac") => {
+            if option("-frame_size:a") != Some("4096") {
+                return Err("native CRA Resume does not have a qualified FLAC block size".into());
+            }
+            let channels = option("-ac")
+                .and_then(|value| value.parse().ok())
+                .filter(|channels| matches!(channels, 6 | 8))
+                .ok_or("native CRA Resume does not have a qualified FLAC channel layout")?;
+            EncodedAudioClock::Flac { channels }
         }
         _ => return Err("native CRA Resume does not have a qualified audio encoder".into()),
     };
@@ -757,6 +775,39 @@ mod tests {
     }
 
     #[test]
+    fn flac_resume_is_proved_only_for_the_fixed_block_encode() {
+        let args = |channels: &str, block: &str| {
+            [
+                "-map",
+                "0:v:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "flac",
+                "-ac",
+                channels,
+                "-frame_size:a",
+                block,
+                "-ar",
+                "48000",
+                "pipe:1",
+                "-frames:v",
+                "1",
+                "pipe:7",
+            ]
+            .map(str::to_owned)
+        };
+        for channels in [6_u16, 8] {
+            let (_, clock) =
+                preflight_args(&args(&channels.to_string(), "4096")).expect("lossless encode");
+            assert_eq!((clock.frame_samples(), clock.padding()), (4096, 0));
+            assert!(matches!(clock, EncodedAudioClock::Flac { channels: c } if c == channels));
+        }
+        assert!(preflight_args(&args("2", "4096")).is_err());
+        assert!(preflight_args(&args("8", "40")).is_err());
+    }
+
+    #[test]
     fn encoded_audio_clock_uses_the_first_steady_sample_after_mux_stretch() {
         for (padding, frame_samples, durations, times) in [
             (
@@ -771,6 +822,7 @@ mod tests {
                 [7304, 1520, 1520],
                 [25671440, 25672952, 25674472],
             ),
+            (0, 4096, [10128, 4080, 4096], [25671696, 25675776, 25679856]),
         ] {
             let mut track = fmp4::TrackFragment {
                 track_id: 2,
