@@ -1488,38 +1488,44 @@ pub struct LayoutBody {
     pub shortcuts: Option<Vec<String>>,
 }
 
+/// Where `key` goes in `now` to stand as it did in `before`: after the nearest
+/// key it followed that is still there, else before the nearest it preceded.
+fn place_as_before(key: &str, before: &[&str], now: &[&str]) -> usize {
+    let at = before.iter().position(|k| *k == key).unwrap_or(0);
+    let found = |k: &&str| now.iter().position(|n| n == k);
+    before[..at]
+        .iter()
+        .rev()
+        .find_map(found)
+        .map(|i| i + 1)
+        .or_else(|| before[at..].iter().find_map(found))
+        .unwrap_or(now.len())
+}
+
 /// Puts back into `layout` the places `stored` gives libraries whose switch is
 /// off. The caller was not shown them, so leaving them out is no choice to
 /// remove them; one the caller names after all is the caller's.
 fn keep_switched_off(layout: &mut HomeLayout, stored: &HomeLayout, off: &[String]) {
-    let kept: Vec<&String> = off
-        .iter()
-        .filter(|key| {
-            !layout.entries.iter().any(|e| e.key == **key) && !layout.shortcuts.contains(key)
-        })
-        .collect();
-    for (at, entry) in stored.entries.iter().enumerate() {
-        if kept.contains(&&entry.key) && !layout.entries.iter().any(|e| e.key == entry.key) {
-            // After the nearest entry it followed that is still there.
-            let after = stored.entries[..at]
-                .iter()
-                .rev()
-                .find_map(|e| layout.entries.iter().position(|l| l.key == e.key));
-            layout
-                .entries
-                .insert(after.map_or(0, |i| i + 1), entry.clone());
+    // Shortcuts first, while `entries` holds only what the caller named.
+    let before: Vec<&str> = stored.shortcuts.iter().map(String::as_str).collect();
+    for key in stored.shortcuts.iter().filter(|key| off.contains(key)) {
+        if layout.shortcuts.contains(key) || layout.entries.iter().any(|e| e.key == *key) {
+            continue;
         }
+        let now: Vec<&str> = layout.shortcuts.iter().map(String::as_str).collect();
+        let at = place_as_before(key, &before, &now);
+        layout.shortcuts.insert(at, key.clone());
     }
-    for (at, key) in stored.shortcuts.iter().enumerate() {
-        if kept.contains(&key) && !layout.shortcuts.contains(key) {
-            let after = stored.shortcuts[..at]
-                .iter()
-                .rev()
-                .find_map(|k| layout.shortcuts.iter().position(|l| l == k));
-            layout
-                .shortcuts
-                .insert(after.map_or(0, |i| i + 1), key.clone());
+    let before: Vec<&str> = stored.entries.iter().map(|e| e.key.as_str()).collect();
+    for entry in stored.entries.iter().filter(|e| off.contains(&e.key)) {
+        if layout.entries.iter().any(|e| e.key == entry.key) {
+            continue;
         }
+        let now: Vec<&str> = layout.entries.iter().map(|e| e.key.as_str()).collect();
+        let at = place_as_before(&entry.key, &before, &now);
+        let hidden = entry.hidden || layout.shortcuts.contains(&entry.key);
+        let key = entry.key.clone();
+        layout.entries.insert(at, HomeEntry { key, hidden });
     }
 }
 
@@ -1569,6 +1575,13 @@ async fn validated(
             .collect();
         layout.shortcuts = shortcuts;
     }
+    let off: Vec<String> = libraries
+        .shared
+        .iter()
+        .filter(|library| !library.on)
+        .map(|library| library.library.key())
+        .collect();
+    keep_switched_off(&mut layout, &stored, &off);
     layout.validate().map_err(bad)?;
     let entries = layout
         .entries
@@ -1599,13 +1612,6 @@ async fn validated(
             ));
         }
     }
-    let off: Vec<String> = libraries
-        .shared
-        .iter()
-        .filter(|library| !library.on)
-        .map(|library| library.library.key())
-        .collect();
-    keep_switched_off(&mut layout, &stored, &off);
     Ok(layout)
 }
 

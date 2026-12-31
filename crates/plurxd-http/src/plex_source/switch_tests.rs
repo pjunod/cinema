@@ -564,7 +564,11 @@ async fn a_home_saved_while_a_switch_is_off_keeps_the_places_it_hid() {
         "entries": [entry("next_up", false), entry(&plex, true)],
         "shortcuts": ["dest:live_tv", plex, "dest:recordings"],
     });
-    for (placed, place) in [(row, "row"), (tile, "shortcut")] {
+    let first = serde_json::json!({
+        "entries": [entry(&plex, false), entry("next_up", false)],
+        "shortcuts": [],
+    });
+    for (placed, place) in [(row, "row"), (tile, "shortcut"), (first, "row")] {
         // With and without the shortcuts an older client leaves out.
         for old_client in [false, true] {
             f.switches(true, true).await;
