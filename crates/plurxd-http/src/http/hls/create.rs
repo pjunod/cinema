@@ -7287,7 +7287,7 @@ async fn create_with_purpose_attempt(
                 }
                 Err(
                     AdaptiveOriginFailure::Hold(error)
-                    | AdaptiveOriginFailure::SettledDeferredFelCapacity(error),
+                    | AdaptiveOriginFailure::SettledDeferredFelRefusal(error),
                 ) => return Err(error),
             };
             // The parsed preview's actual capacities were checked before
