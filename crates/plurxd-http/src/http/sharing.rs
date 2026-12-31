@@ -41,8 +41,10 @@ fn invalid() -> ApiError {
 }
 /// A store that cannot answer is an outage of this Source, not a refusal:
 /// the typed 503 carries `Retry-After`, which a receiver reads as
-/// "unavailable for now" and never as a revocation.
-fn authority(_: StoreError) -> ApiError {
+/// "unavailable for now" and never as a revocation. The answer does not say
+/// what failed, so the log does.
+fn authority(error: StoreError) -> ApiError {
+    tracing::warn!(%error, "sharing authority unavailable");
     ApiError::TypedRetry {
         status: StatusCode::SERVICE_UNAVAILABLE,
         code: "sharing_authority_unavailable",

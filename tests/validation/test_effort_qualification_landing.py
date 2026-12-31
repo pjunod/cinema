@@ -319,8 +319,13 @@ class LandingCase(unittest.TestCase):
         self.p = Promotion(self)
         self.said: list[str] = []
         self.forge = Mock()
-        self.forge.statuses.return_value = [{"context": landing.GATE_CONTEXT, "status": "success",
+        self.forge.statuses.return_value = [{"context": landing.GATE_CONTEXT, "status": "success", "creator": None,
                                              "updated_at": "2026-12-09T00:00:00Z", "id": 1}]
+        self.forge.lane_runs.side_effect = lambda head: [{
+            "id": 9, "workflow_id": "main-fast-lane.yml", "event": "pull_request", "commit_sha": head,
+            "event_payload": json.dumps({"number": self.p.number, "action": "label_updated", "pull_request": {
+                "number": self.p.number, "draft": False, "labels": [{"name": "lane"}]}})}]
+        self.forge.run_jobs.return_value = [{"id": 90, "run_id": 9, "name": "Main promotion gate", "status": "success"}]
         self.forge.effort_qualification.side_effect = (
             lambda number, head, main, root, run_id: landing_proof(self.p, number, head, main, root, run_id))
         self.pull = dict(self.p.pull, title="feat(queue): promote the queue effort", body="",

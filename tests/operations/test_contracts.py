@@ -2082,11 +2082,11 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("/Applications/Xcode.app/Contents/Developer", workflow)
         self.assertNotIn("/Applications/Xcode_27.app/Contents/Developer", workflow)
         self.assertNotIn("brew install xcodegen", workflow)
-        self.assertIn('grep -Fxq "Xcode 27.2"', workflow)
-        self.assertIn('grep -Fxq "Build version 27B52"', workflow)
-        self.assertIn('test "$(xcrun --sdk iphoneos --show-sdk-version)" = "27.2"', workflow)
-        self.assertIn('test "$(xcrun --sdk appletvos --show-sdk-version)" = "27.2"', workflow)
-        self.assertIn('= "Version: 2.46.0"', workflow)
+        self.assertIn('grep -Fxq "Xcode 27.3"', workflow)
+        self.assertIn('grep -Fxq "Build version 27C47"', workflow)
+        self.assertIn('test "$(xcrun --sdk iphoneos --show-sdk-version)" = "27.3"', workflow)
+        self.assertIn('test "$(xcrun --sdk appletvos --show-sdk-version)" = "27.3"', workflow)
+        self.assertIn('= "Version: 2.49.0"', workflow)
         self.assertIn('python3 -m validation.apple_simulator_runtime iOS', workflow)
         self.assertIn('python3 -m validation.apple_simulator_runtime tvOS', workflow)
         self.assertNotIn('SimRuntime.iOS-26-5', workflow)
@@ -2920,7 +2920,7 @@ assert.equal(context.ACT_TIMER, null);
                         continue
                     if name == "Verify the pinned Apple toolchain":
                         self.assertNotIn("if:", step)
-                        self.assertIn('grep -Fxq "Build version 27B52"', step)
+                        self.assertIn('grep -Fxq "Build version 27C47"', step)
                         continue
                     if name == desktop_name:
                         continue
@@ -4790,7 +4790,7 @@ assert.equal(context.ACT_TIMER, null);
 
         self.assertEqual(len(contract_commands), 7)
         self.assertEqual(contract_commands[0], 'test "$(uname -s)" = Linux')
-        self.assertIn("PLURX_EXPECT_TEST_COUNT=86", contract_commands[1])
+        self.assertIn("PLURX_EXPECT_TEST_COUNT=87", contract_commands[1])
         self.assertIn("PLURX_EXPECT_TEST_NAMES=", contract_commands[1])
         self.assertIn("scripts/require-test-count", contract_commands[1])
         self.assertIn("transport_recovery --lib", contract_commands[1])
@@ -5523,7 +5523,7 @@ assert.equal(context.ACT_TIMER, null);
         )
         android = local("Linux", "X64", "lab", "android-kvm")
         android_tv = local("macOS", "ARM64", "lab", "apple", "primary")
-        apple = local("macOS", "ARM64", "lab", "apple", "xcode-27.2")
+        apple = local("macOS", "ARM64", "lab", "apple", "xcode-27.3")
         ci_store = "    runs-on: [ci-nonvoter-store]"
         ci_topology = local("Linux", "X64", "lab", "ci-topology")
         release_high_cpu = (

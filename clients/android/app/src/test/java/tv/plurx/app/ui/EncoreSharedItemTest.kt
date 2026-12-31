@@ -88,7 +88,7 @@ class EncoreSharedItemTest {
         SharedTitles.signIn()
         val card = movie()
         rig.host { Box(Modifier.fillMaxSize().background(Bg).padding(40.dp)) { PosterCard(card, width = 120.dp) {} } }
-        compose.waitUntil(10_000) { rig.settle(); drawn() > 1_000 }
+        compose.waitUntil(UI_WAIT_MS) { rig.settle(); drawn() > 1_000 }
         listOf("Night Ferry", "2024", "4K", "✓").forEach { assertTrue(it, rig.shows(it)) }
         assertFalse("a page of one server's titles does not mark each", rig.shows("From Juniper"))
     }
@@ -108,7 +108,7 @@ class EncoreSharedItemTest {
                 }
             }
         }
-        compose.waitUntil(10_000) { rig.settle(); drawn() > 10_000 }
+        compose.waitUntil(UI_WAIT_MS) { rig.settle(); drawn() > 10_000 }
         keep("atv-shared-cards")
         // The line and the two shared cards; the local one has no mark.
         val named = compose.onAllNodes(androidx.compose.ui.test.hasText("From Juniper", substring = true) or androidx.compose.ui.test.hasContentDescription("From Juniper", substring = true), useUnmergedTree = true)
@@ -120,7 +120,7 @@ class EncoreSharedItemTest {
         val art = movie().wideArt
         rig.host { Box(Modifier.fillMaxSize().background(Bg)) { Box(Modifier.fillMaxWidth().height(200.dp)) { EncoreBackdrop(art) } } }
         // The scrims tint most of it; the picture is there when the ground is no longer all one colour.
-        compose.waitUntil(10_000) { rig.settle(); screen().let { Color.red(it.getPixel(it.width - 20, 60)) > 60 } }
+        compose.waitUntil(UI_WAIT_MS) { rig.settle(); screen().let { Color.red(it.getPixel(it.width - 20, 60)) > 60 } }
     }
 
     @Test fun artworkChoosesAsItAlwaysDidAndEndsWithTheAccount() {

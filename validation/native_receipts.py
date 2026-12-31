@@ -49,36 +49,18 @@ from validation.python_unit_receipts import (
 
 JOB = 'Apple compile and native TV navigation'
 WORKFLOW = '.github/workflows/main-fast-lane.yml'
-RUNS_ON = ['self-hosted', 'macOS', 'ARM64', 'lab', 'apple', 'xcode-27.2']
-XCODE = 'Xcode 27.2\nBuild version 27B52'
+RUNS_ON = ['self-hosted', 'macOS', 'ARM64', 'lab', 'apple', 'xcode-27.3']
+XCODE = 'Xcode 27.3\nBuild version 27C47'
 RUNTIME = runtime_identifier('tvOS', XCODE.split()[1])
-# Reviewed schema-1 producer: unconditional pinned-tool checks; native make
-# commands conditional only on affected scope; failure-preserving artifacts.
-CASE_LEGACY_JOB_SHA256 = '2543b6deb3f55e0743422125cff95f0fb3d7ecee18c4d9e07cd322b7d4e831d8'
-LEGACY_JOB_SHA256 = 'c6b5c40ac94f5505d0afd1f9d724a9fec8ca4f5a077fff01a6e738933bd8a415'
-# Same journeys before screenshots and result bundles were uploaded separately.
-COMBINED_TV_JOB_SHA256 = 'b16e8c1fc8fb536b2543aba6853bc37bc6b906be683492d7a72ddcaa9b784839'
-# The same producer before its TV evidence went from 90 to 14 days' retention
-# (plurx#1932): the job is unchanged, only how long its artifact is kept.
-RETENTION90_JOB_SHA256 = '7edf7a8e71d8096ce3f51b11afcab6184b6d91b51148d1668f055b12b2ade5bf'
-# The same producer before it waited on the structural gate instead of
-# preflight: only its `needs`, condition and that condition's comment differ.
-PREFLIGHT_GATED_JOB_SHA256 = 'f5b2b114ccc2a74deee85edc19907ce76a0fc8209eb335e07a14c8084b9a38a9'
-# The same producer before a Linux lookup could stand it down: only its `needs`,
-# condition and that condition's comment differ.
-UNCONDITIONAL_JOB_SHA256 = '6200c36e97be09bcc7ef10e880c85a72064432b31db1dc8fc632e87581c646c1'
+# Reviewed digests of earlier versions of the fast lane's Apple job, whose passes
+# still count beside the candidate's own version. Moving the toolchain pin empties
+# this and CI_JOB_SHA256: every earlier version checked the retired Xcode.
+JOB_SHA256 = ()
 # The qualification's Apple job: ci.yml, dispatched for one promotion.
 CI_JOB = 'Apple iOS + tvOS tests'
 CI_WORKFLOW = '.github/workflows/ci.yml'
-# Reviewed ci.yml producers from before that job planned its own journeys. All
-# three run the same pinned-tool checks, `make desktop-macos-check`,
-# `make apple-test` and then every journey. The two older ones differ only in
-# how the evidence was archived, and the oldest also held a concurrency group.
-CI_JOB_SHA256 = (
-    '054a80cbf1a84deb496ea4c90cd93e09f057817bf9717bd359c0c6708f47495b',
-    '90551d75cbd2b089700b8e8b868cf6626fe81d2c02d9d0b525dff609de6bcf46',
-    '72d1210a755112b755e3fc428d9c69e4914fcd17fd8f5c2831117c8c5e76cd42',
-)
+# The same list for that job.
+CI_JOB_SHA256 = ()
 # That job prints every unit test twice over: a passing log is 5 MB, more than
 # the API client reads. This bound is for that one log only.
 MAX_CI_LOG = 32 * 1024 * 1024
@@ -195,9 +177,7 @@ def producer(commit, current):
     origin = mirror_guard.strip(read_workflow(commit, WORKFLOW, git))
     old, original = native_block(origin), native_block(origin, raw=True)
     now = native_block(mirror_guard.strip(read_workflow(current, WORKFLOW, git)))
-    require(hashlib.sha256(original.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
-                                                              RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256,
-                                                              COMBINED_TV_JOB_SHA256, UNCONDITIONAL_JOB_SHA256)
+    require(hashlib.sha256(original.encode()).hexdigest() in JOB_SHA256
             or old == now,
             'Unknown native workflow producer')
     # The adapter's own adoption records are deliberately never accepted as
@@ -533,7 +513,7 @@ def origin(api, artifact, scope, current, current_run, *, tv_cases=False):
     checkout = (len(re.findall(rf'(?m)^(?:\S+ )?\[command\]\S*git log -1 --format=%H\n(?:\S+ )?{commit}$', log)) == 1
                 if qualification else commit + f":refs/remotes/pull/{old_scope['pr']}/head" in log)
     require(checkout and log.count(f'Artifact {name} has been successfully uploaded!') == 1
-            and 'Xcode 27.2' in log and 'Build version 27B52' in log,
+            and 'Xcode 27.3' in log and 'Build version 27C47' in log,
             'Original checkout/toolchain/publication proof unavailable')
     return {'repository': scope['repository'], 'pr': old_scope['pr'], 'run': rid,
             'workflow': 'ci.yml' if qualification else 'main-fast-lane.yml',
@@ -761,7 +741,9 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # selection, parsing and simulator are unchanged.
 # Reviewed required-journey addition: four Encore Home and Libraries journeys;
 # selection, parsing and simulator are unchanged.
-CASE_RUNNER_SHA256 = 'c0bcd997ecde324c1887edab4eb699edc4a298bea6f2f3237e916342d58503a4'
+# Reviewed required-journey addition: the Encore player's About journey;
+# selection, parsing and simulator are unchanged.
+CASE_RUNNER_SHA256 = 'dad119b8305c11875b77641bccf068bb9ba19f34318d93795097ea1f8dd96e07'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing

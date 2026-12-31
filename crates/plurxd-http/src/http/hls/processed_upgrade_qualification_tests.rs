@@ -177,11 +177,14 @@ fn release_changed_selection_and_expiry_cannot_revive_an_old_waiter() {
     if let Some(Entry::AwaitingQualification(wait)) = lock().get_mut(&session) {
         wait.recorded = std::time::Instant::now() - RETENTION;
     }
+    // Another session's registration clears old entries, at any moment.
+    let (_, other, _) = awaiting(65);
     assert!(Check::take(&session, &generation, &selection(), true).is_none());
     assert!(processing_skip(&session, &generation)
         .expect("expired reason")
         .reason
         .contains("expired"));
+    cancel_for_session(&other);
     cancel_for_session(&session);
 }
 

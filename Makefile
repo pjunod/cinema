@@ -348,6 +348,10 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  network::management::applied_metrics_tests::a_membership_outcome_waits_for_metrics_that_show_it_applied \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::raft_server::tests::only_the_exact_header_value_advertises_pre_vote \
 	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
@@ -1366,7 +1370,7 @@ cluster-harness-check: # Run replicated growth and topology harness contracts
 .PHONY: cluster-transport-recovery-contracts
 cluster-transport-recovery-contracts: # Run transport recovery schemas, validators, and focused regressions
 	test "$$(uname -s)" = Linux
-	PLURX_EXPECT_TEST_COUNT=86 \
+	PLURX_EXPECT_TEST_COUNT=87 \
 	  PLURX_EXPECT_TEST_NAMES='transport_recovery::tests::writer_exit_after_readiness_fails_the_recovery_promptly,transport_recovery::tests::two_early_acknowledgements_cannot_hide_a_long_recovery_gap,transport_recovery::tests::writer_must_cover_the_end_of_recovery,transport_recovery::tests::whole_recovery_duration_cannot_exceed_the_absolute_deadline,transport_recovery::tests::worst_transfer_duration_covers_the_complete_source_series,transport_recovery::tests::artifact_publication_replaces_stale_bytes_without_exposing_a_partial_result,transport_recovery::tests::owned_async_task_growth_has_no_resource_slack' \
 	  scripts/require-test-count $(CARGO) test --locked \
 	  -p plurx-cluster-check transport_recovery --lib
@@ -2001,7 +2005,7 @@ container-smoke: docker ## Build, start, probe, restart, re-probe, then back up 
 .PHONY: docker-startup-budget-check
 docker-startup-budget-check: # Prove the resolved Compose startup budget before deployment
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
-	  && trap 'rm -f "$$hardware"' EXIT HUP INT TERM \
+	  && trap 'rm -f "$$hardware"' EXIT && trap 'exit 130' HUP INT TERM \
 	  && compose_files="$$(python3 ../scripts/docker-hardware --output "$$hardware")" \
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
 	  && period="$$(python3 ../scripts/validate-docker-startup-budget --emit-start-period)" \
@@ -2033,10 +2037,14 @@ docker-startup-budget-check: # Prove the resolved Compose startup budget before 
 # until it is healthy. `turn` gets the build's variables because the preferred
 # builder compiles in there while its claim settles; the build below then finds
 # every layer cached. No step can fail the deploy.
+#
+# A signal exits the recipe's shell, not only the command it reached: Ctrl-C
+# during the push, whose own failure is ignored, must not go on to replace the
+# server.
 .PHONY: docker-up
 docker-up: ## Build + (re)start Compose after its startup budget passes
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
-	  && trap 'rm -f "$$hardware"' EXIT HUP INT TERM \
+	  && trap 'rm -f "$$hardware"' EXIT && trap 'exit 130' HUP INT TERM \
 	  && period="$$(python3 ../scripts/validate-docker-startup-budget --emit-start-period)" \
 	  && compose_files="$$(python3 ../scripts/docker-hardware --prepare-pi --output "$$hardware")" \
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
@@ -2057,6 +2065,12 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 	  && python3 ../scripts/shared-image settle
 	@echo "up: $(VERSION) ($(BUILD_REF))"
 
+.PHONY: docker-turn docker-turn-reset
+docker-turn: ## Show which host holds the deploy turn
+	@python3 scripts/shared-image status
+docker-turn-reset: ## Clear the deploy turn, whoever holds it, so the next host goes
+	@python3 scripts/shared-image reset
+
 # Fleet voters consume the already-qualified registry image. Pulling is safe
 # while the old container is running; the replacement still waits for the
 # resolved startup budget proof. That proof reads constants from this checkout,
@@ -2067,7 +2081,7 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 .PHONY: docker-image-up
 docker-image-up: ## Pull + (re)start the prebuilt image after its startup budget passes
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
-	  && trap 'rm -f "$$hardware"' EXIT HUP INT TERM \
+	  && trap 'rm -f "$$hardware"' EXIT && trap 'exit 130' HUP INT TERM \
 	  && compose_files="$$(python3 ../scripts/docker-hardware --output "$$hardware")" \
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
 	  && image_ref="$$(docker compose config --images plurxd)" \
