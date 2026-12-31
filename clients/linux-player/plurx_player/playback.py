@@ -302,6 +302,9 @@ class Playback:
         # overrides.compatible_hdr_base; the decision says what plays.
         self.hdr_base = False
         self.hdr_base_filter = False
+        # mpv's last display-names notification, once mpv accepts observing it.
+        self.displays_observed = False
+        self.displays_seen = None
         self.title = TitleControls(self, handoff)
         self.scrub = ScrubPreviews(http, mpv, self.file_id, clock, self.log)
         # Tracks this stream has already been given, was refused, or shows itself.
@@ -724,7 +727,9 @@ class Playback:
             try:
                 self.mpv.command("observe_property", identifier, name)
             except MpvError:
-                pass  # Optional observations on older renderers.
+                continue  # Optional observations on older renderers.
+            if name == "display-names":
+                self.displays_observed = True
         try:
             self.mpv.command("observe_property", 3, NATIVE_TARGET_STATE)
         except MpvError:
@@ -1646,6 +1651,8 @@ class Playback:
             # current authoritative state once, instead of trusting its old data.
             self.invalidate_native_target(self.read_native_target_state())
         elif name == "property-change" and event.get("name") in ("display-names", "current-edition", "edition-list"):
+            if event["name"] == "display-names":
+                self.displays_seen = event.get("data")  # Absent without a window.
             self.title.refresh = True
         elif name == "file-loaded":
             self.on_file_loaded()

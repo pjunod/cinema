@@ -654,10 +654,21 @@ class CinemaControls(LauncherCase):
         self.saved_choices().save(quality="1080")
         for when, display in ((6, "laptop"), (8.8, "panel")):
             self.clock.at(when, lambda display=display: self.mpv.props(display_names=[display]))
-            self.clock.at(when, lambda: self.mpv.emit({"event": "property-change", "name": "display-names"}))
         self.close_at(16)
         self.assertEqual(self.run_launcher(), 0)
         self.assertEqual(self.heights(), [None, 1080])
+
+    def test_title_displays_are_read_once_then_followed_by_notification(self):
+        # A reading waits for mpv's video thread, which a stalled desktop can
+        # hold for seconds while the sound runs out.
+        self.advertise_quality()
+        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 0, ["laptop"], "speakers", "tv")
+        TitleChoices(Path(self.config), key).save(zoom=0.5)
+        self.clock.at(20, lambda: self.mpv.props(display_names=["laptop"]))
+        self.close_at(40)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.zooms()[-1], 0.5)
+        self.assertEqual(len(self.playback_commands("get_property", "display-names")), 1)
 
     def test_title_refused_picks_do_not_postpone_the_new_equipment(self):
         self.advertise_quality()
@@ -761,7 +772,6 @@ class CinemaControls(LauncherCase):
         def move(sink, display, chain):
             self.routes.current, self.chain = sink, chain
             self.mpv.props(display_names=[display])
-            self.mpv.emit({"event": "property-change", "name": "display-names"})
         self.clock.at(8, lambda: move(Route("builtin", 2), "laptop", "panel"))
         self.clock.at(10, lambda: move(Route("speakers"), "panel", "tv"))
         self.close_at(20)

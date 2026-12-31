@@ -26,6 +26,7 @@ class TitleControls:
         self.handoff_audio = player.audio
         self.handoff_sub = player.subtitle
         self.displays = None
+        self.displays_read = False
         self.sink = None
         # What is connected behind those displays, and an output change that
         # has not settled yet.
@@ -91,8 +92,21 @@ class TitleControls:
 
     def read_scope(self):
         """The audio sink, mpv's displays and what is connected to them, now."""
-        displays = self.player.mpv.get("display-names")
+        displays = self.read_displays()
         return self.current_sink(), displays, self.player.output_chain(displays)
+
+    def read_displays(self):
+        """mpv's displays, from its change notifications after one first reading.
+
+        mpv answers this property on its video thread while it holds the core
+        that also feeds the sound. When the desktop stalls and keeps the video
+        buffers, a reading waits for it and the sound runs dry, so never poll.
+        """
+        p = self.player
+        if not p.displays_observed or not self.displays_read:
+            self.displays_read = True
+            p.displays_seen = p.mpv.get("display-names")
+        return p.displays_seen
 
     def settled_output(self, fresh=False):
         """The output to scope by: the adopted one until another has lasted.
