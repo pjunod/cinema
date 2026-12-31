@@ -56,17 +56,6 @@ enum class PosterSize(val storageValue: String, val label: String, val widthDp: 
     }
 }
 
-enum class HomeGrouping(val storageValue: String, val label: String) {
-    Category("category", "Category"),
-    Library("library", "Share name");
-
-    companion object {
-        fun fromStorage(value: String?): HomeGrouping = entries.firstOrNull {
-            it.storageValue == value
-        } ?: Category
-    }
-}
-
 enum class HdrDisplayPeak(val storageValue: String, val label: String, val nits: Int?) {
     Auto("auto", "Auto (display report or unknown)", null),
     N400("400", "400 nits", 400), N600("600", "600 nits", 600),
@@ -171,7 +160,6 @@ data class ViewerPreferences(
     val posterSize: PosterSize = PosterSize.Medium,
     val libraryPresentation: LibraryPresentation = LibraryPresentation.Rows,
     val libraryPresence: LibraryPresence = LibraryPresence.Disk,
-    val homeGrouping: HomeGrouping = HomeGrouping.Category,
     val playbackQuality: PlaybackQuality = PlaybackQuality.Auto,
     val hdrDisplayPeak: HdrDisplayPeak = HdrDisplayPeak.Auto,
     val subtitleReadiness: SubtitleReadiness = SubtitleReadiness.OnDemand,

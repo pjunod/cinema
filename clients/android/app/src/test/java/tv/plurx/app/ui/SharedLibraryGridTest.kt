@@ -592,7 +592,8 @@ class SharedLibraryGridTest {
     @Test fun anEncoreLibraryLeftOpenBecomesTheirScreen() {
         library()
         compose.runOnIdle { vm.setLayout(ViewerLayout.Marquee) }
-        until("their screen") { oldScreen() }
+        // Their screen opens at the same library, as Home's shared rows and shortcuts do.
+        until("their screen") { rig.shows("Find a title") }
     }
 
     // ---- the companion remote ----

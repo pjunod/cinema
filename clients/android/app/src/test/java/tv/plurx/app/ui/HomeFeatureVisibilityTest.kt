@@ -35,7 +35,7 @@ class HomeFeatureVisibilityTest {
     @Test
     fun everySectionShowsByDefault() {
         assertEquals(HomeHeaderSection.entries.toSet(), homeHeaderSections(Features()))
-        assertEquals(listOf("home:search", "home:live", "home:shared"), homeHeaderRemoteKeys(Features()))
+        assertEquals(listOf("home:search", "home:live", "home:customize", "home:shared"), homeHeaderRemoteKeys(Features()))
     }
 
     @Test
@@ -53,10 +53,10 @@ class HomeFeatureVisibilityTest {
 
     @Test
     fun hiddenSectionsLeaveTheRemoteOrder() {
-        assertEquals(listOf("home:search", "home:shared"), homeHeaderRemoteKeys(Features(live_tv = false)))
-        assertEquals(listOf("home:search", "home:live"), homeHeaderRemoteKeys(Features(shared_libraries = false)))
+        assertEquals(listOf("home:search", "home:customize", "home:shared"), homeHeaderRemoteKeys(Features(live_tv = false)))
+        assertEquals(listOf("home:search", "home:live", "home:customize"), homeHeaderRemoteKeys(Features(shared_libraries = false)))
         assertEquals(
-            listOf("home:search"),
+            listOf("home:search", "home:customize"),
             homeHeaderRemoteKeys(Features(live_tv = false, recordings = false, shared_libraries = false, library_channels = false)),
         )
     }

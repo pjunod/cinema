@@ -52,7 +52,6 @@ import tv.plurx.app.data.OfflineQuality
 import tv.plurx.app.data.OfflineNetwork
 import tv.plurx.app.data.CloseBehaviour
 import tv.plurx.app.data.HdrDisplayPeak
-import tv.plurx.app.data.HomeGrouping
 import tv.plurx.app.data.PlaybackQuality
 import tv.plurx.app.data.PosterSize
 import tv.plurx.app.data.SubtitleReadiness
@@ -210,7 +209,6 @@ internal fun SettingsPane(state: SettingsState, category: SettingsCategory, pane
                 Choice(pane, "Theme", "Colours", preferences.theme, ThemeId.entries, { it.label }, vm::setTheme)
                 if (touch) TouchSegments(pane, "Appearance", "Light or dark", preferences.appearance, listOf(Appearance.Dark, Appearance.Light, Appearance.System), { if (it == Appearance.System) "System" else it.label }, vm::setAppearance)
                 else Choice(pane, "Appearance", "Light or dark", preferences.appearance, Appearance.entries, { it.label }, vm::setAppearance)
-                if (touch) Choice(pane, "Home layout", "How Home groups its rows", preferences.homeGrouping, HomeGrouping.entries, { it.label }, vm::setHomeGrouping)
             }
             SettingsGroup("Posters") {
                 if (touch) {
@@ -218,7 +216,6 @@ internal fun SettingsPane(state: SettingsState, category: SettingsCategory, pane
                     PosterPreview(vm, pane)
                 } else {
                     Choice(pane, "Poster size", "Applies to rows and libraries", preferences.posterSize, PosterSize.entries, { it.label }, vm::setPosterSize)
-                    Choice(pane, "Home layout", "How Home groups its rows", preferences.homeGrouping, HomeGrouping.entries, { it.label }, vm::setHomeGrouping)
                 }
             }
         }
