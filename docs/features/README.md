@@ -21,6 +21,7 @@ a document to this folder.
 | [PIPELINE-CONTRACT-RUNNER-CURATOR.md](PIPELINE-CONTRACT-RUNNER-CURATOR.md) | Pipeline contract v2 §2–§3, verbatim: Runner's terminal fact and Curator's reducer, which plurx does not implement. | open |
 | [CUSTOM-TAGS-PLAN.md](CUSTOM-TAGS-PLAN.md) | Custom household/private tags on titles, tag filter and search, suggestions review queue, grantable `manage_tags`, and configurable tag-driven Home rows; data model, API, permissions and build order. | open |
 | [CUSTOM-TAGS-CLIENTS.md](CUSTOM-TAGS-CLIENTS.md) | What the Apple and Android clients draw for custom tags: Home order and custom rows from `/home/rows`, and the detail-screen Tags checklist. | open |
+| [HOME-LIBRARY-PLACEMENT.md](HOME-LIBRARY-PLACEMENT.md) | Each library, local or shared, is Off, a Shortcut or a Row on Home; the Shortcuts row; Customize Home on web, Apple and Android; the layout keys and `/home/layout`, `/home/rows` shapes. | open |
 | [SUBTITLE-COMPLETION-STATUS.md](SUBTITLE-COMPLETION-STATUS.md) | Live ownership, implementation and acceptance ledger for completing progressive generation, translation, native delivery and existing-file translation. | built |
 | [DESKTOP-TRAY-IMPLEMENTATION.md](DESKTOP-TRAY-IMPLEMENTATION.md) | macOS/Linux desktop server controls, separate startup policies, signed GitHub release upgrades, task ownership and native/package acceptance. | open |
 | [DESKTOP-TRAY-QUALIFICATION.md](DESKTOP-TRAY-QUALIFICATION.md) | Complete tray cohort, retained focused evidence, native qualification, review and promotion gaps. | open |
@@ -33,7 +34,7 @@ a document to this folder.
 | [SHARED-LIBRARIES-STATUS.md](SHARED-LIBRARIES-STATUS.md) | Shared-libraries integration, live promotion evidence, failed-only qualification and remaining acceptance. | open |
 | [SHARED-LIBRARIES-OPERATIONS.md](SHARED-LIBRARIES-OPERATIONS.md) | How to configure the implemented private listener, pair viewers, diagnose retirement and distinguish remaining Docker/cluster/device qualification. | open |
 | [SHARING-HOST-SETUP.md](SHARING-HOST-SETUP.md) | Automatic native private setup, process-bound host observations and qualification of the repaired import path; Docker moved to its own node. | open |
-| [SHARING-OWN-NODE.md](SHARING-OWN-NODE.md) | Proposed: Docker Cinema runs its own userspace Tailscale node from the saved API key, replacing the root host worker; tradeoffs, key scopes, migration. | open |
+| [SHARING-OWN-NODE.md](SHARING-OWN-NODE.md) | Cinema runs its own userspace Tailscale node: always in Docker, by default on new direct macOS and Linux installs, and on earlier ones once their owner switches; tradeoffs, key scopes, migration. | open |
 | [SHARED-LIBRARIES-INGRESS-CUSTODY.md](SHARED-LIBRARIES-INGRESS-CUSTODY.md) | Why cluster forwarding needs durable ingress obligations and exact outer-writer closure acknowledgements, with schema and retry boundaries. | open |
 | [SHARED-LIBRARIES-HANDOFF.md](SHARED-LIBRARIES-HANDOFF.md) | Dated integration and agent snapshot, all remaining S2–S8 implementation/qualification work, compiler commands and promotion requirements. | open |
 | [SHARED-LIBRARIES-RE-REVIEW.md](SHARED-LIBRARIES-RE-REVIEW.md) | Opus re-review of the revised contract; SL-18–24 and links to their corrections. | open |

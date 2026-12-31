@@ -180,6 +180,23 @@ pub(crate) async fn enqueue_artifact(
         .await?;
     Ok(())
 }
+
+/// Periodic scrubs have five minutes to be claimed. Do not start their
+/// deadlines while playback or a heavy worker already owns this node.
+/// Direct requests and existing jobs still go through normal claim admission.
+pub(crate) fn discovery_due(next: &mut Instant, now: Instant, available: bool) -> bool {
+    if now < *next {
+        return false;
+    }
+    if !available {
+        // Recheck on a quiet poll without borrowing a worker permit.
+        *next = now + Duration::from_secs(5);
+        return false;
+    }
+    *next = now + Duration::from_secs(60);
+    true
+}
+
 pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let boot = uuid::Uuid::new_v4().to_string();
     let mut next_discovery = Instant::now();
@@ -196,8 +213,11 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             let Some((root, node)) = state.transcode.cache_location() else {
                 return Ok(false);
             };
-            if Instant::now() >= next_discovery {
-                next_discovery = Instant::now() + Duration::from_secs(60);
+            if discovery_due(
+                &mut next_discovery,
+                Instant::now(),
+                state.transcode.fragment_worker_may_start(),
+            ) {
                 for candidate in state
                     .store
                     .transcode_verification_candidates(node, None)
@@ -460,4 +480,23 @@ pub(crate) async fn fixture_verify_and_sweep(
     }
     crate::cachekeep::sweep_with_readers(store, root, node, readers, now).await;
     result
+}
+
+#[cfg(test)]
+mod periodic_verification_tests {
+    use super::*;
+
+    #[test]
+    fn busy_ticks_defer_scrubs_and_recovery_keeps_the_minute_limit() {
+        let start = Instant::now();
+        let mut next = start;
+        let after = |seconds| start + Duration::from_secs(seconds);
+        for seconds in (0..=300).step_by(5) {
+            assert!(!discovery_due(&mut next, after(seconds), false));
+        }
+        assert!(!discovery_due(&mut next, after(301), true));
+        assert!(discovery_due(&mut next, after(305), true));
+        assert!(!discovery_due(&mut next, after(364), true));
+        assert!(discovery_due(&mut next, after(365), true));
+    }
 }

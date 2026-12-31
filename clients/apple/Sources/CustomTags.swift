@@ -48,13 +48,48 @@ struct PlurxTag: Codable, Identifiable, Hashable {
 
 struct TagListResponse: Decodable { var tags: [PlurxTag] = [] }
 
+/// One entry of Home, or one tile of its Shortcuts row. A local library's id is
+/// a number; a shared library's two ids are opaque strings.
 struct HomeLayoutEntry: Decodable, Hashable {
     let key: String
     var kind: String? = nil
     var rowId: Int? = nil
+    var libraryId: Int? = nil
+    var importId: String? = nil
+    var sharedLibraryId: String? = nil
+    var sourceName: String? = nil
+    var title: String? = nil
+
+    /// Set for another server's library.
+    var shared: HomeSharedRef? {
+        guard key.hasPrefix("shared:"), let importId, let sharedLibraryId else { return nil }
+        return HomeSharedRef(key: key, importId: importId, libraryId: sharedLibraryId)
+    }
 }
 
-struct HomeRowBody: Decodable {
+extension HomeLayoutEntry {
+    private enum CodingKeys: String, CodingKey { case key, kind, rowId, libraryId, importId, sourceName, title }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        kind = try? c.decode(String.self, forKey: .kind)
+        rowId = try? c.decode(Int.self, forKey: .rowId)
+        libraryId = try? c.decode(Int.self, forKey: .libraryId)
+        importId = try? c.decode(String.self, forKey: .importId)
+        sharedLibraryId = try? c.decode(String.self, forKey: .libraryId)
+        sourceName = try? c.decode(String.self, forKey: .sourceName)
+        title = try? c.decode(String.self, forKey: .title)
+    }
+}
+
+/// Another server's library, as a Home entry names it.
+struct HomeSharedRef: Hashable {
+    let key: String
+    let importId: String
+    let libraryId: String
+}
+
+struct HomeRowBody: Decodable, Equatable {
     var title: String = ""
     var total: Int = 0
     var items: [Item] = []
@@ -73,6 +108,7 @@ struct HomeRowBody: Decodable {
 struct HomeRows: Decodable {
     var layout: [HomeLayoutEntry] = []
     var rows: [String: HomeRowBody] = [:]
+    var shortcuts: [HomeLayoutEntry] = []
 
     private static let decoder: JSONDecoder = {
         let d = JSONDecoder()
@@ -80,6 +116,17 @@ struct HomeRows: Decodable {
         return d
     }()
     static func decode(_ data: Data) throws -> HomeRows { try decoder.decode(HomeRows.self, from: data) }
+}
+
+extension HomeRows {
+    private enum CodingKeys: String, CodingKey { case layout, rows, shortcuts }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        layout = try c.decode([HomeLayoutEntry].self, forKey: .layout)
+        rows = try c.decode([String: HomeRowBody].self, forKey: .rows)
+        // A server without the Shortcuts row does not send this.
+        shortcuts = try c.decodeIfPresent([HomeLayoutEntry].self, forKey: .shortcuts) ?? []
+    }
 }
 
 struct RowItemsPage: Decodable {
@@ -93,6 +140,9 @@ struct RowItemsPage: Decodable {
 enum HomeSection: Hashable {
     case continueWatching, nextUp, binging, watchlist, favorites, recentlyAdded, comingSoon
     case row(Int)
+    case library(Int)
+    case shared(HomeSharedRef)
+    case shortcuts
 }
 
 enum HomeSectionOrder {
@@ -101,12 +151,13 @@ enum HomeSectionOrder {
         .continueWatching, .nextUp, .binging, .watchlist, .favorites, .recentlyAdded, .comingSoon,
     ]
 
-    /// Sections to draw. `nil` (no answer, 404, or an error) is today's Home.
-    /// Built-ins the app does not draw (`libraries`) and unknown keys are
-    /// ignored; built-ins missing from `layout` are hidden; a `row:N` entry
-    /// whose body is absent is dropped.
-    static func sections(rows: HomeRows?) -> [HomeSection] {
-        guard let rows else { return standard }
+    /// Sections to draw. `nil` (no answer, 404, or an error) is the standard
+    /// Home, followed by a row for each of `fallbackLibraries`: this server's,
+    /// once the read has failed, and none while it is still loading. `libraries`,
+    /// which older apps draw, and unknown keys are ignored; built-ins missing
+    /// from `layout` are hidden; a `row:N` entry whose body is absent is dropped.
+    static func sections(rows: HomeRows?, fallbackLibraries: [Int] = []) -> [HomeSection] {
+        guard let rows else { return standard + fallbackLibraries.map(HomeSection.library) }
         var out: [HomeSection] = []
         for entry in rows.layout {
             switch entry.key {
@@ -117,11 +168,15 @@ enum HomeSectionOrder {
             case "favorites": out.append(.favorites)
             case "recently_added": out.append(.recentlyAdded)
             case "coming_soon": out.append(.comingSoon)
+            case "shortcuts": if !rows.shortcuts.isEmpty { out.append(.shortcuts) }
             default:
-                guard entry.key.hasPrefix("row:"),
-                      let id = entry.rowId ?? Int(entry.key.dropFirst(4)),
-                      rows.rows[String(id)] != nil else { continue }
-                out.append(.row(id))
+                if let shared = entry.shared { out.append(.shared(shared)) }
+                else if entry.key.hasPrefix("library:"), let id = entry.libraryId ?? Int(entry.key.dropFirst(8)) {
+                    out.append(.library(id))
+                } else if entry.key.hasPrefix("row:"), let id = entry.rowId ?? Int(entry.key.dropFirst(4)),
+                          rows.rows[String(id)] != nil {
+                    out.append(.row(id))
+                }
             }
         }
         return out
@@ -180,6 +235,7 @@ struct ItemTagsSection: View {
     let itemId: Int
     @State private var tags: [PlurxTag] = []
     @State private var editing = false
+    @Environment(\.encoreLayout) private var encoreLayout
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -200,7 +256,7 @@ struct ItemTagsSection: View {
             .buttonStyle(TVReadableButtonStyle(prominent: false, compact: true))
             #else
             .buttonStyle(.bordered)
-            .tint(Palette.accent)
+            .tint(encoreLayout ? Palette.onBg : Palette.tint)
             #endif
             .accessibilityIdentifier("item-tags-button")
         }
@@ -357,28 +413,53 @@ struct CustomRowRail: View {
     @EnvironmentObject private var model: AppModel
     let rowId: Int
     let body_: HomeRowBody
+    #if os(tvOS)
+    private let headingGap: CGFloat = 12
+    private let rowPadding: CGFloat = 10
+    private let headingLink = false
+    private var posterWidth: CGFloat { model.posterSize.posterWidth }
+    #else
+    @Environment(\.shelfStyle) private var shelfStyle
+    private var headingGap: CGFloat { shelfStyle.headingGap }
+    private var rowPadding: CGFloat { shelfStyle.rowPadding }
+    /// Encore's rows open in full from their heading, not from a last card.
+    private var headingLink: Bool { shelfStyle.encore }
+    private var posterWidth: CGFloat { shelfStyle.posterWidth(model.posterSize) }
+    #endif
 
     var body: some View {
         if !body_.items.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(body_.title)
-                    #if os(tvOS)
-                    .font(.title3.weight(.semibold))
-                    #else
-                    .font(.headline.weight(.semibold))
+            VStack(alignment: .leading, spacing: headingGap) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(body_.title)
+                        #if os(tvOS)
+                        .font(.title3.weight(.semibold))
+                        #else
+                        .font(shelfStyle.heading)
+                        #endif
+                        .foregroundColor(Palette.onBg)
+                    #if os(iOS)
+                    if headingLink, body_.total > body_.items.count {
+                        Spacer()
+                        EncoreSeeAll(title: body_.title) { CustomRowGrid(rowId: rowId, title: body_.title) }
+                            .accessibilityIdentifier("custom-row-see-all-\(rowId)")
+                    }
                     #endif
-                    .foregroundColor(Palette.onBg)
-                    .padding(.horizontal, screenHPad)
+                }
+                #if os(iOS)
+                .frame(minHeight: shelfStyle.headingHeight)
+                #endif
+                .pageMargin()
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: spacing) {
                         ForEach(body_.items) { item in
                             NavigationLink(value: Route.item(item.id)) {
-                                PosterCard(item: item, width: model.posterSize.posterWidth)
+                                PosterCard(item: item, width: posterWidth)
                             }
                             .posterButtonStyle()
                             .titleQuickActions(item)
                         }
-                        if body_.total > body_.items.count {
+                        if !headingLink, body_.total > body_.items.count {
                             NavigationLink {
                                 CustomRowGrid(rowId: rowId, title: body_.title)
                             } label: {
@@ -388,10 +469,11 @@ struct CustomRowRail: View {
                             .accessibilityIdentifier("custom-row-see-all-\(rowId)")
                         }
                     }
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                 }
+                .encoreRail()
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, rowPadding)
             .tvNavigationFocusSection()
             .accessibilityIdentifier("custom-row-\(rowId)")
         }
@@ -401,7 +483,7 @@ struct CustomRowRail: View {
         #if os(tvOS)
         return 24
         #else
-        return 16
+        return shelfStyle.spacing
         #endif
     }
 
@@ -427,23 +509,46 @@ struct CustomRowGrid: View {
     @State private var loading = false
     @State private var failed = false
 
-    var body: some View {
+    #if os(iOS)
+    @Environment(\.shelfStyle) private var shelfStyle
+    #endif
+
+    @ViewBuilder private var grid: some View {
+        #if os(iOS)
+        if shelfStyle.encore {
+            EncoreColumns(wide: shelfStyle.wide, size: model.posterSize) { cards(width: $0) } footer: { state }
+        } else { adaptiveGrid }
+        #else
+        adaptiveGrid
+        #endif
+    }
+
+    private var adaptiveGrid: some View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: model.posterSize.posterWidth), spacing: 16, alignment: .top)],
-                      alignment: .leading, spacing: 20) {
-                ForEach(items) { item in
-                    NavigationLink(value: Route.item(item.id)) {
-                        PosterCard(item: item, width: model.posterSize.posterWidth)
-                    }
-                    .posterButtonStyle()
-                    .titleQuickActions(item)
-                    .onAppear { if item.id == items.last?.id { Task { await loadMore() } } }
-                }
-            }
-            .padding(.horizontal, screenHPad)
-            if loading { ProgressView().padding() }
-            if failed { Text("Couldn't load this row").foregroundStyle(Palette.muted).padding() }
+                      alignment: .leading, spacing: 20) { cards(width: model.posterSize.posterWidth) }
+            .pageMargin()
+            state
         }
+        .encorePageScroll()
+    }
+
+    private func cards(width: CGFloat) -> some View {
+        ForEach(items) { item in
+            NavigationLink(value: Route.item(item.id)) { PosterCard(item: item, width: width) }
+                .posterButtonStyle()
+                .titleQuickActions(item)
+                .onAppear { if item.id == items.last?.id { Task { await loadMore() } } }
+        }
+    }
+
+    @ViewBuilder private var state: some View {
+        if loading { ProgressView().padding() }
+        if failed { Text("Couldn't load this row").foregroundStyle(Palette.muted).padding() }
+    }
+
+    var body: some View {
+        grid
         .background(Palette.bg.ignoresSafeArea())
         .navigationTitle(title)
         .onTitleChange { items = items.applyingReaderState(of: $0) }

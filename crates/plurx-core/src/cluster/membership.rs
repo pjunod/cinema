@@ -85,6 +85,7 @@ pub use access::{
 
 pub mod directory;
 pub mod lifecycle;
+pub(crate) mod replica_checks;
 mod sharing_source_schema;
 
 const JOIN_TOKEN_PREFIX: &str = "plxjoin:v1";
@@ -183,6 +184,9 @@ const SHUTDOWN_HANDOFF_WAIT: Duration = crate::cluster::timing::membership::SHUT
 /// the new leader all end by then, so writers on this node wait at most this
 /// long. Inside the handoff's one deadline.
 const PROPOSAL_HOLD_WAIT: Duration = crate::cluster::timing::membership::PROPOSAL_HOLD_WAIT;
+use crate::cluster::timing::membership::{
+    HELD_LEADER_LIMIT, HELD_LEADER_RETRY, HELD_LEADER_VOTE_WAIT,
+};
 /// The share of [`PROPOSAL_HOLD_WAIT`] spent taking the hold. A proposal that
 /// does not finish in it means quorum trouble; the handoff then proceeds
 /// without the hold, and a slow acquisition still leaves the rest for the
@@ -297,6 +301,8 @@ const PROMOTION_TARGET_SQL: &str = "SELECT node.raft_id, node.role, node.last_se
 /// A promotion barrier waits for the target's own heartbeat to prove that its
 /// local state machine applied through the quorum-confirmed barrier index.
 const PROMOTION_BARRIER_WAIT: Duration = Duration::from_secs(20);
+/// Pause between requests that a leader release a leftover membership intent.
+const MEMBERSHIP_INTENT_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Re-probe durable voter storage at least once inside the readiness window.
 /// The fsync work runs on Tokio's blocking pool, never on an async worker.
 const STORAGE_DURABILITY_PROBE_INTERVAL: Duration =
@@ -1065,6 +1071,18 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
          owner_node_id TEXT NOT NULL, \
          leader_term INTEGER NOT NULL, \
          generation INTEGER NOT NULL) STRICT",
+    // The replica content check. Each insert into the first table makes every
+    // node read its database at that log entry and answer in the second.
+    "CREATE TABLE IF NOT EXISTS cluster_replica_checks (\
+         id INTEGER PRIMARY KEY, \
+         requested_at_ms INTEGER NOT NULL, \
+         asked_json TEXT NOT NULL) STRICT",
+    "CREATE TABLE IF NOT EXISTS cluster_replica_check_results (\
+         check_id INTEGER NOT NULL, \
+         node_id TEXT NOT NULL, \
+         applied_index INTEGER NOT NULL, \
+         tables_json TEXT NOT NULL, \
+         PRIMARY KEY (check_id, node_id)) STRICT",
     // Replicated schema guards make the outage lease authoritative even while
     // a previous-release coordinator is still active during upgrade/rollback.
     // Its ordinary heartbeat shape also clears an expired lease, so a full
@@ -1182,7 +1200,7 @@ pub(crate) fn adaptive_outage_schema_guard() -> String {
         "cluster_operation_lease_delete_intent_guard",
         "cluster_operation_lease_heartbeat_expiry",
     ];
-    let guards = MEMBERSHIP_SCHEMA
+    let objects = MEMBERSHIP_SCHEMA
         .iter()
         .chain(
             [
@@ -1198,17 +1216,18 @@ pub(crate) fn adaptive_outage_schema_guard() -> String {
             let kind = *words.get(1)?;
             let name = words.get(2)?.split('(').next()?;
             NAMES.contains(&name).then(|| {
-                format!(
-            "EXISTS(SELECT 1 FROM sqlite_master WHERE type='{}' AND name='{}' AND sql='{}')",
-            kind.to_ascii_lowercase(), name, canonical.replace('\'', "''")
-        )
+                (
+                    kind.to_ascii_lowercase(),
+                    name.to_owned(),
+                    canonical.clone(),
+                )
             })
         })
         .collect::<Vec<_>>();
-    if guards.len() != NAMES.len() {
+    if objects.len() != NAMES.len() {
         return "0".into();
     }
-    guards.join(" AND ")
+    crate::store::catalog_guard::typed_objects(&objects)
 }
 
 const ACTIVITY_AUTH_CONTEXT: &[u8] = b"plurx-internal-activity-v1";
@@ -1412,7 +1431,8 @@ impl ClusterJobAuthority for MembershipManager {
         if self.may_run_cluster_jobs().await {
             return true;
         }
-        if !kind.permits_artifact_execution()
+        // A learner runs immutable work except AI subtitles (owner, 2026-12-19).
+        if !kind.permits_learner_execution()
             || self.local_maintenance_active()
             || !matches!(
                 self.local_serving_role().await,
@@ -2436,6 +2456,28 @@ impl StartupMembershipAdmission {
     }
 }
 
+/// How a refused Raft membership admission reaches the node that asked.
+///
+/// Only the admission checks below build this error, and Hiqlite runs them
+/// before it hands a membership change to Raft. So a node that receives it
+/// knows that its membership change was never proposed, which no transport
+/// error, timeout or other refusal can tell it. The leader may already have
+/// committed the sharing intent for the change; the same request reuses it.
+pub(super) fn clock_refusal_error(cause: impl std::fmt::Display) -> hiqlite::Error {
+    hiqlite::Error::Error(format!("{}: {cause}", super::clock::CLOCK_REFUSAL_CODE).into())
+}
+
+/// The clock cause of a membership request the leader refused before proposing
+/// it, or `None` for every other failure, whose outcome may be unknown.
+pub(super) fn unproposed_clock_refusal(error: &hiqlite::Error) -> Option<&str> {
+    let hiqlite::Error::Error(message) = error else {
+        return None;
+    };
+    message
+        .strip_prefix(super::clock::CLOCK_REFUSAL_CODE)?
+        .strip_prefix(": ")
+}
+
 struct PreparedStartupMembershipAdmission<'guard> {
     clock: &'guard ClusterClockGuard,
     original: Result<ClockAcquisitionTicket<'guard>, ClockRefusal>,
@@ -2461,9 +2503,7 @@ impl hiqlite::membership_admission::PreparedMembershipAdmission for PreparedRedu
                     "invalid exact reduction reference".into(),
                 ));
             }
-            let captured = self.original.as_ref().map_err(|error| {
-                hiqlite::Error::Error(format!("cluster_clock_unbounded: {error}").into())
-            })?;
+            let captured = self.original.as_ref().map_err(clock_refusal_error)?;
             let inner = self
                 .policy
                 .removal_owner
@@ -2488,18 +2528,14 @@ impl hiqlite::membership_admission::PreparedMembershipAdmission for PreparedRedu
     }
 
     fn redeem(&self) -> Result<(), hiqlite::Error> {
-        let captured = self.original.as_ref().map_err(|error| {
-            hiqlite::Error::Error(format!("cluster_clock_unbounded: {error}").into())
-        })?;
+        let captured = self.original.as_ref().map_err(clock_refusal_error)?;
         let proof = self.proof.as_ref().ok_or_else(|| {
             hiqlite::Error::Error("exact reduction proof was not prepared".into())
         })?;
         self.policy
             .clock
             .admit_fenced_removal(captured, proof)
-            .map_err(|error| {
-                hiqlite::Error::Error(format!("cluster_clock_unbounded: {error}").into())
-            })
+            .map_err(clock_refusal_error)
     }
 }
 
@@ -2514,7 +2550,7 @@ impl hiqlite::membership_admission::PreparedMembershipAdmission
                 .admit_for(ClockDecision::MembershipChange, self.original),
         }
         .map(|_| ())
-        .map_err(|error| hiqlite::Error::Error(format!("cluster_clock_unbounded: {error}").into()))
+        .map_err(clock_refusal_error)
     }
 }
 
@@ -3415,6 +3451,40 @@ impl IngressCustodyMembers {
             false,
         )
     }
+
+    /// The registering member still publishes this exact registry boot, on the
+    /// clock [`Self::write_guard`] binds and with the same allowance for a
+    /// heartbeat that commits after that clock was sampled.
+    pub fn boot_guard(
+        &self,
+        node_parameter: usize,
+        boot_parameter: usize,
+        cutoff_parameter: usize,
+        observed_at_parameter: usize,
+    ) -> String {
+        current_ingress_boot_predicate(
+            node_parameter,
+            boot_parameter,
+            cutoff_parameter,
+            observed_at_parameter,
+        )
+    }
+}
+
+fn current_ingress_boot_predicate(
+    node_parameter: usize,
+    boot_parameter: usize,
+    cutoff_parameter: usize,
+    observed_at_parameter: usize,
+) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM cluster_nodes n \
+         JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at \
+         WHERE n.node_id=${node_parameter} AND n.removed_at IS NULL \
+         AND n.last_seen_at BETWEEN ${cutoff_parameter} \
+         AND ${observed_at_parameter} + {SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS} \
+         AND c.capability=${boot_parameter})"
+    )
 }
 
 /// Actual current-roster witness exclusively for purpose-key factory writes.
@@ -4887,6 +4957,7 @@ struct ReplicatedMembership {
     /// never crosses a process boundary: a successor waits the entire lease
     /// regardless of either host's wall clock.
     artwork_claim_observed_at: Mutex<BTreeMap<i64, (i64, i64, Instant)>>,
+    replica_checks: Mutex<replica_checks::ReplicaCheckCache>,
 }
 
 #[derive(Clone, Copy)]
@@ -5809,6 +5880,7 @@ impl MembershipManager {
                 local_serving_role: AtomicU8::new(LocalServingRole::Fenced.encoded()),
                 local_maintenance: AtomicBool::new(true),
                 artwork_claim_observed_at: Mutex::new(BTreeMap::new()),
+                replica_checks: Mutex::default(),
             })),
         };
         // Both normal construction and pending observation share this exact
@@ -9243,12 +9315,183 @@ impl MembershipManager {
         if metrics.membership_config.voter_ids().count() <= 1 {
             return (ShutdownHandoff::SoleVoter, None);
         }
+        let held = inner
+            .client
+            .local_db_held_entry()
+            .is_ok_and(|held| held.borrow().is_some());
         bounded_shutdown_handoff(async {
+            if held {
+                return self
+                    .handoff_while_held()
+                    .await?
+                    .ok_or(MembershipError::ElectionCandidateUnavailable);
+            }
             let status = self.status().await?;
             self.handoff_leadership(inner.identity.raft_id, &status)
                 .await
         })
         .await
+    }
+
+    /// Move leadership off this node while its own storage refuses a committed
+    /// entry. `None` when there is nothing to move: it does not lead, or no
+    /// other voter exists.
+    ///
+    /// It cannot be [`Self::handoff_leadership`]. This node's rows are frozen
+    /// at the held entry, so every peer's heartbeat there goes stale, and the
+    /// writes it has accepted never finish, so the proposal hold is never
+    /// granted. The Raft core's own replication progress says who has caught
+    /// up; a voter that is held itself refuses the trigger, and the next one
+    /// is asked.
+    async fn handoff_while_held(&self) -> Result<Option<u64>, MembershipError> {
+        let inner = self.replicated_inner()?;
+        let local = inner.identity.raft_id;
+        let metrics = inner.client.metrics_db().await?;
+        if metrics.running_state.is_err() || metrics.current_leader != Some(local) {
+            return Ok(None);
+        }
+        let voters = metrics
+            .membership_config
+            .voter_ids()
+            .filter(|raft_id| *raft_id != local)
+            .collect::<BTreeSet<_>>();
+        if voters.is_empty() {
+            return Ok(None);
+        }
+        let voter_nodes = metrics
+            .membership_config
+            .membership()
+            .nodes()
+            .filter(|(raft_id, _)| voters.contains(raft_id))
+            .map(|(raft_id, node)| (*raft_id, node.addr_api.clone()))
+            .collect::<Vec<_>>();
+        // A voter in maintenance or being removed is asked last, not never:
+        // it can still lead better than a node that cannot apply.
+        let leaving = match tokio::time::timeout(HELD_LEADER_VOTE_WAIT, self.status()).await {
+            Ok(Ok(status)) => status
+                .nodes
+                .iter()
+                .filter(|node| node.maintenance || node.removal_pending)
+                .map(|node| node.raft_id)
+                .collect::<BTreeSet<_>>(),
+            _ => BTreeSet::new(),
+        };
+        let mut candidates = voters.iter().copied().collect::<Vec<_>>();
+        candidates.sort_by_key(|raft_id| (leaving.contains(raft_id), *raft_id));
+
+        let deadline = tokio::time::Instant::now() + SURVIVOR_LEADER_WAIT;
+        // An append between the trigger and the vote would put the candidate
+        // behind this node's log, and this node would refuse it.
+        let closed = inner.client.close_local_db_proposals().await?;
+        let deposed = |metrics: &hiqlite::RaftMetricsDb| metrics.current_leader != Some(local);
+        let mut moved = false;
+        while !moved && !candidates.is_empty() {
+            let caught_up = inner
+                .client
+                .wait_local_db_metrics(
+                    deadline.min(tokio::time::Instant::now() + PROPOSAL_HOLD_WAIT),
+                    |metrics| {
+                        deposed(metrics)
+                            || matched_survivor(&candidates, None, metrics.last_log_index, |id| {
+                                matched_index(metrics, id)
+                            })
+                            .is_some()
+                    },
+                )
+                .await
+                .map_err(|_| MembershipError::ElectionCandidateUnavailable)?;
+            if deposed(&caught_up) {
+                moved = true;
+                break;
+            }
+            let candidate = matched_survivor(&candidates, None, caught_up.last_log_index, |id| {
+                matched_index(&caught_up, id)
+            })
+            .ok_or(MembershipError::ElectionCandidateUnavailable)?;
+            candidates.retain(|raft_id| *raft_id != candidate);
+            let api = survivor_api(&voter_nodes, candidate)?;
+            if let Err(error) = trigger_election(api, &inner.secrets.api).await {
+                tracing::info!(
+                    target: "plurx::cluster",
+                    candidate,
+                    %error,
+                    "a voter cannot take leadership from this node; asking the next"
+                );
+                continue;
+            }
+            moved = inner
+                .client
+                .wait_local_db_metrics(
+                    deadline.min(tokio::time::Instant::now() + HELD_LEADER_VOTE_WAIT),
+                    deposed,
+                )
+                .await
+                .is_ok();
+        }
+        if !moved {
+            return Err(MembershipError::ElectionCandidateUnavailable);
+        }
+        // With more than three voters the first candidate can depose this node
+        // and still lose to the others' leader lease. They then elect on their
+        // own timers, and this node campaigns after all of them.
+        let successor = inner
+            .client
+            .wait_local_db_metrics(deadline, |metrics| {
+                metrics.current_leader.is_some_and(|leader| leader != local)
+            })
+            .await
+            .map_err(|_| MembershipError::ElectionCandidateUnavailable)?
+            .current_leader;
+        drop(closed);
+        Ok(successor)
+    }
+
+    /// Keep leadership off this node for as long as its own storage refuses a
+    /// committed entry. A leader answers a write only once it has applied it,
+    /// so a leader that cannot apply stops every write in the cluster.
+    async fn yield_leadership_while_held(&self) {
+        let Some(Ok(mut held)) = self
+            .inner
+            .as_deref()
+            .map(|inner| inner.client.local_db_held_entry())
+        else {
+            return;
+        };
+        loop {
+            let entry = match held.wait_for(Option::is_some).await {
+                Ok(entry) => *entry,
+                Err(_) => return,
+            };
+            let Some(since) = entry.map(|entry| entry.since) else {
+                continue;
+            };
+            if tokio::time::timeout_at(
+                since + HELD_LEADER_LIMIT,
+                held.wait_for(|now| *now != entry),
+            )
+            .await
+            .is_ok()
+            {
+                continue;
+            }
+            match self.handoff_while_held().await {
+                Ok(None) => {}
+                Ok(Some(successor)) => tracing::warn!(
+                    target: "plurx::cluster",
+                    successor,
+                    held_ms = since.elapsed().as_millis(),
+                    "moved leadership off this node: its storage refuses a committed entry"
+                ),
+                Err(error) => tracing::warn!(
+                    target: "plurx::cluster",
+                    %error,
+                    held_ms = since.elapsed().as_millis(),
+                    "this node's storage refuses a committed entry and no other voter took \
+                     leadership; replicated writes wait"
+                ),
+            }
+            let _ = tokio::time::timeout(HELD_LEADER_RETRY, held.wait_for(Option::is_none)).await;
+        }
     }
 
     async fn campaign_without_leader(
@@ -10092,6 +10335,35 @@ impl MembershipManager {
         path: &str,
         body: &[u8],
     ) -> Result<bool, MembershipError> {
+        if !self
+            .admit_internal_peer_read_request(auth, method, path, body)
+            .await?
+        {
+            return Ok(false);
+        }
+        let authorized = self
+            .cached_live_peer_authority(
+                &auth.node_id,
+                PeerAuthorityRole::CommittedMember,
+                Some((auth.timestamp_ms, INTERNAL_READ_AUTH_WINDOW_MS as u64)),
+            )
+            .await?;
+        Ok(authorized
+            && unix_ms()?.abs_diff(auth.timestamp_ms) <= INTERNAL_READ_AUTH_WINDOW_MS as u64)
+    }
+
+    /// The half of [`Self::authorize_internal_peer_read_request`] that needs
+    /// no quorum: the exact request, its age on arrival, its signature and its
+    /// single-use nonce. It proves who sent the request, not that the sender
+    /// is still a member: a caller that waits out a loss of quorum finishes
+    /// with [`Self::confirm_internal_peer_reader`] before it answers.
+    pub async fn admit_internal_peer_read_request(
+        &self,
+        auth: &InternalPeerAuth,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<bool, MembershipError> {
         let inner = self.replicated_inner()?;
         let now = unix_ms()?;
         if auth.target_node_id != inner.identity.node_id
@@ -10142,18 +10414,18 @@ impl MembershipManager {
         if !self.admit_internal_read_replay(&auth.node_id, &auth.nonce)? {
             return Ok(false);
         }
-        if unix_ms()?.abs_diff(auth.timestamp_ms) > INTERNAL_READ_AUTH_WINDOW_MS as u64 {
-            return Ok(false);
-        }
-        let authorized = self
-            .cached_live_peer_authority(
-                &auth.node_id,
-                PeerAuthorityRole::CommittedMember,
-                Some((auth.timestamp_ms, INTERNAL_READ_AUTH_WINDOW_MS as u64)),
-            )
-            .await?;
-        Ok(authorized
-            && unix_ms()?.abs_diff(auth.timestamp_ms) <= INTERNAL_READ_AUTH_WINDOW_MS as u64)
+        Ok(unix_ms()?.abs_diff(auth.timestamp_ms) <= INTERNAL_READ_AUTH_WINDOW_MS as u64)
+    }
+
+    /// The other half: the sender of an admitted read is a live committed
+    /// member now. The request's age was judged on arrival and its nonce is
+    /// spent, so only the membership proof has to be current.
+    pub async fn confirm_internal_peer_reader(
+        &self,
+        node_id: &str,
+    ) -> Result<bool, MembershipError> {
+        self.cached_live_peer_authority(node_id, PeerAuthorityRole::CommittedMember, None)
+            .await
     }
 
     async fn cached_live_peer_authority(
@@ -10606,6 +10878,12 @@ impl MembershipManager {
         if self.inner.is_none() {
             return;
         }
+        // Beside the heartbeat, not in it: a held leader's heartbeat waits for
+        // the same entry.
+        tokio::join!(self.beat(), self.yield_leadership_while_held());
+    }
+
+    async fn beat(&self) {
         loop {
             tokio::time::sleep(HEARTBEAT_INTERVAL).await;
             match self.heartbeat().await {
@@ -11277,6 +11555,132 @@ impl MembershipManager {
         }
     }
 
+    /// Have the leader release `raft_id`'s membership intent once the change
+    /// it covers is applied here.
+    ///
+    /// The leader writes the intent before it changes the Raft membership and
+    /// deletes it after proving the outcome. If it stops in between, or its
+    /// caller goes away, the change stands and the intent keeps that member's
+    /// roster rows frozen: no heartbeat, no activation. Repeating the request
+    /// is the retry the intent exists for. The leader finds the membership
+    /// already in place, so it proposes nothing, proves the outcome and
+    /// deletes the intent. Nothing here releases it.
+    ///
+    /// An intent whose change is not applied is left to the join or promotion
+    /// that owns it.
+    async fn settle_membership_intent(&self, raft_id: u64) -> Result<(), MembershipError> {
+        let inner = self.replicated_inner()?;
+        let applied = inner.local_metrics.membership_snapshot();
+        if !applied.committed || !applied.members.contains(&raft_id) {
+            return Ok(());
+        }
+        // The intent precedes the membership entry in the log, so a replica
+        // that applied the entry holds the intent unless it was deleted.
+        let installed = inner
+            .client
+            .query_map::<CountRow, _>(
+                "settle_membership_intent",
+                "SELECT COUNT(*) AS count FROM sqlite_master \
+                 WHERE type='table' AND name='cluster_sharing_membership_intents'",
+                params!(),
+            )
+            .await?;
+        if installed.first().is_none_or(|row| row.count == 0) {
+            return Ok(());
+        }
+        let target = i64::try_from(raft_id).unwrap_or(i64::MAX);
+        let local = inner
+            .client
+            .query_map::<CountRow, _>(
+                "settle_membership_intent",
+                "SELECT COUNT(*) AS count FROM cluster_sharing_membership_intents \
+                 WHERE raft_id = $1",
+                params!(target),
+            )
+            .await?;
+        if local.first().is_none_or(|row| row.count == 0) {
+            return Ok(());
+        }
+        // This replica may trail a leader that released the intent or is
+        // removing the member, so the leader's own rows decide.
+        let Some(intent) = inner
+            .client
+            .query_consistent_map::<MembershipIntentRow, _>(
+                "settle_membership_intent",
+                "SELECT operation FROM cluster_sharing_membership_intents intent \
+                 WHERE intent.raft_id = $1 AND NOT EXISTS \
+                 (SELECT 1 FROM cluster_node_removals removal \
+                  WHERE removal.node_id = intent.node_id)",
+                params!(target),
+            )
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return Ok(());
+        };
+        let route = match intent.operation.as_str() {
+            "learner" => "add_learner",
+            _ if applied.voters.contains(&raft_id) => "become_member",
+            _ => return Ok(()),
+        };
+        let metrics = inner.client.metrics_db().await?;
+        let leader_id = metrics
+            .current_leader
+            .ok_or(MembershipError::LeaderUnavailable)?;
+        let membership = metrics.membership_config.membership();
+        let (Some(leader), Some(node)) = (
+            membership.get_node(&leader_id),
+            membership.get_node(&raft_id),
+        ) else {
+            return Err(MembershipError::LeaderUnavailable);
+        };
+        match request_member_admission(&leader.addr_api, &inner.secrets.api, route, node, true)
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(
+                    raft_id,
+                    operation = %intent.operation,
+                    "the leader released a leftover membership intent"
+                );
+                Ok(())
+            }
+            Err(
+                MembershipChangeFailure::Rejected(error)
+                | MembershipChangeFailure::Ambiguous(error),
+            ) => Err(error),
+        }
+    }
+
+    /// Settle this node's own leftover intent before startup needs its roster
+    /// row, asking again while the cluster has no leader to answer.
+    pub(crate) async fn settle_own_membership_intent(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), MembershipError> {
+        let inner = self.replicated_inner()?;
+        let raft_id = inner.identity.raft_id;
+        loop {
+            // The membership may be replicated here and not yet applied.
+            let settled = if inner.local_metrics.membership_snapshot().committed {
+                self.settle_membership_intent(raft_id).await
+            } else {
+                Err(MembershipError::Internal(
+                    "this node has not applied its cluster membership".into(),
+                ))
+            };
+            let Err(error) = settled else {
+                return Ok(());
+            };
+            let retry = tokio::time::Instant::now() + MEMBERSHIP_INTENT_RETRY_INTERVAL;
+            if retry >= deadline {
+                return Err(error);
+            }
+            tokio::time::sleep_until(retry).await;
+        }
+    }
+
     async fn wait_for_promoted_voter_reconciliation(
         &self,
         node_id: &str,
@@ -11284,6 +11688,13 @@ impl MembershipManager {
         let deadline = tokio::time::Instant::now() + PROMOTION_BARRIER_WAIT;
         loop {
             let target = self.promotion_target(node_id).await?;
+            // The heartbeat awaited below cannot land while the intent of
+            // this promotion still freezes the target's roster row.
+            if let Ok(raft_id) = u64::try_from(target.raft_id) {
+                if let Err(error) = self.settle_membership_intent(raft_id).await {
+                    tracing::debug!(%error, %node_id, "promotion intent is not released yet");
+                }
+            }
             let now = unix_ms()?;
             if target.voter_role_persisted
                 && node_is_reachable(now, target.last_seen_at)
@@ -13855,7 +14266,8 @@ enum MembershipChangeOutcome {
     Indeterminate,
 }
 
-enum MembershipChangeFailure {
+#[derive(Debug)]
+pub(super) enum MembershipChangeFailure {
     /// The request could not be constructed before any proposal was sent, so
     /// the caller can roll its pending removal fence back.
     Rejected(MembershipError),
@@ -14322,6 +14734,18 @@ async fn request_learner_promotion(
     api_secret: &str,
     node: &Node,
 ) -> Result<(), MembershipChangeFailure> {
+    request_member_admission(leader_api, api_secret, "become_member", node, false).await
+}
+
+/// `reconcile` asks the leader to prove a membership that is already in place
+/// and to propose nothing if it is not.
+pub(super) async fn request_member_admission(
+    leader_api: &str,
+    api_secret: &str,
+    route: &str,
+    node: &Node,
+    reconcile: bool,
+) -> Result<(), MembershipChangeFailure> {
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .connect_timeout(Duration::from_millis(500))
@@ -14330,8 +14754,11 @@ async fn request_learner_promotion(
         .map_err(|error| {
             MembershipChangeFailure::Rejected(MembershipError::Internal(error.to_string()))
         })?;
-    let response = client
-        .post(format!("https://{leader_api}/cluster/become_member/sqlite"))
+    let mut request = client.post(format!("https://{leader_api}/cluster/{route}/sqlite"));
+    if reconcile {
+        request = request.header(hiqlite::HEADER_NAME_RECONCILE_MEMBERSHIP, "1");
+    }
+    let response = request
         .header("X-API-SECRET", api_secret)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .json(&PromoteLearnerRequest {
@@ -14456,8 +14883,17 @@ fn voter_storage_durability_probe(root: &Path) -> bool {
         file.write_all(b"plurx voter durability preflight\n")?;
         file.sync_all()?;
         drop(file);
+        // Windows makes the namespace change durable on the move itself.
+        // Exercise that same write-through operation before removing the probe.
+        #[cfg(windows)]
+        {
+            let published = path.with_extension("published");
+            crate::storage::durability::publish_new_file(&path, &published)?;
+            std::fs::remove_file(published)?;
+        }
+        #[cfg(unix)]
         std::fs::remove_file(&path)?;
-        std::fs::File::open(root)?.sync_all()?;
+        crate::storage::durability::directory_barrier(root)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -14772,6 +15208,18 @@ impl AppliedRemovalFence {
 
 struct PromotionAttemptRow {
     attempt_id: String,
+}
+
+struct MembershipIntentRow {
+    operation: String,
+}
+
+impl From<&mut Row<'_>> for MembershipIntentRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self {
+            operation: row.get("operation"),
+        }
+    }
 }
 
 struct MembershipNodeRow {

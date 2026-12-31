@@ -3,8 +3,8 @@
 //! watch state can be attached per user.
 
 use plurx_core::domain::{
-    AudioStream, InProgressItem, Item, ItemKind, LeafOffload, Library, MediaFile, ReadingState,
-    RecentItem, SubtitleStream, User, WatchRollup, WatchState,
+    AudioStream, InProgressItem, Item, ItemKind, LeafOffload, Library, MediaFile, ObjectAudio,
+    ReadingState, RecentItem, SubtitleStream, User, WatchRollup, WatchState,
 };
 use plurx_core::mediafacts::MediaFacts;
 use plurx_core::tracks::{
@@ -127,11 +127,13 @@ pub struct ItemDto {
     pub poster_sizes: Option<[&'static str; 3]>,
     pub backdrop: Option<String>,
     /// The title's own artwork logo, a PNG with transparency, to show in place
-    /// of its text title. Only on a movie or show's own detail response, and
-    /// absent when there is none.
+    /// of its text title. Only for a movie or show, on its own detail response
+    /// and on the Home rows, and absent when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
-    /// Best (max) file height for the item, e.g. 2160 / 1080 / 720. Populated
+    /// Best standard height among the item's files: 2160, 1440, 1080, 720, 480,
+    /// or the short edge below that. Width counts, so a 3840x1600 film is 2160;
+    /// it is a size class to label, not a pixel count. Populated
     /// on library grids and playable season children so compact cards can show
     /// a resolution badge. `None` for shows and where unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -355,6 +357,26 @@ pub fn in_progress_dto(item: InProgressItem) -> ItemDto {
         .with_watch(Some(item.state))
 }
 
+/// A source soundtrack plus the object audio its probed profile states, so
+/// every client marks Atmos and DTS:X from one classification.
+#[derive(Serialize)]
+pub struct FileAudioDto {
+    #[serde(flatten)]
+    stream: AudioStream,
+    /// Absent when the probe did not say: unknown, not "no objects".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object_audio: Option<ObjectAudio>,
+}
+
+impl From<AudioStream> for FileAudioDto {
+    fn from(stream: AudioStream) -> Self {
+        Self {
+            object_audio: stream.object_audio(),
+            stream,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct FileSubtitleDto {
     #[serde(flatten)]
@@ -430,7 +452,7 @@ pub struct FileDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dv_levels: Option<DvLevelsDto>,
     pub bitrate: Option<i64>,
-    pub audio_streams: Vec<AudioStream>,
+    pub audio_streams: Vec<FileAudioDto>,
     pub subtitle_streams: Vec<FileSubtitleDto>,
     /// The server's cold-start track outcome for this file. This is computed
     /// from stored stream facts and the same pure policy playback uses; clients
@@ -687,7 +709,11 @@ impl FileDto {
             dv_facts: plurx_core::playback::hdr_devices::dv_facts_line(&f.dolby_vision, None),
             dv_levels: None,
             bitrate: f.bitrate,
-            audio_streams: f.audio_streams,
+            audio_streams: f
+                .audio_streams
+                .into_iter()
+                .map(FileAudioDto::from)
+                .collect(),
             subtitle_streams,
             playback_defaults,
             vod_index_status: None,

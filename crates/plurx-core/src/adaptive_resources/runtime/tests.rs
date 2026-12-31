@@ -528,6 +528,7 @@ fn only_one_jobs_reconciliation_failure_may_retain_custody_and_serve() {
         ErrorKind::IdentityMismatch,
         ErrorKind::InvalidCommand,
         ErrorKind::Conflict,
+        ErrorKind::ProducerBusy,
         ErrorKind::Exhausted,
         ErrorKind::QueueFull,
         ErrorKind::Deadline,
@@ -537,6 +538,7 @@ fn only_one_jobs_reconciliation_failure_may_retain_custody_and_serve() {
         // Exhaustive on purpose: a new kind must choose a side here.
         let retained = match kind {
             ErrorKind::Conflict
+            | ErrorKind::ProducerBusy
             | ErrorKind::QueueFull
             | ErrorKind::Deadline
             | ErrorKind::IdentityMismatch => true,
@@ -585,6 +587,133 @@ fn recovered_unknown_peak_keeps_full_charge_and_excludes_new_producers() {
         ledger.snapshot().expect("held after refusal").used,
         vector(2)
     );
+}
+
+/// Two producers of an earlier boot would exclude each other, and every new one.
+#[test]
+fn rebooted_producers_are_charged_for_their_files_and_admit_a_new_producer() {
+    let unknown = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    let mut recovered = snapshot(&[Phase::Sealed, Phase::UnknownHeld], false);
+    for record in &mut recovered.obligations {
+        record.memory_claim = unknown;
+    }
+    let rebooted: BTreeSet<_> = recovered
+        .obligations
+        .iter()
+        .map(|record| record.obligation_id)
+        .collect();
+    let restore = |rebooted: &BTreeSet<Uuid>| {
+        let cap = Metric::Known(vector(100));
+        restore_accounting_after_exits(2, cap, &recovered, |_| false, &BTreeSet::new(), rebooted)
+            .expect("restored")
+            .0
+    };
+    let demand = || WorkloadDemand {
+        resources: Metric::Known(vector(1)),
+        limit_epoch: 2,
+        trial: false,
+    };
+    assert!(restore(&BTreeSet::new()).reserve(demand()).is_err());
+
+    let ledger = restore(&rebooted);
+    let accounting = ledger.snapshot().expect("restored accounting");
+    assert_eq!(
+        accounting.used,
+        ResourceVector {
+            scratch_bytes: recovered.total.scratch_bytes,
+            ..ResourceVector::default()
+        }
+    );
+    assert_eq!(accounting.unknown_held, 2);
+    assert_eq!(accounting.unknown_peak_producers, 0);
+    assert_eq!(accounting.unknown_task_peak_producers, 0);
+    let _new_work = ledger.reserve(demand()).expect("a new producer");
+}
+
+/// Every contained producer needs the native factory, whose support a running
+/// trial refuses. A trial that a reboot ended must not.
+#[test]
+fn a_rebooted_trial_refuses_only_another_trial() {
+    use crate::adaptive_resources::finalization_support::FinalizationSupportProfile;
+    let mut recovered = snapshot(&[Phase::UnknownHeld], true);
+    recovered.obligations[0].memory_claim =
+        crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    let id = recovered.obligations[0].obligation_id;
+    let demand = |trial| WorkloadDemand {
+        resources: Metric::Known(vector(1)),
+        limit_epoch: 2,
+        trial,
+    };
+    for rebooted in [BTreeSet::new(), BTreeSet::from([id])] {
+        let cap = Metric::Known(vector(1 << 30));
+        let (ledger, _) = restore_accounting_after_exits(
+            2,
+            cap,
+            &recovered,
+            |_| false,
+            &BTreeSet::new(),
+            &rebooted,
+        )
+        .expect("restored");
+        ledger
+            .observe_pinned_capacity(cap.into())
+            .expect("fresh capacity");
+        assert!(ledger.snapshot().expect("accounting").trial_held);
+        let support = || {
+            ledger
+                .reserve_finalization_support(
+                    FinalizationSupportProfile::fixture(),
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    2,
+                    |_| Ok(()),
+                )
+                .err()
+        };
+        if rebooted.is_empty() {
+            assert_eq!(support(), Some(AdmissionRefusal::TrialAlreadyHeld));
+            assert!(ledger.reserve(demand(false)).is_err());
+        } else {
+            // Without a permit the request uses ordinary admission.
+            assert_eq!(
+                ledger.contained_incumbents(None),
+                Err(AdmissionRefusal::TrialAlreadyHeld)
+            );
+            assert_eq!(
+                ledger.reserve(demand(true)).err(),
+                Some(AdmissionRefusal::TrialAlreadyHeld)
+            );
+            assert_eq!(support(), None);
+            let _new_work = ledger.reserve(demand(false)).expect("a new producer");
+        }
+    }
+}
+
+/// The proof about the copy itself is the narrower one, so it decides.
+#[test]
+fn a_rebooted_copy_that_is_also_proven_extinct_keeps_the_extinct_charge() {
+    let mut recovered = snapshot(&[Phase::Sealed], false);
+    let old = &mut recovered.obligations[0];
+    old.memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    old.resources.processes = 1;
+    old.resources.hardware_slots = 0;
+    old.resources.tuner_slots = 0;
+    let (id, original) = (old.obligation_id, old.resources);
+    recovered.total = original;
+    let (ledger, _) = restore_accounting_after_exits(
+        2,
+        Metric::Known(vector(100)),
+        &recovered,
+        |_| true,
+        &BTreeSet::new(),
+        &BTreeSet::from([id]),
+    )
+    .expect("restored");
+    let used = ledger.snapshot().expect("accounting").used;
+    assert_eq!(used.peak_memory_bytes, original.peak_memory_bytes);
+    assert_eq!(used.handles, original.handles);
+    assert_eq!(used.scratch_bytes, original.scratch_bytes);
+    assert_eq!(used.processes, 0);
 }
 
 #[test]
@@ -716,6 +845,7 @@ fn an_ended_obligation_restores_without_a_charge_and_leaves_the_others_held() {
         &recovered,
         |_| false,
         &BTreeSet::from([ended]),
+        &BTreeSet::new(),
     )
     .expect("restore beside an unrelated hold");
     let accounting = ledger.snapshot().expect("effective capacity");
@@ -735,6 +865,7 @@ fn an_ended_obligation_restores_without_a_charge_and_leaves_the_others_held() {
         &recovered,
         |_| false,
         &BTreeSet::from([ended, held]),
+        &BTreeSet::new(),
     )
     .expect("restore when nothing is held");
     let _new_work = ledger
@@ -822,7 +953,7 @@ fn conflicting_recovered_claims_keep_every_hold_and_fence_new_work() {
     let mut recovered = snapshot(&[Phase::Sealed, Phase::Prepared], false);
     recovered.obligations[0].memory_claim =
         crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
-    let (ledger, _) = restore_accounting(2, Metric::Known(vector(100)), &recovered)
+    let (ledger, bindings) = restore_accounting(2, Metric::Known(vector(100)), &recovered)
         .expect("preserve inconsistent accounting without empty authority");
     let current = ledger
         .snapshot()
@@ -830,18 +961,36 @@ fn conflicting_recovered_claims_keep_every_hold_and_fence_new_work() {
     assert_eq!(current.used, vector(4));
     assert_eq!(current.held, 2);
     assert_eq!(current.unknown_held, 2);
-    assert!(matches!(
+    let reserve = || {
         ledger.reserve(WorkloadDemand {
             resources: Metric::Known(vector(1)),
             limit_epoch: 2,
             trial: false,
-        }),
-        Err(AdmissionRefusal::Unavailable)
+        })
+    };
+    assert!(matches!(
+        reserve(),
+        Err(AdmissionRefusal::InsufficientEvidence)
     ));
     assert_eq!(
         ledger.snapshot().expect("conservative holds").used,
         vector(4)
     );
+    // Reconciliation settles the old rows one at a time. The fence lasts as
+    // long as an unknown peak is held, not for the life of the process.
+    let settle = |obligation: Uuid| {
+        let reservation = bindings[&obligation].reservation;
+        let mut state = ledger.inner.lock().unwrap();
+        state.entries.get_mut(&reservation).unwrap().durable = None;
+        state.release(reservation).expect("settled recovered row");
+    };
+    settle(recovered.obligations[1].obligation_id);
+    assert!(matches!(
+        reserve(),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    settle(recovered.obligations[0].obligation_id);
+    drop(reserve().expect("nothing recovered is held any more"));
 }
 
 fn contained_video_reservation(

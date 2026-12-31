@@ -215,6 +215,162 @@ async fn drained_source_rebind_preserves_synthetic_terminal_audit_bytes_and_oper
     }).await.expect("real source rebuild transaction");
 }
 
+#[tokio::test]
+#[cfg(feature = "hiqlite-store")]
+async fn deleting_an_account_keeps_closed_adaptive_history_and_every_fence() {
+    fn catalog(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+        let mut query = conn.prepare(schema::CATALOG_SQL).expect("catalog");
+        let rows = query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("catalog")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("catalog");
+        rows
+    }
+    const REFUSED_WRITE: &str =
+        "UPDATE media_session_requests SET state='failed',claim_expires_at_ms=0,response_json=NULL";
+    let (store, claim) = fixture().await;
+    store.claim_adaptive_attempt(&claim).await.expect("claim");
+    let user = claim
+        .binding
+        .principal
+        .local_user_id()
+        .expect("local owner");
+    assert!(
+        !store.delete_user(user).await.expect("refuse, not fail"),
+        "an open attempt keeps its account in the legacy session layout too"
+    );
+    assert!(store
+        .user_has_open_adaptive_playback(user)
+        .await
+        .expect("the refusal's reason"));
+    let before = store
+        .with_conn(|conn| {
+            // A terminal audit row needs no worker in this disposable database.
+            let tx = conn.unchecked_transaction()?;
+            for (name, _) in schema::trigger_objects(schema::Layout::Legacy) {
+                tx.execute(&format!("DROP TRIGGER {name}"), [])?;
+            }
+            tx.execute("UPDATE media_resource_attempts SET phase='closed'", [])?;
+            tx.execute("UPDATE media_sessions SET state='ended',terminal_reason='replaced',lease_expires_at_ms=1", [])?;
+            for (_, sql) in schema::trigger_objects(schema::Layout::Legacy) {
+                tx.execute(&sql, [])?;
+            }
+            for sql in crate::store::sharing_source_layout::provisioned_adaptive_layout_statements()
+            {
+                tx.execute(&sql, [])?;
+            }
+            tx.commit()?;
+            assert!(schema::sqlite_ready(conn, schema::Layout::Principal)?);
+            assert!(conn.execute(REFUSED_WRITE, []).is_err());
+            assert!(
+                conn.execute("DELETE FROM users", []).is_err(),
+                "the plain deletion of an older build runs into the fences"
+            );
+            Ok(catalog(conn))
+        })
+        .await
+        .expect("closed history");
+    assert!(!store
+        .user_has_open_adaptive_playback(user)
+        .await
+        .expect("nothing open"));
+    assert!(store
+        .delete_user_preserving_admin(user, None)
+        .await
+        .expect("delete"));
+    assert!(!store.user_exists(user).await.expect("owner absent"));
+    let replacement = store
+        .create_user("replacement", "synthetic-unused-password-hash", false)
+        .await
+        .expect("replacement account");
+    assert!(replacement.id > user);
+    store
+        .with_conn(move |conn| {
+            assert_eq!(catalog(conn), before, "every fence is back, unchanged");
+            assert!(schema::sqlite_ready(conn, schema::Layout::Principal)?);
+            assert!(conn.execute(REFUSED_WRITE, []).is_err());
+            assert!(evaluate(conn, "(SELECT count(*) FROM media_session_requests WHERE state='failed' AND claim_expires_at_ms=0 AND response_json IS NULL)=1 AND (SELECT count(*) FROM media_resource_attempts WHERE phase='closed')=1 AND (SELECT count(*) FROM media_resource_operations WHERE action='claim')=1"));
+            Ok(())
+        })
+        .await
+        .expect("retained history and fences");
+}
+
+/// Every voter evaluates this guard on every guarded apply, so it may not read
+/// the catalog once per expected object, and must still notice each of them.
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn principal_ready_guard_reads_the_catalog_a_fixed_number_of_times_and_checks_every_object() {
+    let layout = schema::Layout::Principal;
+    let store = SqliteStore::open_in_memory().expect("actual store");
+    store
+        .with_conn(move |conn| {
+            schema::install_sqlite_checked(conn)?;
+            for sql in crate::store::sharing_source_layout::provisioned_adaptive_layout_statements()
+            {
+                conn.execute(&sql, [])?;
+            }
+            let guard = schema::ready_guard(layout);
+            assert!(evaluate(conn, &guard));
+
+            let scans = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN SELECT ({guard})"))
+                .expect("plan")
+                .query_map([], |row| row.get::<_, String>(3))
+                .expect("plan")
+                .filter(|detail| {
+                    detail
+                        .as_ref()
+                        .expect("plan row")
+                        .contains("SCAN sqlite_master")
+                })
+                .count();
+            assert!(scans <= 10, "{scans} catalog scans");
+
+            let named = conn
+                .prepare("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL")
+                .expect("catalog")
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .expect("catalog")
+                .map(|row| row.expect("catalog row"))
+                .filter(|(_, _, sql)| guard.contains(&schema::quote(sql)))
+                .collect::<Vec<_>>();
+            assert!(
+                named.len() > schema::objects(layout).len() + 30,
+                "ledger, source and session objects: {}",
+                named.len()
+            );
+            conn.pragma_update(None, "writable_schema", "ON")
+                .expect("damage fixture");
+            for (kind, name, sql) in named {
+                let change = |text: &str| {
+                    assert_eq!(
+                        conn.execute(
+                            "UPDATE sqlite_master SET sql=?1 WHERE type=?2 AND name=?3",
+                            [text, &kind, &name],
+                        )
+                        .expect("change definition"),
+                        1
+                    );
+                };
+                change(&format!("{sql} "));
+                assert!(!evaluate(conn, &guard), "changed {kind} {name}");
+                change(&sql);
+                assert!(evaluate(conn, &guard), "restored {kind} {name}");
+            }
+            Ok(())
+        })
+        .await
+        .expect("principal guard");
+}
+
 #[test]
 fn partial_future_and_extra_schema_objects_remain_unavailable_without_repair() {
     for mode in ["partial", "future", "extra"] {

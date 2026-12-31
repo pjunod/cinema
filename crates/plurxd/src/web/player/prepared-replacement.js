@@ -40,6 +40,23 @@ const PREPARED_ALIGN_ATTEMPTS=2;
 // the lead: a successor that fell behind once opened slower than the last lead
 // allowed for, and aiming it at the same distance again loses the same race.
 const PREPARED_CHASE_ATTEMPTS=4;
+// A native player's sound output takes time to start, and WebKit stops the
+// picture and the clock while it does: 320-327 ms in the macOS 27.3 lab. The
+// hidden successor therefore starts its sound at -60 dB, this much early, and
+// must hold a steady clock before the frame proof. The start took 255-343 ms
+// there, in steps of about one 4096-sample block, so aim for the middle and
+// repeat a start that misses the incumbent's frame. Only a miss larger than
+// one step says the usual time is wrong here.
+const PREPARED_SOUND_VOLUME=0.001;
+const PREPARED_SOUND_START_MS=300;
+const PREPARED_SOUND_STEP_MS=85;
+const PREPARED_SOUND_START_MAX_MS=800;
+const PREPARED_SOUND_ATTEMPTS=3;
+const PREPARED_SOUND_STEADY_MS=400;
+const PREPARED_SOUND_STEADY_DRIFT_MS=10;
+const PREPARED_SOUND_SETTLE_MS=1500;
+// iOS reports a written volume back at first and reverts it from a later task.
+const PREPARED_SOUND_VOLUME_HOLD_MS=100;
 const PREPARED_CHASE_LEAD_MS=3000;
 // A seek can leave one decoded frame from the old position in the callback
 // queue. Prove the successor advances monotonically before it takes the
@@ -74,6 +91,11 @@ const PREPARED_SETTLED_MEMORY=8;
 // server's durable deadline owns cleanup after this; the browser must not keep
 // a player closure and retry timers alive forever after the viewer leaves.
 const PREPARED_FINALIZATION_MS=3000;
+// Time held back from the server's preparation deadline for the switch itself:
+// alignment, frame proof and the `committed` exchange must land before the
+// server reaps the offer. A tunable heuristic, not a measured bound; the
+// server's refusal of a late commit and its 410 remain the backstop.
+const PREPARED_COMMIT_RESERVE_MS=3000;
 // Whether this browser will offer preparation for the current explicit ask.
 // A failed action settles once; it never becomes a hidden session-wide gate.
 function preparedHandoffOffered(p){
@@ -203,6 +225,29 @@ function queuePlaybackControlAcknowledgement(p,actionId,state,extra){
   return ack;
 }
 
+// The last exchange a predecessor is sent, once its server accepted the commit:
+// the viewer is on the successor, so it need not run out its drain. Until the
+// predecessor ends, the server refuses the successor's control (`425
+// owner_transition`) and holds the predecessor's encoder: ten seconds a switch.
+//
+// Called from the accepted commit's own callback, the one place a reporter may
+// follow a final exchange with another. Authored from the commit's capture, so
+// it keeps that selection and demand; without `prepare_replacement`, so a
+// session being given up stages nothing further. An owner older than the word
+// answers 400, which stops the reporter; a relay turns that into a retryable
+// 503, which the timer bounds. Nothing else reads this reporter again.
+function finishPreparedPredecessor(reporter,committed){
+  const accepted=reporter.acceptingCapture;
+  const final=accepted&&PlurxPlaybackControl.capture(Object.assign({},accepted.snapshot,{
+    acknowledgement:{action_id:committed.action_id,state:"switched",
+      first_frame_unix_ms:committed.first_frame_unix_ms},
+    supported_actions:(accepted.snapshot.supported_actions||PlurxPlaybackControl.SUPPORTED_ACTIONS)
+      .filter(action=>action!==PlurxPlaybackControl.PREPARE_REPLACEMENT_ACTION),
+  }),accepted.intentGeneration,accepted.owner);
+  if(!final||!reporter.finish(final)){reporter.stop();return;}
+  reporter.setTimer(()=>reporter.stop(),PREPARED_FINALIZATION_MS);
+}
+
 function settlePlaybackControlAcknowledgement(p,request){
   const sent=request&&request.acknowledgement;
   const queue=p&&p.controlAcknowledgements;
@@ -224,8 +269,14 @@ function settlePlaybackControlAcknowledgement(p,request){
     if(sent.state==="committed"&&pending&&pending.actionId===sent.action_id){
       p.preparedControlPending=null;
       // The old reporter must not publish another ordinary capture while the
-      // successor reporter waits for its next event-loop turn.
-      if(p.controlReporter){p.controlReporter.stop();p.controlReporter=null;}
+      // successor reporter waits for its next event-loop turn. A Shared
+      // predecessor has no drain to release: B retires it on the commit.
+      const predecessor=p.controlReporter;
+      p.controlReporter=null;
+      if(predecessor){
+        if(pending.sharedContext) predecessor.stop();
+        else finishPreparedPredecessor(predecessor,sent);
+      }
       // Only B's acceptance of the commit makes a Shared successor the
       // player's session: progress, status and any later reopen now name its
       // bound context. The predecessor is not released here; B supersedes it
@@ -323,7 +374,11 @@ function preparedState(p){
 // second pipeline. A different `action_id` while one is live aborts the old
 // one first: the server allows one preparation per session, and a client that
 // silently dropped the first would hold its slot until the 330 s deadline.
-function handlePreparedReplacementAction(p,action){
+//
+// `exchange` is the reply's control exchange ({clock,sent,reporter}); without
+// one, or for an offer with no `expires_in_ms`, there is no deadline and the
+// staging behaves exactly as it did before the field existed.
+function handlePreparedReplacementAction(p,action,exchange){
   if(!p||!action) return null;
   if(!window.PlurxPlaybackControl||!PlurxPlaybackControl.validPreparation(action)) return null;
   // A staging this client has already settled is replayed until the server
@@ -334,21 +389,228 @@ function handlePreparedReplacementAction(p,action){
   // the viewer is now watching.
   if(preparedSettlementDone(p,action.action_id)) return null;
   const existing=preparedState(p);
-  if(existing&&existing.actionId===action.action_id) return existing;
+  // An offer answering a request sent before the latest clock discontinuity
+  // says nothing about how long it has left now: it neither starts nor
+  // continues staging. The next exchange, sent in this epoch, re-renders it.
+  if(exchange&&!preparedExchangeCurrent(exchange)){
+    clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"stale_offer",
+      message:`offer ${String(action.action_id).slice(0,36)} answers a request sent before a clock discontinuity; `+
+        `waiting for a fresh one`},playbackContext()));
+    exchange.reporter?.notify();
+    return existing;
+  }
+  // Shorten before the same-ID return, or a duplicate offer with less time
+  // left could never tighten a running staging.
+  if(existing&&existing.actionId===action.action_id){
+    if(exchange) notePreparedDeadline(p,existing,action,exchange);
+    return existing;
+  }
   if(existing) abandonPreparedReplacement(p,"aborted","superseded by a newer preparation");
-  // A refusal can start a reopen, which owns a new intent and its own chip.
+  // A refusal or an expiry can start a reopen, which owns a new intent and its
+  // own chip.
   const offerIntent=p.controlIntentGeneration||0;
-  const shared=preparedSharedSuccessor(p,action);
-  if(shared===false){
-    // Refused before a preparation state exists, so no later failure path can
-    // settle the enhancement stage this offer was meant to finish.
-    const enhancement=typeof playbackEnhancementFromWire==="function"?playbackEnhancementFromWire(action.enhancement):null;
-    if(enhancement&&preparedEnhancementPending(enhancement))
-      declinePreparedEnhancement(p,{enhancementStatus:{stage:"preparing"},
-        enhancementIntent:offerIntent},"offer_unbound");
+  const deadline=exchange?preparedOfferDeadline(action,exchange):null;
+  if(deadline!=null&&exchange.clock.sample()>=deadline){
+    // Already past the local deadline on arrival: never fetch a byte of it.
+    markPreparedSettlement(p,action.action_id);
+    queuePlaybackControlAcknowledgement(p,action.action_id,"failed");
+    clientLog(Object.assign({level:"warn",event:"prepared_replacement",detail:"failed",
+      message:`preparation of ${String(action.session_id).slice(0,36)} failed: expired before staging `+
+        `(expires_in_ms=${action.expires_in_ms})`},playbackContext()));
+    raisePlaybackSurface("log_only",{attached:playbackSurfaceGeneration(p)});
+    fallBackDirectedChange(p,p.directedChange,"failed");
+    declineUnstagedEnhancement(p,action,offerIntent,"offer_expired");
     return null;
   }
-  return beginPreparedReplacement(p,action,shared);
+  const shared=preparedSharedSuccessor(p,action);
+  if(shared===false){
+    declineUnstagedEnhancement(p,action,offerIntent,"offer_unbound");
+    return null;
+  }
+  const state=beginPreparedReplacement(p,action,shared);
+  if(state&&exchange) notePreparedDeadline(p,state,action,exchange);
+  return state;
+}
+// An offer that ends before a preparation state exists: no later failure path
+// can settle the enhancement stage it was meant to finish.
+function declineUnstagedEnhancement(p,action,offerIntent,reasonCode){
+  const enhancement=typeof playbackEnhancementFromWire==="function"?playbackEnhancementFromWire(action.enhancement):null;
+  if(enhancement&&preparedEnhancementPending(enhancement))
+    declinePreparedEnhancement(p,{enhancementStatus:{stage:"preparing"},
+      enhancementIntent:offerIntent},reasonCode);
+}
+// ---- the preparation deadline (docs/playback-control/PREPARATION-DEADLINE-ON-THE-WIRE.md)
+//
+// It governs only the reversible phase: while `p.prepared` is this staging,
+// the incumbent is still the picture. From `exposePreparedReplacement` on,
+// cleanup belongs to the reveal/rollback owner and then to commit settlement,
+// and every callback below re-checks that before it acts.
+function preparedExchangeCurrent(exchange){
+  if(!exchange.clock||!exchange.sent) return true;
+  // Sampling first catches a sleep that happened while the reply was in flight.
+  exchange.clock.sample();
+  return exchange.sent.epoch===exchange.clock.epoch;
+}
+// The local deadline, on the exchange clock's elapsed timeline: the request's
+// send, plus what the server said was left, less the commit reserve. Null when
+// the offer carries no deadline.
+function preparedOfferDeadline(action,exchange){
+  const ttl=action&&action.expires_in_ms;
+  if(ttl==null||!exchange||!exchange.clock||!exchange.sent) return null;
+  return exchange.sent.elapsed+Number(ttl)-PREPARED_COMMIT_RESERVE_MS;
+}
+// Record a current-epoch offer's deadline for its staging. Later responses
+// for the same action only ever shorten it; one without the field keeps the
+// earlier deadline. A revalidating staging needs a fresh, non-zero one: an
+// explicit zero withdraws it, and a reply without the field (an older relay,
+// or a replayed answer that never stores it) leaves it held and asks again.
+// Holding is safe: the high-water deadline keeps running, and exposure
+// withdraws a staging that is still revalidating.
+function notePreparedDeadline(p,state,action,exchange){
+  if(preparedState(p)!==state||state.actionId!==action.action_id) return;
+  const deadline=preparedOfferDeadline(action,exchange);
+  let d=state.deadline;
+  const revalidated=!!(d&&d.revalidating);
+  if(revalidated){
+    if(action.expires_in_ms!=null&&!(Number(action.expires_in_ms)>0)){
+      expirePreparedReplacement(p,state,"revalidation reply reports the preparation expired");
+      return;
+    }
+    if(deadline==null){
+      if(p.controlReporter&&p.controlReporter.clock===d.clock) p.controlReporter.notify();
+      return;
+    }
+    d.revalidating=false;
+    clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"revalidated",
+      message:`prepared ${state.sessionId} revalidated: expires_in_ms=${action.expires_in_ms}`},playbackContext()));
+  }
+  if(deadline==null) return;
+  if(!d){
+    d=state.deadline={clock:exchange.clock,atElapsed:deadline,revalidating:false,timer:null,frame:null,serial:0};
+  }else{
+    // A newer attachment's clock: carry the remaining budget across.
+    if(d.clock!==exchange.clock){
+      d.atElapsed=exchange.clock.sample()+(d.atElapsed-d.clock.sample());
+      d.clock=exchange.clock;
+    }
+    d.atElapsed=Math.min(d.atElapsed,deadline);
+  }
+  armPreparedDeadline(p,state);
+  // A staging held while it revalidated resumes here: first the step that was
+  // deferred, then its commit point.
+  if(!revalidated||d.revalidating||preparedState(p)!==state) return;
+  const deferred=state.deferredStep;
+  state.deferredStep=null;
+  if(deferred) deferred();
+  if(preparedState(p)===state&&!d.revalidating&&state.state!=="committing")
+    notePreparedBuffer(p,state);
+}
+function preparedDeadlineLive(p,state,actionId){
+  return PLAYER===p&&preparedState(p)===state&&state.actionId===actionId
+    &&!!state.deadline&&!PREPARED_TERMINAL_STATES.includes(state.state);
+}
+// True when the deadline has lapsed, in which case the staging is withdrawn.
+function preparedDeadlineLapsed(p,state){
+  const d=state&&state.deadline;
+  if(!d||!preparedDeadlineLive(p,state,state.actionId)) return false;
+  const elapsed=d.clock.sample();
+  // The sample can itself report a discontinuity whose handler settles this.
+  if(!preparedDeadlineLive(p,state,state.actionId)) return true;
+  if(elapsed<d.atElapsed) return false;
+  expirePreparedReplacement(p,state,`deadline passed ${Math.round(elapsed-d.atElapsed)} ms ago`);
+  return true;
+}
+// Withdraw a reversible staging: stop fetching, free the successor, send the
+// ordinary `failed`. `expired` is this client's own word, in its log only;
+// the acknowledgement carries no reason.
+function expirePreparedReplacement(p,state,detail){
+  failPreparedReplacement(p,state,`expired: ${detail}`,"offer_expired");
+}
+// One timer for the remaining budget, re-armed from elapsed time after every
+// firing, and a per-frame clock check while the page is painting. A queued
+// callback from an older arming, another action, or a staging that is no
+// longer reversible does nothing.
+function armPreparedDeadline(p,state){
+  const d=state.deadline;
+  clearPreparedDeadline(state);
+  // The lapse check samples the clock, and a discontinuity it reports re-arms
+  // from inside; only the innermost arming survives.
+  const serial=d.serial;
+  if(preparedDeadlineLapsed(p,state)||d.serial!==serial||!preparedDeadlineLive(p,state,state.actionId)) return;
+  const actionId=state.actionId;
+  const ms=Math.min(0x7fffffff,Math.max(0,d.atElapsed-d.clock.elapsed));
+  const armed=d.clock.arm(ms);
+  d.timer=setTimeout(()=>{
+    if(d.serial!==serial||!preparedDeadlineLive(p,state,actionId)) return;
+    d.timer=null;
+    // Late is a discontinuity, never a fresh relative timer.
+    d.clock.fired(armed);
+    if(d.serial===serial&&!preparedDeadlineLapsed(p,state)&&preparedDeadlineLive(p,state,actionId))
+      armPreparedDeadline(p,state);
+  },ms);
+  if(typeof requestAnimationFrame==="function"){
+    const frame=()=>{
+      if(d.serial!==serial||!preparedDeadlineLive(p,state,actionId)) return;
+      if(preparedDeadlineLapsed(p,state)||d.serial!==serial) return;
+      d.frame=requestAnimationFrame(frame);
+    };
+    d.frame=requestAnimationFrame(frame);
+  }
+}
+function clearPreparedDeadline(state){
+  const d=state&&state.deadline;
+  if(!d) return;
+  d.serial++;
+  if(d.timer!=null){ clearTimeout(d.timer); d.timer=null; }
+  if(d.frame!=null&&typeof cancelAnimationFrame==="function"){
+    try{ cancelAnimationFrame(d.frame); }catch(e){}
+  }
+  d.frame=null;
+}
+// Whether the staging may take its next reversible step. A lapsed deadline
+// withdraws it; one awaiting revalidation holds it where it is.
+function preparedDeadlineAllows(p,state){
+  if(!state||!state.deadline) return true;
+  if(preparedDeadlineLapsed(p,state)) return false;
+  return preparedState(p)===state&&!state.deadline.revalidating;
+}
+// Run a one-shot reversible step (a metadata event that will not come again)
+// now, or once the staging revalidates. A withdrawn staging drops it.
+function preparedReversibleStep(p,state,step){
+  if(preparedDeadlineAllows(p,state)) step();
+  else if(preparedState(p)===state&&state.deadline?.revalidating) state.deferredStep=step;
+}
+// A clock discontinuity on the attachment's control clock. Elapsed time across
+// it is unknown, so a staging with a deadline may continue only after a
+// current-epoch reply re-renders its offer; ask for that reply now.
+function notePreparedClockDiscontinuity(p,clock,reason){
+  const state=preparedState(p), d=state&&state.deadline;
+  if(!d||d.clock!==clock||!preparedDeadlineLive(p,state,state.actionId)) return;
+  d.revalidating=true;
+  clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"revalidate",
+    message:`prepared ${state.sessionId} revalidating after a clock discontinuity (${reason})`},playbackContext()));
+  // Re-armed from elapsed time, which may just have jumped.
+  armPreparedDeadline(p,state);
+  if(!preparedDeadlineLive(p,state,state.actionId)) return;
+  if(p.controlReporter&&p.controlReporter.clock===clock) p.controlReporter.notify();
+}
+// Page lifecycle events that may hide elapsed time. Bound once per page.
+function notePlaybackClockDiscontinuity(reason){
+  const clock=PLAYER&&PLAYER.controlReporter&&PLAYER.controlReporter.clock;
+  if(clock) clock.discontinuity(reason);
+}
+// Every current-intent reply. A current-epoch reply that does not carry a
+// revalidating staging's offer is not evidence either way: the server leaves
+// the action out of replies for reasons other than withdrawal (withdrawal by
+// absence is deliberately not inferred; see the design's F-4). The staging
+// stays held and the next exchange is requested; its own deadline still
+// bounds it, and exposure withdraws it if it never revalidates.
+function notePreparedDeadlineReply(p,exchange,offer){
+  const state=preparedState(p), d=state&&state.deadline;
+  if(!d||!d.revalidating||!exchange||exchange.clock!==d.clock) return;
+  if(!preparedExchangeCurrent(exchange)) return;
+  if(offer&&offer.action_id===state.actionId) return;
+  if(p.controlReporter&&p.controlReporter.clock===d.clock) p.controlReporter.notify();
 }
 // A Shared session's successor is B's own second B session. Its offer binds
 // whole through B's Shared Start grammar, under the accepted login, before a
@@ -426,8 +688,8 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     selection:action.effective_selection,
     startAtSec:preparedLocalPositionMs(filmMs+startLeadMs,originMs)/1000,
     stageAtMs,bufferReadyAtMs:null,overlapProofReadyAtMs:null,
-    state:"building",hls:null,metadata:false,buffered:false,
-    warmFrameReady:false,warmFrameCallbackId:null,
+    state:"building",hls:null,metadata:false,buffered:false,deferredStep:null,
+    warmFrameReady:false,warmFrameCallbackId:null,soundTried:false,
     exposeFrameTimer:null,exposeFrameCallbackId:null,handoffFrameCallbackId:null,
     overlapPhase:null,
     overlapListeners:null,incumbentElement:v,
@@ -557,11 +819,14 @@ function preparedHlsAttach(p,state,spare){
   onHlsPictureLead(hls,current,ms=>{state.mediaOriginMs-=ms;});
   hls.on(Hls.Events.MANIFEST_PARSED,()=>{
     if(!current()) return;
-    notePreparedMetadata(p,state);
-    // Muted and hidden, and playing: a paused successor's clock does not track
-    // the incumbent's, and every second of drift is a corrective seek at the
-    // switch.
-    try{ const started=spare.play(); if(started&&started.catch) started.catch(()=>{}); }catch(e){}
+    preparedReversibleStep(p,state,()=>{
+      if(!current()) return;
+      notePreparedMetadata(p,state);
+      // Muted and hidden, and playing: a paused successor's clock does not track
+      // the incumbent's, and every second of drift is a corrective seek at the
+      // switch.
+      try{ const started=spare.play(); if(started&&started.catch) started.catch(()=>{}); }catch(e){}
+    });
   });
   if(Hls.Events.BUFFER_APPENDED) hls.on(Hls.Events.BUFFER_APPENDED,()=>{
     checkReadiness();
@@ -721,6 +986,9 @@ function preparedNativeAttach(p,state,spare){
   const current=()=>preparedState(p)===state&&PLAYER===p;
   const onMetadata=()=>{
     spare.removeEventListener("loadedmetadata",onMetadata);
+    if(current()) preparedReversibleStep(p,state,onMetadataAllowed);
+  };
+  const onMetadataAllowed=()=>{
     if(!current()) return;
     // Aim at the incumbent's second NOW, not at the one recorded at staging:
     // opening a 4K Dolby Vision stream can take longer than the whole staging
@@ -848,6 +1116,9 @@ function notePreparedBuffer(p,state){
     if(!preparedQualityProofReady(p,state)) return;
   }
   if(state.chasing) return;
+  // No re-aim, buffer claim or commit past the deadline or while revalidating;
+  // revalidation calls back in here.
+  if(!preparedDeadlineAllows(p,state)) return;
   const filmMs=playbackFilmPositionMs(v,p);
   if(preparedSuccessorBehind(p,state,spare,filmMs)){
     preparedChaseIncumbent(p,state,v,spare,filmMs);
@@ -965,14 +1236,18 @@ function commitPreparedReplacement(p,state){
   if(!v||!spare||PLAYER!==p||preparedState(p)!==state) return false;
   if(state.state==="committing"||state.state==="committed") return false;
   if(!playbackOwnsAttachedMedia(p)) return false;
+  // The switch begins here: not past the deadline, and not while revalidating
+  // after a clock discontinuity (revalidation resumes it).
+  if(state.deadline&&!preparedDeadlineAllows(p,state)) return false;
   detachPreparedOverlapListeners(state);
   state.state="committing";
   const filmMs=playbackFilmPositionMs(v,p);
   const wanted=preparedLocalPositionMs(filmMs,state.mediaOriginMs)/1000;
   const drift=Math.abs((spare.currentTime||0)-wanted)*1000;
   // Already on the incumbent's second: nothing to wait for, and the exposure
-  // is the same synchronous block it has always been.
-  if(drift<=preparedClockAlignmentSlackMs(p)) return exposePreparedReplacementAtFrame(p,state,v,spare);
+  // is the same synchronous block it has always been. A native successor whose
+  // sound can start early still takes that start, or the swap would pause.
+  if(!(!state.hls&&preparedSoundWanted(v,spare))&&drift<=preparedClockAlignmentSlackMs(p)) return exposePreparedReplacementAtFrame(p,state,v,spare);
   // Otherwise finish aligning BEFORE the successor is seen or heard. The
   // corrective seek used to be the line above, with nothing between it and the
   // element swap; a seek is asynchronous, so the successor had nothing decoded
@@ -994,60 +1269,7 @@ async function alignPreparedReplacement(p,state,v,spare){
   const live=()=>PLAYER===p&&preparedState(p)===state
     &&document.getElementById("video")===v&&preparedVideoElement()===spare
     &&playbackOwnsAttachedMedia(p);
-  const target=preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs)/1000;
-  // Native readiness chooses WHEN to resume, never whether to seek backward.
-  // Incumbent-relative buffer_ready can leave less than a second past the
-  // successor itself (the Safari replay had only 496ms). Pause and warm it.
-  if(!state.hls){
-    let deadlineAtMs=Infinity;
-    if((target-spare.currentTime)*1000>preparedClockAlignmentSlackMs(p)){
-      const rate=Number(v.playbackRate),startedAt=performance.now();
-      if(!live()) return false;
-      if(v.paused||v.seeking||p.wantsPlayback===false||!Number.isFinite(rate)||!(rate>0)){
-        failPreparedReplacement(p,state,"native forward alignment: viewer-intent","intent_changed");return false;
-      }
-      // Only the range containing the incumbent can supply this aim. Keep
-      // the existing post-seek runway through the advancing-frame proof,
-      // plus landing/poll tolerance. Those frames consume media time at every
-      // playback rate; a later disjoint range is not buffered evidence here.
-      const reserve=(PREPARED_BUFFER_LEAD_MS/2
-        +(PREPARED_MONOTONIC_FRAME_STEPS+2)*preparedClockAlignmentSlackMs(p))/1000;
-      let wanted=null;
-      try{
-        for(let i=0;i<spare.buffered.length;i++){
-          if(spare.buffered.start(i)<=target&&spare.buffered.end(i)>=target){
-            const lead=Math.min(PREPARED_CHASE_LEAD_MS/1000,spare.buffered.end(i)-target-reserve);
-            if(lead*1000>preparedClockAlignmentSlackMs(p)) wanted=target+lead;
-            break;
-          }
-        }
-      }catch(e){}
-      if(wanted==null){
-        failPreparedReplacement(p,state,"native forward alignment has insufficient contiguous buffer","alignment_buffer");return false;
-      }
-      deadlineAtMs=startedAt+(wanted-target)*1000/rate+PREPARED_ALIGN_SEEK_MS;
-      try{ spare.pause(); }catch(e){ failPreparedReplacement(p,state,"could not pause native successor","alignment_hold");return false; }
-      const landed=await preparedAlignSeek(spare,wanted);
-      if(!live()) return false;
-      if(v.paused||v.seeking||p.wantsPlayback===false||Number(v.playbackRate)!==rate){
-        failPreparedReplacement(p,state,"native forward alignment: viewer-intent","intent_changed");return false;
-      }
-      clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_forward",
-        message:`prepared ${state.sessionId} native forward alignment seeked=${landed} `+
-          `elapsed_ms=${Math.round(performance.now()-startedAt)} wanted_ms=${Math.round(wanted*1000)} `+
-          `landed_ms=${Math.round(spare.currentTime*1000)} seeking=${spare.seeking} ready_state=${spare.readyState}`},playbackContext()));
-      if(!landed){ failPreparedReplacement(p,state,"native forward alignment seek timed out","alignment_seek");return false; }
-    }
-    if(!await holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs)||!live()) return false;
-    try{
-      spare.playbackRate=v.playbackRate;
-      const started=spare.play();
-      if(started&&started.catch) started.catch(()=>{
-        if(live()&&state.state==="committing") failPreparedReplacement(p,state,"native successor could not resume","resume_failed");
-      });
-    }catch(e){ failPreparedReplacement(p,state,"native successor could not resume","resume_failed"); return false; }
-    return exposePreparedReplacementAtFrame(p,state,v,spare);
-  }
+  if(!state.hls) return alignNativePreparedReplacement(p,state,v,spare,live);
   // A seek aimed at the incumbent's clock lands behind it by the seek's own
   // latency: the incumbent keeps playing while the muted successor seeks. At
   // 24 fps one seek of about 42ms is already a frame, the whole slack, so
@@ -1102,21 +1324,224 @@ async function alignPreparedReplacement(p,state,v,spare){
   failPreparedReplacement(p,state,`could not align: ${lastAlignment}`,lastFailure,lastDriftMs);
   return false;
 }
+// Native readiness chooses WHEN to resume, never whether to seek backward.
+// Incumbent-relative buffer_ready can leave less than a second past the
+// successor itself (the Safari replay had only 496ms). Pause and warm it.
+async function alignNativePreparedReplacement(p,state,v,spare,live){
+  const wantsSound=preparedSoundWanted(v,spare);
+  // A mute change empties a held WebKit player's buffer. Wait, within a seek's
+  // bound, until the incumbent's range is back with this much to aim into.
+  const refilled=async(roomMs,extraMs)=>{
+    const until=performance.now()+PREPARED_ALIGN_SEEK_MS;
+    while(live()&&!v.paused&&!v.seeking&&p.wantsPlayback!==false&&performance.now()<until
+      &&!preparedForwardAim(p,state,v,spare,roomMs,extraMs)) await preparedAlignPause(state,20);
+  };
+  // All of this is known before anything about the player changes.
+  const skipped=!wantsSound?null:!preparedSoundRoom(p,state,v)?"no-time-for-fallback"
+    :!preparedForwardAim(p,state,v,spare,(PREPARED_SOUND_START_MS+100)*Number(v.playbackRate),
+      PREPARED_SOUND_SETTLE_MS*Number(v.playbackRate))?"thin-buffer":"";
+  let sounding=skipped===""&&await startPreparedSound(state,v,spare,live);
+  if(!live()) return false;
+  let soundLeadMs=PREPARED_SOUND_START_MS, resilenced=false;
+  state.soundTried=sounding;
+  if(wantsSound&&!sounding&&live()) clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_sound",
+    message:`prepared ${state.sessionId} hidden sound start skipped=${skipped||"volume-not-settable"} `+
+      `runway_ms=${Math.round(bufferRunway(v)*1000)}`},playbackContext()));
+  const drift=()=>spare.currentTime*1000-preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs);
+  // Already aligned, and its sound cannot start early: today's immediate proof.
+  if(wantsSound&&!sounding&&!spare.paused&&!spare.seeking&&Math.abs(drift())<=preparedClockAlignmentSlackMs(p))
+    return exposePreparedReplacementAtFrame(p,state,v,spare);
+  // Today's silent start: the fallback wherever sound cannot start early.
+  // It aims afresh, with room to load what muting emptied.
+  const silence=async()=>{
+    sounding=false;resilenced=true;
+    try{ spare.pause(); }catch(e){}
+    spare.muted=true;
+    try{ spare.volume=v.volume; }catch(e){}
+    // Paused, it would load no further than its current segment.
+    try{ const running=spare.play();if(running&&running.catch) running.catch(()=>{}); }catch(e){}
+    await refilled(PREPARED_BUFFER_LEAD_MS/2*Number(v.playbackRate),0);
+  };
+  if(sounding){
+    await refilled((soundLeadMs+100)*Number(v.playbackRate),PREPARED_SOUND_SETTLE_MS*Number(v.playbackRate));
+    if(!live()) return false;
+  }
+  for(let attempt=1;;attempt++){
+    const rate=Number(v.playbackRate);
+    // A sounding start needs room ahead of the incumbent for its lead; one
+    // made silent again needs room to refill.
+    const roomMs=sounding?(soundLeadMs+100)*rate:resilenced?PREPARED_BUFFER_LEAD_MS/2*rate:0;
+    let deadlineAtMs=Infinity;
+    if(roomMs-drift()>preparedClockAlignmentSlackMs(p)){
+      const startedAt=performance.now();
+      if(!live()) return false;
+      if(v.paused||v.seeking||p.wantsPlayback===false||!Number.isFinite(rate)||!(rate>0)){
+        failPreparedReplacement(p,state,"native forward alignment: viewer-intent","intent_changed");return false;
+      }
+      const aim=preparedForwardAim(p,state,v,spare,sounding?roomMs:0,sounding?PREPARED_SOUND_SETTLE_MS*rate:0);
+      if(!aim){
+        if(sounding){ await silence();if(!live()) return false;continue; }
+        failPreparedReplacement(p,state,"native forward alignment has insufficient contiguous buffer","alignment_buffer");return false;
+      }
+      const {wanted,target}=aim;
+      deadlineAtMs=startedAt+(wanted-target)*1000/rate+PREPARED_ALIGN_SEEK_MS;
+      try{ spare.pause(); }catch(e){ failPreparedReplacement(p,state,"could not pause native successor","alignment_hold");return false; }
+      const landed=await preparedAlignSeek(spare,wanted);
+      if(!live()) return false;
+      if(v.paused||v.seeking||p.wantsPlayback===false||Number(v.playbackRate)!==rate){
+        failPreparedReplacement(p,state,"native forward alignment: viewer-intent","intent_changed");return false;
+      }
+      clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_forward",
+        message:`prepared ${state.sessionId} native forward alignment seeked=${landed} `+
+          `elapsed_ms=${Math.round(performance.now()-startedAt)} wanted_ms=${Math.round(wanted*1000)} `+
+          `landed_ms=${Math.round(spare.currentTime*1000)} seeking=${spare.seeking} ready_state=${spare.readyState}`},playbackContext()));
+      if(!landed&&sounding){ await silence();if(!live()) return false;continue; }
+      if(!landed){ failPreparedReplacement(p,state,"native forward alignment seek timed out","alignment_seek");return false; }
+    }
+    const held=await holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs,sounding?soundLeadMs:null);
+    if(!live()) return false;
+    if(held==="sound-missed"){ await silence();if(!live()) return false;continue; }
+    if(!held) return false;
+    let started;
+    try{
+      spare.playbackRate=v.playbackRate;
+      started=spare.play();
+    }catch(e){
+      if(sounding){ await silence();if(!live()) return false;continue; }
+      failPreparedReplacement(p,state,"native successor could not resume","resume_failed"); return false;
+    }
+    if(!sounding){
+      if(started&&started.catch) started.catch(()=>{
+        if(live()&&state.state==="committing") failPreparedReplacement(p,state,"native successor could not resume","resume_failed");
+      });
+      return exposePreparedReplacementAtFrame(p,state,v,spare);
+    }
+    const sound=await settlePreparedSound(p,state,v,spare,started,live);
+    if(!live()) return false;
+    if(sound.reason==="viewer-intent"){
+      failPreparedReplacement(p,state,"native sound start: viewer-intent","intent_changed");return false;
+    }
+    clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_sound",
+      message:`prepared ${state.sessionId} hidden sound start attempt=${attempt} result=${sound.reason} `+
+        `lead_ms=${Math.round(soundLeadMs)} drift_ms=${sound.driftMs==null?"none":Math.round(sound.driftMs)}`},playbackContext()));
+    // The frame proof allows one frame. Without a known cadence, assume film's.
+    if(sound.reason==="steady"&&Math.abs(sound.driftMs)<=Math.min(1000/24,preparedClockAlignmentSlackMs(p)))
+      return exposePreparedReplacementAtFrame(p,state,v,spare);
+    if(sound.reason!=="steady"||attempt>=PREPARED_SOUND_ATTEMPTS||!preparedSoundRoom(p,state,v)){
+      await silence();if(!live()) return false;
+    }else if(Math.abs(sound.driftMs/rate)>PREPARED_SOUND_STEP_MS)
+      soundLeadMs=Math.min(PREPARED_SOUND_START_MAX_MS,Math.max(0,soundLeadMs-sound.driftMs/rate));
+  }
+}
+// A fixed point ahead of the incumbent, inside the one buffered range that
+// contains it. Keep the existing post-seek runway through the advancing-frame
+// proof, plus landing/poll tolerance. Those frames consume media time at every
+// playback rate; a later disjoint range is not buffered evidence here.
+function preparedForwardAim(p,state,v,spare,roomMs,extraMs){
+  const target=preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs)/1000;
+  const slackMs=preparedClockAlignmentSlackMs(p);
+  const reserve=(PREPARED_BUFFER_LEAD_MS/2+extraMs+(PREPARED_MONOTONIC_FRAME_STEPS+2)*slackMs)/1000;
+  try{
+    for(let i=0;i<spare.buffered.length;i++){
+      if(spare.buffered.start(i)<=target&&spare.buffered.end(i)>=target){
+        const lead=Math.min(PREPARED_CHASE_LEAD_MS/1000,spare.buffered.end(i)-target-reserve);
+        return lead*1000>slackMs+roomMs?{wanted:target+lead,target}:null;
+      }
+    }
+  }catch(e){}
+  return null;
+}
+// Owned like every other wait here, so supersede and teardown cancel it.
+function preparedAlignPause(state,ms){
+  return new Promise((resolve)=>{
+    state.exposeFrameTimer=setTimeout(()=>{ state.exposeFrameTimer=null;resolve(); },ms);
+  });
+}
+// A muted or silent viewer has no sound to start.
+function preparedSoundWanted(v,spare){
+  return !v.muted&&v.volume>PREPARED_SOUND_VOLUME&&typeof spare.volume==="number";
+}
+// A sounding start is worth trying only while the silent one would still fit
+// after it: in the incumbent's runway and before the preparation deadline.
+function preparedSoundRoom(p,state,v){
+  const rate=Number(v.playbackRate);
+  if(!(rate>0)) return false;
+  // Both aims, both refills and the sounding start's settling.
+  const aims=2*PREPARED_CHASE_LEAD_MS;
+  const waits=2*PREPARED_ALIGN_SEEK_MS+PREPARED_SOUND_SETTLE_MS+PREPARED_SOUND_VOLUME_HOLD_MS;
+  if(bufferRunway(v)*1000<aims+waits*rate+PREPARED_BUFFER_LEAD_MS) return false;
+  const d=state.deadline;
+  return !d||d.atElapsed-d.clock.sample()>=aims/rate+waits+PREPARED_ALIGN_SEEK_MS+PREPARED_FRAME_PROOF_MS;
+}
+// Whether the hidden successor can start its sound now, inaudibly. iOS keeps a
+// page from setting `volume`; unmuting there would play both soundtracks
+// aloud. WebKit names that state, and the volume must also still hold after
+// the task that would revert it.
+async function startPreparedSound(state,v,spare,live){
+  if(!preparedSoundWanted(v,spare)) return false;
+  const quiet=()=>spare.volume<=PREPARED_SOUND_VOLUME*2;
+  try{
+    try{ if(spare.matches(":volume-locked")) return false; }catch(e){ /* not WebKit */ }
+    spare.volume=PREPARED_SOUND_VOLUME;
+    if(quiet()) await preparedAlignPause(state,PREPARED_SOUND_VOLUME_HOLD_MS);
+    if(!live()) return false;
+    if(!quiet()||!preparedSoundWanted(v,spare)){
+      spare.volume=v.volume;return false;
+    }
+    spare.muted=false;
+    return true;
+  }catch(e){ spare.muted=true;return false; }
+}
+// The successor's clock moves in steps while its sound starts, and can cross
+// the incumbent's on the way. Only a clock that then stays steady is aligned.
+function settlePreparedSound(p,state,v,spare,started,live){
+  return new Promise((resolve)=>{
+    const startedAt=performance.now();
+    let done=false,steadyFrom=null,steadyAt=startedAt,driftMs=null;
+    state.overlapPhase="native-sound-start";
+    const finish=(reason)=>{
+      if(done) return;
+      done=true;
+      if(state.exposeFrameTimer!=null){ clearTimeout(state.exposeFrameTimer);state.exposeFrameTimer=null; }
+      resolve({reason,driftMs});
+    };
+    const check=()=>{
+      state.exposeFrameTimer=null;
+      if(done) return;
+      if(!live()){ finish("stale-owner");return; }
+      if(v.paused||v.seeking||p.wantsPlayback===false){ finish("viewer-intent");return; }
+      const now=performance.now();
+      driftMs=spare.currentTime*1000-preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs);
+      if(spare.paused||steadyFrom==null||Math.abs(driftMs-steadyFrom)>PREPARED_SOUND_STEADY_DRIFT_MS){
+        steadyFrom=driftMs;steadyAt=now;
+      }else if(now-steadyAt>=PREPARED_SOUND_STEADY_MS&&preparedAlignedBuffered(spare)){ finish("steady");return; }
+      if(now-startedAt>=PREPARED_SOUND_SETTLE_MS){ finish("unsteady");return; }
+      state.exposeFrameTimer=setTimeout(check,20);
+    };
+    if(started&&started.catch) started.catch(()=>finish("refused"));
+    check();
+  });
+}
 // A bounded rendezvous, driven by the incumbent rather than the paused spare.
 // Reuse the exposure timer/listener ownership so supersede and teardown cancel
 // the wait. No seek, element swap, or audio transfer occurs during the hold.
-function holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs=Infinity){
+function holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs=Infinity,soundLeadMs=null){
   return new Promise((resolve)=>{
     const live=()=>PLAYER===p&&preparedState(p)===state
       &&document.getElementById("video")===v&&preparedVideoElement()===spare
       &&playbackOwnsAttachedMedia(p);
     const rate=Number(v.playbackRate), startedAt=performance.now();
+    const sounding=soundLeadMs!=null;
     let settled=false;
     const finish=(ok,reason)=>{
       if(settled) return;
       settled=true;
       if(state.exposeFrameTimer!=null){ clearTimeout(state.exposeFrameTimer); state.exposeFrameTimer=null; }
       detachPreparedOverlapListeners(state);
+      // Missing an early sound start costs only the early start: the caller
+      // aims again and resumes silently.
+      if(!ok&&sounding&&live()&&["successor not ready at rendezvous","deadline",
+        "incumbent passed held position"].includes(reason)){ resolve("sound-missed");return; }
       if(!ok&&live()) failPreparedReplacement(p,state,`native alignment hold: ${reason}`,
         reason==="viewer-intent"?"intent_changed":reason==="insufficient incumbent runway"?"incumbent_pressure":
           reason==="successor lost held buffer"||reason==="successor not ready at rendezvous"?"alignment_buffer":"alignment_hold");
@@ -1165,11 +1590,20 @@ function holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs=Infinity){
         if(Math.abs(Number(spare.currentTime)-held)*1000>preparedClockAlignmentSlackMs(p)){
           finish(false,"held position changed");return;
         }
-        const buffered=preparedAlignedBuffered(spare);
-        if(warmed&&!buffered){ finish(false,"successor lost held buffer");return; }
-        if(buffered) warmed=true;
+        // A paused WebKit player keeps only its current segment and loads the
+        // rest once it runs. An inaudible early start needs just that start;
+        // the frame proof still asks for the whole lead before the swap.
+        const buffered=sounding?preparedAlignedBuffered(spare,0,soundLeadMs+100)
+          :preparedAlignedBuffered(spare);
+        // WebKit empties a held player's buffer when its sound is turned on or
+        // off, then refills it. The rendezvous still requires it full.
+        if(warmed&&!buffered&&!state.soundTried){ finish(false,"successor lost held buffer");return; }
+        warmed=buffered;
         const target=preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs)/1000;
-        if(target>=held){
+        const resumeAt=held-(sounding?soundLeadMs*rate/1000:0);
+        if(target>=resumeAt){
+          // A late sounding start is measured and corrected; only the picture's
+          // own position is a missed rendezvous.
           if((target-held)*1000>preparedClockAlignmentSlackMs(p)){
             finish(false,"incumbent passed held position");return;
           }
@@ -1209,10 +1643,10 @@ function preparedAlignSeek(spare,wanted){
 // half the ordinary lead in front of it. Half, not the whole lead: this is a
 // re-check after a seek the preparation already earned its runway for, and
 // demanding the full lead again would fail a successor that is fine.
-function preparedAlignedBuffered(spare,advance=0){
+function preparedAlignedBuffered(spare,advance=0,leadMs=PREPARED_BUFFER_LEAD_MS/2){
   try{
     if(!(Number(spare.readyState)>=3)) return false;
-    const at=spare.currentTime||0, need=at+advance+PREPARED_BUFFER_LEAD_MS/2000;
+    const at=spare.currentTime||0, need=at+advance+leadMs/1000;
     const start=at+(advance>0?0:0.25);
     for(let i=0;i<spare.buffered.length;i++){
       if(spare.buffered.start(i)<=start&&spare.buffered.end(i)>=need) return true;
@@ -1270,7 +1704,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
   let settled=false,priorMediaTime=null,advancingSteps=0;
   let priorFrame=null,targetFrame=null,frameSeconds=null;
   let incumbentFrame=null,lastIncumbentFrameAt=null;
-  let previousLag=null,trim=null,corrected=false;
+  let previousOffset=null,trim=null,corrected=false;
   const restoreRate=()=>{
     if(!trim) return true;
     try{ spare.playbackRate=trim.rate; }catch(e){ return false; }
@@ -1297,6 +1731,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       try{ cancelPlaybackVideoFrame(v,state.handoffFrameCallbackId); }catch(e){}
     state.handoffFrameCallbackId=null;
     if(!live()) return;
+    const pairRate=trim?trim.adjusted:Number(v.playbackRate);
     restoreRate();
     if(voluntary&&(p.waitAt||v.paused||v.seeking||bufferRunway(v)<10
       ||(p.directedChange?.autoMove?.retainIncumbent&&!preparedQualityProofReady(p,state)))){
@@ -1319,7 +1754,9 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     const driftMs=Math.round(Math.abs((spare.currentTime||0)-target)*1000);
     const buffered=preparedAlignedBuffered(spare);
     const callbackAgeMs=lastFrameAt==null?null:Math.round(performance.now()-lastFrameAt);
-    const diagnostic=`phase=${phase} video_callbacks=${videoCallbacks} `+
+    // Positive: the successor's picture is ahead of the incumbent's.
+    const offsetMs=Math.round(preparedFrameOffsetSeconds(incumbentFrame,targetFrame,pairRate)*1000);
+    const diagnostic=`phase=${phase} offset_ms=${Number.isFinite(offsetMs)?offsetMs:"none"} video_callbacks=${videoCallbacks} `+
       `bad_frames=${badFrames} `+
       `last_frame_age_ms=${callbackAgeMs==null?"none":callbackAgeMs} `+
       `drift_ms=${driftMs} ready_state=${spare.readyState} buffered=${buffered}`;
@@ -1348,7 +1785,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       return true;
     }
     const rate=Number(v.playbackRate);
-    if(Number(spare.playbackRate)!==(trim?trim.faster:rate)
+    if(Number(spare.playbackRate)!==(trim?trim.adjusted:rate)
       ||(trim&&rate!==trim.rate)||!preparedAlignedBuffered(spare)){
       finish(false,"lost-alignment");
       return true;
@@ -1364,8 +1801,9 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     // decoded one-frame tolerance and fresh evidence from both observers.
     if(trim){
       if(targetFrame===trim.successorFrame||incumbentFrame===trim.incumbentFrame) return false;
-      const offset=preparedFrameOffsetSeconds(incumbentFrame,targetFrame,trim.faster);
-      if(!Number.isFinite(frameSeconds)||!(offset>=-frameSeconds/2)) return false;
+      const offset=preparedFrameOffsetSeconds(incumbentFrame,targetFrame,trim.adjusted);
+      if(!Number.isFinite(frameSeconds)
+        ||!(trim.adjusted>rate?offset>=-frameSeconds/2:offset<=frameSeconds/2)) return false;
       if(!restoreRate()){ finish(false,"frame-alignment-rate");return true; }
       clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frame_rate",
         message:`prepared ${state.sessionId} restored rate after decoded offset reached ${Math.round(offset*1000)} ms`},playbackContext()));
@@ -1387,25 +1825,27 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       return true;
     }
     if(!state.hls||corrected||!Number.isFinite(frameSeconds)) return false;
-    // Converge the hidden decoder with the incumbent without flushing it.
-    // Wait for repeated lag and restore the viewer's rate before new proof.
-    const lag=-preparedFrameOffsetSeconds(incumbentFrame,targetFrame,rate);
-    if(!(lag>frameSeconds&&lag*1000<=PREPARED_ALIGN_SLACK_MS)){
-      previousLag=null;
+    // Converge the hidden decoder with the incumbent without flushing it:
+    // faster when it is behind, slower when it landed ahead. Wait for a
+    // repeated offset and restore the viewer's rate before new proof.
+    const offset=preparedFrameOffsetSeconds(incumbentFrame,targetFrame,rate);
+    if(!(Math.abs(offset)>frameSeconds&&Math.abs(offset)*1000<=PREPARED_ALIGN_SLACK_MS)){
+      previousOffset=null;
       return false;
     }
-    if(previousLag?.frame===targetFrame) return false;
-    const stable=previousLag&&Math.abs(previousLag.seconds-lag)<=frameSeconds/2;
-    previousLag={frame:targetFrame,seconds:lag};
-    const faster=Math.min(4,rate*1.5);
-    if(!stable||!(faster>rate)||!preparedAlignedBuffered(spare,lag)) return false;
+    if(previousOffset?.frame===targetFrame) return false;
+    const stable=previousOffset&&Math.abs(previousOffset.seconds-offset)<=frameSeconds/2;
+    previousOffset={frame:targetFrame,seconds:offset};
+    const behind=offset<0,adjusted=behind?Math.min(4,rate*1.5):rate/2;
+    if(!stable||(behind&&!(adjusted>rate))
+      ||!preparedAlignedBuffered(spare,behind?-offset:0)) return false;
     corrected=true;
-    try{ spare.playbackRate=faster; }
+    try{ spare.playbackRate=adjusted; }
     catch(e){ finish(false,"frame-alignment-rate");return true; }
-    trim={rate,faster,successorFrame:targetFrame,incumbentFrame};
+    trim={rate,adjusted,successorFrame:targetFrame,incumbentFrame};
     state.restorePreparedFrameRate=restoreRate;
     clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frame_rate",
-      message:`prepared ${state.sessionId} trimming decoded lag of ${Math.round(lag*1000)} ms at rate ${faster}`},playbackContext()));
+      message:`prepared ${state.sessionId} trimming decoded ${behind?"lag":"lead"} of ${Math.round(Math.abs(offset)*1000)} ms at rate ${adjusted}`},playbackContext()));
     return false;
   };
   const requestIncumbentFrame=()=>{
@@ -1545,6 +1985,17 @@ function exposePreparedReplacementAfterDecodedFrames(p,state,v,spare){
 // the predecessor stays alive and hidden until a real successor frame proves
 // rollback is no longer needed.
 function exposePreparedReplacement(p,state,v,spare,filmMs){
+  // The last reversible point. Past the deadline, or with a discontinuity not
+  // yet revalidated, the staging is withdrawn rather than shown. After this
+  // the deadline no longer applies: its timers are cleared, and any already
+  // queued find the staging no longer reversible.
+  if(state.deadline){
+    if(!preparedDeadlineAllows(p,state)){
+      if(preparedState(p)===state) expirePreparedReplacement(p,state,"clock discontinuity not revalidated before exposure");
+      return false;
+    }
+    clearPreparedDeadline(state);
+  }
   const predecessor=p.hls, retired=v;
   // The timer is only for a still-authoritative incumbent. Keep the paused
   // state for rollback, which explicitly restarts this pipeline if exposure

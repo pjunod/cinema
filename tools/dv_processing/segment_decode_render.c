@@ -702,6 +702,39 @@ static void inspect_coded(const AVPacket *packet) {
                        compare_window(packet->pts, window_start) >= 0,
                    true);
 }
+// Whether a composing window's first access unit lets both decoders start: a
+// base-layer restart (IRAP) must carry an enhancement-layer restart. When one
+// layer has lost a picture, every later restart is displaced, and the
+// enhancement decoder would reject its first picture as a generic, retryable
+// failure. The coded types decide it before either decoder sees a packet.
+// Never repairs the pairing. Anything else keeps its own refusal: framing
+// inspect_coded() did not check, a start on a base picture that is no restart,
+// or a unit with no enhancement picture.
+static bool layers_restart_together(const AVPacket *packet) {
+  bool base = false, enhancement = false, seen = false;
+  size_t size = (size_t)packet->size, at = 0;
+  while (size - at >= 4) {
+    const uint8_t *p = packet->data + at;
+    uint32_t n = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
+                 (uint32_t)p[2] << 8 | p[3];
+    at += 4;
+    if (n < 2 || n > size - at)
+      return true;
+    p = packet->data + at;
+    int type = (p[0] >> 1) & 63;
+    if (type < 32) {
+      base |= type >= 16 && type <= 23;
+    } else if (type == 63 && n >= 4) {
+      int inner = (p[2] >> 1) & 63;
+      if (inner < 32) {
+        seen = true;
+        enhancement |= inner >= 16 && inner <= 23;
+      }
+    }
+    at += n;
+  }
+  return !base || !seen || enhancement;
+}
 static const char *current_decoder_mode(void) {
   return !hw_device       ? "software"
          : hw_fell_back    ? "vaapi-software-fallback"
@@ -1112,7 +1145,18 @@ static struct layer open_layer(AVStream *stream, int index) {
        "bounded frame-only decoder workers");
   return out;
 }
-static void send_layer(struct layer *layer, AVPacket *packet) {
+// Only an unbounded title scan may examine subsequent packets after a
+// failed submission. The diagnostic never returns a picture to the decoder.
+static bool refit_layer_gap(AVFormatContext *input, const AVPacket *failed);
+static void check_submission(int sent, AVFormatContext *whole_title, const AVPacket *packet) {
+  if (sent == AVERROR_INVALIDDATA && whole_title &&
+      refit_layer_gap(whole_title, packet))
+    need_pairing(0, "base picture gap with displaced enhancement-layer restarts");
+  need_decoder(sent >= 0, "actual split PTS and decoder send");
+}
+
+static void send_layer_checked(struct layer *layer, AVPacket *packet,
+                               AVFormatContext *whole_title) {
   AVPacket *copy = av_packet_clone(packet);
   need(copy && av_bsf_send_packet(layer->split, copy) >= 0, "split send");
   av_packet_free(&copy);
@@ -1120,9 +1164,9 @@ static void send_layer(struct layer *layer, AVPacket *packet) {
   need(out != NULL, "split output");
   int result;
   while ((result = av_bsf_receive_packet(layer->split, out)) >= 0) {
-    need_decoder(out->pts != AV_NOPTS_VALUE &&
-                     avcodec_send_packet(layer->decoder, out) >= 0,
-                 "actual split PTS and decoder send");
+    need_decoder(out->pts != AV_NOPTS_VALUE, "actual split PTS and decoder send");
+    int sent = avcodec_send_packet(layer->decoder, out);
+    check_submission(sent, whole_title, packet);
     receive(layer);
     av_packet_unref(out);
     if (window_done)
@@ -1131,6 +1175,9 @@ static void send_layer(struct layer *layer, AVPacket *packet) {
   need(window_done || result == AVERROR(EAGAIN) || result == AVERROR_EOF,
        "split receive");
   av_packet_free(&out);
+}
+static void send_layer(struct layer *layer, AVPacket *packet) {
+  send_layer_checked(layer, packet, NULL);
 }
 #include "layer_join.h"
 #include "refit_mode.h"
@@ -1472,8 +1519,11 @@ int main(int argc, char **argv) {
                                                      ((unsigned)frame_cap + 1))
                             : 256),
            "bounded video access units");
-      if (window_mode)
+      if (window_mode) {
         inspect_coded(packet);
+        need_pairing(base_only || video_packets > 1 || layers_restart_together(packet),
+                     "enhancement layer does not restart with the base layer");
+      }
       send_layer(&layers[0], packet);
       if (!window_done && !base_only)
         send_layer(&layers[1], packet);

@@ -16,6 +16,11 @@ private let languages: [Lang] = [
 ]
 private let subtitleLanguages: [Lang] = [Lang(id: "off", name: "Off")] + languages
 
+/// The audio languages Settings offers, for a layout that draws its own rows.
+enum SettingsLanguage {
+    static var audio: [(id: String, name: String)] { languages.map { ($0.id, $0.name) } }
+}
+
 enum AppBuildInfo {
     static func label(version: String?, build: String?) -> String {
         let version = version?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -80,12 +85,49 @@ struct SettingsRowLabel: View {
                     #else
                     .font(.footnote)
                     #endif
-                    .foregroundStyle(Palette.muted)
+                    .settingsSecondary(Palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 }
+
+private extension View {
+    /// A row's quieter text: its help line and its value.
+    @ViewBuilder func settingsSecondary(_ color: Color) -> some View {
+        #if os(tvOS)
+        modifier(TVSettingsSecondaryText(color: color))
+        #else
+        foregroundStyle(color)
+        #endif
+    }
+}
+
+#if os(tvOS)
+/// tvOS fills a focused row with white, where the quiet grey cannot be read.
+/// Every layout's row gets the same white, so every layout gets dark ink.
+struct TVSettingsSecondaryText: ViewModifier {
+    let color: Color
+    @Environment(\.isFocused) private var isFocused
+
+    static func color(_ base: Color, focused: Bool) -> Color {
+        focused ? MarqueeTVFocus.ink : base
+    }
+
+    func body(content: Content) -> some View {
+        content.foregroundStyle(Self.color(color, focused: isFocused))
+    }
+}
+#endif
+
+#if os(iOS)
+private extension View {
+    /// A menu picker already on screen keeps the tint it was first drawn with.
+    /// The accent is one object per theme, so this redraws the picker for a
+    /// new theme and for nothing else. `row` keeps the rows' ids apart.
+    func redrawnForTheme(_ row: String) -> some View { id([AnyHashable(row), AnyHashable(Palette.tint)]) }
+}
+#endif
 
 struct SettingsPicker<Selection: Hashable & Sendable, Content: View>: View {
     private let title: String
@@ -115,6 +157,7 @@ struct SettingsPicker<Selection: Hashable & Sendable, Content: View>: View {
         #else
         Picker(selection: selection) { content } label: { SettingsRowLabel(title: title, help: help) }
             .accessibilityIdentifier(identifier)
+            .redrawnForTheme(title)
         #endif
     }
 }
@@ -164,7 +207,7 @@ struct SettingsMenu<Selection: Hashable & Sendable, Content: View>: View, Equata
             HStack {
                 SettingsRowLabel(title: title, help: help, identifier: identifier + "-title")
                 Spacer(minLength: 24)
-                Text(value).foregroundStyle(valueColor)
+                Text(value).settingsSecondary(valueColor)
             }
             .frame(maxWidth: .infinity)
         }
@@ -209,6 +252,7 @@ struct SettingsDisclosure<Content: View>: View {
 struct SettingsView: View {
     var category: TVSettingsCategory? = nil
     var entryRequest = 0
+    @Environment(\.encoreLayout) private var encoreLayout
     @FocusState private var focusedEntry: TVSettingsCategory?
     @FocusState private var focusedCategory: TVSettingsCategory?
     @State private var lastCategory = TVSettingsCategory.playback
@@ -293,7 +337,9 @@ struct SettingsView: View {
 
     @ViewBuilder var body: some View {
         #if os(tvOS)
-        if category == nil {
+        if category == nil, encoreLayout {
+            EncoreTVSettingsView()
+        } else if category == nil {
             HStack(alignment: .top, spacing: 28) {
                 List(TVSettingsCategory.allCases) { entry in
                     Button { selectedCategory = entry } label: {
@@ -334,7 +380,7 @@ struct SettingsView: View {
             }
         }
         #else
-        settingsForm
+        if encoreLayout { EncoreTouchSettingsView() } else { settingsForm }
         #endif
     }
 
@@ -413,6 +459,7 @@ struct SettingsView: View {
                         Text(quality.label).tag(quality)
                     }
                 }
+                .redrawnForTheme("Download quality")
                 Picker("Download over", selection: Binding(
                     get: { model.offlineNetwork },
                     set: { model.setOfflineNetwork($0) }
@@ -421,6 +468,7 @@ struct SettingsView: View {
                         Text(policy.label).tag(policy)
                     }
                 }
+                .redrawnForTheme("Download over")
             } header: {
                 Text("Downloads")
             } footer: {
@@ -475,8 +523,8 @@ struct SettingsView: View {
                     }
                 }
                 } else {
-                    Text(model.layout == .marquee
-                         ? "Marquee provides its own Home. Your Standard Home choice is remembered."
+                    Text(model.layout.isMarqueeFamily
+                         ? "\(model.layout.label) provides its own Home. Your Standard Home choice is remembered."
                          : "Meridian provides its own featured Home. Your Standard Home choice is remembered.")
                         .foregroundStyle(Palette.muted)
                 }
@@ -607,7 +655,7 @@ struct SettingsView: View {
         #if os(iOS)
         .navigationTitle("Settings")
         #endif
-        .tint(Palette.accent)
+        .tint(Palette.tint)
         .background(Palette.bg)
         .alert("Clear pending local reports and sign out?", isPresented: $diagnosticSignOutConfirmation) {
             Button("Clear local reports and sign out", role: .destructive) { model.logout() }
@@ -716,7 +764,7 @@ private extension View {
     }
 }
 
-private struct PGSAppearanceSettings: View {
+struct PGSAppearanceSettings: View {
     @AppStorage(PGSAppearance.sizeKey) private var size = 100
     @AppStorage(PGSAppearance.liftKey) private var lift = 0
     @AppStorage(PGSAppearance.brightnessKey) private var brightness = 100

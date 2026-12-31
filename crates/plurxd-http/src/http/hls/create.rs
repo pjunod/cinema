@@ -1625,6 +1625,34 @@ pub(crate) fn auto_encode_fallback<'a>(
     at_or_below(catalog).or_else(|| unnarrowed.and_then(at_or_below))
 }
 
+/// The encode a reopen for another audio output continues with. The new output
+/// can move the id of the row that was playing, so the client cannot name it.
+/// Only the audio changed: the picture keeps its height and grade. The Auto
+/// intent names the height; a body height is the older statement. With no such
+/// row the ordinary Auto choice applies.
+pub(super) fn route_reopen_encode_candidate<'a>(
+    catalog: &'a [plurx_core::playback::candidate::QualityCandidate],
+    body: &CreateSession,
+    hdr10_requested: bool,
+) -> Option<&'a plurx_core::playback::candidate::QualityCandidate> {
+    if body.reopen_reason != Some(crate::transcode::ReopenReason::Route) || body.copy == Some(true)
+    {
+        return None;
+    }
+    let height = match body.intent.as_ref().map(|intent| intent.selection.quality) {
+        Some(plurx_core::playback::DesiredQuality::Auto { height, .. }) => height,
+        _ => None,
+    }
+    .or(body.height)?;
+    catalog
+        .iter()
+        .filter(|candidate| !candidate.processed_dv || candidate.playable())
+        .find(|candidate| {
+            exact_manual_encode_candidate(std::slice::from_ref(*candidate), height, hdr10_requested)
+                .is_some()
+        })
+}
+
 /// Cold ordinary output may acquire its first bounded window. Processed output
 /// still needs the complete executable processed recipe and production proof.
 pub(super) fn auto_bootstrap_encode_fallback(
@@ -3737,6 +3765,86 @@ pub(super) fn preparation_catalog_workers(
     eligible_quality_workers(&fitting_workers, initial_auto, local_node)
 }
 
+/// The soundtrack a selection's catalogue is planned for.
+async fn selection_audio(
+    state: &AppState,
+    source: &MediaFile,
+    snapshot: Option<&plurx_core::store::PlaybackPlanningSnapshot>,
+    audio: Option<i64>,
+) -> Option<i64> {
+    if let Some(snapshot) = snapshot {
+        crate::transcode::TranscodeManager::candidate_audio_from_snapshot(snapshot, audio)
+    } else {
+        state.transcode.candidate_audio_index(source, audio).await
+    }
+}
+
+/// The rows this create may select from, and the query that listed them.
+async fn selection_catalogue(
+    state: &AppState,
+    source: &MediaFile,
+    caps: &plurx_core::playback::DeviceCaps,
+    body: &CreateSession,
+    copy_scope: Option<(bool, bool)>,
+    dv_hdr_processing: bool,
+    stored_only: bool,
+) -> (
+    crate::media_pool::QualityCatalogRequest,
+    crate::media_pool::QualityCatalogResult,
+) {
+    let request = body.selection_catalog_request(source, caps, copy_scope, dv_hdr_processing);
+    let result = if stored_only {
+        state
+            .media_pool
+            .stored_quality_catalog(&crate::media_pool::MediaPoolDeps::from(state), &request)
+            .await
+    } else {
+        state
+            .media_pool
+            .quality_catalog(state, request.clone())
+            .await
+    };
+    (request, result)
+}
+
+/// The row an Auto copy runs when the client could not name one. A web player
+/// learns its HLS engine, and so its full audio claim, only at the create: the
+/// decision's copy row is then a different recipe. The rows here are the ones a
+/// start that names its copy may run, so a missing one is not refused here.
+async fn unnamed_copy_row(
+    state: &AppState,
+    network_identity: Option<&crate::telemetry::NetworkIdentity>,
+    source: &MediaFile,
+    playback_id: &str,
+    catalogue: &crate::media_pool::QualityCatalogResult,
+) -> Option<plurx_core::playback::candidate::CandidateId> {
+    let copies: Vec<_> = catalogue
+        .candidates
+        .iter()
+        .filter(|entry| {
+            entry.candidate.route == plurx_core::playback::candidate::CandidateRoute::Remux
+                && !entry.candidate.processed_dv
+                && entry.candidate.decoder_compatible
+        })
+        .cloned()
+        .collect();
+    let rows = preparation_catalog_workers(&copies, &state.node_id, false, None)
+        .into_iter()
+        .map(|entry| entry.candidate)
+        .collect();
+    super::candidate_recovery::auto_catalog(
+        state,
+        network_identity,
+        source,
+        playback_id,
+        rows,
+        link_receipts::advisory_deadline(),
+    )
+    .await
+    .first()
+    .map(|candidate| candidate.id)
+}
+
 #[derive(Default)]
 pub(super) struct PlanScope<'a> {
     continuous: Option<&'a ContinuousFamilyStart>,
@@ -3926,6 +4034,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
     let mut selected_candidate = None;
     let mut retained_catalog = None;
     let mut candidate_copy = false;
+    let mut server_bound = false;
     // Freeze provenance before even the geometry fallback can change body.copy.
     let original_copy_scope = body.reviewed_copy_scope(review.as_ref());
     // Without a snapshot the saved choice is unknown and the picture upgrade is
@@ -3992,9 +4101,47 @@ async fn resolve_plan_for_principal_with_local_evidence(
                 "continuous_primary_differs_from_viewer_intent".into(),
             ));
         }
-        let requested = continuous
+        let mut requested = continuous
             .map(|family| family.primary_candidate_id)
             .or(intent_candidate);
+        // An Auto copy that names no row runs this request's own copy row, so
+        // the session has the identity Auto steps from. With no such row it
+        // starts unbound, as it always did; it never becomes an encode here. A
+        // stall reopen stays unbound too: the manager steps that one down.
+        let mut listed = None;
+        if !passive_compatibility
+            && body.reopen_reason != Some(crate::transcode::ReopenReason::Stall)
+            && requested.is_none()
+            && body.copy == Some(true)
+            && body.height.is_none()
+            && body.candidate_auto_policy()
+        {
+            body.audio = selection_audio(state, source, snapshot, body.audio).await;
+            let catalogue = selection_catalogue(
+                state,
+                source,
+                caps,
+                &body,
+                original_copy_scope,
+                dv_hdr_processing,
+                stored_catalogue_only,
+            )
+            .await;
+            requested = unnamed_copy_row(
+                state,
+                network_identity,
+                source,
+                &body.playback_id,
+                &catalogue.1,
+            )
+            .await;
+            if requested.is_some() {
+                server_bound = true;
+                listed = Some(catalogue);
+            } else {
+                body.audio = requested_audio;
+            }
+        }
         let constrained_manual_height = body.height.filter(|_| {
             continuous.is_none()
                 && body.copy != Some(true)
@@ -4021,35 +4168,21 @@ async fn resolve_plan_for_principal_with_local_evidence(
                 )
                 .await;
             }
-            body.audio = if let Some(snapshot) = snapshot {
-                crate::transcode::TranscodeManager::candidate_audio_from_snapshot(
-                    snapshot, body.audio,
-                )
-            } else {
-                state
-                    .transcode
-                    .candidate_audio_index(source, body.audio)
-                    .await
-            };
-            let catalog_request = body.selection_catalog_request(
-                source,
-                caps,
-                original_copy_scope,
-                dv_hdr_processing,
-            );
-            let catalogue_result = if stored_catalogue_only {
-                state
-                    .media_pool
-                    .stored_quality_catalog(
-                        &crate::media_pool::MediaPoolDeps::from(state),
-                        &catalog_request,
+            let (catalog_request, catalogue_result) = match listed {
+                Some(listed) => listed,
+                None => {
+                    body.audio = selection_audio(state, source, snapshot, body.audio).await;
+                    selection_catalogue(
+                        state,
+                        source,
+                        caps,
+                        &body,
+                        original_copy_scope,
+                        dv_hdr_processing,
+                        stored_catalogue_only,
                     )
                     .await
-            } else {
-                state
-                    .media_pool
-                    .quality_catalog(state, catalog_request.clone())
-                    .await
+                }
             };
             tracing::info!(target: "plurxd::http::hls", file_id, purpose = "selection", complete = catalogue_result.complete,
                 causes = ?catalogue_result.causes, "create catalog accounting");
@@ -4244,6 +4377,12 @@ async fn resolve_plan_for_principal_with_local_evidence(
                 constrained_manual_height.filter(|_| requested.is_none())
             {
                 exact_manual_encode_candidate(&catalog, manual_height, hdr10_requested)
+            } else if let Some(kept) = requested
+                .is_none()
+                .then(|| route_reopen_encode_candidate(&catalog, &body, hdr10_requested))
+                .flatten()
+            {
+                Some(kept)
             } else if requested.is_none() && body.height != Some(1440) {
                 (if let Some(snapshot) = snapshot {
                     crate::transcode::TranscodeManager::quality_facts_from_snapshot(snapshot)
@@ -4503,6 +4642,17 @@ async fn resolve_plan_for_principal_with_local_evidence(
     // The public claim follows the reported peak, independent of rescans and
     // the worker recipe's eventual grade. A changed peak needs a fresh ID.
     request.hdr10plus_known_peak = reported_known_peak;
+    // A copy row the server chose is not the client's intent. The catalogue can
+    // answer differently on a retry, which must still recover the same session.
+    let bound = server_bound.then(|| {
+        (
+            request.candidate_context.take(),
+            std::mem::replace(
+                &mut request.audio_index,
+                requested_audio.filter(|index| *index >= 0),
+            ),
+        )
+    });
     let fingerprint = match muxed_audio_intent.as_ref() {
         Some(authority) => request.durable_intent_fingerprint_with_muxed_audio(
             principal,
@@ -4511,6 +4661,10 @@ async fn resolve_plan_for_principal_with_local_evidence(
         ),
         None => request.durable_intent_fingerprint(principal),
     };
+    if let Some((context, audio)) = bound {
+        request.candidate_context = context;
+        request.audio_index = audio;
+    }
     if let Some(start_seconds) = authoritative_start_seconds {
         request.start_seconds = start_seconds.max(0.0);
     }
@@ -7125,7 +7279,7 @@ async fn create_with_purpose_attempt(
                 }
                 Err(
                     AdaptiveOriginFailure::Hold(error)
-                    | AdaptiveOriginFailure::SettledDeferredFelCapacity(error),
+                    | AdaptiveOriginFailure::SettledDeferredFelRefusal(error),
                 ) => return Err(error),
             };
             // The parsed preview's actual capacities were checked before
@@ -9418,7 +9572,82 @@ pub(super) fn exact_release_class(route: &MediaSessionRoute) -> crate::transcode
     crate::transcode::ReleaseClass::from_transport(transport.as_deref())
 }
 
+/// What a client may read for a classified refusal. What the local indexer
+/// found can carry source paths and ffmpeg's stderr, and an engine attestation
+/// names the server's own files and tools: the client is told what the code
+/// means and nothing of the server's log. The caller logs `message`.
+pub(super) fn public_refusal_message<'a>(code: &str, message: &'a str) -> &'a str {
+    match code {
+        "vod_index_unavailable" => {
+            "this title has no fragment index on this node and will not get one \
+             until its source changes; play it through another engine"
+        }
+        "vod_engine_unattested" => {
+            "this server could not verify the media tools and fonts this start \
+             needs; try again"
+        }
+        _ => message,
+    }
+}
+
+/// Whether `text` names a file by its absolute path, Unix or Windows. A `/`
+/// inside a word or a ratio (`BL/EL`, `24000/1001`) starts no path, and a probe
+/// field (`/streams/0/width`) is one the comparison renders to be shown.
+pub(super) fn names_absolute_path(text: &str) -> bool {
+    let mut before = None;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let mut read = c.len_utf8();
+        if c == '/' && !before.is_some_and(char::is_alphanumeric) {
+            if let Some(field) = plurxd_media::ffprobe_compare::leading_rendered_probe_path(rest) {
+                read = field;
+            } else if rest[read..].starts_with(|next: char| !next.is_whitespace()) {
+                return true;
+            }
+        } else if c == '\\' && (before == Some(':') || rest[read..].starts_with('\\')) {
+            return true;
+        }
+        before = Some(c);
+        rest = &rest[read..];
+    }
+    false
+}
+
+/// A failed start as the client may read it. The error crosses many layers as
+/// plain text, and an operating system error can name the source, cache or
+/// tool file it stopped on, so a sentence with an absolute path is withheld
+/// whatever its class. The status and code are kept, and the full error is
+/// logged.
 pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
+    tracing::warn!(target: "plurxd::http::hls", file = file_id, "session create failed: {error}");
+    let mut refused = classified_start_error(error);
+    let code = refused.code();
+    match &mut refused {
+        ApiError::Typed { message, .. }
+        | ApiError::TypedRetry { message, .. }
+        | ApiError::Conflict(message)
+        | ApiError::BadRequest(message)
+        | ApiError::ServiceUnavailable(message) => {
+            let shown = crate::transcode::without_helper_log(message);
+            if names_absolute_path(shown) {
+                *message = match code {
+                    Some("vod_source_rescan_required") => {
+                        "this server could not open or verify this title's source file; \
+                         reanalyze this item before playback"
+                    }
+                    _ => "this server could not start playback; its log names the cause",
+                }
+                .to_owned();
+            } else if shown.len() < message.len() {
+                *message = shown.to_owned();
+            }
+        }
+        _ => {}
+    }
+    refused
+}
+
+fn classified_start_error(error: String) -> ApiError {
     if crate::transcode::is_catalog_input_error(&error) {
         return ApiError::typed(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -9429,7 +9658,6 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
     if error.contains("already used") {
         return ApiError::Conflict(error);
     }
-    tracing::warn!(target: "plurxd::http::hls", file = file_id, "session create failed: {error}");
     // A sidecar this start needs is still being produced. Nothing is wrong and
     // nothing about the request should change — the only useful answer is
     // "ask again", which is what `startup_timeout` already means to every
@@ -9444,8 +9672,9 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
             retry_after_seconds: SIDECAR_PENDING_RETRY_AFTER_SECS,
         };
     }
-    // This source's Dolby Vision pixel proof did not finish — a probe timed
-    // out, failed to start or exited non-zero. Nothing was learned about the
+    // A proof about this source did not finish: its Dolby Vision pixel proof (a
+    // probe timed out, failed to start or exited non-zero), or its check
+    // against the stored scan ran out of time. Nothing was learned about the
     // source and nothing was remembered, so the next start measures again:
     // the same "ask again" every client's create-retry ladder already reads
     // from `startup_timeout`. It used to be cached as "not Dolby Vision" and
@@ -9500,16 +9729,8 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
                 retry_after_seconds: crate::transcode::REPLACEMENT_WAIT_RETRY_AFTER_SECS,
             };
         }
-        // What the local indexer found can carry source paths and ffmpeg's
-        // stderr. The WARN above keeps it; the client is told what the code
-        // means and nothing of the indexer's log.
-        let reason = match code {
-            "vod_index_unavailable" => {
-                "this title has no fragment index on this node and will not get one \
-                 until its source changes; play it through another engine"
-            }
-            _ => reason,
-        };
+        // The caller's WARN keeps the refusal's own words.
+        let reason = public_refusal_message(code, reason);
         let (status, code) = match code {
             "vod_disabled" => (StatusCode::SERVICE_UNAVAILABLE, "vod_disabled"),
             "vod_index_pending" => (StatusCode::SERVICE_UNAVAILABLE, "vod_index_pending"),

@@ -51,7 +51,8 @@ Each source row in a package's `mapping.json`, and in worker-refinement's
 that holds it. An edit elsewhere in the file is not drift. An edit inside the
 item fails `check-mapping` with
 `authority source drift requires review: <file> :: <item> (<row>)`, and the
-reviewer reads that item.
+reviewer reads that item. The refusal is in the JSON on stdout and, in short,
+on stderr, because the lanes send stdout to a file.
 
 Paul ruled this on 2026-11-15. Until then every row pinned its whole file by
 SHA-256, so any edit to a pinned file failed main's preflight until someone
@@ -103,7 +104,8 @@ the row still carries a whole-file `sha256`; the mapping lacks
 **Re-pinning.** `scripts/check-formal item-pins --package <name>` lists each
 row whose pin is stale; `--write` records the current pins. The command only
 does the arithmetic. The review is reading the items `check-mapping` named
-and recording the conclusion in the mapping's review basis.
+and recording the conclusion in a new file in the package's `reviews/` folder
+([how to record a review](../README.md#how-to-record-a-review)).
 
 **What did not change.** `input_sha256` in the `check-mapping` output and in
 every receipt still records the whole-file SHA-256 of each source read, so a

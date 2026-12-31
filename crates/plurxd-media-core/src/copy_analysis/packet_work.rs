@@ -14,7 +14,8 @@ use plurx_core::{
     fs_secure::SecureDirectory,
     store::{
         background_jobs::{
-            BackgroundJob, EnqueueJob, JobPayload, JobRequest, JobState, SoundtrackProof,
+            BackgroundJob, EnqueueJob, JobPayload, JobRequest, JobSettlement, JobState,
+            SoundtrackProof,
         },
         Store,
     },
@@ -375,25 +376,66 @@ async fn peer_proof(
 /// whole file every hour; an invalid source never re-arms for this key.
 fn rearm_after(error_code: Option<&str>) -> i64 {
     match error_code {
-        Some("audio_packet_source_invalid") => i64::MAX,
+        Some(SOURCE_INVALID) => i64::MAX,
         Some(TIMED_OUT) => 24 * 3_600_000,
         _ => 3_600_000,
     }
 }
-pub(super) const TIMED_OUT: &str = "audio_packet_prepare_timed_out";
+const TIMED_OUT: &str = "audio_packet_prepare_timed_out";
+const SOURCE_INVALID: &str = "audio_packet_source_invalid";
+const SUPERSEDED: &str = "audio_packet_superseded";
 
-/// The whole-file census outlived the worker's wall limit. Only this error,
-/// not any other timeout on the way, settles a preparation as timed out.
-#[derive(Debug)]
-pub(super) struct WallLimit;
-impl std::fmt::Display for WallLimit {
+/// Why a preparation ends without another attempt. Only an error that carries
+/// one of these does: an error of the same kind from the cache, the store or
+/// the child is that attempt's and is retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// The whole-file census outlived the worker's wall limit; another attempt
+    /// over the same storage would only reread the file again.
+    WallLimit,
+    /// The census read the whole track of an unchanged file and its packets
+    /// cannot be proven: a verdict about the file.
+    Unprovable,
+    /// The job names a file, a server or a scanner that is no longer the one
+    /// here, so nothing will ask for its result. It says nothing about the
+    /// file, and a playback that needs the proof asks under a current key.
+    Superseded,
+}
+impl std::fmt::Display for Ended {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("packet census exceeded the worker wall limit")
+        f.write_str(match self {
+            Self::WallLimit => "packet census exceeded the worker wall limit",
+            Self::Unprovable => "the soundtrack's packets cannot be proven",
+            Self::Superseded => "the packet census was asked of another source or scanner",
+        })
     }
 }
-impl std::error::Error for WallLimit {}
-pub(super) fn exceeded_wall_limit(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|inner| inner.is::<WallLimit>())
+impl std::error::Error for Ended {}
+impl Ended {
+    fn of(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+fn unprovable() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, Ended::Unprovable)
+}
+fn superseded() -> io::Error {
+    io::Error::other(Ended::Superseded)
+}
+/// How the worker settles a preparation that must not run again; `None` when
+/// another attempt can end differently.
+pub(super) fn final_settlement(error: &io::Error) -> Option<JobSettlement> {
+    Some(match Ended::of(error)? {
+        Ended::WallLimit => JobSettlement::Fail {
+            error_code: TIMED_OUT.into(),
+        },
+        Ended::Unprovable => JobSettlement::Fail {
+            error_code: SOURCE_INVALID.into(),
+        },
+        Ended::Superseded => JobSettlement::Stop {
+            error_code: SUPERSEDED.into(),
+        },
+    })
 }
 
 async fn lookup(
@@ -434,8 +476,10 @@ async fn lookup(
                     Err(e) => return Err(e),
                 }
             }
-            JobState::Cancelled => {}
-            JobState::Failed
+            // One stopped as superseded waits as a failure does: a key that
+            // stays out of step would otherwise be queued at every play.
+            JobState::Cancelled if job.last_error_code.as_deref() != Some(SUPERSEDED) => {}
+            JobState::Cancelled | JobState::Failed
                 if now.saturating_sub(job.updated_at_ms)
                     >= rearm_after(job.last_error_code.as_deref()) => {}
             _ => return Ok(Status::Pending),
@@ -489,7 +533,7 @@ fn pack(bytes: &[u8], contract: &Contract, stop: &CancellationToken) -> io::Resu
         .map(<[u8]>::trim_ascii)
         .filter(|l| !l.is_empty());
     if lines.next() != Some(b"{".as_slice()) || lines.next() != Some(b"\"packets\": [".as_slice()) {
-        return Err(invalid());
+        return Err(unprovable());
     }
     let mut clock = SourceAudioCensus::new(
         contract.stream,
@@ -498,19 +542,19 @@ fn pack(bytes: &[u8], contract: &Contract, stop: &CancellationToken) -> io::Resu
         contract.ticks,
         contract.rate,
     )
-    .ok_or_else(invalid)?;
+    .ok_or_else(unprovable)?;
     let mut count = 0;
     loop {
-        let line = lines.next().ok_or_else(invalid)?;
+        let line = lines.next().ok_or_else(unprovable)?;
         if stop.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let record = line.strip_suffix(b",").unwrap_or(line);
         count += 1;
         if count > (LIMIT - 4) / 36 {
-            return Err(invalid());
+            return Err(unprovable());
         }
-        clock = clock.push_json(record).ok_or_else(invalid)?;
+        clock = clock.push_json(record).ok_or_else(unprovable)?;
         if record.len() == line.len() {
             break;
         }
@@ -519,14 +563,14 @@ fn pack(bytes: &[u8], contract: &Contract, stop: &CancellationToken) -> io::Resu
         || lines.next() != Some(b"}".as_slice())
         || lines.next().is_some()
     {
-        return Err(invalid());
+        return Err(unprovable());
     }
-    let evidence = clock.finish().ok_or_else(invalid)?;
+    let evidence = clock.finish().ok_or_else(unprovable)?;
     let mut out = Vec::with_capacity(4 + 36 * evidence.packets.len());
     out.extend(evidence.clock_tolerance.to_le_bytes());
     for (hash, size) in evidence.packets {
         if !(1..=16384).contains(&size) {
-            return Err(invalid());
+            return Err(unprovable());
         }
         out.extend(hash);
         out.extend(size.to_le_bytes());
@@ -576,7 +620,7 @@ async fn collect(
         return Err(io::ErrorKind::Interrupted.into());
     }
     let output = output.map_err(|error| match error.kind() {
-        io::ErrorKind::TimedOut => io::Error::new(io::ErrorKind::TimedOut, WallLimit),
+        io::ErrorKind::TimedOut => io::Error::new(io::ErrorKind::TimedOut, Ended::WallLimit),
         _ => error,
     })?;
     if !current || !output.status.success() || !output.stderr.is_empty() {
@@ -605,15 +649,15 @@ pub(super) async fn prepare(
         target_node_id,
     } = job.supported_payload().map_err(io::Error::other)?
     else {
-        return Err(invalid());
+        return Err(superseded());
     };
     let file = store
         .get_file(file_id)
         .await
         .map_err(io::Error::other)?
         .filter(|f| f.size == source_size && f.mtime == source_mtime)
-        .ok_or_else(invalid)?;
-    let req: Contract = serde_json::from_str(&contract)?;
+        .ok_or_else(superseded)?;
+    let req: Contract = serde_json::from_str(&contract).map_err(|_| superseded())?;
     if key(&file, &version, &contract)? != demand
         || manager.cache_location().map(|(_, n)| n) != Some(target_node_id.as_str())
         || !file.audio_streams.iter().any(|s| {
@@ -623,13 +667,13 @@ pub(super) async fn prepare(
                 && s.sample_rate == Some(i64::from(req.rate))
         })
     {
-        return Err(invalid());
+        return Err(superseded());
     }
     let reporter = crate::ffmpeg::EncodedExecutable::capture_program(&crate::ffmpeg::ffprobe_bin())
         .await
         .map_err(io::Error::other)?;
     if reporter.digest != req.scanner {
-        return Err(invalid());
+        return Err(superseded());
     }
     let runtime = manager.runtime_cache_dir();
     let dir = SecureDirectory::open(runtime)
@@ -661,10 +705,17 @@ pub(super) async fn prepare(
     )
     .await
     .map_err(io::Error::other)?;
-    let bytes = collect(input, req, &reporter, &current, stop).await?;
-    if !reporter.is_current().await {
-        return Err(invalid());
+    let bytes = collect(input, req, &reporter, &current, stop).await;
+    // Asked before a verdict too: another scanner may prove what this one,
+    // replaced while it ran, did not.
+    let judged = match &bytes {
+        Ok(_) => true,
+        Err(error) => Ended::of(error) == Some(Ended::Unprovable),
+    };
+    if judged && !reporter.is_current().await {
+        return Err(superseded());
     }
+    let bytes = bytes?;
     let digest = witness(&demand, &bytes);
     let after = crate::fragment_index_cluster::inspect_source(&file)
         .await
@@ -675,7 +726,7 @@ pub(super) async fn prepare(
         return Err(if object(&after) == object(&current) {
             io::Error::other("packet census source was remounted")
         } else {
-            invalid()
+            superseded()
         });
     }
     if stop.is_cancelled() {
@@ -787,15 +838,30 @@ mod tests {
         assert_ne!(of("w1:volume:file"), of("w1:other:file"));
     }
     #[test]
-    fn only_the_wall_limit_counts_as_a_timed_out_preparation() {
-        let wall = io::Error::new(io::ErrorKind::TimedOut, WallLimit);
-        assert!(exceeded_wall_limit(&wall));
-        assert!(!exceeded_wall_limit(&io::ErrorKind::TimedOut.into()));
-        assert!(!exceeded_wall_limit(&io::Error::other("stall")));
+    fn only_a_named_end_settles_a_preparation_for_good() {
+        let wall = io::Error::new(io::ErrorKind::TimedOut, Ended::WallLimit);
+        assert!(matches!(
+            final_settlement(&wall),
+            Some(JobSettlement::Fail { error_code }) if error_code == TIMED_OUT
+        ));
+        // Another scanner, server or file revision is not the file's fault.
+        assert!(matches!(
+            final_settlement(&superseded()),
+            Some(JobSettlement::Stop { error_code }) if error_code == SUPERSEDED
+        ));
+        // The same kinds without the name are that attempt's own.
+        for error in [
+            io::ErrorKind::TimedOut.into(),
+            io::Error::other("stall"),
+            invalid(),
+        ] {
+            assert!(final_settlement(&error).is_none(), "{error:?}");
+        }
     }
     #[test]
     fn failed_preparation_rearms_by_cause() {
-        assert_eq!(rearm_after(Some("audio_packet_source_invalid")), i64::MAX);
+        assert_eq!(rearm_after(Some(SOURCE_INVALID)), i64::MAX);
+        assert_eq!(rearm_after(Some(SUPERSEDED)), 3_600_000);
         assert_eq!(rearm_after(Some(TIMED_OUT)), 24 * 3_600_000);
         assert_eq!(rearm_after(Some("audio_packet_prepare_failed")), 3_600_000);
         assert_eq!(rearm_after(None), 3_600_000);
@@ -834,9 +900,17 @@ mod tests {
         assert_eq!(found.clock_tolerance, expected.clock_tolerance);
         assert_ne!(witness("one", &bytes), witness("two", &bytes));
         assert!(unpack(&bytes[1..]).is_none());
-        assert!(check(&document(35, false)).is_err());
-        assert!(check(&document(32, true)).is_err());
-        assert!(check(&doc[..doc.len() - 2]).is_err());
+        for unproven in [
+            document(35, false),
+            document(32, true),
+            doc[..doc.len() - 2].to_owned(),
+        ] {
+            let error = check(&unproven).expect_err("no proof");
+            assert!(matches!(
+                final_settlement(&error),
+                Some(JobSettlement::Fail { error_code }) if error_code == SOURCE_INVALID
+            ));
+        }
         stop.cancel();
         assert_eq!(
             check(&doc).expect_err("cancelled packet proof").kind(),

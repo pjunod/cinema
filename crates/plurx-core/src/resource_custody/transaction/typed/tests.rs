@@ -1,6 +1,7 @@
 //! Real SQLite transitions with typed fixture data; no physical receipts minted.
 pub(in crate::resource_custody) mod bootstrap;
 mod container_exit;
+mod ended_processes;
 mod planning;
 mod scratch;
 use super::*;
@@ -543,7 +544,7 @@ fn legacy_prepare_cannot_join_an_active_unknown_producer() {
         .unwrap();
     assert_eq!(
         execute(&mut f.storage, &legacy, f.owner).unwrap_err().kind,
-        ErrorKind::Conflict
+        ErrorKind::ProducerBusy
     );
     assert_eq!(
         f.storage
@@ -584,7 +585,7 @@ fn typed_unknown_producer_cannot_join_an_active_legacy_prepare() {
         execute(&mut f.storage, &f.command, f.owner)
             .unwrap_err()
             .kind,
-        ErrorKind::Conflict
+        ErrorKind::ProducerBusy
     );
     assert_eq!(
         f.storage
@@ -731,7 +732,7 @@ fn unknown_producer_still_excludes_a_bounded_role_with_a_process() {
         execute(&mut f.storage, &f.command, f.owner)
             .unwrap_err()
             .kind,
-        ErrorKind::Conflict
+        ErrorKind::ProducerBusy
     );
     assert_eq!(obligation_count(&f), 1);
 }

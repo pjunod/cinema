@@ -209,7 +209,17 @@ network namespace are required. The command preserves source archives, full
 logs, exact Cargo artifact manifests and coverage receipts outside compiler
 cache directories; cleanup targets only its labelled container and network.
 
-The fixed corpus preflights sharing admission and Store-result auditing, then
+One job cannot run this corpus inside the three hours the runners allow a job:
+run 22930's was killed there. The qualification therefore runs it as the six
+`--part` jobs in `validation/coverage_report.py`'s `PART_CORPUS`. Five split the
+default suite exactly like the uninstrumented official partitions; `store` also
+runs the sharing tests and `daemon-2` the VOD restart check. `augmented` runs the
+replicated feature graph and always the full core suite, because the affected
+subset is sound only beside a default pass in the same job. The report refuses
+unless all six receipts name one commit and the default parts together
+ran every compiled target and daemon case exactly once.
+
+The standalone fixed corpus preflights sharing admission and Store-result auditing, then
 runs the existing ignored sharing tests before the long full default workspace
 suite and replicated feature graph. Both complete artifact
 manifests remain in the report denominator. The augmented core replay uses the
@@ -218,6 +228,10 @@ reviewed source digest matches; any drift selects the full augmented core
 suite. The eight affected integration targets run completely. Optional `--native`
 adds twelve named software-media/storage tests, never hardware qualification.
 No corpus phase stops early based on the measured percentage.
+
+`sharing_daemon_restart` is an ordinary workspace test since 2026-12-30: it
+reaches its source through a stand-in for Cinema's own Tailscale node, so it
+needs no fixture address and runs in the default workspace phase.
 
 The core execution boundary was re-reviewed for `4805cb6cf` against the prior
 `2b3730f8` pin. Both archive computations cover all 525 inputs and reproduce the
@@ -278,6 +292,19 @@ synthetic recognition execution with actual media decoding, cluster singleton
 admission/lease fences, held Dolby Vision observation contracts, catalogue
 backfills, and durable media-release cleanup. Synthetic helper tests establish
 protocol behavior, never installed-model or hardware qualification.
+
+## Source copy and its owner
+
+The first campaign with the desktop-control suites failed 49 ownership tests.
+They build fixtures inside the source copy and refuse a directory whose parent
+neither root nor the test user owns. Tests run as root, but the runner user had
+extracted the copy. The campaign now gives the copy to root and checks every
+parent before it installs or compiles anything; cleanup restores the runner
+user.
+
+That campaign's other failures were not defects: the runner had killed the job
+at its three-hour limit and deleted the checkout, so later tests missed their
+fixtures, sources and working directory.
 
 ## Evidence
 

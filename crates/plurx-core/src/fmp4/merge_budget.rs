@@ -31,7 +31,7 @@ impl MergeMemoryLimits {
 
 pub(super) struct Preflight {
     pub track_slots: usize,
-    pub plan_count: usize,
+    pub run_count: usize,
     pub moof_bytes: usize,
     pub output_bytes: usize,
 }
@@ -57,6 +57,7 @@ pub(super) fn preflight(
     init: &Init,
     retain_parameter_sets: bool,
     limits: MergeMemoryLimits,
+    order: PayloadOrder,
 ) -> Result<Preflight, Fmp4Error> {
     limits.validate()?;
     if retain_parameter_sets
@@ -75,7 +76,7 @@ pub(super) fn preflight(
     if fragments.is_empty() {
         return malformed("nothing to merge");
     }
-    project(fragments.iter(), init, limits)
+    project(fragments.iter(), init, limits, order)
 }
 
 /// Size the output before accepting a fragment into rolling copy. This counts
@@ -85,6 +86,7 @@ pub(super) fn copy_output_bytes(
     pending: &[Fragment],
     incoming: &Fragment,
     init: &Init,
+    order: PayloadOrder,
 ) -> Result<usize, Fmp4Error> {
     let limits = MergeMemoryLimits {
         max_tracks: init.tracks.len(),
@@ -96,14 +98,16 @@ pub(super) fn copy_output_bytes(
         pending.iter().chain(std::iter::once(incoming)),
         init,
         limits,
+        order,
     )
     .map(|shape| shape.output_bytes)
 }
 
 fn project<'a>(
-    fragments: impl Iterator<Item = &'a Fragment> + Clone,
+    fragments: impl Iterator<Item = &'a Fragment> + Clone + 'a,
     init: &Init,
     limits: MergeMemoryLimits,
+    order: PayloadOrder,
 ) -> Result<Preflight, Fmp4Error> {
     if init.tracks.len() > limits.max_tracks {
         return Err(exceeded("track count"));
@@ -185,6 +189,19 @@ fn project<'a>(
     if plan_count == 0 {
         return malformed("no track survived the merge");
     }
+    let mut run_count = plan_count;
+    if order == PayloadOrder::SoundAtKeyframes {
+        let mut interleaved = 0usize;
+        let split = interleave_at_keyframes(fragments, init, |_| {
+            interleaved = add(interleaved, 1)?;
+            Ok(())
+        })?;
+        if split {
+            let extra = interleaved.checked_sub(plan_count).ok_or_else(overflow)?;
+            run_count = interleaved;
+            moof_bytes = add(moof_bytes, mul(extra, TRUN_HEADER_BYTES)?)?;
+        }
+    }
     if moof_bytes > u32::MAX as usize {
         return Err(exceeded("moof size"));
     }
@@ -207,7 +224,10 @@ fn project<'a>(
         )?,
         add(
             mul(samples, add(size_of::<Sample>(), size_of::<Slice>())?)?,
-            add(mul(plan_count, size_of::<usize>())?, moof_bytes)?,
+            add(
+                mul(run_count, add(size_of::<usize>(), size_of::<PayloadRun>())?)?,
+                moof_bytes,
+            )?,
         )?,
     )?;
     if workspace > limits.workspace_bytes {
@@ -215,7 +235,7 @@ fn project<'a>(
     }
     Ok(Preflight {
         track_slots,
-        plan_count,
+        run_count,
         moof_bytes,
         output_bytes,
     })
@@ -255,6 +275,7 @@ fn put(out: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), Fmp4Error> {
 /// writes so the builder cannot silently grow its Vec.
 pub(super) fn build_moof_bounded(
     plans: &[Plan],
+    runs: &[PayloadRun],
     sequence: u32,
     preflight: &Preflight,
     offset_slots: &mut Vec<usize>,
@@ -283,33 +304,39 @@ pub(super) fn build_moof_bounded(
         let version = trun_version(&plan.samples);
         let has_cto = flags & 0x0000_0800 != 0;
         let per = if has_cto { 16 } else { 12 };
-        let size = add(20, mul(plan.samples.len(), per)?)?;
-        put(&mut moof, &(size as u32).to_be_bytes(), limit)?;
-        put(&mut moof, b"trun", limit)?;
-        put(
-            &mut moof,
-            &(((version as u32) << 24) | flags).to_be_bytes(),
-            limit,
-        )?;
-        put(&mut moof, &(plan.samples.len() as u32).to_be_bytes(), limit)?;
-        if offset_slots.len() >= preflight.plan_count {
-            return Err(exceeded("offset slots"));
-        }
-        offset_slots.push(moof.len());
-        put(&mut moof, &0u32.to_be_bytes(), limit)?;
-        for sample in &plan.samples {
-            put(&mut moof, &sample.duration.to_be_bytes(), limit)?;
-            put(&mut moof, &sample.size.to_be_bytes(), limit)?;
-            put(&mut moof, &sample.flags.to_be_bytes(), limit)?;
-            if has_cto {
-                let cto = sample.cto.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-                put(&mut moof, &cto.to_be_bytes(), limit)?;
+        for run in runs.iter().filter(|run| run.track_id == plan.track_id) {
+            let run = plan
+                .samples
+                .get(run.samples.clone())
+                .ok_or_else(|| exceeded("payload run"))?;
+            let size = add(TRUN_HEADER_BYTES, mul(run.len(), per)?)?;
+            put(&mut moof, &(size as u32).to_be_bytes(), limit)?;
+            put(&mut moof, b"trun", limit)?;
+            put(
+                &mut moof,
+                &(((version as u32) << 24) | flags).to_be_bytes(),
+                limit,
+            )?;
+            put(&mut moof, &(run.len() as u32).to_be_bytes(), limit)?;
+            if offset_slots.len() >= preflight.run_count {
+                return Err(exceeded("offset slots"));
+            }
+            offset_slots.push(moof.len());
+            put(&mut moof, &0u32.to_be_bytes(), limit)?;
+            for sample in run {
+                put(&mut moof, &sample.duration.to_be_bytes(), limit)?;
+                put(&mut moof, &sample.size.to_be_bytes(), limit)?;
+                put(&mut moof, &sample.flags.to_be_bytes(), limit)?;
+                if has_cto {
+                    let cto = sample.cto.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                    put(&mut moof, &cto.to_be_bytes(), limit)?;
+                }
             }
         }
         let traf_len = (moof.len() - traf_start) as u32;
         moof[traf_start..traf_start + 4].copy_from_slice(&traf_len.to_be_bytes());
     }
-    if moof.len() != limit || offset_slots.len() != preflight.plan_count {
+    if moof.len() != limit || offset_slots.len() != preflight.run_count {
         return Err(exceeded("moof shape"));
     }
     let moof_len = moof.len() as u32;

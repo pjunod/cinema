@@ -160,6 +160,7 @@ pub(super) fn spawn_prepared_finite_driver(
 /// failed rendition is idle.
 async fn retire_failed_rendition(shared: &Shared, rendition: &Arc<Rendition>) {
     *rendition.capacity_hold.lock().expect("capacity hold") = None;
+    *rendition.space_hold_since.lock().expect("space hold") = None;
     if matches!(rendition.slot.belief().await, Producer::Absent { .. }) {
         return;
     }
@@ -1079,7 +1080,7 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
         // while this one's manifest is held.
         let permit_wanted = new_start_wants_permit(shared, rendition, belief).await;
         let manifest = rendition.manifest.lock().await;
-        let (demands, prewarm_ledgers, initial_hardware) = {
+        let (demands, prewarm_ledgers, initial_hardware, fills_for_viewer) = {
             let mut readers = rendition.readers.lock().await;
             let initial_hardware = readers.take_initial_hardware();
             if !readers.is_empty() {
@@ -1091,7 +1092,16 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 .filter(|reader| !reader.authority_only && !reader.draining_after_prepared_commit)
                 .map(|reader| Arc::clone(&reader.marker_prewarm))
                 .collect::<Vec<_>>();
-            (demands, ledgers, initial_hardware)
+            // A private processed trial is speculative work with its own
+            // storage; it never takes ordinary media to run further ahead.
+            let fills_for_viewer = !rendition.ephemeral_processing
+                && rendition.private_storage.is_none()
+                && readers.values().any(|reader| {
+                    !reader.authority_only
+                        && !reader.draining_after_prepared_commit
+                        && !reader.nonpreemptive_trial
+                });
+            (demands, ledgers, initial_hardware, fills_for_viewer)
         };
         let handoff_requested = handoff.is_some();
         let copy_admissions = rendition.source_owners.copy_admissions();
@@ -1129,6 +1139,30 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 .next_gap(0)
                 .map_or(Action::Idle, |next| Action::Produce { next });
         }
+        // Ahead-fill met the budget with nobody blocked yet. Waiting here
+        // would run the viewer's buffer down to a blocked GET beside bytes
+        // that are free to release: first this rendition's own media outside
+        // every reader's window, then renditions nobody is watching. Its own
+        // media has to amount to something first: when the rest of the budget
+        // is held elsewhere, one segment leaves the window per segment played,
+        // and trading each for one new segment would start and stop the
+        // encoder at that rate for the rest of the film.
+        let mut ahead_floor = 0;
+        if let Action::Suspend {
+            reason: crate::prodsched::Hold::WorkingSetFull { free_bytes },
+            ..
+        } = decision.action
+        {
+            if fills_for_viewer {
+                let worthwhile = (rendition.working_set_budget / 8).max(1);
+                if manifest.evictable_bytes(&windows) >= worthwhile {
+                    decision.action = Action::MakeRoom { wanted: free_bytes };
+                    ahead_floor = worthwhile;
+                } else {
+                    shared.reclaim_dormant_space(rendition, position.working_set.release_limit());
+                }
+            }
+        }
         // Between bounded helpers there may be no child to stop. Reader
         // pacing and capacity still end the measured production episode.
         if let Some(encoding) = &rendition.recipe.encoding {
@@ -1148,9 +1182,13 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 reason: crate::prodsched::Hold::NoRoom { .. },
                 ..
             }
-        ) && shared.pool.blocked_on(&rendition.key).is_some()
-        {
-            shared.reclaim_working_set(&rendition.key, position.working_set.release_limit());
+        ) {
+            reclaim_for_waiting_viewer(
+                shared,
+                rendition,
+                &demands,
+                position.working_set.release_limit(),
+            );
         }
         // Record only this pass's decision. A later non-capacity decision
         // clears the reason, so the status cannot outlive the condition that
@@ -1161,6 +1199,7 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
             }
             _ => None,
         };
+        note_space_hold_end(shared, rendition, decision.action);
         let step = retire_completed_marker_prewarm(
             rendition,
             belief,
@@ -1465,10 +1504,15 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 };
                 windows.extend(dependencies);
                 let mut manifest = rendition.manifest.lock().await;
-                let sweep = rendition
-                    .dir
-                    .make_room(&mut manifest, &windows, wanted)
-                    .await;
+                // Reserved media is known only here. What is left for an
+                // ahead-fill sweep has to clear the same floor, or this is a
+                // hold like any other sweep that finds nothing to take.
+                let take = if manifest.evictable_bytes(&windows) < ahead_floor {
+                    0
+                } else {
+                    wanted
+                };
+                let sweep = rendition.dir.make_room(&mut manifest, &windows, take).await;
                 drop(_dependency_guard);
                 match sweep {
                     Ok(freed) => {
@@ -1484,12 +1528,13 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                         // Room may now exist; decide again promptly — and the
                         // freed bytes are node-wide news, so every other
                         // rendition's driver re-examines its hold too.
-                        if freed.bytes < wanted && shared.pool.blocked_on(&rendition.key).is_some()
-                        {
-                            shared.reclaim_working_set(
-                                &rendition.key,
-                                position.working_set.release_limit(),
-                            );
+                        if freed.bytes < wanted {
+                            let limit = position.working_set.release_limit();
+                            if !reclaim_for_waiting_viewer(shared, rendition, &demands, limit)
+                                && fills_for_viewer
+                            {
+                                shared.reclaim_dormant_space(rendition, limit);
+                            }
                         }
                         if freed.bytes > 0 {
                             rendition.kick();
@@ -1525,13 +1570,87 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 }
             }
             Step::Report { hold } => {
-                tracing::warn!(
-                    target: "plurxd::vodserve",
-                    rendition = %rendition.key, "producer stalled: {hold:?}"
-                );
+                report_space_hold(shared, rendition, &demands, hold);
             }
         }
         break;
+    }
+}
+
+/// Ask the node for space on behalf of a viewer who cannot continue without
+/// it. False when nobody here is waiting on a segment or on the init.
+fn reclaim_for_waiting_viewer(
+    shared: &Arc<Shared>,
+    rendition: &Arc<Rendition>,
+    demands: &[Demand],
+    release_limit: u64,
+) -> bool {
+    let blocked = shared.pool.blocked_on(&rendition.key).is_some();
+    let opening = demands.iter().any(|demand| demand.opening);
+    if blocked {
+        shared.reclaim_working_set(&rendition.key, release_limit);
+    }
+    if opening {
+        shared.reclaim_for_opening(rendition, release_limit);
+    }
+    blocked || opening
+}
+
+/// Say that a rendition with no producer cannot start one for want of space,
+/// and what the budget looked like: once when the hold begins, and once more
+/// if a viewer only starts waiting on it later.
+pub(super) fn report_space_hold(
+    shared: &Shared,
+    rendition: &Rendition,
+    demands: &[Demand],
+    hold: crate::prodsched::Hold,
+) {
+    let waiting_for_init = demands.iter().any(|demand| demand.opening);
+    let waiting_for_segment = shared.pool.blocked_on(&rendition.key);
+    let waiting = waiting_for_init || waiting_for_segment.is_some();
+    {
+        let mut held = rendition.space_hold_since.lock().expect("space hold");
+        if held.is_some_and(|(_, logged_waiting)| logged_waiting || !waiting) {
+            return;
+        }
+        let since = held.map_or_else(Instant::now, |(since, _)| since);
+        *held = Some((since, waiting));
+    }
+    tracing::warn!(
+        target: "plurxd::vodserve",
+        rendition = %rendition.key,
+        ?hold,
+        used_bytes = shared.working_set.load(Relaxed),
+        budget_bytes = rendition.working_set_budget,
+        waiting_for_init,
+        waiting_for_segment = ?waiting_for_segment,
+        "vod producer start is held for working-set space"
+    );
+}
+
+/// Close the hold [`report_space_hold`] opened, once this pass's decision is
+/// no longer about space: there is room now, or nobody is asking any more.
+fn note_space_hold_end(shared: &Shared, rendition: &Rendition, action: Action) {
+    let room = match action {
+        Action::Suspend { reason, .. } if !crate::prodexec::clears_on_its_own(reason) => return,
+        Action::MakeRoom { .. } => return,
+        Action::Produce { .. } | Action::Reposition { .. } => true,
+        Action::Idle | Action::Suspend { .. } => false,
+    };
+    let held = rendition
+        .space_hold_since
+        .lock()
+        .expect("space hold")
+        .take();
+    if let Some((since, _)) = held {
+        tracing::info!(
+            target: "plurxd::vodserve",
+            rendition = %rendition.key,
+            held_ms = since.elapsed().as_millis() as u64,
+            used_bytes = shared.working_set.load(Relaxed),
+            room,
+            "vod producer start stopped waiting for working-set space"
+        );
     }
 }
 
@@ -1681,6 +1800,10 @@ pub(super) fn playback_demands(
             demand
         })
         .collect::<Vec<_>>();
+    // Speculative work with its own storage never takes ordinary media.
+    let opening = rendition.opening_wait()
+        && !rendition.ephemeral_processing
+        && rendition.private_storage.is_none();
     demands.extend(
         readers
             .values()
@@ -1700,9 +1823,15 @@ pub(super) fn playback_demands(
                     let mut demand = Demand::waiting_on(frontier);
                     demand.foreground = true;
                     demand.bounded_preparation = true;
+                    // Its segment GETs already ask the node for space through
+                    // the wait pool; the init that precedes them must too.
+                    demand.opening = opening && !reader.nonpreemptive_trial;
                     demand
                 }
-                None => Demand::idle_at(reader.frontier),
+                None => Demand {
+                    opening: opening && !reader.nonpreemptive_trial,
+                    ..Demand::idle_at(reader.frontier)
+                },
             }),
     );
 

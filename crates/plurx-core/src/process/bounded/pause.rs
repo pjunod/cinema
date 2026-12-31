@@ -35,9 +35,9 @@ struct State {
     slot_acknowledged: bool,
     credited_since: Option<Instant>,
     credited_total: Duration,
-    // A capacity hold: the owner released every CPU and heavy-lane permit
-    // while all of its children are verified stopped. That is not active
-    // execution, so it earns credit like a finite quota hold.
+    // A capacity hold: all children are verified stopped, and the owner
+    // released its CPU permit or was refused its source reader. That is not
+    // active execution, so it earns credit like a finite quota hold.
     capacity_held: bool,
 }
 impl State {
@@ -332,9 +332,10 @@ impl SourcePauseController {
         self.changed(&mut state);
         true
     }
-    /// The owner released its CPU and heavy-lane permits after this exact
-    /// revision's verified stop: the hold earns active-time credit until
-    /// `end_capacity_hold` or `resume`. A stale revision earns nothing.
+    /// After this exact revision's verified stop, the owner released its CPU
+    /// permit, or asked for its source reader and was refused. The hold earns
+    /// active-time credit until `end_capacity_hold` or `resume`. A stale
+    /// revision earns nothing.
     pub fn confirm_capacity_hold(&self, revision: u64) -> bool {
         let mut state = self.state();
         if state.revision != revision || state.phase() != SourcePausePhase::Paused {

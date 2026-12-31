@@ -40,6 +40,19 @@ pub struct SourceIngressRoute {
     pub owner_node_id: String,
     pub registry_boot_id: Uuid,
     pub sealed: bool,
+    /// The binding is released: its ledger is sealed with every slot closed,
+    /// nothing it owned remains, and it can never be claimed or held again.
+    pub released: bool,
+    /// The released incarnation's Start response, until maintenance deletes
+    /// its request row.
+    response: Option<String>,
+}
+impl SourceIngressRoute {
+    /// The session and control epoch a released incarnation published, while
+    /// a durable row still states them.
+    pub fn released_lineage(&self) -> Option<(Uuid, i64)> {
+        super::sharing_source_sessions::published_lineage(self.response.as_deref())
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceCustodyWrite {
@@ -49,6 +62,9 @@ pub enum SourceCustodyWrite {
     ReconciledClosed,
     Refused,
 }
+/// Bindings are retained for good, so each grant's owner key seeks the
+/// request. Grants are few, and their rows are never deleted.
+pub(super) const ROUTE_SQL: &str = "SELECT json_object('grant_id',b.share_grant_id,'viewer_key',b.share_viewer_key,'incarnation_id',b.incarnation_id,'request_fingerprint',b.request_fingerprint,'playback_id',b.playback_id,'dispatch_generation',b.dispatch_generation,'owner_identity',c.owner_identity,'owner_node_id',json_extract(c.custody_json,'$.source_routing.owner_node_id'),'registry_boot_id',json_extract(c.custody_json,'$.source_routing.registry_boot_id'),'sealed',json(CASE WHEN json_extract(c.custody_json,'$.sealed')=1 THEN 'true' ELSE 'false' END),'released',json(CASE WHEN b.reservation_state='released' THEN 'true' ELSE 'false' END),'response',CASE WHEN b.reservation_state='released' AND length(CAST(r.response_json AS BLOB))<=131072 THEN r.response_json ELSE NULL END) AS payload FROM sharing_exports e CROSS JOIN sharing_source_session_bindings b ON b.owner_key='share:'||e.id||':'||$2 AND b.request_id=$3 JOIN sharing_ingress_custody c ON c.principal_kind='source' AND c.incarnation_id=b.incarnation_id LEFT JOIN media_session_requests r ON r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.incarnation_id=b.incarnation_id WHERE b.source_server_id=$4 AND b.catalogue_epoch=$5 AND b.library_id=$6 AND b.item_id=$7 AND b.file_id=$8 AND b.file_revision=$9 AND (json_extract(c.custody_json,'$.source_routing.initial_credential_hash')=$1 OR e.token_hash=$1) LIMIT 2";
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
@@ -394,16 +410,21 @@ fn superseded_boot_guard(
     }
     #[cfg(feature = "hiqlite-store")]
     {
-        use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
+        use crate::cluster::timing::membership::{
+            NODE_REACHABLE_WINDOW_MS, SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS,
+        };
         let observed_at = super::sharing::wall_clock_ms()?;
         let reachable_after = observed_at.saturating_sub(NODE_REACHABLE_WINDOW_MS);
+        // A heartbeat stamped after this sample can commit before the write.
+        // It is current, not a clock running ahead: the member guard's bound.
+        let not_after = observed_at.saturating_add(SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS);
         let node = quote(&registration.node_id);
         let old_boot = quote(&format!("sharing_ingress_boot_v1:{}", registration.boot_id));
         Ok(format!(
             "EXISTS(SELECT 1 FROM cluster_nodes n \
              JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at \
              WHERE n.node_id={node} AND n.removed_at IS NULL \
-             AND n.last_seen_at>0 AND n.last_seen_at BETWEEN {reachable_after} AND {observed_at} \
+             AND n.last_seen_at>0 AND n.last_seen_at BETWEEN {reachable_after} AND {not_after} \
              AND c.capability GLOB 'sharing_ingress_boot_v1:*' AND c.capability<>{old_boot}) \
              AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities c \
              WHERE c.node_id={node} AND c.capability={old_boot})"
@@ -543,7 +564,22 @@ impl<T: Backend> SharingSourceIngressCustodyStore for T {
         if !crate::sharing::is_hash(credential_hash) || !crate::sharing::is_hash(viewer_key) {
             return Err(invalid());
         }
-        let rows=self.sharing_read("SELECT json_object('grant_id',b.share_grant_id,'viewer_key',b.share_viewer_key,'incarnation_id',b.incarnation_id,'request_fingerprint',b.request_fingerprint,'playback_id',b.playback_id,'dispatch_generation',b.dispatch_generation,'owner_identity',c.owner_identity,'owner_node_id',json_extract(c.custody_json,'$.source_routing.owner_node_id'),'registry_boot_id',json_extract(c.custody_json,'$.source_routing.registry_boot_id'),'sealed',json(CASE WHEN json_extract(c.custody_json,'$.sealed')=1 THEN 'true' ELSE 'false' END)) AS payload FROM sharing_source_session_bindings b JOIN sharing_ingress_custody c ON c.principal_kind='source' AND c.incarnation_id=b.incarnation_id WHERE b.share_viewer_key=$2 AND b.request_id=$3 AND b.source_server_id=$4 AND b.catalogue_epoch=$5 AND b.library_id=$6 AND b.item_id=$7 AND b.file_id=$8 AND b.file_revision=$9 AND (json_extract(c.custody_json,'$.source_routing.initial_credential_hash')=$1 OR EXISTS(SELECT 1 FROM sharing_exports e WHERE e.id=b.share_grant_id AND e.token_hash=$1)) LIMIT 2",vec![credential_hash.to_owned().into(),viewer_key.to_owned().into(),request_id.to_owned().into(),source_server.into(),catalogue_epoch.into(),library_id.to_owned().into(),item_id.to_owned().into(),file_id.to_owned().into(),file_revision.to_owned().into()]).await?;
+        let rows = self
+            .sharing_read(
+                ROUTE_SQL,
+                vec![
+                    credential_hash.to_owned().into(),
+                    viewer_key.to_owned().into(),
+                    request_id.to_owned().into(),
+                    source_server.into(),
+                    catalogue_epoch.into(),
+                    library_id.to_owned().into(),
+                    item_id.to_owned().into(),
+                    file_id.to_owned().into(),
+                    file_revision.to_owned().into(),
+                ],
+            )
+            .await?;
         match rows.as_slice() {
             [] => Ok(None),
             [row] => serde_json::from_str(row).map(Some).map_err(|_| invalid()),

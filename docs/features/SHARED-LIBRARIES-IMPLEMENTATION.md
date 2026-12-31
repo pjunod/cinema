@@ -130,7 +130,7 @@ name = "tailscale0"
 Docker Cinema runs its own Tailscale device ([own node](SHARING-OWN-NODE.md)):
 the listener binds container loopback, the device's Serve forwards 32443 to
 it, and outbound peers use `PinnedEgress::OwnNode` through that device's
-loopback SOCKS port. The earlier `docker_bridge` profile settings are still
+private control socket. The earlier `docker_bridge` profile settings are still
 parsed but ignored. TLS files remain under the daemon's data directory at
 `sharing-tls`; `transport`, `peer_port` and `key_directory` are not
 configuration fields.
@@ -214,7 +214,7 @@ skew, renewal failure and recovery. Route new crypto dependencies through the
 ring-only dependency checks. Keys stay node-local, owner-readable, outside
 Raft and normal database snapshots.
 
-Up to four source endpoints may be trusted. `GET /sharing/v1/endpoints` over
+Any number of source endpoints may be trusted, bounded by message size. `GET /sharing/v1/endpoints` over
 an already-pinned, active-credential connection returns server/catalogue IDs,
 a monotonic endpoint revision and the administrator-approved endpoint set.
 B accepts additional pins only through that channel; validates all hints;
@@ -650,7 +650,7 @@ All paths below are under `/api/v1/sharing` and require `AdminUser`:
 |---|---|
 | GET/PUT `/settings` | Read/save `enabled`; readiness returned separately and never vetoes Save |
 | GET `/status` | Listener/Serve/pin/expiry status, per-node import availability, bounded diagnostics; no secrets |
-| POST `/invitations` | `{library_ids:[decimal strings], ttl_seconds?}`; return invitation once |
+| POST `/invitations` | `{library_ids:[decimal strings], ttl_seconds?, older_recipient?}`; return invitation once |
 | DELETE `/invitations/{id}` | Cancel open invitation; idempotent |
 | GET `/exports` | Pending/active/revoked grants and selected local libraries |
 | POST `/exports/{id}/approve` | `{expected_mutation_generation, pairing_code}` |
@@ -1180,7 +1180,7 @@ Initial constants are build requirements and reviewable tuning choices:
 | `SHARING_CATALOGUE_TIMEOUT` | 10 s | Bounded browse/detail RPC; failure isolated to that import |
 | `SHARING_SOURCE_START_TIMEOUT` | `START_DEADLINE + 10 s` (currently 60 s) | Unknown outcome until reconciled |
 | `SHARING_MEDIA_IDLE_TIMEOUT` | `MEDIA_BODY_NO_PROGRESS_TIMEOUT` (currently 30 s) | No incoming media bytes, not total film duration |
-| `SHARING_CONTROL_TIMEOUT` | `EXCHANGE_DEADLINE + 6 s` (currently 10 s) | Covers held control exchange and transport |
+| `SOURCE_CONTROL_PEER_BUDGET` | 5 s | Outlasts the Source's own 4 s control exchange; clients abort a control at 6 s |
 | `SHARING_SESSIONS_PER_SERVER` | 8 | Source-wide remote slots, atomic across nodes; preparations also count |
 | `SHARING_SESSIONS_PER_GRANT` | 4 | Atomic source admission; lower existing source capacity still wins |
 | `SHARING_SESSIONS_PER_VIEWER` | 2 | Receiver admission; prepared successor consumes a real slot |
@@ -1232,7 +1232,7 @@ Tailscale reachability, credential unwrap key and protocol implementation
 required for that operation. Readiness reports absence without altering the
 operator's saved feature setting.
 
-Use up to four approved source endpoints; refresh pins only under §2.2.
+Use every approved source endpoint; refresh pins only under §2.2.
 B retries transport failures with the same request identity and reconciles
 unknown starts. Each A serving node needs its own Serve path and network
 share. A's non-owner peer ingress authorizes the sharing principal before
@@ -1526,6 +1526,36 @@ already shipped. The operator guide needs two distinct setup steps (network
 share, Cinema grant), effective network policy checks, pin renewal, recovery
 from key loss, reconnect/re-pair, disable/revoke, backups/restores and the
 supported host/client matrix. No credentials in command examples or screenshots.
+
+### 14.1 Read why a shared start failed
+
+The server the viewer is signed in to (the receiver) logs `receiver Start
+refused` on the `plurx::sharing` target when a shared start ends without
+playing, once for the attempt and once for each viewer request it answers. The
+answer carries the same `step` and `reason` beside `code` and `message`. A
+start that was only stopped logs `receiver Start ended` at info instead. The
+retryable "not yet" is not a refusal: the attempt goes on, and the answer has
+no step or reason. A request refused before it reaches the shared start (signed
+out, or the server is restarting) has neither.
+
+| Field | Meaning |
+|---|---|
+| `answered` (log only) | `owner`: the attempt itself ended. `viewer`: what one request was told |
+| `step` | Where it stopped, in order: `request`, `admission`, `registered`, `authority`, `request_claim`, `owner_assignment`, `activation`, `source_connect`, `source_exchange`, `presentation`, `capability_seal`, `source_status`, `projection`, `attachment`, `publication`, `delivery_grant`, `published` (the session was ready and has since ended), then the `response_*` steps that hand the ready answer to the viewer's connection |
+| `reason` | Why, as one closed word: `store_unavailable`, `authority_absent`, `write_refused`, `source_unavailable`, `source_failed`, … |
+| `source_status`, `source_code`, `source_stage` | With `source_failed`: the HTTP status the sharing host answered, and its own code and stage. A code this build does not know reads `unrecognized` |
+
+`code` says whose failure it is: `sharing_start_receiver_refused` (this
+server), `sharing_start_source_failed` (the sharing host said it could not),
+`sharing_start_source_invalid` (its answer could not be used) or
+`sharing_start_stopped` (the attempt was ended first).
+`sharing_start_unavailable` means the sharing host could not be reached
+or was busy.
+Refusals of the title, conflict and the retryable "not yet" keep their own
+codes, and so does `sharing_start_capacity`, which is this server's own limit
+on starts and connections in flight. Clients
+read only `code` and `message`. A receiver no longer answers
+`sharing_start_unresolved`; as a `source_code` it means the sharing host did.
 
 ## 15. Opus review brief and Sol handoff
 
@@ -1844,8 +1874,18 @@ awaited within its existing deadline, and rotation diagnostics expose only
 fixed phases and typed errors. No Tailscale or topology receipt is implied by
 this forwarding fixture.
 
+Since 2026-12-30 the recipient dials through Cinema's own Tailscale node, the
+route every container and new install uses, with stand-ins for `tailscaled` and
+`tailscale`. The restart therefore also proves that a daemon starts its node
+again over the files a killed one left. The test needs no fixture address,
+namespace or machine of its own: it runs with the other `plurxd` tests, in a
+container or not. It does need port 32444 free, which a Cinema that shares on the
+same machine holds.
+Dialling from a configured local address, the host route, stays covered by
+`sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart`.
+
 ```sh
-PLURX_SHARING_FIXTURE_IP=100.127.88.2 cargo test --locked -p plurxd --test sharing_daemon_restart sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart -- --ignored --exact --nocapture
+cargo test --locked -p plurxd --features cluster --test sharing_daemon_restart
 ```
 
 ### 16.4 Implementation progress — S3, 2026-10-02
@@ -2811,7 +2851,8 @@ verifies TLS SPKI and Source identity before sending credentials, and checks
 current Source scope. Its whole operation has a one-second deadline and a
 separate 32-permit nonqueued admission pool. Approved numeric hints now race
 bounded Quad100 resolution rather than waiting behind its one-second lookup.
-Each endpoint permits at most four distinct numeric targets, sixteen overall;
+Each endpoint permits at most four distinct numeric targets, and a long list is dialled in
+groups of four endpoints;
 DNS cannot duplicate an in-flight hint or add a generic fallback. Losing dials
 and connection drivers remain owned and are cancelled.
 
@@ -5095,8 +5136,11 @@ component tests.
 
    The optimistic protocol now completes on both sides. It re-observes and
    retries only when the route identity is unchanged and the lease revision
-   advanced (`6276ee34d` for the write, `49eb0352c` for the read). Regression:
-   `source_status_survives_a_concurrent_same_owner_lease_renewal`.
+   advanced (`6276ee34d` for the write, `49eb0352c` for the read). A write that
+   lost does not write again: it uses the lease the winner just stored, once a
+   fresh consistent read proves the same authority. It writes again only when
+   that lease moved on, is not near full length, or the proof went stale.
+   Regression: `source_status_survives_a_concurrent_same_owner_lease_renewal`.
 2. **The receiver dispatch layer never saw a public path.** It sits under the
    `/api/v1` nest, and axum strips the nest prefix from the URI a nested layer
    sees. So every shared playlist, media, status and control request fell

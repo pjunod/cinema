@@ -6091,11 +6091,16 @@ test("a session that lands on a different range repaints the badge", () => {
   // first watch, before its third fragment index exists.
   const converting = { deliveredRange: "dolby_vision", deliveredDvProfile: 8 };
   attachSession({}, converting, {
+    session_id: "s2",
+    height: 1080,
     start_seconds: 0,
     playlist_url: "/x.m3u8",
     delivered_dynamic_range: "hdr10",
   }, 0);
   assert.equal(converting.deliveredRange, "hdr10");
+  assert.deepEqual(converting.deliveredSelection,
+    { sessionId: "s2", selection: { height: 1080, dynamic_range: "hdr10" } },
+    "the picture an output change keeps, before any control answer");
   assert.equal(converting.deliveredDvProfile, null,
     "a session that carries no Dolby Vision must not leave a profile behind");
 
@@ -7552,7 +7557,7 @@ test("the browser claims its output's channels for the codecs it decodes, never 
     "window",
     [
       shippedSource("browserOutputChannels"),
-      shippedSource("browserAudioSinks"),
+      shippedSource("browserHeightSinks"), shippedSource("browserAudioSinks"),
       "return {browserOutputChannels, browserAudioSinks};",
     ].join("\n"),
   );
@@ -7611,11 +7616,295 @@ test("the browser claims its output's channels for the codecs it decodes, never 
   assert.deepEqual(unknown.map((sink) => sink.max_channels), [2, 2], "unknown output stays stereo");
 });
 
+test("only a qualified Safari claims the lossless encode, and only on an HLS engine", () => {
+  const build = (userAgent, maxTouchPoints = 0) => new Function("navigator", [
+    shippedSource("browserLosslessLayouts"), shippedSource("browserHeightSinks"), shippedSource("browserAudioSinks"),
+    "return (transport, codecs='aac,flac,eac3') => browserAudioSinks(codecs, 8, transport);",
+  ].join("\n"))({ userAgent, maxTouchPoints });
+  const mac = v => `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${v} Safari/605.1.15`;
+  const declared = sinks => sinks.filter(s => s.evidence.lossless_encode_layouts)
+    .map(s => [s.codec, s.max_channels, s.evidence.lossless_encode_layouts]);
+  const layouts = [["flac", 8, ["5.1(side)", "7.1"]]];
+  for (const version of ["27.3", "27.3.1", "27.10", "28.0"]) {
+    for (const transport of ["native", "hlsjs"]) {
+      assert.deepEqual(declared(build(mac(version))(transport)), layouts, `${version} ${transport}`);
+    }
+    for (const transport of [undefined, null, "progressive"]) {
+      assert.deepEqual(declared(build(mac(version))(transport)), [], "progressive playback has no receipt");
+    }
+  }
+  assert.deepEqual(declared(build(mac("27.2"))("native")), [], "older than the receipt");
+  assert.deepEqual(declared(build(mac("27.3"), 5)("native")), [], "an iPad has no receipt");
+  assert.deepEqual(declared(build(mac("27.3"))("native", "aac,eac3")), [], "no FLAC decoder, no claim");
+  const chrome = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
+  assert.deepEqual(declared(build(chrome)("hlsjs")), [], "Chrome has no receipt");
+  const safari = build(mac("27.3"));
+  assert.equal(policy.audioRouteChanged(safari("native"), safari(null)), true, "the server reads the layouts");
+});
+
+test("only a qualified Safari on native HLS and a wide output claims the 7.1.4 render", () => {
+  const build = userAgent => new Function("navigator", [
+    ...["browserLosslessLayouts", "browserHeightSinks", "browserAudioSinks"].map(shippedSource),
+    "return browserAudioSinks;",
+  ].join("\n"))({ userAgent, maxTouchPoints: 0 });
+  const mac = v => `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${v} Safari/605.1.15`;
+  const pcm = sinks => sinks.filter(sink => sink.codec === "pcm_s24le");
+  const safari = build(mac("27.3"));
+  assert.deepEqual(pcm(safari("aac,flac", 8, "native")), [{
+    codec: "pcm_s24le", max_channels: 12, passthrough: false, sample_rates_hz: [48000],
+    evidence: { decode: true, offload: false, passthrough: false, objects: false,
+      decode_max_channels: 12, object_render_layouts: ["7.1.4"] },
+  }]);
+  for (const channels of [2, 6, NaN]) assert.deepEqual(pcm(safari("aac", channels, "native")), [], `${channels} channels`);
+  for (const transport of ["hlsjs", undefined, "progressive"]) assert.deepEqual(pcm(safari("aac", 8, transport)), [], `${transport}`);
+  assert.deepEqual(pcm(build(mac("27.2"))("aac", 8, "native")), [], "older than the receipt");
+  const claim = safari("aac", 8, "native"), undeclared = JSON.parse(JSON.stringify(claim));
+  delete pcm(undeclared)[0].evidence.object_render_layouts;
+  assert.equal(policy.audioRouteChanged(claim, undeclared), true, "the server reads the layout");
+});
+
+asyncTest("Safari's create sends the lossless layouts and the installed claim does not reopen", async () => {
+  const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
+  for (const [codec, transport] of [["hevc", "native"], ["h264", "hlsjs"]]) {
+    const player = { fileId: 7, method: "remux", copyHls: true, source: { video_codec: codec }, capsSnapshot: USABLE_CAPS_DOCUMENT };
+    const changes = [];
+    const h = new PlaybackContextFunction("PLAYER", "PlaybackPolicy", "navigator", "changes", [
+      'const PLAYBACK_ID="play", SERVER={}, PLAY_CAPS={acodec:"aac"}, PLAY_OPEN_GATE={current:()=>true};',
+      'const window={MediaSource:{isTypeSupported:t=>/fLaC|ec-3/.test(t)}};',
+      'const document={createElement:()=>({canPlayType:t=>/flac|ec-3/.test(t)?"probably":""})};',
+      'function plannedHlsTransport(hevc){return hevc?"native":"hlsjs";}',
+      'function browserOutputChannelsCached(){return 8;} function qualityForce(){return "auto";}',
+      'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
+      'async function api(url, {body}){return {body};}',
+      'async function requestPlaybackMediaChange(p,change){changes.push(change);return true;}',
+      'async function openContinuousQualitySession(){return null;}',
+      ...["browserAudioCodecs","browserLosslessLayouts","browserHeightSinks","browserAudioSinks","capsDocumentIsUsable","openSession","checkAudioRoute"].map(shippedSource),
+      'return {openSession, checkAudioRoute};',
+    ].join("\n"))(player, policy, navigator, changes);
+    const response = await h.openSession(7, { copy: true });
+    assert.equal(response.body.transport, transport);
+    const flac = response.body.caps.audio_sinks.find(sink => sink.codec === "flac");
+    assert.deepEqual(flac.evidence.lossless_encode_layouts, ["5.1(side)", "7.1"], `${transport} create`);
+    assert.equal(response.body.caps.audio_sinks.some(sink => sink.codec === "pcm_s24le"), transport === "native", `${transport} heights`);
+    // What attaching the response installs (directed-change.js).
+    player.capsSnapshot = { ...player.capsSnapshot, ...player.sessionAudioClaims.get(response) };
+    player.sessionId = "s1";
+    assert.equal(await h.checkAudioRoute(player), false);
+    assert.equal(changes.length, 0, "the check compares the claim for the same engine");
+  }
+});
+
+asyncTest("Safari's create names a copy row only under the audio claim that planned it", async () => {
+  const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
+  const h = new PlaybackContextFunction("PlaybackPolicy", "navigator", [
+    'let PLAYER=null; const PLAYBACK_ID="play", PLAY_CAPS={acodec:"aac"};',
+    "const SERVER={playback_display_aware_auto:true,display_aware_auto_protocol:'route-v1'};",
+    'const window={MediaSource:{isTypeSupported:t=>/fLaC|ec-3/.test(t)}};',
+    'const document={getElementById:()=>null,createElement:()=>({canPlayType:t=>/flac|ec-3/.test(t)?"probably":""})};',
+    'function plannedHlsTransport(hevc){return hevc?"native":"hlsjs";}',
+    'let channels=8; function browserOutputChannelsCached(){return channels;} function qualityForce(){return "auto";} function playQuality(){return "auto";}',
+    'function selectedAudioIndex(){return 0;}',
+    'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
+    'async function api(url, {body}){return {body};}',
+    'async function openContinuousQualitySession(){return null;}',
+    ...["browserAudioCodecs", "browserLosslessLayouts", "browserHeightSinks", "browserAudioSinks", "capsDocumentIsUsable",
+      "qualityCatalogSelectionKey", "qualityCatalogSelectionCurrent", "installQualityCatalogContext", "qualityCandidateNameable",
+      "playbackControlSelection", "qualityMediaIntent", "openSession"].map(shippedSource),
+    'return {set:p=>{PLAYER=p;installQualityCatalogContext(p);return p;},setOutputChannels:n=>{channels=n;},openSession,installQualityCatalogContext,browserAudioCodecs,browserAudioSinks};',
+  ].join("\n"))(policy, navigator);
+  const planned = h.browserAudioSinks(h.browserAudioCodecs(), 8);
+  const player = h.set({ fileId: 7, source: { video_codec: "hevc" }, curSub: -1, burnedSub: null, aoffset: 0,
+    capsSnapshot: { ...USABLE_CAPS_DOCUMENT, audio_sinks: planned }, abr: {}, qualityCandidateId: "copy",
+    qualityCandidates: [{ id: "copy", route: "remux", target_height: 2160 }, { id: "encode", route: "encode", target_height: 1080 }] });
+  const quality = async body => (await h.openSession(7, body)).body.intent.selection.quality;
+  assert.deepEqual(await quality({ copy: true }), { mode: "auto" }, "the decision's copy is another recipe under the HLS claim");
+  player.qualityCandidateId = "encode";
+  assert.deepEqual(await quality({ height: 1080 }), { mode: "auto", candidate_id: "encode", height: 1080 }, "an encode row is the same under both");
+  // The player moved to a stereo output: the encode's AAC layout, and so its id, is another.
+  h.setOutputChannels(6);
+  assert.deepEqual(await quality({ height: 1080 }), { mode: "auto", candidate_id: "encode", height: 1080 }, "AAC is encoded at six channels for six and eight");
+  h.setOutputChannels(2);
+  assert.deepEqual(await quality({ height: 1080 }), { mode: "auto", height: 1080 }, "an output change plans another encode");
+  h.setOutputChannels(8);
+  // What attaching a response installs: its rows were planned under the create's claim.
+  player.qualityCandidateId = "copy";
+  const response = await h.openSession(7, { copy: true });
+  player.capsSnapshot = { ...player.capsSnapshot, ...player.sessionAudioClaims.get(response) };
+  h.installQualityCatalogContext(player);
+  // A later route check may replace the snapshot; the catalogue's own claim stands.
+  player.capsSnapshot = { ...player.capsSnapshot, audio_sinks: planned };
+  assert.deepEqual(await quality({ copy: true }), { mode: "auto", candidate_id: "copy" }, "the same claim keeps the identity");
+});
+
+// From the output check to the create's body, with nothing but the engine and the server faked. What
+// the server said the session delivers is the picture; a cold start leaves autoHeight null.
+asyncTest("an output change reopens an encode at the height and grade it was playing", async () => {
+  const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0" };
+  const reopened = async ({ playing = [1080, "sdr"], player = {}, channels = 2, before = () => {} }) => {
+    const h = new PlaybackContextFunction("PlaybackPolicy", "navigator", [
+      'let PLAYER=null, PENDING_ATTEMPT_REASON=null, sent; const PLAYBACK_ID="play", PLAY_CAPS={acodec:"aac"};',
+      "const SERVER={playback_display_aware_auto:true,display_aware_auto_protocol:'route-v1'};",
+      "const PLAY_OPEN_GATE={current:()=>false};",
+      'const window={MediaSource:{isTypeSupported:()=>false}};',
+      'const document={getElementById:()=>({}),createElement:()=>({canPlayType:()=>""})};',
+      'function plannedHlsTransport(){return "hlsjs";} function qualityForce(){return "auto";} function playQuality(){return "auto";}',
+      'let channels=8; function browserOutputChannelsCached(){return channels;}',
+      'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
+      'function cancelPendingSeek(){} function positionForPlaybackIntent(){return 60;} function playbackChangeRecipeKey(){return "key";}',
+      'function streamGeneration(){return {live:()=>true};} function newAttempt(){} function raisePlaybackSurface(){}',
+      'function beginPlaybackPreparation(){return {run:start=>start(null)};}',
+      'function playbackFileContextForPlayer(p){return p.fileId;} function openSessionRetryingNotYet(id,opts,signal){return openSession(id,opts,signal);}',
+      // The create stays open: what it asked for is the question here.
+      'const asked=new Promise(done=>{sent=done;}); function api(url,{body}){sent(body);return new Promise(()=>{});}',
+      'async function openContinuousQualitySession(){return null;}',
+      ...["browserAudioCodecs", "browserLosslessLayouts", "browserHeightSinks", "browserAudioSinks", "capsDocumentIsUsable",
+        "selectedAudioIndex", "transcodeHeight", "sessionHeight", "transcodeOpts",
+        "qualityCatalogSelectionKey", "qualityCatalogSelectionCurrent", "installQualityCatalogContext", "qualityCandidateNameable", "playingEncodePicture",
+        "playbackControlSelection", "qualityMediaIntent", "openSession",
+        "checkAudioRoute", "requestPlaybackMediaChange", "executePlaybackMediaChange"].map(shippedSource),
+      'return {asked,set:p=>{PLAYER=p;installQualityCatalogContext(p);},output:n=>{channels=n;return checkAudioRoute(PLAYER);},sinks:n=>browserAudioSinks(browserAudioCodecs("hlsjs"),n,"hlsjs")};',
+    ].join("\n"))(policy, navigator);
+    const p = { fileId: 7, sessionId: "s1", method: "transcode", decidedMethod: "transcode", started: true,
+      source: { video_codec: "h264", height: 2160 }, audio: [{ index: 0 }, { index: 1 }], curAudio: 0,
+      curSub: -1, burnedSub: null, aoffset: 0, audioClaimTransport: "hlsjs",
+      deliveredSelection: playing && { sessionId: "s1", selection: { height: playing[0], dynamic_range: playing[1] } },
+      capsSnapshot: { ...USABLE_CAPS_DOCUMENT, audio_sinks: h.sinks(8) }, abr: { requestedCandidateId: "1080-sdr" },
+      autoHeight: null, qualityCandidateId: "1080-sdr",
+      qualityCandidates: [1440, 1080, 720].flatMap(height => ["sdr", "hdr10"].map(grade =>
+        ({ id: `${height}-${grade}`, route: "encode", target_height: height, grade }))), ...player };
+    h.set(p);
+    before(p);
+    h.output(channels);
+    let timer;
+    const body = await Promise.race([h.asked,
+      new Promise((_, no) => { timer = setTimeout(() => no(new Error("no create was sent")), 2000); })]);
+    clearTimeout(timer);
+    assert.equal(body.reopen_reason, "route");
+    assert.equal(body.previous_session_id, "s1");
+    assert.equal("playing" in body, false, "the server refuses fields it does not know");
+    return [body.height, body.hdr10 === true, body.intent.selection.quality];
+  };
+  const kept = (height, hdr10) => [undefined, hdr10, { mode: "auto", height }];
+  assert.deepEqual(await reopened({}), kept(1080, false), "a cold start");
+  assert.deepEqual(await reopened({ playing: [1440, "sdr"], player: { qualityCandidateId: "1440-sdr" } }),
+    kept(1440, false), "1440p stays an Auto ask: a body height of 1440 leaves Auto's policy");
+  assert.deepEqual(await reopened({ playing: [1440, "sdr"], player: { qualityCandidateId: "1440-sdr", autoHeight: 1440 } }),
+    kept(1440, false), "and after an Auto step to it");
+  assert.deepEqual(await reopened({ playing: [1080, "dolby_vision"], player: { qualityCandidateId: "1080-hdr10", requestHdr10: true } }),
+    kept(1080, true), "a processed Dolby Vision encode is an HDR10 row");
+  assert.deepEqual(await reopened({ playing: [1080, "hdr10"], player: { autoHeight: 1080, requestHdr10: false } }),
+    kept(1080, true), "a film that began as a copy and stepped down to HDR10");
+  assert.deepEqual(await reopened({ player: { requestHdr10: true } }), kept(1080, false), "an HDR10 start that stepped down to SDR");
+  assert.deepEqual(await reopened({ before: p => { p.curSub = 3; } }), kept(1080, false), "a subtitle chosen since the catalogue");
+  assert.deepEqual(await reopened({ playing: [1080, "hdr10"], before: p => { p.curAudio = 1; p.qualityCandidates = []; } }),
+    kept(1080, true), "a soundtrack switched without a create");
+  for (const autoHeight of [null, 1080]) assert.deepEqual(await reopened({ playing: [1080, "hdr10"],
+    player: { autoHeight, qualityCandidateId: "1080-hdr10", abr: { requestedCandidateId: "720-hdr10" } } }),
+    kept(1080, true), "a rung Auto is only trying");
+  assert.deepEqual(await reopened({ playing: [1080, "hdr10"], channels: 6,
+    player: { qualityCandidateId: "1080-hdr10", abr: { requestedCandidateId: "720-hdr10" } } }),
+    [undefined, true, { mode: "auto", candidate_id: "1080-hdr10", height: 1080 }], "ids still stand from 7.1 to 5.1: the playing row is named");
+  assert.deepEqual(await reopened({ playing: [1080, "hdr10"], channels: 6 }), kept(1080, true),
+    "a recorded row that is not the playing picture is not named");
+  assert.deepEqual(await reopened({ player: { autoHeight: 720 } }), kept(1080, false), "a stale autoHeight");
+  assert.deepEqual(await reopened({ playing: [2160, "sdr"], player: { qualityCandidateId: "720-hdr10", continuousQuality: { closed: false },
+    continuousQualityPresented: { candidate_id: "720-hdr10" } } }), kept(720, true), "a continuous family shows another row");
+  assert.deepEqual(await reopened({ playing: [720, "sdr"], player: { qualityCandidateId: "1080-hdr10", continuousQuality: { closed: true },
+    continuousQualityPresented: { candidate_id: "1080-hdr10" } } }), kept(720, false), "and says nothing once it is replaced");
+  assert.deepEqual(await reopened({ playing: null }), kept(1080, false), "a rolled-back switch, before its next answer");
+  assert.deepEqual(await reopened({ player: { pendingMediaChange: { height: 720, candidateId: "720-sdr" } } }),
+    [720, false, { mode: "auto", height: 720 }], "a refused quality change is still what the viewer gets next");
+  assert.deepEqual(await reopened({ player: { pendingMediaChange: { height: 720, candidateId: "720-hdr10" } } }),
+    [720, true, { mode: "auto", height: 720 }], "in its own grade");
+});
+
+test("an HLS session re-asks its catalogue under the claim its engine made", () => {
+  const caps = new PlaybackContextFunction([
+    'const SERVER={}, PLAY_CAPS={acodec:"aac"}; function measuredPresentationTarget(){return null;}',
+    'function decodeLimits(){return {};} function hdrDisplayPeakCaps(){return {};}',
+    'function browserOutputChannelsCached(){return 2;} function browserAudioSinks(){return [{codec:"aac",max_channels:2}];}',
+    'function capsDocument(play){return {v:2,display:{},audio:["aac"],audio_sinks:play.audioSinks,audio_sink_version:2};}',
+    shippedSource("currentCapsDocument"), "return currentCapsDocument;"].join("\n"))();
+  const installed = { display: { hdr: false }, audio: ["aac", "flac"], audio_sinks: [{ codec: "flac", max_channels: 8 }], audio_sink_version: 2 };
+  const asked = incumbent => { const { audio, audio_sinks } = caps(incumbent); return { audio, audio_sinks }; };
+  assert.deepEqual(asked({ capsSnapshot: installed, audioClaimTransport: "native" }),
+    { audio: installed.audio, audio_sinks: installed.audio_sinks });
+  const current = { audio: ["aac"], audio_sinks: [{ codec: "aac", max_channels: 2 }] };
+  assert.deepEqual(asked({ capsSnapshot: installed, audioClaimTransport: null }), current, "a file played directly has no engine claim");
+  assert.deepEqual(asked(null), current);
+});
+
+asyncTest("a failed height render reopens once with the lossless bed and keeps heights off for that film", async () => {
+  const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
+  const render = { kind: "encode", codec: "pcm_s24le", channels: 12, layout: "7.1.4" };
+  const state = { changes: [], logs: [], accept: true };
+  const h = new Function("PlaybackPolicy", "navigator", "state", [
+    'let PLAYER=null; const PLAY_CAPS={acodec:"aac"}, PLAY_OPEN_GATE={current:()=>true};',
+    'function plannedHlsTransport(){return "native";} function browserAudioCodecs(){return "aac,flac";}',
+    'function browserOutputChannelsCached(){return 8;} function clientLog(row){state.logs.push(row.event);} function playbackContext(){return {};}',
+    'async function requestPlaybackMediaChange(p,change){state.changes.push({change,sinks:p.capsSnapshot.audio_sinks});if(state.accept)p.sessionId="s2";return state.accept;}',
+    ...["browserLosslessLayouts", "browserHeightSinks", "browserAudioSinks", "playbackHeightRender",
+      "playbackInfoDeliveredAudio", "checkAudioRoute", "replaceFailedHeightRender"].map(shippedSource),
+    'return {set:p=>{PLAYER=p;return p;},replaceFailedHeightRender,browserAudioSinks,checkAudioRoute,playbackInfoDeliveredAudio};',
+  ].join("\n"))(policy, navigator, state);
+  const film = () => h.set({ fileId: 7, sessionId: "s1", method: "remux", copyHls: true, source: { video_codec: "hevc" },
+    audio: [{ index: 1 }], curAudio: 0, deliveredAudio: { action: render }, deliveredAudioFor: { session: "s1", track: 1 },
+    audioClaimTransport: "native", capsSnapshot: { audio_sinks: h.browserAudioSinks("aac,flac", 8, "native") } });
+  const heights = sinks => sinks.some(sink => sink.codec === "pcm_s24le");
+  const p = film();
+  assert.equal(h.playbackInfoDeliveredAudio(p, "PCM 12 ch"), "7.1.4 PCM (object render)");
+  assert.equal(heights(p.capsSnapshot.audio_sinks), true);
+  assert.equal(await h.checkAudioRoute(p), false, "an unchanged output keeps the heights");
+  assert.equal(await h.replaceFailedHeightRender(p), true);
+  assert.equal(state.changes.length, 1);
+  assert.equal(heights(state.changes[0].sinks), false, "the successor asks for the bed");
+  assert.deepEqual([state.changes[0].change.method, state.changes[0].change.copyHls], ["remux", true], "the video stays a copy");
+  assert.equal(await h.replaceFailedHeightRender(p), false, "once per film");
+  assert.equal(await h.checkAudioRoute(p), false, "and the bed's claim is stable");
+  assert.equal(state.changes.length, 1);
+  assert.deepEqual(state.logs, ["height_render_failed"]);
+  const flac = film(); flac.deliveredAudio = { action: { kind: "encode", codec: "flac", channels: 8, layout: "7.1" } };
+  assert.equal(await h.replaceFailedHeightRender(flac), false, "another failure is not the render's");
+  state.accept = false;
+  assert.equal(await h.replaceFailedHeightRender(film()), false, "a refused reopen leaves the ordinary rescue");
+});
+
+asyncTest("a prepared switch to the other engine does not look like an output change", async () => {
+  const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
+  const changes = [];
+  const h = new Function("PlaybackPolicy", "navigator", "changes", [
+    'let PLAYER=null; const PLAY_CAPS={acodec:"aac"}, PLAY_OPEN_GATE={current:()=>true};',
+    'function plannedHlsTransport(hevc){return hevc?"native":"hlsjs";} function browserAudioCodecs(){return "aac,flac";}',
+    'function browserOutputChannelsCached(){return 8;}',
+    'async function requestPlaybackMediaChange(p,change){changes.push(change);return false;}',
+    ...["browserLosslessLayouts", "browserHeightSinks", "browserAudioSinks", "checkAudioRoute"].map(shippedSource),
+    'return {set:p=>{PLAYER=p;return p;},browserAudioSinks,checkAudioRoute};',
+  ].join("\n"))(policy, navigator, changes);
+  // The copy's native claim stays installed; the prepared successor encodes.
+  const p = h.set({ fileId: 7, sessionId: "s2", method: "transcode", copyHls: false, source: { video_codec: "hevc" },
+    audioClaimTransport: "native", capsSnapshot: { audio_sinks: h.browserAudioSinks("aac,flac", 8, "native") } });
+  assert.equal(await h.checkAudioRoute(p), false);
+  assert.equal(changes.length, 0);
+});
+
+test("MSE FLAC is found under the sample entry spelling Safari uses", () => {
+  const video = { createElement: () => ({ canPlayType: () => "" }) };
+  const only = spelling => ({ MediaSource: { isTypeSupported: type => type.includes("avc1") ? type.includes(`,${spelling}"`) : type.includes(`"${spelling}"`) } });
+  const at = SHIPPED_UI.indexOf("const MSE_VIDEO"), end = SHIPPED_UI.indexOf("// Which ladder describes THIS source.", at);
+  for (const spelling of ["fLaC", "flac"]) {
+    const h = new Function("window", "document", [SHIPPED_UI.slice(at, end), shippedSource("mseCodecKey"),
+      shippedSource("mseCanTake"), shippedSource("browserAudioCodecs"), "return {browserAudioCodecs, mseCanTake};"].join("\n"))(only(spelling), video);
+    assert.equal(h.browserAudioCodecs("hlsjs"), "aac,mp3,flac");
+    assert.equal(h.mseCanTake("h264", "flac", 8), true);
+    assert.equal(h.mseCanTake("h264", "aac", 8), false);
+  }
+});
+
 test("direct and progressive claims exclude MSE-only audio and retain native files", () => {
   const build = new Function("window", "document", [
     "function displayIsHdr(){return false;}",
     shippedSource("browserAudioCodecs"),
-    shippedSource("browserAudioSinks"),
+    shippedSource("browserHeightSinks"), shippedSource("browserAudioSinks"),
     shippedSource("buildPlayCaps"),
     shippedSource("capsQuery"),
     "return {buildPlayCaps, browserAudioCodecs, browserAudioSinks, capsQuery};",
@@ -7650,7 +7939,7 @@ asyncTest("local and shared create retries keep the original transport and audio
       'function raisePlaybackSurface(){} function clientLog(){} function playbackContext(){} function playbackRetryDelay(){}',
       'function post(body){bodies.push(body);if(bodies.length===1)throw {streamFailure:{status:503,code:"pending"}};return {bodies};}',
       'function api(url, {body}){return post(body);} const SHARED_DECISION={start:(ctx,body)=>post(body)};',
-      ...["browserAudioCodecs","browserAudioSinks","capsDocumentIsUsable","openSession","openSessionRetryingNotYet"].map(shippedSource),
+      ...["browserAudioCodecs","browserHeightSinks","browserAudioSinks","capsDocumentIsUsable","openSession","openSessionRetryingNotYet"].map(shippedSource),
       'return openSessionRetryingNotYet;',
     ].join("\n"))(player, kind);
     const response = await run(7, { copy: true, split_audio: true }, null, { preparation: {}, context: "open" });
@@ -7671,7 +7960,7 @@ asyncTest("HEVC copy creates use native audio evidence and leave the incumbent u
     'function browserOutputChannelsCached(){return 2;} function qualityForce(){return "auto";}',
     'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
     'async function api(url, {body}){return {body};}',
-    ...["browserAudioCodecs","browserAudioSinks","capsDocumentIsUsable","openSession"].map(shippedSource),
+    ...["browserAudioCodecs","browserHeightSinks","browserAudioSinks","capsDocumentIsUsable","openSession"].map(shippedSource),
     'return openSession;',
   ].join("\n"))(player);
   for (const [copy, codec] of [[true, "ac3"], [false, "eac3"]]) {
@@ -7817,7 +8106,7 @@ asyncTest("native attachment redecides once without inventing a session or adopt
     "function playbackOwnsAttachedMedia(p){return PLAYER===p;}",
     "function browserOutputChannelsCached(){return state.channels;}",
     "function browserAudioCodecs(){throw Error('must not probe MSE');}",
-    shippedSource("browserAudioSinks"),
+    shippedSource("browserHeightSinks"), shippedSource("browserAudioSinks"),
     "async function play(file,title,resume,duration,meta,ticket){",
     "state.calls.push({file,resume,ticket,reason:PENDING_ATTEMPT_REASON,preplay:PLAYER.preplay,offset:PLAYER.aoffset});",
     "if(state.wait)await state.wait;if(!PLAY_OPEN_GATE.current(ticket))return;",
@@ -7870,7 +8159,7 @@ asyncTest("a quiet devicechange reopens the running session once with the new cl
     "const PLAY_OPEN_GATE={current:()=>true};",
     "function browserOutputChannelsCached(){return state.channels;}",
     "function plannedHlsTransport(){return 'hlsjs';}function browserAudioCodecs(){return state.codecs||PLAY_CAPS.acodec;}",
-    shippedSource("browserAudioSinks"),
+    shippedSource("browserHeightSinks"), shippedSource("browserAudioSinks"),
     "function restartPendingPlaybackOpen(p,reason){state.restarts.push(reason);return true;}",
     "async function requestPlaybackMediaChange(p,change){state.changes.push({change,caps:p.capsSnapshot});",
     "  if(state.refuse) return false; p.sessionId='s'+(state.changes.length+1); return true;}",
@@ -8023,7 +8312,7 @@ test("an unavailable output stays unknown in diagnostics while negotiation uses 
     "let BROWSER_OUTPUT_CHANNELS;",
     shippedSource("browserOutputChannels"),
     shippedSource("browserOutputChannelsCached"),
-    shippedSource("browserAudioSinks"),
+    shippedSource("browserHeightSinks"), shippedSource("browserAudioSinks"),
     shippedSource("statsDeviceAudio"),
     "return ()=>[statsDeviceAudio(),browserAudioSinks('aac',browserOutputChannelsCached())[0].max_channels];"
   ].join("\n"))({AudioContext:function(){ probes++; throw new Error("blocked"); }});

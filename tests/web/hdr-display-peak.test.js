@@ -21,14 +21,14 @@ function harness(initial){
   return {...ctx.h,values,requests,ctx};
 }
 test("browser Auto and malformed storage preserve Unknown rather than infer nits",()=>{
-  for(const value of [null,"auto","garbage","0","5000","Infinity","NaN","1600.5"]){
+  for(const value of [null,"auto","garbage","0","700","5001","Infinity","NaN","1600.5"]){
     const h=harness(value),display=h.caps().display;
     assert.equal(display.max_nits,undefined);assert.equal(display.peak_source,undefined);
   }
 });
 test("viewer presets persist locally and the next decision reports their provenance",async()=>{
   const h=harness();
-  for(const value of [400,600,1000,1600,2000,4000]){
+  for(const value of [400,500,600,800,1000,1400,1600,2000,2500,3000,4000,5000]){
     h.save({value:String(value)});const d=await h.decision(1,"auto",null);
     assert.equal(d._capsSnapshot.display.max_nits,value);
     assert.equal(h.requests.at(-1).display.peak_source,"viewer");
@@ -55,6 +55,21 @@ test("comparison clip is an embedded hvc1 MP4 with BT2020 PQ limited-range nclx 
   assert.equal(bytes.toString("ascii",4,8),"ftyp");assert.ok(bytes.includes(Buffer.from("hvc1")));
   const at=bytes.indexOf(Buffer.from("nclx"));assert.ok(at>0);
   assert.equal(bytes.readUInt16BE(at+4),9);assert.equal(bytes.readUInt16BE(at+6),16);assert.equal(bytes.readUInt16BE(at+8),9);assert.equal(bytes[at+10]&128,0);
+});
+test("comparison labels match the generator's steps, include 2500 and 3000, and fit the embedded clip",()=>{
+  const numbers=text=>text.split(",").map(value=>Number(value.trim()));
+  const page=fs.readFileSync(root+"pages/settings-playback.js","utf8");
+  const labels=numbers(page.match(/class="hdr-peak-labels">\$\{\[([\d,]+)\]\.map\(/)[1]);
+  const steps=numbers(fs.readFileSync("scripts/generate-hdr-peak-pattern","utf8").match(/^STEPS = \(([^)]+)\)$/m)[1]);
+  assert.deepEqual(labels,steps);
+  // The generator draws 128 pixels per step; the coded width shows how many steps the embedded clip holds.
+  const bytes=Buffer.from(page.match(/HDR_PEAK_PATTERN_URI="data:video\/mp4;base64,([^"]+)"/)[1],"base64");
+  assert.equal(bytes.readUInt16BE(bytes.indexOf(Buffer.from("hvc1\0\0\0\0\0\0"))+28),128*steps.length);
+  // Regenerated clip: update this hash together with STEPS and the documented code values.
+  assert.equal(require("node:crypto").createHash("sha256").update(bytes).digest("hex"),"582008e21fc83b504919ff59b33f50fa560831dba952d0029e45a5c86856f066");
+  assert.deepEqual(steps,[100,200,400,600,1000,1600,2000,2500,3000,4000]);
+  // A table would be restacked by the phone settings layout and slide off its columns.
+  assert.match(fs.readFileSync(root+"app.css","utf8"),/\.hdr-peak-labels\{[^}]*grid-auto-columns:minmax\(0,1fr\)/);
 });
 
 test("full-play quality reload passes its captured peak to the decision",async()=>{
@@ -120,4 +135,30 @@ test("a learned-limit transcode keeps the replaced decision's source-video range
   assert.equal(decision.method,"transcode");
   assert.equal(decision._sourceVideoRange,"hdr10",
     "the server already said what the unchanged source delivers; Original must not lose it");
+});
+
+test("the native helper and every client use exactly the server's display targets",()=>{
+  const list=(file,pattern)=>{
+    const match=fs.readFileSync(file,"utf8").match(pattern);
+    assert.ok(match,`${file}: ${pattern}`);return match[1].match(/\d+/g).map(Number);
+  };
+  const server=list("crates/plurx-core/src/transcode/dv_processing/display_target.rs",/DISPLAY_TARGET_BUCKETS: \[u32; \d+\] = \[([^\]]+)\]/);
+  assert.ok(server.includes(3000));
+  assert.deepEqual(server,[...server].sort((a,b)=>a-b));
+  const copies={
+    "web menu":list(root+"pages/settings-playback.js",/\["auto","Auto \(unknown\)"\],\.\.\.\[([\d,]+)\]/),
+    "web save":list(root+"pages/settings-playback.js",/\["auto",("400"[^\]]*)\]\.includes/),
+    "web caps":list(root+"player/decode-tiers.js",/\[([\d,]+)\]\.includes\(peak\)/),
+    "web report":list(root+"detail/dynamic-range.js",/sdr\?\[100\]:\[([\d,]+)\]/),
+    "linux report":list("clients/linux-player/plurx_player/badges.py",/HDR_DISPLAY_TARGETS = \(([^)]+)\)/),
+  };
+  // The helper refuses a policy whose target it does not list; 100 is its SDR target.
+  const helper=list("tools/dv_processing/display_target.h",/buckets\[\] = \{([^}]+)\}/);
+  assert.deepEqual(helper,[100,...server],"native helper");
+  for(const [name,values] of Object.entries(copies))assert.deepEqual(values,server,name);
+  // Android and Apple build their report check from the same enum as the menu.
+  const kotlin=fs.readFileSync("clients/android/app/src/main/java/tv/plurx/app/data/ViewerPreferences.kt","utf8");
+  assert.deepEqual([...kotlin.matchAll(/\bN(\d+)\("\1", "\1 nits", \1\)/g)].map(m=>Number(m[1])),server,"android");
+  const swift=fs.readFileSync("clients/apple/Sources/Models.swift","utf8");
+  assert.deepEqual([...swift.matchAll(/case nits(\d+) = "\1"/g)].map(m=>Number(m[1])),server,"apple");
 });

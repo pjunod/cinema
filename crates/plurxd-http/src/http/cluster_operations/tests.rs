@@ -1720,6 +1720,87 @@ fn supervisor_commands_require_an_active_and_fully_drained_preparation() {
     assert_eq!(response.media.owned_work, unknown);
 }
 
+/// An ended Live TV session that copied its video holds no encoder permit and
+/// is in no session map. Its FFmpeg still runs until the exit is confirmed, so
+/// a restart waits for it; leaving maintenance keeps the process that owns it
+/// and does not.
+#[tokio::test]
+async fn an_unreaped_live_tv_copy_process_blocks_a_restart_but_not_a_maintenance_resume() {
+    let state = crate::http::source_actor_test_state();
+    let drained = |snapshot: (usize, OwnedWorkInventory, _)| {
+        let (sessions, owned, drain) = snapshot;
+        assert_eq!(
+            sessions, 0,
+            "never reported as a session somebody could stop"
+        );
+        media_drain_status(sessions, owned, drain)
+    };
+    assert!(drained(local_media_drain_snapshot(&state).await).drained);
+
+    state.live_tv.test_set_orphans(1, 0);
+    let media = drained(local_media_drain_snapshot(&state).await);
+    assert!(!media.drained);
+    assert!(media.restart_commands.is_empty());
+    assert_eq!(
+        media.owned_work,
+        OwnedWorkInventory::Known {
+            counts: OwnedWorkCounts {
+                live_tv_unreaped_processes: 1,
+                ..OwnedWorkCounts::default()
+            }
+        }
+    );
+    let (sessions, resume) = local_media_drain_snapshot_for_maintenance_resume(&state).await;
+    assert_eq!(sessions, 0);
+    assert!(resume.drained);
+
+    state.live_tv.test_set_orphans(0, 0);
+    assert!(drained(local_media_drain_snapshot(&state).await).drained);
+
+    // Only a directory is left: nothing runs, and the next start sweeps it.
+    state.live_tv.test_set_orphans(0, 1);
+    assert!(drained(local_media_drain_snapshot(&state).await).drained);
+}
+
+/// A failed cleanup counts the orphan before its session leaves the map. Read
+/// the other way round, a handover between the two reads shows in neither.
+#[test]
+fn the_fenced_drain_snapshot_reads_sessions_before_owned_work() {
+    let fenced = include_str!("../cluster_operations.rs")
+        .split_once("async fn local_media_drain_snapshot_in_scope(")
+        .expect("drain snapshot")
+        .1
+        .split_once("fn media_drain_status(")
+        .expect("drain snapshot end")
+        .0
+        .split_once(".drain_status_with_owned_work(")
+        .expect("fenced reads")
+        .1;
+    assert!(
+        fenced
+            .find("local_media_sessions(state).await")
+            .expect("fenced session read")
+            < fenced
+                .find("local_owned_work_inventory(state, scope)")
+                .expect("fenced owned-work read")
+    );
+}
+
+#[test]
+fn an_older_peers_owned_work_without_the_live_tv_count_still_parses() {
+    let mut wire = serde_json::to_value(OwnedWorkInventory::Known {
+        counts: OwnedWorkCounts::default(),
+    })
+    .expect("inventory");
+    assert!(wire["counts"]
+        .as_object_mut()
+        .expect("counts")
+        .remove("live_tv_unreaped_processes")
+        .is_some());
+    let parsed: OwnedWorkInventory = serde_json::from_value(wire).expect("older inventory");
+    assert!(parsed.is_empty());
+}
+
 #[test]
 fn restart_preparation_claims_and_releases_the_replicated_outage_slot() {
     let source = include_str!("../cluster_operations.rs")
@@ -2630,6 +2711,100 @@ fn test_observations(membership: &MembershipStatus) -> Vec<ClusterNodeObservatio
         .collect()
 }
 
+fn replacement_codes(
+    membership: &MembershipStatus,
+    target: &str,
+    change: impl Fn(&mut [ClusterNodeObservation]),
+) -> Vec<(String, Option<String>)> {
+    let mut observations = test_observations(membership);
+    change(&mut observations);
+    replacement::replacement_blockers(membership, &observations, target)
+        .into_iter()
+        .map(|finding| (finding.code, finding.node_id))
+        .collect()
+}
+
+#[test]
+fn every_voter_of_a_healthy_cluster_may_be_replaced_whichever_leads() {
+    let membership = test_membership("node-1", 3);
+    // node-1 leads. The rollout verdict would name node-2 and nobody else.
+    for target in ["node-1", "node-2", "node-3"] {
+        let codes = replacement_codes(&membership, target, |rows| {
+            for row in rows {
+                if row.membership.node_id == target {
+                    let status = row.status.as_mut().expect("status");
+                    status.media.local_active_sessions = 3;
+                    status.media.drained = false;
+                }
+            }
+        });
+        assert_eq!(codes, [], "{target}");
+    }
+}
+
+#[test]
+fn a_second_voter_is_refused_until_the_first_is_ready_again() {
+    let membership = test_membership("node-2", 3);
+    let on_first = |change: fn(&mut ClusterNodeObservation)| {
+        replacement_codes(&membership, "node-2", |rows| change(&mut rows[0]))
+    };
+    let first = |code: &str| (code.to_owned(), Some("node-1".to_owned()));
+    assert_eq!(
+        on_first(|row| {
+            row.observation = ObservationState::Unreachable;
+            row.status = None;
+        }),
+        [first("voter_not_observed")]
+    );
+    assert_eq!(
+        on_first(|row| row.status.as_mut().expect("status").serving.ready = false),
+        [first("voter_not_ready")]
+    );
+    assert_eq!(
+        on_first(|row| {
+            row.status
+                .as_mut()
+                .expect("status")
+                .media
+                .new_admissions_blocked = true;
+        }),
+        [first("restart_preparation_active")]
+    );
+    assert_eq!(
+        on_first(|row| {
+            row.status.as_mut().expect("status").raft.apply_lag_entries = Some(4);
+        }),
+        [first("apply_lag_not_zero")]
+    );
+    assert_eq!(on_first(|_| {}), []);
+}
+
+#[test]
+fn a_broken_server_may_always_be_replaced_when_the_others_are_ready() {
+    // The two-voter cluster cannot keep its quorum through any restart; asking
+    // for one would refuse every deploy for ever.
+    for voters in [2, 3] {
+        let membership = test_membership("node-1", voters);
+        let codes = replacement_codes(&membership, "node-1", |rows| {
+            let status = rows[0].status.as_mut().expect("status");
+            status.serving.ready = false;
+            status.raft.sample_valid = false;
+            status.raft.apply_lag_entries = None;
+            status.raft.leader_id = None;
+        });
+        assert_eq!(codes, [], "{voters} voters");
+    }
+}
+
+#[test]
+fn voters_that_disagree_on_the_leader_refuse_a_replacement() {
+    let membership = test_membership("node-1", 3);
+    let codes = replacement_codes(&membership, "node-1", |rows| {
+        rows[2].status.as_mut().expect("status").raft.leader_id = Some(2);
+    });
+    assert_eq!(codes, [("leader_term_disagreement".to_owned(), None)]);
+}
+
 fn test_replication_status() -> plurx_core::cluster::migration::status::ReplicationStatus {
     serde_json::from_value(serde_json::json!({
         "backend": "replicated",
@@ -3396,6 +3571,7 @@ fn placement_view_names_each_node_and_why_it_cannot_own() {
         nodes,
         verdict,
         maintenance: Vec::new(),
+        replica_check: None,
     };
     let mut peers = BTreeMap::new();
     peers.insert("node-2".to_owned(), None);
@@ -3445,6 +3621,7 @@ fn local_placement_view_reports_an_unavailable_egress() {
         nodes,
         verdict,
         maintenance: Vec::new(),
+        replica_check: None,
     };
     let mut local = placement_test_snapshot("node-1");
     local.egress_pressure = crate::media_pool::PressureBand::Unavailable;
@@ -3460,6 +3637,64 @@ fn local_placement_view_reports_an_unavailable_egress() {
         .expect("placement fixture");
     assert!(!view.eligible_owner);
     assert_eq!(view.reason.as_deref(), Some("egress_unavailable"));
+}
+
+#[test]
+fn a_replica_check_names_the_node_and_table_and_never_blocks_a_restart() {
+    use plurx_core::cluster::replica_check::{StoredResult, TableDigest};
+
+    let membership = test_membership("node-1", 3);
+    let nodes = test_observations(&membership);
+    let verdict = rollout_verdict(&membership, &nodes);
+    let mut aggregate = ClusterOperationsAggregate {
+        schema_version: 1,
+        observed_at_unix_ms: 1_000,
+        membership,
+        nodes,
+        verdict,
+        maintenance: Vec::new(),
+        replica_check: None,
+    };
+    let answer = |content: &str| StoredResult {
+        applied_index: 7,
+        tables: BTreeMap::from([("settings".to_owned(), TableDigest(4, content.to_owned()))]),
+    };
+    let mut check = StoredCheck {
+        id: 1,
+        requested_at_ms: 900,
+        asked: ["node-1", "node-2", "node-3"].map(str::to_owned).into(),
+        results: BTreeMap::from([
+            ("node-1".to_owned(), answer("a")),
+            ("node-2".to_owned(), answer("a")),
+            ("node-3".to_owned(), answer("a")),
+        ]),
+    };
+
+    let mut equal = aggregate.clone();
+    annotate_replica_check(&mut equal, std::slice::from_ref(&check));
+    assert_eq!(equal.verdict.warnings, aggregate.verdict.warnings);
+    assert_eq!(
+        equal.replica_check.expect("a report").state,
+        ReplicaCheckState::Complete
+    );
+
+    check.results.insert("node-3".to_owned(), answer("b"));
+    let blockers = aggregate.verdict.blockers.clone();
+    annotate_replica_check(&mut aggregate, &[check.clone()]);
+    let warning = aggregate.verdict.warnings.last().expect("a warning");
+    assert_eq!(warning.code, "replica_rows_differ");
+    assert_eq!(warning.node_id.as_deref(), Some("node-3"));
+    assert!(warning
+        .message
+        .contains("settings (4 rows, different content)"));
+    assert_eq!(aggregate.verdict.blockers, blockers);
+
+    check.results.remove("node-3");
+    aggregate.observed_at_unix_ms = 10 * 60 * 60 * 1000;
+    annotate_replica_check(&mut aggregate, &[check]);
+    let warning = aggregate.verdict.warnings.last().expect("a warning");
+    assert_eq!(warning.code, "replica_check_incomplete");
+    assert_eq!(warning.node_id.as_deref(), Some("node-3"));
 }
 
 #[tokio::test]
@@ -3618,6 +3853,7 @@ async fn local_operations_reads_cached_worker_capacity_and_never_refreshes_it() 
     sample.children = vec!["private process purpose".into()];
     sample.child_count = 1;
     sample.analysis_engine = Some("a".repeat(64));
+    sample.analysis_build = Some("private build".into());
     state.peer_status_cache.store_local_workers(sample);
     state
         .store
@@ -3632,6 +3868,7 @@ async fn local_operations_reads_cached_worker_capacity_and_never_refreshes_it() 
     );
     assert!(workers.children.is_empty());
     assert!(workers.analysis_engine.is_none());
+    assert!(workers.analysis_build.is_none());
     assert_eq!(workers.child_count, 1);
     tokio::time::advance(PEER_STATUS_CACHE_TTL).await;
     assert!(

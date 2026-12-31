@@ -202,6 +202,11 @@ val Palette: ViewerColors
 val VideoChrome: ViewerColors
     @Composable @ReadOnlyComposable get() = LocalVideoChromeColors.current
 
+/** For controls that lie over a picture: the same roles, from the theme's dark palette whatever the room setting. */
+@Composable
+internal fun OverPicture(content: @Composable () -> Unit) =
+    androidx.compose.runtime.CompositionLocalProvider(LocalViewerColors provides VideoChrome, content = content)
+
 private fun typography(theme: ThemeId): Typography {
     val family = if (theme == ThemeId.Terminal) FontFamily.Monospace else FontFamily.SansSerif
     return Typography(

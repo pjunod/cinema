@@ -27,10 +27,10 @@ from test_status_pr_claims import STATUS_PAGES
 
 ROOT = Path(__file__).resolve().parents[2]
 STATUS = ROOT / "docs/status/STATUS.md"
-# Five recent efforts in full plus one index row per moved section. Lowered
-# from 400 on 2026-10-17 so the page an agent reads at the start of a session
-# stays small; when an append crosses it, move the oldest effort out.
-MAX_LINES = 180
+# One line per open effort, plus the header and a link to the index of moved
+# efforts. The page an agent reads at the start of a session stays small; when
+# an append crosses this, move the oldest effort out.
+MAX_LINES = 100
 
 
 def _fold_module():

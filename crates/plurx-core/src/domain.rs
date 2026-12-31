@@ -156,8 +156,8 @@ impl ItemKind {
         }
     }
 
-    /// Whether an item of this kind carries a `resolution` — the best file
-    /// height, which the grid badges and the `resolution` sort ranks by.
+    /// Whether an item of this kind carries a `resolution` — the best
+    /// standard file height, which the grid badges and the `resolution` sort ranks by.
     ///
     /// Movies and home videos only. A photo is probed and has a real height,
     /// but a pixel count on a still is not the playback resolution the badge
@@ -730,7 +730,7 @@ impl ScanType {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct MediaFile {
     pub id: i64,
     pub item_id: i64,

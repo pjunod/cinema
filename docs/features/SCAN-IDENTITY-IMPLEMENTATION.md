@@ -20,6 +20,40 @@ operation against fixtures; production apply requires the concrete reviewed
 dry run and operator authorization. Do not interrupt implementation to seek
 permission for the routine decisions specified below.
 
+## Mixed-name series and duplicate safeguards (2026-12-29)
+
+This section supersedes the earlier direct-only directory rule and the
+survivor-wins watch policy. Scanner and repair use the same episode parser.
+`Season 01`, `Series 01`, `S01` and one episode release wrapper under a
+season resolve to the below-root show folder. Flat files require a title
+anchor, an explicit series ID, or a dedicated folder marked with a regular
+`tvshow.nfo`. A mixed flat collection cannot supply series identity on its own.
+A root names only the files that have no title in their name or folders, and is
+never directory evidence. A targeted series ID resolves its owner in the library
+before episode placement.
+
+Weak evidence ranks owners. It never skips a file:
+
+- The file's own episode marker wins. A release folder that contradicts it is
+  reported. A pack folder (`S01E01-E10`) covers its episodes, and a loose number
+  in a folder (`Reno 911!`) counts only when the file has no marker.
+- A year that spells the title (`1923`, `Space 1999`) is not a release year, and
+  a later season's year is that season's air year.
+- A release year more than one year from the show's (or the folder's) is another
+  production of the title, and stays a separate show. Inside a season folder this
+  applies to the first season only.
+- Only a different known provider ID excludes a directory owner. Among existing
+  duplicates the scan prefers the supplied ID, then the exact year, then the
+  season's owner, then the oldest, and reports the duplicate for repair.
+
+Use the [admin repair preview](../API.md#66-bounded-show-identity-repair)
+for already indexed splits, or **Settings › Libraries › Find duplicates**, which
+lists the groups and runs that preview and apply. Include every owner. Distinct playback states,
+conflicting provider identities and inconsistent episode coordinates block
+apply. The admin acknowledgement cannot discard history. Provider-bearing
+owners survive at show, season and episode level, or the preview blocks.
+There is no background catalogue rewrite.
+
 ## 1. Outcome and boundaries
 
 The completed effort must establish these invariants:

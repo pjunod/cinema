@@ -1,11 +1,15 @@
 //! Admin-only preview, status and apply surface for bounded show repair.
 
-use axum::extract::{Path, State};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
+use plurx_core::domain::LibraryKind;
 use plurx_core::store::{
-    plan_identity_repair, IdentityRepairOutcome, IDENTITY_REPAIR_SHOWS_MAX,
-    IDENTITY_REPAIR_SHOWS_MIN,
+    find_duplicate_shows, plan_identity_repair, DuplicateShowGroup, IdentityRepairBlocker,
+    IdentityRepairOutcome, IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -164,6 +168,180 @@ fn state_json(entry: &CachedPlan) -> Value {
         "expected_after_counts": plan.expected_after_counts,
         "file_availability": plan.file_availability,
     })
+}
+
+/// Each listed group costs one repair snapshot, so a page stays small.
+const DUPLICATE_PAGE_DEFAULT: usize = 10;
+const DUPLICATE_PAGE_MAX: usize = 25;
+/// A slow store ends the page early; `next` continues from there.
+const DUPLICATE_PAGE_TIME: Duration = Duration::from_secs(15);
+/// Long enough to tell groups apart, short enough for a query string.
+const DUPLICATE_CURSOR_IDS: usize = IDENTITY_REPAIR_SHOWS_MAX;
+
+#[derive(Deserialize)]
+pub(crate) struct DuplicatesQuery {
+    limit: Option<usize>,
+    after: Option<String>,
+}
+
+/// `folder:12,40`: the last group already listed.
+type DuplicateKey = (Vec<i64>, String);
+
+fn duplicate_key(group: &DuplicateShowGroup) -> DuplicateKey {
+    let mut ids = group.show_ids();
+    ids.truncate(DUPLICATE_CURSOR_IDS);
+    (ids, group.reason.as_str().to_owned())
+}
+
+fn encode_duplicate_key((ids, reason): &DuplicateKey) -> String {
+    let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>();
+    format!("{reason}:{}", ids.join(","))
+}
+
+fn parse_duplicate_key(value: &str) -> Result<DuplicateKey, ApiError> {
+    let parsed = value.split_once(':').and_then(|(reason, ids)| {
+        let ids = ids
+            .split(',')
+            .map(|id| id.parse::<i64>().ok().filter(|id| *id > 0))
+            .collect::<Option<Vec<_>>>()?;
+        (matches!(reason, "folder" | "provider") && ids.len() <= DUPLICATE_CURSOR_IDS)
+            .then(|| (ids, reason.to_owned()))
+    });
+    parsed.ok_or_else(|| ApiError::BadRequest("after is not a cursor from this list".to_owned()))
+}
+
+/// Many files can hit one blocker. List each reason once, with its first
+/// example and how often it occurred.
+fn blocker_summary(blockers: &[IdentityRepairBlocker]) -> Vec<Value> {
+    let mut by_code = BTreeMap::<&str, (&str, usize)>::new();
+    for blocker in blockers {
+        by_code
+            .entry(&blocker.code)
+            .or_insert((&blocker.detail, 0))
+            .1 += 1;
+    }
+    by_code
+        .into_iter()
+        .map(|(code, (detail, count))| json!({"code": code, "detail": detail, "count": count}))
+        .collect()
+}
+
+/// Would this group merge right now? The same snapshot and planner a preview
+/// uses, without caching a plan or changing a row.
+async fn duplicate_group_json(
+    state: &AppState,
+    library_id: i64,
+    group: &DuplicateShowGroup,
+) -> Result<Value, ApiError> {
+    let show_ids = group.show_ids();
+    let one = |code: &str, detail: &str| {
+        vec![IdentityRepairBlocker {
+            code: code.to_owned(),
+            detail: detail.to_owned(),
+        }]
+    };
+    let plan = || async {
+        state
+            .store
+            .identity_repair_snapshot(library_id, &show_ids)
+            .await
+            .and_then(plan_identity_repair)
+    };
+    let changed = |error: &plurx_core::error::StoreError| {
+        error.to_string().contains("changed during preview")
+    };
+    let blockers = if show_ids.len() > IDENTITY_REPAIR_SHOWS_MAX {
+        one("repair_too_large", "one repair combines at most 32 shows")
+    } else if let Some(blocker) = group.certain_blocker() {
+        vec![blocker]
+    } else {
+        let mut planned = plan().await;
+        // Someone watching a listed show moves its progress between reads.
+        if planned.as_ref().is_err_and(changed) {
+            planned = plan().await;
+        }
+        match planned {
+            Ok(plan) => plan.blockers,
+            Err(error) if changed(&error) => one(
+                "changed_while_checking",
+                "the shows changed while they were being checked",
+            ),
+            Err(error) if error.to_string().contains("repair_too_large") => one(
+                "repair_too_large",
+                "the shows have more episodes or files than one repair may move",
+            ),
+            Err(error) => return Err(store_error(error)),
+        }
+    };
+    Ok(json!({
+        "reason": group.reason.as_str(),
+        "show_ids": show_ids.iter().map(i64::to_string).collect::<Vec<_>>(),
+        "shows": group.shows.iter().map(|show| json!({
+            "id": show.identity.id.to_string(),
+            "title": show.identity.title,
+            "year": show.identity.year,
+            "tmdb_id": show.identity.tmdb_id,
+            "imdb_id": show.identity.imdb_id,
+            "folders": show.folders,
+            "episodes": show.episodes,
+            "files": show.files,
+        })).collect::<Vec<_>>(),
+        "status": if blockers.is_empty() { "ready" } else { "blocked" },
+        "blockers": blocker_summary(&blockers),
+    }))
+}
+
+/// Shows in one library that look like one series. Reads only.
+pub(crate) async fn duplicates(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+    Path(library_id): Path<i64>,
+    Query(query): Query<DuplicatesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let after = query
+        .after
+        .as_deref()
+        .map(parse_duplicate_key)
+        .transpose()?;
+    let limit = query
+        .limit
+        .unwrap_or(DUPLICATE_PAGE_DEFAULT)
+        .clamp(1, DUPLICATE_PAGE_MAX);
+    let library = state
+        .store
+        .get_library(library_id)
+        .await?
+        .ok_or(ApiError::NotFound("library"))?;
+    if library.kind != LibraryKind::Shows {
+        return Err(ApiError::BadRequest(
+            "only a Shows library can have duplicate shows".to_owned(),
+        ));
+    }
+    let evidence = state.store.show_identity_evidence(library_id).await?;
+    // Parsing every path in a large library is too long for an async worker.
+    let groups =
+        tokio::task::spawn_blocking(move || find_duplicate_shows(evidence, &library.paths))
+            .await
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let total = groups.len();
+    // Sorted by the same key, so everything already listed is a prefix.
+    let mut at = after.map_or(0, |after| {
+        groups.partition_point(|group| duplicate_key(group) <= after)
+    });
+    let started = tokio::time::Instant::now();
+    let mut page = Vec::new();
+    while at < total
+        && page.len() < limit
+        && (page.is_empty() || started.elapsed() < DUPLICATE_PAGE_TIME)
+    {
+        page.push(duplicate_group_json(&state, library_id, &groups[at]).await?);
+        at += 1;
+    }
+    let next =
+        (at > 0 && at < total).then(|| encode_duplicate_key(&duplicate_key(&groups[at - 1])));
+    Ok(Json(
+        json!({ "groups": page, "total": total, "next": next }),
+    ))
 }
 
 pub(crate) async fn preview(
@@ -367,6 +545,7 @@ mod tests {
         let snapshot = IdentityRepairSnapshot {
             library_id: 9,
             library_kind: "shows".to_owned(),
+            library_anime: false,
             library_paths: r#"["/media"]"#.to_owned(),
             input_show_ids: vec![1, 2],
             items: Vec::new(),

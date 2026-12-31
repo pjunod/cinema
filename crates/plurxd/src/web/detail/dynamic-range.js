@@ -139,7 +139,7 @@ function effectiveHdrProcessing(report,generation,delivered){
     ||!report.applied_operations.every(op=>typeof op==='string'?op.length>0&&op.length<=64
       :op&&typeof op==='object'&&Object.keys(op).length===1
         &&op.DisplayTargetMapping&&Object.keys(op.DisplayTargetMapping).length===1
-        &&(sdr?[100]:[400,600,1000,1600,2000,4000]).includes(op.DisplayTargetMapping.nits))
+        &&(sdr?[100]:[400,500,600,800,1000,1400,1600,2000,2500,3000,4000,5000]).includes(op.DisplayTargetMapping.nits))
     ||sdr&&(!report.applied_operations.includes('Bt709Gamma24Conversion')||!report.applied_operations.some(op=>op?.DisplayTargetMapping?.nits===100))
     ||p81&&(!report.applied_operations.includes('LinearNlqResidual')||report.applied_operations.some(op=>op?.DisplayTargetMapping))) return null;
   return report;
@@ -203,9 +203,11 @@ function enhancementStatusFromWire(raw,generation){
 }
 function nextEnhancementStatus(previous,status,processing,expectsFel,acceptedReply=false){
   if(processing&&(!expectsFel||processing.fel_contributed===true)) return null;
-  // A successful reply can retire a wait that never reached preparation.
+  // A successful reply can retire a wait that never reached preparation,
+  // including one for capacity, whose reason no longer holds.
   // Preparing can span publication and the later presentation receipt.
-  if(acceptedReply&&!status&&(previous?.stage==="first_frame"||previous?.stage==="qualifying")) return null;
+  if(acceptedReply&&!status&&(previous?.stage==="first_frame"||previous?.stage==="qualifying"
+    ||previous?.reason_code==="capacity_busy")) return null;
   // A server preparation update can arrive after this browser refused the
   // same handoff. A newly accepted offer sets its own status directly.
   if(previous?.stage==="declined"&&previous.client_decline&&status?.stage!=="declined") return previous;
@@ -220,6 +222,7 @@ function setPlayerEnhancementStatus(p,status){
   if(typeof PLAYER!=="undefined"&&p===PLAYER&&typeof renderPlayerInfo==="function") renderPlayerInfo();
 }
 const PREPARED_ENHANCEMENT_FAILURES={
+  offer_expired:"The enhanced stream was not ready before the server's time limit for it.",
   offer_unbound:"The enhanced stream offered for this shared playback could not be accepted.",
   attach_failed:"The browser could not attach the enhanced stream.",
   playlist_parse_error:"The browser could not read the enhanced stream’s playlist.",
@@ -277,6 +280,9 @@ function enhancementStagesHtml(status){
 let ENHANCEMENT_STAGES_OPEN=false;
 function playerEnhancementChip(p){
   const status=p&&p.enhancementStatus;
+  // The scan settled an optional layer check. Playback info carries the
+  // explanation. Keep the terminal status so a previous wait stays cleared.
+  if(status?.stage==="declined"&&status.reason_code==="dv_no_full_layer") return "";
   if(status?.stage==="declined"){
     const reason=status.reason||"The current picture will continue without this enhancement.";
     return `<details class="enh-stages"${ENHANCEMENT_STAGES_OPEN?" open":""} ontoggle="ENHANCEMENT_STAGES_OPEN=this.open"><summary class="vbadge enh" aria-label="Enhancement declined; show reason">Enhancement · declined</summary><div class="enh-pop"><p class="enh-reason">${esc(reason)}</p></div></details>`;
@@ -428,7 +434,12 @@ function playerRangeBadge(f){
     text:same||!badge?mark:`${base} → ${mark}`,arrow:same||!badge?null:mark,
     full:`${detail} · display output unverified`,aria:detail,panel:detail};
 }
-function premiumAudio(f){ const cs=(f.audio_streams||[]).map(a=>(a.codec||'').toLowerCase());
+// Object audio by the server's probe fact (API.md, `object_audio`). A track's
+// title is only what someone typed, so it never decides this.
+function objectAudioName(value){ return value==='truehd_atmos'||value==='eac3_joc'?'Dolby Atmos':value==='dts_x'?'DTS:X':null; }
+function premiumAudio(f){ const streams=f.audio_streams||[], cs=streams.map(a=>(a.codec||'').toLowerCase());
+  const objects=streams.map(a=>objectAudioName(a.object_audio)).find(Boolean);
+  if(objects) return objects==='Dolby Atmos'?'Atmos':objects;
   if(cs.some(c=>c.includes('truehd'))) return 'TrueHD';
   if(cs.some(c=>c.includes('dts'))) return 'DTS';
   if(cs.some(c=>c.includes('eac3'))) return 'DD+';
@@ -447,9 +458,9 @@ function specBadges(f){
 }
 function playbackAudioChip(a){
   if(!a) return null;
-  const codec=(a.codec||'').toLowerCase(), title=a.title||'';
+  const codec=(a.codec||'').toLowerCase(), objects=objectAudioName(a.object_audio);
   let mark='', full='';
-  if(/atmos/i.test(title)){ mark='ATMOS'; full='Dolby Atmos'; }
+  if(objects){ mark=objects==='Dolby Atmos'?'ATMOS':objects; full=objects; }
   else if(codec==='eac3'||codec==='e-ac-3'){ mark='DD+'; full='Dolby Digital Plus'; }
   else if(codec==='ac3'||codec==='ac-3'){ mark='DD'; full='Dolby Digital'; }
   else if(codec==='truehd'){ mark='TRUEHD'; full='Dolby TrueHD'; }

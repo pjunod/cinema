@@ -27,7 +27,8 @@ use super::background_jobs::{
 };
 use crate::error::StoreError;
 use crate::transcode::{
-    dv_refit::{QuantisedCurves, ServableCurves},
+    dv_processing::{dv_title_pairing_identity, el_pairing_refusal_message, DvTitlePairing},
+    dv_refit::{QuantisedCurves, ServableCurves, FIT_VERSION},
     dv_refit_quick::outranked_by,
 };
 
@@ -167,6 +168,51 @@ impl RefitTitle {
             && (0..=MAX_SCENES as i64).contains(&self.scene_count)
             && self.frames >= 0
             && (self.verdict != RefitVerdict::Refused || self.scene_count == 0)
+    }
+
+    /// What this record proves about the layer pairing of one source's video
+    /// stream, for this node's helper. Only a pass that paired exactly the
+    /// pictures the complete title scan counted (`decoded_frames`) proves the
+    /// title; a content refusal says nothing about pairing.
+    /// Only the current full fit counts: a quick fit decodes a sample of the
+    /// title yet records every frame.
+    pub fn pairing(
+        &self,
+        source_size: i64,
+        source_mtime: i64,
+        video_index: i64,
+        helper_identity: &str,
+        decoded_frames: Option<u64>,
+    ) -> DvTitlePairing {
+        if (self.source_size, self.source_mtime, self.video_index)
+            != (source_size, source_mtime, video_index)
+            || self.helper_identity != helper_identity
+            || self.fit_version != FIT_VERSION
+        {
+            return DvTitlePairing::Unproven;
+        }
+        if self.verdict == RefitVerdict::Refused {
+            return self
+                .reason
+                .as_deref()
+                .and_then(el_pairing_refusal_message)
+                .map_or(DvTitlePairing::Unproven, |reason| DvTitlePairing::Refused {
+                    reason: reason.to_owned(),
+                });
+        }
+        if self.frames <= 0 || u64::try_from(self.frames).ok() != decoded_frames {
+            return DvTitlePairing::Unproven;
+        }
+        DvTitlePairing::Proven {
+            identity: dv_title_pairing_identity(
+                self.source_size,
+                self.source_mtime,
+                self.video_index,
+                &self.helper_identity,
+                self.frames,
+                &self.curve_digest,
+            ),
+        }
     }
 }
 
@@ -416,6 +462,7 @@ pub struct RefitCurveTable {
     pub title: RefitTitle,
     /// When the file's next table replaced this one; `None` while current.
     pub superseded_at_ms: Option<i64>,
+    pub created_at_ms: i64,
     pub scenes: Vec<RefitCurveScene>,
 }
 
@@ -715,6 +762,35 @@ pub(super) async fn curves<T: QueueSql>(
     table(store, file_id, None).await
 }
 
+/// The current table's title row alone, for the source the file still
+/// describes: what a start reads without loading thousands of scenes. Read
+/// from this node's replica, because it only describes the title.
+pub(super) async fn title<T: QueueSql>(
+    store: &T,
+    file_id: i64,
+) -> Result<Option<RefitTitle>, StoreError> {
+    if file_id <= 0 {
+        return Err(StoreError::Task("invalid F+ title lookup".into()));
+    }
+    let rows = store
+        .queue_sql(
+            r#"
+SELECT json_object('file_id',t.file_id,'source_size',t.source_size,'source_mtime',t.source_mtime,
+ 'video_index',t.video_index,'probe_revision',t.probe_revision,'helper_identity',t.helper_identity,
+ 'fit_version',t.fit_version,'curve_digest',t.curve_digest,'verdict',t.verdict,'reason',t.reason,
+ 'gain',t.gain,'scene_count',t.scene_count,'frames',t.frames) AS result_json
+FROM background_dv_refit_titles t JOIN files f ON f.id=t.file_id AND f.size=t.source_size AND f.mtime=t.source_mtime
+WHERE t.file_id=json_extract($1,'$.file_id') AND t.superseded_at_ms IS NULL
+"#
+            .into(),
+            encode(&serde_json::json!({"file_id": file_id}))?,
+            false,
+            false,
+        )
+        .await?;
+    rows.first().map(|row| decode(row)).transpose()
+}
+
 /// One of the file's curve tables by digest, current or superseded within
 /// [`RETAIN_SUPERSEDED_MS`], for the source its row still describes.
 pub(super) async fn curves_by_digest<T: QueueSql>(
@@ -743,7 +819,7 @@ SELECT json_object('title',json_object('file_id',t.file_id,'source_size',t.sourc
   'source_mtime',t.source_mtime,'video_index',t.video_index,'probe_revision',t.probe_revision,
   'helper_identity',t.helper_identity,'fit_version',t.fit_version,'curve_digest',t.curve_digest,
   'verdict',t.verdict,'reason',t.reason,'gain',t.gain,'scene_count',t.scene_count,'frames',t.frames),
- 'superseded_at_ms',t.superseded_at_ms,
+ 'superseded_at_ms',t.superseded_at_ms,'created_at_ms',t.created_at_ms,
  'scene',CASE WHEN s.scene_index IS NULL THEN NULL ELSE json_object('index',s.scene_index,
   'first_frame',s.first_frame,'frames',s.frames,'first_pts',s.first_pts,'end_pts',s.end_pts,'time_base',s.time_base,
   'coefficients',CASE WHEN t.verdict='fitted' AND s.coefficients IS NOT NULL THEN json(s.coefficients) END) END) AS result_json
@@ -774,6 +850,7 @@ ORDER BY s.scene_index
     struct Row {
         title: RefitTitle,
         superseded_at_ms: Option<i64>,
+        created_at_ms: i64,
         scene: Option<Scene>,
     }
     let mut table: Option<RefitCurveTable> = None;
@@ -782,6 +859,7 @@ ORDER BY s.scene_index
         let table = table.get_or_insert_with(|| RefitCurveTable {
             title: row.title.clone(),
             superseded_at_ms: row.superseded_at_ms,
+            created_at_ms: row.created_at_ms,
             scenes: Vec::new(),
         });
         if let Some(scene) = row.scene {

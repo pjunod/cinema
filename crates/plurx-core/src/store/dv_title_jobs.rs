@@ -5,6 +5,7 @@ use crate::{
     scan::dv_title::{DvTitleStats, TitleEligibility},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 pub(crate) const SCHEMA_V1: &str = include_str!("dv_title_jobs.sql");
 pub(crate) const MIGRATION_V2: &str = include_str!("dv_title_jobs_v2.sql");
@@ -49,26 +50,50 @@ pub struct TitleDemand {
     #[serde(default)]
     pub fel_head_recipe: Option<String>,
 }
-/// Node-local maintenance discovery. A source may become admissible after
-/// this worker has passed it, while new revisions keep the forward walk busy.
+impl TitleDemand {
+    /// Whether this generation's whole-title scan is still to be made by
+    /// `scanner`. False for a title reopened over the aggregate it already
+    /// has (an M7 evaluation, a FEL recipe): the same test as
+    /// [`TitleWork::Scan`] in the maintenance query.
+    pub fn awaits_scan(&self, scanner: &str) -> bool {
+        !(self.aggregate_current && self.scanner_digest.as_deref() == Some(scanner))
+    }
+}
+
+/// What a maintenance demand still needs from the title lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleWork {
+    /// No aggregate of the installed scanner is published for the generation.
+    /// Its job may already hold one in a checkpoint.
+    Scan,
+    /// The aggregate is published; only work built on it is open.
+    Evaluation,
+}
+
+/// Rows one maintenance query returns at most.
+const TITLE_PAGE: usize = 128;
+
+/// A position in the open evaluations. A source may become admissible after this
+/// worker has passed it, while new revisions keep the forward walk busy.
 #[derive(Default)]
-pub struct TitleMaintenanceCursor {
+struct TitleWalk {
     forward_after: i64,
     revisit_after: i64,
     revisit_through: i64,
     revisit_next: bool,
+    /// The page last returned came from the revisited range.
+    revisiting: bool,
 }
 
-impl TitleMaintenanceCursor {
-    /// Return one page and its position. Advance the position for each row
-    /// examined: the worker may accept a job partway through either page.
-    pub async fn next_page(
+impl TitleWalk {
+    async fn next_page(
         &mut self,
         store: &dyn super::BackgroundJobStore,
+        work: TitleWork,
         scanner: &str,
         generation: i64,
         now_ms: i64,
-    ) -> Result<(Vec<TitleDemand>, &mut i64), StoreError> {
+    ) -> Result<Vec<TitleDemand>, StoreError> {
         if self.revisit_next {
             // Freeze the end of each revisit. Even a continually growing
             // outbox cannot postpone the next trip back to the oldest rows.
@@ -83,13 +108,15 @@ impl TitleMaintenanceCursor {
                 .dv_title_demands_through(
                     scanner,
                     Some(generation),
+                    Some(work),
                     self.revisit_after,
                     self.revisit_through,
                     now_ms,
                 )
                 .await?;
             if !rows.is_empty() {
-                return Ok((rows, &mut self.revisit_after));
+                self.revisiting = true;
+                return Ok(rows);
             }
             // Everything else below the fence settled or disappeared.
             self.revisit_after = 0;
@@ -99,10 +126,12 @@ impl TitleMaintenanceCursor {
         // A failed newer page also leaves the previously observed prefix
         // eligible for its turn. At startup that prefix is still empty.
         self.revisit_next = self.forward_after > 0;
+        self.revisiting = false;
         let rows = store
             .dv_title_demands_through(
                 scanner,
                 Some(generation),
+                Some(work),
                 self.forward_after,
                 i64::MAX,
                 now_ms,
@@ -113,7 +142,187 @@ impl TitleMaintenanceCursor {
         } else {
             self.revisit_next = true;
         }
-        Ok((rows, &mut self.forward_after))
+        Ok(rows)
+    }
+
+    fn examined(&mut self, revision: i64) {
+        if self.revisiting {
+            self.revisit_after = revision;
+        } else {
+            self.forward_after = revision;
+        }
+    }
+}
+
+/// One maintenance turn's demands, in the order to try them.
+#[derive(Debug)]
+pub struct TitlePage {
+    pub demands: Vec<TitleDemand>,
+    /// The walk over open evaluations came to its end on this turn, so more
+    /// settled titles may be reopened for one.
+    pub evaluations_ended: bool,
+}
+
+/// Node-local maintenance discovery over two kinds of work. An evaluation
+/// reopens a title at the generation it was scanned under, so by revision
+/// alone every reopened title stood ahead of the titles scanned never, and a
+/// disk with one background reader ran evaluations for days while first scans
+/// waited.
+///
+/// A turn offers the waiting scans from where the last claim left off, wraps
+/// to the oldest, and puts evaluations behind them. With fewer than a page of
+/// scans waiting that is all of them on every turn. With more, a lap takes
+/// several turns, and evaluations follow the oldest page after a lap in which
+/// no scan was newly claimed.
+///
+/// Neither kind can hold the other back by failing. A refused scan is passed
+/// over in its turn. A scan this node claimed that hands itself back and still
+/// waits stands behind the evaluations until one has been tried. Scans that
+/// can be claimed do go first for as long as there are any.
+#[derive(Default)]
+pub struct TitleMaintenanceCursor {
+    /// The last scan tried in walk order.
+    scan_after: i64,
+    evaluations: TitleWalk,
+    /// Scans claimed here since an evaluation was last tried.
+    claimed: BTreeSet<i64>,
+    /// No scan outside `claimed` was claimed since the walk last passed the
+    /// oldest.
+    lap_refused: bool,
+    page: OfferedPage,
+}
+
+/// What the cursor must remember of the page it last returned.
+#[derive(Default)]
+struct OfferedPage {
+    /// `scan_after` when the page was read: the scans up to it are its second
+    /// part, the start of a new lap.
+    from: i64,
+    /// The page held every waiting scan.
+    whole: bool,
+    /// The start of a new lap was reached.
+    wrapped: bool,
+    /// Scans placed behind the evaluations, out of walk order.
+    behind: BTreeSet<i64>,
+    /// Rows not tried yet.
+    left: usize,
+    claimed: bool,
+}
+
+impl TitleMaintenanceCursor {
+    /// Return one turn's demands. Report each row with [`Self::examined`] as
+    /// it is tried, and with [`Self::claimed`] if its job was claimed: the
+    /// worker may accept a job partway through.
+    pub async fn next_page(
+        &mut self,
+        store: &dyn super::BackgroundJobStore,
+        scanner: &str,
+        generation: i64,
+        now_ms: i64,
+    ) -> Result<TitlePage, StoreError> {
+        // A turn that tried every scan in vain has no place to resume from.
+        let last = &self.page;
+        let from = if last.whole && last.left == 0 && !last.claimed {
+            0
+        } else {
+            self.scan_after
+        };
+        let mut scans = store
+            .dv_title_demands_through(
+                scanner,
+                Some(generation),
+                Some(TitleWork::Scan),
+                from,
+                i64::MAX,
+                now_ms,
+            )
+            .await?;
+        let mut whole = scans.len() < TITLE_PAGE;
+        let mut offer = whole && from == 0;
+        if whole && from > 0 {
+            let oldest = store
+                .dv_title_demands_through(
+                    scanner,
+                    Some(generation),
+                    Some(TitleWork::Scan),
+                    0,
+                    from,
+                    now_ms,
+                )
+                .await?;
+            whole = oldest.len() < TITLE_PAGE;
+            offer = whole || self.lap_refused;
+            scans.extend(oldest);
+        }
+        self.scan_after = from;
+        self.page = OfferedPage {
+            from,
+            whole,
+            ..OfferedPage::default()
+        };
+        let mut evaluations = Vec::new();
+        let mut evaluations_ended = false;
+        if offer {
+            match self
+                .evaluations
+                .next_page(store, TitleWork::Evaluation, scanner, generation, now_ms)
+                .await
+            {
+                Ok(rows) => {
+                    evaluations_ended = rows.is_empty();
+                    evaluations = rows;
+                }
+                Err(error) if scans.is_empty() => return Err(error),
+                // The scans were read: they do not wait for this.
+                Err(error) => {
+                    tracing::warn!(%error, "open title evaluations could not be read");
+                }
+            }
+        }
+        if evaluations_ended {
+            self.claimed.clear();
+        }
+        let demands = if evaluations.is_empty() {
+            scans
+        } else {
+            let (behind, mut demands): (Vec<_>, Vec<_>) = scans
+                .into_iter()
+                .partition(|scan| self.claimed.contains(&scan.probe_revision));
+            self.page.behind = behind.iter().map(|scan| scan.probe_revision).collect();
+            demands.extend(evaluations);
+            demands.extend(behind);
+            demands
+        };
+        self.page.left = demands.len();
+        Ok(TitlePage {
+            demands,
+            evaluations_ended,
+        })
+    }
+
+    /// `demand` of the last page is being tried, whatever comes of it.
+    pub fn examined(&mut self, demand: &TitleDemand, scanner: &str) {
+        self.page.left = self.page.left.saturating_sub(1);
+        let revision = demand.probe_revision;
+        if !demand.awaits_scan(scanner) {
+            self.evaluations.examined(revision);
+            self.claimed.clear();
+        } else if !self.page.behind.contains(&revision) {
+            if !self.page.wrapped && (self.page.from == 0 || revision <= self.page.from) {
+                self.page.wrapped = true;
+                self.lap_refused = true;
+            }
+            self.scan_after = revision;
+        }
+    }
+
+    /// The job of `demand`, last reported as examined, was claimed. `demand`
+    /// carries the revision its job is bound to.
+    pub fn claimed(&mut self, demand: &TitleDemand, scanner: &str) {
+        self.page.claimed = true;
+        if demand.awaits_scan(scanner) && self.claimed.insert(demand.probe_revision) {
+            self.lap_refused = false;
+        }
     }
 }
 
@@ -328,6 +537,8 @@ WHERE file.revision>json_extract($1,'$.after') AND file.revision<=json_extract($
  AND (json_extract($1,'$.generation') IS NULL OR file.scanner_generation<json_extract($1,'$.generation')
   OR (file.scanner_generation=json_extract($1,'$.generation') AND file.scanner_digest IS json_extract($1,'$.scanner')))
  AND (file.terminal=0 OR file.scanner_digest IS NOT json_extract($1,'$.scanner'))
+ AND (json_extract($1,'$.scanned') IS NULL OR json_extract($1,'$.scanned')=
+  (file.aggregate_revision IS file.revision AND file.scanner_digest IS json_extract($1,'$.scanner')))
  AND (json_array_length(file.playback_recipes)>0 OR NOT EXISTS(SELECT 1 FROM json_each(CASE WHEN json_type(file.probe_json,'$.plurx_dv_fel_requests_v3')='object'
  THEN json_extract(file.probe_json,'$.plurx_dv_fel_requests_v3') ELSE '{}' END))
  OR NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan' AND (j.state='cancelling' OR (j.state='running' AND j.lease_expires_ms>json_extract($1,'$.now')))
@@ -349,10 +560,15 @@ ORDER BY file.revision LIMIT 128"#
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one bounded page: its identity, kind of work, range and clock"
+)]
 pub(super) async fn demands<T: QueueSql>(
     store: &T,
     scanner: &str,
     generation: Option<i64>,
+    work: Option<TitleWork>,
     after: i64,
     through: i64,
     now_ms: i64,
@@ -370,7 +586,7 @@ pub(super) async fn demands<T: QueueSql>(
     let rows = store
         .queue_sql(
             maintenance_demands_sql(),
-            encode(&serde_json::json!({"scanner":scanner,"generation":generation,"after":after,"through":through,"now":now_ms,"file_id":file_id}))?,
+            encode(&serde_json::json!({"scanner":scanner,"generation":generation,"scanned":work.map(|work| i64::from(work == TitleWork::Evaluation)),"after":after,"through":through,"now":now_ms,"file_id":file_id}))?,
             false,
             true,
         )
@@ -1683,13 +1899,21 @@ SELECT 'true' AS result_json FROM files f WHERE f.id=json_extract($1,'$.file')
     Ok(!rows.is_empty())
 }
 
-/// Whether `$.title_viewer` may hold demand on title `d`: the title is unbound
-/// or bound to the viewer's own scanner, the viewer's exact recipe is still
-/// registered (so unmeasured) for the current source, and this viewer's last
-/// scan of the generation was not cancelled or failed. Every statement of
-/// `attach_viewer` asks exactly this, so none can hold without the others.
-const VIEWER_MAY_ATTACH: &str = r#"d.file_id=json_extract($1,'$.title_viewer.file_id')
- AND (d.scanner_digest IS NULL OR d.scanner_digest=json_extract($1,'$.title_viewer.scanner_digest'))
+/// Whether title `d` is the viewer's file and still wants its measurement: the
+/// viewer's exact recipe is registered (so unmeasured) for the current source.
+const VIEWER_WANTS_TITLE: &str = r#"d.file_id=json_extract($1,'$.title_viewer.file_id')
+ AND EXISTS(SELECT 1 FROM files f WHERE f.id=d.file_id AND f.size=json_extract($1,'$.title_viewer.request.source_size')
+  AND f.mtime=json_extract($1,'$.title_viewer.request.source_mtime') AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
+  AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.title_viewer.request.identity')||'.identity')=json_extract($1,'$.title_viewer.request.identity')
+  AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.title_viewer.request.identity')||'.source_size')=f.size
+  AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.title_viewer.request.identity')||'.source_mtime')=f.mtime)"#;
+
+/// Whether a title `$.title_viewer` wants may take its demand as it is bound
+/// now: the title is unbound or bound to the viewer's own scanner, and this
+/// viewer's last scan of the generation was not cancelled or failed. Every
+/// statement of `attach_viewer` that writes the scan or its waiter asks this
+/// with [`VIEWER_WANTS_TITLE`], so none can hold without the others.
+const VIEWER_BINDING_SERVES: &str = r#"(d.scanner_digest IS NULL OR d.scanner_digest=json_extract($1,'$.title_viewer.scanner_digest'))
  AND d.scanner_generation<=json_extract($1,'$.title_viewer.scanner_generation')
  AND NOT EXISTS(SELECT 1 FROM background_job_waiters w JOIN background_jobs j ON j.id=w.job_id
   WHERE w.request_scope='playback-qualification' AND w.request_id=json_extract($1,'$.title_viewer.viewer')
@@ -1697,12 +1921,7 @@ const VIEWER_MAY_ATTACH: &str = r#"d.file_id=json_extract($1,'$.title_viewer.fil
    AND j.kind='dv_title_scan' AND j.state IN ('cancelling','cancelled','failed')
    AND json_extract(j.payload_json,'$.probe_revision')=d.revision
    AND json_extract(j.payload_json,'$.source_size')=json_extract($1,'$.title_viewer.request.source_size')
-   AND json_extract(j.payload_json,'$.source_mtime')=json_extract($1,'$.title_viewer.request.source_mtime'))
- AND EXISTS(SELECT 1 FROM files f WHERE f.id=d.file_id AND f.size=json_extract($1,'$.title_viewer.request.source_size')
-  AND f.mtime=json_extract($1,'$.title_viewer.request.source_mtime') AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
-  AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.title_viewer.request.identity')||'.identity')=json_extract($1,'$.title_viewer.request.identity')
-  AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.title_viewer.request.identity')||'.source_size')=f.size
-  AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.title_viewer.request.identity')||'.source_mtime')=f.mtime)"#;
+   AND json_extract(j.payload_json,'$.source_mtime')=json_extract($1,'$.title_viewer.request.source_mtime'))"#;
 
 /// The live scan of title `d` a viewer can join, or NULL.
 const VIEWER_LIVE_SCAN: &str = r#"(SELECT live.id FROM background_jobs live
@@ -1729,6 +1948,14 @@ const VIEWER_LIVE_SCAN: &str = r#"(SELECT live.id FROM background_jobs live
 /// The scan and the viewer's waiter commit together under one predicate: a scan
 /// is queued here only with the waiter that justifies it. A declined admission
 /// (a cancelling scan, a full queue) leaves the title reopened for a later try.
+///
+/// A title still bound to a predecessor scanner is first rebound by [`bind`],
+/// under the worker's own rule: only to a higher generation, and never while
+/// another viewer waits on the predecessor's scan. Otherwise a title that did
+/// not carry forward would give its viewer no priority after a scanner advance
+/// until the maintenance walk reached it. A rotation drops the predecessor's
+/// aggregate, so a caller first carries forward what its scanner reproduces
+/// ([`carry_forward`]), as the worker does.
 pub(super) async fn attach_viewer<T: QueueSql>(
     store: &T,
     input: TitleViewerRequest,
@@ -1751,18 +1978,51 @@ pub(super) async fn attach_viewer<T: QueueSql>(
         revision: i64,
         live: bool,
     }
-    let rows = store
-        .queue_sql(
-            format!(
-                "SELECT json_object('revision',d.revision,
+    #[derive(Deserialize)]
+    struct Predecessor {
+        revision: i64,
+    }
+    let may_attach = format!("{VIEWER_WANTS_TITLE} AND {VIEWER_BINDING_SERVES}");
+    let read_title = format!(
+        "SELECT json_object('revision',d.revision,
  'live',json(CASE WHEN {VIEWER_LIVE_SCAN} IS NULL THEN 'false' ELSE 'true' END)) AS result_json
-FROM dv_title_jobs_demand d WHERE {VIEWER_MAY_ATTACH}"
-            ),
-            encode(&serde_json::json!({"title_viewer": input}))?,
-            false,
-            true,
+FROM dv_title_jobs_demand d WHERE {may_attach}"
+    );
+    let wanted = encode(&serde_json::json!({"title_viewer": input}))?;
+    let mut rows = store
+        .queue_sql(read_title.clone(), wanted.clone(), false, true)
+        .await?;
+    if rows.is_empty() {
+        let predecessor = store
+            .queue_sql(
+                format!(
+                    "SELECT json_object('revision',d.revision) AS result_json
+FROM dv_title_jobs_demand d WHERE {VIEWER_WANTS_TITLE}
+ AND d.scanner_digest IS NOT NULL AND d.scanner_digest<>json_extract($1,'$.title_viewer.scanner_digest')
+ AND d.scanner_generation<json_extract($1,'$.title_viewer.scanner_generation')"
+                ),
+                wanted.clone(),
+                false,
+                true,
+            )
+            .await?;
+        let Some(predecessor) = predecessor.first() else {
+            return Ok(false);
+        };
+        // Whether or not this call won the rotation, read the title again:
+        // another viewer or a worker may have just bound it to this scanner.
+        bind(
+            store,
+            decode::<Predecessor>(predecessor)?.revision,
+            &input.scanner_digest,
+            input.scanner_generation,
+            BindAdmission::Worker {
+                now_ms: input.now_ms,
+            },
         )
         .await?;
+        rows = store.queue_sql(read_title, wanted, false, true).await?;
+    }
     let Some(row) = rows.first() else {
         return Ok(false);
     };
@@ -1804,14 +2064,14 @@ FROM dv_title_jobs_demand d WHERE {VIEWER_MAY_ATTACH}"
         serde_json::to_value(&input).map_err(|error| StoreError::Task(error.to_string()))?;
     let body = encode(&body)?;
     let revision = "d.revision=json_extract($1,'$.payload.probe_revision')";
-    // Binding an unbound generation is safe; a viewer never rotates another
-    // installed scanner's authority. Reopening happens at the explicit event,
+    // Binding an unbound generation is safe; a bound one was rotated above or
+    // is the viewer's own. Reopening happens at the explicit event,
     // never in the scheduler's read-only discovery loop.
     let mut statements = vec![(
         format!(
             "UPDATE dv_title_jobs_demand AS d SET scanner_digest=json_extract($1,'$.title_viewer.scanner_digest'),
  scanner_generation=json_extract($1,'$.title_viewer.scanner_generation'),terminal=0
-WHERE {revision} AND {VIEWER_MAY_ATTACH}"
+WHERE {revision} AND {may_attach}"
         ),
         body.clone(),
     )];
@@ -1821,7 +2081,7 @@ WHERE {revision} AND {VIEWER_MAY_ATTACH}"
     if !title.live {
         let provided = format!(
             "WITH provided AS (SELECT json($1) AS body WHERE EXISTS(SELECT 1 FROM dv_title_jobs_demand d
- WHERE {revision} AND {VIEWER_MAY_ATTACH} AND {VIEWER_LIVE_SCAN} IS NULL)), input AS MATERIALIZED ("
+ WHERE {revision} AND {may_attach} AND {VIEWER_LIVE_SCAN} IS NULL)), input AS MATERIALIZED ("
         );
         statements.push((
             ENQUEUE_SQL.replacen(
@@ -1844,7 +2104,7 @@ SELECT 'playback-qualification',json_extract($1,'$.title_viewer.viewer'),json_ex
  json_extract($1,'$.title_viewer.deadline_ms'),json_extract($1,'$.title_viewer.deadline_ms'),
  json_extract($1,'$.now_ms'),json_extract($1,'$.now_ms')
 FROM dv_title_jobs_demand d
-WHERE {revision} AND d.terminal=0 AND {VIEWER_MAY_ATTACH} AND {VIEWER_LIVE_SCAN} IS NOT NULL
+WHERE {revision} AND d.terminal=0 AND {may_attach} AND {VIEWER_LIVE_SCAN} IS NOT NULL
 ON CONFLICT(request_scope,request_id) DO UPDATE SET state='pending',job_id=excluded.job_id,
  consumer_ref=excluded.consumer_ref,request_digest=excluded.request_digest,result_ref=NULL,last_error_code=NULL,
  deadline_ms=excluded.deadline_ms,receipt_expires_ms=excluded.receipt_expires_ms,updated_at_ms=excluded.updated_at_ms"

@@ -195,6 +195,7 @@ pub struct ProcessedTrialAdmission {
     #[cfg(any(target_os = "linux", test, feature = "test-support"))]
     _claim: std::sync::Mutex<Option<Arc<crate::vodserve::TrialClaim>>>,
     needed: std::sync::Mutex<Option<TranscodeResourceEstimate>>,
+    never_fits: std::sync::atomic::AtomicBool,
 }
 
 tokio::task_local! {
@@ -206,13 +207,21 @@ impl ProcessedTrialAdmission {
     pub fn with_claim(claim: Arc<crate::vodserve::TrialClaim>) -> Self {
         Self {
             _claim: std::sync::Mutex::new(Some(claim)),
-            needed: std::sync::Mutex::new(None),
+            ..Self::default()
         }
     }
 
     /// The bundle a capacity refusal asked for, if the trial reached admission.
     pub fn needed(&self) -> Option<TranscodeResourceEstimate> {
         *self.needed.lock().expect("trial admission")
+    }
+
+    /// Whether the bundle is larger than this node's whole software budget,
+    /// or needs a GPU slot on a node allowed none. These carry the same
+    /// capacity code as a held permit, because a peer may still take either;
+    /// but no released permit can ever answer them.
+    pub fn never_fits(&self) -> bool {
+        self.never_fits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(any(target_os = "linux", test, feature = "test-support"))]
@@ -251,6 +260,9 @@ pub async fn admit_processed_trial(
     let claim = scoped.as_ref().and_then(|scope| scope.claim());
     let claimed = claim.as_ref().is_some_and(|claim| !claim.is_closed());
     let result = match claim.as_ref().filter(|claim| !claim.is_closed()) {
+        // No release raises a limit of zero, so this is as final as a bundle
+        // over the whole budget.
+        _ if resources.hardware_slot && hardware_limit == 0 => Err(true),
         Some(claim) => match claim.token() {
             Some(token) => try_admit_frozen_bundle(
                 admissions,
@@ -276,6 +288,11 @@ pub async fn admit_processed_trial(
             .await
         }
     };
+    if let (Err(true), Some(scope)) = (&result, scoped.as_ref()) {
+        scope
+            .never_fits
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // Only the immediate foreground refusal names an incumbent that could
     // yield. A deadline spent waiting for background work to yield is not
     // this viewer's incumbent's doing, and a claim for it would end that
@@ -2574,6 +2591,14 @@ impl Encoding {
             _ => None,
         }
     }
+    /// Whether every segment opens on a picture that needs nothing before it.
+    /// A processed window has its own encoder (`dv_segment`), and
+    /// `validate_encoded_grid` refuses one that opens on anything but a clean
+    /// random-access picture or reorders across it. Other recipes write many segments from one
+    /// encoder and prove no join here.
+    pub(crate) fn segments_start_closed(&self) -> bool {
+        self.processed_fel().is_some()
+    }
     pub(crate) fn processed_dv_supplemental(&self) -> Option<String> {
         if !self.preserves_processed_dv() {
             return None;
@@ -3425,6 +3450,41 @@ mod source_copy_admission_tests {
             scope.needed(),
             Some(trial),
             "the refusal names the exact bundle"
+        );
+        assert!(!scope.never_fits(), "held capacity can still be released");
+        let small = Arc::new(ProcessedTrialAdmission::default());
+        let refused = PROCESSED_TRIAL_ADMISSION
+            .scope(
+                Arc::clone(&small),
+                admit_processed_trial(
+                    &admissions,
+                    2,
+                    8,
+                    &trial,
+                    Instant::now() + std::time::Duration::from_secs(1),
+                ),
+            )
+            .await;
+        assert!(matches!(refused, Err(true)));
+        assert!(small.never_fits(), "a budget below the bundle is final");
+        let no_gpu = Arc::new(ProcessedTrialAdmission::default());
+        let refused = PROCESSED_TRIAL_ADMISSION
+            .scope(
+                Arc::clone(&no_gpu),
+                admit_processed_trial(
+                    &admissions,
+                    0,
+                    11,
+                    &trial,
+                    Instant::now() + std::time::Duration::from_secs(1),
+                ),
+            )
+            .await;
+        assert!(matches!(refused, Err(true)));
+        assert!(no_gpu.never_fits(), "a node allowed no GPU slot is final");
+        assert!(
+            no_gpu.needed().is_none(),
+            "no incumbent is asked to yield for it"
         );
         drop(incumbent);
         let token = admissions.reserve_for_handoff(&trial, std::time::Duration::from_secs(5));

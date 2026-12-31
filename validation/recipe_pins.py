@@ -40,15 +40,17 @@ MAKE_RULES = frozenset(NATIVE_RULES + WEB_RULES)
 # A job outside this table needs its own marker file, <job>.independent, so two
 # branches that each add a job touch no common line. A job with neither is refused.
 PINNED_JOBS = {
-    'ci.yml': frozenset({'scope', 'preflight', 'check', 'apple', 'pr_gate'}),
+    'ci.yml': frozenset({'scope', 'preflight', 'rust_units', 'check', 'apple', 'pr_gate'}),
     'main-fast-lane.yml': frozenset({
         'paperwork', 'scope', 'structure', 'preflight', 'rust_units', 'promotion_gate',
         'web_compile', 'apple_compile',  # these two produce the web and native receipts
+        'family_gate',  # scripts/land reads its result as a combined run's verdict
         'apple_receipts',  # its result can stand in for apple_compile at the gate
         'rust_compile', 'rust_gate_reuse',  # one records a passed Rust gate, the other reuses it
     }),
     'rust-units.yml': frozenset({
-        'select', 'rust_units_archive', 'shard', 'verdict', 'rust_units_baseline', 'gate',
+        'select', 'rust_units_archive', 'shard', 'verdict', 'rust_units_recheck',
+        'rust_units_baseline', 'gate',
     }),
 }
 # Every job of these is pinned: a marker file may not free one.

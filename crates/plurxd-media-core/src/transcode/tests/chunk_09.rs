@@ -2387,6 +2387,84 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
     assert_eq!(rolling.audio, request.audio_delivery);
 }
 
+/// The web player keeps an encode row's id across a change of audio output only
+/// while the AAC claim stands. Both `/decision` and a create plan their rows as
+/// VOD, whose encodes carry only AAC, so another codec in the claim, such as one
+/// that a single HLS engine adds, does not move the row.
+#[tokio::test]
+async fn an_encode_row_follows_the_aac_claim_and_ignores_other_codecs() {
+    use plurx_core::playback::audio::{AudioClaim, AudioSink};
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let (manager, _work, _cache) = cached_manager(&store);
+    let mut file = profile5_file();
+    file.width = Some(3840);
+    file.height = Some(2160);
+    file.video_codec = Some("h264".into());
+    file.hdr = None;
+    file.hdr_format = None;
+    file.dolby_vision = Default::default();
+    file.audio_streams = vec![plurx_core::domain::AudioStream {
+        stream_id: None,
+        sample_entry: None,
+        commentary: false,
+        descriptions: false,
+        profile: None,
+        index: 0,
+        codec: "truehd".into(),
+        channels: Some(6),
+        sample_rate: Some(48_000),
+        channel_layout: Some("5.1".into()),
+        language: None,
+        title: None,
+        default: true,
+    }];
+    let claim = |codecs: &[(&str, u8)]| AudioClaim {
+        hls_truehd_sample_entry: None,
+        muxed_copy: None,
+        decoders: codecs.iter().map(|(codec, _)| (*codec).to_owned()).collect(),
+        sinks: codecs
+            .iter()
+            .map(|(codec, channels)| AudioSink {
+                limits: None,
+                evidence: None,
+                codec: (*codec).into(),
+                max_channels: *channels,
+                passthrough: false,
+                sample_rates_hz: vec![48_000],
+            })
+            .collect(),
+    };
+    let row = |claim: AudioClaim| {
+        let options = manager
+            .candidate_audio_options(
+                &file,
+                Some(&claim),
+                None,
+                Presentation::Vod,
+                TranscodeOptions {
+                    target_height: 1440,
+                    audio_index: Some(0),
+                    ..Default::default()
+                },
+            )
+            .expect("audio options");
+        let digest = manager
+            .candidate_recipe_digest(
+                &integration_quality_plan(&file, &options),
+                Presentation::Vod,
+                false,
+            )
+            .expect("digest");
+        (digest, options.audio)
+    };
+    let stereo = row(claim(&[("aac", 2)]));
+    let surround = row(claim(&[("aac", 6)]));
+    let widened = row(claim(&[("aac", 6), ("flac", 6), ("eac3", 6)]));
+    assert_ne!(stereo.0, surround.0, "{stereo:?} {surround:?}");
+    assert_eq!(surround, widened);
+}
+
 #[test]
 fn normalized_presentation_freeze_preserves_actual_audio_codec_identity() {
     let mut file = profile5_file();
@@ -3144,6 +3222,7 @@ async fn graph_holding(
         materialize_budget: std::time::Duration::from_secs(30),
         report_revision: std::sync::atomic::AtomicU64::new(0),
         published_receipt: std::sync::Mutex::new(None),
+        title_pairing: plurx_core::transcode::dv_processing::DvTitlePairing::Unproven,
     }
 }
 

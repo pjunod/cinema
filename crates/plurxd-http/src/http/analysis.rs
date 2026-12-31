@@ -576,7 +576,8 @@ async fn request_value(
     let mut attempt_errors = Vec::new();
     let mut updated_at_ms = request.updated_at_ms;
     let mut phase = request_phase.to_owned();
-    if request.component == "fragment_index" && !request.result_cache_key.is_empty() {
+    let removed = request.state == "cancelled" && request.last_error_code == "node_removed";
+    if request.component == "fragment_index" && !removed && !request.result_cache_key.is_empty() {
         if let Some(worker) = state
             .store
             .cluster_fragment_index_job(&request.result_cache_key, &request.target_node_id)
@@ -630,7 +631,7 @@ async fn request_value(
         }
     }
     let durable_state = durable_state(&storage_state, not_before_ms, &last_error_code, now_ms);
-    let preparation = if request.component == "fragment_index" {
+    let preparation = if request.component == "fragment_index" && !removed {
         let observation = state
             .store
             .analysis_preparation_observation(&request.request_id, now_ms)
@@ -816,6 +817,43 @@ pub async fn job(
     ))
 }
 
+/// The worker inventory an administrator's retry is decided on: which engine
+/// each node reports now. A retry names the engine its target runs, and
+/// settles a request whose engine is retired, so it reads the inventory itself
+/// (an admin action may wait on the peers for it, as a job's retry does)
+/// instead of trusting the last read to be recent. When that read fails, or
+/// no node reports an engine, the last read inside its freshness window
+/// stands in; with neither, the inventory is unknown (as an empty one is
+/// everywhere else) and the store judges nothing by it.
+pub(super) async fn retry_inventory(
+    state: &AppState,
+) -> Option<std::sync::Arc<plurx_core::store::LiveAnalysisEngines>> {
+    match crate::background_jobs::analysis_reconcile::engines_in(state.reconcile_context()).await {
+        Ok(engines) if !engines.is_empty() => Some(std::sync::Arc::new(
+            plurx_core::store::LiveAnalysisEngines {
+                engines,
+                members: None,
+            },
+        )),
+        _ => crate::background_jobs::analysis_reconcile::live_engines_snapshot(),
+    }
+}
+
+/// Whether an administrator's retry settled `returned`, the request it was
+/// asked to retry, instead of queueing a successor: a build request whose
+/// engine is retired ends `pipeline_superseded`
+/// (`retry_analysis_request_admin`). A copy coordinator is released, never
+/// settled this way.
+pub(super) fn settled_as_superseded(
+    returned: &plurx_core::store::AnalysisRequest,
+    request_id: &str,
+) -> bool {
+    returned.request_id == request_id
+        && !is_copy_coordinator(returned)
+        && returned.state == "failed"
+        && returned.last_error_code == "pipeline_superseded"
+}
+
 /// POST /api/v1/analysis/jobs/{job}/retry — explicit operator override for a
 /// terminal failure or cancellation.
 pub async fn retry_job(
@@ -838,7 +876,7 @@ pub async fn retry_job(
     super::background_jobs::refuse_while_draining(&state, "analysis").await?;
     let now_ms = crate::state::clock_ms();
     let successor_id = uuid::Uuid::new_v4().to_string();
-    let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
+    let live = retry_inventory(&state).await;
     let coordinator = is_copy_coordinator(&current);
     let retried = state
         .store
@@ -854,6 +892,15 @@ pub async fn retry_job(
                 .to_owned(),
             )
         })?;
+    if settled_as_superseded(&retried, &job_id) {
+        // Nothing was queued: the engine the request names is retired, and
+        // the request now says so.
+        tracing::info!(job_id, "analysis job settled as superseded on retry");
+        return Err(ApiError::Conflict(
+            "this analysis request named an indexing engine its node no longer runs, so nothing was queued and it is now settled as superseded; request a new generation from the file"
+                .to_owned(),
+        ));
+    }
     if retried.request_id == job_id {
         // A copy coordinator is released, not copied: nothing was queued, and
         // its worker makes a new one when the title is next played as a copy.
@@ -1190,7 +1237,7 @@ pub async fn reopen(
         super::background_jobs::refuse_while_draining(&state, "analysis").await?;
     }
     let now_ms = crate::state::clock_ms();
-    let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
+    let live = retry_inventory(&state).await;
     let summary = state.store.analysis_status_summary(live.as_deref()).await?;
     // Everything this action can insert has to fit under the ceiling every
     // other producer shares, with room left over for them.
@@ -1257,6 +1304,11 @@ pub async fn reopen(
         let successor = match &retried {
             Some(retried) if retried.request_id != request.request_id => {
                 Some(retried.request_id.as_str())
+            }
+            // Its engine was retired since the read: settled, not reopened.
+            Some(retried) if settled_as_superseded(retried, &request.request_id) => {
+                skipped_unavailable += 1;
+                continue;
             }
             Some(_) => None,
             None if coordinator

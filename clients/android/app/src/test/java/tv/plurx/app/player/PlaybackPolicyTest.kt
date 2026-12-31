@@ -204,9 +204,9 @@ class PlaybackPolicyTest {
         assertTrue("its first catalogue is narrowed too",
             controller.contains("autoCandidatesFor(plan.qualityCandidates, forceCompatibilityTranscode)"))
         val screen = read("PlayerScreen.kt")
-        assertEquals("both menus ask", 2,
+        assertEquals("both menus and the frame-drop suggestion ask", 3,
             Regex("qualityOptions\\(plan\\.ladder, controller\\.originalRefused\\)").findAll(screen).count())
-        assertEquals("and no menu is built without asking", 2, Regex("qualityOptions\\(").findAll(screen).count())
+        assertEquals("and no list is built without asking", 3, Regex("qualityOptions\\(").findAll(screen).count())
         assertTrue("the record ends with the title",
             screen.contains("val playbackIntent = remember(itemId, fileId) {"))
         assertEquals("only the transcode rescue records it", 1,
@@ -643,5 +643,41 @@ class PausedRetirementPolicyTest {
             pausedRetirementReopenPositionMs(null, retired.copy(positionMs = null), clock),
         )
         assertEquals(0L, pausedRetirementReopenPositionMs(null, retired.copy(positionMs = -5), clock))
+    }
+}
+
+class EndedSessionPolicyTest {
+    @Test
+    fun aSeekAfterTheTitleEndedOpensASessionInsteadOfSeekingTheReleasedOne() {
+        assertTrue(seeksInsideSession(sessionIsVod = true, endedByClient = false))
+        assertFalse(seeksInsideSession(sessionIsVod = true, endedByClient = true))
+        assertFalse(seeksInsideSession(sessionIsVod = false, endedByClient = false))
+    }
+
+    @Test
+    fun onlyASeekBackLeavesTheEndOfAFinishedTitle() {
+        val end = finishedTitleEndMs(playerEnded = true, positionMs = 30_023, durationMs = 30_000)
+        assertEquals(30_000L, end)
+        assertFalse(seekStaysAtEnd(end, null, 23))
+        assertTrue("Forward has nothing left to play", seekStaysAtEnd(end, null, 40_023))
+        assertTrue("the scrubber's end", seekStaysAtEnd(end, null, 30_000))
+        assertFalse("a seek back is already on its way", seekStaysAtEnd(end, 23, 30_000))
+        assertTrue("an earlier Forward that never presented", seekStaysAtEnd(end, 30_000, 30_000))
+    }
+
+    @Test
+    fun onlyATitleThatReachedItsEndIsFinished() {
+        assertNull(finishedTitleEndMs(playerEnded = false, positionMs = 30_000, durationMs = 30_000))
+        assertNull("bytes that ran out early are not the end",
+            finishedTitleEndMs(playerEnded = true, positionMs = 600_000, durationMs = 7_200_000))
+        assertEquals(5_000L, finishedTitleEndMs(playerEnded = true, positionMs = 5_000, durationMs = 0))
+        assertFalse(seekStaysAtEnd(null, null, 30_000))
+    }
+
+    @Test
+    fun aLoadFailureOnTheEndedSessionReopensUnlessTheMediaWasRejected() {
+        assertTrue(reopensEndedSession(endedByClient = true, compatibilityFailure = false))
+        assertFalse(reopensEndedSession(endedByClient = true, compatibilityFailure = true))
+        assertFalse(reopensEndedSession(endedByClient = false, compatibilityFailure = false))
     }
 }

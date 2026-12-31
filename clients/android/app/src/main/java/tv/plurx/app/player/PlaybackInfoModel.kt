@@ -7,6 +7,8 @@ import tv.plurx.app.ui.PlaybackMethod
 import tv.plurx.app.ui.components.DvInfoRow
 import tv.plurx.app.ui.components.DvInfoRows
 import tv.plurx.app.ui.components.dynamicRangeLabel
+import tv.plurx.app.ui.components.objectAudioMark
+import tv.plurx.app.ui.components.resolutionLabel
 
 /*
  * The playback-info page model (docs/clients/PLAYBACK-INFO-DESIGN.md §2): one
@@ -76,6 +78,8 @@ internal data class SourceAudioTrack(
     val bitrateBps: Long? = null,
     val language: String? = null,
     val title: String? = null,
+    /** As [tv.plurx.app.data.AudioStream.object_audio]. */
+    val objectAudio: String? = null,
 )
 
 /** Live TV readings: the live edge and what the tuner reports. */
@@ -136,6 +140,8 @@ internal data class PlaybackInfoDetails(
     val decoder: String? = null,
     /** Total buffering interruptions; null when this player does not count them. */
     val stalls: Int? = null,
+    /** Frames keep dropping; null when nothing was found, which is no claim that playback is fine. */
+    val finding: FrameDropReading? = null,
     val observedRate: String? = null,
     val streamRate: String? = null,
     val startedIn: String? = null,
@@ -164,6 +170,8 @@ internal data class PlaybackInfoDetails(
     val surfaceSource: String? = null,
     val surfaceIds: String? = null,
     val surfaceHistory: String? = null,
+    /** [surfaceHistory] with its sources and player samples; the report's text for that row. */
+    val surfaceHistoryRecord: String? = null,
     val preparedSwitch: PreparedSwitchReading? = null,
     val live: LiveReadings? = null,
 )
@@ -239,9 +247,8 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
         "player_state" -> details.phase.word to null
         "decoder" -> details.decoder to null
         "stalls" -> details.stalls?.coerceAtLeast(0)?.toString() to null
+        "finding" -> details.finding?.let { "${FrameDropReading.SENTENCE}." } to details.finding?.suggestion
         "subtitles" -> details.subtitles to details.subtitlesShownBy
-        // Reserved: no measurement exists. Listed under Data availability, never drawn.
-        "source_read" -> null to null
         "server_ready" -> server(serverReadyValue(status)) to null
         "ready_state" -> status?.server_ready_state?.replaceFirstChar { it.uppercase() } to null
         "ready_anchor" -> status?.server_ready_anchor_ms?.let { "$it ms" } to null
@@ -327,6 +334,10 @@ internal sealed interface InfoLine {
         val status: InfoStatus? = null,
         val previous: String? = null,
         override val fields: List<String> = emptyList(),
+        /** A warning on a line of its own under the reading. */
+        val finding: String? = null,
+        /** The line a television keeps room for, so that [finding] never moves another row. */
+        val findingSpace: String? = null,
         /** False when the topic's page does not exist: the row is drawn but opens nothing (§4). */
         val opens: Boolean = true,
     ) : InfoLine
@@ -354,6 +365,8 @@ internal sealed interface InfoLine {
         val text: String,
         val status: InfoStatus? = null,
         override val fields: List<String> = emptyList(),
+        /** A second sentence under [text]. */
+        val note: String? = null,
     ) : InfoLine
 }
 
@@ -364,6 +377,8 @@ internal data class InfoGroup(
     val columns: List<String> = emptyList(),
     val provenance: String? = null,
     val note: String? = null,
+    /** Drawn above the title. Part of the group, so a television gains no focus stop. */
+    val lead: InfoLine.Statement? = null,
 )
 
 internal data class InfoPageContent(val page: InfoPage, val groups: List<InfoGroup>)
@@ -461,6 +476,10 @@ internal fun buildPlaybackInfo(details: PlaybackInfoDetails): PlaybackInfo {
             v("encoder")?.let { InfoLine.Pair("Encoder", it, fields = listOf("encoder")) },
             v("encode_speed")?.let { InfoLine.Pair("Encode speed", it, n("encode_speed"), fields = listOf("encode_speed")) },
         ).takeIf { it.isNotEmpty() }?.let { add(InfoGroup("Server", it)) }
+        // The finding opens the page, above the first group (amendment §1).
+        v("finding")?.takeIf { isNotEmpty() }?.let {
+            set(0, first().copy(lead = InfoLine.Statement(it, InfoStatus("Warning", InfoGlyph.Warning, InfoTone.Warn), listOf("finding"), n("finding"))))
+        }
     }
 
     // Live TV.
@@ -522,7 +541,9 @@ internal fun buildPlaybackInfo(details: PlaybackInfoDetails): PlaybackInfo {
                 InfoLine.Topic(
                     InfoPage.Health, "Playback health", reading,
                     status = if (buffering) InfoStatus("Buffering", InfoGlyph.Warning, InfoTone.Warn) else null,
-                    fields = listOf("client_loaded", "stalls"),
+                    finding = v("finding")?.let { FrameDropReading.SENTENCE },
+                    findingSpace = FrameDropReading.SENTENCE.takeIf { "finding" in byId },
+                    fields = listOf("client_loaded", "stalls", "finding"),
                 ),
             )
         }
@@ -781,6 +802,7 @@ internal fun audioComparison(details: PlaybackInfoDetails): AudioComparison? {
         "Channels" to track?.channels?.takeIf { it > 0 }?.let(::channelsLabel),
         "Bitrate" to track?.bitrateBps?.takeIf { it > 0 }?.let(::formatBitrate),
         "Language" to track?.language?.let { languageName(it) ?: it },
+        "Object audio" to objectAudioMark(track?.objectAudio)?.second,
     )
     val sourceSummary = listOfNotNull(sourceCells["Codec"], sourceCells["Channels"]).joinToString(" ").ifEmpty { null }
     if (details.kind in FileKinds || details.sentStream?.sendsFileUnchanged == true) {
@@ -791,13 +813,18 @@ internal fun audioComparison(details: PlaybackInfoDetails): AudioComparison? {
             reading = reading, change = null, sourceSummary = null,
         )
     }
-    val copy = sentAudio?.copies == true
+    // A copy that names another codec is a different track of the same program
+    // sent in place of the selected one: its own values, not the source's.
+    val copy = sentAudio?.copies == true && sentAudio.codec?.value?.let { track?.codec == null || sameValue(codecName(it), codecName(track.codec)) } != false
     fun sentOrSource(own: String?, sourceValue: String?): String? = own ?: if (copy) sourceValue else null
     val sentCells = if (sentAudio == null) emptyMap() else mapOf(
         "Codec" to sentOrSource(sentAudio.codec?.value?.let(::codecName), sourceCells["Codec"]),
         "Channels" to sentOrSource(sentAudio.channels?.value?.toInt()?.let(::channelsLabel), sourceCells["Channels"]),
         "Bitrate" to sentOrSource(sentAudio.bitrateBps?.value?.let(::formatBitrate), sourceCells["Bitrate"]),
         "Language" to (sentAudio.language?.value?.let { languageName(it) ?: it } ?: sourceCells["Language"]),
+        // A copy that says nothing about objects is no answer; an encode carries none, and another track says so itself.
+        "Object audio" to (objectAudioMark(sentAudio.objectAudio?.value)?.second
+            ?: "Not carried".takeIf { !copy && sourceCells["Object audio"] != null }),
     )
     val lines = sourceCells.keys.mapNotNull { label ->
         val left = sourceCells[label]
@@ -847,8 +874,6 @@ private fun sameValue(a: String, b: String): Boolean =
 
 internal fun dataAvailability(details: PlaybackInfoDetails): List<kotlin.Pair<String, String>> = buildList {
     val kind = details.kind
-    // Reserved in the contract; no measurement exists anywhere.
-    if (kind in PlaybackInfoFieldsById.getValue("source_read").appliesTo) add("Source read" to "No measurement exists")
     details.sentStreamGap?.let { add("Sent stream" to it) }
     // A copy or encode with no description of what is sent explains its
     // missing Sent column, once its status has answered without one or
@@ -890,22 +915,41 @@ internal fun dataAvailability(details: PlaybackInfoDetails): List<kotlin.Pair<St
 }
 
 // ---------------------------------------------------------------------------
-// Share report: every reading, including those whose home is another page.
+// Share report: every reading, including those whose home is another page. It
+// never names what is playing, because a report is sent to other people: no
+// title, and no File row, whose value is the library file's name.
+
+/** The report's first line and the share sheet's subject. */
+internal const val PLAYBACK_INFO_REPORT_HEADING = "Playback info"
+
+private val REPORT_WITHHELD = setOf("source_file")
+
+/**
+ * The server titles a downloaded subtitle "OpenSubtitles · <release name>", and
+ * a release name says which film it is. The panel shows it; a report must not.
+ */
+private fun reportedSubtitle(value: String): String =
+    if ("OpenSubtitles · " in value) value.substringBefore("OpenSubtitles · ") + "OpenSubtitles" else value
 
 internal fun playbackInfoReport(
     details: PlaybackInfoDetails,
     rows: List<InfoRow>,
     availability: List<kotlin.Pair<String, String>>,
 ): String = buildString {
-    appendLine("Playback info · ${details.title}")
+    appendLine(PLAYBACK_INFO_REPORT_HEADING)
     InfoPage.entries.forEach { page ->
-        val pageRows = rows.filter { it.field.home == page && it.value != null }
+        val pageRows = rows.filter { it.field.home == page && it.value != null && it.id !in REPORT_WITHHELD }
         if (pageRows.isEmpty()) return@forEach
         appendLine()
         appendLine(page.label)
         pageRows.forEach { row ->
             // One line a row: the surface history is drawn on several.
-            append(row.label).append(": ").append(row.value?.replace("\n", "  |  "))
+            val text = when (row.id) {
+                "surface_history" -> details.surfaceHistoryRecord ?: row.value
+                "subtitles" -> row.value?.let(::reportedSubtitle)
+                else -> row.value
+            }
+            append(row.label).append(": ").append(text?.replace("\n", "  |  "))
             row.note?.let { append(" (").append(it.replace('\n', ' ')).append(')') }
             appendLine()
         }
@@ -961,15 +1005,9 @@ internal fun formatFrameRate(perSecond: Double): String = String.format(Locale.U
 private fun resolution(width: Long?, height: Long?): String? =
     if (width != null && height != null && width > 0 && height > 0) "$width×$height" else null
 
-/** "4K", "1080p": the short size a viewer names a picture by. */
-internal fun shortSize(height: Long?, width: Long?): String? = when {
-    height == null || height <= 0 -> null
-    (width ?: 0) >= 3_800 || height >= 2_100 -> "4K"
-    else -> "${height}p"
-}
-
 private fun shortPicture(height: Long?, width: Long?, range: String?, dvProfile: Int?): String? {
-    val size = shortSize(height, width)
+    // A width alone would be read as the short edge, so a height is needed.
+    val size = height?.let { resolutionLabel(width, it) }
     val rangeText = range?.takeIf { it != "sdr" }?.let { rangeLabel(it, dvProfile) }
     return listOfNotNull(size, rangeText).joinToString(" ").ifEmpty { null }
 }
@@ -1041,6 +1079,7 @@ private fun sourceAudioLabel(track: SourceAudioTrack?, tracks: Int): String? {
         track.codec?.let(::codecName),
         track.channels?.takeIf { it > 0 }?.let(::channelsLabel),
         track.language?.let { languageName(it) ?: it },
+        objectAudioMark(track.objectAudio)?.second?.takeUnless { track.title?.contains(it.removePrefix("Dolby "), ignoreCase = true) == true },
         track.title?.takeIf { it.isNotBlank() },
     ).distinct().joinToString(" · ").ifEmpty { return null }
     val others = tracks - 1

@@ -66,7 +66,7 @@ struct PlurxApp: App {
     #if os(iOS)
     @UIApplicationDelegateAdaptor(OfflineAppDelegate.self) private var appDelegate
     #endif
-    @StateObject private var model = AppModel()
+    @StateObject private var model = AppModel(startServices: true)
     @StateObject private var remoteNavigation = RemoteNavigationCoordinator()
     @StateObject private var remotePlayback = RemotePlaybackAdapter()
     @StateObject private var remoteClient = RemoteClientModel()
@@ -90,7 +90,8 @@ struct PlurxApp: App {
                 .onAppear { ScreenCapture.shared.start() }
                 .preferredColorScheme(model.appearance.preferredColorScheme)
                 .fontDesign(model.theme.fontDesign)
-                .tint(Palette.accent)
+                .environment(\.viewerTheme, model.theme)
+                .tint(Palette.tint)
         }
     }
 }
@@ -102,6 +103,11 @@ enum Route: Hashable {
     case sharedLibraries
     case sharedLibrary(SharedLibraryRow, parent: SharedPlaybackReference?, title: String?)
     case sharedItem(SharedPlaybackReference, SharedLibraryRow)
+    /// A top-level page opened over the current one (Recordings, Downloads or
+    /// Settings from Encore's profile button), so Back returns to it.
+    case page(HomeTab)
+    /// A custom Home row's "see all" listing, opened from its shortcut.
+    case customRow(Int, title: String)
 }
 
 struct RootView: View {
@@ -112,6 +118,9 @@ struct RootView: View {
     @EnvironmentObject private var invitations: InvitationClientModel
     @AppStorage("plurx.cinemaRemote") private var remoteEnabled = false
     @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     #if os(tvOS)
     @State private var homeIdentity = UUID()
     #endif
@@ -253,8 +262,10 @@ struct RootView: View {
                 if !invitationForegroundPresented { RemoteSuggestionCard() }
                 if model.phase == .ready, nearbySignInOffers { DeviceSignInNearbyCard(controller: nearbySignIn)
                     // Clear of the phone's floating tab bar, which this overlay draws over.
-                    .padding(.bottom, UIDevice.current.userInterfaceIdiom == .phone ? 72 : 0) }
+                    .padding(.bottom, UIDevice.current.userInterfaceIdiom == .phone && encoreBarClearance == 0 ? 72 : 0) }
             }.padding()
+            // Encore's cards sit together above its floating bar.
+            .padding(.bottom, encoreBarClearance)
         }
         .task(id: "\(model.phase)|\(model.authenticationEpoch)|\(scenePhase == .active)|\(nearbySignInOffers)") {
             await nearbySignIn.run(model: model, active: scenePhase == .active)
@@ -294,6 +305,14 @@ struct RootView: View {
         }
         #endif
     }
+
+    #if os(iOS)
+    private var encoreBarClearance: CGFloat {
+        guard model.layout == .encore, model.phase == .ready,
+              EncoreShellGeometry.usesBottomPill(phone: HomeTab.usesPhoneBar, compact: horizontalSizeClass == .compact) else { return 0 }
+        return EncoreShellMetrics.bottomInset
+    }
+    #endif
 
     @ViewBuilder private var home: some View {
         #if os(tvOS)

@@ -41,6 +41,25 @@ const SOURCE_HTTP_BACKLOG: u32 = 32;
 /// Send buffer of an input with bounded read-ahead. A loopback socket grows
 /// its own to several MiB, all of it read and charged before the child asks.
 const SOURCE_BOUNDED_SEND_BUFFER: usize = 256 * 1024;
+/// The child's half of the same bound. Linux grows a loopback receive buffer
+/// to 6 MiB, and a child too busy to read leaves it full: 2.4 to 6.4 MB
+/// charged and dropped at each seek, against 0.5 to 0.9 MB with this. The
+/// server cannot size its peer's buffer, so the child asks for it.
+const BOUNDED_INPUT_OPTIONS: [&str; 2] = ["-recv_buffer_size", "262144"];
+
+/// Put the child's half of [`SourceInput::bound_read_ahead`] before each
+/// input of an FFmpeg argv whose inputs all read a bounded source.
+pub(crate) fn bound_child_read_ahead<T>(args: &mut Vec<T>)
+where
+    T: AsRef<std::ffi::OsStr> + From<&'static str>,
+{
+    let inputs: Vec<usize> = (0..args.len())
+        .filter(|&index| args[index].as_ref() == "-i")
+        .collect();
+    for index in inputs.into_iter().rev() {
+        args.splice(index..index, BOUNDED_INPUT_OPTIONS.map(T::from));
+    }
+}
 
 struct BoundedSourceListener {
     listener: TcpListener,
@@ -178,6 +197,16 @@ impl SealedReadCeiling {
     #[cfg(test)]
     pub(crate) fn fixture(refused: bool) -> Self {
         Self(Arc::new(refused.into()))
+    }
+}
+
+/// Whether a read served from one input failed, asked after the input itself
+/// has moved into its child's custody.
+pub(crate) struct ServedReads(Arc<std::sync::atomic::AtomicBool>);
+impl ServedReads {
+    /// See [`SourceInput::source_read_failed`].
+    pub(crate) fn failed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -385,7 +414,7 @@ struct InputState {
     /// A served read failed (EIO, a changed source, a revoked budget). The
     /// consumer saw truncated input, so what it concluded is not a verdict
     /// on the file.
-    read_failed: std::sync::atomic::AtomicBool,
+    read_failed: Arc<std::sync::atomic::AtomicBool>,
     /// The failure was the storage itself: `read_at` returned an error (EIO)
     /// or the object ended early. Unlike a revoked budget, an exhausted pause
     /// or a closed service, retrying the same bytes may fail the same way.
@@ -541,7 +570,7 @@ impl SourceInput {
             seek_bootstrap: std::sync::OnceLock::new(),
             source_bytes: std::sync::atomic::AtomicU64::new(0),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
-            read_failed: std::sync::atomic::AtomicBool::new(false),
+            read_failed: Arc::default(),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
             read_ceiling_exhausted: Arc::default(),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
@@ -610,7 +639,7 @@ impl SourceInput {
             seek_bootstrap: std::sync::OnceLock::new(),
             source_bytes: std::sync::atomic::AtomicU64::new(0),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
-            read_failed: std::sync::atomic::AtomicBool::new(false),
+            read_failed: Arc::default(),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
             read_ceiling_exhausted: Arc::default(),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
@@ -667,7 +696,7 @@ impl SourceInput {
             seek_bootstrap: std::sync::OnceLock::new(),
             source_bytes: std::sync::atomic::AtomicU64::new(0),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
-            read_failed: std::sync::atomic::AtomicBool::new(false),
+            read_failed: Arc::default(),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
             read_ceiling_exhausted: Arc::default(),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
@@ -827,11 +856,17 @@ impl SourceInput {
     /// window, and a bounded send buffer on each later connection. Every
     /// issued byte is charged, so on an input with a small sealed ceiling the
     /// megabytes a socket would buffer past a seek can spend it before the
-    /// child has its first packet. Set before passing the URL to a child.
+    /// child has its first packet. Set before passing the URL to a child,
+    /// whose argv takes the other half from [`bound_child_read_ahead`].
     pub(crate) fn bound_read_ahead(&self) {
         self.limit_to_transport_chunk();
         self.bounded_read_ahead
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn has_bounded_read_ahead(&self) -> bool {
+        self.bounded_read_ahead
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) fn seal_read_ceiling(&self, bytes: u64) -> Result<SealedReadCeiling, String> {
@@ -920,6 +955,10 @@ impl SourceInput {
             .read_failed
             .load(std::sync::atomic::Ordering::SeqCst)
     }
+    /// The same answer, for a caller that gives the input away.
+    pub(crate) fn served_reads(&self) -> ServedReads {
+        ServedReads(Arc::clone(&self.state.read_failed))
+    }
     /// Whether a failed read was the storage itself (see `physical_read_failed`).
     pub(crate) fn source_physical_read_failed(&self) -> bool {
         self.state
@@ -963,7 +1002,6 @@ impl SourceInput {
         self.observer_publication = Some(publication);
         Some(update)
     }
-    #[cfg(unix)]
     pub(crate) fn has_background_budget(&self, expected: Arc<dyn SourceBudget>) -> bool {
         self.state
             .background_budget
@@ -1238,10 +1276,11 @@ async fn read_source(
                     .map_err(std::io::Error::other)?,
             );
         }
-        if !observer.rolling_policy() && startup_burst_left == 0 {
+        if !observer.rolling_policy() {
             if let Some(grant) = &budget.grant {
                 let now = source_fence::unix_ms();
-                if budget.used >= grant.foreground_bytes && now < grant.expires_at_ms {
+                let spent = startup_burst_left == 0 && budget.used >= grant.foreground_bytes;
+                if spent && now < grant.expires_at_ms {
                     paced_to_grant_expiry = true;
                     observer.idle().await.map_err(std::io::Error::other)?;
                     tokio::select! {biased;
@@ -1250,9 +1289,11 @@ async fn read_source(
                         ()=tokio::time::sleep(std::time::Duration::from_millis((grant.expires_at_ms-now) as u64))=>{},
                     }
                 }
+                // A burst that outlives its epoch renews the grant too. It
+                // spends none of it, but without a published grant background
+                // work on this source is refused instead of sharing it.
                 if !observer.rolling_policy()
-                    && (budget.used >= grant.foreground_bytes
-                        || source_fence::unix_ms() >= grant.expires_at_ms)
+                    && (spent || source_fence::unix_ms() >= grant.expires_at_ms)
                 {
                     observer.refill().await.map_err(std::io::Error::other)?;
                     budget.grant = Some(

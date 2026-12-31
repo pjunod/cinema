@@ -60,6 +60,7 @@ function recomposeHomePresentation(page){
   main.innerHTML=layoutView("home",page);
   for(const row of /** @type {NodeListOf<HTMLElement>} */(main.querySelectorAll(".rowscroll[data-shelf-key]"))) if(positions.has(row.dataset.shelfKey))row.scrollLeft=positions.get(row.dataset.shelfKey);
   wireRails();
+  homeHydrateShared(page,main);
 }
 function recomposeLibraryPresentation(model){
   const main=document.getElementById("main"),template=document.createElement("template");
@@ -88,7 +89,7 @@ function recomposeItemPresentation(page){
   const panels=Array.from(main.querySelectorAll(".version"));
   const incoming=Array.from(template.content.querySelectorAll(".version"));
   if(panels.length===incoming.length)panels.forEach((node,index)=>incoming[index].replaceWith(node));
-  for(const node of Array.from(main.querySelectorAll('.preplay,[id^="subtitle-"],[id^="dv-file-"]'))){
+  for(const node of Array.from(main.querySelectorAll('.preplay,[id^="subtitle-"],[id^="dv-file-"],[id^="dv-offer-"]'))){
     const replacement=node.id?template.content.querySelector("#"+CSS.escape(node.id)):null;
     if(replacement&&replacement!==node)replacement.replaceWith(node);
   }
@@ -132,24 +133,13 @@ function layoutRegion(name, region, model){
 // It is the zero-diff baseline every other layout is measured against, so this
 // function changes only when the shipped app is meant to change.
 function classicHomeBody(p){
-  // Shelves, Coming soon and custom rows come from homeRegions() in the
-  // reader's chosen order (CUSTOM-TAGS-PLAN.md §2.2); previews stay per layout.
-  let previews="";
-  if(p.previewsPending){
-    previews+=`<div class="empty">Loading library previews…</div>`;
-  }else if(p.previewsError){
-    previews+=`<div class="empty">Library previews are unavailable right now.</div>`;
-  }else if(p.libs.length){
-    previews+=groupToggleHtml(p.group);
-    for(const s of p.sections){
-      const count=s.total==null?"preview unavailable":`view all (${s.total})`;
-      const unavailable=s.unavailable?`<div class="hint">Some library previews are unavailable right now.</div>`:"";
-      previews+=`<h2 class="section">${esc(s.name)} <a class="muted" style="font-size:12px" href="${s.href}">· ${count}</a></h2>${unavailable}${grid(s.items)}`;
-    }
-  } else {
-    previews+=`<div class="empty">No libraries yet.${ME.is_admin?' Add one in <a href="#/settings/libraries">Settings</a>.':''}</div>`;
-  }
-  return homeRegions(p,previews);
+  // Every row, its order and the status lines come from homeRegions(); a
+  // layout only says how one library's row looks.
+  return homeRegions(p,classicLibraryRow);
+}
+// Classic draws a library as a wall of its recent titles under its heading.
+function classicLibraryRow(s){
+  return `<h2 class="section">${s.title} <a class="muted" style="font-size:12px" href="${esc(s.href)}">· view all${s.total==null?"":` (${esc(String(s.total))})`}</a></h2>${s.wall()}`;
 }
 // One rail: a heading, and a strip with an arrow at each end.
 //
@@ -180,8 +170,10 @@ function railSync(box){
   // scrollLeft rarely lands exactly on the end, and testing for equality
   // leaves a live arrow at the last position of every rail.
   const max=strip.scrollWidth-strip.clientWidth;
+  const focused=document.activeElement;
   box.classList.toggle("can-l", strip.scrollLeft>1);
   box.classList.toggle("can-r", strip.scrollLeft<max-1);
+  if(box.closest(".mq-home")) marqueeRailArrows(box,focused);
 }
 // Called after any render that emits rails. Idempotent: a re-render replaces
 // the elements, so the flag rides on the node and dies with it — no listener

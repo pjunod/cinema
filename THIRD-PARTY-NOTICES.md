@@ -1056,15 +1056,21 @@ and the [preparation recipe](crates/plurxd-http/src/transcoder_optimization/fixt
 
 ## 10. Tailscale — Cinema's own sharing node
 
-Linux Docker images carry the `tailscale` and `tailscaled` 1.104.7 binaries,
-copied unmodified from Tailscale's multi-arch image pinned by digest in the
-`Dockerfile`. They run as a separate program only while sharing is on
+Cinema's Linux Docker images, its `.deb` and `.rpm` server packages and its
+macOS archive (which the macOS installer contains) carry the `tailscale` and `tailscaled` 1.104.7 programs. The
+images copy them unmodified from Tailscale's multi-arch image pinned by digest
+in the `Dockerfile`; the Linux packages carry Tailscale's own static build
+unmodified; the macOS archive carries a build of the release source, signed with
+Cinema's certificate. That build changes one file of gVisor, the network stack
+Tailscale uses ([patch](deploy/packaging/tailscale-gvisor-wifi.patch); gVisor is
+under the [Apache License 2.0](licenses/gvisor-Apache-2.0.txt), Copyright The
+gVisor Authors). `deploy/packaging/tailscale.json` pins the
+package inputs. They run as a separate program only while sharing is on
 ([design](docs/features/SHARING-OWN-NODE.md)). Their
 [BSD 3-Clause license](licenses/tailscale-BSD-3-Clause.txt), Copyright (c)
-2020 Tailscale Inc & AUTHORS, travels with the image. The Go modules those
+2020 Tailscale Inc & AUTHORS, travels with each of them. The Go modules those
 binaries are built from are listed with their licenses in Tailscale's own
-`licenses/tailscale.md` for that release. Native macOS installs use the
-host's Tailscale and ship no Tailscale binary.
+`licenses/tailscale.md` for that release.
 
 ---
 

@@ -149,10 +149,10 @@ Groups of at most nine rows, so a television page can show whole groups:
 Session · Player · Production · Ready window · Requests and delivery ·
 Surface (only after a surface event) · Prepared switch (only after a switch)
 · Data availability. On web and touch surfaces a Copy report or Share report
-button exports every reading, including the ones whose home is another page;
-televisions have no such button. A group that still outgrows a television
-page is split at a row boundary, and each part keeps the group's accessible
-name ("Session, part 1 of 2").
+button exports every reading except the title, file name and a downloaded
+subtitle's release name. Televisions have no such button. A group that still outgrows a
+television page is split at a row boundary, and each part keeps the group's
+accessible name ("Session, part 1 of 2").
 
 With no group to show, Diagnostics is absent on Android, topic row and page
 both, for the same reason as any empty page. The web and Apple always offer
@@ -160,9 +160,9 @@ it; on the web it is never empty in practice, because Data availability
 always lists the audio route the browser does not report.
 
 **Data availability** lists each reading that should exist for this session
-and does not, with the reason: "Source read — no measurement exists",
-"Dropped frames — not exposed by this player", "Reception — this tuner
-reports no signal data".
+and does not, with the reason: "Dropped frames — not exposed by this player",
+"Reception — this tuner reports no signal data". What nothing can measure in
+any session is not listed.
 
 ### 2.7 Six states of a reading
 
@@ -184,7 +184,7 @@ A real zero is a measurement and is drawn. "Off" is a measurement. Neither is
 ever used to stand in for unknown.
 
 The full field map is in the contract fixture,
-`tests/playback/playback-info-fields.json`: all 87 contract fields carry one
+`tests/playback/playback-info-fields.json`: all 88 contract fields carry one
 `home` each, and `tests/playback/player-input-contract.test.js` fails when a
 field has none, has a group its page lacks, or names an unknown session kind.
 
@@ -382,7 +382,7 @@ values from one title never appear under the next.
 | Add `applies_to` (D R T C L O) to every field | Clients stop drawing Live TV rows on library playback and the reverse |
 | Remove the per-field flag that kept a row on screen without a value (done 2026-12-13) | It forced empty rows. Player picture's startup rule replaces it |
 | Replace the single top-level rule for drawing an absent reading with the six states in §2.7 (done 2026-12-13) | "Unavailable" was one word for four different situations |
-| Keep `source_read`, home Data availability | The ID stays reserved; no empty metric is drawn |
+| Remove `source_read` (done 2026-12-27; first kept as a reserved ID) | Nothing measures it, so its line said so on every session |
 | Fold `presentation` into `player_state`, `ready_state` into `server_ready`, `held` and `hold_reason` into `status` | Each pair is one reading shown twice today |
 | `method` is drawn with the badge's words; `status` is drawn with the suite's job words (§3.1). Stored values do not change. A client that names local playback differently today maps it to Offline where it builds the row. A cached transcode stays Transcode; it is never shown as Offline | One vocabulary across the badge, the panel and the operator screens |
 | Add four Live TV fields: `live_edge`, `reception_strength`, `reception_quality`, `reception_symbol_quality` (listed apart as `planned_fields` until the Live TV page draws them) | They are client-only rows outside the contract today |

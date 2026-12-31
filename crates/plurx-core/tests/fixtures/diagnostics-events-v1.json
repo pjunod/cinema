@@ -150,6 +150,66 @@
       "name": "code on a playback event refused",
       "valid": false,
       "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"playback\",\"kind\":\"error\",\"facts\":{\"state\":\"failed\",\"code\":\"hevc_configuration_unverified\"}}"
+    },
+    {
+      "name": "session termination client_release",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"producer\",\"kind\":\"terminal\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"client_release\"}}"
+    },
+    {
+      "name": "session termination superseded",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"producer\",\"kind\":\"terminal\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"superseded\"}}"
+    },
+    {
+      "name": "session termination admin_stop",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"producer\",\"kind\":\"terminal\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"admin_stop\"}}"
+    },
+    {
+      "name": "session termination revoked",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"producer\",\"kind\":\"terminal\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"revoked\"}}"
+    },
+    {
+      "name": "session termination replaced",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"producer\",\"kind\":\"terminal\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"replaced\"}}"
+    },
+    {
+      "name": "session termination authority_fenced",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"producer\",\"kind\":\"terminal\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"authority_fenced\"}}"
+    },
+    {
+      "name": "session termination control_expired",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"producer\",\"kind\":\"terminal\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"control_expired\"}}"
+    },
+    {
+      "name": "session termination startup_expired",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"producer\",\"kind\":\"terminal\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"startup_expired\"}}"
+    },
+    {
+      "name": "session termination pause_expired",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"producer\",\"kind\":\"terminal\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"pause_expired\"}}"
+    },
+    {
+      "name": "session termination unknown",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"producer\",\"kind\":\"terminal\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"unknown\"}}"
+    },
+    {
+      "name": "session termination rejects private text",
+      "valid": false,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"producer\",\"kind\":\"terminal\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"raw/secret?token=CANARY\"}}"
+    },
+    {
+      "name": "session termination is not a request fact",
+      "valid": false,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"network\",\"kind\":\"request\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"unknown\"}}"
     }
   ]
 }

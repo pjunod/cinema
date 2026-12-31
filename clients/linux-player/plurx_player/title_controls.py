@@ -91,11 +91,30 @@ class TitleControls:
 
     def read_scope(self):
         """The audio sink, the displays and what is connected to them, now."""
-        picture = self.player.picture
-        # mpv names no display when it renders on the television's DRM lease.
-        displays = ([picture["connector"]] if picture["active"] == "tv"
-                    else self.player.mpv.get("display-names"))
+        displays = self.read_displays()
         return self.current_sink(), displays, self.player.output_chain(displays)
+
+    def read_displays(self):
+        """The displays: mpv's, or the television's connector on its own route.
+
+        mpv names no display when it renders on the television's DRM lease.
+        Otherwise they come from its change notifications once one is known.
+
+        mpv answers this property on its video thread while it holds the core
+        that also feeds the sound. When the desktop stalls and keeps the video
+        buffers, a reading waits for it and the sound runs dry, so never poll.
+        A reading that failed is no value: it is repeated and replaces nothing.
+        """
+        p = self.player
+        if p.picture["active"] == "tv":
+            return [p.picture["connector"]]
+        if not p.displays_observed:
+            return p.mpv.get("display-names")
+        if not p.displays_known:
+            displays = p.mpv.get("display-names")
+            if displays is not None:
+                p.displays_seen, p.displays_known = displays, True
+        return p.displays_seen
 
     def settled_output(self, fresh=False):
         """The output to scope by: the adopted one until another has lasted.
@@ -376,6 +395,7 @@ class TitleControls:
             self.save(audio=track_ref(track))
         else:
             p.subtitle = selected
+            p.captions_settled.add(selected)  # mpv is showing the picked track already
             p.plan_subtitle()
             self.save(subtitle=-1 if selected == -1 else track_ref(track))
 

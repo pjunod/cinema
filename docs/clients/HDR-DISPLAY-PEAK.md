@@ -2,7 +2,7 @@
 
 **Status:** client candidate compiled; independent review and regression
 execution pending; Apple setting added in PR #1891, simulator-tested, not
-device-verified · **Written:** 2026-10-22 · **Updated:** 2026-11-23.
+device-verified · **Written:** 2026-10-22 · **Updated:** 2026-12-30.
 
 Companion to [the display-targeted HDR10-E build](../streaming/DISPLAY-TARGETED-DV-BUILD.md)
 (the server policy and phased delivery). This document describes the client
@@ -42,11 +42,16 @@ one session cannot silently change its mapped luminance. Settings changes and
 display changes take effect on the next fresh playback. Stop and reopen the
 title if you need the new display's target immediately.
 
+The choices are the server's display targets (`DISPLAY_TARGET_BUCKETS`), so a
+chosen value is mapped as chosen. A platform report between two targets rounds
+down to the lower one. 500, 800, 1400, 2500, 3000 and 5000 were added on
+2026-12-30; an older server rounds them down to its own nearest lower target.
+
 | Client | Auto | Explicit choice | Storage |
 |---|---|---|---|
-| Android / Android TV | Reads the active/default display's `HdrCapabilities.desiredMaxLuminance`; non-finite, ≤0 or ≥5000 nits means Unknown. Valid fractions truncate to integer nits. | 400 · 600 · 1000 · 1600 · 2000 · 4000 nits, sent with `viewer` provenance. | Device DataStore, Settings → Playback → HDR display peak. |
-| Browser | Unknown; the browser has no nits API. | The same six choices, sent with `viewer` provenance. | Per-browser `localStorage` key `plurx.hdrDisplayPeak`, Settings → Playback → HDR display peak. |
-| Apple (iOS, tvOS) | Unknown, labelled "Auto (unknown)"; EDR headroom has no fixed nit value. | The same six choices, sent with `viewer` provenance. | `UserDefaults` key `plurx.hdrDisplayPeak`, Settings → Playback → HDR display peak (added 2026-11-23). |
+| Android / Android TV | Reads the active/default display's `HdrCapabilities.desiredMaxLuminance`; non-finite, ≤0 or ≥5000 nits means Unknown. Valid fractions truncate to integer nits. | 400 · 500 · 600 · 800 · 1000 · 1400 · 1600 · 2000 · 2500 · 3000 · 4000 · 5000 nits, sent with `viewer` provenance. | Device DataStore, Settings → Playback → HDR display peak. |
+| Browser | Unknown; the browser has no nits API. | The same choices, sent with `viewer` provenance. | Per-browser `localStorage` key `plurx.hdrDisplayPeak`, Settings → Playback → HDR display peak. |
+| Apple (iOS, tvOS) | Unknown, labelled "Auto (unknown)"; EDR headroom has no fixed nit value. | The same choices, sent with `viewer` provenance. | `UserDefaults` key `plurx.hdrDisplayPeak`, Settings → Playback → HDR display peak (added 2026-11-23). |
 
 Android probes fresh capability documents on every decision. A display listener
 lives with the player screen, re-reads HDMI/display changes for the HDR badges
@@ -61,8 +66,9 @@ Auto/Unknown rather than claiming that the preference persisted.
 
 ## PQ comparison — signal values, not optical measurement
 
-The browser card includes a synthetic HEVC Main10 `hvc1` MP4. Eight columns,
-left to right, are labeled 100 · 200 · 400 · 600 · 1000 · 1600 · 2000 · 4000 nits.
+The browser card includes a synthetic HEVC Main10 `hvc1` MP4. Ten columns,
+left to right, are labeled 100 · 200 · 400 · 600 · 1000 · 1600 · 2000 · 2500 · 3000 ·
+4000 nits. 2500 and 3000 were added on 2026-12-30.
 Each column contains a 90% left half and a 100% right half. Choose the highest
 labeled step whose halves remain distinguishable on an actual HDR output.
 For Pro/Studio Display XDR, the suggested starting value is **1000 nits**,
@@ -90,6 +96,8 @@ measured monitor.
 | 1000 | 713 | 723 |
 | 1600 | 757 | 768 |
 | 2000 | 779 | 789 |
+| 2500 | 800 | 810 |
+| 3000 | 817 | 827 |
 | 4000 | 845 | 855 |
 
 Generate or replace the embedded clip from the repository root:
@@ -117,11 +125,12 @@ in `target/hdr-peak-pattern/generation.log`; the successful replacement is
 recorded in `generation-input-colors.log`, `provenance.json` and
 `decoded-verification.json` in that directory.
 
-It uses no external media. The embedded MP4 is 14,627 bytes; no separate media
-endpoint or runtime generator is required. FFmpeg 9.0.2 produced SHA-256
-`a38290de338fd9c1ad4eeefd16f0a25a5e70c8f250cb54331445897ccf2aea22`.
-The replacement's two decoded frames have raw SHA-256
-`efd17bd8d92f23be053f7738fbb6362f48cdf68f5e2195719d0e6ecd5673cf80`,
+It uses no external media. The embedded MP4 is 1280×256 (64 pixels per half column) and
+19,802 bytes; no separate media endpoint or runtime generator is required. FFmpeg
+9.1 produced SHA-256
+`582008e21fc83b504919ff59b33f50fa560831dba952d0029e45a5c86856f066`.
+Its two decoded frames have raw SHA-256
+`4effa40839f36b972fa35ede902ccf4e6e0b397857f88457fbc360657e500c07`,
 identical to the generated source in the actual CPU decode check.
 Reproducible MP4 bytes require the same encoder/tool versions; the signal
 code values remain defined above.
@@ -145,7 +154,9 @@ clients/android/gradlew -p clients/android :app:testDebugUnitTest --tests 'tv.pl
 ```
 
 `hdr-display-peak.test.js` exercises Unknown, local persistence/provenance,
-incumbent/new-playback separation, storage refusal and embedded `nclx` tags.
+incumbent/new-playback separation, storage refusal, embedded `nclx` tags, and
+that the comparison labels, the generator's steps and the embedded clip's hash
+stay together.
 `CapsPolicyTest` covers invalid Android reports, overrides, serialized provenance
 and retained capabilities.
 

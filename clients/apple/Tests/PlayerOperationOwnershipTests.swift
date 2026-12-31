@@ -413,7 +413,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
 
     func testStartStopStartRestoresOnlyTheNewTitlesPlaybackIntent() {
         let controller = PlayerController()
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         start(controller, model: model)
         controller.stop()
         XCTAssertFalse(controller.wantsPlayback)
@@ -458,8 +458,9 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             seeks.append(ms)
             return false
         }))
-        defer { controller.stop(); decisions.cancelAll() }
-        controller.start(model: AppModel(), itemId: 1, fileId: 1, startMs: 90_000,
+        let model = AppModel(startServices: false)
+        defer { withExtendedLifetime(model) { controller.stop() }; decisions.cancelAll() }
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 90_000,
                          durationMs: 600_000, title: "Interrupted resume")
         try await waitUntil("held decision") { decisions.requests.count == 1 }
         let item = AVPlayerItem(url: URL(fileURLWithPath: "/interrupted-resume"))
@@ -487,8 +488,9 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             seeks.append(ms)
             return seeks.count == 2
         }))
-        defer { controller.stop(); decisions.cancelAll() }
-        controller.start(model: AppModel(), itemId: 1, fileId: 1, startMs: 90_000,
+        let model = AppModel(startServices: false)
+        defer { withExtendedLifetime(model) { controller.stop() }; decisions.cancelAll() }
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 90_000,
                          durationMs: 600_000, title: "Retried resume")
         try await waitUntil("held decision") { decisions.requests.count == 1 }
         let item = AVPlayerItem(url: URL(fileURLWithPath: "/retried-resume"))
@@ -511,8 +513,9 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             controller.seek(toMs: 30_000)
             return false
         }))
-        defer { controller.stop(); decisions.cancelAll() }
-        controller.start(model: AppModel(), itemId: 1, fileId: 1, startMs: 90_000,
+        let model = AppModel(startServices: false)
+        defer { withExtendedLifetime(model) { controller.stop() }; decisions.cancelAll() }
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 90_000,
                          durationMs: 600_000, title: "Superseded resume")
         try await waitUntil("held decision") { decisions.requests.count == 1 }
         let item = AVPlayerItem(url: URL(fileURLWithPath: "/superseded-resume"))
@@ -572,6 +575,235 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         XCTAssertEqual(controller.currentMs, 90_000, "The reopen error handler must retain the resume target too")
         XCTAssertEqual(controller.positionForPlaybackStop(), 90_000)
         XCTAssertFalse(controller.isPlaying)
+    }
+
+    /// Reads the film position its item was last seeked to: zero for a new item.
+    private final class FilmClockPlayer: AVPlayer {
+        var filmMs = 0
+        private(set) var attachments = 0
+        override func currentTime() -> CMTime { CMTime(value: Int64(filmMs), timescale: 1_000) }
+        override func replaceCurrentItem(with item: AVPlayerItem?) {
+            if item != nil { attachments += 1 }
+            filmMs = 0
+            super.replaceCurrentItem(with: item)
+        }
+    }
+
+    /// A server restart ends the session. The playing item fails, the other
+    /// node answers 410, and the reopen has to land where the viewer was. The
+    /// recovery used to run in the failed item's event task, which attaching a
+    /// replacement cancels: the second item never seeked, its zero clock became
+    /// the film position, and the reopened stream was stopped by its own
+    /// `CancellationError`.
+    func testServerRestartReopensAtTheFilmPositionAfterEveryNodeRefusesTheSession() async throws {
+        let origin = try SilentLoopbackOrigin()
+        let port = try await origin.start()
+        defer { origin.stop() }
+        let restarted = try SilentLoopbackOrigin(
+            answer: "HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        let restartedPort = try await restarted.start()
+        defer { restarted.stop() }
+        let prior = Session.shared.credentials
+        Session.shared.setCredentials(origin: "http://127.0.0.1:\(port)", token: nil)
+        defer {
+            Session.shared.configureNodeOrigins([], primary: prior.origin)
+            Session.shared.setCredentials(origin: prior.origin, token: prior.token)
+        }
+
+        let decision = try coldDecision(hasVideo: true)
+        let player = FilmClockPlayer()
+        var starts: [Double?] = []
+        var seeks: [Int] = []
+        var selection = PlayerController.MediaSelectionPreparation()
+        selection.audio = { _, _ in nil }
+        selection.native = { _, _, _ in .init(hasSubtitleOptions: false, apply: { true }) }
+        let controller = PlayerController(
+            player: player, requestPlaybackDecision: { _, _, _, _ in (decision, self.caps) },
+            mediaSelectionPreparation: selection,
+            itemPreparation: .init(ready: { item, _ in
+                try Task.checkCancellation()
+                // Only the second item meets the node that answers 410.
+                guard player.attachments == 2 else { return }
+                while item.status == .unknown { try await Task.sleep(for: .milliseconds(5)) }
+                throw item.error ?? PlaybackPreparationError.failed
+            }, seek: { _, position in
+                seeks.append(position)
+                player.filmMs = position
+                return true
+            }),
+            releaseHlsSession: { _, _ in },
+            requestHlsSession: { _, _, body in
+                starts.append(body.start)
+                // The host app checks its own saved server while tests run and
+                // points this shared session back at it when that fails.
+                Session.shared.setCredentials(origin: "http://127.0.0.1:\(port)", token: nil)
+                let id = "restart-\(starts.count)"
+                return try JSONDecoder().decode(HlsStart.self, from: Data("""
+                {"sessionId":"\(id)","playlistUrl":"/hls/\(id)/index.m3u8","mediaOriginMs":0,
+                 "vod":true,"deliveredDynamicRange":"dolby_vision"}
+                """.utf8))
+            }, requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) }
+        )
+        let model = AppModel(startServices: false)
+        defer { withExtendedLifetime(model) { controller.stop() } }
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 90_000,
+                         durationMs: 600_000, title: "Server restart")
+        await controller.loadingTask?.value
+        controller.observeAttachmentPlayback(positionMs: 95_000, playing: true)
+        Session.shared.configureNodeOrigins(["http://127.0.0.1:\(restartedPort)"],
+                                            primary: "http://127.0.0.1:\(port)")
+        let observe = controller.makePeriodicPlaybackObservation()
+
+        let failed = try XCTUnwrap(player.currentItem)
+        NotificationCenter.default.post(
+            name: .AVPlayerItemFailedToPlayToEndTime, object: failed,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey:
+                NSError(domain: NSURLErrorDomain, code: NSURLErrorResourceUnavailable)]
+        )
+        // AVPlayer decides when the refused item fails, so this waits longer
+        // than a stubbed step needs.
+        let deadline = ContinuousClock.now + .seconds(30)
+        while !(player.attachments == 3 && (seeks.count == 2 || controller.isPlaybackBlocked)),
+              ContinuousClock.now < deadline {
+            observe()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        // Let the reopen finish, or fail.
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(starts, [90, 90], "The replacement must be asked for the film position")
+        XCTAssertEqual(seeks, [90_000, 90_000], "The replacement must be seeked to the film position")
+        XCTAssertFalse(controller.isPlaybackBlocked, "A healthy replacement must keep playing")
+        XCTAssertTrue(controller.isPlaying)
+        XCTAssertEqual(controller.currentMs, 90_000)
+    }
+
+    /// An item that failed before its seek reads zero, and recovery reopens at
+    /// `currentMs`.
+    func testAFailedItemsClockIsNotAFilmPosition() async throws {
+        let origin = try SilentLoopbackOrigin()
+        let port = try await origin.start()
+        defer { origin.stop() }
+        let prior = Session.shared.credentials
+        Session.shared.setCredentials(origin: "http://127.0.0.1:\(port)", token: nil)
+        defer { Session.shared.setCredentials(origin: prior.origin, token: prior.token) }
+        let (controller, model, player) = try restartFixture { _, id in PlaybackSessionStatus(id: id) }
+        defer { withExtendedLifetime(model) { controller.stop() } }
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 90_000,
+                         durationMs: 600_000, title: "Failed clock")
+        await controller.loadingTask?.value
+        let observe = controller.makePeriodicPlaybackObservation()
+        player.filmMs = 91_000
+        observe()
+        XCTAssertEqual(controller.currentMs, 91_000)
+
+        let item = FailedClockItem(url: URL(fileURLWithPath: "/failed-before-its-seek"))
+        player.replaceCurrentItem(with: item)
+        item.hasFailed = true
+        XCTAssertTrue(player.currentItem === item)
+        observe()
+        XCTAssertEqual(controller.currentMs, 91_000)
+    }
+
+    func testStatusPollEndsWhenTheServerSaysTheSessionIsGone() async throws {
+        let origin = try SilentLoopbackOrigin()
+        let port = try await origin.start()
+        defer { origin.stop() }
+        let prior = Session.shared.credentials
+        Session.shared.setCredentials(origin: "http://127.0.0.1:\(port)", token: nil)
+        defer { Session.shared.setCredentials(origin: prior.origin, token: prior.token) }
+        var polls = 0
+        let (controller, model, _) = try restartFixture { _, _ in
+            polls += 1
+            // A restarting owner is worth asking again; a lost one is not.
+            if polls == 1 { throw APIError.http(503) }
+            throw APIError.refused(status: 410, code: "media_owner_lost", message: "gone", positionMs: 90_000)
+        }
+        defer { withExtendedLifetime(model) { controller.stop() } }
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 90_000,
+                         durationMs: 600_000, title: "Gone session")
+        await controller.loadingTask?.value
+        try await Task.sleep(for: .seconds(5))
+        XCTAssertEqual(polls, 2, "The 503 is asked again and the 410 is final")
+        XCTAssertFalse(controller.isPlaybackBlocked, "Buffered media keeps playing")
+    }
+
+    /// The recovery has its own task, so closing the player cannot cancel it.
+    /// Its fences have to stop it from reviving a player nobody is watching.
+    func testStopDuringAnItemRecoveryAttachesAndCreatesNothingMore() async throws {
+        let origin = try SilentLoopbackOrigin()
+        let port = try await origin.start()
+        defer { origin.stop() }
+        let other = try SilentLoopbackOrigin()
+        let otherPort = try await other.start()
+        defer { other.stop() }
+        let prior = Session.shared.credentials
+        Session.shared.setCredentials(origin: "http://127.0.0.1:\(port)", token: nil)
+        defer {
+            Session.shared.configureNodeOrigins([], primary: prior.origin)
+            Session.shared.setCredentials(origin: prior.origin, token: prior.token)
+        }
+        var creates = 0
+        var preparations = 0
+        var heldRecovery: CheckedContinuation<Void, Never>?
+        let (controller, model, player) = try restartFixture(
+            ready: { _, _ in
+                preparations += 1
+                guard preparations == 2 else { return }
+                await withCheckedContinuation { heldRecovery = $0 }
+                throw PlaybackPreparationError.failed
+            },
+            onCreate: { creates += 1 }
+        ) { _, id in PlaybackSessionStatus(id: id) }
+        defer { withExtendedLifetime(model) { controller.stop() } }
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 90_000,
+                         durationMs: 600_000, title: "Stop during recovery")
+        await controller.loadingTask?.value
+        Session.shared.configureNodeOrigins(["http://127.0.0.1:\(otherPort)"],
+                                            primary: "http://127.0.0.1:\(port)")
+        NotificationCenter.default.post(
+            name: .AVPlayerItemFailedToPlayToEndTime, object: try XCTUnwrap(player.currentItem),
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey:
+                NSError(domain: NSURLErrorDomain, code: NSURLErrorResourceUnavailable)]
+        )
+        try await waitUntil("the recovery to hold on its replacement") { heldRecovery != nil }
+        XCTAssertEqual(player.attachments, 2)
+
+        controller.stop()
+        heldRecovery?.resume()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(player.attachments, 2, "A closed player must not be given another item")
+        XCTAssertEqual(creates, 1, "A closed player must not open another session")
+        XCTAssertNil(player.currentItem)
+        XCTAssertFalse(controller.isPlaybackBlocked)
+    }
+
+    private func restartFixture(
+        ready: @escaping @MainActor (AVPlayerItem, PlayerItemReadiness.Context) async throws -> Void = { _, _ in },
+        onCreate: @escaping @MainActor () -> Void = {},
+        status: @escaping @MainActor (AppModel, String) async throws -> PlaybackSessionStatus
+    ) throws -> (PlayerController, AppModel, FilmClockPlayer) {
+        let decision = try coldDecision(hasVideo: true)
+        let player = FilmClockPlayer()
+        var selection = PlayerController.MediaSelectionPreparation()
+        selection.audio = { _, _ in nil }
+        selection.native = { _, _, _ in .init(hasSubtitleOptions: false, apply: { true }) }
+        let controller = PlayerController(
+            player: player, requestPlaybackDecision: { _, _, _, _ in (decision, self.caps) },
+            mediaSelectionPreparation: selection,
+            itemPreparation: .init(ready: ready, seek: { _, position in
+                player.filmMs = position
+                return true
+            }),
+            releaseHlsSession: { _, _ in },
+            requestHlsSession: { _, _, _ in
+                onCreate()
+                return try JSONDecoder().decode(HlsStart.self, from: Data("""
+                {"sessionId":"gone-1","playlistUrl":"/hls/gone-1/index.m3u8","mediaOriginMs":0,"vod":true}
+                """.utf8))
+            }, requestHlsStatus: status
+        )
+        return (controller, AppModel(startServices: false), player)
     }
 
     #if os(tvOS)
@@ -849,7 +1081,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 deadlineEntered.fulfill()
             }
         })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         start(controller, model: model)
         let load = try XCTUnwrap(controller.loadingTask)
         await fulfillment(of: [decisionEntered], timeout: 3)
@@ -907,7 +1139,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 decisionEntered.fulfill()
             }
         }, itemPreparation: itemPreparation)
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         start(controller, model: model)
         let load = try XCTUnwrap(controller.loadingTask)
         await fulfillment(of: [decisionEntered], timeout: 3)
@@ -944,7 +1176,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 (file == 1 ? enteredA : enteredB).fulfill()
             }
         })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         start(controller, model: model)
         let loadA = try XCTUnwrap(controller.loadingTask)
         await fulfillment(of: [enteredA], timeout: 3)
@@ -1000,7 +1232,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             })
         }
         let controller = PlayerController(mediaSelectionPreparation: preparation, canPlayOffline: { _ in true })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         var offline = offlineItem(path: path)
         offline.subtitleIndex = 0
         controller.startOffline(model: model, item: offline)
@@ -1037,7 +1269,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 if decisions.count == 1 { decisionEntered.fulfill() }
             }
         }, mediaSelectionPreparation: preparation)
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         start(controller, model: model)
         let load = try XCTUnwrap(controller.loadingTask)
         await fulfillment(of: [decisionEntered], timeout: 3)
@@ -1074,7 +1306,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         let controller = PlayerController(requestPlaybackDecision: { _, _, _, _ in
             try await withCheckedThrowingContinuation { decision = $0; decisionEntered.fulfill() }
         }, mediaSelectionPreparation: preparation)
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         start(controller, model: model)
         let load = try XCTUnwrap(controller.loadingTask)
         await fulfillment(of: [decisionEntered], timeout: 3)
@@ -1185,7 +1417,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             releaseHlsSession: { _, sessionId in released.append(sessionId) },
             prepareGrowingPlaylist: { _ in }, requestHlsSession: { _, file, body in try await creates.request(file: file, body: body) }
         )
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         defer { controller.stop(); decisions.cancelAll(); creates.cancelAll(); waits.cancelAll() }
         start(controller, model: model)
         try await waitUntil("initial decision") { decisions.requests.count == 1 }
@@ -1218,7 +1450,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
     }
 
     func testStopReleasesTheAttachedSessionThroughItsConfiguredOwnerExactlyOnce() async throws {
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         let decisions = Decisions()
         let creates = Creates()
         let waits = RetryWaits()
@@ -1262,7 +1494,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             waitCreateRetry: { ms in try await waits.wait(ms) },
             prepareGrowingPlaylist: { _ in }, requestHlsSession: { _, file, body in try await creates.request(file: file, body: body) }
         )
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         defer { controller.stop(); decisions.cancelAll(); creates.cancelAll(); waits.cancelAll() }
         start(controller, model: model)
         try await waitUntil("initial decision") { decisions.requests.count == 1 }
@@ -1304,7 +1536,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 try await decisions.request(file: file, selection: selection, quality: quality)
             }
         )
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         defer { controller.stop(); decisions.cancelAll() }
         start(controller, model: model)
         try await waitUntil("initial decision") { decisions.requests.count == 1 }
@@ -1359,7 +1591,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             releaseHlsSession: { _, sessionId in released.append(sessionId) },
             prepareGrowingPlaylist: { _ in }, requestHlsSession: { _, file, body in try await creates.request(file: file, body: body) }
         )
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         defer { controller.stop(); decisions.cancelAll(); creates.cancelAll(); waits.cancelAll() }
 
         // The sequence that is about to be abandoned.
@@ -1411,7 +1643,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             waitCreateRetry: { ms in try await waits.wait(ms) },
             prepareGrowingPlaylist: { _ in }, requestHlsSession: { _, file, body in try await creates.request(file: file, body: body) }
         )
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         defer { controller.stop(); decisions.cancelAll(); creates.cancelAll(); waits.cancelAll() }
         start(controller, model: model)
         try await waitUntil("initial decision") { decisions.requests.count == 1 }
@@ -1466,7 +1698,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             waitCreateRetry: { ms in try await waits.wait(ms) },
             prepareGrowingPlaylist: { _ in }, requestHlsSession: { _, file, body in try await creates.request(file: file, body: body) }
         )
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         defer { controller.stop(); decisions.cancelAll(); creates.cancelAll(); waits.cancelAll() }
         start(controller, model: model)
         try await waitUntil("initial decision") { decisions.requests.count == 1 }
@@ -1575,7 +1807,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 }, requestHlsSession: { _, _, _ in hls }, requestHlsStatus: { _, id in
                     PlaybackSessionStatus(id: id)
                 })
-            let model = AppModel()
+            let model = AppModel(startServices: false)
             controller.start(model: model, itemId: 1, fileId: 1, startMs: 814_473,
                              durationMs: 900_000, title: "Unpublished growing fixture")
             let load = try XCTUnwrap(controller.loadingTask)
@@ -1680,7 +1912,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 status.producedEndMs = 27_527; status.outTimeMs = 27_527; status.progressIdleMs = 80
                 return status
             })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         controller.start(model: model, itemId: 1, fileId: 1, startMs: 814_473,
                          durationMs: 600_000, title: "Growing resume fixture")
         let load = try XCTUnwrap(controller.loadingTask)
@@ -1714,7 +1946,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             prepareGrowingPlaylist: { _ in }, requestHlsSession: { _, _, _ in hls },
             requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) })
         defer { controller.stop() }
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         controller.start(model: model, itemId: 1, fileId: 1, startMs: 814_473,
                          durationMs: 900_000, title: "Failover error fixture")
         let load = try XCTUnwrap(controller.loadingTask)
@@ -1811,7 +2043,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 return status
             })
         defer { controller.stop() }
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         controller.start(model: model, itemId: 1, fileId: 1, startMs: 814_473,
                          durationMs: 600_000, title: "Failover fixture")
         let load = try XCTUnwrap(controller.loadingTask)
@@ -1858,7 +2090,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             creates.append((file, body))
             throw APIError.transport("fixture stops before network attachment")
         })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         let previousQuality = model.playbackQuality
         model.playbackQuality = .auto
         defer { controller.stop(); decisions.cancelAll(); model.playbackQuality = previousQuality }
@@ -1915,7 +2147,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 creates.append(body)
                 throw APIError.transport("fixture stops before network attachment")
             })
-            let model = AppModel()
+            let model = AppModel(startServices: false)
             let previousQuality = model.playbackQuality
             model.playbackQuality = desired
             defer { controller.stop(); decisions.cancelAll(); model.playbackQuality = previousQuality }
@@ -1955,7 +2187,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             creates.append(body)
             throw APIError.transport("fixture stops before network attachment")
         })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         defer { controller.stop(); decisions.cancelAll(); deadlines.cancelAll() }
         controller.start(model: model, itemId: 1, fileId: 1, startMs: 40_000,
                          durationMs: 600_000, title: "Retry", initialHeight: 720)
@@ -1994,7 +2226,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         let controller = PlayerController(requestPlaybackDecision: { _, file, selection, quality in
             try await decisions.request(file: file, selection: selection, quality: quality)
         }, waitInitialDecisionDeadline: { try await deadlines.wait() })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         defer { controller.stop(); decisions.cancelAll(); deadlines.cancelAll() }
         start(controller, model: model)
         try await waitUntil("first deadline") { decisions.requests.count == 1 && deadlines.waits.count == 1 }
@@ -2018,7 +2250,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 creates.append(body)
                 throw APIError.transport("first session unavailable")
             })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         defer { controller.stop() }
         controller.start(model: model, itemId: 1, fileId: 1, startMs: 40_000,
                          durationMs: 600_000, title: "Cold create retry", initialHeight: 720)
@@ -2053,7 +2285,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             if reads == 1 { try? await controlReads.wait() }
             return nil
         })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         defer { controller.stop(); decisions.cancelAll(); controlReads.cancelAll() }
         start(controller, model: model)
         let old = try XCTUnwrap(controller.loadingTask)
@@ -2080,7 +2312,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         let controller = PlayerController(requestPlaybackDecision: { _, file, selection, quality in
             try await decisions.request(file: file, selection: selection, quality: quality)
         }, waitInitialDecisionDeadline: { try await deadlines.wait() })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         defer { controller.stop(); decisions.cancelAll(); deadlines.cancelAll() }
         start(controller, model: model)
         let oldTimer = controller.makePeriodicPlaybackObservation()
@@ -2150,7 +2382,9 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             canPlayOffline: { _ in true },
             displayWakeOwner: owner
         )
-        controller.startOffline(model: AppModel(), item: offlineItem(path: path))
+        let model = AppModel(startServices: false)
+        defer { withExtendedLifetime(model) {} }
+        controller.startOffline(model: model, item: offlineItem(path: path))
         for _ in 0..<100 where !owner.isHeld { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertTrue(owner.isHeld, "a playing film holds the screensaver and auto-lock off")
         controller.togglePlayPause()
@@ -2170,7 +2404,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             offlineLoads += 1
             return true
         })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         controller.startOffline(model: model, item: offlineItem(path: path))
         controller.togglePlayPause()
         await controller.loadingTask?.value
@@ -2230,7 +2464,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             finishSeek?.resume(returning: false)
             fireDeadline?.resume(throwing: CancellationError())
         }
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         controller.startOffline(model: model, item: offlineItem(path: path))
         await controller.loadingTask?.value
         let predecessor = try XCTUnwrap(controller.player.currentItem)
@@ -2268,7 +2502,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
             for continuation in finishSeeks { continuation.resume(returning: false) }
             for continuation in fireDeadlines { continuation.resume() }
         }
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         controller.startOffline(model: model, item: offlineItem(path: path))
         await controller.loadingTask?.value
         let item = try XCTUnwrap(controller.player.currentItem)
@@ -2291,7 +2525,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
     func testCancelledOfflineStartCannotAttachIntoANewerOnlineTitle() async throws {
         var offlineLoads = 0
         let controller = PlayerController(canPlayOffline: { _ in offlineLoads += 1; return true })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         controller.startOffline(model: model, item: offlineItem(path: "tmp/not-used.wav"))
         let offlineLoad = try XCTUnwrap(controller.loadingTask)
         controller.stop()
@@ -2315,13 +2549,28 @@ private final class ReadyDisplayItem: AVPlayerItem, @unchecked Sendable {
     override var status: AVPlayerItem.Status { .readyToPlay }
 }
 
+private final class FailedClockItem: AVPlayerItem, @unchecked Sendable {
+    // AVPlayer does not keep an item that has already failed when it attaches.
+    var hasFailed = false
+    override var status: AVPlayerItem.Status { hasFailed ? .failed : super.status }
+}
+
 /// Loopback HTTP origin that accepts every connection and never answers, so an
-/// AVPlayerItem pointed at it neither readies nor fails while a test runs.
+/// AVPlayerItem pointed at it neither readies nor fails while a test runs. With
+/// an `answer` it gives that one to every request instead.
 private final class SilentLoopbackOrigin: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "cinema.player.silent-origin.fixture")
     private var connections: [NWConnection] = []
-    init() throws { listener = try NWListener(using: .tcp, on: .any) }
+    private let answer: Data?
+    init(answer: String? = nil) throws {
+        // On every interface, another local process that opens this port on
+        // 127.0.0.1 would be sent these connections and answer them.
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+        self.answer = answer.map { Data($0.utf8) }
+    }
     func start() async throws -> UInt16 {
         try await withCheckedThrowingContinuation { continuation in
             let once = SilentLoopbackOnce()
@@ -2339,6 +2588,10 @@ private final class SilentLoopbackOrigin: @unchecked Sendable {
                 guard let self else { connection.cancel(); return }
                 self.connections.append(connection)
                 connection.start(queue: self.queue)
+                guard let answer = self.answer else { return }
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { _, _, _, _ in
+                    connection.send(content: answer, isComplete: true, completion: .contentProcessed { _ in })
+                }
             }
             listener.start(queue: queue)
         }

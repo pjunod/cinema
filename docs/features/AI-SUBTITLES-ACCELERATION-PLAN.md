@@ -1,10 +1,12 @@
 # AI subtitles — GPU and NPU acceleration
 
-**Status:** Metal and Vulkan variants and their selection are built (§9);
-review, merge and a daemon run are pending. The built engines have been
-measured on two Intel iGPUs and one Apple GPU (§7.3–§7.5), none of them
-through the daemon; on one of the Intel hosts the Linux write confinement was
-also run (§9). · **Effort:** E-26E588CD7F
+**Status:** open. Metal and Vulkan variants and their selection are on `main` (§9).
+Since 2026-12-27 the Linux image carries the Vulkan engine
+([MEDIA-RUNTIME.md](../ci/MEDIA-RUNTIME.md)) and two of three nodes run speech
+on their GPU (§7.6). The first caption is not faster yet: other work was in its
+way, and the last of it found is fixed but not measured (§10). The built engines were also measured outside the daemon on two Intel
+iGPUs and one Apple GPU (§7.3–§7.5), with the Linux write confinement on one of
+the Intel hosts (§9). · **Effort:** E-26E588CD7F
 Extends [AI-SUBTITLES-PLAN.md](AI-SUBTITLES-PLAN.md) §3.4 ("GPU: a Vulkan
 variant of the engine … used only where its self-test passes on that node")
 and stays inside [PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md](PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md).
@@ -205,7 +207,7 @@ deferred.
 | A | media1, lab6, lab4 | CPU (avx2) vs Vulkan, `small` and `large-v3-q5_0`, cold vs warm, 40 s dialogue windows from the existing bench set | **blocked** on the listed nodes: fleet refused a 6 GiB/4-CPU claim on media1 2026-12-22 (no room after CI promises). Partial run on another Intel host, §7.2 |
 | B | media1, lab4 | OpenVINO encoder on GPU; on media1 also NPU | blocked with A; low priority, see §2 |
 | I | each node | Vulkan speech beside one VA-API transcode: transcode fps and speech time | blocked with A |
-| Q | any | Caption quality of each variant against CPU on the bench set (WER/chrF as in the plan's §6) | blocked with A |
+| Q | Intel UHD 630 | Caption quality of each variant against CPU on the bench set (WER/chrF as in the plan's §6) | **done 2026-12-27** for `small`, §7.6 |
 | M | M5 Max (agent Mac) | CPU vs Metal, cold vs warm, synthetic 40 s window | **done 2026-12-22**, §7.1; CPU rows to rerun on an idle machine |
 | T | any | Text model: one-cue-at-a-time vs batched, 2 vs more threads; candle Metal on the Mac | not started |
 
@@ -349,6 +351,37 @@ fixture went the other way (CPU 10.4 s, empty-cache Vulkan 11.4 s) although
 the median favoured Vulkan, and a verification takes one sample per engine.
 This is accepted: the choice is measured again at each verification, and
 either engine gives a correct result.
+
+### 7.6 The released engine on the cluster (measured 2026-12-27)
+
+**Choice.** Each node timed both engines on the self-test window, `small`:
+
+| Node | GPU | CPU | Runs on |
+|---|---:|---:|---|
+| 1 | 1,956 ms | 6,552 ms | GPU |
+| 2 | 15,418 ms | 20,407 ms | GPU |
+| 3 | 16,901 ms | 6,416 ms | CPU |
+
+**Quality.** `small`, released image on an Intel UHD 630, 29 windows of 40 s
+from five films, scored against the films' own subtitles with a local
+implementation of WER and chrF:
+
+| Clip | Words that differ | CPU | GPU |
+|---|---:|---:|---:|
+| English 1 (WER, lower is better) | 0% | 0.406 | 0.406 |
+| English 2 (WER) | 3.6% | 0.308 | 0.305 |
+| German (chrF, higher is better) | 16.7% | 37.8 | 36.9 |
+| French (chrF) | 46.9% | 50.2 | 54.4 |
+| Spanish (chrF) | 4.5% | 49.2 | 49.4 |
+
+Neither engine is better overall. The French clip differs most because the CPU
+engine fell into repeating one line in one window.
+
+**First caption.** One title on node 1, no playback, a free disk reader: 18.5 s,
+of which 6.2 s waiting for the preparation to start, 7.0 s preparation, 2.1 s
+decode and 3.0 s inference. On 2026-12-21, on the CPU and with no title being
+finished, one title took 13.2 s (0.6, 3.6, 0.8 and 8.0 s). These are single
+runs. §10 has the cause of the wait.
 
 ## 8. Order of work
 
@@ -562,3 +595,68 @@ file limit and the shader cache were checked on Iris Xe through a harness
   unmeasured.
 - A child that goes over the caption cap is not killed early: the pipe is
   drained to the end of the run and the result refused then.
+
+## 10. What kept the GPU from showing (2026-12-27)
+
+- **A viewer waited behind a title nobody was watching.** One loop ran viewer
+  work and the background finish of earlier titles. While a finish range ran,
+  a new request never reached the capacity queue, and that queue is what makes
+  background speech yield. The daemon now runs two lanes
+  (`subtitle_translation_app/worker.rs`): scheduling and viewer work in one;
+  finishes, text finishes, model operations and retirement in the other. A
+  waiting viewer registers at once, and the running finish stops within its
+  250 ms capacity look. A speech finish does not start
+  while a viewer's job runs or can run, or while a watched text translation
+  keeps asking for turns. Its interrupted range runs again later. A viewer's
+  job that playback of its own title holds back does not stop a finish.
+- **A refused finish retried every second**, taking and releasing the heavy
+  turn each time. It now waits five seconds when a disk reader is what it lacks.
+- **Seek-bar pictures held the viewer's disk slot.** A one-reader disk has one
+  slot for maintenance and one for viewers. A `scrub-read` lease leaves when a
+  viewer's job waits, but the job's claim counted it and was refused. A
+  claim for a viewer no longer does; other claims still count it.
+- **TrueHD titles always failed.** The source clock is read from two ffmpeg log
+  lines per frame. TrueHD frames are 40 samples, so one 40 s window logs
+  17.8 MB, and the daemon kept at most 4 MiB. It now reads the log as it
+  arrives and keeps only running totals. On three titles that had failed, the
+  same decode ends cleanly with the clock within one sample.
+- **The hash that follows a captioned title shut every other title out.** Once
+  a title has its first captions, the daemon hashes the whole film so the
+  finished track can be kept. That hash runs under the read-preparation class,
+  which outranks jobs, although local captions do not wait for it. Until it ended, each caption job
+  on the same disk was claimed, refused its bytes and claimed again a second
+  later. Measured on the build with the fixes above (2026-12-28, nobody
+  watching, a 77 Mb/s film): the next title's first caption took 121 s, 108 s
+  of it this. The first title of that run took 18.5 s: 0.6 s to the claim,
+  7.4 s preparation, 3.6 s decode and 6.8 s inference. The hash now stops
+  within its next look, keeping what it has read, while a viewer waits for a
+  job or an analysis on its disk. A finish that settles without progress also
+  waits five seconds, not one, before the next try.
+- **TrueHD titles stopped at 18 minutes.** On 2026-12-28 three of them showed
+  first captions, then all failed at the same 1,080 s with a decode over its
+  120 s limit. FFmpeg reads the resampler's `first_pts` at the wrong rate when
+  the input is not at 16 kHz: from 48 kHz it started at a third of the asked
+  position and filled the rest with silence. Every later window of a soundtrack
+  not at 16 kHz paid for that, growing with its position: 2.2–4.3 GB of memory measured, against
+  17 MB with the fix. Eight-channel TrueHD never finished past 17.5 minutes, and
+  the window that phones and TVs caption themselves came back empty there. The
+  resampler now runs with the window's begin as zero. With the new filter,
+  windows between 18 and 90 minutes of five real TrueHD films decode in full on
+  a Mac; not measured on the cluster.
+- **Captions started over whenever another title filled its buffer.** On
+  2026-12-30, while one title was direct-played from the same disk, the first
+  caption of two others took 132 s and 189 s, although their last preparation
+  took 4.1 s and 8.8 s. A third was claimed at least 13 times in 73 s without
+  a caption. Playback asks for the disk every few seconds, and each time the
+  decoder was ended and the job began again. The decoder is now stopped in
+  place, gives its disk reader back, and goes on once playback has read and a
+  reader is free, as the strict probe already did (`read_between_playback`).
+  A read stopped for two minutes in all still starts over, because the node's
+  one viewer lane waits meanwhile. Linux only; other hosts still start over.
+  Not yet measured on the cluster.
+- **Some DTS titles were refused** (`source_clock_unsupported`) although nothing
+  was missing from their audio. Their millisecond timestamps sit up to 77
+  samples (4.8 ms) from the sample count without drifting, against an allowance
+  of 33. For such clocks the allowance is now half a frame, 10 ms at most, and
+  the sound is placed by sample count. A refusal names its check in the node
+  log. Not checked on the cluster.

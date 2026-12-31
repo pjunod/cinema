@@ -327,7 +327,8 @@ class DesktopReleaseCase(unittest.TestCase):
         package = self.root / "distribution-fixture"
         package.mkdir()
         (package / "release.json").write_text(json.dumps({"version": "1.2.3"}))
-        required = ["runtime/plurxd", "runtime/ffmpeg", "runtime/ffprobe", "runtime/subtitle-engine/whisper-cli", "Plurx Server.app/Contents/Info.plist"]
+        required = ["runtime/plurxd", "runtime/ffmpeg", "runtime/ffprobe", "runtime/subtitle-engine/whisper-cli",
+                    "runtime/tailscale", "runtime/tailscaled", "Plurx Server.app/Contents/Info.plist"]
         required += ["control/" + name for name in ["plurx-control", "plurx-install-helper", "plurx-update-worker", "plurx-service-launch", "plurx-recovery"]]
         for name in required:
             target = package / name
@@ -372,6 +373,13 @@ class DesktopReleaseCase(unittest.TestCase):
                 tool.verify_distribution(package, "TEAM123456")
         with patch.object(tool.subprocess, "run", side_effect=subprocess.CalledProcessError(65, "codesign --check-notarization")):
             with self.assertRaises(subprocess.CalledProcessError):
+                tool.verify_distribution(package, "TEAM123456")
+        # A release that left out Cinema's own Tailscale programs is refused.
+        (package / "runtime/tailscaled").unlink()
+        closure["files"] = [entry for entry in closure["files"] if entry["path"] != "runtime/tailscaled"]
+        (package / "runtime-closure-v1.json").write_text(json.dumps(closure))
+        with patch.object(tool.subprocess, "run", side_effect=observed):
+            with self.assertRaisesRegex(ValueError, "lacks a required executable code image"):
                 tool.verify_distribution(package, "TEAM123456")
 
     def test_production_signing_secrets_are_isolated_and_fail_closed(self):

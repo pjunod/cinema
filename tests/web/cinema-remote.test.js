@@ -30,7 +30,7 @@ function harness(route="#/"){
   const body=node("body"),app=node("app"),main=node("main"),q=node("q","INPUT",200,0),modal=node("modal"),player=node("player"),menu=node("pmenu"),host=node("live-tv-host");
   modal.style.display="none";host.hidden=true;
   app.children.push(main,q);body.children.push(app,modal,host);modal.children.push(player);player.children.push(menu);
-  const document={body,activeElement:body,getElementById:id=>elements.get(id)||null,
+  const document={body,activeElement:body,elementFromPoint:()=>null,getElementById:id=>elements.get(id)||null,
     querySelectorAll:()=>Array.from(elements.values()).filter(el=>el.overlay),
     addEventListener:(name,fn)=>{const list=events.get(name)||[];list.push(fn);events.set(name,list);}};
   const window={getComputedStyle:el=>({display:el.style.display||"block",visibility:"visible"}),addEventListener:()=>{}};

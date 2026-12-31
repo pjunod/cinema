@@ -1,6 +1,7 @@
 //! RuntimeConfigHandle is an interface to change Raft runtime config.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use crate::raft::RaftInner;
 use crate::RaftTypeConfig;
@@ -41,5 +42,14 @@ where C: RaftTypeConfig
     /// Enable or disable election for a follower when its leader lease timed out.
     pub fn elect(&self, enabled: bool) {
         self.raft_inner.runtime_config.enable_elect.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Plurx patch 3: let the other voters campaign first, by `delay`, when the leader is gone.
+    ///
+    /// Unlike [`Self::elect`] this leaves the node able to lead when no other voter can win, and
+    /// it does not touch that switch. A sole voter is not delayed.
+    pub fn elect_delay(&self, delay: Duration) {
+        let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.raft_inner.runtime_config.elect_delay_ms.store(ms, Ordering::Relaxed);
     }
 }

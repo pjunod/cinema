@@ -43,6 +43,10 @@ WHOLE_FILE_ALLOWLIST = {
         "what each one does is LiveTvInputPolicy's answer, from the fixture.",
     Path("clients/android/app/src/main/java/tv/plurx/app/ui/AuthScreens.kt"):
         "The sign-in form uses Select/Enter to begin editing; it is not a player.",
+    Path("clients/android/app/src/main/java/tv/plurx/app/ui/CustomizeHome.kt"):
+        "The Customize Home editor uses Left/Right to choose a library's place and Up/Down to move a held row; it is not a player.",
+    Path("clients/apple/Sources/CustomizeHomeView.swift"):
+        "The Customize Home editor uses Left/Right to choose a library's place and Up/Down to move a held row; it is not a player.",
     Path("clients/apple/Sources/PlayerRemoteAdapter.swift"):
         "Apple remote commands are decoded into contract inputs here.",
     Path("crates/plurxd/src/web/reader.js"):

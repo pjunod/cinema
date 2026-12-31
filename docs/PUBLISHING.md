@@ -18,18 +18,19 @@ turns that into a public listing, §5 does the same for Play. §4 explains the
 store-facing keys that land with this doc, so nobody deletes one later without
 knowing what it bought.
 
-## Post-merge beta channels — Forgejo submits changed mobile builds
+## Beta channels — Forgejo submits changed mobile builds every six hours
 
-[mobile-channels.yml](../.forgejo/workflows/mobile-channels.yml) runs after a
-push to `main` on Forgejo. It compares the complete push range using the same
-release-input paths as [the mobile-version validator](../validation/mobile_versions.py).
+[mobile-channels.yml](../.forgejo/workflows/mobile-channels.yml) runs every six
+hours on Forgejo, and on demand. It compares `main` with each platform's last
+upload, using the same release-input paths as
+[the mobile-version validator](../validation/mobile_versions.py), so merges
+between two runs go out as one build.
 Apple source, resources or project metadata select iOS and tvOS TestFlight;
 Android release source or build metadata select Google Play **internal testing**.
-Docs, native test changes and server changes alone do not allocate a signing
-runner. Build numbers are derived (`scripts/build-number`), so a tree with that
-script selects platforms by changed paths alone; an older tree skips a
-platform whose client paths changed after its last counter commit. The
-controller guard applies the same rules.
+Docs, native tests and server files the apps do not bundle upload nothing.
+Build numbers are derived (`scripts/build-number`), so a tree with that script
+selects by changed paths alone; an older tree skips a platform whose client
+paths changed after its last counter commit. The controller guard agrees.
 
 The job calls `media/mobile-channels.yml` in the private Ansible repository,
 selecting `cinema` only. This channel playbook is separate from the physical
@@ -153,31 +154,30 @@ the controller.
 **Queued runs and recovery.** Workflow concurrency queues this repository's
 releases without cancelling an upload. A controller file lock also refuses
 overlapping publishers using this entry point; other apps and manual channel
-runs must honor the same lock or run separately. A queued run publishes the
-latest `origin/main` containing its triggering commit, and includes subsequent
-mobile changes in its selection. The selected revision is passed to the
-private publisher. Rewritten history and non-ancestor baselines are refused
+runs must honor the same lock or run separately. A run publishes the latest
+`origin/main`, for platforms that
+[changed since their last upload](ci/MOBILE-SIGNING.md#which-platforms-publish).
+The publisher gets that revision. Rewritten history and non-ancestor baselines are refused
 when the run selects; the playbook's pre-upload check of main reads
 `pinned-source.git`, which stays at the selection, so it no longer sees later
-merges (they publish in their own run) or a mid-build force-push, which branch
+merges (the next run publishes them) or a mid-build force-push, which branch
 protection on `main` forbids. Successful upload receipts let retries skip
 version/build/platform/track combinations already submitted. The receipt is
-not a live store query: after a crash between store acceptance and receipt
-writing, inspect the store before retrying.
+not a live store query; [the next run retries](ci/MOBILE-SIGNING.md#which-platforms-publish)
+a platform that has none.
 
 Use Forgejo's **Run workflow** action on **mobile beta channels**, from
-`main`, to retry a mobile update. Supply its original push's full before-SHA
-as `base_sha`; recovery selects only platforms changed since that baseline.
-There is no build-all override. A manual run from any other branch is skipped.
+`main`, or CI Fleet's Releases page, to publish now. No inputs
+publish what changed since the last upload. To replace a bad build,
+[name its platforms and set `rebuild`](ci/MOBILE-SIGNING.md#which-platforms-publish).
+Runs from other branches are skipped.
 The workflow is disabled on the public GitHub mirror.
-It does not require attached devices and does not install apps on them.
+It needs no devices and installs nothing.
 
 **How to read the result.** `uploaded` means the store accepted submission;
 `already uploaded; receipt exists` names a previous submission. Apple still
-processes the build before it appears in TestFlight. Configure internal
-TestFlight groups to receive new builds and configure the Play internal test
-audience in the stores. External beta review and production release remain
-separate actions. The local regression is
+processes the build before it appears in [TestFlight](#24-testflight).
+Configure the Play internal test audience in Google Play Console. The local regression is
 `python3 -m unittest tests.operations.test_mobile_channels`; it uses temporary
 Git repositories and a fake publisher, and performs no store upload.
 
@@ -411,8 +411,11 @@ The supported headless path is the Ansible deployment above:
 scripts/ship --apple
 ```
 
-The playbook generates the Xcode project, archives both schemes, and exports
-each archive with `destination: upload`. It does not rerun test suites at
+For both schemes, export with `method = app-store-connect`,
+`destination = upload` and `testFlightInternalTestingOnly = false`.
+An internal-only upload needs a fresh build number and upload.
+
+The playbook does not rerun test suites at
 deployment time. The promotion lane supplies static and compilation evidence;
 complete unit and simulator suites run in the separate test sweep.
 The release controller injects the team ID while signing; neither `project.yml`
@@ -422,21 +425,14 @@ directory. The API key (App Store Connect → Users and Access → Integrations)
 survives 2FA prompts, which is the difference between automation and a job that
 waits for a phone.
 
-**Acceptance check:** the build appears under TestFlight → iOS Builds within
-~15 minutes with state "Ready to Submit", and no email arrives from Apple about
-missing Info.plist keys or an invalid binary. If email arrives, §4 is the list
-of keys it's probably about.
-
 ### 2.4 TestFlight
 
-**Internal testing** — add testers by Apple ID under Users and Access, assign
-the build to an internal group. Available in minutes, no review, builds expire
-after 90 days.
-
-**External testing** — create a group, add testers by email or a public link,
-submit the build for Beta App Review. First build of each version gets
-reviewed; subsequent builds of the same version usually don't. This is where
-the demo server (§1) starts mattering.
+After processing, verify `buildAudienceType = APP_STORE_ELIGIBLE` on iOS and
+tvOS. Every 15 minutes the signing Mac assigns each platform’s latest eligible
+internal build to Cinema’s external group and requests Beta App Review when
+needed. Keep the demo server (§1) up. Check that both groups show the same
+build number per platform. For a pending review, wait. For a rejection or
+pause, see `media/MOBILE_CHANNEL_SIGNING.md` in the Ansible repo.
 
 ## 3. Apple — turning that into a public listing
 

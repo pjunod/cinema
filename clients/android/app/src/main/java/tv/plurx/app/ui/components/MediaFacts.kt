@@ -80,7 +80,7 @@ internal data class MediaFact(
  * dark rooms, and take their deep variants on a light page.
  */
 @Composable
-internal fun MediaFactChip(fact: MediaFact, ground: Color, modifier: Modifier = Modifier) {
+internal fun MediaFactChip(fact: MediaFact, ground: Color, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE) {
     // A downgraded chip keeps its border and dims its content — the same "off"
     // treatment as the web player's `.vbadge.off`, so the row reads at a glance
     // as "these are lit, that one isn't".
@@ -114,6 +114,7 @@ internal fun MediaFactChip(fact: MediaFact, ground: Color, modifier: Modifier = 
             color = color,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
+            maxLines = maxLines,
         )
     }
 }
@@ -160,7 +161,7 @@ internal fun playerMediaFacts(
         add(MediaFact(MediaFactKind.ToneMapping, "Tone mapping", "Cinema tone mapping active", FactState.Active))
     }
 
-    audio?.let { audioFact(it.codec, it.channels, it.title) }?.let(::add)
+    audio?.let { audioFact(it.codec, it.channels, it.object_audio) }?.let(::add)
 }
 
 internal fun detailMediaFacts(file: MediaFileDto): List<MediaFact> = buildList {
@@ -173,6 +174,47 @@ internal fun detailMediaFacts(file: MediaFileDto): List<MediaFact> = buildList {
     if (file.video_codec != null && none { it.kind == MediaFactKind.DynamicRange }) add(MediaFact(MediaFactKind.DynamicRange, "SDR"))
     file.container?.takeIf { it.isNotBlank() }?.let { add(MediaFact(MediaFactKind.Container, it.uppercase())) }
 }
+
+/**
+ * What Encore calls a title's quality, one fact per pill: resolution, HDR
+ * format, audio format, channels (ENCORE-DESIGN-CONTRACT.md §3, "Full facts").
+ * The codec, the container and an SDR picture are technical detail and stay
+ * with it.
+ */
+internal fun qualityFacts(file: MediaFileDto): List<MediaFact> = qualityFacts(file, comparing = false)
+
+internal fun qualityFacts(file: MediaFileDto, comparing: Boolean): List<MediaFact> = buildList {
+    resolutionFact(file)?.let(::add)
+    val sdr = (file.hdr ?: file.hdr_format).equals("sdr", ignoreCase = true) && file.hdr_format?.contains("Dolby", true) != true
+    if (sdr && comparing) add(MediaFact(MediaFactKind.DynamicRange, "SDR"))
+    else if (!sdr) dynamicRangeFact(file)?.let { add(it.encoreCompact(file)) }
+    val stream = preferredAudioStream(file.audio_streams) ?: return@buildList
+    audioMark(stream.codec, stream.object_audio)?.let { (mark, spoken) -> add(MediaFact(MediaFactKind.Audio, audioPill(mark), spoken)) }
+    channelLabel(stream.channels)?.let { add(MediaFact(MediaFactKind.Audio, it, "$it channels")) }
+}
+
+/** Compact the visible halves independently. The accessibility copy still describes delivery. */
+internal fun MediaFact.encoreCompact(file: MediaFileDto? = null): MediaFact {
+    if (kind != MediaFactKind.DynamicRange || !label.startsWith("Dolby Vision")) return this
+    fun mark(text: String): String = text.replace("Dolby Vision P", "DVP").replace("Dolby Vision", "DV")
+    val source = mark(label)
+    val subtype = if (source == "DVP8") {
+        if (file?.dv_bl_compat_id == 1) ".1"
+        else Regex("""(?i)profile\s*8(\.\d+)""").find(file?.hdr_format ?: accessibilityLabel)?.groupValues?.get(1).orEmpty()
+    } else ""
+    val compact = source + subtype
+    val spoken = when (compact) {
+        "DVP7", "DVP8.1" -> "Dolby Vision Profile " + compact.removePrefix("DVP") + " (HDR10-compatible)"
+        else -> null
+    }
+    return copy(
+        label = compact, activeLabel = activeLabel?.let(::mark),
+        accessibilityLabel = if (spoken != null) accessibilityLabel.replaceFirst(Regex("""^Dolby Vision Profile \d+(?:\.\d+)?"""), spoken) else accessibilityLabel,
+    )
+}
+
+/** An [audioMark] as a pill names it. */
+internal fun audioPill(mark: String): String = when (mark) { "ATMOS" -> "Atmos"; "TRUEHD" -> "TrueHD"; else -> mark }
 
 /**
  * One compact pill per active enhancement, right after the dynamic-range
@@ -284,32 +326,32 @@ private fun MediaFact.brandColor(lightGround: Boolean): Color = when (kind) {
 
 private fun resolutionFact(file: MediaFileDto?): MediaFact? {
     val label = resolutionLabel(file?.width, file?.height) ?: return null
-    return MediaFact(MediaFactKind.Resolution, label, label.lowercase())
+    return MediaFact(MediaFactKind.Resolution, label)
 }
 
 /** A lightweight resolution badge for an item before its full media file is loaded. */
 internal fun itemResolutionFact(height: Long?): MediaFact? {
     val label = resolutionLabel(null, height) ?: return null
-    return MediaFact(MediaFactKind.Resolution, label, label.lowercase())
+    return MediaFact(MediaFactKind.Resolution, label)
 }
 
-/** Uses both edges so 1080×1920 stays 1080p and cropped 3840-wide video stays 4K. */
+/**
+ * What every badge, pill and line calls a picture's size: "4K", "1080p".
+ * Uses both edges so 1080×1920 stays 1080p and cropped 3840-wide video stays 4K.
+ */
 internal fun resolutionLabel(width: Long?, height: Long?): String? {
-    val w = width?.takeIf { it > 0 }
-    val h = height?.takeIf { it > 0 }
-    val shortEdge = when {
-        w != null && h != null -> min(w, h)
-        h != null -> h
-        else -> w
-    } ?: return null
-    val longEdge = if (w != null && h != null) maxOf(w, h) else shortEdge
+    // A width alone says nothing: read as the short edge, 1920 would be 4K.
+    val h = height?.takeIf { it > 0 } ?: return null
+    val w = width?.takeIf { it > 0 } ?: h
+    val shortEdge = min(w, h)
+    val longEdge = maxOf(w, h)
     return when {
-        longEdge >= 3_200 || shortEdge >= 1_700 -> "2160P"
-        longEdge >= 2_300 || shortEdge >= 1_300 -> "1440P"
-        longEdge >= 1_600 || shortEdge >= 900 -> "1080P"
-        longEdge >= 1_100 || shortEdge >= 650 -> "720P"
-        longEdge >= 700 || shortEdge >= 400 -> "480P"
-        else -> "${shortEdge}P"
+        longEdge >= 3_200 || shortEdge >= 1_700 -> "4K"
+        longEdge >= 2_300 || shortEdge >= 1_300 -> "1440p"
+        longEdge >= 1_600 || shortEdge >= 900 -> "1080p"
+        longEdge >= 1_100 || shortEdge >= 650 -> "720p"
+        longEdge >= 700 || shortEdge >= 400 -> "480p"
+        else -> "${shortEdge}p"
     }
 }
 
@@ -466,18 +508,26 @@ internal fun dynamicRangeLabel(range: String?): String = when (range) {
     else -> range?.replace('_', ' ')?.uppercase().orEmpty().ifBlank { "Unknown" }
 }
 
-private fun preferredAudioFact(streams: List<AudioStream>): MediaFact? {
-    val stream = streams.firstOrNull { it.title?.contains("atmos", ignoreCase = true) == true }
+private fun preferredAudioFact(streams: List<AudioStream>): MediaFact? =
+    preferredAudioStream(streams)?.let { audioFact(it.codec, it.channels, it.object_audio) }
+
+private fun preferredAudioStream(streams: List<AudioStream>): AudioStream? =
+    streams.firstOrNull { objectAudioMark(it.object_audio) != null }
         ?: streams.firstOrNull { it.default }
         ?: streams.firstOrNull()
-        ?: return null
-    return audioFact(stream.codec, stream.channels, stream.title)
+
+/** Object audio by the server's probe fact (API.md, `object_audio`); a track's title is only what someone typed. */
+internal fun objectAudioMark(objectAudio: String?): Pair<String, String>? = when (objectAudio) {
+    "truehd_atmos", "eac3_joc" -> "ATMOS" to "Dolby Atmos"
+    "dts_x" -> "DTS:X" to "DTS:X"
+    else -> null
 }
 
-private fun audioFact(codec: String?, channels: Int?, title: String?): MediaFact? {
+/** An audio format's short mark and how it is said aloud. */
+internal fun audioMark(codec: String?, objectAudio: String?): Pair<String, String>? {
+    objectAudioMark(objectAudio)?.let { return it }
     val normalized = codec?.lowercase().orEmpty()
-    val (mark, spoken) = when {
-        title?.contains("atmos", ignoreCase = true) == true -> "ATMOS" to "Dolby Atmos"
+    return when {
         normalized in setOf("eac3", "e-ac-3") -> "DD+" to "Dolby Digital Plus"
         normalized in setOf("ac3", "ac-3") -> "DD" to "Dolby Digital"
         normalized == "truehd" -> "TRUEHD" to "Dolby TrueHD"
@@ -486,8 +536,12 @@ private fun audioFact(codec: String?, channels: Int?, title: String?): MediaFact
         normalized == "flac" -> "FLAC" to "FLAC"
         normalized == "opus" -> "OPUS" to "Opus"
         normalized.isNotBlank() -> normalized.uppercase() to normalized.uppercase()
-        else -> return null
+        else -> null
     }
+}
+
+private fun audioFact(codec: String?, channels: Int?, objectAudio: String?): MediaFact? {
+    val (mark, spoken) = audioMark(codec, objectAudio) ?: return null
     val channelMark = channelLabel(channels)
     val label = listOfNotNull(mark, channelMark).joinToString(" ")
     val accessibility = listOfNotNull(spoken, channelMark).joinToString(" ")

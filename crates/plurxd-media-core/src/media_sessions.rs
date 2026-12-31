@@ -1215,8 +1215,8 @@ where
 }
 
 mod control_authority;
-pub use control_authority::classify_control_owner;
 pub(crate) use control_authority::verify_control_authority;
+pub use control_authority::{authorize_control_exchange, classify_control_owner};
 
 /// The one way production code reads a session-keyed route through the
 /// node's applied view (E1c, §4.4), counted by the site that asked and by
@@ -2957,8 +2957,8 @@ fn equivalent_fel_candidates_can_have_distinct_worker_identities() {
     assert!(!same_fel_output_contract(&requested, &actual));
 }
 
-#[cfg(target_os = "linux")]
 pub const ADAPTIVE_PROCESSED_CAPACITY_REFUSED: &str = "processed_worker_capacity";
+pub const ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED: &str = "processed_recipe_unverified";
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
@@ -2977,7 +2977,7 @@ impl AdaptiveProcessedRefusal {
                 "the worker's configured processed FEL admission limit is occupied or too small",
             ),
             Self::RecipeUnverified => (
-                "processed_recipe_unverified",
+                ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED,
                 "the worker could not verify the exact FEL recipe within the original preparation",
             ),
             Self::CleanupPending => (
@@ -2995,7 +2995,7 @@ impl AdaptiveProcessedRefusal {
     pub fn from_code(code: &str) -> Option<Self> {
         match code {
             ADAPTIVE_PROCESSED_CAPACITY_REFUSED => Some(Self::AdmissionLimit),
-            "processed_recipe_unverified" => Some(Self::RecipeUnverified),
+            ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED => Some(Self::RecipeUnverified),
             "processed_cleanup_pending" => Some(Self::CleanupPending),
             _ => None,
         }
@@ -4264,7 +4264,8 @@ impl MediaSessionCoordinator {
     /// fenced. Before commit the live preparation ledger is the authority;
     /// after commit the prepared-response marker plus the playback pointer is.
     /// Status uses the same exact preparation authority as media so a client
-    /// can inspect the successor it is already decoding. Mutating control,
+    /// can inspect the successor it is already decoding. Control follows the
+    /// commit too, and only the commit ([`authorize_control_exchange`]).
     /// Delete and passive presence retain `route_resolution_before` until
     /// predecessor projection finishes.
     pub async fn media_route_resolution_before(
@@ -4457,20 +4458,15 @@ impl MediaSessionCoordinator {
         let staged_authorized = staged.as_ref().is_some_and(|staged| {
             staged.staged_incarnation_id == route.incarnation_id && staged.deadline_ms > now_ms
         });
-        let committed_authorized = if !staged_authorized && prepared_successor_route(route) {
-            let current = tokio::time::timeout_at(
+        let committed_authorized = !staged_authorized
+            && tokio::time::timeout_at(
                 tokio::time::Instant::from_std(request_deadline),
-                self.store
-                    .media_session_route_for_playback(&route.principal, &route.playback_id),
+                control_authority::committed_prepared_successor(self.store.as_ref(), route),
             )
             .await
             .map_err(|_| {
                 StoreError::Database("prepared media authorization timed out".to_owned())
             })??;
-            current.is_some_and(|current| same_media_route(&current, route))
-        } else {
-            false
-        };
         Ok(classify_prepared_media_route(
             resolution,
             staged_authorized || committed_authorized,
@@ -8411,6 +8407,20 @@ impl TakeoverGate {
         }
         false
     }
+
+    /// [`Self::wait_for_tick`], or `None` as soon as the process shuts down.
+    pub(crate) async fn wait_for_tick_unless<S: TakeoverSwitches + ?Sized>(
+        &mut self,
+        shutdown: &tokio_util::sync::CancellationToken,
+        interval: &mut tokio::time::Interval,
+        store: &S,
+    ) -> Option<bool> {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => None,
+            enabled = self.wait_for_tick(interval, store) => Some(enabled),
+        }
+    }
 }
 
 /// One clock-admitted inventory page. `cursor` follows the WHOLE page, so a
@@ -8491,6 +8501,7 @@ pub async fn takeover_loop(
     cluster: crate::cluster::Cluster,
     settings_changes: SettingsChangeSource,
     select_node: Box<TakeoverPlacement>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) {
     let mut interval = tokio::time::interval(TAKEOVER_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -8499,11 +8510,13 @@ pub async fn takeover_loop(
     // cannot pin this bounded scanner to the oldest page in the meantime.
     let mut scan_cursor: Option<MediaSessionTakeoverCursor> = None;
     let mut gate = TakeoverGate::new(settings_changes);
-    loop {
-        if !gate
-            .wait_for_tick(&mut interval, state.store.as_ref())
-            .await
-        {
+    // A stopping node takes nothing over: a session adopted now would only be
+    // ended again by the drain. An attempt already past its checks finishes.
+    while let Some(enabled) = gate
+        .wait_for_tick_unless(&shutdown, &mut interval, state.store.as_ref())
+        .await
+    {
+        if !enabled {
             scan_cursor = None;
             continue;
         }
@@ -8553,7 +8566,11 @@ pub async fn takeover_loop(
                     let state = &state;
                     let select_node = select_node.as_ref();
                     let clock = &clock;
+                    let shutdown = &shutdown;
                     async move {
+                        if shutdown.is_cancelled() {
+                            return;
+                        }
                         if let Err(error) = attempt_takeover(state, clock, select_node, route).await
                         {
                             tracing::debug!(%error, "media-session takeover candidate refused");

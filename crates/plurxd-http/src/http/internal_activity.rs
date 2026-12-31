@@ -582,6 +582,9 @@ pub(super) async fn local_source_processed(state: &AppState) -> Vec<SourceProces
         .collect()
 }
 
+/// The longest build label a worker reports (`git describe` output).
+const MAX_BUILD_BYTES: usize = 128;
+
 /// Bounded physical observations, not a promise that a particular job can run.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActivityWorkers {
@@ -590,6 +593,10 @@ pub struct ActivityWorkers {
     /// Exact current indexing engine; absent on peers predating reconciliation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis_engine: Option<String>,
+    /// This binary's build label, which with the engine decides what copy
+    /// recipes it makes; absent on peers predating recipe reconciliation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_build: Option<String>,
     pub observed_at_ms: i64,
     pub heavy_limit: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -617,6 +624,7 @@ impl ActivityWorkers {
     pub(crate) fn capacity_only(mut self) -> Self {
         self.subtitles = None;
         self.analysis_engine = None;
+        self.analysis_build = None;
         self.children.clear();
         self
     }
@@ -629,6 +637,10 @@ impl ActivityWorkers {
             && self.analysis_engine.as_ref().is_none_or(|engine| {
                 engine.len() == 64 && engine.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
+            && self
+                .analysis_build
+                .as_ref()
+                .is_none_or(|build| build.len() <= MAX_BUILD_BYTES)
             && self.children.iter().all(|child| child.len() <= 256)
             && self.child_count >= self.children.len()
             && self.heavy_in_use <= self.heavy_limit
@@ -664,6 +676,9 @@ async fn local_workers_with_details(state: &AppState, detailed: bool) -> Activit
         } else {
             None
         },
+        analysis_build: detailed
+            .then(|| crate::version::BUILD.to_owned())
+            .filter(|build| build.len() <= MAX_BUILD_BYTES),
         observed_at_ms: crate::state::clock_ms(),
         heavy_limit: crate::transcode::BACKGROUND_HEAVY_LIMIT,
         probe_batch_limit: Some(state.transcode.software_budget().await.clamp(1, 2)),
@@ -1103,6 +1118,10 @@ impl crate::subtitle_translation::TranslationOwners for PeerActivityClient {
         let outcome = self.owner_snapshot(target).await?;
         Ok(outcome.translation_owner(target))
     }
+
+    async fn learner(&self, target: &str) -> Result<bool, ClusterError> {
+        self.directory.is_learner(target).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -1110,13 +1129,20 @@ impl crate::background_jobs::analysis_reconcile::PeerEngines for PeerActivityCli
     async fn extend_engines(
         &self,
         engines: &mut BTreeMap<String, String>,
+        builds: &mut BTreeMap<String, String>,
     ) -> Result<(), crate::api_error::ApiError> {
-        extend_peer_engines(engines, self.snapshots().await, crate::clock::clock_ms())
+        extend_peer_engines(
+            engines,
+            builds,
+            self.snapshots().await,
+            crate::clock::clock_ms(),
+        )
     }
 }
 
 fn extend_peer_engines(
     engines: &mut BTreeMap<String, String>,
+    builds: &mut BTreeMap<String, String>,
     replies: Result<SharedPeerActivity, ClusterError>,
     now: i64,
 ) -> Result<(), crate::api_error::ApiError> {
@@ -1130,6 +1156,9 @@ fn extend_peer_engines(
                     if let Some(engine) = &worker.analysis_engine {
                         if engine.len() == 64 && engine.bytes().all(|b| b.is_ascii_hexdigit()) {
                             engines.insert(id.clone(), engine.clone());
+                            if let Some(build) = &worker.analysis_build {
+                                builds.insert(id.clone(), build.clone());
+                            }
                         }
                     }
                 }
@@ -2342,7 +2371,12 @@ mod tests {
     fn failed_peer_inventory_refuses_reconciliation_without_changing_local_facts() {
         let mut engines = BTreeMap::from([("local".to_owned(), "ab".repeat(32))]);
         let original = engines.clone();
-        let result = extend_peer_engines(&mut engines, Err(ClusterError::for_test()), 100_000);
+        let result = extend_peer_engines(
+            &mut engines,
+            &mut BTreeMap::new(),
+            Err(ClusterError::for_test()),
+            100_000,
+        );
         assert!(matches!(
             result,
             Err(crate::api_error::ApiError::Conflict(_))
@@ -2368,6 +2402,7 @@ mod tests {
             let mut observation = workers.clone();
             observation.observed_at_ms = observed;
             observation.analysis_engine = Some(engine);
+            observation.analysis_build = (id != "ahead").then(|| format!("build-of-{id}"));
             snapshot.workers = Some(Box::new(observation));
             replies.push((
                 id.to_owned(),
@@ -2376,7 +2411,14 @@ mod tests {
         }
         replies.push(("offline".to_owned(), PeerActivityOutcome::Unreachable));
         let mut engines = BTreeMap::new();
-        extend_peer_engines(&mut engines, Ok(replies.into()), 100_000).expect("read peer engines");
+        let mut builds = BTreeMap::new();
+        extend_peer_engines(&mut engines, &mut builds, Ok(replies.into()), 100_000)
+            .expect("read peer engines");
+        assert_eq!(
+            builds,
+            BTreeMap::from([("fresh".to_owned(), "build-of-fresh".to_owned())]),
+            "only a counted worker's build counts, and an older peer reports none"
+        );
         assert_eq!(
             engines,
             BTreeMap::from([
@@ -2846,7 +2888,7 @@ mod tests {
             decode_snapshot(&bytes, "node-b"),
             PeerActivityOutcome::Answered(_)
         ));
-        for bucket in [0, 99, 101, 399, 5000] {
+        for bucket in [0, 99, 101, 399, 5001] {
             let mut invalid = snapshot.clone();
             invalid.deliveries[0]
                 .vod_observation
@@ -3058,6 +3100,7 @@ mod tests {
             ActivityWorkers {
                 subtitles: None,
                 analysis_engine: None,
+                analysis_build: None,
                 observed_at_ms: 1,
                 heavy_limit: 1,
                 probe_batch_limit: Some(1),

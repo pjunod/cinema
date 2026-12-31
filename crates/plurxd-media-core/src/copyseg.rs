@@ -38,7 +38,6 @@ use tokio::io::AsyncRead;
 #[cfg(test)]
 use plurx_core::copy_segmenter::hevc_promotion_failure;
 pub use plurx_core::copy_segmenter::{CopyPublicationSink, Limits, Outcome, PublishError};
-pub(crate) use plurxd_media::copyseg::selected_split_eac3_channels;
 #[cfg(not(feature = "test-support"))]
 pub(crate) use plurxd_media::copyseg::NativeSplitInitIds;
 #[cfg(feature = "test-support")]
@@ -52,6 +51,7 @@ use plurxd_media::copyseg::{
 };
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) use plurxd_media::copyseg::{native_fel_windows, NativeSplitAuthor};
+pub(crate) use plurxd_media::copyseg::{selected_split_audio, SplitAudioEncode};
 pub use plurxd_media::copyseg::{summary, supports};
 #[cfg(target_os = "linux")]
 pub(crate) use plurxd_media::copyseg::{
@@ -526,7 +526,11 @@ fn native_fel_split_preserves_the_negotiated_eac3_soundtrack() {
         NativeSplitAuthor::new(init.clone()).is_err(),
         "AAC-only route"
     );
-    assert!(NativeSplitAuthor::with_selected_audio(init.clone(), Some(2)).is_err());
+    assert!(NativeSplitAuthor::with_selected_audio(
+        init.clone(),
+        SplitAudioEncode::Eac3 { channels: 2 }
+    )
+    .is_err());
     let entry = init
         .bytes
         .windows(4)
@@ -540,18 +544,170 @@ fn native_fel_split_preserves_the_negotiated_eac3_soundtrack() {
     let mut wrong_entry_rate = init.clone();
     wrong_entry_rate.bytes[entry + 28..entry + 32]
         .copy_from_slice(&(44_100_u32 << 16).to_be_bytes());
-    assert!(NativeSplitAuthor::with_selected_audio(wrong_entry_rate, Some(6)).is_err());
+    assert!(NativeSplitAuthor::with_selected_audio(
+        wrong_entry_rate,
+        SplitAudioEncode::Eac3 { channels: 6 }
+    )
+    .is_err());
     let mut wrong_decoder_rate = init.clone();
     wrong_decoder_rate.bytes[dec3 + 6] |= 1 << 6;
-    assert!(NativeSplitAuthor::with_selected_audio(wrong_decoder_rate, Some(6)).is_err());
+    assert!(NativeSplitAuthor::with_selected_audio(
+        wrong_decoder_rate,
+        SplitAudioEncode::Eac3 { channels: 6 }
+    )
+    .is_err());
     let mut author =
-        NativeSplitAuthor::with_selected_audio(init, Some(6)).expect("admit the selected encode");
+        NativeSplitAuthor::with_selected_audio(init, SplitAudioEncode::Eac3 { channels: 6 })
+            .expect("admit the selected encode");
     let ids = NativeSplitInitIds::of(&author).expect("publish verified split codecs");
     assert_eq!((ids.audio_codec, ids.audio_channels), ("ec-3", 6));
 
     let projected = author
         .segment(&opening.bytes, 1)
         .expect("project the same E-AC-3 packets");
+    let audio = &projected.audio.tracks[0];
+    assert_eq!(
+        audio.base_decode_time,
+        fragment
+            .track(audio.track_id)
+            .expect("original audio")
+            .base_decode_time
+    );
+    assert!(
+        projected
+            .audio
+            .samples_with_bytes(audio.track_id)
+            .into_iter()
+            .map(|(sample, bytes)| (sample.duration, bytes))
+            .eq(fragment
+                .samples_with_bytes(audio.track_id)
+                .into_iter()
+                .map(|(sample, bytes)| (sample.duration, bytes))),
+        "split playback must preserve the selected audio packets and times"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn native_fel_split_preserves_the_negotiated_flac_soundtrack() {
+    // 24-bit and 16-bit: the encoder follows the source.
+    for (sample_format, depth) in [("s32", 24), ("s16", 16)] {
+        assert_flac_split(sample_format, depth);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_native_splice_splits_flac() {
+    use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+
+    let split = |codec: &str, channels, layout: &str, native_splice| {
+        let delivery = AudioDelivery {
+            action: AudioAction::Encode {
+                codec: codec.into(),
+                channels,
+                layout: Some(layout.into()),
+                bitrate_kbps: 640,
+                sample_rate: 48_000,
+            },
+            downmix: None,
+            reason: String::new(),
+            source_index: None,
+        };
+        selected_split_audio(&delivery, native_splice)
+    };
+    for (channels, layout) in [(8, "7.1"), (6, "5.1(side)")] {
+        assert_eq!(split("flac", channels, layout, false), None, "{layout}");
+        assert_eq!(
+            split("flac", channels, layout, true),
+            Some(SplitAudioEncode::Flac {
+                channels: u16::from(channels)
+            })
+        );
+    }
+    let eac3 = Some(SplitAudioEncode::Eac3 { channels: 6 });
+    for native_splice in [false, true] {
+        assert_eq!(split("eac3", 6, "5.1(side)", native_splice), eac3);
+        assert_eq!(
+            split("aac", 2, "stereo", native_splice),
+            Some(SplitAudioEncode::Aac)
+        );
+    }
+
+    // Without the splice the author is left with AAC, and refuses this init, so
+    // the start keeps its muxed layout.
+    let mut reader = FragmentReader::new();
+    reader.push(&plurx_core::testfixtures::rolling_hdr10_with_flac("s32"));
+    let Some(Unit::Init(init)) = reader.next_unit().expect("FLAC fixture init") else {
+        panic!("missing fixture init");
+    };
+    assert!(plurxd_media::copyseg::project_split_tracks(
+        init.clone(),
+        SplitAudioEncode::Flac { channels: 8 }
+    )
+    .is_ok());
+    assert!(
+        plurxd_media::copyseg::project_split_tracks(init, SplitAudioEncode::default()).is_err()
+    );
+}
+
+#[cfg(test)]
+fn assert_flac_split(sample_format: &str, depth: u8) {
+    let mut reader = FragmentReader::new();
+    reader.push(&plurx_core::testfixtures::rolling_hdr10_with_flac(
+        sample_format,
+    ));
+    let Some(Unit::Init(mut init)) = reader.next_unit().expect("FLAC fixture init") else {
+        panic!("missing fixture init");
+    };
+    let record = fmp4::DolbyVisionRecord::new(8, 6, false, true, true, 1).expect("Profile 8.1");
+    fmp4::set_dolby_vision_record(&mut init, &record).expect("author fixture DV init");
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("FLAC fixture media") else {
+        panic!("missing fixture media");
+    };
+    let opening = fmp4::merge_retaining(std::slice::from_ref(&fragment), &init, 1, true)
+        .expect("join the fixture tracks");
+    let flac = |channels| SplitAudioEncode::Flac { channels };
+    let mut author = NativeSplitAuthor::with_selected_audio(init.clone(), flac(8))
+        .expect("admit the selected encode");
+    for other in [
+        SplitAudioEncode::Aac,
+        SplitAudioEncode::Eac3 { channels: 8 },
+        flac(6),
+    ] {
+        assert!(
+            NativeSplitAuthor::with_selected_audio(init.clone(), other).is_err(),
+            "{other:?} is not the selected encode"
+        );
+    }
+    // STREAMINFO: 20 bits of rate, 3 of channels - 1, 5 of bits - 1.
+    let config = init
+        .bytes
+        .windows(4)
+        .position(|tag| tag == b"dfLa")
+        .expect("decoder configuration");
+    let format = config + 4 + 4 + 4 + 10;
+    let bits = (init.bytes[format + 2] & 1) << 4 | init.bytes[format + 3] >> 4;
+    assert_eq!(bits + 1, depth, "the fixture is the depth it names");
+    for (at, mask, what) in [
+        (format, 0x01, "another rate"),
+        (format + 2, 0x02, "another channel count"),
+        (format + 3, 0x80, "another sample depth"),
+        (config + 8, 0x01, "no leading STREAMINFO"),
+    ] {
+        let mut wrong = init.clone();
+        wrong.bytes[at] ^= mask;
+        let refused = NativeSplitAuthor::with_selected_audio(wrong, flac(8))
+            .err()
+            .expect(what);
+        assert!(refused.to_string().contains("FLAC"), "{what}: {refused}");
+    }
+
+    let ids = NativeSplitInitIds::of(&author).expect("publish verified split codecs");
+    assert_eq!((ids.audio_codec, ids.audio_channels), ("fLaC", 8));
+    let projected = author
+        .segment(&opening.bytes, 1)
+        .expect("project the same FLAC packets");
     let audio = &projected.audio.tracks[0];
     assert_eq!(
         audio.base_decode_time,
@@ -587,8 +743,12 @@ fn linux_hdr10_split_keeps_one_hev1_init_and_continuous_eac3() {
     };
     let opening = fmp4::merge_retaining(std::slice::from_ref(&fragment), &init, 1, true)
         .expect("join fixture media");
-    let mut author = RollingSplitAuthor::new_unprocessed(init.clone(), Some(6), true)
-        .expect("author the Linux in-band presentation");
+    let mut author = RollingSplitAuthor::new_unprocessed(
+        init.clone(),
+        SplitAudioEncode::Eac3 { channels: 6 },
+        true,
+    )
+    .expect("author the Linux in-band presentation");
     let ids = author.init_ids().expect("verify the issued initialization");
     let facts = ids
         .video_facts
@@ -646,9 +806,13 @@ fn rolling_hdr10_split_preserves_the_negotiated_eac3_soundtrack() {
 
     let source_video =
         fmp4::copy_video_sample_entry_facts(&init).expect("source video sample entry");
-    assert!(RollingSplitAuthor::new(init.clone(), true, None).is_err());
-    assert!(RollingSplitAuthor::new(init.clone(), true, Some(2)).is_err());
-    let mut author = RollingSplitAuthor::new(init, true, Some(6)).expect("selected E-AC-3 encode");
+    assert!(RollingSplitAuthor::new(init.clone(), true, SplitAudioEncode::Aac).is_err());
+    assert!(
+        RollingSplitAuthor::new(init.clone(), true, SplitAudioEncode::Eac3 { channels: 2 })
+            .is_err()
+    );
+    let mut author = RollingSplitAuthor::new(init, true, SplitAudioEncode::Eac3 { channels: 6 })
+        .expect("selected E-AC-3 encode");
     let (video_init, _, audio_facts) = author.inits();
     let video_facts = RollingSplitVideoFacts::of(video_init).expect("verified video sample entry");
     assert_eq!(video_facts.range, VideoRange::Pq);
@@ -815,6 +979,74 @@ async fn rolling_split_reproduces_issued_children_in_a_new_sequence_epoch() {
     ));
     assert!(writer.write_init(&init).await.is_err());
     assert!(!refused.path().join("index.m3u8").exists());
+}
+
+/// A server upgraded to the shared picture constraints must still take over a
+/// Dolby Vision session whose viewer opened the earlier initialization.
+#[cfg(test)]
+#[tokio::test]
+async fn native_split_takeover_keeps_the_init_issued_before_shared_constraints() {
+    use sha2::Digest;
+
+    let (mut init, opening) = rolling_profile81_opening();
+    let config = init
+        .bytes
+        .windows(4)
+        .position(|kind| kind == b"hvcC")
+        .expect("fixture hvcC")
+        + 4;
+    // A UHD copy also declares non-packed pictures.
+    init.bytes[config + 6] = 0xb0;
+    let current = NativeSplitAuthor::new(init.clone()).expect("current author");
+    let audio = hex::encode(sha2::Sha256::digest(&current.audio_init().bytes));
+    let earlier = fmp4::video_splice::SpliceVideoFormat::with_ordinary_constraints(
+        current.ordinary_video_init(),
+        48_000,
+    )
+    .expect("earlier format");
+    assert_ne!(
+        earlier.init().bytes,
+        current.video_format().init().bytes,
+        "the fixture must declare the constraint the shared init drops"
+    );
+    let layout_of = |bytes: &[u8]| RollingHlsLayout::SplitV1 {
+        video: hex::encode(sha2::Sha256::digest(bytes)),
+        audio: audio.clone(),
+        audio_index: 2,
+    };
+
+    for issued in [&earlier.init().bytes, &current.video_format().init().bytes] {
+        let layout = layout_of(issued);
+        let root = crate::test_tempdir().expect("next owner directory");
+        let inventory = std::sync::Arc::new(
+            NativeSplitInventory::with_budget(0, u64::MAX)
+                .with_audio_index(Some(2))
+                .with_expected_layout(Some(layout.clone())),
+        );
+        let mut writer = SessionDir::new(root.path().to_owned(), 0, 16, None);
+        writer.split_inventory = Some(std::sync::Arc::clone(&inventory));
+        writer.write_init(&init).await.expect("issued init");
+        writer.write_segment(&opening).await.expect("issued media");
+        assert_eq!(
+            &tokio::fs::read(root.path().join("init.mp4"))
+                .await
+                .expect("published init"),
+            issued,
+        );
+        assert_eq!(
+            inventory.seal_for_activation().expect("same layout"),
+            Some(layout)
+        );
+    }
+
+    let refused = crate::test_tempdir().expect("mismatched owner directory");
+    let mut writer = SessionDir::new(refused.path().to_owned(), 0, 16, None);
+    writer.split_inventory = Some(std::sync::Arc::new(
+        NativeSplitInventory::with_budget(0, u64::MAX)
+            .with_audio_index(Some(2))
+            .with_expected_layout(Some(layout_of(b"another init"))),
+    ));
+    assert!(writer.write_init(&init).await.is_err());
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -987,8 +1219,14 @@ async fn rolling_opening_shares_split_and_hdr10plus_observations() {
             RollingGeneratedHdr10Plus::new(generation, report),
         ));
         let (read, mut write) = tokio::net::UnixStream::pair().expect("fixture picture pipe");
-        writer.picture_clock = Some(CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read));
+        let clock = CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read);
         write.write_all(hashes).await.expect("send opening clock");
+        // A busy host may read them later than the writer waits in production,
+        // which is another test's subject.
+        let video = init.video().expect("video track").id;
+        let pictures = fragment.track(video).expect("video run").sample_count();
+        clock.received(pictures).await;
+        writer.picture_clock = Some(clock);
 
         // The producer keeps its descriptor open for the rest of the film.
         writer
@@ -1141,7 +1379,7 @@ pub(crate) struct NativeSplitInventory {
     /// The source audio stream the copy carries, for the master's NAME,
     /// LANGUAGE and stable rendition id.
     audio_index: Option<i64>,
-    eac3_channels: Option<u16>,
+    split_audio: SplitAudioEncode,
     project_unprocessed: bool,
     prefer_hdr10_in_band: bool,
     init_ids: std::sync::OnceLock<NativeSplitInitIds>,
@@ -1275,8 +1513,8 @@ impl NativeSplitInventory {
         self
     }
 
-    pub(crate) fn with_eac3_channels(mut self, channels: Option<u16>) -> Self {
-        self.eac3_channels = channels;
+    pub(crate) fn with_split_audio(mut self, audio: SplitAudioEncode) -> Self {
+        self.split_audio = audio;
         self
     }
 
@@ -2594,7 +2832,7 @@ impl SessionDir {
             // video init exactly matches the previously issued identity.
             let in_band_author = in_band
                 .then(|| {
-                    RollingSplitAuthor::new_unprocessed(init.clone(), inventory.eac3_channels, true)
+                    RollingSplitAuthor::new_unprocessed(init.clone(), inventory.split_audio, true)
                         .and_then(|author| Ok((author.init_ids()?, author)))
                         .ok()
                         .filter(|(ids, _)| match &inventory.expected_layout {
@@ -2605,12 +2843,15 @@ impl SessionDir {
                 .flatten();
             let author = in_band_author.map_or_else(
                 || {
-                    RollingSplitAuthor::new(
+                    RollingSplitAuthor::new_for_issued(
                         init.clone(),
                         inventory.project_unprocessed,
-                        inventory.eac3_channels,
+                        inventory.split_audio,
+                        match &inventory.expected_layout {
+                            Some(RollingHlsLayout::SplitV1 { video, .. }) => Some(video.as_str()),
+                            _ => None,
+                        },
                     )
-                    .and_then(|author| Ok((author.init_ids()?, author)))
                 },
                 Ok,
             );
@@ -3337,8 +3578,42 @@ pub(crate) async fn run_observed<R: AsyncRead + Unpin>(
         limits,
         source,
         video,
+        true,
         grants,
         measurement,
+        None,
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+/// [`run`], for a pipe that may begin at a seek.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) async fn run_from<R: AsyncRead + Unpin>(
+    src: R,
+    dir: PathBuf,
+    session_id: &str,
+    limits: Limits,
+    source: &MediaFile,
+    video: plurx_core::transcode::CopyVideoOptions,
+    from_film_start: bool,
+) -> Outcome {
+    run_observed_retained(
+        src,
+        dir,
+        session_id,
+        limits,
+        source,
+        video,
+        from_film_start,
+        None,
+        None,
         None,
         None,
         #[cfg(target_os = "linux")]
@@ -3365,6 +3640,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     limits: Limits,
     source: &MediaFile,
     video: plurx_core::transcode::CopyVideoOptions,
+    from_film_start: bool,
     grants: Option<WriteGrants>,
     measurement: Option<
         std::sync::Arc<std::sync::Mutex<crate::rolling_output::RollingOutputMeasurement>>,
@@ -3419,6 +3695,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
         limits,
         source,
         video,
+        from_film_start,
         film_zero_seconds,
         cancellation,
     )
@@ -3441,6 +3718,35 @@ async fn blocking_reserved_write<T: Send + 'static>(
     tokio::task::spawn_blocking(move || (write(), reservation))
         .await
         .map_err(std::io::Error::other)
+}
+
+/// Assert that a muxed copy's fragment sends its sound in groups, each right
+/// behind a keyframe, and count the groups.
+#[cfg(test)]
+pub(crate) fn sound_groups_at_keyframes(
+    fragment: &plurx_core::fmp4::Fragment,
+    video: u32,
+    audio: u32,
+) -> usize {
+    let mut runs: Vec<_> = fragment
+        .tracks
+        .iter()
+        .flat_map(|track| track.runs.iter().map(move |run| (track.track_id, run)))
+        .collect();
+    runs.sort_by_key(|(_, run)| run.data_offset);
+    assert_eq!(runs[0].0, video, "a picture opens the payload");
+    assert_eq!(runs[0].1.data_offset, fragment.mdat_payload.start);
+    let mut groups = 0;
+    for pair in runs.windows(2) {
+        if pair[1].0 == audio {
+            let (track, keyframe) = pair[0];
+            assert_eq!(track, video, "sound follows a picture");
+            assert_eq!(keyframe.samples.len(), 1, "sound follows one picture");
+            assert!(keyframe.samples[0].is_sync(), "that picture is a keyframe");
+            groups += 1;
+        }
+    }
+    groups
 }
 
 #[cfg(test)]
@@ -3799,7 +4105,7 @@ mod tests {
     /// The rolling session asks for the copy's sample order itself, so this
     /// reads the order off the segments it published.
     #[tokio::test]
-    async fn a_rolling_copy_publishes_its_sound_ahead_of_its_pictures() {
+    async fn a_rolling_copy_publishes_its_sound_at_each_keyframe() {
         let limits = Limits {
             floor_seconds: 3,
             first_floor_seconds: 1,
@@ -3813,7 +4119,7 @@ mod tests {
             panic!("{outcome:?}");
         };
         let init = std::fs::read(dir.path().join("init.mp4")).expect("init");
-        let mut both = 0;
+        let (mut both, mut groups) = (0, 0);
         for index in 0..counts.segments {
             let mut reader = FragmentReader::new();
             reader.push(&init);
@@ -3835,12 +4141,11 @@ mod tests {
                 panic!("fragment");
             };
             if let (Some(audio), Some(video)) = (fragment.track(audio), fragment.track(video)) {
-                assert_eq!(audio.runs[0].data_offset, fragment.mdat_payload.start);
-                assert!(video.runs[0].data_offset > audio.runs[0].data_offset);
                 both += 1;
+                groups += sound_groups_at_keyframes(&fragment, video.track_id, audio.track_id);
             }
         }
-        assert!(both >= 2, "{counts:?}");
+        assert!(both >= 2 && groups > both, "{counts:?} {groups} groups");
     }
 
     #[test]
@@ -3862,6 +4167,16 @@ mod tests {
     }
 
     fn replace_hvcc_array_type(bytes: &mut [u8], from: u8, to: u8) {
+        let at = hvcc_array_at(bytes, from);
+        bytes[at] = (bytes[at] & 0xc0) | to;
+    }
+
+    fn clear_hvcc_array_completeness(bytes: &mut [u8], kind: u8) {
+        let at = hvcc_array_at(bytes, kind);
+        bytes[at] &= 0x7f;
+    }
+
+    fn hvcc_array_at(bytes: &[u8], from: u8) -> usize {
         let kind_at = bytes
             .windows(4)
             .position(|window| window == b"hvcC")
@@ -3873,8 +4188,7 @@ mod tests {
             let array_kind = bytes[pos] & 0x3f;
             let count = u16::from_be_bytes([bytes[pos + 1], bytes[pos + 2]]) as usize;
             if array_kind == from {
-                bytes[pos] = (bytes[pos] & 0xc0) | to;
-                return;
+                return pos;
             }
             pos += 3;
             for _ in 0..count {
@@ -4360,6 +4674,100 @@ mod tests {
         assert!(reason.contains("complete VPS/SPS/PPS"), "{reason}");
         assert!(!dir.path().join("init.mp4").exists());
         assert!(!dir.path().join("index.m3u8").exists());
+    }
+
+    /// FFmpeg tags a preserved Profile 5 copy `dvh1` and leaves every
+    /// `array_completeness` flag clear, whatever the source's header said.
+    #[tokio::test]
+    async fn dvh1_with_parameter_sets_only_in_the_header_publishes_until_contradicted() {
+        // The fixture pipe carries its parameter sets only in hvcC.
+        let mut feed = pipe("closed-gop");
+        let tag = feed
+            .windows(4)
+            .position(|window| window == b"hvc1" || window == b"hev1")
+            .expect("HEVC sample entry");
+        // `ftyp` never carries these brands here; the entry is the first match.
+        assert!(tag > 32, "matched a brand, not the sample entry");
+        feed[tag..tag + 4].copy_from_slice(b"dvh1");
+        for kind in 32..=34 {
+            clear_hvcc_array_completeness(&mut feed, kind);
+        }
+        let mut reader = fmp4::FragmentReader::new();
+        reader.push(&feed);
+        let mut init = None;
+        let mut fragments = Vec::new();
+        while let Some(unit) = reader.next_unit().expect("fixture parses") {
+            match unit {
+                fmp4::Unit::Init(parsed) => init = Some(parsed),
+                fmp4::Unit::Fragment(fragment) => fragments.push(fragment),
+                _ => {}
+            }
+        }
+        let init = init.expect("fixture init");
+        assert!(fmp4::validate_hevc_sample_entries(&init).is_err());
+        let mut source = hevc_source(Some("dolby_vision"));
+        source.dolby_vision.profile = Some(5);
+        let options = plurx_core::transcode::CopyVideoOptions::new(true, true)
+            .with_parameter_set_retention(true);
+
+        for contradicted in [false, true] {
+            let mut pieces = fragments.clone();
+            if contradicted {
+                let video = init.video().expect("video").id;
+                fmp4::rewrite_video_samples(
+                    pieces.last_mut().expect("fragments"),
+                    &init.tracks,
+                    video,
+                    |sample| {
+                        let mut sample = sample.to_vec();
+                        sample.extend_from_slice(&[0, 0, 0, 3, 0x44, 1, 0xff]);
+                        Ok(sample)
+                    },
+                )
+                .expect("inject a different PPS");
+            }
+            let mut input = init.bytes.clone();
+            for fragment in &pieces {
+                input.extend_from_slice(&fragment.bytes);
+            }
+            let dir = crate::test_tempdir().expect("tempdir");
+            let outcome = run(
+                &input[..],
+                dir.path().to_path_buf(),
+                "test",
+                brisk(),
+                &source,
+                options,
+                None,
+            )
+            .await;
+            if contradicted {
+                let Outcome::InvalidHevcConfiguration(reason) = outcome else {
+                    panic!("a contradicted dvh1 copy was not terminal: {outcome:?}");
+                };
+                // The per-sample guard's own refusal, not the init check's.
+                assert!(
+                    reason.contains("contradicts its decoder configuration"),
+                    "{reason}"
+                );
+                assert!(!playlist(dir.path()).contains("#EXT-X-ENDLIST"));
+                continue;
+            }
+            let Outcome::Completed(counts) = outcome else {
+                panic!("a header-only dvh1 copy did not publish: {outcome:?}");
+            };
+            assert!(counts.segments > 0);
+            let mut served = fmp4::FragmentReader::new();
+            served.push(&std::fs::read(dir.path().join("init.mp4")).expect("init.mp4"));
+            let Some(fmp4::Unit::Init(served)) = served.next_unit().expect("init parses") else {
+                panic!("init.mp4 is not an init");
+            };
+            assert_eq!(
+                fmp4::validate_hevc_sample_entries(&served).expect("publishable"),
+                fmp4::HevcSampleEntryLayout::Single
+            );
+            assert!(playlist(dir.path()).contains("#EXT-X-ENDLIST"));
+        }
     }
 
     #[tokio::test]

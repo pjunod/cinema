@@ -112,6 +112,7 @@ mod shared_receiver_fixture;
 pub(crate) mod shared_receiver_ingress;
 #[allow(dead_code)] // Owner remains unregistered until relay/control qualify.
 pub(crate) mod shared_receiver_playback;
+pub(crate) mod shared_receiver_refusal;
 pub(crate) mod shared_source_assets;
 pub(crate) mod shared_source_playback;
 pub(crate) mod shared_start_qualifier;
@@ -472,6 +473,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/libraries/{id}/dv-conversion"
         | "/api/v1/libraries/{id}/dv-conversions"
         | "/api/v1/libraries/{id}/root-identity/reset"
+        | "/api/v1/libraries/{id}/identity-repairs/duplicates"
         | "/api/v1/libraries/{id}/identity-repairs/preview"
         | "/api/v1/libraries/{id}/identity-repairs/{plan_id}"
         | "/api/v1/libraries/{id}/identity-repairs/{plan_id}/apply"
@@ -2317,6 +2319,10 @@ pub fn router(state: AppState) -> Router {
             get(scan::add_file_status),
         )
         .route(
+            "/libraries/{id}/identity-repairs/duplicates",
+            get(scan_identity::duplicates),
+        )
+        .route(
             "/libraries/{id}/identity-repairs/preview",
             post(scan_identity::preview),
         )
@@ -3225,6 +3231,14 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
     // A learner encodes and prepares soundtracks too, so it holds proofs.
     let soundtrack_packets_read =
         method == Method::GET && crate::copy_analysis::packet_peers::peer_route_key(path).is_some();
+    // Artwork a learner prepared is advertised like any other node's, and
+    // `Purpose::Artwork` offers learners as peers. Refused here, a copy of
+    // artwork only a learner holds waited for that learner forever. One name,
+    // no deeper path; the handler checks the proof and the name.
+    let peer_artwork_read = method == Method::GET
+        && path
+            .strip_prefix(images::PEER_PATH_PREFIX)
+            .is_some_and(|name| !name.is_empty() && !name.contains('/'));
     let subtitle_source_read = method == Method::GET
         && path
             .strip_prefix("/internal/media/subtitle-source/")
@@ -3240,6 +3254,7 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         || fragment_index_read
         || copy_index_read
         || soundtrack_packets_read
+        || peer_artwork_read
         || subtitle_source_read
         || (method == Method::GET && path == crate::media_pool::SNAPSHOT_PATH)
         || (method == Method::POST
@@ -3738,7 +3753,7 @@ impl http_body::Body for RestartAdmissionBody {
     }
 }
 
-async fn mutable_media_serving_gate(
+pub(crate) async fn mutable_media_serving_gate(
     State(state): State<AppState>,
     request: Request<axum::body::Body>,
     next: Next,
@@ -3753,13 +3768,32 @@ async fn mutable_media_serving_gate(
         return serving_gate(&state, request, next).await;
     };
     let path = request.uri().path().to_owned();
-    hls::fence::observe_hls_session_response(state.cluster.authority(), route, &path, async {
-        if route.existing_session_read {
-            hls::fence::hold_for_outage_resolution(&state, None).await;
-        }
-        serving_gate(&state, request, next).await
-    })
-    .await
+    let method = request.method().clone();
+    let started = std::time::Instant::now();
+    let response =
+        hls::fence::observe_hls_session_response(state.cluster.authority(), route, &path, async {
+            if route.existing_session_read {
+                hls::fence::hold_for_outage_resolution(&state, None).await;
+            }
+            serving_gate(&state, request, next).await
+        })
+        .await;
+    if !(response.status().is_client_error() || response.status().is_server_error()) {
+        return response;
+    }
+    if let Some(session) = hls::fence::hls_session_id(&path) {
+        crate::telemetry::diagnostics(std::sync::Arc::clone(&state.store)).playback_refusal(
+            session,
+            method.as_str(),
+            response.status().as_u16(),
+            response
+                .extensions()
+                .get::<error::ApiErrorCode>()
+                .map(|code| code.code()),
+            started.elapsed(),
+        );
+    }
+    response
 }
 
 async fn serving_gate(

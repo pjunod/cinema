@@ -20,13 +20,15 @@ def preparer():
 
 
 class LinuxDolbySourceCase(unittest.TestCase):
-    def test_pinned_dovi_feature_flags_patch_is_identical_on_both_platforms(self):
+    def test_pinned_dovi_patches_are_identical_on_both_platforms(self):
         recipe = preparer()
-        name = recipe.DOVI_FLAGS_PATCH
-        linux = ROOT / "scripts/linux-video-ffmpeg-patches" / name
-        macos = ROOT / "scripts/macos-video-ffmpeg-patches" / name
-        self.assertEqual(recipe.digest(linux), recipe.DOVI_FLAGS_PATCH_SHA256)
-        self.assertEqual(linux.read_bytes(), macos.read_bytes())
+        for name, expected in ((recipe.DOVI_FLAGS_PATCH, recipe.DOVI_FLAGS_PATCH_SHA256),
+                               (recipe.DOVI_ALIGNMENT_PATCH, recipe.DOVI_ALIGNMENT_PATCH_SHA256)):
+            with self.subTest(patch=name):
+                linux = ROOT / "scripts/linux-video-ffmpeg-patches" / name
+                macos = ROOT / "scripts/macos-video-ffmpeg-patches" / name
+                self.assertEqual(recipe.digest(linux), expected)
+                self.assertEqual(linux.read_bytes(), macos.read_bytes())
 
     @unittest.skipUnless(os.environ.get("PLURX_TEST_MANAGED_FFMPEG"),
                          "set PLURX_TEST_MANAGED_FFMPEG to the built Cinema FFmpeg")

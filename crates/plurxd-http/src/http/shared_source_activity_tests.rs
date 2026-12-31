@@ -48,8 +48,7 @@ fn rows(detail: &Value) -> &[Value] {
 /// viewer to an administrator, tells a household reader none of it, stops from
 /// the page, and leaves with the reason an administrator's stop has.
 async fn shared_session_is_listed_and_stops(mode: SourceFixtureMode, method: &str) {
-    let mut fixture = real_source_start_fixture_with(mode, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(mode, None).await;
     assert!(rows(&detail(&fixture, true).await).is_empty());
     let response = fixture_start(
         axum::extract::State((*fixture.state).clone()),
@@ -139,7 +138,7 @@ async fn shared_session_is_listed_and_stops(mode: SourceFixtureMode, method: &st
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shared_vod_is_one_named_row_that_stops() {
-    shared_session_is_listed_and_stops(SourceFixtureMode::Copy, "hls-copy").await;
+    shared_session_is_listed_and_stops(SourceFixtureMode::Encoded, "transcode").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

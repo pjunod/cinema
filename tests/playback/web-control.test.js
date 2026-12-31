@@ -10,6 +10,7 @@ require("./native-hls-startup.test.js");
 require("./native-source-ownership.test.js");
 require("./paused-hls-resume.test.js");
 require("./prepared-frame-rendezvous.test.js");
+require("./prepared-deadline.test.js");
 require("./resume-quality-boundary.test.js");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -383,7 +384,8 @@ test("a refused cold start keeps its player identity and can close", async()=>{
 
 test("only an open same-title replacement inherits playback control ordering", async()=>{
   const decision={method:"remux",source:{video_codec:"hevc",duration_ms:600000},
-    delivery:{requires_hls:true},audio:[{index:0,codec:"truehd",default:true}],subtitles:[]};
+    delivery:{requires_hls:true},audio:[{index:0,codec:"truehd",default:true}],subtitles:[],
+    _capsSnapshot:{audio_sinks:[{codec:"aac",max_channels:8}]}};
   const cases=[
     {close:false,resumeMs:50000,expectedFloor:19},
     {close:true,resumeMs:50000,expectedFloor:0},
@@ -407,6 +409,9 @@ test("only an open same-title replacement inherits playback control ordering", a
     assert.equal(h.sessions.length,1);
     assert.equal(h.sessions[0].opts.start,resumeMs/1000);
     assert.equal(h.current().controlSequenceFloor,expectedFloor);
+    // Without this key the first create could never name its encode row.
+    assert.equal(h.current().abr.catalogAacClaimKey,
+      require("../../crates/plurxd/src/web/playback-policy.js").aacClaimKey(decision._capsSnapshot.audio_sinks));
     h.sessions[0].resolve({});
     await opening;
   }
@@ -2697,9 +2702,14 @@ async function main() {
     "a commit may not ride the exchange that ends the session");
   assert.equal(control.validAcknowledgement(ack("failed"), "active"), true);
   assert.equal(control.validAcknowledgement(ack("aborted"), "end"), true,
-    "an abort may ride the end — only `committed` may not");
+    "an abort may ride the end — `committed` and `switched` may not");
+  const switched=ack("switched",{first_frame_unix_ms:1_757_000_000_000});
+  assert.equal(control.validAcknowledgement(switched,"active"),true);
+  assert.equal(control.validAcknowledgement(switched,"end"),false);
+  assert.equal(control.validAcknowledgement(ack("switched"),"active"),false,
+    "switched without the frame it reports is a 400");
   assert.equal(control.validAcknowledgement(ack("prepared"), "active"), false,
-    "there is no sixth state");
+    "there is no seventh state");
   assert.equal(control.validAcknowledgement(
     Object.assign(ack("failed"), { action_id: "nope" }), "active"), false);
 
@@ -2942,6 +2952,7 @@ async function main() {
         shippedSource("preparedSettlementDone"), shippedSource("markPreparedSettlement"),
         shippedSource("queuePlaybackControlAcknowledgement"),
         shippedSource("pendingPlaybackControlAcknowledgement"),
+        shippedSource("finishPreparedPredecessor"),
         shippedSource("settlePlaybackControlAcknowledgement"),
         shippedSource("flushPreparedSettlement"), shippedSource("cancelPreparedFirstFrame"),
         shippedSource("endingPlaybackControlSnapshot"),
@@ -2963,6 +2974,7 @@ async function main() {
         controlExchangeReportSources(),
         shippedSource("stopPlaybackControl"),
         shippedSource("startPlaybackControl"),
+        shippedSource("notePreparedDeadlineReply"),
         shippedSource("persistentWaitEvidence"),
         shippedSource("endWait"),
         shippedSource("stallRecoverySnapshot"),
@@ -3976,6 +3988,7 @@ async function main() {
         shippedSource("preparedSettlementDone"), shippedSource("markPreparedSettlement"),
         shippedSource("queuePlaybackControlAcknowledgement"),
         shippedSource("pendingPlaybackControlAcknowledgement"),
+        shippedSource("finishPreparedPredecessor"),
         shippedSource("settlePlaybackControlAcknowledgement"),
         shippedSource("flushPreparedSettlement"), shippedSource("cancelPreparedFirstFrame"),
         shippedSource("endingPlaybackControlSnapshot"),
@@ -3991,6 +4004,7 @@ async function main() {
         controlExchangeReportSources(),
         shippedSource("stopPlaybackControl"),
         shippedSource("startPlaybackControl"),
+        shippedSource("notePreparedDeadlineReply"),
         // The control send attaches the Auto link receipt; the ended-stream
         // verdicts this harness drives carry none.
         "function candidateLinkReceipt(){return null;}",
@@ -4483,14 +4497,15 @@ async function main() {
         shippedSource("streamHasVideo"),
         shippedSource("pendingPlaybackControlAcknowledgement"),
         shippedSource("queuePlaybackControlAcknowledgement"),
+        shippedSource("finishPreparedPredecessor"),
         shippedSource("settlePlaybackControlAcknowledgement"),
         shippedSource("preparedVideoElement"), shippedSource("ensurePreparedVideoElement"),
         shippedSource("preparedState"),
         shippedSource("preparedSettlementDone"), shippedSource("markPreparedSettlement"),
-        shippedSource("handlePreparedReplacementAction"),
+        shippedSource("declineUnstagedEnhancement"), shippedSource("handlePreparedReplacementAction"),
         shippedSource("preparedSharedSuccessor"),
         shippedSource("beginPreparedReplacement"), shippedSource("preparedSelectionText"),
-        qualityResourceTimingSources(),shippedSource("hlsPictureLeadMs"),shippedSource("onHlsPictureLead"),shippedSource("preparedHlsAttach"), shippedSource("preparedNativeAttach"),
+        qualityResourceTimingSources(),shippedSource("hlsPictureLeadMs"),shippedSource("onHlsPictureLead"),shippedSource("preparedDeadlineAllows"), shippedSource("preparedReversibleStep"), shippedSource("preparedHlsAttach"), shippedSource("preparedNativeAttach"),
         shippedSource("adoptPreparedHls"),shippedSource("notePreparedHlsFragmentLoaded"),
         shippedSource("resumePreparedIncumbentLoad"),
         shippedSource("notePreparedMetadata"), shippedSource("preparedBufferedThroughMs"),
@@ -8183,7 +8198,7 @@ test("late control terminal and typed 410 preserve authority retirement before n
       "class Reporter{constructor(config){this.config=config;this.bootstrap=config.bootstrap;}start(){}notify(){return null;}} const PlurxPlaybackControl={Reporter,capture:(snapshot,intentGeneration,owner)=>({intentGeneration,owner})};",
       "function stopPlaybackControl(){}function continueStoppingPlaybackControl(){return false;}function playbackOwnsAttachedMedia(p){return p===PLAYER;}function playbackControlSnapshot(){return {};}function sendPlaybackControl(){}function settlePlaybackControlWaiters(){}function settlePlaybackControlAcknowledgement(){}",
       "function notifyPlaybackControl(){return null;}function clearStall(){}function pbTick(){}function pbSyncPlayIcon(){}function endWait(){}function clientLog(){}function playbackContext(){return {};}function playbackSurfaceGeneration(){return null;}",
-      "function positionForPlaybackIntent(){return 42;}function stallRecoverySnapshot(p,v,facts){return facts;}function seekTo(...args){reopens.push(args);}function raisePlaybackSurface(){}function showStallRecoveryFailure(){throw Error('unexpected exhausted recovery');}function startTranscodeFallback(){rescues.push(true);}function finishStallRecovery(){return false;}function playbackIsReal(){return false;}function streamRejectionFacts(){return {};}",
+      "function positionForPlaybackIntent(){return 42;}function stallRecoverySnapshot(p,v,facts){return facts;}function seekTo(...args){reopens.push(args);}function raisePlaybackSurface(){}function showStallRecoveryFailure(){throw Error('unexpected exhausted recovery');}function notePreparedDeadlineReply(){}function startTranscodeFallback(){rescues.push(true);}function finishStallRecovery(){return false;}function playbackIsReal(){return false;}function streamRejectionFacts(){return {};}",
       shippedSource('noteStreamFailure'),shippedSource('currentStreamFailureOverlay'),shippedSource('startPlaybackControl'),
       shippedSource('recoverServingFencedAttachment'),shippedSource('wirePlayerMedia'),shippedSource('effectiveHdrProcessing'),shippedSource('processingSkipFromWire'),shippedSource('clearEffectiveProcessing'),
       "const v={error:{code:3},currentSrc:'/retired',getAttribute:()=>'/retired',addEventListener:(name,fn)=>callbacks[name]=fn};",
@@ -8769,16 +8784,16 @@ function processedCatalogRefreshFixture(){
     qualityProtocol:"route-v1",qualityCandidateId:processed.id,qualityCandidates:[processed],
     curSub:-1,burnedSub:null,aoffset:0,audio:0,
     abr:{requestedCandidateId:processed.id,catalogSelectionKey:JSON.stringify([0,-1,null,0])}};
-  const h=new Function("PLAYER",[
+  const h=new Function("PLAYER","PlaybackPolicy",[
     "const SERVER={playback_display_aware_auto:true,display_aware_auto_protocol:'route-v1'};",
     "let answer={quality_candidates:PLAYER.qualityCandidates.map(row=>({...row,recipe_digest:[...row.recipe_digest]}))},quality='auto';",
     "function currentCapsDocument(){return {video:[],display:{}};}function selectedAudioIndex(p){return p.audio;}",
     "function playQuality(){return quality;}function qualityForce(){return quality;}function playbackFileContextForPlayer(){return {};}",
     "async function askDecision(){return answer;}function continuousQualityBoundCatalog(rows){return rows;}",
-    ...["qualityCatalogSelectionKey","qualityCatalogSelectionCurrent","playbackControlSelection",
+    ...["qualityCatalogSelectionKey","qualityCatalogSelectionCurrent","installQualityCatalogContext","playbackControlSelection",
       "candidateQualityContext","refreshQualityCandidates"].map(shippedSource),
     "return {player:PLAYER,answer,refresh:()=>refreshQualityCandidates(PLAYER),selection:()=>playbackControlSelection(PLAYER,true),setQuality:value=>quality=value};",
-  ].join("\n"))(player);
+  ].join("\n"))(player,require("../../crates/plurxd/src/web/playback-policy.js"));
   return {...h,processed};
 }
 

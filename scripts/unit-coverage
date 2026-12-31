@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -22,8 +23,9 @@ import uuid
 
 OWNER_LABEL = "tv.plurx.unit-coverage.owner"
 CACHE_LABEL = "tv.plurx.unit-coverage.cache"
-SUBNET = ipaddress.ip_network("100.127.250.0/24")
-FIXTURE_IP = "100.127.250.2"
+# A runner can already route the first bridge. Keep both choices isolated
+# from existing routes and Docker allocations, including more specific prefixes.
+FIXTURE_SUBNETS = tuple(map(ipaddress.ip_network, ("100.127.250.0/24", "100.127.251.0/24")))
 RFC1918 = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 GIB = 1024**3
 PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -39,7 +41,6 @@ CONTAINER_ENV = {
     "CARGO_INCREMENTAL": "0",
     "RUST_TEST_THREADS": "2",
     "RUST_MIN_STACK": "8388608",
-    "PLURX_SHARING_FIXTURE_IP": FIXTURE_IP,
     # Custody fixtures refuse the container's overlay /tmp; keep test temp
     # directories on the bind-mounted job volume, as the other CI jobs do.
     "TMPDIR": "/opt/coverage-output/tmp",
@@ -160,20 +161,16 @@ def prepared_cache(path):
     return cache, cache.parents[3]
 
 
-def assert_network_space(routes, networks):
+def select_fixture_subnet(routes, networks):
+    occupied = []
     for route in routes:
         destination = route.get("dst", "default")
-        if destination in ("default", "0.0.0.0/0"):
-            continue
-        network = ipaddress.ip_network(destination, strict=False)
-        if network.version == 4 and SUBNET.overlaps(network):
-            raise ValueError(f"CGNAT fixture subnet overlaps host route {network}")
+        if destination not in ("default", "0.0.0.0/0"):
+            occupied.append(ipaddress.ip_network(destination, strict=False))
     for entry in networks:
         for config in entry.get("IPAM", {}).get("Config", []) or []:
             if config.get("Subnet"):
-                network = ipaddress.ip_network(config["Subnet"], strict=False)
-                if network.version == 4 and SUBNET.overlaps(network):
-                    raise ValueError(f"CGNAT fixture subnet overlaps Docker subnet {network}")
+                occupied.append(ipaddress.ip_network(config["Subnet"], strict=False))
     bridge = next((entry for entry in networks if entry.get("Name") == "bridge"), None)
     if bridge is None or not any(
         ipaddress.ip_network(config["Subnet"]).version == 4
@@ -182,6 +179,10 @@ def assert_network_space(routes, networks):
         if config.get("Subnet")
     ):
         raise ValueError("the ordinary Docker bridge must provide an RFC1918 outbound network")
+    for subnet in FIXTURE_SUBNETS:
+        if not any(subnet.overlaps(network) for network in occupied if network.version == 4):
+            return subnet
+    raise ValueError("all CGNAT fixture subnets overlap host routes or Docker networks")
 
 
 def coverage_memory_gib(qualification):
@@ -224,16 +225,29 @@ def logged(args, *, env, log):
             raise
 
 
-def campaign_script(commit, digest, epoch, native, qualification=False):
+def campaign_script(commit, digest, epoch, native, fixture_ip, qualification=False, part=None):
     distribution = 'debian' if qualification else 'ubuntu'
     version = '12' if qualification else '24.04'
     ffmpeg = '8' if qualification else '6'
     packages = PACKAGES.removesuffix(' ffmpeg') if qualification else PACKAGES
     flags = ' --qualification' if qualification else ' --native' if native else ''
+    if part is not None:
+        flags += ' --part ' + shlex.quote(part)
     # Inputs below are generated hex/integer identities, never shell text from callers.
     return f"""set -euo pipefail
 # Match the Linux allowlist in resource_custody/storage.rs before any work.
 install -d -m 700 "$TMPDIR"
+# Ownership tests build fixtures inside this source copy, run as root, and
+# refuse a parent directory that another user owns or can write. The runner user
+# extracted the copy, so hand it to root; cleanup restores the runner user.
+chown -R 0:0 "$PWD"
+chmod -R go-w "$PWD"
+directory="$PWD/crates"
+while :; do
+  test ! -L "$directory" && test "$(stat -c %u "$directory")" = 0 && test "$((0$(stat -c %a "$directory") & 022))" = 0 || {{ echo "source parent $directory must be a real directory that only root can write: $(stat -c '%u:%g %a' "$directory")" >&2; exit 1; }}
+  test "$directory" != / || break
+  directory="$(dirname "$directory")"
+done
 case "$(stat -f -c %t "$TMPDIR")" in ef53|58465342|9123683e|2fc12fc1) ;; *) echo "TMPDIR $TMPDIR is not a supported local durable filesystem: $(stat -f -c '%t %T' "$TMPDIR")" >&2; exit 1;; esac
 . /etc/os-release
 test "$ID" = {distribution} && test "$VERSION_ID" = {version}
@@ -246,11 +260,11 @@ private=[ipaddress.ip_network(x) for x in ('10.0.0.0/8','172.16.0.0/12','192.168
 routes=json.loads(subprocess.check_output(['ip','-j','-4','route','show','default']))
 assert routes and all(any(ipaddress.ip_address(r['gateway']) in n for n in private) for r in routes), 'RFC1918 outbound route required'
 addresses=json.loads(subprocess.check_output(['ip','-j','-4','addr','show']))
-assert any(a.get('local') == '{FIXTURE_IP}' for i in addresses for a in i['addr_info']), 'CGNAT fixture IP missing'
+assert any(a.get('local') == '{fixture_ip}' for i in addresses for a in i['addr_info']), 'CGNAT fixture IP missing'
 for path in ('/workspace/noirr/plurx','/opt/coverage-cache','/opt/coverage-output'):
     assert shutil.disk_usage(path).free >= 25 * 1024**3, 'coverage requires25 GiB before compilation: '+path
 PYTHON
-python3 scripts/unit_coverage/campaign.py --source-archive /opt/coverage-output/source.tgz --source-sha256 {digest} --source-commit {commit} --source-epoch {epoch} --output /opt/coverage-output/campaign{flags}
+python3 scripts/unit_coverage/campaign.py --fixture-ip {fixture_ip} --source-archive /opt/coverage-output/source.tgz --source-sha256 {digest} --source-commit {commit} --source-epoch {epoch} --output /opt/coverage-output/campaign{flags}
 """
 
 
@@ -341,7 +355,9 @@ def execute(args):
             routes = json.loads(call(["ip", "-j", "-4", "route", "show", "table", "all"], env=env))
             network_ids = docker("network", "ls", "-q").split()
             networks = json.loads(docker("network", "inspect", *network_ids)) if network_ids else []
-            assert_network_space(routes, networks)
+            subnet = select_fixture_subnet(routes, networks)
+            fixture_ip = str(subnet[2])
+            record["fixture_ip"] = fixture_ip
             name = f"plurx-unit-coverage-{owner}"
             network = name + "-cgnat"
             mounts = {"/workspace/noirr/plurx": str(source), "/opt/coverage-cache": str(cache), "/opt/coverage-output": str(root)}
@@ -357,7 +373,7 @@ def execute(args):
                 if image.get("Config", {}).get("Volumes"):
                     raise ValueError("coverage image must not create undeclared anonymous volumes")
                 record["image_id"] = image["Id"]
-                record["network_id"] = docker("network", "create", "--driver", "bridge", "--internal", "--subnet", str(SUBNET), "--gateway", "100.127.250.1", *labels, network).strip()
+                record["network_id"] = docker("network", "create", "--driver", "bridge", "--internal", "--subnet", str(subnet), "--gateway", str(subnet[1]), *labels, network).strip()
                 qualification = getattr(args, "qualification", False)
                 memory, combined = coverage_memory_gib(qualification)
                 command = ["create", "--name", name, *labels, "--network", "bridge", "--cpus", "3", "--memory", f"{memory}g", "--memory-swap", f"{combined}g", "--pids-limit", "4096", "--workdir", "/workspace/noirr/plurx", "--entrypoint", "/bin/sleep"]
@@ -367,17 +383,18 @@ def execute(args):
                 container_created = True
                 record["container_policy"] = assert_container_policy(json.loads(docker("inspect", name))[0], mounts, qualification=qualification)
                 docker("start", name)
-                docker("network", "connect", "--ip", FIXTURE_IP, network, name)
+                docker("network", "connect", "--ip", fixture_ip, network, name)
                 inspection = json.loads(docker("network", "inspect", network))[0]
                 if not inspection["Internal"] or inspection["Labels"].get(OWNER_LABEL) != owner:
                     raise ValueError("CGNAT network isolation/ownership mismatch")
                 bootstrap = root / "bootstrap.sh"
-                bootstrap.write_text(campaign_script(commit, digest, epoch, args.native,
-                                                     qualification))
+                bootstrap.write_text(campaign_script(commit, digest, epoch, args.native, fixture_ip,
+                                                     qualification, getattr(args, "part", None)))
                 record["status"] = "running"
                 write_receipt(receipt, record)
                 print(f"unit-coverage: {commit}; receipts and full log: {root}", flush=True)
                 child_env = [f"{key}={value}" for key, value in CONTAINER_ENV.items()]
+                child_env.append(f"PLURX_SHARING_FIXTURE_IP={fixture_ip}")
                 status = logged(["docker", "exec", name, "/usr/bin/env", "-i", *child_env, "/bin/bash", "/opt/coverage-output/bootstrap.sh"], env=env, log=root / "campaign.log")
                 record["exit_status"] = status
                 if status:
@@ -444,6 +461,7 @@ def main():
     corpus = parser.add_mutually_exclusive_group()
     corpus.add_argument("--native", action="store_true")
     corpus.add_argument("--qualification", action="store_true")
+    parser.add_argument("--part", help="measure one part of the qualification corpus (campaign.py --part)")
     args = parser.parse_args()
 
     def interrupt(_number, _frame):

@@ -73,6 +73,14 @@ pub mod membership {
         SURVIVOR_LEADER_WAIT.saturating_add(Duration::from_secs(2));
     pub const PROPOSAL_HOLD_WAIT: Duration = Duration::from_secs(2);
     pub const PROPOSAL_HOLD_ACQUIRE: Duration = Duration::from_millis(500);
+    /// How long a leader holds an entry its own storage refuses before it
+    /// moves leadership. Long enough for a checkpoint or a cleanup to free
+    /// the space; short beside what a stuck leader costs every node.
+    pub const HELD_LEADER_LIMIT: Duration = Duration::from_secs(5);
+    pub const HELD_LEADER_RETRY: Duration = Duration::from_secs(2);
+    /// A triggered voter that can win deposes this leader within its vote
+    /// round trip.
+    pub const HELD_LEADER_VOTE_WAIT: Duration = Duration::from_secs(1);
     pub const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
     pub const PEER_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
     pub const SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS: i64 = 5_000;
@@ -97,6 +105,16 @@ pub mod clock {
     pub const CLOCK_ROSTER_BUDGET: Duration = Duration::from_secs(2);
     pub const CLOCK_ENFORCEMENT_REFRESH: Duration = Duration::from_secs(10);
     pub const CLOCK_ADVISORY_MAX_HOLD: Duration = Duration::from_secs(120);
+    /// Pause between a joining node's requests while the leader refuses it for
+    /// clock evidence it does not have yet.
+    pub const CLOCK_REFUSAL_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+    /// How long a new voter asks for its join token to be finalized while the
+    /// leader re-measures the voter set the promotion changed. Two periodic
+    /// probe cycles, because the change itself can spoil a round in flight.
+    pub const CLOCK_JOIN_FINALIZE_WAIT: Duration = Duration::from_secs(30);
+    /// Left of the startup deadline after the last such request, so a vote the
+    /// leader admits then can still commit, apply and activate this start.
+    pub const CLOCK_PROMOTION_RESERVE: Duration = Duration::from_secs(10);
 }
 
 /// Cluster-wide job lease lifetime, renewal and exact-release retry policy.
@@ -457,6 +475,20 @@ mod tests {
                 + Duration::from_millis(clock::CLOCK_PROBE_MAX_RTT_MS as u64),
             clock::CLOCK_OBSERVATION_MAX_AGE,
             "a normal probe cycle must fit the maximum observation age",
+        );
+        let first_measurement = clock::CLOCK_PROBE_INTERVAL
+            + clock::CLOCK_ROSTER_BUDGET * 2
+            + Duration::from_millis(clock::CLOCK_PROBE_MAX_RTT_MS as u64)
+            + clock::CLOCK_REFUSAL_RETRY_INTERVAL;
+        shorter(
+            first_measurement + clock::CLOCK_PROBE_INTERVAL,
+            clock::CLOCK_JOIN_FINALIZE_WAIT,
+            "a new voter's finalization must outlast one spoiled probe cycle",
+        );
+        shorter(
+            first_measurement + clock::CLOCK_PROMOTION_RESERVE,
+            startup::MEMBERSHIP_ADMISSION_TIMEOUT,
+            "a joining voter's admission must outlast the leader's first probe cycle",
         );
     }
 }

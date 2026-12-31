@@ -13,7 +13,7 @@
 // What this file deliberately does NOT contain, same as the two drops before
 // it: a card renderer, a rail renderer, a grid renderer, an escape function,
 // or a fetch. Every view here is a composition of shipped helpers — card(),
-// rail(), grid(), comingCard(), installBannerHtml(), groupToggleHtml(),
+// rail(), grid(), comingCard(), installBannerHtml(),
 // specBadges(), specBlock(), unprobedNote(), episodeRow(), watchControls(),
 // pageHead(), artHtml(), photoUrl(), progressPct(), watchLine(), fmtDur(),
 // fmtDate(), endsAt(), esc(), tok(). Larger posters and hover captions are CSS
@@ -69,7 +69,7 @@ function theaterNavItems(active){
   // library. Home means the home page.
   const homeOn = active==="home" && (hash==="#/"||hash==="#"||hash==="");
   const items=[{tab:"home", href:"#/", label:"Home", on:homeOn},
-               {tab:"shared", href:"#/shared", label:"Shared libraries", on:active==="shared"},
+               {tab:"libraries", href:"#/libraries", label:"Libraries", on:active==="libraries"},
                {tab:"live-tv", href:"#/live-tv", label:"Live TV", on:active==="live-tv"},
                {tab:"recordings", href:"#/recordings", label:"Recordings", on:active==="recordings"},
                {tab:"library-channels", href:"#/library-channels", label:"Library channels", on:active==="library-channels"},
@@ -216,7 +216,7 @@ function theaterHeroHtml(pick){
     <div class="th-scrim" aria-hidden="true"></div>
     <div class="th-fg">
       <div class="th-kick">${esc(kick)}</div>
-      <h1 class="th-title">${esc(it.title)}</h1>
+      <h1 class="th-title">${itemTitleHtml(it)}</h1>
       <div class="th-meta">${bits.join("")}${left}</div>
       ${it.overview?`<p class="th-desc">${esc(it.overview)}</p>`:""}
       ${prog}
@@ -230,7 +230,6 @@ function theaterHeroHtml(pick){
 
 // Each Home layout retains its original composition and asynchronous regions.
 function theaterHomeBody(p){
-  const hub=k=>(p.hubs&&p.hubs[k])||[];
   const pick=theaterHeroPick(p);
   // The hero is emitted FIRST and outside .th-rails: styles.css cancels main's
   // gutter and lead padding on it so it runs full-bleed under the fixed bar.
@@ -238,36 +237,13 @@ function theaterHomeBody(p){
   // simply starts with the install banner — the empty-continue-hub and
   // empty-server paths are the same code path, not a special case.
   let hero = pick ? theaterHeroHtml(pick) : "";
-  // Shelves, Coming soon and custom rows come from homeRegions() in the
-  // reader's chosen order (CUSTOM-TAGS-PLAN.md §2.2); previews stay per layout.
-  let previews="";
-  if(p.previewsPending){
-    previews+=`<div class="empty">Loading library previews…</div>`;
-  }else if(p.previewsError){
-    previews+=`<div class="empty">Library previews are unavailable right now.</div>`;
-  }else if(p.libs.length){
-    previews+=groupToggleHtml(p.group);
-    for(const s of p.sections){
-      const count=s.total==null?"preview unavailable":`view all (${esc(String(s.total))})`;
-      const head=`${esc(s.name)} <a class="muted" style="font-size:12px" href="${esc(s.href)}">· ${count}</a>`;
-      // Two cases still take a grid rather than a rail, both inherited from
-      // the catalog drop's reasoning. An EMPTY section, because rail() on an
-      // empty row renders a heading over nothing while grid([]) renders the
-      // "Nothing here yet." card the rest of the app uses; and any section
-      // holding PHOTOS, because grid() is what populates PHOTO_SET and
-      // without it the lightbox opens on one picture and cannot page to the
-      // next.
-      const photos=s.items.some(i=>i.kind==="photo");
-      previews += (!s.items.length||photos)
-        ? `<h2 class="section">${head}</h2>${grid(s.items)}`
-        : rail(head, s.items.map(i=>card(i)).join(""));
-      if(s.unavailable) previews+=`<div class="hint">Some library previews are unavailable right now.</div>`;
-    }
-  } else {
-    previews+=`<div class="empty">No libraries yet.${ME&&ME.is_admin?' Add one in <a href="#/settings/libraries">Settings</a>.':""}</div>`;
-  }
   return `<div data-home-region="hubs" data-home-slot="hero">${hero}</div>`+
-    `<div class="th-rails">${homeRegions(p,previews)}</div>`;
+    `<div class="th-rails">${homeRegions(p,theaterLibraryRow)}</div>`;
+}
+function theaterLibraryRow(s){
+  const head=`${s.title} <a class="muted" style="font-size:12px" href="${esc(s.href)}">· view all${s.total==null?"":` (${esc(String(s.total))})`}</a>`;
+  // Photos take a grid, as in catalog: grid() is what populates PHOTO_SET.
+  return s.photos?`<h2 class="section">${head}</h2>${s.wall()}`:rail(head,s.cards());
 }
 // ---------------------------------------------------------------------------
 // 4. Library — shell only (items and count are inherited from classic)
@@ -330,21 +306,11 @@ function theaterLibraryShell(m){
 function theaterItemBody(p){
   const it=p.item;
 
-  // Admin affordances. .th-admin is the hook the television surface hides them
-  // with (styles.css) — you do not reanalyze a file with a remote.
-  const artBtn = ME&&ME.is_admin
-    ? ` <button class="ghost sm th-admin" title="Re-fetch this item's poster and backdrop" aria-label="Refresh artwork" onclick="refreshArtwork('${exactWireId(it)}',this)">⟳ Refresh artwork</button>`
-    : '';
-  // `p.editable` — the model's answer, not a re-test of admin + library kind.
-  const editBtn = p.editable
-    ? ` <button class="ghost sm th-admin" title="Edit details" aria-label="Edit details" onclick='openEdit(${esc(JSON.stringify(it))})'>✎ Edit</button>`
-    : '';
-
   const trail=[{href:"#/",label:"Home"}]
     .concat(NAV_ORIGIN?[{href:NAV_ORIGIN.href,label:NAV_ORIGIN.label}]:[])
     .concat((p.ancestors||[]).map(a=>({href:`#/item/${exactWireId(a)}`,label:a.title})))
     .concat([{label:it.title}]);
-  const crumbs=pageHead(trail);
+  const crumbs=pageHead(trail,"",itemManageMenu(p));
 
   // The kicker: kind above the title, the way a cinema detail page labels
   // itself, with the item's span beside it: a season's air dates, otherwise
@@ -352,9 +318,13 @@ function theaterItemBody(p){
   const yrs = itemSpanText(p);
   const kick=[esc(itemKindLabel(it)), esc(yrs)].filter(Boolean).join(' · ');
 
+  // The time line under Play states the runtime; the pill says it only on a
+  // page that has no such line. This layout draws a play lockup for the
+  // "versions" shape alone, so that is the only shape whose line it can show.
+  const playInfo=p.shape==="versions"?itemPlayInfo(p):"";
   const chips=[];
   if(it.recorded_at) chips.push(`<span>${esc(fmtDate(it.recorded_at))}</span>`);
-  if(p.runtime) chips.push(`<span>${esc(fmtDur(p.runtime))}</span>`);
+  if(p.runtime&&!playInfo) chips.push(`<span>${esc(fmtDur(p.runtime))}</span>`);
   // A container has no watch flag of its own, so say what it is made of:
   // "3 of 10 watched" is the thing the mark-watched buttons act on. This
   // sentence is a DECISION and it is now written out for the third time in
@@ -396,8 +366,7 @@ function theaterItemBody(p){
         <button class="btnplay" onclick='play(${playable.id},${esc(JSON.stringify(it.title))},${resume},${playable.duration_ms||0},${esc(JSON.stringify(pmeta))})'>▶ ${resume?`Resume · ${fmtDur(resume)}`:'Play'}</button>
         ${resume?`<button class="ghost" onclick='play(${playable.id},${esc(JSON.stringify(it.title))},0,${playable.duration_ms||0},${esc(JSON.stringify(pmeta))})'>Start over</button>`:''}
         ${watchBtn}</div>`;
-      const pdur=playable.duration_ms||p.runtime||0, prem=resume?Math.max(0,pdur-resume):pdur, pend=endsAt(prem);
-      if(prem) acts+=`<div class="playinfo">${resume?fmtDur(prem)+" left":fmtDur(prem)}${pend?" · ends ~"+pend:""}</div>`;
+      acts+=playInfo;
     } else {
       // `mp`, not `p`: classic can shadow its page argument here because it
       // never uses it again. This function's `p` is still live.
@@ -413,7 +382,7 @@ function theaterItemBody(p){
       const header=(p.multi||miss)
         ? `<div class="vh"><span class="vbadges">${specBadges(v)||`<span class="vt">${esc(v.filename)}</span>`}${miss?'<span class="missbadge">missing</span>':''}</span>${(!miss&&p.multi)?`<button class="ghost sm" onclick='play(${v.id},${esc(JSON.stringify(it.title))},${resume},${v.duration_ms||0},${esc(JSON.stringify(playbackMetaFor(p,v)))})'>▶ Play</button>`:''}</div>`
         : '';
-      return `<div class="version">${header}${specBlock(v)}${miss&&ME.is_admin&&v.missing_path?`<div class="problem">${esc(v.missing_path)}</div>`:''}${unprobedNote(v,it.id)}${dvFileActionMount(v)}${fileAdminActions(v,it.id)}</div>`;
+      return `<div class="version">${header}${specBlock(v)}${miss&&ME.is_admin&&v.missing_path?`<div class="problem">${esc(v.missing_path)}</div>`:''}${unprobedNote(v,it.id)}${dvFileActionMount(v)}</div>`;
     }).join("");
   } else if(p.shape==="episodes"){
     const a=watchControls(it);
@@ -444,7 +413,7 @@ function theaterItemBody(p){
       <div class="th-dposter">${artHtml(it)}</div>
       <div class="th-fg">${crumbs}
         ${kick?`<div class="th-kick">${kick}</div>`:''}
-        <h1>${itemTitleHtml(it)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"th-admin"):""}</h1>${bookByline(it)}
+        <h1>${itemTitleHtml(it)}</h1>${bookByline(it)}
         ${chips.length?`<div class="chips">${chips.join("")}</div>`:''}
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips th-tags">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

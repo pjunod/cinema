@@ -557,6 +557,7 @@ pub struct CopyVideoOptions {
     dv_refit_digest: Option<[u8; 32]>,
     hdr10plus_generated_digest: Option<[u8; 32]>,
     retain_hevc_parameter_sets: bool,
+    hevc_parameter_sets_vary: bool,
     packet_clock_timescale: Option<u32>,
     enhancement_track: Option<u8>,
 }
@@ -571,6 +572,7 @@ impl CopyVideoOptions {
             dv_refit_digest: None,
             hdr10plus_generated_digest: None,
             retain_hevc_parameter_sets: false,
+            hevc_parameter_sets_vary: false,
             packet_clock_timescale: None,
             enhancement_track: None,
         }
@@ -618,6 +620,15 @@ impl CopyVideoOptions {
     /// Whether this copy keeps its in-band HEVC parameter sets.
     pub const fn retains_hevc_parameter_sets(self) -> bool {
         self.retain_hevc_parameter_sets
+    }
+
+    /// Whether the source's census recorded that its in-band parameter sets
+    /// redefine the record. A rolling copy keeps the sets of every title, so
+    /// there retention alone does not say this. It decides from which point the
+    /// rolling copy writes sets into bare keyframes, so it is in no argv, and
+    /// a VOD copy, which reads the whole film first, does not ask it.
+    pub const fn hevc_parameter_sets_vary(self) -> bool {
+        self.hevc_parameter_sets_vary
     }
 
     pub const fn with_parameter_set_promotion(mut self, required: bool) -> Self {
@@ -704,7 +715,8 @@ impl CopyVideoOptions {
             .with_probe_facts(CopyVideoProbeFacts::from_probe(source.into(), probe_json))
     }
 
-    pub const fn with_probe_facts(self, facts: CopyVideoProbeFacts) -> Self {
+    pub const fn with_probe_facts(mut self, facts: CopyVideoProbeFacts) -> Self {
+        self.hevc_parameter_sets_vary = facts.retains_parameter_sets;
         self.with_parameter_set_promotion(facts.promotes_parameter_sets)
             .with_parameter_set_retention(facts.retains_parameter_sets)
             .with_packet_clock_timescale(facts.packet_clock_timescale)
@@ -2590,8 +2602,22 @@ pub fn indexed_copy_video_args(source: &MediaFile, options: CopyVideoOptions) ->
             crate::segplan::COPY_LANDING_CLOCK_REVISION
         ));
     }
+    if options.enhancement_track.is_some()
+        && options.dv_convert
+        && source.hdr.as_deref() == Some("dolby_vision")
+    {
+        args.push(TWO_TRACK_SEAL_MARKER.into());
+    }
     args
 }
+
+/// Index identity of a conversion whose RPUs come from a track of their own.
+/// An index sealed without it promises an init no generation serves (the seal
+/// promoted an init that was already promoted), so it must never be selected.
+/// Other recipes keep their identity: the same second promotion changed one of
+/// them only where a single SEI NAL carries HDR10 metadata and another message,
+/// and re-keying them all would read every HEVC title again.
+const TWO_TRACK_SEAL_MARKER: &str = "--plurx-two-track-init-seal=1";
 
 /// The arguments that decide the **video** bytes of a copy pipe.
 ///

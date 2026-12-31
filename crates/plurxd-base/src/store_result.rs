@@ -72,6 +72,7 @@ operations! {
     AdvanceDvQueueCursor => "advance_dv_queue_cursor",
     ResetDvRecoveryCursor => "reset_dv_recovery_cursor",
     ResetDvGuardCursor => "reset_dv_guard_cursor",
+    AdvanceLostDvCursor => "advance_lost_dv_cursor",
     MergeProbeChapters => "merge_probe_chapters",
     RecordPublishedAnalysisPhase => "record_published_analysis_phase",
     SettleAnalysisAfterQueueAdmission => "settle_analysis_after_queue_admission",
@@ -107,6 +108,7 @@ operations! {
     ReclaimReceiverIngress => "reclaim_receiver_ingress",
     RevokeUnpublishedRemoteGrant => "revoke_unpublished_remote_grant",
     CancelUnpublishedShareInvitation => "cancel_unpublished_share_invitation",
+    ForgetShareFirstViewer => "forget_share_first_viewer",
     RetryCopyAnalysisAfterAttempt => "retry_copy_analysis_after_attempt",
     SettleUnpublishedCopyJob => "settle_unpublished_copy_job",
     MergeProbeHevcScan => "merge_probe_hevc_scan",
@@ -428,8 +430,10 @@ mod tests {
         // negative's measured-Link prior fold (D6), orphan grant revocation,
         // and cancellation after a failed or undelivered sharing invitation,
         // and the copy index's attempt retry and unpublished-job settlement,
-        // and the persisted HEVC scan verdict (#1827).
-        assert_eq!(Operation::ALL.len(), 55, "one fixed label per audited site");
+        // and the persisted HEVC scan verdict (#1827), and forgetting who was
+        // waiting to be the first viewer of a deleted share, and the lost Dolby
+        // Vision conversion sweep's cursor.
+        assert_eq!(Operation::ALL.len(), 57, "one fixed label per audited site");
         let metrics = Metrics::default();
         for operation in Operation::ALL {
             for severity in Discard::ALL {

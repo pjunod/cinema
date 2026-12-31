@@ -26,7 +26,8 @@ jobs:
   resolve:
     if: github.server_url != 'https://github.com'
     name: resolve immutable release source
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    # Buildx needs the host's Docker daemon (see media-runtime.yml, index).
+    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
     timeout-minutes: 5
     outputs:
       commit_sha: ${{ steps.release.outputs.commit_sha }}
@@ -375,6 +376,7 @@ jobs:
           dovi_split_patch_sha256 0005-check-length-of-split-NAL-units.patch
           dovi_split_patch_sha256 0006-use-upstream-HEVC-configuration-packet-side-data.patch
           dovi_feature_flags_patch_sha256 0007-preserve-dovi-feature-flags.patch
+          dovi_alignment_patch_sha256 0009-skip-full-dovi-alignment-byte.patch
           PATCHES
           python3 trusted-packaging/scripts/build-linux-dolby-ffmpeg --step verify-shipping \
             --root "$audit_dir" --output "$audit_dir" --shipping-version "$JELLYFIN_VERSION"

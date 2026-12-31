@@ -73,11 +73,11 @@ async fn read_fel_identity_file(path: &std::path::Path) -> Result<String, String
 #[cfg(target_os = "linux")]
 fn may_prefer_prepared_native_fel(req: &SessionRequest) -> bool {
     req.start_seconds == 0.0
-        && req
-            .audio_delivery
-            .as_ref()
-            .and_then(crate::copyseg::selected_split_eac3_channels)
-            .is_none()
+        // The prepared head carries AAC.
+        && req.audio_delivery.as_ref().is_none_or(|delivery| {
+            crate::copyseg::selected_split_audio(delivery, true)
+                == Some(crate::copyseg::SplitAudioEncode::Aac)
+        })
         && may_start_native_fel(req)
 }
 
@@ -116,7 +116,7 @@ fn native_fel_start_preference(
 
 #[cfg(target_os = "linux")]
 fn may_start_native_fel(req: &SessionRequest) -> bool {
-    use plurx_core::playback::{audio::AudioAction, candidate::CandidateRoute};
+    use plurx_core::playback::candidate::CandidateRoute;
 
     req.native_fel_split_requested()
         && req.presentation == Presentation::Vod
@@ -140,10 +140,10 @@ fn may_start_native_fel(req: &SessionRequest) -> bool {
                 dual_layer_as_copied: false
             }
         )
-        && req.audio_delivery.as_ref().is_none_or(|delivery| {
-            matches!(&delivery.action, AudioAction::Encode { codec, .. } if codec == "aac")
-                || crate::copyseg::selected_split_eac3_channels(delivery).is_some()
-        })
+        && req
+            .audio_delivery
+            .as_ref()
+            .is_none_or(|delivery| crate::copyseg::selected_split_audio(delivery, true).is_some())
         && req.candidate_context.as_ref().is_some_and(|context| {
             context.retained_output.is_none()
                 && context.selected_candidate.identity_matches()
@@ -1300,6 +1300,24 @@ impl TranscodeManager {
                         Some(VerdictState::Current(verdict)) if !verdict.admitted
                     )
             });
+        // One player keeps its sound through the splice. A soundtrack the
+        // splice cannot carry sends the title to a player replacement instead,
+        // so say so where that choice is made.
+        #[cfg(target_os = "linux")]
+        if let Some(delivery) = req.audio_delivery.as_ref().filter(|delivery| {
+            takeover.is_none()
+                && req.native_fel_split_requested()
+                && crate::copyseg::selected_split_audio(delivery, true).is_none()
+                && planned_source
+                    .is_some_and(|source| source.file.dolby_vision.el_present == Some(true))
+        }) {
+            tracing::info!(
+                target: "plurxd::transcode",
+                file_id = req.file_id,
+                audio = delivery.codec().unwrap_or("source copy"),
+                "native FEL splice cannot carry this soundtrack; using an ordinary start"
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         let initial_native_fel = false;
         #[cfg(target_os = "linux")]
@@ -2291,7 +2309,7 @@ impl TranscodeManager {
             };
         }
         let Some(bucket) = display.and_then(|display| display.hdr10_target_bucket()) else {
-            return Ok((None, Some("your display did not report a supported HDR peak (400–4999 nits), so the master grade is sent".into())));
+            return Ok((None, Some("your display did not report a supported HDR peak (400–5000 nits), so the master grade is sent".into())));
         };
         match DvDisplayTarget::for_title(
             bucket,
@@ -2517,6 +2535,61 @@ impl TranscodeManager {
         self.caps.vaapi_hdr_policy
     }
 
+    /// What the catalogue's whole-title pass proved about this source's layer
+    /// pairing, for the receipts of the windows about to be rendered. It only
+    /// describes the title: a missing, late or unreadable record is unproven
+    /// and never fails a start. The read itself can take up to 250 ms of the
+    /// start's preparation time.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) async fn title_pairing(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        mode: plurx_core::transcode::dv_processing::DvProcessingMode,
+        video_stream: u32,
+        helper_identity: &str,
+        probe_json: Option<&str>,
+    ) -> plurx_core::transcode::dv_processing::DvTitlePairing {
+        use plurx_core::transcode::dv_processing::{DvProcessingMode, DvTitlePairing};
+        if mode != DvProcessingMode::Fel {
+            return DvTitlePairing::Unproven;
+        }
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            self.store.dv_refit_title(file.id),
+        );
+        let title = match read.await {
+            Ok(Ok(title)) => title,
+            Ok(Err(error)) => {
+                tracing::warn!(target: "plurxd::dv", file_id = file.id, %error,
+                    "title pairing record unavailable");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(target: "plurxd::dv", file_id = file.id,
+                    "title pairing record did not answer in time");
+                None
+            }
+        };
+        let pairing = title.map_or(DvTitlePairing::Unproven, |title| {
+            title.pairing(
+                file.size,
+                file.mtime,
+                i64::from(video_stream),
+                helper_identity,
+                probe_json
+                    .and_then(plurx_core::scan::dv_title::DvTitleStats::from_probe_json)
+                    .filter(|stats| stats.complete)
+                    .map(|stats| stats.decoded_frames),
+            )
+        });
+        // Every FEL route passes here once per recipe, including the native
+        // splice, whose publication path logs no receipt.
+        tracing::info!(target: "plurxd::dv", file_id = file.id,
+            title_pairing = %serde_json::to_string(&pairing).expect("bounded pairing record"),
+            "FEL recipe cites the title's pairing record");
+        pairing
+    }
+
     /// The title's FEL qualification verdict for this renderer and recipe:
     /// `Ok` admits the reconstruction; every other answer is the reason the
     /// play keeps the plain conversion. A missing verdict asks for the title
@@ -2542,9 +2615,10 @@ impl TranscodeManager {
             .as_deref()
             .is_some_and(plurx_core::scan::dv_title::title_scan_rules_out_fel)
         {
-            return Err(
-                "the complete-title scan found no full enhancement layer to reconstruct".into(),
-            );
+            return Err(super::vod_refusal_error(
+                super::NO_FEL_CODE,
+                "The scan found no consistent full enhancement layer to add picture detail.",
+            ));
         }
         let tools = crate::vodencode::dv_runtime::ToolSet::capture()
             .await?
@@ -2879,8 +2953,9 @@ impl TranscodeManager {
             crate::transcode::QualificationSlot,
             crate::dv_segment::RendererDecode,
         ),
-        String,
+        crate::source_probe::fel_qualification::AdmissionRefusal,
     > {
+        use crate::source_probe::fel_qualification::AdmissionRefusal;
         // NVIDIA can encode the composed picture while the helper decodes
         // in software. Charge that exact graph's decoder workers instead of
         // claiming an unproved NVDEC route or borrowing a GPU-decoded receipt.
@@ -2892,12 +2967,28 @@ impl TranscodeManager {
             ) + crate::source_probe::fel_qualification::CONSUMER_THREADS,
             decoder_threads: Some(crate::dv_segment::STREAMING_DECODER_THREADS),
         };
+        // The floor admission itself applies, beside the threads this job
+        // already holds: below that no wait would help.
+        let needed =
+            crate::vodencode::frozen_admission_floor(&resources, Some(1)) + admission.cpu_threads();
+        let budget = self.software_budget().await;
+        if needed > budget {
+            return Err(AdmissionRefusal::OverBudget(format!(
+                "it needs {needed} processor threads and this node allows {budget}"
+            )));
+        }
+        if self.max_hw_sessions().await == 0 {
+            return Err(AdmissionRefusal::OverBudget(
+                "this node allows no GPU sessions".into(),
+            ));
+        }
         let slot = self
             .try_qualification_slot(preempt)
-            .ok_or_else(Self::reconstruction_slot_busy)?;
+            .ok_or_else(|| AdmissionRefusal::Busy(Self::reconstruction_slot_busy()))?;
         drop(
             self.extend_fragment_admission(admission, &resources, Some(1))
-                .await?,
+                .await
+                .map_err(AdmissionRefusal::Busy)?,
         );
         Ok((slot, decode))
     }
@@ -3018,10 +3109,92 @@ impl TranscodeManager {
         self.processed_reconstruction_slots.available_permits() == 0 && qualification.is_none()
     }
 
+    /// The refusal another play's hold on that slot is answered with, read
+    /// before a trial is spent on it.
+    #[cfg(target_os = "linux")]
+    pub fn reconstruction_slot_refusal(&self) -> Option<String> {
+        self.reconstruction_slot_held_by_play()
+            .then(Self::reconstruction_slot_busy)
+    }
+
     /// Whether a refusal is exactly [`Self::reconstruction_slot_busy`].
     #[cfg(target_os = "linux")]
     pub fn is_reconstruction_slot_busy(reason: &str) -> bool {
         reason == Self::reconstruction_slot_busy()
+    }
+
+    /// Admit one processed preparation's bundle under this node's current
+    /// limits. Runs on the caller's task, whose
+    /// [`crate::vodencode::PROCESSED_TRIAL_ADMISSION`] scope learns what was
+    /// asked for and whether it could ever be granted.
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
+    pub async fn admit_processed_bundle(
+        &self,
+        resources: &crate::admission::TranscodeResourceEstimate,
+        renderer_threads: usize,
+        processed_trial: bool,
+        deadline: std::time::Instant,
+    ) -> Result<crate::admission::TranscodePermit, String> {
+        let hardware_limit = self.max_hw_sessions().await;
+        let software_budget = self.software_budget().await;
+        crate::vodencode::admit_processed_trial(
+            &self.admissions,
+            hardware_limit,
+            software_budget,
+            resources,
+            deadline,
+        )
+        .await
+        .map_err(|unadmittable| {
+            let threads = resources.cpu_threads;
+            let message = if unadmittable && resources.hardware_slot && hardware_limit == 0 {
+                "DV processing needs a GPU slot and this server's hardware transcode limit is 0"
+                    .to_owned()
+            } else if unadmittable {
+                format!(
+                    "DV processing needs {threads} CPU threads ({renderer_threads} renderer, {} \
+                     encoder) and this server's software encoder budget is {software_budget}",
+                    threads.saturating_sub(renderer_threads)
+                )
+            } else {
+                format!(
+                    "DV processing needs a GPU slot and {threads} CPU threads that other work holds"
+                )
+            };
+            if processed_trial {
+                vod_refusal_error("processed_worker_capacity", message)
+            } else {
+                message
+            }
+        })
+    }
+
+    /// Whether `wanted` could be admitted here now, counting what this
+    /// session's own encoded stream could give back. Reads the pools and
+    /// their limits only: a yes is not a permit, and a no means a trial would
+    /// be refused.
+    pub async fn processed_trial_may_fit(
+        &self,
+        session_id: &str,
+        wanted: &crate::admission::TranscodeResourceEstimate,
+    ) -> bool {
+        let own = self.vod.held_encode_resources(session_id).await.unwrap_or(
+            crate::admission::TranscodeResourceEstimate {
+                hardware_slot: false,
+                cpu_threads: 0,
+                decoder_threads: None,
+            },
+        );
+        let hardware_limit = self.max_hw_sessions().await;
+        let software_budget = self.software_budget().await;
+        // Background work yields to a trial, so what it holds is not a no.
+        self.admissions.background_is_active()
+            || self.admissions.live_fits_after_release(
+                hardware_limit,
+                software_budget,
+                wanted,
+                &own,
+            )
     }
 
     /// Why a second live FEL reconstruction on this worker was declined.
@@ -3057,6 +3230,20 @@ impl TranscodeManager {
     ) -> Result<Option<plurx_core::transcode::dv_processing::DvDestination>, String> {
         let ask = request.processed_upgrade_ask();
         Self::processed_upgrade_gates_with_ask(request, planning, hdr10_intent, ask.as_ref())
+    }
+
+    /// Whether the client reports the container and transport of processed
+    /// output. The converted 8.1 copy a reconstruction replaces already
+    /// established the client's Dolby Vision HLS signalling; HDR10-E is new
+    /// HEVC.
+    #[cfg(target_os = "linux")]
+    pub(super) fn client_takes_processed_output(
+        caps: &plurx_core::playback::DeviceCaps,
+        profile81: bool,
+    ) -> bool {
+        (profile81 || caps.accepts_hvc1_fmp4_hls())
+            && caps.containers.iter().any(|container| container == "mp4")
+            && caps.transports.iter().any(|transport| transport == "hls")
     }
 
     pub fn processed_upgrade_gates_with_ask(
@@ -3175,12 +3362,7 @@ impl TranscodeManager {
             let Some(caps) = original.canonical_caps.as_ref() else {
                 return Err("the client did not report its playback capabilities".into());
             };
-            // The converted 8.1 copy this replaces already established the
-            // client's Dolby Vision HLS signalling; HDR10-E is new HEVC.
-            if !profile81 && !caps.accepts_hvc1_fmp4_hls()
-                || !caps.containers.iter().any(|container| container == "mp4")
-                || !caps.transports.iter().any(|transport| transport == "hls")
-            {
+            if !Self::client_takes_processed_output(caps, profile81) {
                 return Err(
                     "the client does not report HLS fMP4 HEVC (hvc1), which processed output needs"
                         .into(),
@@ -3754,7 +3936,7 @@ impl TranscodeManager {
             context.display_target = display_target;
             context.display_target_note = display_target_note;
             context.dv_row_facts = dv_row_facts.clone();
-            context.catalog_query = original.catalog_query.clone();
+            context.catalog_query = Self::processed_trial_query(original, &trial);
             context.bind_canonical_caps(caps.clone());
             context.planning_binding = Some(binding);
             context.planning_snapshot = Some(Arc::new(planning));
@@ -4988,7 +5170,9 @@ impl TranscodeManager {
                             return Err("complete-title display-target scan changed during preparation".into());
                         }
                     }
-                    let mut runtime = RuntimeRecipe { adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
+                    let title_pairing = self.title_pairing(file, mode, retained.0.decode().input_video_stream(),
+                        &tools.refit_helper_identity(), planning.probe_json.as_deref()).await;
+                    let mut runtime = RuntimeRecipe { title_pairing, adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
                         source_tick, source_origin, native_bl, source_clock, preferences,
                         enhancement_index: plurx_core::scan::dv_layers::enhancement_index(&document),
                         display_target,
@@ -5011,25 +5195,8 @@ impl TranscodeManager {
                         decoder_threads: Some(crate::dv_segment::STREAMING_DECODER_THREADS) };
                     let admission_deadline = crate::media_pool::create_stage_deadline(crate::admission::QUEUE_WAIT);
                     let admission_deadline = processing_deadline.map_or(admission_deadline, |absolute| admission_deadline.min(absolute));
-                    let software_budget = self.software_budget().await;
-                    let bundle = crate::vodencode::admit_processed_trial(&self.admissions,
-                        self.max_hw_sessions().await, software_budget, &processed_resources,
-                        admission_deadline.into_std()).await
-                        .map_err(|unadmittable| {
-                            let message = if unadmittable {
-                                format!("DV processing needs {} CPU threads ({helper_threads} renderer, {} encoder) \
-                                     and this server's software encoder budget is {software_budget}",
-                                    processed_resources.cpu_threads, processed_resources.cpu_threads - helper_threads)
-                            } else {
-                                format!("DV processing needs a GPU slot and {} CPU threads that other work holds",
-                                    processed_resources.cpu_threads)
-                            };
-                            if processed_trial {
-                                vod_refusal_error("processed_worker_capacity", message)
-                            } else {
-                                message
-                            }
-                        })?;
+                    let bundle = self.admit_processed_bundle(&processed_resources, helper_threads,
+                        processed_trial, admission_deadline.into_std()).await?;
                     let segment_plan = grid.plan(file.duration_ms.ok_or("held source duration unavailable")?, 0);
                     let at = ((req.start_seconds.max(0.0) * f64::from(grid.numerator)) as u64
                         / grid.segment_ticks()).min(segment_plan.entries.len().saturating_sub(1) as u64) as usize;
@@ -5102,6 +5269,7 @@ impl TranscodeManager {
                         if pending_fel_qualification(&reason).is_some()
                             || Self::is_reconstruction_slot_busy(&reason)
                             || super::vod_refusal(&reason).is_some_and(|(code, _)| code == "processed_worker_capacity"
+                                || code == super::NO_FEL_CODE
                                 || code == plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE) { return Err(reason); }
                         return Err(format!("processed window refused: {reason}"));
                     }
@@ -7745,7 +7913,8 @@ impl TranscodeManager {
                         kind,
                         waited_ms,
                         elapsed_ms,
-                        "complete output preparation queued"
+                        queued = job.is_some(),
+                        "complete output preparation enqueue finished"
                     );
                     if let Some((job_id, created)) = job {
                         self.record_queued_output(&work.session_id, job_id, created)

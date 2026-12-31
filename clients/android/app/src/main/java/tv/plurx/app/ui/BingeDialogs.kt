@@ -278,7 +278,7 @@ internal fun BingeStartDialog(
         }
     }
 
-    BingeDialogFrame(showTitle, "binge-start-dialog", busy, onDismiss = { onClose(bingeDismissed(refusedReread)) }) {
+    BingeDialogFrame(BingeCopy.text("start.title", "show" to showTitle), "binge-start-dialog", busy, onDismiss = { onClose(bingeDismissed(refusedReread)) }) {
         RequestInitialFocus(first)
         Text(BingeCopy.text("act.members"), style = MaterialTheme.typography.titleSmall)
         Text(BingeCopy.text("member.you"), style = MaterialTheme.typography.bodyLarge)
@@ -321,7 +321,13 @@ internal fun BingeStartDialog(
             color = Muted,
             style = MaterialTheme.typography.bodySmall,
         )
+        Text(BingeCopy.text("rules.removal"), color = Muted, style = MaterialTheme.typography.bodySmall)
         Text(BingeCopy.text("pause_rule", "pause_days" to pauseDays), color = Muted, style = MaterialTheme.typography.bodySmall)
+        Text(
+            if (approver != null) BingeCopy.text("rules.approval", "approver" to approver) else BingeCopy.text("rules.approval_unnamed"),
+            color = Muted,
+            style = MaterialTheme.typography.bodySmall,
+        )
         BingeConsent()
         BingeErrorLine(error)
         BingeDialogActions(

@@ -12,7 +12,7 @@ anything it can't (MKV, DTS/TrueHD, …) is delivered as the server's on-the-fly
 HDR display at runtime and sends that to `/decision`, so the server transcodes
 only what this hardware genuinely can't play.
 
-> Status: **v0.12.0**; the build number is derived at build time by
+> Status: **v0.13.0**; the build number is derived at build time by
 > [`scripts/build-number`](../../scripts/build-number) — working
 > development client. Browse, resume, discover, and play on both iOS and tvOS.
 > Both targets compile against the iOS/tvOS27 SDKs and share the same
@@ -65,7 +65,10 @@ only what this hardware genuinely can't play.
 - **Add a server by scanning the QR code** the web sign-in screen shows, for
   the networks Bonjour cannot cross. The code carries the server address
   only — you still sign in inside the app.
-- **Home** with Continue Watching / Next Up / Recently Added and your libraries.
+- **Home** in the order the server holds, the same as the web: Continue Watching,
+  Next Up, Recently Added, a poster row for each library placed as a row, and a
+  Shortcuts row. **Customize Home** edits it on iPhone, iPad and Apple TV
+  ([contract](../../docs/features/HOME-LIBRARY-PLACEMENT.md)).
 - **Browse** libraries as a poster grid; open show → season → episode.
 - **Detail** pages with backdrop, overview, Resume / Start-over.
 - **App-managed offline viewing on iPhone and iPad.** Download queues are
@@ -168,9 +171,11 @@ only what this hardware genuinely can't play.
 ## Requirements
 
 - **Xcode 26+** for App Store uploads; the deployment target remains iOS 17 /
-  tvOS 17.
+  tvOS 17. CI builds and tests with exactly **Xcode 27.3** (build `27C47`) and
+  its iOS 27.3 and tvOS 27.3 simulators; use the same to reproduce a CI result.
 - [**XcodeGen**](https://github.com/yonaskolb/XcodeGen) to generate the project:
-  `brew install xcodegen`.
+  `brew install xcodegen`. CI requires exactly **2.49.0**, and Homebrew installs
+  its newest version, so check `xcodegen --version`.
 - An Apple Developer account for signing (free personal team is fine for
   sideloading to your own devices).
 - A reachable plurx server (default port `32400`). Because home servers are
@@ -257,6 +262,11 @@ does not get added:
    harness overrode the saved `subLang`, so running it once silently changed the
    viewer's subtitle language for every later launch. A harness may pass its
    overrides down as parameters; it may not put them through `SettingsStore`.
+
+One seam is not such a harness: `-plurx.uiForgetServer` clears the saved server
+before the first launch of an Apple TV UI journey, whose predecessor's fixture
+server is gone. It exists only in a tvOS DEBUG build for the simulator, where no
+viewer's settings are at stake.
 
 The same rule is recorded as a standing non-goal in
 [CLIENTS-REMEDIATION-PLAN.md](../../docs/clients/CLIENTS-REMEDIATION-PLAN.md) §10.

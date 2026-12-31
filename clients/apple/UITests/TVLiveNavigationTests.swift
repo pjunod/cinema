@@ -8,7 +8,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(guideChannelCount: 77)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openLibrary(origin: origin)
+        let app = openLibrary(origin: origin, liveTvView: "list")
         defer { app.terminate() }
         remote.press(.menu)
         let tab = app.viewerTab("Live TV")
@@ -65,7 +65,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(guideChannelCount: 77)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openLibrary(origin: origin)
+        let app = openLibrary(origin: origin, liveTvView: "list")
         defer { app.terminate() }
         remote.press(.menu)
         let tab = app.viewerTab("Live TV")
@@ -114,7 +114,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer()
         let origin = try server.start()
         defer { server.stop() }
-        let app = openSignIn(origin: origin)
+        let app = openSignIn(origin: origin, liveTvView: "list")
         defer { app.terminate() }
         signInToFixture(in: app)
         let tab = app.viewerTab("Live TV")
@@ -166,7 +166,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(activeDvrRecording: true)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openSignIn(origin: origin)
+        let app = openSignIn(origin: origin, liveTvView: "list")
         defer { app.terminate() }
         signInToFixture(in: app)
         let tab = app.viewerTab("Live TV")
@@ -264,6 +264,66 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         remote.press(.menu)
         assertFocus(channel, in: app, context: "Live fullscreen Back restores channel")
         XCTAssertEqual(server.requestCount("POST /api/v1/live-tv/channels/news/sessions"), 1)
+    }
+
+    /// Marquee hides the system tab bar. Back on a tab's first page used to
+    /// hand focus to that hidden bar, and nothing on screen was focused.
+    func testMarqueeBackReachesItsTopBarThenHome() throws {
+        let server = try TVNavigationServer(homeTitles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openSignIn(origin: origin, layout: .marquee, liveTvView: "list")
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        let tab = app.viewerTab("Live TV")
+        XCTAssertTrue(tab.waitForExistence(timeout: 45), app.debugDescription)
+        reachForSetup(tab, in: app, limit: 8)
+        remote.press(.select)
+        let row = app.buttons["live-tv-channel-12.1"]
+        XCTAssertTrue(row.waitForExistence(timeout: 15), app.debugDescription)
+        reachForSetup(row, in: app, limit: 8)
+        remote.press(.menu)
+        let bar = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'viewer-tab-' AND hasFocus == true")).firstMatch
+        XCTAssertTrue(bar.waitForExistence(timeout: 5), "Back must land on the top bar: \(app.debugDescription)")
+        remote.press(.menu)
+        waitUntil("Back from the top bar opens Home", app: app, timeout: 5) { app.viewerTab("Home").isSelected && bar.exists }
+    }
+
+    /// Recordings used to be the only view television remembered, in every
+    /// layout. Only the first launch chooses a starting view.
+    func testOnNowOpensNextTimeAfterReturningFromRecordings() throws {
+        let server = try TVNavigationServer()
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openSignIn(origin: origin, liveTvView: "list")
+        // Drop the view argument and its value so the restart reads the saved view.
+        app.launchArguments.removeLast(2)
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        let page = app.otherElements["root-screen-Live TV"]
+        let onNow = page.buttons["On now"], recordings = page.buttons["Recordings"]
+        let channel = app.buttons["live-tv-channel-12.1"], rules = app.buttons["chip:rules"]
+        func enterLiveTv() {
+            let tab = app.viewerTab("Live TV")
+            XCTAssertTrue(tab.waitForExistence(timeout: 45), app.debugDescription)
+            reachForSetup(tab, in: app, limit: 8)
+            remote.press(.select)
+            XCTAssertTrue(onNow.waitForExistence(timeout: 15), app.debugDescription)
+        }
+        enterLiveTv()
+        assertFocus(channel, in: app, context: "Live TV starts on a channel", timeout: 15)
+        reachForSetup(recordings, in: app, limit: 16)
+        assertFocus(recordings, in: app, context: "Recordings opener")
+        remote.press(.select)
+        waitUntil("Recordings opens", app: app, timeout: 10) { rules.exists && !channel.exists }
+        reachForSetup(onNow, in: app, limit: 8)
+        remote.press(.select)
+        waitUntil("On now opens", app: app, timeout: 10) { channel.exists && !rules.exists }
+        app.terminate()
+        app.launch()
+        enterLiveTv()
+        waitUntil("Live TV opens on On now after a restart", app: app, timeout: 10) { channel.exists }
+        XCTAssertFalse(rules.exists)
     }
 }
 #endif

@@ -4,6 +4,7 @@ import contextlib
 import copy
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -35,15 +36,22 @@ def prepare_cache(root):
 
 
 class HostCoverageGuards(unittest.TestCase):
+    def test_fixture_avoids_both_host_and_docker_routes(self):
+        select = WRAPPER["select_fixture_subnet"]
+        self.assertEqual(str(select([], [BRIDGE])), "100.127.250.0/24")
+        self.assertEqual(str(select([{"dst": "100.127.250.0/24"}], [BRIDGE])), "100.127.251.0/24")
+        used = {"IPAM": {"Config": [{"Subnet": "100.127.250.128/25"}]}}
+        self.assertEqual(str(select([], [BRIDGE, used])), "100.127.251.0/24")
+
     def test_network_overlap_and_nonprivate_default_bridge_are_refused(self):
-        WRAPPER["assert_network_space"]([{"dst": "default"}], [BRIDGE])
+        WRAPPER["select_fixture_subnet"]([{"dst": "default"}], [BRIDGE])
         for routes, networks in (
             ([{"dst": "100.64.0.0/10"}], [BRIDGE]),
-            ([], [BRIDGE, {"IPAM": {"Config": [{"Subnet": "100.127.250.0/24"}]}}]),
+            ([{"dst": "100.127.251.2/32"}], [BRIDGE, {"IPAM": {"Config": [{"Subnet": "100.127.250.0/24"}]}}]),
             ([], [{"Name": "bridge", "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]}}]),
         ):
             with self.subTest(routes=routes, networks=networks), self.assertRaises(ValueError):
-                WRAPPER["assert_network_space"](routes, networks)
+                WRAPPER["select_fixture_subnet"](routes, networks)
 
     def test_standard_docker_bounds_and_isolation_cannot_be_relaxed(self):
         mounts = {"/workspace/noirr/plurx": "/owned/source", "/opt/coverage-cache": "/owned/cache", "/opt/coverage-output": "/owned/output"}
@@ -85,6 +93,41 @@ class HostCoverageGuards(unittest.TestCase):
             with self.assertRaises(ValueError):
                 WRAPPER["prepared_cache"](cache)
 
+    def test_source_copy_and_its_parents_belong_to_root(self):
+        script = WRAPPER["campaign_script"](COMMIT, "0" * 64, 1, False, "100.127.251.2")
+        setup, separator, _ = script.partition('case "$(stat -f')
+        self.assertTrue(separator)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            stubs, source, owned = root / "bin", root / "source", root / "owned"
+            (source / "crates").mkdir(parents=True)
+            stubs.mkdir()
+            # Nothing under the copy is root's until chown has been given it.
+            (stubs / "chown").write_text('#!/bin/sh\n[ "$*" = "-R 0:0 $SOURCE" ] && : > "$OWNED"\n')
+            (stubs / "stat").write_text(
+                "#!/bin/sh\nuid=0 mode=755\n"
+                'case "$3" in "$SOURCE"*) [ -e "$OWNED" ] || uid=1001;; esac\n'
+                'if [ "$3" = "$ODD_PATH" ]; then uid=$ODD_UID mode=$ODD_MODE; fi\n'
+                'case "$2" in %u) echo "$uid";; %a) echo "$mode";; *) echo "$uid:0 $mode";; esac\n')
+            for stub in stubs.iterdir():
+                stub.chmod(0o755)
+            for script, odd, uid, mode, passes in (
+                (setup, "", 0, 755, True),
+                (setup.replace('chown -R 0:0 "$PWD"\n', ""), "", 0, 755, False),
+                (setup, root, 1001, 700, False),
+                (setup, source, 0, 775, False),
+                (setup, source / "crates", 0, 1777, False),
+            ):
+                owned.unlink(missing_ok=True)
+                environment = {"PATH": f"{stubs}:{os.environ['PATH']}", "TMPDIR": str(root / "tmp"),
+                               "SOURCE": str(source), "OWNED": str(owned),
+                               "ODD_PATH": str(odd), "ODD_UID": str(uid), "ODD_MODE": str(mode)}
+                result = subprocess.run(["bash", "-c", script], cwd=source, env=environment, text=True, capture_output=True, timeout=30)
+                with self.subTest(odd=str(odd), uid=uid, mode=mode, passes=passes):
+                    self.assertEqual(result.returncode == 0, passes, result.stderr)
+                    if not passes:
+                        self.assertIn("must be a real directory that only root can write", result.stderr)
+
     def test_disk_guard_refuses_less_than_25_gib(self):
         with patch.object(GLOBALS["shutil"], "disk_usage", return_value=types.SimpleNamespace(free=24 * GIB)):
             with self.assertRaises(RuntimeError):
@@ -110,7 +153,7 @@ class OfflineDocker:
         if args[:3] == ["git", "show", "-s"]:
             return "1700000000"
         if args[0] == "ip":
-            return json.dumps([{"dst": "default"}])
+            return json.dumps([{"dst": "default"}, {"dst": "100.127.250.0/24"}])
         if args[0] != "docker":
             if Path(args[0]).name not in ("ci-cargo-cache-refresh", "ci-cache-prune"):
                 raise AssertionError(args)
@@ -166,6 +209,7 @@ class OfflineDocker:
         return subprocess.CompletedProcess(args, 0)
 
     def logged(self, args, *, env, log):
+        self.commands.append(list(args))
         if args[:2] != ["docker", "exec"] or args[3:5] != ["/usr/bin/env", "-i"]:
             raise AssertionError("campaign must use a fresh child environment")
         log.write_text("synthetic command trace; no Docker executed\n")
@@ -272,6 +316,16 @@ class HostCoverageOrchestration(unittest.TestCase):
                 self.assertEqual(set(fake.mounts), {"/workspace/noirr/plurx", "/opt/coverage-cache", "/opt/coverage-output"})
                 if outcome == "success":
                     self.assertEqual(host["status"], "complete")
+                    self.assertEqual(host["fixture_ip"], "100.127.251.2")
+                    create = next(c for c in commands if c[:3] == ["docker", "network", "create"])
+                    self.assertEqual(create[create.index("--subnet") + 1], "100.127.251.0/24")
+                    self.assertEqual(create[create.index("--gateway") + 1], "100.127.251.1")
+                    connect = next(c for c in commands if c[:3] == ["docker", "network", "connect"])
+                    self.assertEqual(connect[connect.index("--ip") + 1], host["fixture_ip"])
+                    self.assertTrue(any("PLURX_SHARING_FIXTURE_IP=100.127.251.2" in c for c in commands))
+                    bootstrap = next(output.glob("run-*/bootstrap.sh")).read_text()
+                    self.assertIn("--fixture-ip 100.127.251.2", bootstrap)
+                    self.assertIn("== '100.127.251.2'", bootstrap)
                     measured = json.loads((output / "receipt.json").read_text())
                     self.assertEqual(measured["report_sha256"], WRAPPER["file_sha256"](output / "cov.json"))
                 else:

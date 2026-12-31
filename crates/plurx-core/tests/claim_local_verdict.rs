@@ -13,6 +13,7 @@ use plurx_core::store::background_jobs::{
     BackgroundJobStore, CandidateQuery, ClaimBlock, ClaimJob, ClaimOutcome, ClaimPath, EnqueueJob,
     JobKind, JobPayload, JobRequest, MAX_PAGE_SIZE,
 };
+use plurx_core::store::background_jobs_resources::SUBTITLE_PROMOTION_SLOT;
 use plurx_core::store::{HiqliteAuthStore, SqliteStore};
 use std::{borrow::Cow, path::Path, time::Duration};
 
@@ -44,6 +45,32 @@ fn fragment_job(file_id: i64) -> EnqueueJob {
             deadline_ms: None,
             retain_identity: false,
         },
+    }
+}
+
+fn prepare_job(file_id: i64) -> EnqueueJob {
+    EnqueueJob {
+        payload: JobPayload::TranscodePrepare {
+            file_id,
+            source_generation: format!("source:{file_id}"),
+            source_size: 100,
+            source_mtime: 1,
+            recipe_key: "c".repeat(64),
+            target_height: 720,
+            policy_generation: "policy:1".into(),
+            requirements: plurx_core::domain::PretranscodeRequirements {
+                version: 1,
+                decoder: "h264".into(),
+                acceptable_encoder_families: vec!["software".into()],
+                output_contract: "hls-v1".into(),
+                tone_map: false,
+                output_grade: "sdr".into(),
+                scratch_bytes: 1_024,
+            },
+            reason: "recent".into(),
+        },
+        dedupe_key: format!("prepare:{file_id}"),
+        ..fragment_job(file_id)
     }
 }
 
@@ -81,7 +108,27 @@ impl Pair {
 
     /// One job enqueued identically on both stores.
     async fn job(&self, file_id: i64) -> String {
-        let job = fragment_job(file_id);
+        self.enqueue(fragment_job(file_id)).await
+    }
+
+    /// Whether a viewer waits for work that reads this file's disk.
+    async fn assert_viewer_waits(&self, file_id: i64, now_ms: i64, expected: bool) {
+        for (backend, store) in [
+            ("sqlite", &self.sqlite as &dyn BackgroundJobStore),
+            ("replicated", &self.replica as &dyn BackgroundJobStore),
+        ] {
+            assert_eq!(
+                store
+                    .files_viewers_wait_for(vec![file_id], now_ms)
+                    .await
+                    .expect("viewer demand"),
+                if expected { vec![file_id] } else { vec![] },
+                "{backend}"
+            );
+        }
+    }
+
+    async fn enqueue(&self, job: EnqueueJob) -> String {
         self.sqlite
             .enqueue_job(job.clone())
             .await
@@ -95,6 +142,10 @@ impl Pair {
 
     /// The same film, in a library of its own, on both stores.
     async fn film(&self) -> i64 {
+        self.film_under("/turns").await
+    }
+
+    async fn film_under(&self, root: &str) -> i64 {
         use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
         let mut ids = Vec::new();
         for store in [
@@ -103,8 +154,8 @@ impl Pair {
         ] {
             let library = store
                 .create_library(&NewLibrary {
-                    name: "Turns".into(),
-                    paths: vec!["/turns".into()],
+                    name: root.into(),
+                    paths: vec![root.into()],
                     kind: LibraryKind::Movies,
                     anime: false,
                 })
@@ -124,7 +175,13 @@ impl Pair {
                 .expect("item");
             ids.push(
                 store
-                    .upsert_file(item, "/turns/film.mkv", 100, 1, &ProbeResult::default())
+                    .upsert_file(
+                        item,
+                        &format!("{root}/film.mkv"),
+                        100,
+                        1,
+                        &ProbeResult::default(),
+                    )
                     .await
                     .expect("file"),
             );
@@ -351,7 +408,142 @@ async fn scenario(root: &Path) {
     .await;
     pair.assert_blocked(&claim(&turn, 0, fragment), ClaimBlock::Turn)
         .await;
+
+    // Output preparation has no turns, but it leaves the disk to a read that
+    // a viewer's start asked for. With a viewer of its own it does not.
+    let prepare = pair.enqueue(prepare_job(film)).await;
+    let prepare = claim(&prepare, 0, JobKind::TranscodePrepare);
+    pair.raw("UPDATE reader_turn_wants SET grp='soundtracks'")
+        .await;
+    pair.assert_blocked(&prepare, ClaimBlock::Turn).await;
+    pair.assert_viewer_waits(film, prepare.now_ms, false).await;
+    pair.raw(&format!(
+        "UPDATE background_job_waiters SET consumer_kind='playback_fragment' WHERE job_id='{}'",
+        prepare.job_id
+    ))
+    .await;
+    pair.assert_viewer_waits(film, prepare.now_ms, true).await;
+    // A film on another disk is not in that viewer's way.
+    let elsewhere = pair.film_under("/elsewhere").await;
+    for store in [
+        &pair.sqlite as &dyn BackgroundJobStore,
+        &pair.replica as &dyn BackgroundJobStore,
+    ] {
+        let wanted = store
+            .files_viewers_wait_for(vec![film, elsewhere], prepare.now_ms)
+            .await
+            .expect("viewer demand");
+        assert_eq!(wanted, [film]);
+    }
+    for (backend, store) in [
+        ("sqlite", &pair.sqlite as &dyn BackgroundJobStore),
+        ("replicated", &pair.replica as &dyn BackgroundJobStore),
+    ] {
+        let live = store
+            .claim_job_attempt(prepare.clone())
+            .await
+            .expect("live claim");
+        assert!(
+            matches!(live.outcome, ClaimOutcome::Claimed { .. }),
+            "{backend}: {:?}",
+            live.outcome
+        );
+    }
     pair.raw("DELETE FROM reader_turn_wants").await;
+
+    // Seek-bar pictures read beside one maintenance reader. They leave as soon
+    // as a viewer's job waits, so they do not hold the slot kept for it, while
+    // more maintenance still counts them.
+    pair.raw("DELETE FROM source_leases WHERE owner_kind='job'")
+        .await;
+    pair.raw(&format!(
+        "INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,
+           started_at_ms,renewed_at_ms,expires_at_ms)
+         VALUES('lease:scrub-read:node-a:0:1','lease','scrub-read:node-a:0',1,'node-a',
+           '{{\"kind\":\"read_attestation\",\"lease\":{{\"owner_node_id\":\"node-a\"}}}}','[\"source_io\"]','active',{},{},{})",
+        NOW - 1_000,
+        NOW - 1_000,
+        NOW + 60_000
+    ))
+    .await;
+    pair.assert_blocked(&claim(&job, 0, fragment), ClaimBlock::MaintenanceReader)
+        .await;
+    pair.hold_source(&holders[0]).await;
+    let watched = pair.job(23).await;
+    pair.raw(&format!(
+        "UPDATE background_job_waiters SET consumer_kind='playback_fragment', deadline_ms=NULL WHERE job_id='{watched}'"
+    ))
+    .await;
+    for store in [
+        &pair.sqlite as &dyn BackgroundJobStore,
+        &pair.replica as &dyn BackgroundJobStore,
+    ] {
+        let admitted = store
+            .claim_job_attempt(claim(&watched, 0, fragment))
+            .await
+            .expect("a viewer's claim");
+        assert!(
+            matches!(admitted.outcome, ClaimOutcome::Claimed { .. }),
+            "pictures never refuse a viewer: {:?}",
+            admitted.outcome
+        );
+    }
+    // Nor does the subtitle promotion hash, which leaves the same way. A read
+    // attestation a reader waits for is counted.
+    pair.raw("DELETE FROM source_leases WHERE owner_kind='job'")
+        .await;
+    pair.hold_source(&holders[0]).await;
+    let captions = pair.job(26).await;
+    pair.raw(&format!(
+        "UPDATE background_job_waiters SET consumer_kind='playback_fragment', deadline_ms=NULL WHERE job_id='{captions}'"
+    ))
+    .await;
+    pair.raw(
+        "UPDATE source_leases SET work_id='subtitle-read-attest:node-a:6' WHERE owner_kind='lease'",
+    )
+    .await;
+    pair.assert_blocked(&claim(&captions, 0, fragment), ClaimBlock::SourceHolders)
+        .await;
+    pair.raw(&format!(
+        "UPDATE source_leases SET work_id='subtitle-read-attest:node-a:{SUBTITLE_PROMOTION_SLOT}' WHERE owner_kind='lease'"
+    ))
+    .await;
+    for store in [
+        &pair.sqlite as &dyn BackgroundJobStore,
+        &pair.replica as &dyn BackgroundJobStore,
+    ] {
+        let admitted = store
+            .claim_job_attempt(claim(&captions, 0, fragment))
+            .await
+            .expect("a viewer's claim");
+        assert!(
+            matches!(admitted.outcome, ClaimOutcome::Claimed { .. }),
+            "the hash never refuses a viewer: {:?}",
+            admitted.outcome
+        );
+    }
+    pair.raw("UPDATE source_leases SET work_id='scrub-read:node-a:0' WHERE owner_kind='lease'")
+        .await;
+    // Beside two viewers' jobs on a two-reader disk the pictures are the only
+    // background reader, but the disk is full for more maintenance.
+    pair.raw("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('jobs.source_readers_per_root','2',1)")
+        .await;
+    pair.raw("DELETE FROM source_leases WHERE owner_kind='job'")
+        .await;
+    for file in [24, 25] {
+        let live = pair.job(file).await;
+        pair.raw(&format!(
+            "UPDATE background_job_waiters SET consumer_kind='playback_fragment', deadline_ms=NULL WHERE job_id='{live}'"
+        ))
+        .await;
+        pair.hold_source(&live).await;
+    }
+    pair.assert_blocked(&claim(&job, 0, fragment), ClaimBlock::SourceHolders)
+        .await;
+    pair.raw("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('jobs.source_readers_per_root','1',1)")
+        .await;
+    pair.raw("DELETE FROM source_leases WHERE owner_kind='lease'")
+        .await;
 
     // Admissible: both propose, and both win.
     pair.raw("DELETE FROM source_leases WHERE owner_kind='job'")

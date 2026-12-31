@@ -1832,6 +1832,7 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
                 dolby_vision_profile: None,
                 fel: None,
                 may_wait_for_private_runway: false,
+                viewer: None,
             }),
             None,
         )
@@ -1931,6 +1932,117 @@ async fn incumbent_wait_cancels_planning_without_cancelling_a_later_ask() {
     );
     drop(later);
     assert!(pending_candidate_for_playback(&playback_id).is_none());
+}
+
+/// AM9 Pro, 2026-12-27: a tunnelled start sat on its first frame with 12 s
+/// loaded and its producer finished. Its `waiting` ended the 1080p successor
+/// the viewer had just asked for, and the playback came back at 720p.
+///
+/// The ask itself arrives during the wait here, so both halves are covered: it
+/// is dispatched, it survives further waits while media is loaded, and a wait
+/// that is really short of media still takes the capacity back.
+#[tokio::test]
+async fn a_wait_with_media_loaded_keeps_the_quality_change() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback_id = unique_playback_id("loaded-wait");
+    let (fixture, _session_id, route) =
+        staging_fixture_for_playback(dir.path(), &playback_id).await;
+    fixture.set_delivered_bps_for_test(10_000_000);
+    fault_preparation_planning(
+        &fixture.state,
+        &playback_id,
+        std::time::Duration::from_secs(5),
+        true,
+    );
+
+    let mut request = preparing_control_request(&route);
+    let _ = accepted_exchange(&fixture, &route, &request).await;
+
+    request.capabilities = None;
+    request.render_state = crate::playback_control::RenderState::Waiting;
+    request.position_ms = 0;
+    request.buffered_from_ms = Some(0);
+    request.buffered_through_ms = 12_000;
+    request.selection.quality = crate::playback_control::QualitySelection::Manual { height: 1080 };
+    for sequence in 2..=3_u64 {
+        pace_control_exchanges().await;
+        request.sequence = sequence;
+        let waiting = accepted_exchange(&fixture, &route, &request).await;
+        assert_eq!(waiting["delivery"]["client_runway_ms"], 12_000);
+        assert_eq!(
+            preparation_state(&waiting),
+            "staging",
+            "exchange {sequence}: the incumbent has its media, so the change goes on",
+        );
+    }
+
+    pace_control_exchanges().await;
+    request.sequence = 4;
+    request.buffered_through_ms = 1_000;
+    let starved = accepted_exchange(&fixture, &route, &request).await;
+    assert_eq!(
+        preparation_state(&starved),
+        "none",
+        "an incumbent short of media still takes the capacity back",
+    );
+    assert!(pending_candidate_for_playback(&playback_id).is_none());
+}
+
+/// The same wait against a successor that is already registered, which is the
+/// state the box was in: only the one built for the manual quality this request
+/// names is kept, and only while media is loaded.
+#[tokio::test]
+async fn a_loaded_wait_keeps_only_the_successor_the_viewer_asked_for() {
+    use crate::playback_control::QualitySelection;
+    let manual = QualitySelection::Manual { height: 1080 };
+    let auto = QualitySelection::Auto {
+        height: Some(1080),
+        candidate_id: None,
+    };
+    for (name, quality, same_ask, loaded_ms, kept) in [
+        ("the viewer's change", manual, true, 12_000, true),
+        ("starved", manual, true, 10_000, false),
+        ("built for an ask they left", manual, false, 12_000, false),
+        ("Auto's own change", auto, true, 12_000, false),
+    ] {
+        let dir = crate::test_tempdir().expect("state dir");
+        let playback_id = unique_playback_id("loaded-wait-registered");
+        let (fixture, session_id, route) =
+            staging_fixture_for_playback(dir.path(), &playback_id).await;
+        let mut request = preparing_control_request(&route);
+        request.render_state = crate::playback_control::RenderState::Waiting;
+        request.position_ms = 0;
+        request.buffered_from_ms = Some(0);
+        request.buffered_through_ms = loaded_ms;
+        request.selection.quality = quality;
+        let asked = if same_ask {
+            request.selection.desired().digest()
+        } else {
+            "an-earlier-ask".to_owned()
+        };
+        let executor = preparation_executor(&fixture, &session_id, &route)
+            .await
+            .asking(Some(asked));
+        let preparation = preparation_row(&fixture, &route, &uuid::Uuid::new_v4().to_string());
+        assert!(executor.reserve(&preparation).await.expect("reserve"));
+        register_test_preparation(
+            fixture.state.clone(),
+            executor,
+            preparation.clone(),
+            PreparationPurpose::SelectionChange,
+        );
+
+        cancel_preparations_for_incumbent_wait(
+            &playback_id,
+            Some((&route, &request, unix_ms().saturating_add(4_000))),
+        );
+        assert_eq!(
+            active_preparation(&preparation.incarnation_id).is_some(),
+            kept,
+            "{name}",
+        );
+        cancel_preparations_for_superseded_predecessor(&playback_id, None);
+    }
 }
 
 /// A plain create is a supersession too.

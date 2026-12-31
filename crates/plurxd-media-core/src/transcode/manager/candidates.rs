@@ -115,6 +115,16 @@ impl ProcessedCandidateHints {
     }
 }
 
+/// The facts of a session request that bound its processed envelope.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy)]
+pub(super) struct EnvelopeDelivery {
+    /// The source's own pictures: no burned-in subtitle and no continuous
+    /// adaptive route.
+    pub(super) source_pictures: bool,
+    pub(super) finite_bitrate_limit_bps: Option<u32>,
+}
+
 impl TranscodeManager {
     /// Ordinary catalog and source-copy enhancement use the same current
     /// routing decision, including expiring learned decoder limits.
@@ -204,6 +214,38 @@ impl TranscodeManager {
         context: &ProcessedUpgradeAsk,
         incumbent_hevc_level_idc: Option<u8>,
     ) -> Result<transcode::EnhancementRateEnvelope, String> {
+        Self::processed_enhancement_envelope_for(
+            snapshot,
+            EnvelopeDelivery {
+                source_pictures: request.subtitle_burn.is_none()
+                    && request.continuous_media.is_none(),
+                finite_bitrate_limit_bps: request.finite_bitrate_limit_bps,
+            },
+            options,
+            input_has_audio,
+            strip_dovi,
+            destination,
+            held_video_bps,
+            context,
+            incumbent_hevc_level_idc,
+        )
+    }
+
+    /// The envelope of a play, or of the ordinary start the Picture row
+    /// describes, which has no session request yet.
+    #[cfg(any(target_os = "linux", test))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn processed_enhancement_envelope_for(
+        snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
+        delivery: EnvelopeDelivery,
+        options: &TranscodeOptions,
+        input_has_audio: bool,
+        strip_dovi: bool,
+        destination: plurx_core::transcode::dv_processing::DvDestination,
+        held_video_bps: Option<u64>,
+        context: &ProcessedUpgradeAsk,
+        incumbent_hevc_level_idc: Option<u8>,
+    ) -> Result<transcode::EnhancementRateEnvelope, String> {
         let caps = context
             .canonical_caps
             .as_ref()
@@ -236,8 +278,7 @@ impl TranscodeManager {
                     == Some((i64::from(*width), i64::from(*height)))
         });
         let copy_allowed = native.is_some()
-            && request.subtitle_burn.is_none()
-            && request.continuous_media.is_none()
+            && delivery.source_pictures
             && Self::catalog_copy_decision(snapshot, file, caps, strip_dovi).1
             && copy_decoder_compatible(file, caps, rate);
         let (width, height) = transcode::output_size(file, options.target_height)
@@ -275,7 +316,7 @@ impl TranscodeManager {
                     }
                 }
             }
-            if let Some(limit) = request.finite_bitrate_limit_bps {
+            if let Some(limit) = delivery.finite_bitrate_limit_bps {
                 peak = Some(peak.map_or(u64::from(limit), |current| current.min(u64::from(limit))));
             }
             let video_peak = peak.map(|limit| limit.saturating_sub(audio_bps));
@@ -506,6 +547,20 @@ impl TranscodeManager {
         Ok((trial, projected))
     }
 
+    /// The original query, naming the soundtrack the trial resolved. A client
+    /// may leave the track to the server; the trial's request then names one,
+    /// and a staged recipe whose query and request disagree is refused.
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
+    pub fn processed_trial_query(
+        original: &ProcessedUpgradeAsk,
+        trial: &SessionRequest,
+    ) -> Option<crate::media_pool::QualityCatalogRequest> {
+        let mut query = original.catalog_query.clone()?;
+        query.audio_index = trial.audio_index;
+        query.audio_offset_ms = trial.audio_offset_ms;
+        Some(query)
+    }
+
     #[cfg(any(target_os = "linux", test, feature = "test-support"))]
     pub fn processed_catalog_destination(
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
@@ -699,7 +754,14 @@ pub struct ResolvedQualityCatalog {
     pub(crate) selected_unavailable: Option<String>,
     /// Why rungs were left out (closed; the free text stays in this node's log).
     pub(crate) omissions: Vec<crate::media_pool::CatalogOmission>,
+    /// The Encode rungs are missing only because this source's facts were not
+    /// known by the deadline (FFprobe discovery or the scan was still
+    /// running). The catalog is unfinished, not a verdict on the title.
+    pub(crate) source_facts_pending: bool,
 }
+
+/// This source's facts were not known by the deadline; asking again can answer.
+struct SourceFactsPending;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -729,6 +791,17 @@ impl std::fmt::Display for CandidateRestoreError {
             }
         }
     }
+}
+
+/// What a source-video copy is expected to send. An object render's PCM comes
+/// on top of the source's rate, as the copy master declares.
+fn copy_candidate_average_bps(
+    file: &plurx_core::domain::MediaFile,
+    audio: Option<&plurx_core::playback::audio::AudioDelivery>,
+) -> Option<u64> {
+    plurxd_media::hls_codecs::object_render_bandwidth(file, audio)
+        .map(|bandwidth| bandwidth.average_bps)
+        .or_else(|| file.bitrate.and_then(|value| u64::try_from(value).ok()))
 }
 
 pub(super) fn copy_candidate_grade(file: &plurx_core::domain::MediaFile) -> OutputGrade {
@@ -1325,7 +1398,7 @@ impl TranscodeManager {
                     width,
                     height,
                     target_height: height,
-                    average_bps: file.bitrate.and_then(|value| u64::try_from(value).ok()),
+                    average_bps: copy_candidate_average_bps(file, resolved_copy_delivery.as_ref()),
                     peak_bps: None,
                     grade: copy_candidate_grade(file),
                     decoder_compatible: true,
@@ -1342,15 +1415,23 @@ impl TranscodeManager {
             }
         }
 
+        let mut source_facts_pending = false;
         if !selected_copy && source_probes_allowed {
-            source_facts = self
+            source_facts = match self
                 .quality_catalog_source_facts(
                     file,
                     copy_source.as_ref(),
                     source_facts,
                     scan_deadline,
                 )
-                .await;
+                .await
+            {
+                Ok(facts) => facts,
+                Err(SourceFactsPending) => {
+                    source_facts_pending = true;
+                    None
+                }
+            };
             if source_facts.is_none()
                 && selected.is_some_and(|candidate| candidate.route == CandidateRoute::Encode)
             {
@@ -1548,7 +1629,12 @@ impl TranscodeManager {
                 }
             }
             let Some(facts) = source_facts.as_ref() else {
-                omissions.note(height, hdr_requested, Omit::SourceFacts, None);
+                omissions.note(
+                    height,
+                    hdr_requested,
+                    Omit::SourceFacts,
+                    source_facts_pending.then_some("not known by the catalog deadline"),
+                );
                 #[cfg(any(test, feature = "test-support"))]
                 if normalized_geometry {
                     note_catalog_omission(height, "facts", "source facts unavailable");
@@ -1881,6 +1967,7 @@ impl TranscodeManager {
             measured_candidate_outputs,
             create_receipts,
             omissions: omissions.omissions,
+            source_facts_pending,
         }
     }
 
@@ -1907,6 +1994,7 @@ impl TranscodeManager {
             measured_candidate_outputs: Vec::new(),
             create_receipts: None,
             omissions: omissions.omissions,
+            source_facts_pending: false,
         }
     }
 
@@ -1985,30 +2073,41 @@ impl TranscodeManager {
         source: Option<&crate::fragment_index_cluster::SourceFence>,
         stored: Option<DecodeFacts>,
         deadline: tokio::time::Instant,
-    ) -> Option<DecodeFacts> {
-        let facts = stored?;
+    ) -> Result<Option<DecodeFacts>, SourceFactsPending> {
+        let Some(facts) = stored else {
+            return Ok(None);
+        };
         if facts.codec() != Some("hevc")
             || facts.scan_type() != plurx_core::domain::ScanType::Unknown
             || facts.field_order().is_some_and(|order| order != "unknown")
         {
-            return Some(facts);
+            return Ok(Some(facts));
         }
         let Some(probe) = tokio::time::timeout_at(deadline, self.decode_probe_identity.settled())
             .await
-            .ok()?
+            .map_err(|_| SourceFactsPending)?
         else {
-            return Some(facts);
+            return Ok(Some(facts));
         };
         // Reopen against the already held object version and scanner identity;
         // this demuxer then owns an independent offset lane.
-        let source = source?.reopen(file).await.ok()?;
-        let catalog = DecodeCatalogMetadata::from_media_file(file).ok()?;
-        let handle = Arc::new(source.handle.try_clone().ok()?);
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let Ok(source) = source.reopen(file).await else {
+            return Ok(None);
+        };
+        let Ok(catalog) = DecodeCatalogMetadata::from_media_file(file) else {
+            return Ok(None);
+        };
+        let Ok(handle) = source.handle.try_clone().map(Arc::new) else {
+            return Ok(None);
+        };
         let fact_source = self.hooks.get().decode_fact_source(
             BoundPlanCaller::Vod
                 .decode_fact_source(handle, Arc::new(tokio::sync::Semaphore::new(1))),
         );
-        let collected = self
+        let collected = match self
             .decode_facts
             .get_or_probe(
                 probe,
@@ -2019,9 +2118,13 @@ impl TranscodeManager {
                 None,
             )
             .await
-            .ok()?;
+        {
+            Ok(collected) => collected,
+            Err(crate::decode_facts::DecodeFactError::Deadline) => return Err(SourceFactsPending),
+            Err(_) => return Ok(None),
+        };
         if !source.unchanged().await {
-            return None;
+            return Ok(None);
         }
         // Persist the verdict for this source revision, so the next plan reads
         // it from stored facts instead of probing the source again.
@@ -2040,7 +2143,7 @@ impl TranscodeManager {
                     .await,
             );
         }
-        Some(collected)
+        Ok(Some(collected))
     }
 
     pub async fn quality_source_facts(
@@ -3410,6 +3513,32 @@ async fn test_sdr_source_with(
 mod snapshot_catalog_regression {
     use super::*;
 
+    #[tokio::test]
+    async fn a_height_render_copy_is_costed_with_its_pcm() {
+        use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+        let (snapshot, _, _) = hdr10_source_quality_fixture().await;
+        let render = AudioDelivery {
+            source_index: None,
+            action: AudioAction::Encode {
+                codec: "pcm_s24le".into(),
+                channels: 12,
+                layout: Some("7.1.4".into()),
+                bitrate_kbps: 13_824,
+                sample_rate: 48_000,
+            },
+            downmix: None,
+            reason: String::new(),
+        };
+        assert_eq!(
+            copy_candidate_average_bps(&snapshot.file, Some(&render)),
+            Some(93_824_000)
+        );
+        assert_eq!(
+            copy_candidate_average_bps(&snapshot.file, None),
+            Some(80_000_000)
+        );
+    }
+
     async fn hdr10_source_quality_fixture() -> (
         plurx_core::store::PlaybackPlanningSnapshot,
         SessionRequest,
@@ -3523,6 +3652,176 @@ mod snapshot_catalog_regression {
         )
         .expect("actual encoded soundtrack");
         (snapshot, request, options)
+    }
+
+    /// The Picture row's recipe is the one the processed trial freezes for the
+    /// same device, so a device's own limits reach the row.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_picture_row_asks_for_the_recipe_this_devices_play_would() {
+        use plurx_core::playback::picture::{FelAnswer, FelDecline};
+        use plurx_core::transcode::dv_fel_qualification as q;
+        use plurx_core::transcode::dv_processing::DvDestination;
+
+        let (mut snapshot, mut request, options) = hdr10_source_quality_fixture().await;
+        snapshot
+            .settings
+            .insert(plurx_core::store::keys::DV_FEL_REENCODE.into(), "1".into());
+        snapshot.file.dolby_vision.level = Some(6);
+        let mut probe: serde_json::Value =
+            serde_json::from_str(snapshot.probe_json.as_deref().expect("source probe"))
+                .expect("probe JSON");
+        probe["streams"][0]["level"] = serde_json::json!(153);
+        probe["streams"][0]["time_base"] = serde_json::json!("1/1000");
+        probe["streams"][0]["start_pts"] = serde_json::json!(0);
+        snapshot.probe_json = Some(probe.to_string());
+        request.dv_processing_destination = Some(DvDestination::Profile81);
+        let mut ask = request.processed_upgrade_ask().expect("source-copy ask");
+        let mut caps = ask.canonical_caps.clone().expect("device caps");
+        caps.video[0].dv_profiles.push(8);
+
+        let store: Arc<dyn Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let root = crate::test_tempdir().expect("work");
+        let manager = |name: &str, caps| {
+            TranscodeManager::new(
+                Arc::clone(&store),
+                root.path().join(name),
+                caps,
+                Pipeline::Cpu,
+            )
+            .with_hdr10_passthrough_vaapi(true)
+        };
+        let node = manager(
+            "hardware",
+            plurx_core::transcode::EncoderCaps {
+                vaapi: true,
+                vaapi_hdr_policy: Some(plurx_core::transcode::VaapiHdrPolicy::MesaRadeonsiVbaq),
+                vaapi_driver: Some("Mesa Gallium driver for AMD fixture (radeonsi)".into()),
+                ..Default::default()
+            },
+        );
+        let copy = (false, true, true);
+        let strip_dovi = crate::ffmpeg::has_dovi_rpu().await;
+        let mut targets = Vec::new();
+        for limit in [None, Some(100_000_000)] {
+            caps.video[0].max_bitrate_bps = limit;
+            ask.canonical_caps = Some(caps.clone());
+            let row = node
+                .device_fel_request(&snapshot, Some(&caps), copy)
+                .await
+                .expect("the device's recipe");
+            let play = TranscodeManager::processed_enhancement_envelope_with_ask(
+                &snapshot,
+                &request,
+                &options,
+                true,
+                strip_dovi,
+                DvDestination::Profile81,
+                None,
+                &ask,
+                None,
+            )
+            .expect("the play's envelope");
+            assert_eq!(row.envelope, play, "limit {limit:?}");
+            targets.push(row);
+        }
+        assert!(targets[1].envelope.peak_kbps() < targets[0].envelope.peak_kbps());
+
+        // An admission at the uncapped rate does not answer the capped device:
+        // its play is measured first. The uncapped device reads it.
+        let mut verdict = q::FelVerdict::unmeasurable(
+            targets[0].identity.clone(),
+            targets[0].source_size,
+            targets[0].source_mtime,
+            1,
+        );
+        verdict.admitted = true;
+        verdict.windows = vec![
+            q::WindowScore {
+                start_ms: 0,
+                served_mean: 1.0,
+                served_p99: 2.0,
+                dropped_mean: 3.0,
+                dropped_p99: 4.0,
+                samples: 2,
+            };
+            q::MIN_WINDOWS
+        ];
+        probe[q::VARIANTS_KEY] = serde_json::json!({ targets[0].identity.clone():
+            q::FelRecipeVerdict { request: targets[0].clone(), verdict, encoder: None } });
+        snapshot.probe_json = Some(probe.to_string());
+        assert_eq!(
+            node.native_fel_outlook(&snapshot, Some(&caps), copy, false)
+                .await,
+            None
+        );
+        caps.video[0].max_bitrate_bps = None;
+        assert_eq!(
+            node.native_fel_outlook(&snapshot, Some(&caps), copy, false)
+                .await,
+            Some(FelAnswer::Measured(q::FelOutcome::Admitted))
+        );
+        // Play's own gate answers both devices the same way.
+        let gate = |request| {
+            TranscodeManager::fel_gate(
+                true,
+                q::verdict_for(snapshot.probe_json.as_deref(), request),
+            )
+        };
+        assert!(matches!(
+            gate(&targets[0]),
+            crate::transcode::FelGate::Serve
+        ));
+        assert!(matches!(
+            gate(&targets[1]),
+            crate::transcode::FelGate::Measure
+        ));
+
+        // A node that cannot rebuild it, unless a peer can.
+        let software = manager("software", Default::default());
+        for (peer, answer) in [
+            (false, Some(FelAnswer::Declined(FelDecline::NoEncoder))),
+            (true, None),
+        ] {
+            assert_eq!(
+                software
+                    .native_fel_outlook(&snapshot, Some(&caps), copy, peer)
+                    .await,
+                answer
+            );
+        }
+        // Nor does a probe that names no recipe hide it.
+        let mut unread = snapshot.clone();
+        let mut document = probe.clone();
+        document["streams"][0]
+            .as_object_mut()
+            .expect("video stream")
+            .remove("start_pts");
+        unread.probe_json = Some(document.to_string());
+        for (manager, answer) in [
+            (&software, Some(FelAnswer::Declined(FelDecline::NoEncoder))),
+            (&node, None),
+        ] {
+            assert_eq!(
+                manager
+                    .native_fel_outlook(&unread, Some(&caps), copy, false)
+                    .await,
+                answer
+            );
+        }
+
+        // A display that lists Dolby Vision without HDR10 (Android sends no PQ
+        // for it) still gets the 8.1 copy, but Play finds no decoder entry for
+        // the rebuilt picture, on this node or a peer.
+        caps.video[0].present = vec![plurx_core::playback::Transfer::Sdr];
+        for peer in [false, true] {
+            assert_eq!(
+                node.native_fel_outlook(&snapshot, Some(&caps), copy, peer)
+                    .await,
+                Some(FelAnswer::Declined(FelDecline::Device))
+            );
+        }
     }
 
     #[tokio::test]
@@ -4572,6 +4871,76 @@ mod snapshot_catalog_regression {
         );
     }
 
+    /// 2026-12-28, Breaking Dawn Part 2: a start that left the soundtrack to
+    /// the server had its finished FEL successor withdrawn, because the trial
+    /// named track 0 and the kept query still named none.
+    #[test]
+    fn a_processed_trial_keeps_a_query_that_names_the_soundtrack_it_resolved() {
+        let original: SessionRequest = serde_json::from_value(serde_json::json!({
+            "file_id": 1, "playback_id": "unnamed-soundtrack", "automatic": true,
+            "kind": {"kind": "transcode", "height": 2160}, "start_seconds": 0.0,
+            "audio_offset_ms": 0, "hdr10": true, "presentation": "vod"
+        }))
+        .expect("bounded request");
+        assert_eq!(original.audio_index, None);
+        let caps: plurx_core::playback::DeviceCaps =
+            serde_json::from_value(serde_json::json!({"v": 2})).expect("caps");
+        let ask = ProcessedUpgradeAsk::accepted(
+            caps.clone(),
+            2160,
+            OutputGrade::Hdr10,
+            true,
+            crate::media_pool::QualityCatalogRequest {
+                file_id: 1,
+                source_size: 1,
+                source_mtime: 1,
+                caps: caps.clone(),
+                audio_index: None,
+                audio_offset_ms: 0,
+                audio_claim: None,
+                audio_delivery: None,
+                subtitle_burn: None,
+                presentation: Presentation::Vod,
+                copy_contract: Some((true, true, true)),
+            },
+        );
+        let trial = SessionRequest {
+            audio_index: Some(0),
+            ..original
+        };
+        let mut candidate = crate::transcode::continuous_test_candidate_context(
+            CandidateId::for_recipe_digest([4; 32]),
+            [4; 32],
+            2160,
+        )
+        .selected_candidate;
+        candidate.processed_dv = true;
+        let staged = |catalog_query| crate::media_sessions::CandidateCatalogContext {
+            caps: caps.clone(),
+            candidate: candidate.clone(),
+            binding: crate::media_pool::PlanningBinding {
+                generation: 1,
+                source_digest: "source".into(),
+            },
+            catalog_query,
+        };
+        assert!(
+            staged(ask.catalog_query.clone())
+                .validated_catalog_query(&trial, 1, 1)
+                .is_none(),
+            "the control exchange refuses a query that names another track"
+        );
+        let kept = staged(TranscodeManager::processed_trial_query(&ask, &trial))
+            .validated_catalog_query(&trial, 1, 1)
+            .expect("the staged recipe agrees with its own request");
+        assert_eq!(kept.audio_index, Some(0));
+        assert_eq!(
+            kept.copy_contract,
+            Some((true, true, true)),
+            "the original copy scope is kept"
+        );
+    }
+
     #[tokio::test]
     async fn serialized_processed_candidate_requires_new_admitted_qualification() {
         let base = crate::test_tempdir().expect("processed restore");
@@ -4921,6 +5290,40 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                 assert!(restored
                     .iter()
                     .any(|row| row.recipe_digest == copied.recipe_digest));
+                // Running out of time is "not known yet", never a verdict on
+                // the title or a request to rescan it.
+                let timed_out = manager
+                    .quality_catalog_from_snapshot_with_probe_policy(
+                        &snapshot,
+                        &copy_caps,
+                        None,
+                        0,
+                        None,
+                        Presentation::Vod,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        true,
+                        None,
+                    )
+                    .await;
+                assert!(timed_out.source_facts_pending);
+                let handle = Arc::new(std::fs::File::open(&media).expect("held source"));
+                let error = manager
+                    .probe_vod_source_with_budget(
+                        &snapshot.file,
+                        handle,
+                        Duration::from_millis(300),
+                        false,
+                        manager.decode_probe_identity.identity(),
+                    )
+                    .await
+                    .err()
+                    .expect("the slow held-source check runs out of time");
+                assert!(is_source_proof_pending_error(&error), "{error}");
+                assert!(vod_refusal(&error).is_none(), "{error}");
                 continue;
             }
             if case == "collection_error" {
@@ -4941,6 +5344,21 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                 assert!(
                     failed.iter().all(|row| row.route != CandidateRoute::Encode),
                     "a failed collection cannot offer an unstable CPU recipe"
+                );
+                let handle = Arc::new(std::fs::File::open(&media).expect("held source"));
+                let error = manager
+                    .probe_vod_source_once(
+                        &snapshot.file,
+                        handle,
+                        manager.decode_probe_identity.identity(),
+                    )
+                    .await
+                    .err()
+                    .expect("the refused held-source check fails");
+                assert_eq!(
+                    vod_refusal(&error).map(|(code, _)| code),
+                    Some("vod_source_rescan_required"),
+                    "a check that ran and failed still asks for a rescan"
                 );
                 std::fs::remove_file(probe_path.with_extension("blocked"))
                     .expect("restore collection");

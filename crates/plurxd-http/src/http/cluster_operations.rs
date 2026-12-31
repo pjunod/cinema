@@ -19,6 +19,9 @@ use plurx_core::cluster::membership_types::{
     ActivityPeer, ClusterNodeRecord, ClusterOperationCleanupOutcome, ClusterOperationLease,
     MembershipError, MembershipStatus, NodeRole, MAX_OPERATIONS_PEERS,
 };
+use plurx_core::cluster::replica_check::{
+    latest_report, ReplicaCheckReport, ReplicaCheckState, ReplicaMember, StoredCheck,
+};
 use plurx_core::cluster::replication_status::{
     DbSnapshotMetricsSnapshot, SnapshotTransportPhase, SnapshotTransportStatus, WalRuntimeState,
     WalStatusSnapshot,
@@ -42,6 +45,8 @@ use crate::serving_fence::{
     OwnedWorkCounts, OwnedWorkInventory, OwnedWorkUnknown, PlannedOutageFenceToken,
 };
 use crate::state::AppState;
+
+pub mod replacement;
 
 pub(crate) const INTERNAL_PATH: &str = "/api/v1/internal/cluster/operations-status";
 const AGGREGATE_TIMEOUT: Duration = plurx_core::cluster::timing::operations::AGGREGATE_TIMEOUT;
@@ -260,6 +265,10 @@ pub struct ClusterOperationsAggregate {
     pub verdict: RolloutVerdict,
     #[serde(default)]
     pub maintenance: Vec<MaintenanceEntryVerdict>,
+    /// The latest comparison of the nodes' databases; absent before the
+    /// first one and from older nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_check: Option<ReplicaCheckReport>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -344,7 +353,59 @@ pub(crate) async fn collect_aggregate(
         crate::media_pool::local_placement_refusal(&crate::media_pool::MediaPoolDeps::from(state));
     let peers = state.media_pool.placement_owner_reasons().await;
     annotate_placement(&mut aggregate, &state.node_id, local, &peers);
+    annotate_replica_check(&mut aggregate, &state.cluster.operations().replica_checks());
     Ok(aggregate)
+}
+
+/// Compare the stored replica checks for the current members and warn about
+/// each finding. A warning and not a blocker: a node with different rows must
+/// not stop the rollout that may carry its fix.
+fn annotate_replica_check(aggregate: &mut ClusterOperationsAggregate, checks: &[StoredCheck]) {
+    let members = aggregate
+        .membership
+        .nodes
+        .iter()
+        .map(|node| ReplicaMember {
+            node_id: &node.node_id,
+            is_voter: node.is_voter,
+            reachable: node.reachable,
+        })
+        .collect::<Vec<_>>();
+    let now_ms = i64::try_from(aggregate.observed_at_unix_ms).unwrap_or(i64::MAX);
+    let Some(report) = latest_report(checks, &members, now_ms) else {
+        return;
+    };
+    let warnings = &mut aggregate.verdict.warnings;
+    for mismatch in &report.mismatches {
+        let mut message = mismatch.summary();
+        if mismatch.check_id != report.check_id {
+            message.push_str("; found by an earlier check, and not compared since");
+        }
+        warning(
+            warnings,
+            "replica_rows_differ",
+            &message,
+            Some(&mismatch.node_id),
+        );
+    }
+    if !report.undecided_tables.is_empty() {
+        let message = format!(
+            "the voters hold different rows in {} and no version has a majority",
+            report.undecided_tables.join(", ")
+        );
+        warning(warnings, "replica_rows_undecided", &message, None);
+    }
+    if report.state == ReplicaCheckState::Incomplete {
+        for node_id in &report.missing_nodes {
+            warning(
+                warnings,
+                "replica_check_incomplete",
+                "this node's database was not compared in the latest replica content check",
+                Some(node_id),
+            );
+        }
+    }
+    aggregate.replica_check = Some(report);
 }
 
 /// Placement eligibility per node, from the ingress's own cache: the local
@@ -1008,6 +1069,7 @@ where
         nodes: observations,
         verdict,
         maintenance,
+        replica_check: None,
     }
 }
 
@@ -1318,40 +1380,46 @@ pub(crate) async fn cancel_restart(
     }
     let operations = state.cluster.operations();
     run_serialized_planned_outage_task(&operations, async move {
-        // This attempt has its own latch. Exact preparation guards use their
-        // own generations, so overlapping cleanup cannot overwrite or erase
-        // either owner.
-        let cancellation = state.cluster.operations().retain_restart_cancel();
-        if let Err(error) = release_current_restart_with_retry(
-            &state.cluster.operations(),
-            &node_id,
-            &state.shutdown,
-        )
-        .await
-        {
-            if !state.shutdown.is_cancelled() {
-                state
-                    .cluster
-                    .operations()
-                    .resolve_outage_release(cancellation);
-            }
-            return Err(error);
-        }
-        let active_sessions = local_owned_media_sessions(&state).await;
-        state
-            .cluster
-            .operations()
-            .cancel_restart_fence(cancellation, active_sessions)
-            .await;
-        let (active_sessions, owned_work, drain) = local_media_drain_snapshot(&state).await;
-        Ok(Json(restart_preparation_response(
-            &state.node_id,
-            active_sessions,
-            owned_work,
-            drain,
-        )))
+        cancel_restart_owned(&state, &node_id).await.map(Json)
     })
     .await
+}
+
+/// Release this node's restart claim and reopen admissions. The caller holds
+/// the planned-outage operation gate.
+async fn cancel_restart_owned(
+    state: &AppState,
+    node_id: &str,
+) -> Result<RestartPreparationResponse, ApiError> {
+    // This attempt has its own latch. Exact preparation guards use their
+    // own generations, so overlapping cleanup cannot overwrite or erase
+    // either owner.
+    let cancellation = state.cluster.operations().retain_restart_cancel();
+    if let Err(error) =
+        release_current_restart_with_retry(&state.cluster.operations(), node_id, &state.shutdown)
+            .await
+    {
+        if !state.shutdown.is_cancelled() {
+            state
+                .cluster
+                .operations()
+                .resolve_outage_release(cancellation);
+        }
+        return Err(error);
+    }
+    let active_sessions = local_owned_media_sessions(state).await;
+    state
+        .cluster
+        .operations()
+        .cancel_restart_fence(cancellation, active_sessions)
+        .await;
+    let (active_sessions, owned_work, drain) = local_media_drain_snapshot(state).await;
+    Ok(restart_preparation_response(
+        &state.node_id,
+        active_sessions,
+        owned_work,
+        drain,
+    ))
 }
 
 fn restart_preparation_response(
@@ -1519,6 +1587,10 @@ enum OwnedWorkScope {
 }
 
 /// These are original registered owners, not sampled CPU/RSS or a refund.
+///
+/// Call this only after `local_media_sessions`. A Live TV session with an
+/// unconfirmed FFmpeg is counted as an orphan before it leaves the session
+/// map, so sessions-then-orphans cannot miss it and the reverse order can.
 fn local_owned_work_inventory(state: &AppState, scope: OwnedWorkScope) -> OwnedWorkInventory {
     let read = || -> Result<OwnedWorkCounts, OwnedWorkUnknown> {
         #[cfg(target_os = "linux")]
@@ -1535,6 +1607,11 @@ fn local_owned_work_inventory(state: &AppState, scope: OwnedWorkScope) -> OwnedW
             legacy_reservations: pool.reservations,
             legacy_background_active: pool.background_active,
             background_heavy_held,
+            live_tv_unreaped_processes: match scope {
+                OwnedWorkScope::Full => state.live_tv.unreaped_processes(),
+                // Resuming keeps this process, and with it the orphan's owner.
+                OwnedWorkScope::MaintenanceResume => 0,
+            },
             ..OwnedWorkCounts::default()
         };
         if let Some(runtime) = state.resource_runtime.as_ref() {

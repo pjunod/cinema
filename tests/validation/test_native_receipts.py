@@ -31,19 +31,25 @@ class NativeReceiptTests(unittest.TestCase):
                     ('native_suite_complete', False),
                     ('runtime', 'com.apple.CoreSimulator.SimRuntime.tvOS-26-5'), ('xcode', 'other'),
                     ('xcode', 'Xcode 27.1\nBuild version 27A9275'),
+                    ('xcode', 'Xcode 27.2\nBuild version 27B52'),
+                    ('runtime', 'com.apple.CoreSimulator.SimRuntime.tvOS-27-2'),
                     ('test_summary', {'passedTests': 1, 'failedTests': 0, 'skippedTests': 1}),
                     ('command', ['xcodebuild', 'test'])]:
                 with self.subTest(key=key), self.assertRaises(ReceiptError):
                     native.verify_tv({**receipt, key: value}, 'a' * 40)
 
-    def test_the_retired_xcode_27_1_pin_is_neither_the_toolchain_nor_the_route(self):
-        # The standby moved to Xcode 27.2 on 2026-10-30. A receipt or a job from
-        # the 27.1 pin must not be adopted, and the receipt and routing pins
-        # must move together.
-        self.assertEqual(native.XCODE, 'Xcode 27.2\nBuild version 27B52')
-        self.assertEqual(native.RUNS_ON[-1], 'xcode-27.2')
-        self.assertNotIn('xcode-27.1', native.RUNS_ON)
-        self.assertEqual(native.RUNS_ON[:-1], ['self-hosted', 'macOS', 'ARM64', 'lab', 'apple'])
+    def test_the_retired_xcode_27_2_pin_is_neither_the_toolchain_nor_the_route(self):
+        # The pin moved from Xcode 27.2 to 27.3 on 2026-12-30. A receipt or a job
+        # from the 27.2 pin must not be adopted, and the receipt, runtime and
+        # routing pins must move together.
+        self.assertEqual(native.XCODE, 'Xcode 27.3\nBuild version 27C47')
+        self.assertEqual(native.RUNTIME, 'com.apple.CoreSimulator.SimRuntime.tvOS-27-3')
+        self.assertEqual(native.RUNS_ON, ['self-hosted', 'macOS', 'ARM64', 'lab', 'apple', 'xcode-27.3'])
+        workflow = (Path(__file__).resolve().parents[2] / '.forgejo/workflows/main-fast-lane.yml').read_text()
+        block = native.native_block(workflow)
+        self.assertIn(f"runs-on: [{', '.join(native.RUNS_ON)}]", block)
+        for line in native.XCODE.splitlines():
+            self.assertIn(f'grep -Fxq "{line}"', block)
 
     def test_archive_crc_duplicates_traversal_and_expansion_rejected(self):
         def archive(names):
@@ -81,6 +87,19 @@ class NativeReceiptTests(unittest.TestCase):
                 native.producer('a' * 40, 'b' * 40)
         with self.assertRaises(ReceiptError):
             native.native_block('  other_job:\n    run: make apple-tv-navigation-test\n')
+
+    def test_a_reviewed_earlier_fast_lane_job_is_a_producer(self):
+        def workflow(body):
+            return f'  apple_compile:\n    run: {body}\n'
+        digest = hashlib.sha256(workflow('reviewed').encode()).hexdigest()
+        for reviewed, accepted in (((digest,), True), ((), False)):
+            with self.subTest(accepted=accepted), patch.object(native, 'JOB_SHA256', reviewed), \
+                    patch.object(native, 'read_workflow', side_effect=[workflow('reviewed'), workflow('new')]):
+                if accepted:
+                    native.producer('old', 'now')
+                else:
+                    with self.assertRaisesRegex(ReceiptError, 'Unknown native workflow producer'):
+                        native.producer('old', 'now')
 
     def test_unchanged_input_proof_is_per_family(self):
         with patch.object(native, 'build_specs'), patch.object(native, 'regular_inputs'), \
@@ -160,7 +179,8 @@ class NativeReceiptTests(unittest.TestCase):
             self.assertEqual(native.origin(API(), artifact, {'repository': 1, 'pr': 13},
                                            'current', 20, tv_cases=True)['job'], 8)
             job['status'] = 'success'
-            for key, value in [('status', 'failure'), ('attempt', 2), ('repo_id', 2), ('runs_on', [])]:
+            for key, value in [('status', 'failure'), ('attempt', 2), ('repo_id', 2), ('runs_on', []),
+                               ('runs_on', native.RUNS_ON[:-1] + ['xcode-27.2'])]:
                 saved = job[key]
                 job[key] = value
                 with self.subTest(key=key), self.assertRaises(ReceiptError):
@@ -386,6 +406,8 @@ class NativeCaseReceiptTests(unittest.TestCase):
                 patch.object(native, 'full_source_digest', return_value='digest'):
             self.assertEqual(native.verify_tv_cases(receipt, self.log(), 'a' * 40), {'Suite/testOne'})
             for field, value in [('source_unchanged', False),
+                    ('xcode', 'Xcode 27.2\nBuild version 27B52'),
+                    ('runtime', native.RUNTIME.replace('27-3', '27-2')),
                     ('test_summary', {'passedTests': 2, 'failedTests': 0, 'skippedTests': 0}),
                     ('case_results', {'Suite/testOne': 'passed', 'Suite/testTwo': 'passed'})]:
                 with self.subTest(field=field), self.assertRaises(ReceiptError):
@@ -532,11 +554,13 @@ class NativeCaseReceiptTests(unittest.TestCase):
         historical = 'clients/apple/UITests/TVNavigationTestCase.swift'
         meridian = 'clients/apple/Tests/MeridianTests.swift'
         timeline = 'clients/apple/UITests/TVPlaybackNavigationTests.swift'
+        recording = 'clients/apple/UITests/TVDvrNavigationTests.swift'
         affected = {
             shared: {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'},
             historical: native.HISTORICAL_FIXTURE_INVALIDATIONS,
             meridian: set(),
             timeline: {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'},
+            recording: {'TVDvrNavigationTests/testRuleOptionsTakeFocusFromAPressMadeWhileTheyOpen'},
         }
         for path, journeys in affected.items():
             self.assertEqual(list(native.FIXTURE_TRANSITIONS[path].values()), [journeys], path)
@@ -549,7 +573,7 @@ class NativeCaseReceiptTests(unittest.TestCase):
                     hashlib.sha256(contents(path, 'new')).hexdigest()): journeys}
             for path, journeys in affected.items()
         }
-        for changed in ({shared}, {meridian}, {timeline}, set(affected)):
+        for changed in ({shared}, {meridian}, {timeline}, {recording}, set(affected)):
             def tree(*args):
                 return ''.join(
                     f"100644 blob {('b' if args[-1] == 'new' and path in changed else 'a') * 40}\t{path}\0"
@@ -740,7 +764,8 @@ class QualificationReceiptTests(unittest.TestCase):
 
     def test_the_log_must_show_the_checkout_of_this_source(self):
         for old, new in ((HEAD, 'e' * 40), ('git log -1 --format=%H', 'git status'),
-                         ('Build version 27B52', 'Build version 27A1'),
+                         ('Xcode 27.3\nBuild version 27C47', 'Xcode 27.2\nBuild version 27B52'),
+                         ('Build version 27C47', 'Build version 27A1'),
                          ('tv-navigation-10-1 has', 'tv-navigation-11-1 has')):
             forge = Forge()
             forge.log = forge.log.replace(old, new)

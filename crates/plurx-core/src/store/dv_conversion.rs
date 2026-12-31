@@ -443,6 +443,16 @@ pub struct DvConversionCandidate {
     pub state: DvConversionState,
 }
 
+/// A committed conversion and what tells it from an earlier one of its file:
+/// a new attempt has other times, and a moved film another folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DvCommittedCleanup {
+    pub file_id: i64,
+    pub path: String,
+    pub queued_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct DvConversionProgress {
     pub eligible: i64,
@@ -537,14 +547,15 @@ pub trait DvConversionStore: Send + Sync + 'static {
         limit: i64,
     ) -> Result<Vec<DvConversionCandidate>, StoreError>;
 
-    /// Return the next guardless terminal conversion whose owned scratch may
+    /// Return the next guardless terminal conversions whose owned scratch may
     /// need crash-convergent cleanup. Guarded commits deliberately retain their
     /// scratch until the non-cascading guard lifecycle becomes orphaned. The
     /// caller wraps by retrying from zero.
-    async fn dv_committed_cleanup_candidate(
+    async fn dv_committed_cleanup_candidates(
         &self,
         after_file_id: i64,
-    ) -> Result<Option<i64>, StoreError>;
+        limit: i64,
+    ) -> Result<Vec<DvCommittedCleanup>, StoreError>;
 
     /// Read the guard linked to the current conversion attempt for `file_id`.
     /// An unlinked orphan with a reused integer file id is intentionally not
@@ -639,12 +650,53 @@ pub trait DvConversionStore: Send + Sync + 'static {
 
     async fn delete_dv_recovery_guard(&self, guard_id: &str) -> Result<bool, StoreError>;
 
+    /// The unfinished conversions whose row went with their film's, after a
+    /// file id and path, at most [`super::DV_LOST_CONVERSION_READ_MAX`].
+    async fn dv_lost_conversions(
+        &self,
+        after: (i64, &str),
+        limit: i64,
+        only_problems: bool,
+    ) -> Result<Vec<super::DvLostConversion>, StoreError>;
+
+    /// Forget a lost conversion, or say what keeps it from being settled.
+    async fn settle_dv_lost_conversion(
+        &self,
+        file_id: i64,
+        source_path: &str,
+        problem: Option<&str>,
+    ) -> Result<bool, StoreError>;
+
+    /// Undo [`Self::begin_dv_recovery_guard`] for a `verified` row whose
+    /// publication has moved nothing yet: unlink its intent and drop it.
+    async fn retire_dv_recovery_guard_intent(
+        &self,
+        file_id: i64,
+        guard_id: &str,
+    ) -> Result<bool, StoreError>;
+
+    /// Say on a row that is not finished why it waits; `None` clears it.
+    async fn note_dv_conversion_held(
+        &self,
+        file_id: i64,
+        reason: Option<&str>,
+    ) -> Result<bool, StoreError>;
+
     async fn mark_dv_conversion_failed(
         &self,
         file_id: i64,
         error: &str,
         finished_at_ms: i64,
     ) -> Result<bool, StoreError>;
+}
+
+/// Why an original was kept against the setting. A commit clears every other
+/// reason that a row gave while it was unfinished.
+pub const DV_ORIGINAL_KEPT_ANYWAY: &str = "The original was kept although the setting is off: this library's filesystem has no rename that never replaces a file, and without it no original is deleted";
+
+/// A held reason as both backends store it, bounded like a failure's.
+pub(crate) fn held_reason(reason: Option<&str>) -> Option<String> {
+    reason.map(|reason| reason.chars().take(4096).collect())
 }
 
 pub(crate) fn validate_recovery_guard_identity(

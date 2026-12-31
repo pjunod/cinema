@@ -462,7 +462,11 @@ enum LiveTvGuideReducer {
     static let stationLogoMaxLength = 512
 
     static func stationLogoURL(_ guide: LiveTvGuide?, channelId: String) -> String? {
-        guard let value = channel(guide, channelId)?.imageUrl, !value.isEmpty else { return nil }
+        guideArtworkURL(channel(guide, channelId)?.imageUrl)
+    }
+
+    private static func guideArtworkURL(_ raw: String?) -> String? {
+        guard let value = raw, !value.isEmpty else { return nil }
         let scalars = value.unicodeScalars
         guard scalars.count <= stationLogoMaxLength,
               scalars.allSatisfy({ (0x21...0x7E).contains($0.value) }) else { return nil }

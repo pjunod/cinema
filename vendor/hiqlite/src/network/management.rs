@@ -31,6 +31,33 @@ macro_rules! membership_params {
     ($($value:expr),* $(,)?) => { vec![$(crate::Param::from($value)),*] };
 }
 
+/// Asks only that a membership already in place be proved and its intent
+/// released. The repeat of a lost request carries it, so that a member removed
+/// in the meantime is not proposed again. Checked under `raft_lock`.
+pub const HEADER_NAME_RECONCILE_MEMBERSHIP: &str = "X-RECONCILE-MEMBERSHIP";
+
+async fn refuse_reconciling_absent_member(
+    state: &AppStateExt,
+    raft_type: &RaftType,
+    headers: &HeaderMap,
+    node: &Node,
+    voter: bool,
+) -> Result<(), Error> {
+    if !headers.contains_key(HEADER_NAME_RECONCILE_MEMBERSHIP) {
+        return Ok(());
+    }
+    let metrics = helpers::get_raft_metrics(state, raft_type).await;
+    let members = &metrics.membership_config;
+    if members.membership().get_node(&node.id) == Some(node)
+        && (!voter || members.voter_ids().any(|id| id == node.id))
+    {
+        return Ok(());
+    }
+    Err(Error::Config(
+        "the membership to reconcile is not in place".into(),
+    ))
+}
+
 /// A committed SQL intent freezes the admission evidence until a separate
 /// committed membership entry reaches the requested outcome. Errors deliberately
 /// retain the intent; elapsed time is never evidence that an ambiguous Raft
@@ -195,6 +222,29 @@ async fn sharing_membership_claim(
     }))
 }
 
+/// The metrics once they show at least `read` applied. OpenRaft publishes them
+/// at the end of a core turn, but answers proposals and `ensure_linearizable`
+/// within one. A snapshot read right after either can predate the entry that
+/// was just applied.
+#[cfg(feature = "sqlite")]
+async fn metrics_applied_to(
+    mut metrics: tokio::sync::watch::Receiver<openraft::RaftMetrics<u64, Node>>,
+    read: Option<u64>,
+) -> Result<openraft::RaftMetrics<u64, Node>, Error> {
+    let current = metrics
+        .wait_for(|current| {
+            current.running_state.is_err()
+                || current.last_applied.as_ref().map(|applied| applied.index) >= read
+        })
+        .await
+        .map_err(|_| Error::Error("Raft stopped before publishing its applied index".into()))?
+        .clone();
+    match &current.running_state {
+        Ok(()) => Ok(current),
+        Err(error) => Err(Error::Error(error.to_string().into())),
+    }
+}
+
 #[cfg(feature = "sqlite")]
 async fn sharing_membership_finish(
     state: &AppStateExt,
@@ -205,8 +255,12 @@ async fn sharing_membership_finish(
     let Some(intent) = intent else {
         return Ok(());
     };
-    state.raft_db.raft.ensure_linearizable().await?;
-    let metrics = state.raft_db.raft.metrics().borrow().clone();
+    let read = state.raft_db.raft.ensure_linearizable().await?;
+    let metrics = metrics_applied_to(
+        state.raft_db.raft.metrics(),
+        read.map(|log_id| log_id.index),
+    )
+    .await?;
     let applied_membership =
         metrics
             .membership_config
@@ -342,6 +396,7 @@ pub(crate) async fn add_learner(
     info!("{:?} requests to be added as {:?} Learner", node, raft_type);
     let lock = state.raft_lock.lock().await;
     are_we_leader(&state, &raft_type).await?;
+    refuse_reconciling_absent_member(&state, &raft_type, &headers, &node, false).await?;
     #[cfg(feature = "sqlite")]
     let sharing_intent = sharing_membership_claim(&state, &raft_type, &node, "learner").await?;
     let nid = node.id;
@@ -410,12 +465,12 @@ pub(crate) async fn become_member(
 
     let lock = state.raft_lock.lock().await;
     are_we_leader(&state, &raft_type).await?;
-    #[cfg(feature = "sqlite")]
     let node = Node {
         id: payload.node_id,
         addr_api: payload.addr_api.clone(),
         addr_raft: payload.addr_raft.clone(),
     };
+    refuse_reconciling_absent_member(&state, &raft_type, &headers, &node, true).await?;
     info!("{:?} Node membership request: {:?}", raft_type, payload);
 
     let mut metrics = helpers::get_raft_metrics(&state, &raft_type).await;
@@ -870,6 +925,43 @@ pub(crate) async fn snapshot_transport_sqlite(
         HeaderValue::from_static("private, no-store"),
     );
     Ok(response)
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod applied_metrics_tests {
+    use super::*;
+    use openraft::{CommittedLeaderId, LogId, RaftMetrics};
+
+    fn applied(index: u64) -> RaftMetrics<u64, Node> {
+        let mut metrics = RaftMetrics::new_initial(1);
+        metrics.last_applied = Some(LogId::new(CommittedLeaderId::new(1, 1), index));
+        metrics
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_membership_outcome_waits_for_metrics_that_show_it_applied() {
+        let (publish, metrics) = tokio::sync::watch::channel(applied(180));
+        let outcome = tokio::spawn(metrics_applied_to(metrics.clone(), Some(181)));
+        time::sleep(Duration::from_secs(1)).await;
+        assert!(!outcome.is_finished(), "answered from stale metrics");
+        publish.send(applied(181)).expect("waiting outcome");
+        let current = outcome
+            .await
+            .expect("outcome task")
+            .expect("applied metrics");
+        assert_eq!(current.last_applied.expect("applied entry").index, 181);
+
+        // A core that stops never reaches the index; waiting would never end.
+        let outcome = tokio::spawn(metrics_applied_to(metrics.clone(), Some(182)));
+        let mut stopped = applied(181);
+        stopped.running_state = Err(openraft::error::Fatal::Stopped);
+        publish.send(stopped).expect("waiting outcome");
+        assert!(outcome.await.expect("outcome task").is_err());
+        publish.send(applied(181)).expect("waiting outcome");
+        let outcome = tokio::spawn(metrics_applied_to(metrics, Some(182)));
+        drop(publish);
+        assert!(outcome.await.expect("outcome task").is_err());
+    }
 }
 
 #[cfg(test)]

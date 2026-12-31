@@ -32,11 +32,11 @@ requires = "Linux disposable CGNAT namespace; PLURX_SHARING_FIXTURE_IP"
 command = "PLURX_SHARING_FIXTURE_IP=100.127.89.2 cargo test --locked -p plurxd-http --lib http::shared_receiver_fixture::sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b -- --ignored --exact --nocapture"
 
 [[fixtures]]
-test = "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_busy_preserves_same_native_session"
+test = "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_reuses_session_admission"
 owner = "sharing"
-reason = "Pinned B and Source voters must exercise real Native-caption 429 and 422 responses and recover the same session; this operator fixture requires an isolated Linux CGNAT namespace."
+reason = "Pinned B and Source voters verify a caption-only 422 and a first uncached native caption served by the existing session at zero new software capacity; this fixture requires an isolated Linux CGNAT namespace."
 requires = "Linux disposable CGNAT namespace with 100.127.89.2 assigned; PLURX_SHARING_FIXTURE_IP"
-command = "PLURX_SHARING_FIXTURE_IP=100.127.89.2 cargo test --locked -p plurxd-http --lib http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_busy_preserves_same_native_session -- --ignored --exact --nocapture"
+command = "PLURX_SHARING_FIXTURE_IP=100.127.89.2 cargo test --locked -p plurxd-http --lib http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_reuses_session_admission -- --ignored --exact --nocapture"
 
 [[fixtures]]
 test = "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_and_logs_one_stage"
@@ -88,13 +88,6 @@ requires = "Linux disposable CGNAT namespace; PLURX_SHARING_FIXTURE_IP"
 command = "PLURX_SHARING_FIXTURE_IP=100.127.88.2 cargo test --locked -p plurxd-http --lib http::tests::sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart -- --ignored --exact --nocapture"
 
 [[fixtures]]
-test = "crates/plurxd/tests/sharing_daemon_restart.rs::sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart"
-owner = "sharing"
-reason = "Separate shipped daemon processes require a disposable CGNAT namespace and persistent fixture stores."
-requires = "Unix disposable CGNAT namespace; PLURX_SHARING_FIXTURE_IP"
-command = "PLURX_SHARING_FIXTURE_IP=100.127.88.2 cargo test --locked -p plurxd --test sharing_daemon_restart sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart -- --ignored --exact --nocapture"
-
-[[fixtures]]
 test = "crates/plurxd-http/src/http/sharing_start_decode.rs::http::sharing_start_decode::tests::sharing_start_transport_pinned_source_h1_and_receiver_h1_h2_preserve_raw_envelope"
 owner = "sharing"
 reason = "Mock Source actor envelope uses real pinned Source H1 and B H1/H2 transport in a disposable CGNAT namespace."
@@ -114,6 +107,13 @@ owner = "sharing"
 reason = "Authenticated Source and B authority requires a real pinned peer in a disposable CGNAT namespace."
 requires = "Linux disposable CGNAT namespace; PLURX_SHARING_FIXTURE_IP"
 command = "PLURX_SHARING_FIXTURE_IP=100.127.89.2 cargo test --locked -p plurxd-http --lib http::shared_library::tests::sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_scope -- --ignored --exact --nocapture"
+
+[[fixtures]]
+test = "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_continue_and_detail_name_an_episodes_series_from_a_pinned_source"
+owner = "sharing"
+reason = "Naming a shared episode's series reads its season and show from a real pinned Source, which requires a disposable CGNAT namespace."
+requires = "Linux disposable CGNAT namespace; PLURX_SHARING_FIXTURE_IP"
+command = "PLURX_SHARING_FIXTURE_IP=100.127.89.2 cargo test --locked -p plurxd-http --lib http::shared_library::tests::sharing_continue_and_detail_name_an_episodes_series_from_a_pinned_source -- --ignored --exact --nocapture"
 
 [[fixtures]]
 test = "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_admin_pinned_library_read_bootstraps_empty_matrix_and_fences_connection"

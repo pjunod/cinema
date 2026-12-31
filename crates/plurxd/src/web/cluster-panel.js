@@ -701,7 +701,7 @@
   function clusterOwnedWorkDetails(inventory){
     if(inventory?.state!=="known"||!inventory.counts) return [];
     const counts=inventory.counts, details=[];
-    for(const [field,label] of [
+    for(const [field,label,plural=`${label}s`] of [
       ["registered_adaptive_attempts","adaptive playback attempt"],
       ["planning_metadata_roles","metadata planning task"],
       ["native_producer_roles","native producer"],
@@ -710,9 +710,10 @@
       ["legacy_software_threads","software thread"],
       ["legacy_live_waiters","waiting playback request"],
       ["legacy_reservations","resource reservation"],
+      ["live_tv_unreaped_processes","stopping live TV process","stopping live TV processes"],
     ]){
       const count=counts[field];
-      if(Number.isSafeInteger(count)&&count>0) details.push(`${count} ${label}${count===1?"":"s"}`);
+      if(Number.isSafeInteger(count)&&count>0) details.push(`${count} ${count===1?label:plural}`);
     }
     if(counts.legacy_background_active===true) details.push("background work active");
     if(counts.background_heavy_held===true) details.push("heavy-work slot held");
@@ -1154,6 +1155,16 @@
         tone:ready?"":"warn",state:ready?"Ready":!recovery.quorum_available?"Blocked · no voter majority":lifecycle?"Blocked · membership change":"Blocked · no caught-up follower",
         text:ready?"Asks a caught-up follower to campaign. Raft still chooses the winner; writes pause briefly.":blocked(why),
         action:`<button class="ghost sm" ${ready?"":"disabled"} onclick="openElectionDialog()">Force election…</button>`});
+    }
+    const check=ops&&!ops.unavailable&&ops.replica_check;
+    if(check){
+      const age=clusterOperationAge(Math.max(0,ops.observed_at_unix_ms-check.requested_at_ms));
+      const differ=(check.mismatches||[]).length, undecided=(check.undecided_tables||[]).length;
+      const findings=(verdict&&verdict.warnings||[]).filter(f=>String(f.code).startsWith("replica_"));
+      rows.push({id:"replicas",title:"Database comparison",line:"Compares every node's database once a day.",
+        tone:findings.length?"warn":check.state==="complete"?"good":"",signature:signature(findings),
+        state:check.state==="running"?"Comparing…":`${differ?`${differ} node${differ===1?"":"s"} differ${differ===1?"s":""}`:undecided?"Voters disagree":check.state==="complete"?"All equal":"Incomplete"} · ${age}`,
+        text:`${check.compared_nodes.length} node${check.compared_nodes.length===1?"":"s"} compared in the check started ${age}.`+findingList(findings),action:""});
     }
     rows.push({id:"diagnostics",title:"Diagnostics",text:"Support bundle and roster snapshot for a report.",
       action:`<button class="ghost sm" onclick="downloadClusterSupportBundle(this)">Support bundle</button><button class="ghost sm" onclick="downloadClusterDiagnostics()">Roster snapshot</button>`});

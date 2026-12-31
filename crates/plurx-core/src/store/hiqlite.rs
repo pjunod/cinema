@@ -2283,16 +2283,20 @@ impl HiqliteAuthStore {
     pub(super) async fn credential_mutation(
         &self,
         method: &'static str,
-        statements: Vec<(&'static str, Params)>,
+        statements: Vec<(impl Into<Cow<'static, str>>, Params)>,
     ) -> Result<Vec<usize>, StoreError> {
+        let statements = statements
+            .into_iter()
+            .map(|(sql, params)| (sql.into(), params))
+            .collect::<Vec<(Cow<'static, str>, Params)>>();
         for (sql, _) in &statements {
             validate_sql(sql)?;
         }
         let statement_count = statements.len();
         let mut transaction = Vec::with_capacity(statement_count + 2);
-        transaction.push((CREDENTIAL_MUTATION_INTENT_BEGIN_SQL, params!()));
+        transaction.push((CREDENTIAL_MUTATION_INTENT_BEGIN_SQL.into(), params!()));
         transaction.extend(statements);
-        transaction.push((CREDENTIAL_MUTATION_INTENT_END_SQL, params!()));
+        transaction.push((CREDENTIAL_MUTATION_INTENT_END_SQL.into(), params!()));
         let results = self
             .client()
             .txn(method, transaction)
@@ -2306,6 +2310,60 @@ impl HiqliteAuthStore {
             ));
         }
         Ok(results[1..=statement_count].to_vec())
+    }
+
+    /// Delete one account in the transaction that also ends its access. See
+    /// `adaptive_resource_attempts::owner_retirement` for what an account with
+    /// adaptive playback history needs. `delete` binds the user ID as `$1`.
+    async fn delete_user_row(
+        &self,
+        method: &'static str,
+        id: i64,
+        delete: &'static str,
+        params: Params,
+    ) -> Result<bool, StoreError> {
+        use super::adaptive_resource_attempts::owner_retirement as retirement;
+        use super::adaptive_resource_attempts::schema::OutageFence::Replicated;
+
+        let ledger = self.adaptive_ledger(method).await?;
+        let has_history = ledger == retirement::RECOGNIZED
+            && one_count(
+                self.client()
+                    // authority: only an account with retained history detaches the fences.
+                    .query_consistent_map::<CountRow, _>(
+                        method,
+                        retirement::HAS_HISTORY,
+                        params!(id),
+                    )
+                    .await?,
+            )? == 1;
+        let plan = retirement::plan(Replicated, ledger, has_history, delete);
+        let position = plan.before.len();
+        let statements = plan
+            .before
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .chain([(plan.delete, params)])
+            .chain(plan.after.into_iter().map(|sql| (sql, params!())))
+            .collect();
+        Ok(self.credential_mutation(method, statements).await?[position] > 0)
+    }
+
+    /// See `adaptive_resource_attempts::owner_retirement::ledger_sql`.
+    async fn adaptive_ledger(&self, method: &'static str) -> Result<i64, StoreError> {
+        use super::adaptive_resource_attempts::owner_retirement as retirement;
+        use super::adaptive_resource_attempts::schema::OutageFence::Replicated;
+
+        one_count(
+            self.client()
+                // authority: the committed ledger shape selects the delete transaction.
+                .query_consistent_map::<CountRow, _>(
+                    method,
+                    retirement::ledger_sql(Replicated),
+                    params!(),
+                )
+                .await?,
+        )
     }
 
     /// Reset attempted client-call accounting before a validation workload.
@@ -2777,6 +2835,8 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_delegation_schema(admission)),
         |store, admission, _| Box::pin(store.install_dispatch_turns(admission)),
         |store, admission, _| Box::pin(store.install_scan_request_v2_schema(admission)),
+        // After every table it reads for accounts deleted before it.
+        |store, admission, _| Box::pin(store.install_user_identity_schema(admission)),
         |store, admission, _| Box::pin(store.install_custody_retention_schema(admission)),
         |store, admission, _| Box::pin(store.install_fragment_publication_schema(admission)),
         |store, admission, _| Box::pin(store.install_offloaded_schema(admission)),
@@ -2813,12 +2873,16 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_subtitle_translation_indexes(admission)),
         |store, admission, _| Box::pin(store.install_waiter_consumer_index(admission)),
         |store, admission, _| Box::pin(store.install_dv_active_area_schema(admission)),
+        |store, admission, _| Box::pin(store.install_dv_lost_conversions_schema(admission)),
         |store, admission, _| Box::pin(store.install_maintenance_indexes(admission)),
+        |store, admission, _| Box::pin(store.install_queue_upkeep(admission)),
         // Binge first: the version-2 watch-signal triggers read its tables.
         |store, admission, _| Box::pin(store.install_binge_schema(admission)),
         |store, admission, _| Box::pin(store.install_watch_signal_schema(admission)),
         |store, admission, _| Box::pin(store.install_subtitle_engine_receipts_schema(admission)),
         |store, admission, _| Box::pin(store.install_reader_turn_schema(admission)),
+        // After dispatch, whose publication trigger marks the requests ready.
+        |store, admission, _| Box::pin(store.install_analysis_ready_interest(admission)),
     ];
 
     /// `fresh` is true only while bootstrapping a new cluster.
@@ -4977,6 +5041,65 @@ impl HiqliteAuthStore {
         ))
     }
 
+    /// The user-identity extension: its table, triggers and marker. `None` when
+    /// none exist, `Some(true)` when all match exactly and the marker is
+    /// committed; a partial shape is refused.
+    async fn user_identity_shape(&self) -> Result<Option<bool>, StoreError> {
+        let expected = super::user_identity::schema_objects()?;
+        let names = super::user_identity::object_name_list();
+        // authority: the user-identity objects must match the committed extension exactly before the shape is trusted.
+        let installed=self.client().query_consistent_map::<RemoteShapeRow,_>("user_identity_shape", format!("SELECT name,COALESCE(sql,'') AS sql FROM sqlite_master WHERE name IN ({names}) ORDER BY name"),params!()).await?;
+        if installed.is_empty() {
+            return Ok(None);
+        }
+        if installed.len() != expected.len()
+            || installed
+                .iter()
+                .zip(&expected)
+                .any(|(row, (name, sql))| row.name != *name || row.sql != *sql)
+        {
+            return Err(StoreError::Migration(
+                "user identity extension has incompatible shape".into(),
+            ));
+        }
+        let marker = self
+            .client()
+            // authority: the committed marker closes the extension; shape alone is not admission.
+            .query_consistent_map::<CountRow, _>(
+                "user_identity_shape",
+                "SELECT count(*) AS count FROM user_identity_schema marker JOIN user_identity_r1 mark USING(singleton) WHERE marker.singleton=1 AND marker.version>=1",
+                params!(),
+            )
+            .await?;
+        Ok(Some(matches!(marker.as_slice(),[row] if row.count==1)))
+    }
+
+    async fn install_user_identity_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        match self.user_identity_shape().await? {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                return Err(StoreError::Migration("user identity marker missing".into()))
+            }
+            None => {}
+        }
+        let raced=format!("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ({})) THEN 1 ELSE json('user identity extension raced') END",super::user_identity::object_name_list());
+        let mut statements = vec![(raced, params!())];
+        statements
+            .extend(super::user_identity::statements().map(|sql| (sql.to_owned(), params!())));
+        admit_schema_migration(admission)?;
+        let attempt = self.schema_migration_transaction(statements).await;
+        if self.user_identity_shape().await? == Some(true) {
+            return Ok(());
+        }
+        attempt?;
+        Err(StoreError::Migration(
+            "user identity extension did not settle".into(),
+        ))
+    }
+
     /// The fresh-index-files extension: its table, index, triggers and
     /// marker. `None` when none exist, `Some(true)` when all match exactly
     /// and the marker is committed; a partial shape is refused.
@@ -6439,8 +6562,9 @@ impl HiqliteAuthStore {
     }
 
     /// The queue maintenance indexes standalone SQLite adds as v168. Indexes
-    /// change no rows and no query names one, so a catalog without them
-    /// gives the same results, only more slowly.
+    /// change no rows. Only the queue upkeep command names any, and it is not
+    /// used on a catalog without them, so such a catalog gives the same
+    /// results, only more slowly.
     async fn install_maintenance_indexes(
         &self,
         admission: SchemaMigrationAdmission<'_>,
@@ -6506,6 +6630,94 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "reader turn schema install did not settle".into(),
+        ))
+    }
+
+    async fn has_queue_upkeep(&self) -> Result<bool, StoreError> {
+        let expected = super::background_queue_upkeep::objects();
+        let statements =
+            serde_json::to_string(&expected.iter().map(|(_, _, sql)| *sql).collect::<Vec<_>>())
+                .map_err(|error| StoreError::Task(error.to_string()))?;
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the command must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "has_queue_upkeep",
+                "SELECT count(*) AS count FROM sqlite_master WHERE sql IN (SELECT value FROM json_each($1))",
+                params!(statements),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == expected.len() as i64))
+    }
+
+    /// The queue upkeep command standalone SQLite adds as v180. Its searches
+    /// name two maintenance indexes, so it follows them.
+    async fn install_queue_upkeep(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_queue_upkeep().await? {
+            return Ok(());
+        }
+        // Objects of the same name with other text are replaced in the same
+        // transaction. The table keeps no rows, and dropping it drops its
+        // triggers.
+        let statements = std::iter::once("DROP TABLE IF EXISTS queue_upkeep_commands")
+            .chain(
+                super::background_queue_upkeep::objects()
+                    .into_iter()
+                    .map(|(_, _, sql)| sql),
+            )
+            .map(|sql| validate_sql(sql).map(|()| (sql, params!())))
+            .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction(statements).await;
+        if self.has_queue_upkeep().await? {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "queue upkeep install did not settle".into(),
+        ))
+    }
+
+    async fn has_analysis_ready_interest(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the trigger must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "has_analysis_ready_interest",
+                "SELECT count(*) AS count FROM sqlite_master WHERE type='trigger' AND sql=$1",
+                params!(super::analysis_ready_interest::statements()[0]),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == 1))
+    }
+
+    /// The trigger standalone SQLite adds as v181, with its one-time repair of
+    /// rows stranded before it.
+    async fn install_analysis_ready_interest(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_analysis_ready_interest().await? {
+            return Ok(());
+        }
+        let statements =
+            std::iter::once("DROP TRIGGER IF EXISTS analysis_ready_settles_build_interest")
+                .chain(super::analysis_ready_interest::statements())
+                .map(|sql| validate_sql(sql).map(|()| (sql, params!())))
+                .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction(statements).await;
+        if self.has_analysis_ready_interest().await? {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "analysis ready interest install did not settle".into(),
         ))
     }
 
@@ -6697,6 +6909,49 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "DV active-area schema install did not settle".into(),
+        ))
+    }
+
+    async fn has_dv_lost_conversions_schema(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: verify the committed record table and its delete triggers before any deletion relies on them.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "dv_lost_conversions_schema",
+                super::dv_lost_conversions::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|row| (row.name, row.sql))
+            .collect::<Vec<_>>();
+        super::dv_lost_conversions::has_schema(&shape)
+    }
+
+    /// The record that a deletion leaves of an unfinished Dolby Vision
+    /// conversion: an additive table and its delete triggers. Every replica
+    /// runs the triggers, whichever node asked for the deletion.
+    async fn install_dv_lost_conversions_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_dv_lost_conversions_schema().await? {
+            return Ok(());
+        }
+        let statements = super::dv_lost_conversions::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.has_dv_lost_conversions_schema().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "lost DV conversion schema install did not settle".into(),
         ))
     }
 
@@ -8082,7 +8337,7 @@ impl HiqliteAuthStore {
             guard,
             params!(marker, rows[0].protocol_min, rows[0].protocol_max, before),
         )];
-        statements.extend(plan.into_iter().map(|sql| (sql, params!())));
+        statements.extend(plan.iter().cloned().map(|sql| (sql, params!())));
         statements.push((post, params!(expected.clone())));
         if fail_before_stamp {
             statements.push((
@@ -8117,15 +8372,9 @@ impl HiqliteAuthStore {
         let Some(failure) = failure else {
             return Ok(());
         };
-        // A concurrently accepted identical bridge is success only when BOTH
-        // its final marker and exact schema are durable. Preserve the original
-        // transaction error for all other outcomes, including failed rereads.
+        // Preserve the original transaction failure if the reread or proof fails.
         if let Ok(current) = self.read_lineage_snapshot().await {
-            if current.compatibility.schema_version == BRIDGED_LINEAGE_SCHEMA_VERSION
-                && current.compatibility.protocol_min == rows[0].protocol_min
-                && current.compatibility.protocol_max == rows[0].protocol_max
-                && current.fingerprint == expected
-            {
+            if current.confirms_bridge(&rows[0], &expected, &objects, &plan) {
                 return Ok(());
             }
         }
@@ -8851,10 +9100,17 @@ impl HiqliteAuthStore {
             ),
             ("DELETE FROM sharing_endpoint_manifest".into(), params!()),
             ("DELETE FROM libraries WHERE true".to_owned(), params!()),
+            // Last: the deletions above leave these.
+            ("DELETE FROM dv_lost_conversions".to_owned(), params!()),
             (CREDENTIAL_MUTATION_INTENT_BEGIN_SQL.to_owned(), params!()),
             ("DELETE FROM tokens WHERE true".to_owned(), params!()),
             ("DELETE FROM api_keys".to_owned(), params!()),
             ("DELETE FROM users".to_owned(), params!()),
+            // An emptied fixture is a new database, not one with deletions.
+            (
+                "UPDATE user_identity_r1 SET retired_through=0".to_owned(),
+                params!(),
+            ),
             (CREDENTIAL_MUTATION_INTENT_END_SQL.to_owned(), params!()),
             (
                 "DELETE FROM settings WHERE key <> $1 \
@@ -9767,7 +10023,10 @@ impl SettingsStore for HiqliteAuthStore {
     async fn get_or_init_setting(&self, key: &str, seed: &str) -> Result<String, StoreError> {
         crate::resource_settings::validate_legacy_keys([key])?;
         let now = self.now()?;
-        self.execute(
+        // Startup runs this on every boot and exits when it fails, so a brief
+        // stall must not. Replaying is exact: whether or not the timed-out
+        // attempt committed, the first row stays and the read returns it.
+        self.execute_idempotent(
             "get_or_init_setting",
             "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
              ON CONFLICT(key) DO NOTHING",
@@ -10095,11 +10354,13 @@ impl UserStore for HiqliteAuthStore {
         is_admin: bool,
     ) -> Result<User, StoreError> {
         let now = self.now()?;
-        let sql = "INSERT INTO users \
-                   (username, password_hash, is_admin, created_at) \
-                   VALUES ($1, $2, $3, $4) \
-                   RETURNING id, username, password_hash, is_admin, created_at";
-        validate_sql(sql)?;
+        let sql = format!(
+            "INSERT INTO users (id, username, password_hash, is_admin, created_at) \
+             SELECT {}, $1, $2, $3, $4 \
+             RETURNING id, username, password_hash, is_admin, created_at",
+            super::user_identity::NEXT_ID
+        );
+        validate_sql(&sql)?;
         let row = self
             .client()
             .execute_returning_map_one::<_, UserRow>(
@@ -10173,13 +10434,13 @@ impl UserStore for HiqliteAuthStore {
     }
 
     async fn delete_user(&self, id: i64) -> Result<bool, StoreError> {
-        Ok(self
-            .credential_mutation(
-                "delete_user",
-                vec![("DELETE FROM users WHERE id = $1", params!(id))],
-            )
-            .await?[0]
-            > 0)
+        self.delete_user_row(
+            "delete_user",
+            id,
+            "DELETE FROM users WHERE id = $1",
+            params!(id),
+        )
+        .await
     }
 
     async fn delete_user_preserving_admin(
@@ -10187,7 +10448,7 @@ impl UserStore for HiqliteAuthStore {
         id: i64,
         claim: Option<&CacheAdminMutationClaim>,
     ) -> Result<bool, StoreError> {
-        let statement = match claim {
+        let (delete, params) = match claim {
             Some(claim) => (
                 "DELETE FROM users
                      WHERE id = $1
@@ -10211,10 +10472,27 @@ impl UserStore for HiqliteAuthStore {
                 params!(id),
             ),
         };
-        let changed = self
-            .credential_mutation("delete_user_preserving_admin", vec![statement])
-            .await?[0];
-        Ok(changed > 0)
+        self.delete_user_row("delete_user_preserving_admin", id, delete, params)
+            .await
+    }
+
+    async fn user_has_open_adaptive_playback(&self, id: i64) -> Result<bool, StoreError> {
+        use super::adaptive_resource_attempts::owner_retirement as retirement;
+
+        let method = "user_has_open_adaptive_playback";
+        if self.adaptive_ledger(method).await? == retirement::ABSENT {
+            return Ok(false);
+        }
+        Ok(one_count(
+            self.client()
+                // authority: names the reason of a deletion that was just refused.
+                .query_consistent_map::<CountRow, _>(
+                    method,
+                    retirement::has_open_work(),
+                    params!(id),
+                )
+                .await?,
+        )? == 1)
     }
 
     async fn count_admins(&self) -> Result<i64, StoreError> {
@@ -11239,6 +11517,34 @@ struct LineageSnapshot {
     compatibility: CompatibilityRow,
     objects: Vec<super::schema_lineage::SchemaObject>,
     fingerprint: String,
+}
+
+impl LineageSnapshot {
+    fn confirms_bridge(
+        &self,
+        previous: &CompatibilityRow,
+        expected: &str,
+        objects: &[super::schema_lineage::SchemaObject],
+        plan: &[String],
+    ) -> bool {
+        // The winner can leave v73 before the losing caller rereads. The
+        // intervening migrations leave the bridge witnesses unchanged.
+        let version = self.compatibility.schema_version;
+        if !(BRIDGED_LINEAGE_SCHEMA_VERSION..=AUTH_SCHEMA_VERSION).contains(&version)
+            || self.compatibility.protocol_min != previous.protocol_min
+            || self.compatibility.protocol_max != previous.protocol_max
+        {
+            return false;
+        }
+        if self.fingerprint == expected {
+            return true;
+        }
+        // Only the current-schema installer can extend the witnessed tables.
+        // Derive the exact installed spelling from our own verified plan.
+        matches!(version, AUTH_SCHEMA_BASELINE_VERSION | AUTH_SCHEMA_VERSION)
+            && super::schema_lineage::installed_bridge_fingerprint(objects, plan)
+                .is_ok_and(|installed| self.fingerprint == installed)
+    }
 }
 
 impl From<&mut Row<'_>> for LineageReadRow {

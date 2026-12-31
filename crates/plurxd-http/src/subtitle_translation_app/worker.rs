@@ -1,5 +1,9 @@
-//! Daemon worker loop shared by translation, model jobs and transcription.
-use crate::{state::AppState, subtitle_transcription::ManagedWorker};
+//! Daemon worker lanes for translation, model jobs and transcription: one for
+//! what a viewer waits on, one for everything nobody waits on.
+use crate::{
+    state::AppState, subtitle_text_translation::manager::Lane,
+    subtitle_transcription::ManagedWorker, subtitle_translation::manager::FinishPass,
+};
 use std::{future::Future, pin::Pin, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -46,13 +50,19 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             }
         }
     }
-    let mut slow_due = tokio::time::Instant::now();
-    loop {
-        if shutdown.is_cancelled() {
-            return;
-        }
+    tokio::join!(
+        boxed_worker_pass(|| viewer_lane(&state, &shutdown)),
+        boxed_worker_pass(|| background_lane(&state, &shutdown)),
+    );
+}
+
+/// Scheduling, and the work a viewer waits on. Nothing here may run work that
+/// nobody waits on: a viewer's request would sit behind it, outside the
+/// capacity queue that makes background speech yield.
+async fn viewer_lane(state: &AppState, shutdown: &CancellationToken) {
+    while !shutdown.is_cancelled() {
         let translating = match boxed_worker_pass(|| {
-            crate::subtitle_translation_app::worker_pass(&state, &shutdown)
+            crate::subtitle_translation_app::worker_pass(state, shutdown)
         })
         .await
         {
@@ -62,20 +72,36 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 false
             }
         };
-        let translating_text = match crate::subtitle_text_translation::manager::worker_pass(
-            &super::text_worker(&state),
-            &shutdown,
-        )
+        let translating_text = text_pass(state, Lane::Viewer, shutdown).await;
+        if !idle(state, shutdown, translating || translating_text).await {
+            return;
+        }
+    }
+}
+
+/// Finishing titles whose viewer has left, model operations and retirement.
+async fn background_lane(state: &AppState, shutdown: &CancellationToken) {
+    let mut slow_due = tokio::time::Instant::now();
+    while !shutdown.is_cancelled() {
+        let finish = match boxed_worker_pass(|| {
+            crate::subtitle_translation_app::finish_pass(state, shutdown)
+        })
         .await
         {
-            Ok(active) => active,
+            Ok(finish) => finish,
             Err(error) => {
-                tracing::debug!(%error,"text subtitle worker pass stopped");
-                false
+                tracing::debug!(%error,"subtitle finish pass stopped");
+                FinishPass::Blocked
             }
         };
+        let translation = &state.subtitle_models.translation;
+        if finish == FinishPass::Ran {
+            // The viewer lane schedules the title's next range.
+            translation.wake.notify_one();
+        }
+        let translating_text = text_pass(state, Lane::Background, shutdown).await;
         if tokio::time::Instant::now() >= slow_due {
-            if let Err(error) = boxed_worker_pass(|| model_pass(&state, &shutdown)).await {
+            if let Err(error) = boxed_worker_pass(|| model_pass(state, shutdown)).await {
                 tracing::debug!(%error, "managed subtitle worker pass stopped");
             }
             if let Err(error) = state
@@ -85,29 +111,65 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             {
                 tracing::debug!(%error, "retiring old whole-file subtitle jobs stopped");
             }
-            slow_due = tokio::time::Instant::now() + Duration::from_secs(15);
+            slow_due = tokio::time::Instant::now() + PASS_INTERVAL;
         }
-        if !idle(&state, &shutdown, translating || translating_text, slow_due).await {
-            return;
+        let pause = background_pause(
+            finish,
+            translating_text,
+            slow_due.saturating_duration_since(tokio::time::Instant::now()),
+        );
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = translation.background_wake.notified() => {}
+            () = tokio::time::sleep(pause) => {}
         }
     }
 }
 
-/// Wait between passes. Live translation demand is served each second;
-/// otherwise the loop sleeps until the 15 s passes are due or a translation
-/// mutation wakes it. Viewer work that just progressed wakes it at once
+async fn text_pass(state: &AppState, lane: Lane, shutdown: &CancellationToken) -> bool {
+    match crate::subtitle_text_translation::manager::worker_pass(
+        &super::text_worker(state),
+        lane,
+        shutdown,
+    )
+    .await
+    {
+        Ok(active) => active,
+        Err(error) => {
+            tracing::debug!(%error,"text subtitle worker pass stopped");
+            false
+        }
+    }
+}
+
+/// The cadence of the model pass and of a lane with nothing to do.
+const PASS_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Wait between background passes: a second after work, so a title keeps
+/// moving; five while a finish waits for a disk reader, or ended without
+/// progress, which nothing here can hurry; otherwise until the model pass is due. Newly queued work ends
+/// the wait (`background_wake`).
+fn background_pause(finish: FinishPass, translating_text: bool, slow: Duration) -> Duration {
+    let wanted = match finish {
+        FinishPass::Ran => Duration::from_secs(1),
+        _ if translating_text => Duration::from_secs(1),
+        FinishPass::Blocked => Duration::from_secs(5),
+        FinishPass::Idle => PASS_INTERVAL,
+    };
+    wanted.min(slow)
+}
+
+/// Wait between viewer passes. Live translation demand is served each second;
+/// otherwise the lane sleeps for [`PASS_INTERVAL`] or until a translation
+/// mutation wakes it. Only this lane waits on the wake, which reaches one
+/// waiter. Viewer work that just progressed wakes it at once
 /// (`wake_after_viewer_progress`), so its next step skips the poll.
 /// Returns false when the daemon is stopping.
-async fn idle(
-    state: &AppState,
-    shutdown: &CancellationToken,
-    translating: bool,
-    slow_due: tokio::time::Instant,
-) -> bool {
+async fn idle(state: &AppState, shutdown: &CancellationToken, translating: bool) -> bool {
     let idle = if translating {
         Duration::from_secs(1)
     } else {
-        slow_due.saturating_duration_since(tokio::time::Instant::now())
+        PASS_INTERVAL
     };
     tokio::select! {
         () = shutdown.cancelled() => false,
@@ -145,13 +207,8 @@ mod tests {
             Arc::new(crate::logbuf::LogBuffer::new(64)),
         );
         let shutdown = CancellationToken::new();
-        let far = tokio::time::Instant::now() + Duration::from_secs(60);
-        let pass = || {
-            tokio::time::timeout(
-                Duration::from_millis(300),
-                idle(&state, &shutdown, true, far),
-            )
-        };
+        let pass =
+            || tokio::time::timeout(Duration::from_millis(300), idle(&state, &shutdown, true));
         let audio = super::super::manager_inputs(&state);
         let text = super::super::text_worker(&state);
         crate::subtitle_translation::manager::wake_after_viewer_progress(
@@ -172,5 +229,20 @@ mod tests {
         assert!(pass().await.is_err(), "one early pass per step");
         shutdown.cancel();
         assert_eq!(pass().await, Ok(false));
+    }
+
+    #[test]
+    fn a_finish_waiting_for_a_reader_does_not_spin() {
+        let slow = Duration::from_secs(12);
+        assert_eq!(background_pause(FinishPass::Ran, false, slow).as_secs(), 1);
+        assert_eq!(
+            background_pause(FinishPass::Blocked, true, slow).as_secs(),
+            1
+        );
+        assert_eq!(
+            background_pause(FinishPass::Blocked, false, slow).as_secs(),
+            5
+        );
+        assert_eq!(background_pause(FinishPass::Idle, false, slow), slow);
     }
 }

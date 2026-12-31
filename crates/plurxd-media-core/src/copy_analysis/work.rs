@@ -61,9 +61,55 @@ enum Held {
     },
 }
 
+/// How the fills of one source go on after one of them gave its reader up.
+#[derive(Default)]
+pub(super) struct FillCourse {
+    /// A fill ended early for other work, so the next one has to seek.
+    yielded: bool,
+    /// That seek cannot land. The title is read from its start, in one read
+    /// that gives way to nothing once it has begun, or it would come back to
+    /// the same seek.
+    from_start: bool,
+}
+
+impl FillCourse {
+    /// What the next fill reads: the first gap, or the whole title.
+    pub(super) fn gap(
+        &self,
+        first: Option<plurx_core::segplan::ranges::RangeGap>,
+    ) -> Option<plurx_core::segplan::ranges::RangeGap> {
+        first.map(|gap| {
+            if self.from_start {
+                plurx_core::segplan::ranges::RangeGap {
+                    start: None,
+                    end: None,
+                }
+            } else {
+                gap
+            }
+        })
+    }
+    pub(super) fn gave_way(&mut self) {
+        self.yielded = true;
+    }
+    /// A seek could not land. True when the title is to be read from its
+    /// start instead: only once, and only where our own yield made the seek
+    /// necessary.
+    pub(super) fn restarts(&mut self) -> bool {
+        self.yielded && self.judge_from_start()
+    }
+    /// A seek landed where the file cannot be judged. True when the title is
+    /// to be read from its start instead, only once, whoever made the seek
+    /// necessary: every other attempt would land in the same place.
+    pub(super) fn judge_from_start(&mut self) -> bool {
+        !std::mem::replace(&mut self.from_start, true)
+    }
+}
+
 pub(crate) struct PendingSource {
     file: Arc<plurx_core::domain::MediaFile>,
     held: Held,
+    course: FillCourse,
     /// The recipe of the most recent range or demand; a gap fill repeats it.
     recipe: super::CopyRecipe,
     /// The most recent Source authority this source was observed under. It
@@ -120,7 +166,6 @@ impl PendingSource {
     }
     /// Fold the rows of one Analysis generation. The first rows of a source
     /// that was only asked for establish its set.
-    #[cfg(unix)]
     fn observe_analysis(
         &mut self,
         phase: &plurx_core::store::analysis_coordination::AnalysisPhysicalPhase,
@@ -188,11 +233,6 @@ impl PendingSources {
     /// The demand's first attempt is not before `retry` from now, on a later
     /// dispatch wake, so it never runs against the start that raised it.
     fn demand(&mut self, demand: CopyIndexDemand, retry: Duration) {
-        // Only the copy engine can turn a demand into rows, and it is built
-        // for unix alone; elsewhere a demand could never be met.
-        if !cfg!(unix) {
-            return;
-        }
         let Ok(key) =
             plurx_core::store::copy_index_v3_source_key(&demand.catalog_namespace, &demand.source)
         else {
@@ -264,6 +304,7 @@ impl PendingSources {
                     observed: Box::new(demand.source.clone()),
                     source: Box::new(demand.source),
                 },
+                course: FillCourse::default(),
                 recipe: demand.recipe,
                 observed: now,
                 retry_after: Some(now + retry),
@@ -370,6 +411,7 @@ impl PendingSources {
                     PendingSource {
                         file: Arc::clone(&message.file),
                         held: Held::Rows(Box::new(set)),
+                        course: FillCourse::default(),
                         recipe: message.recipe,
                         interest,
                         asked_by: None,
@@ -398,10 +440,7 @@ impl PendingSources {
         let mut keys = self
             .sources
             .iter()
-            .filter(|(_, pending)| {
-                (cfg!(unix) || pending.is_complete())
-                    && pending.retry_after.is_none_or(|at| at <= now)
-            })
+            .filter(|(_, pending)| pending.retry_after.is_none_or(|at| at <= now))
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         keys.sort();
@@ -426,6 +465,12 @@ impl PendingSources {
         let deferred = self.working.remove(&key).unwrap_or_default();
         match source {
             Some(mut source) if matches!(attempt, Attempt::Busy | Attempt::Retry(_)) => {
+                let retry = match attempt {
+                    Attempt::Busy => {
+                        retry.min(Duration::from_millis(BUSY_RETRY_MAX_MS.unsigned_abs()))
+                    }
+                    _ => retry,
+                };
                 source.retry_after = Some(Instant::now() + retry);
                 self.sources.insert(key, source);
             }
@@ -470,6 +515,9 @@ pub(super) enum Attempt {
     Retry(String),
     /// The observations can never seal this source as they are.
     Discard(String),
+    /// No copy index can hold this revision of the file: its request ends
+    /// with this code, and a later play does not ask again.
+    Unindexable(&'static str),
     /// This generation's coordinator already ended; nothing will claim it
     /// again, so the source is dropped. Expected for a title asked for again
     /// after its build failed, and not worth a warning each time.
@@ -578,6 +626,9 @@ pub async fn work_copy_observations(
                         Attempt::Discard(reason) => {
                             tracing::warn!(%reason, "copy observations cannot seal this source");
                         }
+                        Attempt::Unindexable(code) => {
+                            tracing::info!(%code, "no copy index can hold this file");
+                        }
                     }
                     sources.settle(key, Some(source), &attempt, retry);
                 }
@@ -652,12 +703,10 @@ async fn behind_requested_audio(context: &CopyAnalysisContext, file_id: i64) -> 
 }
 
 /// How often a running gap fill asks whether requested audio wants its reader.
-#[cfg(unix)]
 const REQUESTED_AUDIO_POLL: Duration = Duration::from_secs(5);
 
 /// Cancels `turn` once requested subtitle audio is due on a reader this
 /// source shares. A failed look is not a request: the fill keeps its reader.
-#[cfg(unix)]
 async fn watch_requested_audio(
     store: Arc<dyn Store>,
     node_id: String,
@@ -676,11 +725,31 @@ async fn watch_requested_audio(
     }
 }
 
-/// Ends a gap fill's requested-audio watch with the gap fill.
-#[cfg(unix)]
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+/// How often a read past its slice asks whether it is another group's turn.
+const PLAY_TURN_POLL: Duration = Duration::from_secs(30);
 
-#[cfg(unix)]
+/// Returns once `phase` has held its reader for a slice and it is another
+/// group's turn. A failed look is not a turn: the read keeps its reader.
+pub(super) async fn play_turn_over(
+    store: &Arc<dyn Store>,
+    phase: &plurx_core::store::analysis_coordination::AnalysisPhysicalPhase,
+) {
+    let slice = plurx_core::store::reader_turns::SLICE_MS.unsigned_abs();
+    tokio::time::sleep(Duration::from_millis(slice)).await;
+    loop {
+        let over = store
+            .analysis_phase_turn_is_over(phase, crate::clock::clock_ms())
+            .await;
+        if over.is_ok_and(|over| over) {
+            return;
+        }
+        tokio::time::sleep(PLAY_TURN_POLL).await;
+    }
+}
+
+/// Ends a read's watch with the read.
+pub(super) struct AbortOnDrop(pub(super) tokio::task::JoinHandle<()>);
+
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -689,7 +758,7 @@ impl Drop for AbortOnDrop {
 
 /// Retire the queued requests of demands that were dropped. Best-effort: a
 /// request that stays is retired as stranded by the next process.
-async fn retire_dropped(context: &CopyAnalysisContext, dropped: Vec<String>) {
+pub(super) async fn retire_dropped(context: &CopyAnalysisContext, dropped: Vec<String>) {
     for request_id in dropped {
         if let Err(error) = context
             .store
@@ -1021,41 +1090,7 @@ pub(super) fn publish_source<'a>(
             Ok(()) => Attempt::Done,
             Err((step, attempt)) => {
                 if !lost.is_cancelled() {
-                    let now = crate::clock::clock_ms();
-                    // A generation is used once (enqueue refuses a second request
-                    // for it), so a refused seal is retried under the same request.
-                    // Busy is not charged; a failed or refused step is, so a
-                    // persistent fault reaches the existing attempt limit and the
-                    // request becomes terminal, as a legacy index build does.
-                    let code = match &attempt {
-                        Attempt::Discard(_) => "copy_observation_refused",
-                        Attempt::Busy => "copy_index_busy",
-                        _ => step.retry_code(),
-                    };
-                    let charged = !matches!(attempt, Attempt::Busy);
-                    let delay_ms = retry_delay_ms(
-                        &claimed.request_id,
-                        claimed.attempts,
-                        context.retry_ms,
-                        context.retry_max_ms,
-                        charged,
-                    );
-                    // Best effort: a refused retry leaves the claim to the
-                    // store's own lease expiry, which returns it to the queue.
-                    crate::store_result::observe(
-                        crate::store_result::Operation::RetryCopyAnalysisAfterAttempt,
-                        crate::store_result::Discard::BestEffort,
-                        context
-                            .store
-                            .retry_analysis_request(
-                                &claimed,
-                                code,
-                                now,
-                                now.saturating_add(delay_ms),
-                                charged,
-                            )
-                            .await,
-                    );
+                    settle_failed_claim(context, &claimed, step, &attempt).await;
                 }
                 attempt
             }
@@ -1063,11 +1098,86 @@ pub(super) fn publish_source<'a>(
     })
 }
 
+/// Give back, or end, the claim of an attempt that did not publish.
+///
+/// A generation is used once (enqueue refuses a second request for it), so a
+/// refused seal is retried under the same request. Busy is not charged; a
+/// failed or refused step is, so a persistent fault reaches the existing
+/// attempt limit and the request becomes terminal, as a legacy index build
+/// does. A title no copy index can hold ends its request at once: retired as
+/// stranded it would leave the generation free, and every later play would
+/// read the file to the same place again.
+pub(super) async fn settle_failed_claim(
+    context: &CopyAnalysisContext,
+    claimed: &AnalysisRequest,
+    step: CopyStep,
+    attempt: &Attempt,
+) {
+    let now = crate::clock::clock_ms();
+    if let Attempt::Unindexable(code) = attempt {
+        // Best effort, as the retry below: a claim that was not ended lapses
+        // to the queue, and the next read answers the same.
+        match context
+            .store
+            .fail_analysis_request(
+                &claimed.request_id,
+                &claimed.owner_node_id,
+                claimed.fence,
+                code,
+                now,
+            )
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => tracing::debug!("the copy index claim was gone before it was ended"),
+            Err(error) => tracing::warn!(%error, "the copy index request was not ended"),
+        }
+        return;
+    }
+    let code = match attempt {
+        Attempt::Discard(_) => "copy_observation_refused",
+        Attempt::Busy => "copy_index_busy",
+        Attempt::Retry(reason) => reason_code(reason).unwrap_or_else(|| step.retry_code()),
+        _ => step.retry_code(),
+    };
+    let charged = !matches!(attempt, Attempt::Busy);
+    let delay_ms = retry_delay_ms(
+        &claimed.request_id,
+        claimed.attempts,
+        context.retry_ms,
+        context.retry_max_ms,
+        charged,
+    );
+    // Best effort: a refused retry leaves the claim to the store's own lease
+    // expiry, which returns it to the queue.
+    crate::store_result::observe(
+        crate::store_result::Operation::RetryCopyAnalysisAfterAttempt,
+        crate::store_result::Discard::BestEffort,
+        context
+            .store
+            .retry_analysis_request(claimed, code, now, now.saturating_add(delay_ms), charged)
+            .await,
+    );
+}
+
+/// The reason a step failed, when it is one of the copy engine's own codes, so
+/// the request's attempt history says what went wrong and not only where. Any
+/// other text (an I/O or store error) stays in this node's log.
+fn reason_code(reason: &str) -> Option<&str> {
+    (reason.starts_with("copy_")
+        && reason.len() <= 64
+        && reason
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_'))
+    .then_some(reason)
+}
+
 /// How long a copy coordinator's request waits before it may be claimed
 /// again. A charged attempt (a failed or refused step) backs off as every
 /// other analysis retry does, growing with the attempts the request has
 /// spent, so a short outage cannot spend the whole attempt limit; a source
-/// that was only busy is not charged and waits the base interval.
+/// that was only busy is not charged and waits the base interval, at most
+/// [`BUSY_RETRY_MAX_MS`].
 pub(super) fn retry_delay_ms(
     request_id: &str,
     attempts: i64,
@@ -1078,9 +1188,14 @@ pub(super) fn retry_delay_ms(
     if charged {
         plurx_core::store::analysis_backoff_ms(request_id, attempts, base_ms, max_ms)
     } else {
-        base_ms
+        base_ms.min(BUSY_RETRY_MAX_MS)
     }
 }
+
+/// The longest a busy source waits to try again. Each try renews its want
+/// for the reader, which lapses after a minute, so a long configured
+/// interval would lose the turn it waits for.
+const BUSY_RETRY_MAX_MS: i64 = plurx_core::store::reader_turns::WANT_REFRESH_MS;
 
 /// The copy-index step an attempt failed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1433,6 +1548,7 @@ pub(super) async fn quarantine_defect(
         Ok(()) => Ok(true),
         Err(Attempt::Busy) => Ok(false),
         Err(Attempt::Retry(reason) | Attempt::Discard(reason)) => Err(reason),
+        Err(Attempt::Unindexable(code)) => Err(code.into()),
         Err(Attempt::Done | Attempt::Ended) => Ok(false),
     }
 }
@@ -1442,7 +1558,6 @@ pub(super) async fn quarantine_defect(
 /// only while the source domain is idle, and foreground pressure pauses the
 /// phase's byte budget. The rows enter the same observation set as playback
 /// rows, so an overlap that differs discards the set instead of sealing it.
-#[cfg(unix)]
 async fn fill_gaps(
     context: &CopyAnalysisContext,
     pending: &mut PendingSource,
@@ -1454,15 +1569,15 @@ async fn fill_gaps(
     use crate::copyrange::{fill_copy_gap, CopyGapFill, CopyGapFillError};
     loop {
         // A source nothing has observed is one gap: the whole title.
-        let gap = match pending.set() {
-            Some(set) => match set.first_gap() {
-                Some(gap) => gap,
-                None => break,
-            },
-            None => plurx_core::segplan::ranges::RangeGap {
+        let first = match pending.set() {
+            Some(set) => set.first_gap(),
+            None => Some(plurx_core::segplan::ranges::RangeGap {
                 start: None,
                 end: None,
-            },
+            }),
+        };
+        let Some(gap) = pending.course.gap(first) else {
+            break;
         };
         if lost.is_cancelled() {
             return Err(Attempt::Busy);
@@ -1498,6 +1613,14 @@ async fn fill_gaps(
             source.file_id,
             turn.clone(),
         )));
+        let _slice = AbortOnDrop(tokio::spawn({
+            let (store, phase) = (Arc::clone(&context.store), active.phase.clone());
+            let turn = turn.clone();
+            async move {
+                play_turn_over(&store, &phase).await;
+                turn.cancel();
+            }
+        }));
         let filled = fill_copy_gap(
             CopyGapFill {
                 file: &pending.file,
@@ -1516,6 +1639,7 @@ async fn fill_gaps(
                 runtime_cache: &context.cache_dir,
                 stop: &active.cancel,
                 yield_turn: Some(&turn),
+                read_through: pending.course.from_start,
                 copy_memory: &context.copy_memory,
             },
             || {
@@ -1544,23 +1668,51 @@ async fn fill_gaps(
         // The generation returned only after its children, pipe tasks and
         // Inputs joined, so this phase's custody can settle as joined.
         active.finish(&context.store).await;
+        if let Err(CopyGapFillError::Unseekable(reason)) = &filled {
+            if pending.course.restarts() {
+                // Without the yield this title would have been read in one
+                // go. The rows held stay: the read repeats them, and they
+                // must agree.
+                tracing::info!(
+                    file_id = source.file_id,
+                    %reason,
+                    "a copy index fill cannot go on where it gave way; reading the title from its start"
+                );
+                continue;
+            }
+        }
+        if let Err(CopyGapFillError::Unjudged(reason)) = &filled {
+            if pending.course.judge_from_start() {
+                tracing::info!(
+                    file_id = source.file_id,
+                    %reason,
+                    "a copy index fill met it right after its seek; reading the title from its start"
+                );
+                continue;
+            }
+        }
         let rows = filled.map_err(|error| match error {
             CopyGapFillError::Failed(reason) => Attempt::Retry(reason),
+            CopyGapFillError::Unjudged(reason) => Attempt::Retry(reason.into()),
             // Requested audio took the reader before this fill read anything.
             CopyGapFillError::Yielded => Attempt::Busy,
-            CopyGapFillError::Contradicted(reason) | CopyGapFillError::Refused(reason) => {
-                Attempt::Discard(reason)
-            }
+            CopyGapFillError::Contradicted(reason)
+            | CopyGapFillError::Refused(reason)
+            | CopyGapFillError::Unseekable(reason) => Attempt::Discard(reason),
+            CopyGapFillError::Unindexable(code) => Attempt::Unindexable(code),
         })?;
         let observed = rows.rows.len();
         pending
             .observe_analysis(&phase, &rows)
             .map_err(|error| Attempt::Discard(format!("analysis rows: {error:?}")))?;
+        if turn.is_cancelled() {
+            pending.course.gave_way();
+        }
         // Fresh rows make this the most recently observed source, never the
         // first one forgotten.
         pending.observed = Instant::now();
         if pending.set().and_then(CopyObservationSet::first_gap) == Some(gap) {
-            return Err(Attempt::Retry("copy gap fill left its gap open".into()));
+            return Err(Attempt::Retry("copy_gap_left_open".into()));
         }
         tracing::info!(
             file_id = source.file_id,
@@ -1572,23 +1724,6 @@ async fn fill_gaps(
         );
     }
     Ok(())
-}
-
-/// The copy engine is not built here; only whole-title playback seals.
-#[cfg(not(unix))]
-async fn fill_gaps(
-    _context: &CopyAnalysisContext,
-    pending: &mut PendingSource,
-    _source: &AnalysisCoordinationSource,
-    _claim: &AnalysisCoordinationClaim,
-    _request: &AnalysisRequest,
-    _lost: &CancellationToken,
-) -> Result<(), Attempt> {
-    if pending.is_complete() {
-        Ok(())
-    } else {
-        Err(Attempt::Busy)
-    }
 }
 
 /// What became of the coordination request for one exact source generation.
@@ -1681,13 +1816,15 @@ fn heartbeat(
     lost: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let store = Arc::clone(&context.store);
-    let request_id = request.request_id.clone();
-    let node_id = context.node_id.clone();
-    let fence = request.fence;
+    let claim = AnalysisCoordinationClaim {
+        request_id: request.request_id.clone(),
+        node_id: context.node_id.clone(),
+        fence: request.fence,
+    };
     let beat = LeaseHeartbeat {
         queue: "analysis-request",
         row: request.request_id.clone(),
-        fence,
+        fence: request.fence,
         attempts: request.attempts,
         known_expiry_ms: request.lease_expires_ms,
         lease_ms: context.lease_ms,
@@ -1699,11 +1836,10 @@ fn heartbeat(
     tokio::spawn(async move {
         beat.run(move |now, expires_at| {
             let store = Arc::clone(&store);
-            let request_id = request_id.clone();
-            let node_id = node_id.clone();
+            let claim = claim.clone();
             async move {
                 store
-                    .renew_analysis_request(&request_id, &node_id, fence, now, expires_at)
+                    .renew_analysis_coordination(&claim, now, expires_at)
                     .await
             }
         })

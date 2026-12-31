@@ -28,7 +28,8 @@ const NO_BORROWED_SLOT: u8 = MAX_ENTRIES as u8;
 /// The read-preparation lease slot reserved for provisional-source promotion.
 /// Read attestations and borrowed slots never use it, so a long promotion
 /// hash takes no slot from playback preparation.
-const PROMOTION_SLOT: u8 = MAX_ENTRIES as u8 - 1;
+const PROMOTION_SLOT: u8 = plurx_core::store::background_jobs_resources::SUBTITLE_PROMOTION_SLOT;
+const _: () = assert!(PROMOTION_SLOT as usize == MAX_ENTRIES - 1);
 /// The coordinator lease resource of the node's one promotion hash.
 pub(super) fn promotion_resource(node_id: &str) -> String {
     format!("subtitle-read-attest:{node_id}:{PROMOTION_SLOT}")

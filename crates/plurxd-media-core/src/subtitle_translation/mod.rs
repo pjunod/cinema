@@ -6,6 +6,7 @@ pub mod profile;
 mod promotion;
 mod read_attestation;
 pub(crate) use read_attestation::ReadPreparationSlot;
+pub mod head;
 pub mod runtime;
 pub mod sweep;
 pub mod ttfc;
@@ -46,13 +47,24 @@ pub struct Runtime {
     /// model. The retried job runs on the CPU engine until the model is
     /// verified again, or until the CPU engine reproduces the failure.
     failed_accelerators: std::sync::Mutex<FailedAccelerators>,
+    /// Wakes the viewer lane, which also schedules.
     pub wake: Notify,
+    /// Wakes the background lane: a finish range or a text model operation
+    /// was queued.
+    pub background_wake: Notify,
     /// Time to first cue of this boot's viewer work, audio and text.
     pub ttfc: ttfc::Ttfc,
+    /// First captions shown until the real range at the playhead lands.
+    pub heads: head::Heads,
     /// Cue read leases this node holds, reused across a viewer's polls.
     pub cue_leases: cue_lease::CueLeases,
     operation_cursor: RwLock<Option<String>>,
     candidate_cursor: RwLock<Option<plurx_core::store::background_jobs::CandidateCursor>>,
+    /// The background lane's own place in the same candidates.
+    finish_cursor: RwLock<Option<plurx_core::store::background_jobs::CandidateCursor>>,
+    /// Held while the viewer lane waits for or runs a job, so that no finish
+    /// queues behind it and takes the heavy turn the moment it ends.
+    viewer_running: tokio::sync::Mutex<()>,
     turn: std::sync::atomic::AtomicUsize,
     maintenance_at: std::sync::atomic::AtomicI64,
 }
@@ -89,6 +101,11 @@ pub(crate) fn recognizer_stage_error(
 }
 
 impl Runtime {
+    /// Whether the viewer lane waits for or runs a job right now.
+    pub(crate) fn viewer_is_running(&self) -> bool {
+        self.viewer_running.try_lock().is_err()
+    }
+
     pub fn try_borrow_read_preparation_slot(&self) -> Option<ReadPreparationSlot> {
         self.reads.try_borrow_slot()
     }
@@ -102,10 +119,14 @@ impl Runtime {
             failed_accelerators: std::sync::Mutex::default(),
             operation_cursor: RwLock::new(None),
             candidate_cursor: RwLock::new(None),
+            finish_cursor: RwLock::new(None),
+            viewer_running: tokio::sync::Mutex::new(()),
             turn: std::sync::atomic::AtomicUsize::new(0),
             maintenance_at: std::sync::atomic::AtomicI64::new(0),
             wake: Notify::new(),
+            background_wake: Notify::new(),
             ttfc: ttfc::Ttfc::default(),
+            heads: head::Heads::default(),
             cue_leases: cue_lease::CueLeases::default(),
         }
     }
@@ -339,7 +360,9 @@ tokio::task_local! {
 pub struct LocalWorker<'a> {
     pub store: &'a Arc<dyn plurx_core::store::Store>,
     pub node_id: &'a str,
-    pub server_name: &'a str,
+    /// What this node is called beside its peers: its hostname, else its node
+    /// id. Never the server name, which every node of a cluster shares.
+    pub node_name: &'a str,
     pub models: &'a Arc<crate::subtitle_models::Runtime>,
     pub transcode: &'a dyn crate::fragment_admission::SubtitleCapacity,
     /// Read-attestation admission, which background source promotion hashes
@@ -394,6 +417,11 @@ pub trait TranslationOwners: Sync {
         Option<crate::subtitle_models::OwnerAvailability>,
         plurxd_cluster::cluster::ClusterError,
     >;
+
+    /// Whether the applied Raft membership lists `target` as a learner. A
+    /// learner never keeps AI subtitle work (owner, 2026-12-19), whatever
+    /// its own binary claims, so the manager treats it as an absent owner.
+    async fn learner(&self, target: &str) -> Result<bool, plurxd_cluster::cluster::ClusterError>;
 }
 
 pub struct Manager<'a> {
@@ -472,7 +500,7 @@ pub async fn observe_worker(worker: &LocalWorker<'_>) -> Result<Vec<Value>, ApiE
         .may_execute_job(JobKind::SubtitleTranslationRange)
         .await;
     Ok(vec![
-        json!({"node_id":worker.node_id,"label":worker.server_name,"current":true,"eligible":eligible,"observed_at_ms":now,"expires_at_ms":now+30000,"engine":engine.ok().map(|e|json!({"adapter_contract":e.adapter_contract,"binary_sha256":e.binary_sha256,"platform":e.platform})),"capacity":{"cpu_threads_required":2,"cpu_threads_budget":cpu_budget,"cpu_threads_used":cpu_used,"available":capacity_available,"reason":if capacity_available{None}else{Some("waiting_for_playback_capacity")}},"capabilities":capabilities}),
+        json!({"node_id":worker.node_id,"label":worker.node_name,"current":true,"eligible":eligible,"observed_at_ms":now,"expires_at_ms":now+30000,"engine":engine.ok().map(|e|json!({"adapter_contract":e.adapter_contract,"binary_sha256":e.binary_sha256,"platform":e.platform})),"capacity":{"cpu_threads_required":2,"cpu_threads_budget":cpu_budget,"cpu_threads_used":cpu_used,"available":capacity_available,"reason":if capacity_available{None}else{Some("waiting_for_playback_capacity")}},"capabilities":capabilities}),
     ])
 }
 

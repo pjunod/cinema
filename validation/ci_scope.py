@@ -297,6 +297,9 @@ RELEASE_BUILD_PATHS = (
     "vendor/dolby_vision/**",
     "vendor/bitvec_helpers/**",
     "crates/plurx-core/tests/fixtures/dv-synthetic/**",
+    # The helper stage decodes these RPU samples in this clip.
+    "tests/operations/dovi_rpu_samples.py",
+    "crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4",
     "rust-toolchain.toml",
     # package-smoke resolves its toolchain build context with this script
     # and refuses an image the script says was built from another recipe.
@@ -304,6 +307,13 @@ RELEASE_BUILD_PATHS = (
     ".forgejo/workflows/rust-toolchain-image.yml",
     # Copied into the runtime-assets stage that package-smoke builds.
     "scripts/build-static-ffprobe",
+    # The image compares its runtime's speech engines with these inputs.
+    "scripts/build-subtitle-engine",
+    "scripts/subtitle-engine-inputs.sh",
+    "scripts/subtitle-engine-manifest.json",
+    "crates/plurxd-media-core/src/subtitle_models/self-test.wav",
+    "licenses/whisper.cpp.LICENSE.txt",
+    "licenses/whisper-models.LICENSE.txt",
     "scripts/ci-buildkit-prune",
     "scripts/release-package-candidate",
     "tests/operations/test_release_publication.py",
@@ -331,6 +341,9 @@ CONTAINER_PATHS = (
     "vendor/dolby_vision/**",
     "vendor/bitvec_helpers/**",
     "crates/plurx-core/tests/fixtures/dv-synthetic/**",
+    # The helper stage decodes these RPU samples in this clip.
+    "tests/operations/dovi_rpu_samples.py",
+    "crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4",
     "deploy/**",
     "rust-toolchain.toml",
     "scripts/container-smoke",

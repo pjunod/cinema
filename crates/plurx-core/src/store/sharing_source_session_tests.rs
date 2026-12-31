@@ -541,10 +541,14 @@ async fn sharing_source_ingress_seal_retries_accounting_races_without_losing_clo
 
 #[tokio::test]
 async fn sharing_source_ingress_supersession_requires_a_current_replacement_heartbeat() {
-    use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
+    use crate::cluster::timing::membership::{
+        NODE_REACHABLE_WINDOW_MS, SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS,
+    };
     use crate::sharing_ingress_custody::IngressRegistration;
     use crate::store::sharing_source_ingress_custody::SourceCustodyWrite;
 
+    // Heartbeat ages are measured to the exact bound, never on runner load.
+    let _clock = super::super::sharing::LogicalClock::install();
     let store = SqliteStore::open_in_memory().expect("actual Store");
     let (grant, credential) = setup(&store).await;
     install_fixture_ingress_context(&store).await;
@@ -609,7 +613,6 @@ async fn sharing_source_ingress_supersession_requires_a_current_replacement_hear
         .await
         .expect("read")
         .expect("held ledger");
-    let observed = now_ms().expect("heartbeat clock");
     let old_boot = format!("sharing_ingress_boot_v1:{}", first.boot_id);
     let replacement = format!("sharing_ingress_boot_v1:{}", Uuid::new_v4());
     for (case, age, marker_delta, marker, retain_old, should_apply) in [
@@ -632,9 +635,27 @@ async fn sharing_source_ingress_supersession_requires_a_current_replacement_hear
             false,
             false,
         ),
-        ("fresh replacement", 0, 0, Some(&replacement), false, true),
+        (
+            "clock running ahead",
+            // Past the bound by more than the clock reads of one write.
+            -(SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS + 1_000),
+            0,
+            Some(&replacement),
+            false,
+            false,
+        ),
+        // The write samples its clock before it commits, so a member's next
+        // heartbeat can land first with a later stamp.
+        (
+            "fresh replacement committed after the write's clock sample",
+            -SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS,
+            0,
+            Some(&replacement),
+            false,
+            true,
+        ),
     ] {
-        let node_time = observed - age;
+        let node_time = now_ms().expect("heartbeat clock") - age;
         let marker_time = node_time + marker_delta;
         let mut heartbeat = vec![
             ("UPDATE cluster_nodes SET last_seen_at=$1 WHERE node_id='voter'".into(), vec![node_time.into()]),
@@ -1903,6 +1924,487 @@ async fn sharing_source_claim_atomic_replay_caps_authority_and_never_dispatched_
     }
 }
 
+fn unadmitted(intent: &SourceSessionIntent) -> UnadmittedSourceRequest {
+    let PlaybackPrincipal::Sharing { viewer_key, .. } = &intent.request.principal else {
+        panic!("sharing principal")
+    };
+    UnadmittedSourceRequest {
+        credential_hash: intent.request.credential_hash.clone(),
+        viewer_key: viewer_key.as_str().to_owned(),
+        request_id: intent.request.request_id.clone(),
+        request_fingerprint: intent.request.request_fingerprint.clone(),
+        playback_id: intent.request.playback_id.clone(),
+        source_server_id: intent.witness.server,
+        catalogue_epoch: intent.witness.epoch,
+        library_id: intent.witness.library.clone(),
+        item_id: intent.witness.item.clone(),
+        file_id: intent.witness.file.clone(),
+        file_revision: intent.request.file_revision.clone(),
+    }
+}
+
+/// An End for a request the Source never admitted settles by making that
+/// permanent: the late Start can no longer claim. Whichever of the two commits
+/// first wins, and a claim that won is never settled from here.
+#[tokio::test]
+async fn sharing_source_unadmitted_end_fences_the_late_claim() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    for store in [
+        SqliteStore::open_in_memory().expect("memory store"),
+        SqliteStore::open(&dir.path().join("fence.db")).expect("pooled store"),
+    ] {
+        let (grant, key) = setup(&store).await;
+        let late = intent(&store, grant, &key, "late").await;
+        let fenced = store
+            .fence_unadmitted_source_request(&unadmitted(&late))
+            .await
+            .expect("fence")
+            .expect("never admitted");
+        let replay = store
+            .fence_unadmitted_source_request(&unadmitted(&late))
+            .await
+            .expect("fence replay")
+            .expect("the same fence");
+        assert!(fenced.is_released() && replay.same_identity(&fenced));
+        match store
+            .claim_source_media_session(&late, &proof())
+            .await
+            .expect("late claim")
+        {
+            SourceClaimOutcome::Retired(binding) => {
+                assert_eq!(binding.incarnation_id(), fenced.incarnation_id())
+            }
+            _ => panic!("a fenced request can never be admitted"),
+        }
+        for table in [
+            "media_session_requests",
+            "sharing_ingress_custody",
+            "copy_source_owner_designations",
+        ] {
+            assert_eq!(count(&store, table).await, 0, "{table}");
+        }
+        // Another request of the same grant still starts, and once it has a
+        // binding only its owner may settle it.
+        let live = intent(&store, grant, &key, "live").await;
+        let SourceClaimOutcome::Acquired(binding) = store
+            .claim_source_media_session(&live, &proof())
+            .await
+            .expect("live claim")
+        else {
+            panic!("the fence holds no slot")
+        };
+        assert!(store
+            .fence_unadmitted_source_request(&unadmitted(&live))
+            .await
+            .expect("claimed request")
+            .is_none());
+        assert_eq!(
+            store
+                .release_source_never_dispatched(&binding)
+                .await
+                .expect("owner release"),
+            SourceReleaseOutcome::Released
+        );
+        assert!(store
+            .fence_unadmitted_source_request(&unadmitted(&live))
+            .await
+            .expect("released claim")
+            .is_none());
+        // Same request id, another file: not the End this fence answered.
+        let mut other = unadmitted(&late);
+        other.file_id = SourceId::parse("2").expect("file");
+        assert!(store
+            .fence_unadmitted_source_request(&other)
+            .await
+            .expect("other file")
+            .is_none());
+        let mut stranger = unadmitted(&late);
+        stranger.credential_hash = "9".repeat(64);
+        assert!(store
+            .fence_unadmitted_source_request(&stranger)
+            .await
+            .expect("unknown credential")
+            .is_none());
+        // The grant ended: its receiver still owes, and gets, its End.
+        store
+            .sharing_txn(vec![(
+                "UPDATE sharing_exports SET state='revoked'".into(),
+                vec![],
+            )])
+            .await
+            .expect("grant ends");
+        let mut ended = unadmitted(&late);
+        ended.request_id = "ended".into();
+        assert!(store
+            .fence_unadmitted_source_request(&ended)
+            .await
+            .expect("ended grant")
+            .is_some());
+    }
+}
+
+/// A receiver ends with the credential it dispatched with. A rotation since
+/// then, however long ago, does not strand that End; a credential the grant
+/// never had, or lost two rotations back, still names nothing.
+#[tokio::test]
+async fn sharing_source_unadmitted_end_accepts_the_credential_its_rotation_replaced() {
+    let store = SqliteStore::open_in_memory().expect("memory store");
+    let (grant, key) = setup(&store).await;
+    let late = intent(&store, grant, &key, "late").await;
+    let dispatched = unadmitted(&late);
+    let rotate = |old: String, new: String, now: i64| {
+        let store = &store;
+        async move {
+            assert!(matches!(
+                store
+                    .rotate_share(grant, Uuid::new_v4(), &old, &new, now)
+                    .await
+                    .expect("rotation"),
+                crate::sharing::MutationOutcome::Applied
+            ));
+        }
+    };
+    // Long expired by the wall clock the fence reads.
+    let first = "1".repeat(64);
+    rotate(dispatched.credential_hash.clone(), first.clone(), 2000).await;
+    let fence = store
+        .fence_unadmitted_source_request(&dispatched)
+        .await
+        .expect("fence")
+        .expect("the replaced credential still ends");
+    let mut current = dispatched.clone();
+    current.credential_hash = first.clone();
+    assert!(store
+        .fence_unadmitted_source_request(&current)
+        .await
+        .expect("current credential")
+        .expect("the same fence")
+        .same_identity(&fence));
+    rotate(
+        first,
+        "2".repeat(64),
+        2001 + crate::sharing::ROTATION_TTL_MS,
+    )
+    .await;
+    let mut older = dispatched;
+    older.request_id = "older".into();
+    assert!(store
+        .fence_unadmitted_source_request(&older)
+        .await
+        .expect("older credential")
+        .is_none());
+}
+
+/// One grant writes only its own allowance of fences a day, and the allowance
+/// comes back without deleting a fence: a Start may arrive at any age.
+#[tokio::test]
+async fn sharing_source_unadmitted_fences_are_bounded_by_day_and_never_pruned() {
+    let store = SqliteStore::open_in_memory().expect("memory store");
+    let (grant, key) = setup(&store).await;
+    let real = intent(&store, grant, &key, "real").await;
+    let SourceClaimOutcome::Acquired(real) = store
+        .claim_source_media_session(&real, &proof())
+        .await
+        .expect("claim")
+    else {
+        panic!("acquired")
+    };
+    assert_eq!(
+        store
+            .release_source_never_dispatched(&real)
+            .await
+            .expect("release"),
+        SourceReleaseOutcome::Released
+    );
+    let template = unadmitted(&intent(&store, grant, &key, "fence").await);
+    let request = |index: i64| UnadmittedSourceRequest {
+        request_id: format!("fence-{index}"),
+        credential_hash: template.credential_hash.clone(),
+        viewer_key: template.viewer_key.clone(),
+        request_fingerprint: template.request_fingerprint.clone(),
+        playback_id: format!("p-fence-{index}"),
+        source_server_id: template.source_server_id,
+        catalogue_epoch: template.catalogue_epoch,
+        library_id: template.library_id.clone(),
+        item_id: template.item_id.clone(),
+        file_id: template.file_id.clone(),
+        file_revision: template.file_revision.clone(),
+    };
+    let now = now_ms().expect("clock");
+    for index in 0..MAX_GRANT_FENCES {
+        assert!(fence_unadmitted(&store, &request(index), now)
+            .await
+            .expect("fence")
+            .is_some());
+    }
+    assert!(fence_unadmitted(&store, &request(MAX_GRANT_FENCES), now)
+        .await
+        .expect("limit")
+        .is_none());
+    let next = intent(&store, grant, &key, "next").await;
+    let SourceClaimOutcome::Acquired(next) = store
+        .claim_source_media_session(&next, &proof())
+        .await
+        .expect("claim at the fence limit")
+    else {
+        panic!("fences never refuse a Start")
+    };
+    assert_eq!(
+        count(&store, "sharing_source_session_bindings").await,
+        MAX_GRANT_FENCES + 2
+    );
+    let later = now + GRANT_START_WINDOW_MS + 1;
+    assert!(fence_unadmitted(&store, &request(MAX_GRANT_FENCES), later)
+        .await
+        .expect("next day")
+        .is_some());
+    assert_eq!(
+        count(&store, "sharing_source_session_bindings").await,
+        MAX_GRANT_FENCES + 3,
+        "every fence and both claims stand"
+    );
+    let late = intent(&store, grant, &key, "fence-0").await;
+    assert!(
+        matches!(
+            store
+                .claim_source_media_session(&late, &proof())
+                .await
+                .expect("Start older than a day"),
+            SourceClaimOutcome::Retired(_)
+        ),
+        "a fenced request can never be admitted, whatever its age"
+    );
+    drop(next);
+}
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Give `request`'s grant `rows` released bindings resolved at `at`, copied
+/// from the one it names. Accounting rows only.
+async fn seed_released(store: &SqliteStore, request: &str, prefix: &str, rows: i64, at: i64) {
+    let tag = format!(
+        "{:012x}",
+        prefix.bytes().fold(0u64, |a, b| a * 31 + u64::from(b))
+    );
+    store.sharing_txn(vec![(format!("WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{rows}) INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms,released_at_ms,release_fingerprint) SELECT printf('%08x-0000-4000-a000-{tag}',x),owner_key,share_grant_id,share_viewer_key,'{prefix}-'||x,request_fingerprint,'{prefix}-'||x,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,'released',{at},1,1,{at},request_fingerprint FROM n,sharing_source_session_bindings WHERE request_id='{request}'"),vec![])]).await.expect("released history");
+}
+
+/// The table used to refuse every new Start, of every grant, once it had ever
+/// held 4,096 rows, because nothing deletes a released one.
+#[tokio::test]
+async fn sharing_source_lifetime_history_never_refuses_a_new_start() {
+    let dir = tempfile::tempdir().expect("history fixture");
+    for store in [
+        SqliteStore::open_in_memory().expect("memory"),
+        SqliteStore::open(&dir.path().join("history.db")).expect("pool"),
+    ] {
+        let (grant, credential) = setup(&store).await;
+        let first = intent(&store, grant, &credential, "first").await;
+        assert!(matches!(
+            store
+                .claim_source_media_session(&first, &proof())
+                .await
+                .expect("claim"),
+            SourceClaimOutcome::Acquired(_)
+        ));
+        let old = now_ms().expect("clock") - DAY_MS - 60_000;
+        seed_released(&store, "first", "old", 3 * MAX_GRANT_WINDOW_STARTS, old).await;
+        let retry = intent(&store, grant, &credential, "first").await;
+        assert!(matches!(
+            store
+                .claim_source_media_session(&retry, &proof())
+                .await
+                .expect("exact replay"),
+            SourceClaimOutcome::InFlight(_)
+        ));
+        let late = intent(&store, grant, &credential, "old-7").await;
+        assert!(
+            !matches!(
+                store
+                    .claim_source_media_session(&late, &proof())
+                    .await
+                    .expect("late Start"),
+                SourceClaimOutcome::Acquired(_)
+            ),
+            "history still refuses its own late Start"
+        );
+        let next = intent(&store, grant, &credential, "next").await;
+        assert!(matches!(
+            store
+                .claim_source_media_session(&next, &proof())
+                .await
+                .expect("new Start"),
+            SourceClaimOutcome::Acquired(_)
+        ));
+    }
+}
+
+/// Request and route rows go after a day. The binding alone then has to
+/// refuse the late Start and answer the late End.
+#[tokio::test]
+async fn sharing_source_released_binding_outlives_its_request_row() {
+    let dir = tempfile::tempdir().expect("retention fixture");
+    for store in [
+        SqliteStore::open_in_memory().expect("memory"),
+        SqliteStore::open(&dir.path().join("retention.db")).expect("pool"),
+    ] {
+        let (grant, key) = setup(&store).await;
+        let request = intent(&store, grant, &key, "kept").await;
+        let SourceClaimOutcome::Acquired(binding) = store
+            .claim_source_media_session(&request, &proof())
+            .await
+            .expect("claim")
+        else {
+            panic!("fresh binding")
+        };
+        let assignment = store
+            .assign_source_dispatch(&binding, &key, &proof())
+            .await
+            .expect("assign")
+            .expect("actual assignment");
+        seal_fixture_owned_empty_ingress(&store, &assignment).await;
+        assert_eq!(
+            store
+                .settle_source_assigned_without_activation(&assignment)
+                .await
+                .expect("release"),
+            SourceReleaseOutcome::Released
+        );
+        // What a day of maintenance leaves. The native and replicated Store
+        // tests run the maintenance itself.
+        store
+            .sharing_txn(vec![("DELETE FROM media_session_requests".into(), vec![])])
+            .await
+            .expect("settled request row expires");
+        assert_eq!(count(&store, "sharing_source_session_bindings").await, 1);
+        let late = intent(&store, grant, &key, "kept").await;
+        assert!(matches!(
+            store
+                .claim_source_media_session(&late, &proof())
+                .await
+                .expect("late Start"),
+            SourceClaimOutcome::Retired(_)
+        ));
+        let named = unadmitted(&late);
+        for (hash, viewer, found) in [
+            (
+                named.credential_hash.clone(),
+                named.viewer_key.clone(),
+                true,
+            ),
+            ("9".repeat(64), named.viewer_key.clone(), false),
+            (named.credential_hash.clone(), "9".repeat(64), false),
+        ] {
+            let route = store
+                .lookup_source_ingress_route(
+                    &hash,
+                    &viewer,
+                    &named.request_id,
+                    named.source_server_id,
+                    named.catalogue_epoch,
+                    named.library_id.as_str(),
+                    named.item_id.as_str(),
+                    named.file_id.as_str(),
+                    named.file_revision.as_str(),
+                )
+                .await
+                .expect("late End route");
+            assert_eq!(route.is_some(), found);
+            if let Some(route) = route {
+                assert!(route.released && route.sealed);
+                assert_eq!(route.incarnation_id, binding.incarnation_id());
+                assert_eq!(route.owner_identity, assignment.custody_identity());
+                assert_eq!(route.released_lineage(), None);
+            }
+        }
+        // A fence can never stand in for a claim that ran.
+        assert!(store
+            .fence_unadmitted_source_request(&named)
+            .await
+            .expect("claimed request")
+            .is_none());
+        assert_eq!(
+            designation_owner_for(&store, &late).await,
+            None,
+            "a pruned request row does not pin the file to its first owner"
+        );
+        let next = intent(&store, grant, &key, "after").await;
+        assert!(matches!(
+            store
+                .claim_source_media_session(&next, &proof())
+                .await
+                .expect("re-election"),
+            SourceClaimOutcome::Acquired(_)
+        ));
+        assert_eq!(
+            designation_owner_for(&store, &next).await.as_deref(),
+            Some("voter"),
+            "a held peer keeps the file"
+        );
+    }
+}
+
+/// History has no size bound, so nothing on a Start, Locate or End path may
+/// walk it.
+#[tokio::test]
+async fn sharing_source_paths_never_scan_released_history() {
+    let directory = tempfile::tempdir().expect("history plan fixture");
+    let path = directory.path().join("history-plan.db");
+    let store = SqliteStore::open(&path).expect("file-backed Source Store");
+    setup(&store).await;
+    let connection = rusqlite::Connection::open(path).expect("plan connection");
+    let plan = |sql: &str| {
+        connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("statement")
+            // Unbound parameters read as NULL; a plan needs no values.
+            .raw_query()
+            .mapped(|row| row.get::<_, String>(3))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("plan details")
+    };
+    let window = window_starts("'grant'", "1");
+    for sql in [
+        format!(
+            "SELECT 1 FROM copy_source_owner_designations d WHERE {}",
+            designation_retirable("d")
+        ),
+        format!("{} SELECT * FROM counts,pending", occupancy(true).replace("$5", "'grant'")),
+        format!("{} SELECT * FROM counts,pending", occupancy(false).replace("$5", "'grant'")),
+        format!("SELECT {window}"),
+        format!("SELECT {}", coherent_bindings()),
+        format!("SELECT count(*) FROM sharing_source_session_bindings b WHERE b.share_grant_id='grant' AND b.start_resolved_at_ms>=1 AND {FENCE_ROW}"),
+        super::super::sharing_source_ingress_custody::ROUTE_SQL.to_owned(),
+    ] {
+        let steps = plan(&sql);
+        if sql.contains("start_resolved_at_ms>=") {
+            assert!(
+                steps
+                    .iter()
+                    .any(|step| step.contains("start_resolved_at_ms>?")),
+                "the window must be an index range: {steps:#?}"
+            );
+        }
+        for step in &steps {
+            let table = step.split_whitespace().nth(1).unwrap_or_default();
+            assert!(
+                !(step.starts_with("SCAN")
+                    && [
+                        "peer",
+                        "old",
+                        "r",
+                        "b",
+                        "c",
+                        "recent",
+                        "sharing_source_session_bindings",
+                    ]
+                    .contains(&table)),
+                "{step}\n{steps:#?}\n{sql}"
+            );
+        }
+    }
+}
+
 async fn more_grant(store: &SqliteStore, template: Uuid, index: usize) -> Uuid {
     let grant = Uuid::new_v4();
     let invitation = Uuid::new_v4();
@@ -2182,7 +2684,7 @@ async fn sharing_source_schema_and_request_corruption_refuse_without_repair() {
     }
 }
 #[tokio::test]
-async fn sharing_source_retained_bound_preserves_exact_replay_and_rejects_new_identity() {
+async fn sharing_source_day_allowance_is_per_grant_and_preserves_exact_replay() {
     let store = SqliteStore::open_in_memory().expect("Source candidate fixture operation");
     let (grant, credential) = setup(&store).await;
     let first = intent(&store, grant, &credential, "first").await;
@@ -2193,8 +2695,8 @@ async fn sharing_source_retained_bound_preserves_exact_replay_and_rejects_new_id
             .expect("Source candidate fixture operation"),
         SourceClaimOutcome::Acquired(_)
     ));
-    store.sharing_txn(vec![("WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<4095) INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms,released_at_ms,release_fingerprint) SELECT printf('00000000-0000-4000-a000-%012x',x),owner_key,share_grant_id,share_viewer_key,'retained-'||x,request_fingerprint,'retained-'||x,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,'released',2,0,1,2,request_fingerprint FROM n,sharing_source_session_bindings WHERE request_id='first'".into(),vec![])]).await.expect("Source candidate fixture operation");
-    assert_eq!(count(&store, "sharing_source_session_bindings").await, 4096);
+    let recent = now_ms().expect("clock") - 60_000;
+    seed_released(&store, "first", "recent", MAX_GRANT_WINDOW_STARTS, recent).await;
     let retry = intent(&store, grant, &credential, "first").await;
     assert!(matches!(
         store
@@ -2209,9 +2711,20 @@ async fn sharing_source_retained_bound_preserves_exact_replay_and_rejects_new_id
             .claim_source_media_session(&next, &proof())
             .await
             .expect("Source candidate fixture operation"),
-        SourceClaimOutcome::Capacity(SourceCapacity::RetainedBindings)
+        SourceClaimOutcome::Capacity(SourceCapacity::GrantWindow)
     ));
-    assert_eq!(count(&store, "sharing_source_session_bindings").await, 4096);
+    let other = more_grant(&store, grant, 1).await;
+    let other = intent_hash(&store, other, &credential, "other", format!("{:064x}", 101)).await;
+    assert!(
+        matches!(
+            store
+                .claim_source_media_session(&other, &proof())
+                .await
+                .expect("another grant"),
+            SourceClaimOutcome::Acquired(_)
+        ),
+        "one grant's allowance is not another's"
+    );
 }
 
 #[tokio::test]
@@ -3402,7 +3915,7 @@ async fn sharing_source_index_permission_and_bounded_evidence_preserve_lineage()
             panic!("current authority")
         };
         assert!(store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("current preactivation permission"));
         assert_eq!(
@@ -3427,7 +3940,7 @@ async fn sharing_source_index_permission_and_bounded_evidence_preserve_lineage()
             None
         );
         assert!(!store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("changed witness refusal"));
         store
@@ -3438,21 +3951,21 @@ async fn sharing_source_index_permission_and_bounded_evidence_preserve_lineage()
             .await
             .expect("restore exact file evidence");
         assert!(store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("exact witness"));
         let resource = format!("session:{}", binding.incarnation_id);
         store.sharing_txn(vec![("INSERT INTO job_leases(resource,owner_node_id,fence,revision,expires_at_ms,updated_at_ms) VALUES($1,'foreign-node',7,9,1,1)".into(),vec![resource.clone().into()])])
             .await.expect("foreign retained physical lineage");
         assert!(!store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("foreign lease refuses preparation"));
         assert_eq!(count(&store, "job_leases").await, 1);
         store.sharing_txn(vec![("DELETE FROM job_leases WHERE resource=$1".into(),vec![resource.into()]),("UPDATE media_session_requests SET request_fingerprint=$1 WHERE incarnation_id=$2".into(),vec!["e".repeat(64).into(),binding.incarnation_id.into()])])
             .await.expect("request lineage corruption");
         assert!(!store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("foreign fingerprint refuses"));
         assert_eq!(count(&store, "media_sessions").await, 0);
@@ -3466,7 +3979,7 @@ async fn sharing_source_index_permission_and_bounded_evidence_preserve_lineage()
             .expect("actual schema fault");
         assert!(
             store
-                .authorize_source_index_preparation(&authority)
+                .authorize_source_media_preparation(&authority)
                 .await
                 .is_err(),
             "genuine database failure must not become an authority refusal"
@@ -3763,6 +4276,12 @@ async fn sharing_source_designation_settled_anchor_re_elects_only_after_all_file
         // retirement refusal. They do not fabricate a physical stop receipt.
         store.sharing_txn(vec![("INSERT INTO analysis_requests(request_id,file_id,source_size,source_mtime,component,pipeline_version,video_identity,requested_generation,priority,trigger,force_rebuild,target_node_id,state,not_before_ms,created_at_ms,updated_at_ms) VALUES('designation-blocker',1,20,1000,'fragment_index','lifecycle-test','abcd','lifecycle-generation','normal','background',0,'voter','queued',0,1,1)".into(),vec![])]).await.expect("queued file work");
         assert_eq!(
+            designation_owner_for(&store, &request).await,
+            None,
+            "an unclaimed request holds no reader"
+        );
+        store.sharing_txn(vec![("UPDATE analysis_requests SET state='running',owner_node_id='voter',fence=fence+1,lease_expires_ms=9000000000000 WHERE request_id='designation-blocker'".into(),vec![])]).await.expect("claimed file work");
+        assert_eq!(
             designation_owner_for(&store, &request).await.as_deref(),
             Some("voter"),
             "unfinished claim blocks retirement"
@@ -3775,7 +4294,7 @@ async fn sharing_source_designation_settled_anchor_re_elects_only_after_all_file
         );
         // No actual reader was created by this fixture. Removing its injected
         // phase restores the proven no-spawn Source settlement above.
-        store.sharing_txn(vec![("UPDATE analysis_coordination_roles SET active_custody_id=NULL,physical_node_id=NULL,physical_fence=NULL WHERE request_id='designation-blocker'".into(),vec![])]).await.expect("remove injected fault");
+        store.sharing_txn(vec![("UPDATE analysis_coordination_roles SET active_custody_id=NULL,physical_node_id=NULL,physical_fence=NULL WHERE request_id='designation-blocker'".into(),vec![]),("DELETE FROM source_leases".into(),vec![])]).await.expect("remove injected fault");
         assert_eq!(designation_owner_for(&store, &request).await, None);
         let next = intent(&store, grant, &key, "new-designation").await;
         let SourceClaimOutcome::Acquired(next_binding) = store
@@ -3811,6 +4330,167 @@ async fn sharing_source_designation_settled_anchor_re_elects_only_after_all_file
             "new unresolved anchor cannot be replaced again"
         );
         assert_eq!(count(&store, "copy_source_designation_bindings").await, 2);
+    }
+}
+
+/// A file's index work can wait for days. While it only waits it reads nothing,
+/// so a file designated to a node that has left must still find a new owner.
+#[tokio::test]
+async fn waiting_file_work_does_not_keep_a_file_on_a_departed_owner() {
+    use crate::store::background_jobs::{
+        BackgroundJobStore, ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest,
+        JOB_LEASE_MS,
+    };
+
+    for (label, component, state) in [
+        ("queued index", "fragment_index", "queued"),
+        ("submitted index", "fragment_index", "submitted"),
+        ("queued subtitles", "subtitle_source", "queued"),
+    ] {
+        let store = SqliteStore::open_in_memory().expect("memory");
+        let (grant, key) = setup(&store).await;
+        let old = intent(&store, grant, &key, "departed-owner").await;
+        let SourceClaimOutcome::Acquired(binding) = store
+            .claim_source_media_session(&old, &proof())
+            .await
+            .expect("claim")
+        else {
+            panic!("fresh binding")
+        };
+        let assignment = store
+            .assign_source_dispatch(&binding, &key, &proof())
+            .await
+            .expect("assign")
+            .expect("actual assignment");
+        seal_fixture_owned_empty_ingress(&store, &assignment).await;
+        assert_eq!(
+            store
+                .settle_source_assigned_without_activation(&assignment)
+                .await
+                .expect("settled"),
+            SourceReleaseOutcome::Released
+        );
+        store
+            .sharing_txn(vec![
+                (
+                    "UPDATE copy_source_owner_designations SET owner_node_id='departed'".into(),
+                    vec![],
+                ),
+                (
+                    "INSERT INTO analysis_requests(request_id,file_id,source_size,source_mtime,component,pipeline_version,video_identity,requested_generation,priority,trigger,force_rebuild,target_node_id,state,not_before_ms,created_at_ms,updated_at_ms) VALUES('waiting',1,20,1000,$1,'waiting-test','abcd','waiting-generation','normal','background',0,'voter',$2,0,1,1)".into(),
+                    vec![component.to_owned().into(), state.to_owned().into()],
+                ),
+            ])
+            .await
+            .expect("waiting file work");
+        let job_id = Uuid::new_v4().to_string();
+        store
+            .enqueue_job(EnqueueJob {
+                id: job_id.clone(),
+                payload: JobPayload::FragmentIndexBuild {
+                    file_id: 1,
+                    source_generation: "source:1".into(),
+                    source_size: 20,
+                    source_mtime: 1000,
+                    source_sha256: "d".repeat(64),
+                    cache_key: "c".repeat(64),
+                    pipeline_digest: "a".repeat(64),
+                },
+                dedupe_key: "fragment:1".into(),
+                priority: 1,
+                not_before_ms: 1000,
+                now_ms: 1000,
+                request: JobRequest {
+                    scope: "user:1".into(),
+                    request_id: Uuid::new_v4().to_string(),
+                    request_digest: "b".repeat(64),
+                    consumer_kind: "analysis".into(),
+                    consumer_ref: "analysis:1".into(),
+                    target_node_id: None,
+                    deadline_ms: None,
+                    retain_identity: false,
+                },
+            })
+            .await
+            .expect("waiting job");
+        assert_eq!(designation_owner_for(&store, &old).await, None, "{label}");
+
+        // A claimed job reads the file, and keeps its lease if it is abandoned.
+        let claim = |revision, now_ms| ClaimJob {
+            job_id: job_id.clone(),
+            expected_revision: revision,
+            node_id: "voter".into(),
+            boot_id: Uuid::new_v4().to_string(),
+            claim_id: Uuid::new_v4().to_string(),
+            kind: JobKind::FragmentIndexBuild,
+            payload_version: 1,
+            now_ms,
+            dispatched_at_ms: now_ms,
+        };
+        let ClaimOutcome::Claimed { job } =
+            store.claim_job(claim(0, 1000)).await.expect("claim job")
+        else {
+            panic!("{label}: the job runs")
+        };
+        let next = intent(&store, grant, &key, "successor").await;
+        assert_eq!(
+            designation_owner_for(&store, &next).await.as_deref(),
+            Some("departed"),
+            "{label}: a running job blocks"
+        );
+        assert!(
+            !matches!(
+                store.claim_source_media_session(&next, &proof()).await,
+                Ok(SourceClaimOutcome::Acquired(_))
+            ),
+            "{label}: the claim uses the same rule as the lookup"
+        );
+        assert_eq!(count(&store, "source_leases").await, 1, "{label}");
+        let lapsed = job.updated_at_ms + JOB_LEASE_MS + 1;
+        store
+            .sharing_txn(vec![("UPDATE background_jobs SET state='queued',owner_node_id=NULL,owner_boot_id=NULL,claim_id=NULL,lease_expires_ms=NULL,updated_at_ms=$1".into(), vec![lapsed.into()])])
+            .await
+            .expect("abandoned job");
+        assert_eq!(count(&store, "source_leases").await, 1, "{label}");
+        assert_eq!(
+            designation_owner_for(&store, &next).await.as_deref(),
+            Some("departed"),
+            "{label}: an abandoned reader's lease blocks"
+        );
+        store
+            .sharing_txn(vec![("DELETE FROM source_leases".into(), vec![])])
+            .await
+            .expect("reader gone");
+
+        let SourceClaimOutcome::Acquired(_) = store
+            .claim_source_media_session(&next, &proof())
+            .await
+            .expect("re-election")
+        else {
+            panic!("{label}: a new owner serves the file")
+        };
+        assert_eq!(
+            store
+                .sharing_read(
+                    "SELECT json_array(owner_node_id,designation_epoch) AS payload FROM copy_source_owner_designations",
+                    vec![],
+                )
+                .await
+                .expect("designation"),
+            vec![r#"["voter",2]"#.to_owned()],
+            "{label}"
+        );
+        // The waiting job is untouched and can still be claimed.
+        assert!(
+            matches!(
+                store
+                    .claim_job(claim(job.revision, lapsed + 1))
+                    .await
+                    .expect("claim after re-election"),
+                ClaimOutcome::Claimed { .. }
+            ),
+            "{label}"
+        );
     }
 }
 
@@ -4320,4 +5000,158 @@ async fn the_start_refusal_stage_capability_is_current_only_at_the_nodes_last_he
         .source_start_refusal_stage_capable("voter")
         .await
         .expect("read"));
+}
+
+/// A real Store that commits `interleaved` once, right after a release has read
+/// the job lease it is about to compare.
+struct ReleaseInterleavedStore<'a> {
+    store: &'a SqliteStore,
+    interleaved: std::sync::Mutex<Option<Statement>>,
+}
+
+#[async_trait::async_trait]
+impl super::super::sharing::Backend for ReleaseInterleavedStore<'_> {
+    fn sharing_is_replicated(&self) -> bool {
+        self.store.sharing_is_replicated()
+    }
+    async fn sharing_read(
+        &self,
+        sql: &str,
+        values: Vec<super::super::sharing::Value>,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows = self.store.sharing_read(sql, values).await?;
+        if sql.contains("FROM job_leases WHERE resource=$1") {
+            let interleaved = self.interleaved.lock().expect("one interleaving").take();
+            if let Some(statement) = interleaved {
+                self.store.sharing_txn(vec![statement]).await?;
+            }
+        }
+        Ok(rows)
+    }
+    async fn sharing_txn(&self, statements: Vec<Statement>) -> Result<Vec<usize>, StoreError> {
+        self.store.sharing_txn(statements).await
+    }
+    async fn sharing_revision_key_rows(&self) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_revision_key_rows().await
+    }
+    async fn sharing_file_locator_key_rows(&self) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_file_locator_key_rows().await
+    }
+    async fn sharing_purpose_archive_rows(&self) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_purpose_archive_rows().await
+    }
+}
+
+/// An owner ending its session while its share is revoked still releases its
+/// place. A lease another node took in the same window is not its to release.
+#[tokio::test]
+async fn sharing_source_terminal_release_survives_a_revocation_that_expires_its_lease() {
+    for foreign in [false, true] {
+        let store = SqliteStore::open_in_memory().expect("memory");
+        let (grant, key) = setup(&store).await;
+        let intent = intent(&store, grant, &key, "revoked-release").await;
+        let SourceClaimOutcome::Acquired(binding) = store
+            .claim_source_media_session(&intent, &proof())
+            .await
+            .expect("claim")
+        else {
+            panic!("acquired")
+        };
+        let assignment = store
+            .assign_source_dispatch(&binding, &key, &proof())
+            .await
+            .expect("assign")
+            .expect("owned");
+        let SourceWriteAuthorityRead::Ready(authority) = store
+            .prepare_source_activation_authority(&assignment, &key, &proof())
+            .await
+            .expect("authority")
+        else {
+            panic!("ready")
+        };
+        let now = now_ms().expect("clock");
+        let route = store
+            .activate_source_media_session(
+                &authority,
+                &crate::domain::MediaSessionActivation {
+                    incarnation_id: binding.incarnation_id().to_string(),
+                    session_id: Uuid::new_v4().to_string(),
+                    principal: binding.principal().clone(),
+                    playback_id: binding.playback_id().to_owned(),
+                    recovery_epoch: String::new(),
+                    expected_predecessor_incarnation_id: None,
+                    fence_predecessor: true,
+                    request_id: Some(binding.request_id().to_owned()),
+                    request_fingerprint: binding.request_fingerprint().to_owned(),
+                    owner_node_id: "voter".into(),
+                    recipe_json: "{}".into(),
+                    response_json: "{}".into(),
+                    publication_ready_at_ms: crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,
+                    media_origin_ms: 0,
+                    now_ms: now,
+                    lease_expires_at_ms: now + 60000,
+                    expected_desired_revision: None,
+                },
+            )
+            .await
+            .expect("activate")
+            .expect("route")
+            .route;
+        let terminal = store
+            .end_media_session_if_owner(&crate::domain::MediaSessionEnd {
+                incarnation_id: route.incarnation_id.clone(),
+                session_id: route.session_id.clone(),
+                expected_owner_node_id: route.owner_node_id.clone(),
+                expected_owner_epoch: route.owner_epoch,
+                expected_lease_expires_at_ms: route.lease_expires_at_ms,
+                terminal_reason: "deleted".into(),
+                now_ms: now_ms().expect("clock"),
+            })
+            .await
+            .expect("end")
+            .expect("ended by its owner");
+        seal_fixture_owned_empty_ingress(&store, &assignment).await;
+        let interleaved: Statement = if foreign {
+            (
+                "UPDATE job_leases SET owner_node_id='foreign' WHERE resource='session:'||$1"
+                    .into(),
+                vec![binding.incarnation_id().into()],
+            )
+        } else {
+            (
+                "UPDATE sharing_exports SET state='revoked' WHERE id=$1".into(),
+                vec![grant.into()],
+            )
+        };
+        let racing = ReleaseInterleavedStore {
+            store: &store,
+            interleaved: std::sync::Mutex::new(Some(interleaved)),
+        };
+        assert_eq!(
+            settle_terminal_worker(&racing, &assignment, &terminal)
+                .await
+                .expect("release"),
+            if foreign {
+                SourceReleaseOutcome::Refused
+            } else {
+                SourceReleaseOutcome::Released
+            },
+            "foreign={foreign}"
+        );
+        assert!(
+            racing.interleaved.lock().expect("interleaving").is_none(),
+            "the write landed inside the release"
+        );
+        assert_eq!(
+            store
+                .sharing_read(
+                    "SELECT reservation_state AS payload FROM sharing_source_session_bindings",
+                    vec![],
+                )
+                .await
+                .expect("binding"),
+            [if foreign { "held" } else { "released" }]
+        );
+        assert_eq!(count(&store, "job_leases").await, i64::from(foreign));
+    }
 }

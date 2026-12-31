@@ -353,13 +353,15 @@ jobs:
             "https://github.com/goreleaser/nfpm/releases/download/v2.46.3/$NFPM_ASSET"
           echo "$NFPM_SHA256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP/nfpm" nfpm
+          scripts/tailscale-programs --platform linux --arch "$ARCH" --output "$RUNNER_TEMP/tailscale"
           PATH="$RUNNER_TEMP/nfpm:$PATH" \
           PLURX_PKG_REPOSITORY="$REPO_URL" \
           PLURX_PKG_SOURCE_ROOT="$PWD/release-source" \
             scripts/package-linux --arch "$ARCH" --version "$VERSION" \
             --binary release-source/target/release/plurxd \
             --control-dir release-source/target/release \
-            --desktop-binary release-source/target-desktop/release/plurx-tray --out dist
+            --desktop-binary release-source/target-desktop/release/plurx-tray \
+            --tailscale-dir "$RUNNER_TEMP/tailscale" --out dist
           ls -l dist
       - name: Install, start, reinstall and remove each package on its distributions
         env:
@@ -379,6 +381,9 @@ jobs:
             grep -qx "ExecStart=/usr/lib/plurx-control/plurx-service-launch" /usr/lib/systemd/system/plurxd.service
             test -x /usr/bin/plurx-control
             test -x /usr/lib/plurx-control/plurx-recovery
+            # Without these the install would share only through the host.
+            test -x /usr/lib/plurx/tailscale
+            test -x /usr/lib/plurx/tailscaled
             test -f /etc/plurx/installation.json
             su -s /bin/sh plurx -c "echo \$\$ > /tmp/plurxd-smoke.pid; exec env PLURX_DATA_DIR=/var/lib/plurx PLURX_BIND=127.0.0.1:32400 plurxd run" \
               > /tmp/plurxd.log 2>&1 &
@@ -627,8 +632,10 @@ jobs:
           tar -C slice/subtitle-engine-arm64 -xzf slice/subtitle-engine-arm64.tar.gz
           tar -C slice/desktop-arm64 -xzf slice/desktop-arm64.tar.gz
           cp -R 'slice/desktop-arm64/Plurx Server.app' "$RUNNER_TEMP/Plurx Server.app"
+          python3 scripts/tailscale-programs --platform macos --arch arm64 --output "$RUNNER_TEMP/tailscale"
           python3 scripts/package-macos --daemon "$RUNNER_TEMP/arm64/bin/plurxd" \
             --ffmpeg-package "$PWD/slice/media-arm64" --subtitle-engine-package "$PWD/slice/subtitle-engine-arm64" \
+            --tailscale-dir "$RUNNER_TEMP/tailscale" \
             --debug-symbols "$RUNNER_TEMP/plurxd.dSYM" --desktop-app "$RUNNER_TEMP/Plurx Server.app" \
             --control-dir "$RUNNER_TEMP/arm64/bin" --version "$VERSION" \
             --source-commit "${{ needs.resolve.outputs.commit }}" --output "$PWD/dist/$name"
@@ -646,6 +653,8 @@ jobs:
           test -f "$package/runtime/plurx-source-parser.wasm"
           test -x "$package/runtime/ffmpeg"
           test -x "$package/runtime/ffprobe"
+          "$package/runtime/tailscale" version | head -1 | grep -qx "$(python3 -c 'import json; print(json.load(open("deploy/packaging/tailscale.json"))["version"])')"
+          test -x "$package/runtime/tailscaled"
           test -x "$package/control/plurx-service-launch"
           codesign --verify --strict "$package/runtime/plurxd"
           codesign --verify --deep --strict "$package/Plurx Server.app"

@@ -10,7 +10,7 @@ on:
     inputs:
       measure_coverage:
         type: boolean
-        description: Measure Rust coverage during a fresh full promotion qualification
+        description: Measure Rust coverage during a fresh full qualification of main
         required: false
         default: false
       coverage_main_sha:
@@ -72,8 +72,9 @@ concurrency:
   # truth value of the expression, collapsing unrelated PRs into `ci-true`.
   # `github.ref` is already stable for repeated events of one PR and distinct
   # across PR, main, and tag refs, so it supplies the intended isolation
-  # without an expression-level fallback.
-  group: ci-${{ github.ref }}
+  # without an expression-level fallback. A coverage run on main names its
+  # commit, so it runs beside an ordinary main run instead of queueing behind it.
+  group: ci-${{ github.ref }}-${{ inputs.coverage_main_sha }}
   # A final promotion candidate must survive a newer event long enough to
   # retain a diagnostic result. Ordinary PRs and main pushes still supersede
   # their older work. Workflow concurrency is
@@ -605,6 +606,20 @@ jobs:
           owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
+  # Off until the change that turns it on lands. The CI Fleet scheduler takes a
+  # VM job's size from main's workflows, so a branch can run this fan-out from
+  # ci.yml only once main's ci.yml calls it.
+  rust_units:
+    name: Rust unit fan-out
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (false)
+    uses: ./.forgejo/workflows/rust-units.yml
+    with:
+      base: ${{ github.sha }}
+      scope: workspace
+      adopt: false
+    secrets: inherit
+
   check:
     name: Rust unit and SQLite contracts
     needs: [scope, preflight]
@@ -904,7 +919,9 @@ jobs:
     runs-on: [ci-nonvoter-store]
     # A cold runner builds the command-profile dependency graph before the
     # three-voter proof. Persistent non-voter caches shorten later runs.
-    timeout-minutes: 40
+    # A warm run takes 26 to 32 minutes and a cold one 35. On a busy host the
+    # Hiqlite spike had not started at 40, with every contract passed (run 23039).
+    timeout-minutes: 60
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -1324,9 +1341,9 @@ jobs:
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
     # Retained outcomes still require compiling the large current native targets.
     runs-on: [ci-nonvoter-heavy-amd64]
-    # Run 13264 passed 227 test result groups before the 60-minute limit
-    # interrupted compilation of the first Store promotion test.
-    timeout-minutes: 90
+    # On a cold target in 22661, compilation took over
+    # 85 minutes. Leave time for serial recovery and cache cleanup.
+    timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "1"
     steps:
@@ -1933,7 +1950,8 @@ jobs:
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.android_jvm == 'true')
     runs-on: [self-hosted, Linux, X64, lab, android-kvm]
-    timeout-minutes: 20
+    # The suite and lint take 16 to 17 minutes.
+    timeout-minutes: 35
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -2012,7 +2030,7 @@ jobs:
     name: Apple iOS + tvOS tests
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && ((needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true') || needs.scope.outputs.desktop_macos == 'true')
-    runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.2]
+    runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.3]
     # Full mobile units precede the same mandatory native suite as the fast lane.
     timeout-minutes: 120
     env:
@@ -2031,8 +2049,8 @@ jobs:
         run: |
           xcode_version="$(xcodebuild -version)"
           printf '%s\n' "$xcode_version"
-          grep -Fxq "Xcode 27.2" <<< "$xcode_version"
-          grep -Fxq "Build version 27B52" <<< "$xcode_version"
+          grep -Fxq "Xcode 27.3" <<< "$xcode_version"
+          grep -Fxq "Build version 27C47" <<< "$xcode_version"
           xcrun --find swift
       # Only the TV journeys and the server tray can stand on an earlier pass
       # (docs/ci/NATIVE-CI-RECEIPTS.md). Without usable evidence this retains
@@ -2071,9 +2089,9 @@ jobs:
       - name: Verify the pinned mobile Apple toolchain
         if: needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
         run: |
-          test "$(xcrun --sdk iphoneos --show-sdk-version)" = "27.2"
-          test "$(xcrun --sdk appletvos --show-sdk-version)" = "27.2"
-          test "$(xcodegen --version)" = "Version: 2.46.0"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = "27.3"
+          test "$(xcrun --sdk appletvos --show-sdk-version)" = "27.3"
+          test "$(xcodegen --version)" = "Version: 2.49.0"
       # Keep DerivedData local to this checkout across build/test steps.
       # Its absolute-path build state is not transferred between job roots.
       - name: Create isolated iPhone, iPad, and Apple TV simulators
@@ -2357,8 +2375,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # In 22661 the native amd64 build alone took 88 minutes. The
+          # package still has to start and pass its smoke tests after that.
           - arch: amd64
-            timeout_minutes: 90
+            timeout_minutes: 120
             compile_build_arg: ""
             ready_timeout_seconds: 60
             target: x86_64-unknown-linux-gnu
@@ -2978,11 +2998,18 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   rust_coverage:
-    name: Rust workspace coverage evidence
+    name: Rust workspace coverage evidence (${{ matrix.part }})
     needs: [scope, structure]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.measure_coverage == 'true')
     runs-on: [ci-nonvoter-heavy-amd64]
-    timeout-minutes: 240
+    # The instrumented workspace corpus needs far more than the three hours the
+    # runners allow one job (run 22930 was killed there). The parts are
+    # validation/coverage_report.py's PART_CORPUS; the report requires them all.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [augmented, core, store, daemon-0, daemon-1, daemon-2]
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
@@ -3015,12 +3042,17 @@ jobs:
         env:
           IMAGE: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
           CACHE_ROOT: ${{ steps.cargo-cache.outputs.cache-root }}
+          PART: ${{ matrix.part }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           output="$GITHUB_WORKSPACE/target/qualification-coverage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          scripts/unit-coverage --qualification --image "$IMAGE" --cache-root "$CACHE_ROOT" --output "$output"
-          python3 -m validation.coverage_report stamp "$output/coverage.lcov" workspace
+          # Stop before the runner's own limit: its kill leaves the container
+          # behind, which blocks the next campaign, and keeps no campaign log.
+          timeout --signal=TERM --kill-after=5m 165m \
+            scripts/unit-coverage --qualification --image "$IMAGE" --part "$PART" \
+            --cache-root "$CACHE_ROOT" --output "$output"
+          python3 -m validation.coverage_report stamp "$output/coverage.lcov" "workspace-$PART"
       # A failed campaign names only its retained run root on the runner,
       # which no one can read from the forge (run 17940 failed this way), so
       # keep its log and host receipt with the run. The name stays outside
@@ -3029,7 +3061,7 @@ jobs:
         if: failure()
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
-          name: unit-coverage-campaign-failure
+          name: unit-coverage-campaign-failure-${{ matrix.part }}
           path: |
             target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/run-*/campaign.log
             target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/run-*/host.json
@@ -3039,7 +3071,7 @@ jobs:
       - name: Keep the workspace profile and its receipt
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
-          name: rust-coverage-workspace
+          name: rust-coverage-workspace-${{ matrix.part }}
           path: |
             target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json
             target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/coverage.lcov
