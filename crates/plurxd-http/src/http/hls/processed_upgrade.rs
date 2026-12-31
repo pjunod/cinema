@@ -253,12 +253,44 @@ fn lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, En
 
 /// The sentence a viewer reads for a recorded reason. A classified refusal is
 /// kept tagged (`vod_refusal`) so [`enhancement_status`] can name its code; the
-/// tag is the daemon's own and never part of the explanation.
+/// tag is the daemon's own and never part of the explanation. Neither is what
+/// a refusal says about the server's files: the run logs the full reason.
+///
+/// A trial's untagged errors cross many layers as plain text, some of it an
+/// operating system error with the path it failed on, so any absolute path
+/// left in the sentence withholds it.
 fn viewer_reason(reason: &str) -> String {
+    let shown = explained_reason(crate::transcode::without_helper_log(reason));
+    if names_absolute_path(&shown) {
+        return "this server could not prepare the enhanced stream; its log names the cause"
+            .to_owned();
+    }
+    shown
+}
+
+/// Whether `text` has a `/` that starts a path, not one inside a word or a
+/// ratio (`BL/EL`, `24000/1001`).
+fn names_absolute_path(text: &str) -> bool {
+    let mut before = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/'
+            && !before.is_some_and(char::is_alphanumeric)
+            && chars.peek().is_some_and(|next| !next.is_whitespace())
+        {
+            return true;
+        }
+        before = Some(c);
+    }
+    false
+}
+
+fn explained_reason(reason: &str) -> String {
     // The final refusal of a trial window wraps the planner's own error, so
     // the tag can also follow the wrapper.
     for (at, _) in reason.char_indices() {
-        if let Some((_, message)) = crate::transcode::vod_refusal(&reason[at..]) {
+        if let Some((code, message)) = crate::transcode::vod_refusal(&reason[at..]) {
+            let message = super::create::public_refusal_message(code, message);
             return format!("{}{message}", &reason[..at]);
         }
     }
@@ -364,7 +396,12 @@ pub(in crate::http) fn enhancement_status(
         Entry::Skipped { report, .. } => match declined_refusal(&report.reason) {
             // A classified refusal names its own code (an EL pairing refusal:
             // the layers did not pair, so nothing was FEL-composed).
-            Some((code, message)) => status("declined", Some(code), Some(message), None),
+            Some((code, _)) => status(
+                "declined",
+                Some(code),
+                Some(&viewer_reason(&report.reason)),
+                None,
+            ),
             None => status(
                 "declined",
                 Some("declined"),
@@ -646,6 +683,9 @@ impl UpgradeRun {
                 "declined"
             }
             Err(reason) => {
+                tracing::warn!(target: "plurxd::http::hls",
+                    session = %crate::transcode::session_log_id(&self.session_id), %reason,
+                    "native FEL splice failed; the ordinary session keeps playing");
                 self.skipped(&reason);
                 "declined"
             }
@@ -710,7 +750,7 @@ impl UpgradeRun {
     fn skipped(&self, reason: &str) {
         let reason: String = reason
             .chars()
-            .filter(|c| !c.is_control())
+            .map(|c| if c.is_control() { ' ' } else { c })
             .take(512)
             .collect();
         if reason.trim().is_empty() || self.cancelled.is_cancelled() {

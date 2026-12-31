@@ -198,6 +198,7 @@ mod sqlite;
 mod telemetry;
 mod timeline_annotations;
 
+pub(crate) mod catalog_guard;
 // Only the replicated (hiqlite-store) install plans an object set.
 #[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) mod object_set;
@@ -1833,7 +1834,7 @@ pub const ANALYSIS_LIFECYCLE_METRICS: [(&str, &str); 27] = [
 /// the failure codes Activity → Analysis explains
 /// (`crates/plurxd/src/web/pages/analysis.js`, `analysisErrorInfo`), with
 /// every other code — including none — counted as the final `other`.
-pub const ANALYSIS_FAILURE_CODES: [&str; 47] = [
+pub const ANALYSIS_FAILURE_CODES: [&str; 48] = [
     "foreground_preempted",
     "request_reconciled",
     "source_unavailable",
@@ -1880,6 +1881,7 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 47] = [
     "copy_publication_retry",
     "copy_observation_refused",
     "copy_target_exceeded",
+    "copy_keyframes_too_far",
     "other",
 ];
 pub const ANALYSIS_FAILURE_CODE_SLOTS: usize = ANALYSIS_FAILURE_CODES.len();

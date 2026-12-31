@@ -843,3 +843,30 @@ test("Live TV counts Starting from the tune press and lists what it does not mea
   assert.ok(!rows.some(([label]) => label === "Started in"));
   assert.ok(availability(read(null, playing)).some(([label, value]) => label === "Started in" && /resumed/.test(value)));
 });
+
+test("a copied report never names what is playing; the panel still does", () => {
+  const title = "Sentinel Programme 7Q\nSentinel Episode 8R";
+  for (const kind of KINDS) {
+    const model = pi.playbackInfoModel({ ...everything(kind), title });
+    const report = pi.playbackInfoReport(model);
+    assert.doesNotMatch(report, /Sentinel|7Q|8R/, `${kind}: no title in the report`);
+    const lines = report.split("\n");
+    assert.equal(lines[0], "Playback info");
+    assert.equal(lines[1], `State: ${model.state.word}`);
+    assert.ok(report.includes("v:build"), `${kind}: the diagnostics survive`);
+    assert.match(pi.playbackInfoPanelHtml(model, "overview", "sheet") + pi.playbackInfoPanelHtml(model, "overview", "dock"),
+      /Sentinel Programme 7Q/, `${kind}: the panel keeps its title`);
+  }
+});
+
+test("a copied report leaves out a downloaded subtitle's release name; the panel keeps it", () => {
+  for (const kind of KINDS) {
+    const reading = everything(kind);
+    reading.values.subtitles = "English · OpenSubtitles · Sentinel.2019 · 7Q\nGRP · burned in";
+    const model = pi.playbackInfoModel(reading);
+    const report = pi.playbackInfoReport(model);
+    assert.doesNotMatch(report, /Sentinel|7Q|GRP/, `${kind}: no release name in the report`);
+    assert.match(report, /^  Track: English · OpenSubtitles( \(|$)/m, `${kind}: the track is still described`);
+    assert.match(pi.playbackInfoPanelHtml(model, "audio", "sheet"), /Sentinel\.2019/, `${kind}: the panel keeps it`);
+  }
+});

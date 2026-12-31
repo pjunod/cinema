@@ -68,7 +68,8 @@ target node was removed from the cluster, its source revision is no longer in
 the catalog, or it ended as `pipeline_superseded`, `publication_superseded`, `source_superseded`,
 `source_changed`, `source_deleted`, `unsupported`, `source_video_short` or
 `source_video_damaged`.
-Running such a request again would only end the same way. A failed copy-index coordinator (`coordination-contract`
+Running such a request again would only end the same way. A copy-index coordinator
+that ended as `copy_keyframes_too_far` is skipped for the same reason. A failed copy-index coordinator (`coordination-contract`
 pipeline) is skipped too when the copy index that readers are served (healthy,
 published, its artifact recorded) was published at the very generation that
 coordinator was for, for the same file revision, origin node, object version,
@@ -143,18 +144,28 @@ coordinator for the same source, is history: it is listed as expected and
 offered no retry, and the single Retry answers `409`.
 
 A failed or refused copy step (`copy_quarantine_retry`, `copy_gap_fill_retry`,
-`copy_publication_retry`, `copy_observation_refused`) is charged an attempt and
+`copy_publication_retry`, `copy_observation_refused`) is charged an attempt, records
+the copy engine's own code instead (for example `copy_child_failed`) when it has one, and
 waits the analysis backoff before its next one: the base interval doubled per
 attempt spent, with jitter, up to the cap (5 seconds and 5 minutes by default).
 A source that was only busy (`copy_index_busy`) is not charged and waits the
 base interval. While other background work holds its reader, it asks for the
 reader's next turn ([READER-TURNS-BUILD.md](../server/READER-TURNS-BUILD.md) §2.2).
 
-A read that met a segment longer than 16 seconds ends the request at once as `copy_target_exceeded`: the file's
-keyframes are too far apart, and every read stops at the same place. A later
-play does not queue it again. It is no verdict in the sense below, because a
-retry still releases it. In the first segment after a seek the same answer is
-only a failed attempt, since the landing may have caused it.
+A read that met more than 16 seconds of video between two keyframes ends the
+request at once as `copy_keyframes_too_far`: every read stops at the same place,
+whatever soundtrack it carries. That is a
+verdict about this revision of the file: it is not counted in Needs attention,
+it is offered no retry, and a later play does not queue it again. A replaced
+file is analysed anew. In the first segment after a seek the landing may have
+caused it, so the title is read once from its start, which settles it. After a
+read of the source that failed it is only a failed attempt, since the lost
+bytes may have held the keyframe.
+
+A segment that only its soundtrack makes longer than 16 seconds ends the request
+as `copy_target_exceeded`. The file's video is fine and another soundtrack may
+fit, so that one stays in Needs attention and a retry releases it. A server of
+an earlier version writes this code for both.
 
 The `analysis/reopen` response says what stopped it.
 `skipped_unavailable` counts rows whose
@@ -210,6 +221,13 @@ own refusal, and the reads behind it settled soundly. A probe killed by a
 signal, or one that could not be executed (exit 126 or 127), or whose reads
 did not settle, is a `probe_failed` retry.
 
+An `audio_packet_prepare` ends `audio_packet_source_invalid` only when the
+packet census read the whole track of an unchanged file without an error and
+its packets cannot be proven. A job whose file, server or scanner is no longer
+the one it names is stopped as `audio_packet_superseded`: it says nothing about
+the file. Anything else, a cache or store error included, is an
+`audio_packet_prepare_failed` retry.
+
 A verdict is a settled outcome. Its job is not a failure cause and is not in
 the group's failed count, so it is not in Needs attention or *Failed, by
 cause*; the single Retry answers `409`, **Retry all** and `analysis/reopen`
@@ -219,8 +237,9 @@ history: `unsupported` under its own disposition, a shortfall as expected.
 A build that ended `publication_superseded` is settled the same way: a requested
 rebuild replaced the index it was making, and that index serves the file. The verdict is about one
 revision of the file: a changed file is a new revision under a new key, and
-discovery gives it new work. A copy coordinator's request reads no file, so
-`unsupported` on one is not a verdict and a retry still releases it.
+discovery gives it new work. No step of a copy
+coordinator ends `unsupported`, so that code on one is not a verdict and a
+retry still releases it; its own verdict is `copy_keyframes_too_far`.
 
 ### Work that waits for another server
 
@@ -311,6 +330,26 @@ succeeds the failure leaves Needs attention; if it fails, it is the one
 failure that is counted. A newer one that was cancelled ran nothing and is
 passed over, so it does not bring back a failure an earlier one fixed.
 
+### Work that waits for a removed server
+
+Once a server's removal is final, the voters' settle pass ends the queued work
+that waited for it. A removal that is refused and rolled back touches nothing:
+the pass reads the membership record, not the fence written when a removal
+begins.
+
+- A job that only that server could use (its prepared audio or video output, a
+  copy of an artifact to it, a speech model on it) is cancelled with
+  `node_removed`. A server that needs the same thing asks for its own.
+- A job an administrator had only pinned there loses the pin and runs on any
+  server.
+- An offline download's placement is not a pin. Removal resolves it with the
+  download itself ([OPERATIONS.md](../OPERATIONS.md)).
+
+A failure that only that server could use, a job or an index or copy request,
+is no longer counted, and its retry is refused, because running it again could
+not help. This follows the fence, so it starts when the removal begins and ends
+if the removal is rolled back; it changes no row.
+
 ### A title scan handed back as a continuation
 
 A node's stale-FEL pass gives each stale title a `Requalify` turn, which
@@ -324,14 +363,16 @@ The hand-back says how the measurement ended:
 | Code | The turn |
 |---|---|
 | `title_qualification_continuation` | stored its verdict, or found nothing due on this node, and no request for this node is left on the title |
-| `fel_recipe_pending` | left a measurement owed here: a request for this node (for a viewer's turn, one of that viewer's recipes) is still pending, because the render slot or the GPU was taken or the turn failed or was stopped after the request was stored |
-| `title_interrupted`, or the scheduler's reason (`title_playback_released` and the like) | was stopped by foreground work, a preempting play, shutdown or its viewer leaving, with nothing left pending |
-| `fel_qualification_failed` | ended in an error with nothing stored and nothing pending |
+| `fel_recipe_pending` | stored its verdict, or found nothing due, and still left a measurement owed here: another request for this node (for a viewer's turn, one of that viewer's recipes) is pending |
+| `fel_measurement_busy` | found the render slot or the GPU taken; the request stays |
+| `fel_measurement_over_budget` | needs more processor threads or GPU sessions than this node's settings allow, so not even an idle node could make it |
+| `title_interrupted`, or the scheduler's reason (`title_playback_released` and the like) | was stopped by foreground work, a preempting play, shutdown or its viewer leaving, whether or not the request is still pending |
+| `fel_qualification_failed` | ended in an error with nothing stored |
 | `fel_qualification_unavailable` | was asked for a measurement this node does not make as things are: FEL re-encoding is off, or the title's scan found no full layer |
 
 Both kinds of turn read the title's pending requests before they hand back.
 The job is offered again one second after a continuation or an interruption,
-and five seconds after the others. A viewer's request is claimed only while
+and five seconds after the others, or while a measurement is owed. A viewer's request is claimed only while
 this node would measure it: with FEL re-encoding off, or on a title scanned
 without a full layer, the viewer's interest takes no turn. The request itself
 stays (the setting may return; the stale-FEL pass retires those of a title
@@ -340,8 +381,11 @@ the setting or the scan changes between the claim and the measurement.
 
 None of them is charged. Activity does not show a job as turned down for
 `title_qualification_continuation`, however often one node repeats it: the
-node did its part and the job is waiting for its own work. The same node
+node did its part and the job is waiting for its own work. Nor does it for
+`fel_measurement_busy`, `title_interrupted` or the scheduler's reasons: a slot that
+was taken or a turn that was stopped says nothing about the node. The same node
 handing a job back twice in a row under `fel_recipe_pending`,
+`fel_measurement_over_budget`,
 `fel_qualification_failed`, `fel_qualification_unavailable` or any other
 deferral (`m7_retry_pending`) is
 still shown as turned down.

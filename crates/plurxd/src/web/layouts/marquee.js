@@ -336,12 +336,45 @@ function marqueeOnChange(event){
   const target=/** @type {HTMLElement|null} */(event.target instanceof HTMLElement?event.target:null);
   if(layoutId()==="marquee"&&target&&target.closest(".mq-detail .preplay"))marqueeRefreshSelection();
 }
+// Tab reaches Scroll right before the posters scroll it away. Shift+Tab
+// reaches Scroll left from the other end. Keep focus when a button vanishes.
+function marqueeRailArrows(box,focused){
+  const left=box.querySelector(".railarrow.l"),right=box.querySelector(".railarrow.r");
+  if(!left||!right)return;
+  if(box.firstElementChild===left){box.prepend(right);box.append(left);}
+  if(focused!==right&&focused!==left)return;
+  const canLeft=box.classList.contains("can-l"),canRight=box.classList.contains("can-r");
+  if(!canLeft&&!canRight){
+    // A rail may start with an unlinked Coming soon title. Prefer its
+    // first live control. A wholly informational row can still keep focus.
+    const strip=/** @type {HTMLElement|null} */(box.querySelector(".rowscroll"));
+    if(!strip)return;
+    const item=/** @type {HTMLElement|null} */(strip.querySelector('a[href],button:enabled,[tabindex="0"]'));
+    if(!item)strip.tabIndex=-1;
+    (item||strip).focus({preventScroll:true});
+  }else if(focused===right&&!canRight)left.focus({preventScroll:true});
+  else if(focused===left&&!canLeft)right.focus({preventScroll:true});
+}
+// Native Tab scrolling may leave part of the control beyond a strip's edge.
+// Honour the strip and document scroll padding without changing the tab order.
+function marqueeRevealFocus(event){
+  const target=event.type==="resize"?document.activeElement:event.target;
+  if(!(target instanceof HTMLElement)||!target.matches(":focus-visible"))return;
+  // A Cluster repaint removes the old input before restoring focus with
+  // preventScroll. Only reveal controls when moving between live elements.
+  if(target.closest(".mq-home .railbox,.settabs")||
+     (event.relatedTarget&&target.closest("#main .clusterwrap")&&window.matchMedia("(max-width:839px)").matches)){
+    target.scrollIntoView({block:"nearest",inline:"nearest"});
+  }
+}
 // Everything Marquee attaches outside its own chrome is attached on its first
 // paint and released by leave(), so another layout runs with none of it.
 function marqueeWire(){
   if(MARQUEE_WIRING)return;
   marqueeSheetKey(true);
   document.addEventListener("change",marqueeOnChange);
+  document.addEventListener("focusin",marqueeRevealFocus);
+  window.addEventListener("resize",marqueeRevealFocus);
   // The title bar becomes visible when the player drops its idle class; that
   // is the moment the facts must be current. The observer reads, never writes,
   // the player's own elements.
@@ -365,6 +398,8 @@ function marqueeLeave(){
   if(MARQUEE_WIRING){
     marqueeSheetKey(false);
     document.removeEventListener("change",marqueeOnChange);
+    document.removeEventListener("focusin",marqueeRevealFocus);
+    window.removeEventListener("resize",marqueeRevealFocus);
     if(MARQUEE_WIRING.observer)MARQUEE_WIRING.observer.disconnect();
     MARQUEE_WIRING=null;
   }

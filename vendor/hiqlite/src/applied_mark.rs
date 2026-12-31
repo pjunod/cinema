@@ -60,6 +60,8 @@ pub(crate) struct AppliedMark {
     schema_version: AtomicI64,
     /// Patch 40: stage timing of the entry the writer last applied.
     pub(crate) stages: crate::store::state_machine::sqlite::apply_stages::ApplyStages,
+    /// Patch 45: read cuts pinned at entries that insert into one table.
+    pub(crate) cuts: crate::applied_cut::AppliedCuts,
 }
 
 /// `schema_version` before the writer first reads it, or after a read failed.
@@ -68,7 +70,7 @@ const SCHEMA_UNKNOWN: i64 = i64::MIN;
 impl AppliedMark {
     #[cfg(test)]
     pub(crate) fn new<S: AsRef<str>>(tables: &[S]) -> Arc<Self> {
-        Self::with_deletes_only(tables, &[] as &[&str])
+        Self::with_deletes_only(tables, &[] as &[&str], None)
     }
 
     /// `deletes_only` names registered tables whose slot moves only when a
@@ -76,6 +78,7 @@ impl AppliedMark {
     pub(crate) fn with_deletes_only<S: AsRef<str>, D: AsRef<str>>(
         tables: &[S],
         deletes_only: &[D],
+        cut_table: Option<&str>,
     ) -> Arc<Self> {
         assert!(
             tables.len() <= APPLIED_MARK_MAX_TABLES,
@@ -101,6 +104,7 @@ impl AppliedMark {
             failed_replacements: AtomicU64::new(0),
             schema_version: AtomicI64::new(SCHEMA_UNKNOWN),
             stages: Default::default(),
+            cuts: crate::applied_cut::AppliedCuts::new(cut_table),
         })
     }
 
@@ -444,7 +448,7 @@ mod tests {
     #[test]
     fn upper_slots_move_independently_and_full_width_invalidation_is_safe() {
         let names: Vec<_> = (0..32).map(|slot| format!("table_{slot}")).collect();
-        let mark = AppliedMark::with_deletes_only(&names, &["table_31"]);
+        let mark = AppliedMark::with_deletes_only(&names, &["table_31"], None);
         let handle = mark.handle();
         let revision = |slot: usize| handle.revision(handle.slot(&names[slot]).unwrap());
         mark.note_row_change(false, "main", "table_16");
@@ -479,7 +483,7 @@ mod tests {
     #[tokio::test]
     async fn the_highest_slot_watch_ignores_updates_but_observes_deletion_and_replacement() {
         let names: Vec<_> = (0..32).map(|slot| format!("table_{slot}")).collect();
-        let mark = AppliedMark::with_deletes_only(&names, &["table_31"]);
+        let mark = AppliedMark::with_deletes_only(&names, &["table_31"], None);
         let handle = mark.handle();
         let watch = handle.watch(&[handle.slot("table_31").unwrap()]);
         mark.note_row_change(false, "main", "table_31");
@@ -621,7 +625,7 @@ mod watch_tests {
     ];
 
     fn mark() -> std::sync::Arc<AppliedMark> {
-        AppliedMark::with_deletes_only(&TABLES, &["tokens"])
+        AppliedMark::with_deletes_only(&TABLES, &["tokens"], None)
     }
 
     fn revisions(mark: &std::sync::Arc<AppliedMark>) -> Vec<u64> {

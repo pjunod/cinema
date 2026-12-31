@@ -357,6 +357,24 @@ pub enum SourceReleaseOutcome {
     Refused,
 }
 
+/// The identity an End names when this Source holds nothing for it: no
+/// binding, assignment, custody or retained entry. Untrusted wire fields; the
+/// Store authenticates the credential and checks the absence itself.
+#[derive(Clone)]
+pub struct UnadmittedSourceRequest {
+    pub credential_hash: String,
+    pub viewer_key: String,
+    pub request_id: String,
+    pub request_fingerprint: String,
+    pub playback_id: String,
+    pub source_server_id: Uuid,
+    pub catalogue_epoch: Uuid,
+    pub library_id: SourceId,
+    pub item_id: SourceId,
+    pub file_id: SourceId,
+    pub file_revision: FileRevision,
+}
+
 /// An actual local worker's committed assignment. A retained binding or a
 /// caller-supplied node string cannot construct this handle. This is not an
 /// encoder permit, an active route lease, or takeover authority.

@@ -7,6 +7,7 @@
 patched = [
     "src/append_timing.rs",
     "src/app_state.rs",
+    "src/applied_cut.rs",
     "src/applied_mark.rs",
     "src/backup.rs",
     "src/client/backup.rs",

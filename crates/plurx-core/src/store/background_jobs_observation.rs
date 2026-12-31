@@ -391,6 +391,9 @@ pub(crate) const RETRYABLE_KINDS_SQL: &str =
 /// - `media_probe` / `probe_refused`: FFprobe ran to completion and refused
 ///   the file ([`ProbeError::is_file_verdict`](crate::error::ProbeError)). A
 ///   probe that could not run retries as `probe_failed`.
+/// - `audio_packet_prepare` / `audio_packet_source_invalid`: the packet census
+///   read the whole track of an unchanged file without an error, and its
+///   packets do not form a timeline a source copy can be proven against.
 #[must_use]
 pub fn failure_is_file_verdict(kind: &str, code: &str) -> bool {
     matches!(
@@ -402,6 +405,7 @@ pub fn failure_is_file_verdict(kind: &str, code: &str) -> bool {
                 | "source_video_damaged"
                 | "publication_superseded"
         ) | ("media_probe", "probe_refused")
+            | ("audio_packet_prepare", "audio_packet_source_invalid")
     )
 }
 
@@ -420,7 +424,12 @@ macro_rules! file_verdict_sql {
             $kind,
             " = 'media_probe' AND COALESCE(",
             $code,
-            ", '') = 'probe_refused'))"
+            ", '') = 'probe_refused')",
+            " OR (",
+            $kind,
+            " = 'audio_packet_prepare' AND COALESCE(",
+            $code,
+            ", '') = 'audio_packet_source_invalid'))"
         )
     };
 }
@@ -937,6 +946,8 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
 /// `title_qualification_continuation` is here because a title turn hands
 /// back under it only after storing its verdict or finding nothing due
 /// (`hand_back_code` in the title worker): the job waits for its own work.
+/// The `title_yielded_*` and `title_playback_released` codes are the title
+/// worker's own reasons for stopping a turn (`yielding`).
 macro_rules! transient_yield_sql {
     ($code:literal) => {
         concat!(
@@ -944,7 +955,8 @@ macro_rules! transient_yield_sql {
             $code, " LIKE '%busy' OR ", $code,
             " IN ('lease_lost','pass_deadline','worker_retired','retention_capacity','waiting_for_playback_capacity',",
             "'awaiting_artifact_repair','cache_maintenance','source_changed','source_attestation_timeout',",
-            "'library_turn_limit','title_qualification_continuation'))"
+            "'library_turn_limit','title_qualification_continuation','title_playback_released',",
+            "'title_yielded_to_probe','title_yielded_to_own_playback','title_yielded_to_playback_title'))"
         )
     };
 }
@@ -1150,6 +1162,23 @@ macro_rules! artwork_unheld_sql {
     };
 }
 
+/// Whether the payload of the job aliased `$job` names a node fenced as
+/// removed. It makes something only that node could use, so its failure is not
+/// one to attend to and the administrator retry refuses it. The same fence
+/// settles a failed analysis request (`analysis_failure_actionable_sql`).
+macro_rules! departed_target_sql {
+    ($job:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM settings WHERE key = 'internal.cluster_job_owner_removed.' || ",
+            "COALESCE(json_extract(",
+            $job,
+            ".payload_json, '$.target_node_id'), json_extract(",
+            $job,
+            ".payload_json, '$.intent.target_node_id')))"
+        )
+    };
+}
+
 /// The newest later run of each failed or cancelled job: the one predicate
 /// for "has a retry". `originals` names a CTE or table of those jobs with
 /// the `background_jobs` columns `id, kind, dedupe_key, created_at_ms,
@@ -1272,7 +1301,8 @@ pub(super) fn later_run_ctes(originals: &str) -> String {
 /// [`SUPERSEDING_RUN_STATES_SQL`]), by kind and last error code, at most
 /// `$.cause_limit` rows; see [`FailureCause`]. A failure that is a verdict
 /// about the file ([`failure_is_file_verdict`]) is a settled outcome and is
-/// not a cause, nor is a copy of artwork nobody holds (`artwork_unheld_sql`).
+/// not a cause, nor is a copy of artwork nobody holds (`artwork_unheld_sql`)
+/// or work only a removed node could use (`departed_target_sql`).
 pub(super) fn causes_sql() -> String {
     let runs = later_run_ctes("originals");
     format!(
@@ -1285,7 +1315,7 @@ pub(super) fn causes_sql() -> String {
     (SELECT attempt.owner_node_id FROM background_job_attempts attempt WHERE attempt.job_id = originals.id
       ORDER BY attempt.fence DESC LIMIT 1) AS node
   FROM originals LEFT JOIN newest_run run ON run.original_id = originals.id
-  WHERE COALESCE(run.supersedes, 0) = 0 AND NOT {unheld}
+  WHERE COALESCE(run.supersedes, 0) = 0 AND NOT {unheld} AND NOT {departed}
 )
 SELECT json_object('kind', kind, 'code', code, 'count', COUNT(*), 'last_ms', MAX(updated_at_ms),
     'retry_pending', SUM(run_state IS NULL OR run_state NOT IN ('queued','running')),
@@ -1295,6 +1325,7 @@ FROM counted GROUP BY kind, code ORDER BY COUNT(*) DESC, kind, code
 LIMIT json_extract($1, '$.cause_limit')"#,
         verdict = file_verdict_sql!("kind", "last_error_code"),
         unheld = artwork_unheld_sql!("originals"),
+        departed = departed_target_sql!("originals"),
     )
 }
 
@@ -1653,10 +1684,11 @@ pub(super) fn job_list_sql(state: Option<JobListState>, front: &str, run_filters
   WHERE (json_extract($1, '$.without_live_retry') = 0 OR run.run_state IS NULL
       OR run.run_state NOT IN ('queued','running'))
     AND (json_extract($1, '$.without_superseded') = 0
-      OR (COALESCE(run.supersedes, 0) = 0 AND NOT {unheld}))
+      OR (COALESCE(run.supersedes, 0) = 0 AND NOT {unheld} AND NOT {departed}))
 ), paged AS (SELECT * FROM matching ORDER BY {order} {page})"#,
             originals = originals("filtered"),
             unheld = artwork_unheld_sql!("filtered"),
+            departed = departed_target_sql!("filtered"),
         )
     } else if finished_rows {
         format!(
@@ -1775,6 +1807,8 @@ mod activity_tests {
                 Some("index_process_failed"),
                 Some("probe_refused"),
                 Some("probe_failed"),
+                Some("audio_packet_source_invalid"),
+                Some("audio_packet_prepare_failed"),
                 None,
             ] {
                 let verdict: bool = connection
@@ -1818,6 +1852,14 @@ mod activity_tests {
         assert!(!super::failure_is_file_verdict(
             "media_probe",
             "unsupported"
+        ));
+        assert!(super::failure_is_file_verdict(
+            "audio_packet_prepare",
+            "audio_packet_source_invalid"
+        ));
+        assert!(!super::failure_is_file_verdict(
+            "audio_packet_prepare",
+            "audio_packet_prepare_failed"
         ));
     }
 

@@ -197,6 +197,16 @@ holder can act for it. All of the cluster's devices must belong to the key's use
 which `select_devices` requires; a mismatch fails closed with
 `sharing_network_device_mismatch`. Recipients accept one share per serving node.
 
+The published list holds four addresses, and a new invitation shares the device
+of each. When a node leaves the cluster, the holder deletes its device as above
+and then takes its address off the list, so the invitation is not refused and a
+replacement node can publish. It removes an address only when the name is a
+Cinema device's (`cinema-<server>-<member>`), no committed member has it, and
+the complete listing of the key's own tailnet has no such device. The list
+is never emptied: a last old address goes once a member's is beside it. An
+address on a host's own Tailscale, or one Tailscale gave a suffix (`-1`), does
+not name its node, so it stays until an administrator removes it.
+
 ### Cluster-wide account link (2026-12-23)
 
 The account link belongs to the cluster, while the sealed key stays on one node.
