@@ -7031,6 +7031,40 @@ fn parse(value: &Value) -> Result<SourceStartInput, ApiError> {
     )
 }
 #[test]
+fn shared_link_start_keeps_peer_evidence_out_of_client_fields() {
+    let mut wire = fixture();
+    let link = json!({"down_kbps": 20_000, "age_ms": 100});
+    wire["session"]["shared_link"] = link.clone();
+    assert!(parse(&wire).is_err());
+    wire["session"]
+        .as_object_mut()
+        .unwrap()
+        .remove("shared_link");
+    let client = parse(&wire).unwrap();
+    wire["link"] = link;
+    let parsed = parse(&wire).expect("peer rate");
+    let rate = parsed.session.shared_link.unwrap();
+    assert_eq!((rate.down_kbps, rate.age_ms), (20_000, 100));
+    assert_eq!(parsed.canonical_recipe, client.canonical_recipe);
+    assert_eq!(ingress::fingerprint(&parsed), ingress::fingerprint(&client));
+    let forwarded = receiver_presentation::operation_body(
+        "/sessions",
+        &serde_json::to_vec(&wire).unwrap(),
+        &parsed.canonical_recipe,
+    )
+    .unwrap();
+    assert_eq!(
+        parse(&serde_json::from_slice(&forwarded).unwrap())
+            .unwrap()
+            .session
+            .shared_link,
+        Some(rate)
+    );
+    wire["link"]["foreign"] = json!(true);
+    assert!(parse(&wire).is_err());
+}
+
+#[test]
 fn sharing_source_start_request_preserves_complete_actual_create_session_and_exact_source_ids() {
     let value = fixture();
     let input = parse(&value).expect("actual Source start body");

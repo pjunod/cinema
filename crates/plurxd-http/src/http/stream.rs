@@ -1624,6 +1624,58 @@ async fn local_decision(
     .map(Json)
 }
 
+pub(super) fn shared_original_kbps(bitrate: Option<i64>) -> Option<u32> {
+    let bps = u64::try_from(bitrate?).ok().filter(|rate| *rate != 0)?;
+    u32::try_from(bps.div_ceil(1000)).ok()
+}
+
+/// Bound the choice by one decoder's complete geometry and rate claim.
+/// A measured link below the ladder floor takes the smallest rendition;
+/// device and service ceilings are hard even there.
+fn shared_auto_encode(
+    file: &MediaFile,
+    q: &Caps,
+    ceiling: i64,
+    budget: u32,
+    audio: u32,
+    hdr: bool,
+) -> Option<crate::transcode::Rung> {
+    use crate::transcode::{shared_encode_rung_with_audio, LADDER_HEIGHTS, MIN_HEIGHT};
+    let caps = q.caps_v2.as_ref()?;
+    let floor = shared_encode_rung_with_audio(MIN_HEIGHT, u32::MAX, audio)?;
+    let budget = budget
+        .max(floor.peak_kbps)
+        .min(q.shared_max_kbps.unwrap_or(u32::MAX));
+    let codec = if hdr { "hevc" } else { "h264" };
+    caps.video
+        .iter()
+        .filter(|v| v.codec == codec)
+        .filter_map(|entry| {
+            let rate_limit = entry.max_bitrate_bps.map_or(u32::MAX, |bps| {
+                u32::try_from(bps.max(0) / 1000).unwrap_or(u32::MAX)
+            });
+            let mut height = ceiling;
+            loop {
+                let rung = shared_encode_rung_with_audio(height, budget.min(rate_limit), audio)?;
+                let (width, height_px) = plurx_core::transcode::output_size(file, rung.height)?;
+                if caps.video_geometry_admission(
+                    entry,
+                    u32::try_from(width).ok()?,
+                    u32::try_from(height_px).ok()?,
+                    None,
+                ) != Some(false)
+                {
+                    return Some(rung);
+                }
+                height = LADDER_HEIGHTS
+                    .into_iter()
+                    .rev()
+                    .find(|h| *h < rung.height)?;
+            }
+        })
+        .max_by_key(|rung| (rung.height, rung.total_kbps))
+}
+
 /// The actual engine for both local and authorized Source media. Source callers
 /// never supply a local account or its node-local network prior.
 pub(super) async fn decision_for_source_file(
@@ -1727,6 +1779,57 @@ async fn decision_for_file(
     let node = render_caps(state).await;
     let mut decision = capability_verdict(&file, &q, node, decision_now_ms, geometry.as_ref());
     apply_compatible_hdr_base(&mut decision, &file, &node, q.compatible_hdr_base);
+
+    // Only the grant-authorized Source may supply C4 evidence. Derive the
+    // index identity from the compatible copy *before* choosing an encode.
+    // Reuse this read below; a measured decision adds no catalogue reads.
+    let source_link = q
+        .shared_link
+        .filter(|_| matches!(marker_policy, PlanningReadPolicy::StoredSourceEvidence));
+    let mut shared_peak_kbps = None;
+    let mut shared_indexed = None;
+    let mut shared_probe = None;
+    if let Some(link) = source_link {
+        let probe = state.store.get_file_probe_json(id).await?;
+        let video = plurx_core::transcode::CopyVideoOptions::from_probe(
+            &file,
+            probe.as_deref(),
+            state.system.dovi_rpu,
+            decision.preserve_dolby_vision,
+        )
+        .with_dolby_vision_conversion(decision.convert_dolby_vision);
+        let identity = crate::fragindex::identity_for(&file, video);
+        let index = state.store.fragment_index(id, &identity).await?;
+        shared_indexed = Some(index.is_some());
+        shared_probe = Some(probe);
+        shared_peak_kbps = index
+            .as_ref()
+            .and_then(|index| {
+                crate::transcode::shared_copy_peak_kbps(
+                    index,
+                    decision.delivered_audio.budget_kbps(),
+                )
+            })
+            .map(|peak| peak.max(shared_original_kbps(file.bitrate).unwrap_or_default()));
+        if q.force() == playback::Force::Auto
+            && decision.method != playback::PlaybackMethod::Transcode
+            && shared_peak_kbps
+                .is_none_or(|peak| peak > crate::transcode::shared_link_budget(link.down_kbps))
+        {
+            decision = playback::decide_forced(
+                &file,
+                &q.profile(decision_now_ms),
+                playback::Force::Transcode,
+                &decision_render_caps(node, q.caps_v2.as_ref()),
+            );
+            decision.reasons[0] = if shared_peak_kbps.is_some() {
+                "original peak exceeds the measured shared link budget"
+            } else {
+                "original peak is unknown on the measured shared link"
+            }
+            .to_owned();
+        }
+    }
 
     // The grade of the plan **with no subtitle burn**. Read here, before
     // `apply_selected_subtitle` can rewrite it, because both users below are
@@ -1849,7 +1952,9 @@ async fn decision_for_file(
     // parameter sets, and a direct play serves them untouched. A copy with no
     // index to look up does not wait for it either.
     let local_derivation = matches!(marker_policy, PlanningReadPolicy::LocalDerivation);
-    let probe_json = if local_derivation && decision.method == playback::PlaybackMethod::Remux {
+    let probe_json = if let Some(probe) = shared_probe {
+        probe
+    } else if local_derivation && decision.method == playback::PlaybackMethod::Remux {
         crate::hevc_census::probe_json_for_decision(state.store.as_ref(), &file).await?
     } else {
         // Source planning must not mutate its revision witness or launch an
@@ -1874,11 +1979,14 @@ async fn decision_for_file(
     )
     .with_dolby_vision_conversion(decision.convert_dolby_vision);
     let vod_identity = crate::fragindex::identity_for(&file, vod_video);
-    let vod_indexed = state
-        .store
-        .fragment_index(id, &vod_identity)
-        .await?
-        .is_some();
+    let vod_indexed = match shared_indexed {
+        Some(indexed) => indexed,
+        None => state
+            .store
+            .fragment_index(id, &vod_identity)
+            .await?
+            .is_some(),
+    };
     let requires_hls = processed_hdr10
         || remux_requires_hls(
             &file,
@@ -2189,22 +2297,56 @@ async fn decision_for_file(
         .auto_height_for_request(Some(&file), candidate_prior, q.hdr10t == Some(1))
         .await;
     let display_aspect = state.transcode.quality_display_aspect(&file).await;
-    let quality_candidate_id = selection_candidates.as_ref().and_then(|catalog| {
-        decision_quality_candidate_id(
-            catalog,
-            decision.method == playback::PlaybackMethod::Transcode,
-            display_aspect,
-            q.caps_v2.as_ref().and_then(|caps| {
-                caps.display
-                    .as_ref()
-                    .and_then(|display| display.presentation_target)
-            }),
-            fallback_height,
+    let quality_candidate_id = selection_candidates
+        .as_ref()
+        .filter(|_| source_link.is_none() || q.force() != playback::Force::Auto)
+        .and_then(|catalog| {
+            decision_quality_candidate_id(
+                catalog,
+                decision.method == playback::PlaybackMethod::Transcode,
+                display_aspect,
+                q.caps_v2.as_ref().and_then(|caps| {
+                    caps.display
+                        .as_ref()
+                        .and_then(|display| display.presentation_target)
+                }),
+                fallback_height,
+            )
+        });
+    let shared_rung = if let Some(link) = source_link.filter(|_| {
+        q.force() == playback::Force::Auto && decision.method == playback::PlaybackMethod::Transcode
+    }) {
+        let audio = playback::audio::resolve_program_audio(
+            &file.audio_streams,
+            &file.audio_equivalence,
+            selected_audio
+                .and_then(|i| file.audio_streams.iter().find(|stream| stream.index == i))
+                .or_else(|| file.audio_streams.first()),
+            &q.profile(decision_now_ms),
+            playback::audio::AudioRoute::EncodedVod,
+            file.audio_offset_ms,
         )
-    });
+        .budget_kbps();
+        let budget = crate::transcode::shared_link_budget(link.down_kbps);
+        Some(
+            shared_auto_encode(
+                &file,
+                &q,
+                fallback_height,
+                budget,
+                audio,
+                decision.delivered_dynamic_range == "hdr10",
+            )
+            .ok_or_else(|| {
+                ApiError::Conflict("no shared encode fits the decoder and limits".into())
+            })?,
+        )
+    } else {
+        None
+    };
     Ok(DecisionResponse {
-        shared_rung: None,
-        shared_peak_kbps: None,
+        shared_rung,
+        shared_peak_kbps,
         enhancement: direct_enhancement(
             &file,
             &decision,
@@ -2811,6 +2953,8 @@ fn set_selected_audio_default(
 impl StreamQuery {
     fn caps(&self) -> Caps {
         Caps {
+            shared_link: None,
+            shared_max_kbps: None,
             client: self.client.clone(),
             device: self.device.clone(),
             profile: self.profile.clone(),

@@ -313,9 +313,10 @@ pub(super) fn require_current_receiver(
     Ok(())
 }
 /// Replacing only the effective session leaves exact operation lineage and
-/// control/resource fields intact. Start preserves its selected exact bytes.
+/// control/resource fields intact. On Start this also carries the validated
+/// peer link estimate through ingress to the owner, outside the client recipe.
 pub(super) fn operation_body(path: &str, raw: &[u8], recipe: &[u8]) -> Result<Vec<u8>, ApiError> {
-    if path.ends_with("/sessions") {
+    if path.ends_with("/sessions") && raw == recipe {
         return Ok(recipe.to_vec());
     }
     let mut operation: Value = serde_json::from_slice(raw).map_err(|_| invalid())?;

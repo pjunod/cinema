@@ -144,6 +144,8 @@ pub async fn start(
     super::super::network::RemoteAddress(remote): super::super::network::RemoteAddress,
 ) -> Result<super::create::FundedStartReply, ApiError> {
     let legacy = CreateSession {
+        shared_link: None,
+        shared_max_kbps: None,
         // A legacy start names its presentation: the muxed copy.
         split_audio: Some(false),
         processed_upgrade: None,

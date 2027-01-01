@@ -2227,6 +2227,18 @@ pub(super) struct ContinuousFamilyStart {
 }
 
 impl CreateSession {
+    pub(crate) fn automatic_shared_link(&self) -> Option<crate::sharing::decision_wire::LinkRate> {
+        self.shared_link.filter(|_| {
+            self.automatic()
+                && self
+                    .overrides
+                    .as_ref()
+                    .and_then(|o| o.force.as_deref())
+                    .is_none_or(|force| force == "auto")
+                && self.intent.is_none()
+        })
+    }
+
     /// Freeze only original service-reviewed video provenance. Audio depends on
     /// the canonical selected track and is resolved when the query is built.
     pub(crate) fn reviewed_copy_scope(&self, review: Option<&PlanReview>) -> Option<(bool, bool)> {
@@ -4018,14 +4030,20 @@ async fn resolve_plan_for_principal_with_local_evidence(
     {
         return Err(ApiError::BadRequest("invalid Auto bootstrap policy".into()));
     }
+    let sharing = matches!(
+        principal,
+        plurx_core::playback_principal::PlaybackPrincipal::Sharing { .. }
+    );
+    // A peer rate and a local incumbent are disjoint evidence. C4 never
+    // admits a local account, network identity, prior, or transfer receipt.
+    let shared_auto = sharing && body.automatic_shared_link().is_some();
     if !principal.valid_admission_shape()
-        || matches!(
-            principal,
-            plurx_core::playback_principal::PlaybackPrincipal::Sharing { .. }
-        ) && (inputs.network_prior.is_some()
-            || network_identity.is_some()
-            || incumbent_receipt.is_some()
-            || continuous.is_some())
+        || (!sharing && (body.shared_link.is_some() || body.shared_max_kbps.is_some()))
+        || sharing
+            && (inputs.network_prior.is_some()
+                || network_identity.is_some()
+                || incumbent_receipt.is_some()
+                || continuous.is_some())
     {
         return Err(ApiError::BadRequest("invalid planning principal".into()));
     }
@@ -4133,6 +4151,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
         // stall reopen stays unbound too: the manager steps that one down.
         let mut listed = None;
         if !passive_compatibility
+            && !shared_auto
             && body.reopen_reason != Some(crate::transcode::ReopenReason::Stall)
             && requested.is_none()
             && body.copy == Some(true)
@@ -4171,7 +4190,10 @@ async fn resolve_plan_for_principal_with_local_evidence(
                 && body.quality_auto != Some(true)
                 && caps.reports_constrained_avc()
         });
+        // The Source has already chosen the C4 rendition. A local Auto
+        // candidate would replace it and pin a different encoder recipe.
         if !passive_compatibility
+            && !shared_auto
             && (auto_bootstrap_ceiling.is_some()
                 || requested.is_some()
                 || constrained_manual_height.is_some()
@@ -4606,7 +4628,8 @@ async fn resolve_plan_for_principal_with_local_evidence(
         .caps
         .as_ref()
         .map(plurx_core::playback::DeviceProfile::from_caps_v2);
-    let candidate_auto_policy = !passive_compatibility && body.candidate_auto_policy();
+    let candidate_auto_policy =
+        !passive_compatibility && !shared_auto && body.candidate_auto_policy();
     // A start without an Auto candidate (Original, or a manual rung) still
     // reaches the post-first-frame processed upgrade. Its ask is what it was
     // accepted with: these capabilities and the catalog query a candidate
@@ -10191,7 +10214,7 @@ async fn plan_source_playback(
     principal: &plurx_core::playback_principal::PlaybackPrincipal,
     file_id: i64,
     caps: &plurx_core::playback::DeviceCaps,
-    body: CreateSession,
+    mut body: CreateSession,
 ) -> Result<SourcePlan, ApiError> {
     let snapshot = state
         .store
@@ -10202,6 +10225,8 @@ async fn plan_source_playback(
     let q = super::super::stream::Caps {
         caps_v2: Some(caps.clone()),
         audio: body.audio,
+        shared_link: body.automatic_shared_link(),
+        shared_max_kbps: body.shared_max_kbps,
         subtitle: body.subtitle_burn.or(body.subtitle),
         audio_offset_ms: body.audio_offset_ms,
         force: body.overrides.as_ref().and_then(|o| o.force.clone()),
@@ -10214,6 +10239,12 @@ async fn plan_source_playback(
         q,
     ))
     .await?;
+    if let Some(rung) = decision.shared_rung {
+        body.copy = Some(false);
+        body.height = Some(rung.height);
+        body.quality_auto = Some(true);
+        body.split_audio = Some(false);
+    }
     let node = super::super::stream::render_caps_from_snapshot(state, &snapshot);
     let review = review_client_plan(
         caps,

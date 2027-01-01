@@ -72,12 +72,14 @@ impl TranscodeManager {
     /// The worker keeps the original P owner active through this method and
     /// the prepared recipe capacity check. This method performs no source
     /// open, engine capture, or native probe.
+    #[allow(clippy::too_many_arguments)] // Source rate is private to its admitted recipe.
     pub(super) async fn resolve_adaptive_encoding_from_probe(
         &self,
         request: &SessionRequest,
         file: &plurx_core::domain::MediaFile,
         planning: &plurx_core::store::PlaybackPlanningSnapshot,
         report: FixedProbeMetadataLease,
+        shared_rung: Option<Rung>,
         placement_request_digest: Option<[u8; 32]>,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))] worker: Option<(
             &super::adaptive_attempts::AttemptEntry,
@@ -184,6 +186,9 @@ impl TranscodeManager {
             Some(software_threads),
             OutputGrade::Sdr,
         );
+        if let Some(rung) = shared_rung {
+            apply_shared_rung(&mut options, rung)?;
+        }
         let constrained_baseline =
             Self::selected_constrained_baseline(request.candidate_context.as_deref());
         if constrained_baseline {

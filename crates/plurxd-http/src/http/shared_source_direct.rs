@@ -194,6 +194,8 @@ pub(super) async fn prepare_source_direct(
         .ok_or(refused)?;
     let file = snapshot.file.clone();
     let q = super::super::stream::Caps {
+        shared_link: session.automatic_shared_link(),
+        shared_max_kbps: session.shared_max_kbps,
         caps_v2: Some(caps),
         audio: session.audio,
         subtitle: session.subtitle,

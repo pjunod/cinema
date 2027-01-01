@@ -2296,6 +2296,8 @@ fn sub(codec: &str, language: &str, title: &str, default: bool, forced: bool) ->
 #[test]
 fn playback_audio_offset_is_bounded_and_carried_by_the_session() {
     let request = CreateSession {
+        shared_link: None,
+        shared_max_kbps: None,
         split_audio: None,
         processed_upgrade: None,
         source_telemetry: None,
@@ -2333,6 +2335,8 @@ fn playback_audio_offset_is_bounded_and_carried_by_the_session() {
 #[test]
 fn bitmap_fallback_still_carries_an_explicit_burn_request() {
     let request = CreateSession {
+        shared_link: None,
+        shared_max_kbps: None,
         split_audio: None,
         processed_upgrade: None,
         source_telemetry: None,

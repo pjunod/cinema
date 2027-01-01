@@ -3935,6 +3935,105 @@ async fn sharing_catalogue_detail_presentation_is_opt_in_and_uses_cached_public_
     }
 }
 
+async fn shared_link_fit_and_start(
+    fixture: &BodyFixture,
+    headers: &HeaderMap,
+    target: &super::super::hls::SourcePlaybackTarget,
+    decision_input: impl Fn() -> super::super::shared_playback::SourceDecisionRequest,
+    body: impl Fn() -> super::super::hls::CreateSession,
+) {
+    use super::super::{hls::prepare_source_playback, shared_playback::source_decision};
+    use crate::sharing::decision_wire::{LinkFit, LinkRate};
+    use plurx_core::playback::PlaybackMethod;
+    let mut affirmed = headers.clone();
+    affirmed.insert("x-plurx-receiver-link", "v1".parse().unwrap());
+    let file = fixture.state.store.get_file(0).await.unwrap().unwrap();
+    let video = crate::vodserve::copy_video_pipeline(&file, None, false, false, false);
+    // The title reports 1 Mb/s. Its second six-second window needs 8 Mb/s.
+    let index = plurx_core::segplan::FragmentIndex::new(
+        1_000,
+        [750_000, 6_000_000]
+            .into_iter()
+            .enumerate()
+            .map(|(i, bytes)| plurx_core::segplan::IndexRow {
+                dts: i as u64 * 6_000,
+                duration: 6_000,
+                bytes,
+                video_bytes: bytes - 100,
+                class: plurx_core::fmp4::CutClass::CleanIdr,
+                first_cto: None,
+            })
+            .collect(),
+        "sha",
+        crate::fragindex::identity_for(&file, video),
+    );
+    assert_eq!(
+        crate::transcode::shared_copy_peak_kbps(&index, 0),
+        Some(8_000)
+    );
+    for (down, fits) in [
+        (None, None),
+        (Some(10_000), None),
+        (Some(9_999), Some(false)),
+        (Some(10_000), Some(true)),
+    ] {
+        if fits == Some(false) {
+            fixture
+                .state
+                .store
+                .put_fragment_index(0, &index)
+                .await
+                .unwrap();
+        }
+        let mut input = decision_input();
+        input.link = down.map(|down_kbps| LinkRate {
+            down_kbps,
+            age_ms: 100,
+        });
+        let mut session = body();
+        session.shared_link = input.link;
+        session.height = None;
+        session.quality_auto = Some(true);
+        let response = source_decision(&fixture.state, &affirmed, input)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let decision = &payload["decision"];
+        let fit: LinkFit = serde_json::from_value(decision["fit"].clone()).unwrap();
+        assert_eq!(fit.original_kbps, Some(1000));
+        assert_eq!(fit.measured, down.is_some());
+        assert_eq!(fit.link_kbps, down);
+        assert_eq!(fit.original_fits, fits);
+        let encode = down.is_some() && fits != Some(true);
+        assert_eq!(fit.link_bound, encode);
+        assert_eq!(
+            decision["method"],
+            json!(if encode {
+                PlaybackMethod::Transcode
+            } else {
+                PlaybackMethod::DirectPlay
+            })
+        );
+        let start = prepare_source_playback(&fixture.state, &affirmed, target.clone(), session)
+            .await
+            .unwrap();
+        assert_eq!(start.copies_video(), !encode);
+        if encode {
+            let rung = start.decision_for_test().shared_rung.unwrap();
+            assert_eq!(rung.height, start.resolved_height());
+            assert_eq!(rung.total_kbps, fit.delivered_kbps);
+            assert!(rung.peak_kbps <= crate::transcode::shared_link_budget(down.unwrap()));
+        } else {
+            assert_eq!(fit.delivered_kbps, 1000);
+        }
+    }
+}
+
 #[tokio::test]
 async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_engine() {
     use super::super::{
@@ -4079,6 +4178,8 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
         "Source's own direct-play decision describes the sent stream"
     );
     assert_eq!(peer_payload["decision"], expected_decision);
+    assert!(peer_payload["decision"].get("fit").is_none());
+    shared_link_fit_and_start(&fixture, &headers, &target, decision_input, body).await;
     let mut wrong = decision_input();
     wrong.reference.server_id = uuid::Uuid::new_v4();
     assert!(

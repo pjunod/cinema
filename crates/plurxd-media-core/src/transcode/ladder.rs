@@ -234,8 +234,7 @@ pub struct Rung {
 
 /// Sharing uses a peak budget (kb/s) including the native audio allowance.
 /// Keep same-height alternatives out of the local, height-addressed menu.
-fn shared_rung(height: i64, video: u32) -> Rung {
-    let audio = plurx_core::transcode::AUDIO_BITRATE_KBPS_DEFAULT;
+fn shared_rung(height: i64, video: u32, audio: u32) -> Rung {
     Rung {
         height,
         total_kbps: video + audio,
@@ -244,12 +243,28 @@ fn shared_rung(height: i64, video: u32) -> Rung {
 }
 
 pub fn shared_peak_kbps(height: i64) -> u32 {
-    shared_rung(height, bitrate_for_height(height)).peak_kbps
+    shared_rung(
+        height,
+        bitrate_for_height(height),
+        plurx_core::transcode::AUDIO_BITRATE_KBPS_DEFAULT,
+    )
+    .peak_kbps
 }
 
 /// Highest available geometry, then best video target whose VBR peak fits.
 /// Intermediate source heights retain their own geometry like advertised_ladder.
 pub fn shared_encode_rung(max_height: i64, max_kbps: u32) -> Option<Rung> {
+    shared_encode_rung_with_audio(
+        max_height,
+        max_kbps,
+        plurx_core::transcode::AUDIO_BITRATE_KBPS_DEFAULT,
+    )
+}
+
+pub fn shared_encode_rung_with_audio(max_height: i64, max_kbps: u32, audio: u32) -> Option<Rung> {
+    if audio > max_kbps || audio > u32::MAX - 96_000 {
+        return None;
+    }
     let ceiling = max_height.min(MAX_HEIGHT);
     std::iter::once(ceiling)
         .chain(LADDER_HEIGHTS.into_iter().rev().filter(|h| *h < ceiling))
@@ -264,13 +279,76 @@ pub fn shared_encode_rung(max_height: i64, max_kbps: u32) -> Option<Rung> {
                 .iter()
                 .copied()
                 .chain(std::iter::once(bitrate_for_height(height)))
-                .map(|video| shared_rung(height, video))
+                .map(|video| shared_rung(height, video, audio))
                 .find(|rung| rung.peak_kbps <= max_kbps)
         })
 }
 
 pub fn highest_shared_height(max_height: i64, max_kbps: u32) -> Option<i64> {
     shared_encode_rung(max_height, max_kbps).map(|rung| rung.height)
+}
+
+/// Reserve a fifth of the measured throughput for transfer variability and
+/// rebuilding buffer. Round down, even at the u32 wire limit.
+pub fn shared_link_budget(down_kbps: u32) -> u32 {
+    (u64::from(down_kbps) * 4 / 5) as u32
+}
+
+/// Measure the largest delivery window of the exact indexed copy. Use the
+/// production cut policy, including the first short segment, and the audio
+/// allowance of the segment planner. A file average cannot prove a peak.
+/// Walk the already-loaded index once without allocating a second plan.
+pub fn shared_copy_peak_kbps(
+    index: &plurx_core::segplan::FragmentIndex,
+    audio_kbps: u32,
+) -> Option<u32> {
+    use plurx_core::segplan::{copy_cursor::CopyPlanCursor, PlanEntry, TrackDurations};
+    if index.timescale == 0 {
+        return None;
+    }
+    let mut cursor = CopyPlanCursor::new(
+        index.timescale,
+        crate::m7_copy::shipped_policy(index.timescale),
+        TrackDurations {
+            video_ms: 0,
+            audio_ms: 0,
+            audio_bits_per_second: audio_kbps.checked_mul(1000)?,
+        },
+    );
+    let rate = |entry: PlanEntry| {
+        let bits = u128::from(entry.est_bytes) * 8 * u128::from(index.timescale);
+        let ticks = u128::from(entry.duration_ticks) * 1000;
+        if ticks == 0 || bits == 0 {
+            return None;
+        }
+        u32::try_from(bits.div_ceil(ticks)).ok()
+    };
+    let mut peak = 0;
+    for row in &index.rows {
+        if let Some(entry) = cursor.push(row).ok()? {
+            peak = peak.max(rate(entry)?);
+        }
+    }
+    if let Some(entry) = cursor.finish().ok()? {
+        peak = peak.max(rate(entry)?);
+    }
+    (peak > 0).then_some(peak)
+}
+
+/// Apply the Source choice before either encoder freezes its recipe.
+pub(super) fn apply_shared_rung(
+    options: &mut plurx_core::transcode::TranscodeOptions,
+    rung: Rung,
+) -> Result<(), String> {
+    if options.target_height != (rung.height & !1) || options.auto_quality_rate_profile.is_some() {
+        return Err("shared encode differs from its planned rendition".into());
+    }
+    // Total and peak include identical audio. Every shared target is even
+    // and its VBV maximum is exactly 3/2 of target, so the delta is half
+    // the video target independently of the negotiated audio layout.
+    options.video_bitrate_kbps = (rung.peak_kbps - rung.total_kbps) * 2;
+    options.effective_rate_control = plurx_core::transcode::EffectiveRateControl::Vbr;
+    Ok(())
 }
 
 /// The ladder as advertised to a client, top rung first, filtered to what
@@ -367,4 +445,44 @@ pub(super) fn auto_height_from_prior(
         }
     }
     height.max(MIN_HEIGHT)
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+
+    #[test]
+    fn shared_link_rate_steps_reach_encoder_with_peak_headroom() {
+        use plurx_core::transcode::{TranscodeOptions, AUDIO_BITRATE_KBPS_DEFAULT as AUDIO};
+        for (height, link, video) in [(2160, 60_000, 28_000), (1080, 24_000, 12_000)] {
+            let budget = shared_link_budget(link);
+            let rung = shared_encode_rung(height, budget).unwrap();
+            assert_eq!(rung.height, height);
+            assert_eq!(rung.total_kbps, video + AUDIO);
+            assert!(rung.peak_kbps <= budget);
+            assert_eq!(shared_encode_rung(height, rung.peak_kbps), Some(rung));
+            assert!(
+                shared_encode_rung(height, rung.peak_kbps - 1)
+                    .unwrap()
+                    .total_kbps
+                    < rung.total_kbps
+            );
+            let mut options = TranscodeOptions {
+                target_height: height,
+                ..Default::default()
+            };
+            apply_shared_rung(&mut options, rung).unwrap();
+            assert_eq!(options.video_bitrate_kbps, video);
+            assert_eq!(
+                options.effective_rate_control,
+                plurx_core::transcode::EffectiveRateControl::Vbr
+            );
+        }
+        assert_eq!(
+            highest_shared_height(2160, shared_peak_kbps(720)),
+            Some(720)
+        );
+        assert_eq!(highest_shared_height(2160, 1), None);
+        assert_eq!(shared_link_budget(u32::MAX), 3_435_973_836);
+    }
 }

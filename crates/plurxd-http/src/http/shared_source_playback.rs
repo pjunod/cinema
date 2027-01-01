@@ -3035,11 +3035,21 @@ fn parse_start_request(bytes: &[u8], item: &str, file: &str) -> Result<SourceSta
         .map_err(|_| invalid())?;
     let request_id = Uuid::parse_str(session.request_id.as_deref().ok_or_else(invalid)?)
         .map_err(|_| invalid())?;
+    // Link evidence belongs to this planning attempt. Status, control,
+    // resources and End all authenticate the exact original client recipe.
+    // The first accepted request owns the plan even if a retry has a newer rate.
+    let canonical_recipe = if session.shared_link.is_some() {
+        let mut recipe = value;
+        recipe.as_object_mut().ok_or_else(invalid)?.remove("link");
+        serde_json::to_vec(&recipe).map_err(|_| invalid())?
+    } else {
+        bytes.to_vec()
+    };
     Ok(SourceStartInput {
         reference,
         session,
         request_id,
-        canonical_recipe: bytes.to_vec(),
+        canonical_recipe,
     })
 }
 // Ordinary CreateSession supports omitted optional fields and explicit numeric

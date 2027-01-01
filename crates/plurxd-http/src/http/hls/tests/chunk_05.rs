@@ -3399,6 +3399,8 @@ fn a_sessions_badge_names_the_range_and_the_profile_it_actually_carries() {
 fn bare_create() -> CreateSession {
     CreateSession {
         split_audio: None,
+        shared_link: None,
+        shared_max_kbps: None,
         processed_upgrade: None,
         source_telemetry: None,
         intent: None,

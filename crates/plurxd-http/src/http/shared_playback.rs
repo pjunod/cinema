@@ -234,6 +234,7 @@ pub(super) async fn source_decision(
         .ok_or_else(refused)?;
     let q = stream::Caps {
         caps_v2: Some(input.caps),
+        shared_link: input.link,
         audio: input.audio,
         subtitle: input.subtitle,
         audio_offset_ms: input.audio_offset_ms,
@@ -251,11 +252,59 @@ pub(super) async fn source_decision(
             );
         })?;
     authority.still_current(state, headers, &target).await?;
+    let mut affirmation = headers.get_all("x-plurx-receiver-link").iter();
+    let affirmed =
+        affirmation.next().is_some_and(|value| value == "v1") && affirmation.next().is_none();
+    let fit = affirmed.then(|| source_link_fit(&decision, input.link));
+    let mut payload = source_decision_payload(decision);
+    if let Some(fit) = fit {
+        payload["fit"] = json!(fit);
+    }
     shared_library::source_file_json(
         authority.grant,
         &target,
-        json!({"protocol":1,"reference":target,"decision":source_decision_payload(decision)}),
+        json!({"protocol":1,"reference":target,"decision":payload}),
     )
+}
+
+fn source_link_fit(
+    decision: &stream::DecisionResponse,
+    link: Option<crate::sharing::decision_wire::LinkRate>,
+) -> crate::sharing::decision_wire::LinkFit {
+    use crate::transcode::shared_link_budget;
+    let link_kbps = link.map(|rate| rate.down_kbps);
+    let original_kbps = stream::shared_original_kbps(decision.source.bitrate);
+    let original_fits = decision
+        .shared_peak_kbps
+        .zip(link_kbps)
+        .map(|(peak, rate)| peak <= shared_link_budget(rate));
+    let delivered_kbps =
+        if decision.decision.method == plurx_core::playback::PlaybackMethod::Transcode {
+            decision
+                .shared_rung
+                .map(|rung| rung.total_kbps)
+                .or_else(|| {
+                    let selected = decision.quality_candidate_id?;
+                    let candidate = decision
+                        .quality_candidates
+                        .as_ref()?
+                        .iter()
+                        .find(|c| c.id == selected)?;
+                    u32::try_from(candidate.average_bps?.div_ceil(1000)).ok()
+                })
+                .or_else(|| decision.ladder.first().map(|rung| rung.total_kbps))
+                .unwrap_or_default()
+        } else {
+            original_kbps.unwrap_or_default()
+        };
+    crate::sharing::decision_wire::LinkFit {
+        measured: link_kbps.is_some(),
+        link_kbps,
+        delivered_kbps,
+        original_kbps,
+        link_bound: decision.shared_rung.is_some() && original_fits != Some(true),
+        original_fits,
+    }
 }
 
 pub(super) fn source_decision_payload(mut decision: stream::DecisionResponse) -> serde_json::Value {

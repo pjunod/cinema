@@ -2138,6 +2138,7 @@ impl super::TranscodeManager {
                 &snapshot.file,
                 &snapshot,
                 report,
+                None,
                 envelope.finite_placement_observation_key(&snapshot),
                 #[cfg(target_arch = "x86_64")]
                 if purpose == AdaptivePreparePurpose::WholePlannerCreate {

@@ -3090,6 +3090,7 @@ impl TranscodeManager {
             prepared.file(),
             operation.fixed_snapshot().map_err(refused)?,
             report,
+            prepared.decision().shared_rung,
             None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             None,

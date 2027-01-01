@@ -3810,7 +3810,9 @@ impl TranscodeManager {
                     cancel: input.cancel.clone(),
                 }
             });
-            let source_evidence = source.as_ref().map(|input| (input.evidence, input.proof));
+            let source_evidence = source
+                .as_ref()
+                .map(|input| (input.evidence, input.proof, None));
             let reuse_scope = if hdr10_pictures_only {
                 None
             } else {
@@ -4244,7 +4246,7 @@ impl TranscodeManager {
         let encoding = Box::pin(self.prepare_vod_encoding_with_source(
             prepared.request(),
             prepared.file(),
-            Some((evidence, proof)),
+            Some((evidence, proof, prepared.decision().shared_rung)),
             None,
             None,
             None,
@@ -4264,6 +4266,7 @@ impl TranscodeManager {
         source_evidence: Option<(
             &crate::transcode::source_preparation::SourceHeldProbeEvidence,
             &plurx_core::sharing_source_sessions::SourceSessionWriteAuthority,
+            Option<super::Rung>,
         )>,
         hwaccel: Option<&str>,
         prepared_admission: Option<PreparedEncodingAdmission<'_>>,
@@ -4305,12 +4308,15 @@ impl TranscodeManager {
         source_evidence: Option<(
             &crate::transcode::source_preparation::SourceHeldProbeEvidence,
             &plurx_core::sharing_source_sessions::SourceSessionWriteAuthority,
+            Option<super::Rung>,
         )>,
         hwaccel: Option<&str>,
         mut prepared_admission: Option<PreparedEncodingAdmission<'_>>,
         plan: Option<&crate::transcode::start_plan::StartPlan>,
         processed_work: Option<&SourceProcessedWork>,
     ) -> Result<Option<Arc<crate::vodencode::Encoding>>, String> {
+        let shared_rung = source_evidence.and_then(|(_, _, rung)| rung);
+        let source_evidence = source_evidence.map(|(evidence, proof, _)| (evidence, proof));
         // The create's plan answers the HWACCEL preference when the caller
         // brought none (D3b); a caller-held preference still wins.
         let hwaccel =
@@ -4947,6 +4953,9 @@ impl TranscodeManager {
                     plurx_core::transcode::VideoSampleEnvelope::ContinuousAvcHigh50;
                 options.normalized_geometry = true;
             }
+        }
+        if let Some(rung) = shared_rung {
+            super::apply_shared_rung(&mut options, rung)?;
         }
         constrain_finite_vod_rate(req, file, &mut options)?;
         let subtitle = if let Some(subtitle) = burn_file {
