@@ -2060,11 +2060,13 @@ async function startServer(options, fixtureDirectory) {
   let exited = null;
   child.on("exit", (code, signal) => { exited = { code, signal }; });
   child.on("error", (error) => { exited = { error }; });
+  // A debug server on a busy CI host can take over a minute to apply its migrations
+  // and answer, so this bounds only a server that never will.
   await waitFor(async () => {
     if (exited) throw exited.error || new Error(`plurxd exited ${exited.code ?? exited.signal}`);
     const response = await fetch(`${baseUrl}/healthz`, { signal: AbortSignal.timeout(1000) });
     return response.ok;
-  }, options.startup_timeout_ms || 60_000, "plurxd health");
+  }, options.startup_timeout_ms || 180_000, "plurxd health");
   const setup = await api(baseUrl, "/setup", {
     method: "POST",
     body: { username: "playback-lab", password: "playback-lab" },
