@@ -302,12 +302,16 @@ impl JobsPort for NoReader {
 
 /// 2026-12-31: a viewer's track whose job waited behind other disk work was
 /// reported as unusable, and the next requests were refused for it.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_job_still_queued_for_a_reader_is_pending_and_not_remembered_as_a_failure() {
     let base = crate::test_tempdir().expect("fixture");
     let (store, file, access) = source_and_access(base.path()).await;
     let access = access.with_jobs(Arc::new(NoReader));
     let cache = base.path().join("subs");
+    // The stamp runs ffmpeg once per process. On a paused clock that wait
+    // would jump straight to the extraction's own time limit.
+    stamp(&file).await;
+    tokio::time::pause();
     for _ in 0..2 {
         let why = ensure_vtt_with_store(&cache, &file, 0, &access, TEST_TRACK)
             .await
