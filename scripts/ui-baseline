@@ -132,6 +132,7 @@ import calendar
 import hashlib
 import json
 import os
+import random
 import re
 import runpy
 import shutil
@@ -555,26 +556,37 @@ def find_browser(explicit):
     return None
 
 
+# Below both systems' ranges for outgoing connections (Linux from 32768, macOS
+# from 49152), which may take any port nobody is listening on. Also below Plex's
+# 32400 and the 32514 `reader-browser` reserves for its own probe.
+FIXTURE_PORTS = range(20000, 32000)
+
+
 def free_ports(preferred, count):
     """Reserve `count` distinct loopback ports, preferring the first one.
 
-    Holding every socket until the set is complete prevents a concurrent
-    Forgejo job (or the kernel's ephemeral allocator) from handing the same
-    port back for the daemon's HTTP, Raft, cluster API and Jellyfin listeners.
+    The sockets are held only until the set is complete, so it has no repeats.
+    The daemon opens its Raft and cluster API ports some 20 seconds later, on
+    the third boot. A port the kernel chose could by then belong to an outgoing
+    connection, and the daemon exits 1 at once (the likely cause in run 23746).
     """
     reservations = []
+    candidates = random.sample(FIXTURE_PORTS, 200)
+    if preferred:
+        candidates.insert(0, preferred)
     try:
-        for index in range(count):
-            candidate = preferred if index == 0 and preferred else 0
+        for candidate in candidates:
+            if len(reservations) == count:
+                break
             listener = socket.socket()
             try:
                 listener.bind(("127.0.0.1", candidate))
             except OSError:
-                if candidate == 0:
-                    listener.close()
-                    raise
-                listener.bind(("127.0.0.1", 0))
+                listener.close()
+                continue
             reservations.append(listener)
+        if len(reservations) < count:
+            raise Fail(f"no {count} free fixture ports in {FIXTURE_PORTS}")
         return [listener.getsockname()[1] for listener in reservations]
     finally:
         for listener in reservations:
@@ -773,14 +785,19 @@ class SelfHost:
         deadline = time.time() + 60
         while time.time() < deadline:
             if self.proc.poll() is not None:
-                raise Fail(f"plurxd exited {self.proc.returncode}; see {self.log}")
+                raise Fail(f"plurxd exited {self.proc.returncode}; {self.log_tail()}")
             try:
                 with urllib.request.urlopen(self.base_url + "/healthz", timeout=1) as r:
                     if r.status == 200:
                         return
             except Exception:
                 time.sleep(0.2)
-        raise Fail(f"plurxd never became healthy; see {self.log}")
+        raise Fail(f"plurxd never became healthy; {self.log_tail()}")
+
+    def log_tail(self, lines=20):
+        """The log's last lines: a CI job's files are gone once it has failed."""
+        text = self.log.read_text(encoding="utf-8", errors="replace")
+        return f"the end of {self.log}:\n" + "\n".join(text.splitlines()[-lines:])
 
     def stop(self):
         if not self.proc or self.proc.poll() is not None:
@@ -2691,7 +2708,7 @@ def parse_args(argv):
     )
     p.add_argument("--ffmpeg", default=os.environ.get("PLURX_FFMPEG", "ffmpeg"),
                    help="ffmpeg used to build the fixture media")
-    p.add_argument("--port", type=int, default=39247, help="--self-host port, if free")
+    p.add_argument("--port", type=int, default=29247, help="--self-host port, if free")
     p.add_argument("--keep-server", action="store_true",
                    help="leave the throwaway server running so you can poke at it")
     p.add_argument("--library", type=int, help="library id for the library route")
