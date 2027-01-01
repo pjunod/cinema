@@ -29117,7 +29117,9 @@ async fn source_readers_per_root_setting_round_trips_and_rejects_only_bad_input(
                     source_generation: "source:1".into(),
                     source_size: 100,
                     source_mtime: 1,
-                    source_sha256: "d".repeat(64),
+                    // Different bytes each: one process at a time builds
+                    // the indexes of the same bytes.
+                    source_sha256: format!("{index:064}"),
                     cache_key: format!("{index:064}"),
                     pipeline_digest: "a".repeat(64),
                 },
