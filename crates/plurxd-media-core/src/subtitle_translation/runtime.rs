@@ -212,9 +212,10 @@ struct ClockObserver {
     raw_first: Option<i64>,
     raw_previous: Option<(i64, i64, i64)>,
     raw_samples: i128,
-    /// The first timestamp in the current sound format, which the sample count
-    /// starts from, and that format as logged.
-    format_first: i64,
+    /// The timestamp the sample count starts from: the first in the current
+    /// sound format, or the first after missing sound.
+    count_from: i64,
+    /// The current sound format, as logged.
     format: String,
     /// The next output frame is the first after a change of format.
     format_changed: bool,
@@ -236,7 +237,7 @@ impl ClockObserver {
             raw_first: None,
             raw_previous: None,
             raw_samples: 0,
-            format_first: 0,
+            count_from: 0,
             format: String::new(),
             format_changed: false,
             anchor: None,
@@ -253,7 +254,8 @@ impl ClockObserver {
     /// advance it by a truncated frame duration for a group of frames and then
     /// correct it: DTS (10.67 ms a frame) steps 10 ms seven times and then 15 or
     /// 16, almost 5 ms off with every frame there. A lost or repeated frame
-    /// moves the clock by a whole frame, so half of one tells the two apart.
+    /// moves the clock by a whole frame, so half of one tells the two apart. The
+    /// filter for such clocks counts up to the same limit.
     /// Frames too short for that keep the two ticks. The cap bounds the error a
     /// window can carry, whatever its cause, to 10 ms where frames are long.
     fn raw_tolerance(&self, frame: i64, rate: i128) -> i128 {
@@ -311,31 +313,41 @@ impl ClockObserver {
                 self.raw_samples = 0;
             }
             if self.raw_previous.is_none() {
-                self.format_first = pts;
+                self.count_from = pts;
             }
             if let Some((previous, previous_count, previous_rate)) = self.raw_previous {
                 let rate_scale = i128::from(rate);
                 let tolerance = self.raw_tolerance(count.max(previous_count), rate_scale);
                 let step = i128::from(pts - previous) * rate_scale;
                 let expected_step = i128::from(previous_count) * i128::from(RATE);
-                let elapsed = i128::from(pts - self.format_first) * rate_scale;
+                let elapsed = i128::from(pts - self.count_from) * rate_scale;
                 let expected_elapsed = self.raw_samples * i128::from(RATE);
-                // Bound both the jump and its cumulative error so a run of
-                // individually small gaps cannot drift away from the audio.
+                let step_off = step - expected_step;
+                let elapsed_off = elapsed - expected_elapsed;
+                let cumulative = self.input_tolerance_samples > 1;
+                // Sound may not run back over what was heard, in one jump or in
+                // a run of individually small ones.
                 if rate != previous_rate
                     || step < 0
-                    || (step - expected_step).abs() > tolerance
-                    || (self.input_tolerance_samples > 1
-                        && (elapsed - expected_elapsed).abs() > tolerance)
+                    || step_off < -tolerance
+                    || (cumulative && elapsed_off < -tolerance)
                 {
                     return Err(format!(
                         "source audio at sample {pts} is {} from the last frame and {} from \
                          the first off the sample count, limit {} (rate {previous_rate} to \
                          {rate}): source_clock_unsupported",
-                        (step - expected_step) / rate_scale,
-                        (elapsed - expected_elapsed) / rate_scale,
+                        step_off / rate_scale,
+                        elapsed_off / rate_scale,
                         tolerance / rate_scale,
                     ));
+                }
+                // A jump ahead is sound the file does not have: the decoder stops
+                // at any it cannot read. The filter writes silence there, and
+                // both go on counting from the new timestamp.
+                let ahead = if cumulative { elapsed_off } else { step_off };
+                if ahead > tolerance {
+                    self.count_from = pts;
+                    self.raw_samples = 0;
                 }
             }
             self.raw_samples += i128::from(count);
@@ -1441,9 +1453,10 @@ struct DecodedPcm {
 
 /// The window's samples at 16 kHz, with its source clock logged before
 /// (`ashowinfo_1`) and after (`ashowinfo_6`) resampling. With a millisecond
-/// input clock the samples are counted, not placed by their rounded timestamps;
-/// the observer bounds how far the two may differ. `delayed_start` says that the
-/// soundtrack starts inside the window, after silence.
+/// input clock the samples are counted, not placed by their rounded timestamps,
+/// until the two part by more than rounding. Missing sound becomes silence.
+/// `delayed_start` says that the soundtrack starts inside the window, after
+/// silence.
 #[cfg(unix)]
 fn clock_filter(
     begin_sample: i64,
@@ -1452,9 +1465,9 @@ fn clock_filter(
     delayed_start: bool,
 ) -> String {
     let resample = if millisecond_clock(input_tolerance_samples) {
-        crate::audio_window::resample_counted_from(begin_sample, delayed_start)
+        crate::audio_window::resample_held_from(begin_sample, end_sample, delayed_start)
     } else {
-        crate::audio_window::resample_from(begin_sample, delayed_start)
+        crate::audio_window::resample_from(begin_sample, end_sample, delayed_start)
     };
     format!(
         "asettb=1/16000,ashowinfo,{resample},atrim=start_pts={begin_sample}:end_pts={end_sample},ashowinfo,asetpts=PTS-({begin_sample})"
@@ -3025,18 +3038,22 @@ mod tests {
             .expect("coarse source clock and strictly contiguous output");
         assert_eq!((observed.anchor_sample, observed.samples), (0, 4_400));
 
-        // A clock 5% slow leaves the sample count by half a frame in ten frames.
-        let drifting: Vec<i64> = (0..12).map(|frame| frame * 180).collect();
+        // A clock 5% fast leaves the sample count by half a frame in ten frames.
+        let drifting: Vec<i64> = (0..12).map(|frame| frame * 161).collect();
         let drifting = raw_frames(&drifting) + &post;
         assert!(observe_source_clock(drifting.as_bytes(), 0, 4_400, 0, tolerance).is_err());
-        let gap = raw_frames(&[0, 168, 339, 600]) + &post;
-        assert!(observe_source_clock(gap.as_bytes(), 0, 4_400, 0, tolerance).is_err());
+        // After missing sound the count goes on from the new timestamp: it holds
+        // there, and may not run back to where it was.
+        let gap = raw_frames(&[0, 168, 339, 600, 768, 939]) + &post;
+        assert!(observe_source_clock(gap.as_bytes(), 0, 4_400, 0, tolerance).is_ok());
+        let back = raw_frames(&[0, 168, 339, 600, 683, 854]) + &post;
+        assert!(observe_source_clock(back.as_bytes(), 0, 4_400, 0, tolerance).is_err());
         let post_gap = raw_frames(&timestamps) + &frame(6, 0, 1_500) + &frame(6, 1_501, 2_899);
         assert!(observe_source_clock(post_gap.as_bytes(), 0, 4_400, 0, tolerance).is_err());
     }
 
     #[test]
-    fn a_clock_corrected_every_few_frames_is_accepted_but_a_lost_frame_is_not() {
+    fn a_clock_corrected_every_few_frames_is_accepted_but_a_repeated_frame_is_not() {
         // DTS in Matroska, 512 samples a frame at 48 kHz, from two real films.
         // One steps 10 ms a frame and corrects itself every eighth.
         let grouped = |frame: i64| (frame / 8 * 8 * 512 / 48 + frame % 8 * 10) * 16;
@@ -3059,8 +3076,9 @@ mod tests {
         for clock in [&grouped as &dyn Fn(i64) -> i64, &late_step] {
             window(&mut (0..3_750).map(clock)).expect("rounded, nothing missing");
             for at in 1..24 {
-                let lost = window(&mut (0..100).filter(|n| *n != at).map(clock));
-                let refusal = lost.expect_err("a frame is missing").to_string();
+                window(&mut (0..100).filter(|n| *n != at).map(clock)).expect("silence there");
+                let repeated = window(&mut (0..100).map(|n| clock(n - i64::from(n >= at))));
+                let refusal = repeated.expect_err("a frame is repeated").to_string();
                 // The node log names the check; the settled code is unchanged.
                 assert!(
                     refusal.contains("off the sample count, limit 85"),
@@ -3070,8 +3088,6 @@ mod tests {
                     crate::subtitle_translation::manager::safe_reason(&refusal),
                     "source_clock_unsupported"
                 );
-                let repeated = window(&mut (0..100).map(|n| clock(n - i64::from(n >= at))));
-                assert!(repeated.is_err(), "frame {at} is repeated");
             }
         }
     }
@@ -3093,7 +3109,7 @@ mod tests {
                 fine.raw_tolerance(4_096, 48_000),
                 i128::from(samples) * 48_000
             );
-            assert!(!clock_filter(0, 1, tolerance, false).contains("STARTPTS+round"));
+            assert!(!clock_filter(0, 1, tolerance, false).contains("round("));
         }
     }
 
@@ -3109,7 +3125,7 @@ mod tests {
     }
 
     #[test]
-    fn observed_clock_refuses_seek_overshoot_hidden_by_padding_and_discontinuity() {
+    fn observed_clock_refuses_seek_overshoot_hidden_by_padding_and_overlap() {
         let valid = frame(1, 14_000, 2_000) + &frame(1, 16_000, 2_000) + &frame(6, 16_000, 2_000);
         let clock = observe_clock(valid.as_bytes(), 16_000, 18_000).expect("test setup");
         assert_eq!(
@@ -3118,8 +3134,12 @@ mod tests {
         );
         let overshoot = frame(1, 17_000, 1_000) + &frame(6, 16_000, 2_000);
         assert!(observe_clock(overshoot.as_bytes(), 16_000, 18_000).is_err());
-        let gap = frame(1, 14_000, 1_000) + &frame(1, 16_000, 2_000) + &frame(6, 16_000, 2_000);
-        assert!(observe_clock(gap.as_bytes(), 16_000, 18_000).is_err());
+        let at = |second: i64| {
+            let log = frame(1, 14_000, 2_000) + &frame(1, second, 2_000);
+            observe_clock((log + &frame(6, 16_000, 2_000)).as_bytes(), 16_000, 18_000)
+        };
+        assert!(at(16_500).is_ok(), "missing sound is silence");
+        assert!(at(15_900).is_err(), "sound twice");
         assert!(observe_clock(b"requested -ss1.000", 16_000, 18_000).is_err());
     }
 
@@ -3842,7 +3862,12 @@ mod tests {
 
     /// Runs generated film audio through the window filter: the observed clock
     /// and the 16 kHz sound.
-    async fn filtered_window(input: &str, begin: i64, end: i64) -> (ClockObservation, Vec<u8>) {
+    async fn filtered_window(
+        input: &str,
+        begin: i64,
+        end: i64,
+        audio_start: i64,
+    ) -> (ClockObservation, Vec<u8>) {
         let root = tempfile::tempdir().expect("owned output directory");
         let pcm = root.path().join("late.pcm");
         let seconds = ((end - begin) / RATE).to_string();
@@ -3851,7 +3876,7 @@ mod tests {
             .args(["-nostdin", "-nostats", "-v", "info", "-y", "-copyts"])
             .args(["-threads", "1", "-filter_threads", "1", "-f", "lavfi", "-i"])
             .arg(input)
-            .args(["-af", &clock_filter(begin, end, 33, false)])
+            .args(["-af", &clock_filter(begin, end, 33, begin < audio_start)])
             .args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
             .args(["-t", &seconds, "-f", "s16le"])
             .arg(&pcm);
@@ -3870,7 +3895,7 @@ mod tests {
         let clock = clock
             .lock()
             .expect("clock")
-            .finish(0)
+            .finish(audio_start)
             .expect("window clock");
         (clock, std::fs::read(&pcm).expect("decoded window"))
     }
@@ -3880,7 +3905,7 @@ mod tests {
     #[tokio::test]
     async fn a_late_eight_channel_window_starts_where_it_was_asked_to() {
         let (begin, end) = (1_075 * RATE, 1_115 * RATE);
-        let (clock, pcm) = filtered_window(crate::audio_window::LATE_SURROUND, begin, end).await;
+        let (clock, pcm) = filtered_window(crate::audio_window::LATE_SURROUND, begin, end, 0).await;
         assert_eq!(clock.anchor_sample, begin);
         assert_eq!(clock.samples, end - begin);
         crate::audio_window::assert_late_surround(&pcm, 40);
@@ -3892,7 +3917,7 @@ mod tests {
     async fn sound_with_grouped_timestamps_is_heard_without_cuts() {
         let (begin, end) = (1_075 * RATE, 1_085 * RATE);
         let input = "aevalsrc=gte(t\\,7)*0.5*sin(880*PI*t):s=48000:d=14,asetnsamples=512,asetpts=1073*48000+48*(floor(floor(N/4096)*4096/48)+10*mod(floor(N/512)\\,8))";
-        let (clock, pcm) = filtered_window(input, begin, end).await;
+        let (clock, pcm) = filtered_window(input, begin, end, 0).await;
         assert_eq!(clock.anchor_sample, begin);
         assert_eq!(clock.samples, end - begin);
         let sound: Vec<f64> = pcm
@@ -3907,6 +3932,34 @@ mod tests {
         let broken = crate::audio_window::tone_breaks(&sound[start + 200..]);
         assert_eq!(broken, Vec::<usize>::new(), "the tone is cut");
         assert!(sound.iter().any(|sample| *sample > 8_000.0));
+    }
+
+    /// A film's TrueHD began with one 40-sample frame at 32 ms and the next at
+    /// 100 ms, and was refused captions from start to end for it. Here 250 ms
+    /// more are missing from 4 s on, and two hours from 8 s on.
+    #[tokio::test]
+    async fn missing_sound_is_silence_and_the_rest_stays_on_time() {
+        let input = "aevalsrc=0.5*sin(880*PI*t):s=48000:d=12,asetnsamples=40,asetpts=48*floor(N/48+if(gte(N\\,40)\\,100\\,32)+250*gte(N\\,192000)+7200000*gte(N\\,384000))";
+        let (clock, pcm) = filtered_window(input, 0, 10 * RATE, 512).await;
+        assert_eq!((clock.anchor_sample, clock.samples), (0, 10 * RATE));
+        let sound: Vec<f64> = pcm
+            .chunks_exact(2)
+            .map(|sample| f64::from(i16::from_le_bytes([sample[0], sample[1]])))
+            .collect();
+        assert_eq!(sound.len(), 160_000);
+        // Clear of the resampler's ringing and settling at each edge.
+        let loudest = |from: usize, to: usize| {
+            let part = &sound[from + 200..to - 200];
+            part.iter().fold(0.0_f64, |most, now| most.max(now.abs()))
+        };
+        for (from, to) in [(600, 1_600), (65_600, 69_600), (133_600, 160_000)] {
+            assert!(loudest(from, to) < 20.0, "{from}..{to} is silent");
+        }
+        for (from, to) in [(1_600, 65_600), (69_600, 133_600)] {
+            assert!(loudest(from, to) > 8_000.0, "{from}..{to} is heard");
+            let breaks = crate::audio_window::tone_breaks(&sound[from + 240..to - 240]);
+            assert_eq!(breaks, Vec::<usize>::new(), "{from}..{to} is cut");
+        }
     }
 
     /// Recorded television goes from stereo to surround partway. A window with
