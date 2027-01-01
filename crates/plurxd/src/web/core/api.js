@@ -22,7 +22,7 @@ function diagnosticRouteFor(path){
 // the closed vocabulary (`unlisted`/`untyped` when it cannot be named), since
 // the status alone cannot tell a 409 `vod_reopen_required` from a 409
 // `hevc_configuration_unverified`.
-/** @param {string} route @param {string} method @param {number} status @param {number} started @param {unknown} [code] */
+/** @param {string} route @param {string} method @param {number} status @param {number} started @param {unknown} [code] @param {string|null} [cause] */
 function observeDiagnosticResponse(route,method,status,started,code,cause){
   const facts={route,method,status,duration_ms:Math.round(performance.now()-started)};
   if(status>=400&&typeof CinemaDiagnosticWire!=="undefined") facts.code=CinemaDiagnosticWire.code(code);
