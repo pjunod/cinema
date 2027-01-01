@@ -149,7 +149,7 @@ final class TVSecondaryNavigationTests: TVNavigationTestCase {
         let app = openSignIn(origin: origin)
         defer { app.terminate() }
         signInToFixture(in: app)
-        XCTAssertTrue(app.viewerTab("Settings").waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Settings", waiting: 15).exists, app.debugDescription)
         // TopShelfAccess.account for the fixture server and its viewer.
         let account = "ba8c1f03e5f9f29e"
         func open(_ rest: String) { app.open(URL(string: "noirrcinema://title/" + rest)!) }
@@ -172,7 +172,7 @@ final class TVSecondaryNavigationTests: TVNavigationTestCase {
         XCTAssertFalse(app.buttons["player-play-pause"].exists, "The player underneath must be gone")
         assertFocus(app.buttons["detail:more"], in: app, context: "A page without Play starts on More")
         remote.press(.menu)
-        XCTAssertTrue(app.viewerTab("Settings").waitForExistence(timeout: 10), "Back leads to Home: \(app.debugDescription)")
+        XCTAssertTrue(app.viewerTab("Settings", waiting: 10).exists, "Back leads to Home: \(app.debugDescription)")
     }
 
     func testSettingsPickerHelpReportAndExactReturn() throws {
@@ -182,8 +182,8 @@ final class TVSecondaryNavigationTests: TVNavigationTestCase {
         let app = openSignIn(origin: origin)
         defer { app.terminate() }
         signInToFixture(in: app)
-        let settings = app.viewerTab("Settings")
-        XCTAssertTrue(settings.waitForExistence(timeout: 15), app.debugDescription)
+        let settings = app.viewerTab("Settings", waiting: 15)
+        XCTAssertTrue(settings.exists, app.debugDescription)
         reachForSetup(settings, in: app, limit: 8)
         assertFocus(settings, in: app, context: "Settings tab setup")
         remote.press(.select)
