@@ -5,8 +5,10 @@
 (`rust_compile`)
 
 Every ready push that selects the Rust gate also type-checks `plurxd` and
-`plurx-desktop-control` for `aarch64-apple-darwin`, on Linux, as one step of
-that job. No Apple runner is involved.
+`plurx-desktop-control` for `aarch64-apple-darwin`, on Linux, as part of
+`make fast-rust-gate`. No Apple runner is involved. It runs at the same time as
+the gate's standalone Clippy pass, in its own target directory
+([RUST-GATE-IMAGE.md](RUST-GATE-IMAGE.md), "Two builds at once").
 
 ## The gap it closes
 
@@ -39,8 +41,8 @@ added to the release has to be added here.
 
 - C code, linking, signing, or anything at run time on macOS.
 - Tests: `#[cfg(test)]` code is not checked for macOS.
-- The dev profile is used, to share host artifacts with Clippy, so code behind
-  `cfg(not(debug_assertions))` is not checked.
+- The dev profile is used, so code behind `cfg(not(debug_assertions))` is not
+  checked.
 - `effort-ci.yml` and `ci.yml` do not run it, so an effort's task branches
   learn of a macOS break at the effort's pull request into `main`.
 - `plurx-tray` is not included. The macOS release does not build it; the macOS
