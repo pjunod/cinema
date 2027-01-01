@@ -57,17 +57,16 @@ fn seconds(ms: i64) -> String {
 /// `silence_first` writes the silence before the first sample. Leave it out
 /// where the input starts before `begin`: FFmpeg would write it again at a
 /// change of sample rate or channels (see [`with_positions`]).
-pub(crate) fn resample_from(begin: i64, silence_first: bool) -> String {
-    resample("PTS", begin, first_pts(silence_first))
+///
+/// `end` is where the caller stops listening. A timestamp later than that plus a
+/// second is read as that, or FFmpeg would hold the silence up to it: 4 GB for
+/// two hours of eight channels.
+pub(crate) fn resample_from(begin: i64, end: i64, silence_first: bool) -> String {
+    resample(&capped_pts(end), begin, first_pts(silence_first))
 }
 
-/// [`resample_from`] for an input stamped in coarse container ticks: every
-/// sample is placed by its count from the first timestamp. Following rounded
-/// timestamps instead cuts a few milliseconds of speech at each early one and
-/// inserts silence at each correction. Only for a caller that bounds how far the
-/// timestamps leave the count, because a real gap closes up here.
-pub(crate) fn resample_counted_from(begin: i64, silence_first: bool) -> String {
-    resample("STARTPTS+round(N/SR/TB)", begin, first_pts(silence_first))
+fn capped_pts(end: i64) -> String {
+    format!("min(PTS,{})", end + SAMPLE_RATE)
 }
 
 fn first_pts(silence_first: bool) -> &'static str {
@@ -78,7 +77,8 @@ fn first_pts(silence_first: bool) -> &'static str {
     }
 }
 
-/// [`resample_from`] for a caller that does not check the timestamps first.
+/// [`resample_from`] for an input stamped in coarse container ticks, or whose
+/// timestamps the caller does not check.
 ///
 /// Samples are placed by their count while the timestamps stay within half a
 /// frame of it, 10 ms at most: some muxers write DTS frames up to 5 ms early in
@@ -90,9 +90,12 @@ fn first_pts(silence_first: bool) -> &'static str {
 ///
 /// Variable 0 is the timestamp the count starts from, 1 the samples before it
 /// and 2 where the count puts this frame.
-fn resample_held_from(begin: i64, silence_first: bool) -> String {
+pub(crate) fn resample_held_from(begin: i64, end: i64, silence_first: bool) -> String {
     resample(
-        "(st(2,ld(0)+round((N-ld(1))/SR/TB));if(gt(N,0)*lte(abs(PTS-ld(2)),max(33,min(S/SR/2,0.01)/TB)),ld(2),st(1,N);st(0,PTS)))",
+        &format!(
+            "(st(2,ld(0)+round((N-ld(1))/SR/TB));if(gt(N,0)*lte(abs(PTS-ld(2)),max(33,min(S/SR/2,0.01)/TB)),ld(2),st(1,N);st(0,{})))",
+            capped_pts(end)
+        ),
         begin,
         first_pts(silence_first),
     )
@@ -128,7 +131,7 @@ fn placed_filter(window: AudioWindow) -> String {
     let (begin, end) = samples(window);
     with_positions(&format!(
         "asettb=1/16000,{},atrim=start_pts={begin}:end_pts={end},asetpts=PTS-({begin})",
-        resample_held_from(begin, false)
+        resample_held_from(begin, end, false)
     ))
 }
 
@@ -139,7 +142,7 @@ fn silent_filter(window: AudioWindow) -> String {
     let (begin, end) = samples(window);
     with_positions(&format!(
         "asettb=1/16000,{},atrim=start_pts={begin}:end_pts={end},asetpts=PTS-STARTPTS",
-        resample_held_from(begin, true)
+        resample_held_from(begin, end, true)
     ))
 }
 
