@@ -558,7 +558,7 @@ Tests (`http/live_tv.rs` `mod tests` and `tests/live_tv_two_node.rs`):
   resolution for B.
 - Existing `an_ingress_relays_a_capability_it_does_not_own_and_never_takes_the_tuner_over`
   (`live_tv_two_node.rs:809`) and
-  `moving_the_owner_hands_the_tuner_to_the_new_node_exactly_once` (`:1050`)
+  `an_old_clients_owner_change_moves_nothing_and_a_re_enabled_tuner_opens_once`
   pass unchanged.
 
 Acceptance: `cargo test -p plurxd owner_peer` green; `make unit` green;

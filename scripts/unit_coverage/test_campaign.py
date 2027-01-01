@@ -555,6 +555,34 @@ class CollectorGuards(unittest.TestCase):
         log.write_text(child)
         self.assertEqual(collector.failed_cases('default-tests-core'), {'c::refuses_child'})
 
+    def test_a_failed_augmented_harness_names_its_cases_and_where_they_panicked(self):
+        collector = object.__new__(campaign.Campaign)
+        collector.output = self.directory / 'augmented-failure'
+        (collector.output / 'logs').mkdir(parents=True)
+        collector.args = argparse.Namespace(qualification=True, part=campaign.AUGMENTED_PART)
+        collector.env = {}
+        def run(name, command, **_kwargs):
+            bad = name == 'augmented-plurx_core'
+            (collector.output / 'logs' / (name + '.log')).write_text(
+                "test a::ok ... ok\ntest a::bad ... FAILED\n"
+                "thread 'a::bad' (42) panicked at crates/plurx-core/src/a.rs:7:5:\nsecret body\n"
+                "thread 'a::ok' (43) panicked at crates/plurx-core/src/a.rs:9:5:\n" if bad else 'test b::ok ... ok\n')
+            return 101 if bad else 0
+        replay = {'augmented_binary': '/plurx_core', 'execution': 'full', 'scope': 'full'}
+        with patch.object(collector, 'run', side_effect=run), \
+             patch.object(collector, 'build_narrow', return_value=None), \
+             patch.object(collector, 'build', return_value=({}, {})), \
+             patch.object(campaign, 'prepare_selection', return_value=replay), \
+             patch.object(collector, 'test_env', return_value={'plurx-core': '/c', 'plurxd': '/d'}), \
+             patch.object(collector, 'artifact', side_effect=lambda _r, _p, target, _k: '/' + target), \
+             patch.object(collector, 'names'), \
+             patch.object(campaign.socket, 'socket') as sockets:
+            sockets.return_value.__enter__.return_value.getsockname.return_value = ('172.17.0.2', 1)
+            with self.assertRaises(RuntimeError) as failure:
+                collector.augmented()
+        self.assertEqual(str(failure.exception), 'one or more augmented harnesses failed: '
+                         'plurx_core exited 101: a::bad (crates/plurx-core/src/a.rs:7)')
+
     def test_no_native_threshold_or_driver_corpus(self):
         self.assertEqual(len(campaign.NATIVE), 12)
         self.assertEqual(len(campaign.AUGMENTED), 9)
