@@ -243,7 +243,9 @@ async function requestQualityChange(p,reason,fallback,autoMove,standingSelection
   if(previous) p.qualityNegotiatingSelection={change,selection:previous};
   try{ await discoverQualityControl(p); }
   finally{ if(p.qualityNegotiatingSelection&&p.qualityNegotiatingSelection.change===change) p.qualityNegotiatingSelection=null; }
-  if(p.directedChange!==change||(p.controlIntentGeneration||0)!==change.intentGeneration) return "superseded";
+  if(p.directedChange!==change||(p.controlIntentGeneration||0)!==change.intentGeneration){
+    settleDirectedChange(p,change,"superseded"); return "superseded";
+  }
   change.qualityIntent=qualityControlSupported(p)?qualityMediaIntent(p):null;
   let outcome="timed_out";
   try{ outcome=await awaitPreparedOffer(p,change.tappedAt); }catch(e){ outcome="timed_out"; }
@@ -292,8 +294,13 @@ function awaitContinuousSelectionAcceptance(p,change,selection,deadlineMs){
 // quality change that already cost them a rebuffer.
 function fallBackDirectedChange(p,change,why){
   if(!p||!change) return false;
-  if(change.settled||p.directedChange!==change
-     ||(p.controlIntentGeneration||0)!==change.intentGeneration) return false;
+  if(change.settled||p.directedChange!==change) return false;
+  // A pause, resume or seek since the ask belongs to the viewer, so this change
+  // may not reopen over it. It is still over: left unsettled, it would read as
+  // a change in progress for as long as this stream plays.
+  if((p.controlIntentGeneration||0)!==change.intentGeneration){
+    settleDirectedChange(p,change,"superseded"); return false;
+  }
   change.settled=true;
   if(change.commitTimer!=null){ clearTimeout(change.commitTimer); change.commitTimer=null; }
   change.outcome=why;
@@ -779,16 +786,21 @@ function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
     // A Shared session also names B's successor transaction; dual-player
     // preparation stays the Developer switch every session honours.
     const shared=!!(p.fileContext&&p.fileContext.source_ref&&p.fileContext.source_ref.kind!=="local");
+    // The preparation deadline's clock and discontinuity epoch, run from this
+    // attachment's start so even its first offer is checked.
+    const clock=typeof PlurxPlaybackControl.ElapsedClock==="function"
+      ?new PlurxPlaybackControl.ElapsedClock({
+        onDiscontinuity:reason=>notePreparedClockDiscontinuity(p,clock,reason)}):null;
     const reporter=new PlurxPlaybackControl.Reporter({bootstrap,
       clientInstanceId:CONTROL_CLIENT_ID,sharedSuccessor:shared,
-      capture,
+      capture,clock,
       send:(url,body,signal)=>sendPlaybackControl(url,body,signal,
         p.controlReporter===reporter&&p.mediaAttachment===attachment?candidateLinkReceipt(p,p.fileId):null),
       onAuthorityLost:()=>{
         if(p.controlReporter===reporter&&p.mediaAttachment===attachment)
           clearEffectiveProcessing(p);
       },
-      onExchange:({request,response,error,capture:captured})=>{
+      onExchange:({request,response,error,capture:captured,sent})=>{
         if(continueStoppingPlaybackControl(p,reporter,v,request,response,captured)) return;
         if(!playbackOwnsAttachedMedia(p,true)||p.controlReporter!==reporter
           ||p.mediaAttachment!==attachment||captured.owner.lifecycleId!==owner.lifecycleId
@@ -855,10 +867,18 @@ function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
         // The wire tag is `prepare`; the DECLARED name is
         // `prepare_replacement`, and switching on the declared name here is
         // the mistake that produces a silent no-op rather than a failure.
-        if(response&&response.action
-          &&response.action.type===PlurxPlaybackControl.PREPARE_ACTION_TAG
-          &&captured.intentGeneration===(p.controlIntentGeneration||0)){
-          handlePreparedReplacementAction(p,response.action);
+        //
+        // The exchange carries this request's send mark: an offer may start or
+        // continue staging only if it answers a request sent in the clock's
+        // current epoch, and its `expires_in_ms` counts from that send. A
+        // staging revalidating after a discontinuity is settled by any
+        // current-epoch reply, with or without its offer.
+        if(response&&captured.intentGeneration===(p.controlIntentGeneration||0)){
+          const exchange={clock,sent,reporter};
+          const offer=response.action
+            &&response.action.type===PlurxPlaybackControl.PREPARE_ACTION_TAG?response.action:null;
+          if(offer) handlePreparedReplacementAction(p,offer,exchange);
+          notePreparedDeadlineReply(p,exchange,offer);
         }
         if(captured.intentGeneration===(p.controlIntentGeneration||0)&&response&&response.delivery){
           if(subtitleReadinessRetryTransition(p,response.delivery)) retryReadyNativeSubtitle(p,response.delivery);
@@ -947,6 +967,9 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
   const contract=vodClientContract();
   const body=Object.assign({},opts||{},
     {playback_id:PLAYBACK_ID,request_id:requestId||newRequestId(),source_telemetry:"film-v1"},contract.session);
+  // The picture a reopen for another audio output keeps. Never on the wire.
+  const playing=body.playing||null;
+  delete body.playing;
   // The capabilities the plan was derived from, on the request that acts on
   // it. Without this the server has only the body's echo of its own decision
   // to go on, and an echo cannot carry `convert_dolby_vision` — no client has
@@ -1002,7 +1025,7 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
     if(!frozen&&body.caps){
       const codecs=browserAudioCodecs(transport);
       body.caps={...body.caps,audio:codecs.split(","),audio_sink_version:2,
-        audio_sinks:browserAudioSinks(codecs,browserOutputChannelsCached())};
+        audio_sinks:browserAudioSinks(codecs,browserOutputChannelsCached(),transport,player?.heightRenderFailedFile!==fileId)};
     }
   }
   if(retry&&!frozen) retry.admission={transport,caps:body.caps};
@@ -1013,6 +1036,8 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
       if(!player.sessionAudioClaims) player.sessionAudioClaims=new WeakMap();
       player.sessionAudioClaims.set(info,{audio:body.caps.audio,audio_sinks:body.caps.audio_sinks,
         audio_sink_version:body.caps.audio_sink_version});
+      if(!player.sessionAudioTransports) player.sessionAudioTransports=new WeakMap();
+      player.sessionAudioTransports.set(info,transport);
     }
     return info;
   };
@@ -1040,18 +1065,30 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
   // item rather than reopening it.
   if(player&&qualityForce()==='auto'&&SERVER&&SERVER.playback_display_aware_auto
     &&SERVER.display_aware_auto_protocol==='route-v1'){
-    const id=body.candidate_id||player.abr&&player.abr.requestedCandidateId||player.qualityCandidateId;
+    // The intent below names the height: a body height can leave Auto's own
+    // policy, and here it is only the last one Auto settled on.
+    if(playing) delete body.height;
+    // A retained quality change carries its own row, so its own grade.
+    const retained=body.reopen_reason==='route'&&body.candidate_id
+      &&(player.qualityCandidates||[]).find(row=>row.id===body.candidate_id);
+    const hdr10=playing?playing.hdr10:retained?retained.grade==='hdr10':null;
+    if(hdr10!=null){ if(hdr10) body.hdr10=true; else delete body.hdr10; }
+    const id=body.candidate_id||!playing&&player.abr&&player.abr.requestedCandidateId||player.qualityCandidateId;
     const candidate=qualityCatalogSelectionCurrent(player)
       &&(player.qualityCandidates||[]).find(row=>row.id===id);
     const selection=playbackControlSelection(player);
     if(candidate&&((candidate.route==='encode')===!body.copy)
-      &&(body.height==null||body.height===candidate.target_height)){
+      &&(body.height==null||body.height===candidate.target_height)
+      &&(!playing||candidate.target_height===playing.height&&(candidate.grade==='hdr10')===playing.hdr10)
+      &&qualityCandidateNameable(player,candidate,body.caps?.audio_sinks)){
       selection.quality={mode:'auto',candidate_id:id,
         ...(candidate.route==='encode'?{height:candidate.target_height}:{})};
     }else{
       // A compatibility recovery may change route without choosing a catalog
       // recipe. Never let the incumbent's identity undo that explicit change.
-      selection.quality={mode:'auto',...(!body.copy&&body.height>0?{height:body.height}:{})};
+      // The server binds an unnamed copy to its own copy row.
+      const height=playing?playing.height:body.height;
+      selection.quality={mode:'auto',...(!body.copy&&height>0?{height}:{})};
     }
     body.quality_auto=true;
     body.intent=qualityMediaIntent(player,selection);
@@ -1286,9 +1323,12 @@ function attachSession(v, t, info, wantSec){
   // the server rows wait for this session's first answer.
   t.health=null; t.healthObservedAt=null; delete t.healthPollFailed;
   t.sessionId=info.session_id||null;
+  t.deliveredSelection={sessionId:t.sessionId,
+    selection:{height:info.height,dynamic_range:info.delivered_dynamic_range||null}};
   const installedAudio=t.sessionAudioClaims?.get(info);
   if(installedAudio&&t.capsSnapshot){
     t.capsSnapshot={...t.capsSnapshot,...installedAudio};
+    t.audioClaimTransport=t.sessionAudioTransports?.get(info)||null;
     // A devicechange during a slow create may have compared the previous
     // engine's claim. Recheck after the new session owns the attachment.
     if(t.sessionId&&t===PLAYER) scheduleAudioRouteCheck();
@@ -1313,7 +1353,7 @@ function attachSession(v, t, info, wantSec){
   t.qualityProtocol=info.display_aware_auto_protocol==='route-v1'?'route-v1':null;
   if(t.abr){
     t.abr.requestedCandidateId=t.qualityCandidateId;
-    t.abr.catalogSelectionKey=qualityCatalogSelectionKey(t);
+    installQualityCatalogContext(t);
   }
   if(info.prior_kbps>0) t.priorKbps=info.prior_kbps;
   // The one site every session passes through — transcode start, startCopyHls,

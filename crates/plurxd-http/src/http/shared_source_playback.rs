@@ -21,7 +21,7 @@ use forwarding::{AuthenticationHeaders, SourceHeaders};
 #[path = "shared_source_ingress.rs"]
 mod ingress;
 use ingress::{
-    apply_forward_custody, execute_forward_unassigned_cleanup, preferred_owner,
+    apply_forward_custody, end_unadmitted, execute_forward_unassigned_cleanup, preferred_owner,
     prepare_forward_start, resolve_forward_route, source_forward_locality,
     validate_retained_forward, LocatedSource, OwnerCandidate, SourceFilesystem,
 };
@@ -311,6 +311,8 @@ struct SourceStartIdentity {
     public_recipe_hash: [u8; 32],
     recipe: Vec<u8>,
     receiver_range: bool,
+    /// What an End needs to settle this request if its Start never claims.
+    unadmitted: plurx_core::sharing_source_sessions::UnadmittedSourceRequest,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SourceStartFailure {
@@ -337,7 +339,33 @@ enum SourceStartFailure {
     /// Only the Store's exact atomic no-claim proof constructs this result.
     RetargetUnassigned,
 }
+/// Starts one process may own at once.
+const REGISTRY_SLOTS: usize = 8;
 impl SourceStartRegistry {
+    /// Retry the releases that failed Starts still owe, when they are about to
+    /// refuse a new one. The supervisor tries each once, and its End may have
+    /// been answered from the released binding without coming here.
+    async fn settle_owed(&self, state: &crate::state::AppState) {
+        let owed: Vec<_> = {
+            let entries = self.entries.lock().expect("Source HTTP starts");
+            if entries.len() < REGISTRY_SLOTS {
+                return;
+            }
+            entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        *entry.result.lock().expect("Source HTTP outcome"),
+                        Some(Err(_))
+                    ) && !entry.actual_finished()
+                })
+                .cloned()
+                .collect()
+        };
+        for entry in owed {
+            let _ = entry.release_uninvoked(state).await;
+        }
+    }
     // This object is installed on one actual manager. No global pointer map,
     // rotating credential hash or user-supplied authority keys a retained task.
     fn register(
@@ -359,6 +387,7 @@ impl SourceStartRegistry {
                 .map_err(|_| SourceStartFailure::Conflict)?,
             recipe: input.canonical_recipe.clone(),
             receiver_range: receiver_presentation::range_bound(input),
+            unadmitted: ingress::unadmitted_request(authenticated_hash, viewer, input),
         };
         let mut entries = self.entries.lock().expect("Source HTTP starts");
         // Bookkeeping capacity follows in-process ownership. An entry leaves
@@ -389,7 +418,7 @@ impl SourceStartRegistry {
             entry.remember_authenticated_hash(authenticated_hash)?;
             return Ok((std::sync::Arc::clone(entry), false));
         }
-        if entries.len() >= 8 {
+        if entries.len() >= REGISTRY_SLOTS {
             return Err(SourceStartFailure::Capacity);
         }
         let entry = std::sync::Arc::new(SourceStartEntry {
@@ -459,6 +488,7 @@ impl SourceEndOwner {
 #[derive(Clone, Copy)]
 struct SourceDirectTerminal {
     incarnation_id: Uuid,
+    confirmation_id: Uuid,
 }
 
 impl SourceStartRegistry {
@@ -503,6 +533,7 @@ impl SourceStartEntry {
                 .lock()
                 .expect("Source direct terminal observation") = Some(SourceDirectTerminal {
                 incarnation_id: owned.assignment.binding().incarnation_id(),
+                confirmation_id: superseded::confirmation(&owned.assignment),
             });
             result.replace(Err(SourceStartFailure::Unavailable))
         };
@@ -518,7 +549,7 @@ impl SourceStartEntry {
             session_id: published.as_ref().map(|p| p.session_id),
             control_epoch: published.as_ref().map(|p| p.control_epoch),
             state: "settled",
-            confirmation_id: Uuid::new_v4(),
+            confirmation_id: terminal.confirmation_id,
             settled: true,
         }
     }
@@ -583,17 +614,50 @@ impl SourceStartEntry {
                     .lock()
                     .expect("Source cleanup confirmation")
                     .is_some()
-                    || (matches!(
-                        *self.task.joined.lock().expect("Source joined task"),
-                        Some(SourceStartTaskJoined::Returned)
-                    ) && matches!(
-                        *self.task.stage.lock().expect("Source start stage"),
-                        SourceStartTaskStage::Registered
-                            | SourceStartTaskStage::ReadingIntent { .. }
-                            | SourceStartTaskStage::IntentReady { .. }
-                    ))
+                    || self.failed_before_claim()
             }
         })
+    }
+    /// The joined Start returned without a claim of its own: it never sent
+    /// one, or the Store's answer wrote nothing for it. This process owns
+    /// nothing for it, which says nothing about another member or an earlier
+    /// boot: only the Store can settle its End.
+    fn failed_before_claim(&self) -> bool {
+        matches!(
+            *self.task.joined.lock().expect("Source joined task"),
+            Some(SourceStartTaskJoined::Returned)
+        ) && matches!(
+            *self.task.stage.lock().expect("Source start stage"),
+            SourceStartTaskStage::Registered
+                | SourceStartTaskStage::ReadingIntent { .. }
+                | SourceStartTaskStage::IntentReady { .. }
+                | SourceStartTaskStage::Unclaimed { .. }
+        )
+    }
+    /// End's release. A claim whose outcome is unknown may have written no row
+    /// to release; fencing the request then proves it never will. Only an End
+    /// may do that, since it also refuses every later Start of the request.
+    async fn end_uninvoked(
+        &self,
+        state: &crate::state::AppState,
+    ) -> Result<(Uuid, Uuid), SourceStartFailure> {
+        let released = self.release_uninvoked(state).await;
+        let uncertain = match &*self.task.cleanup.lock().expect("uninvoked Source custody") {
+            Some(SourceUninvokedCleanup::UncertainG0 {
+                planned_incarnation,
+                ..
+            }) if released.is_err() => *planned_incarnation,
+            _ => return released,
+        };
+        ingress::settle_unadmitted(state, &self.identity.unadmitted, &self.identity.reference)
+            .await?;
+        let confirmation = *self
+            .task
+            .cleanup_confirmation
+            .lock()
+            .expect("Source cleanup confirmation")
+            .get_or_insert_with(Uuid::new_v4);
+        Ok((uncertain, confirmation))
     }
     async fn release_uninvoked(
         &self,
@@ -621,7 +685,10 @@ impl SourceStartEntry {
                 .expect("Source cleanup confirmation");
             confirmation.get_or_insert_with(|| match &cleanup {
                 SourceUninvokedCleanup::G1(assignment) => superseded::confirmation(assignment),
-                _ => Uuid::new_v4(),
+                SourceUninvokedCleanup::G0(_) | SourceUninvokedCleanup::UncertainG0 { .. } => {
+                    superseded::never_dispatched_confirmation(cleanup.incarnation())
+                }
+                SourceUninvokedCleanup::Unclaimed { .. } => Uuid::new_v4(),
             });
         }
         Ok((
@@ -712,6 +779,7 @@ impl SourceStartEntry {
             );
             if !failed
                 || (!self.actual_settled()
+                    && !self.failed_before_claim()
                     && self
                         .task
                         .cleanup
@@ -752,8 +820,15 @@ impl SourceStartEntry {
                                 .map_err(|_| SourceStartFailure::Unresolved)?;
                             entry.changed.notify_waiters();
                         }
-                        let (incarnation_id, confirmation_id) =
-                            entry.release_uninvoked(&state).await?;
+                        if entry.failed_before_claim() {
+                            return ingress::settle_unadmitted(
+                                &state,
+                                &entry.identity.unadmitted,
+                                &entry.identity.reference,
+                            )
+                            .await;
+                        }
+                        let (incarnation_id, confirmation_id) = entry.end_uninvoked(&state).await?;
                         return Ok(SourceEndReceipt {
                             reference: entry.identity.reference.clone(),
                             request_id: entry.identity.request_id,
@@ -845,7 +920,6 @@ impl SourceStartRegistry {
             .count()
     }
     /// Observe the idle lease of the copy serving this request.
-    #[cfg(unix)]
     pub(crate) fn growing_fixture(
         &self,
         request_id: Uuid,
@@ -1217,6 +1291,14 @@ async fn status(
             .source_http_starts
             .cleanup_entry(&hash, &viewer, &input.start),
     };
+    // An entry that claimed nothing cannot speak for a published lineage.
+    let entry = entry.and_then(|entry| {
+        if input.known.is_some() && entry.failed_before_claim() {
+            Err(SourceStartFailure::Unresolved)
+        } else {
+            Ok(entry)
+        }
+    });
     let entry = match entry {
         Ok(entry) => Ok(entry),
         // Cleanup-only observation of a superseded boot's incarnation: the
@@ -1390,7 +1472,14 @@ async fn end(
     let entry = match state
         .source_http_starts
         .cleanup_entry(&hash, &viewer, &input.start)
-    {
+        .and_then(|entry| {
+            // An entry that claimed nothing knows nothing about the request.
+            if entry.failed_before_claim() {
+                Err(SourceStartFailure::Unresolved)
+            } else {
+                Ok(entry)
+            }
+        }) {
         Ok(entry) => entry,
         // No entry in this process. A superseded boot of this node may have
         // owned it; that settles from durable rows, anything else refuses.
@@ -2295,6 +2384,10 @@ async fn start(
     let target = input.reference.clone();
     receiver_presentation::require_receiver_for_start(&input, &headers)
         .map_err(refusal("receiver_presentation"))?;
+    // Bounded by the client's clock; a cleanup it cuts short stays owed.
+    let _ = clock
+        .answer(state.source_http_starts.settle_owed(&state))
+        .await;
     let (entry, new) = state
         .source_http_starts
         .register(grant, &viewer, &input, &authenticated_hash)
@@ -2392,9 +2485,8 @@ async fn start(
 /// create's answer rule: an answer by `CreateStartupBudget::deadline`, and a
 /// typed `startup_timeout` if the entry is still working then. The clock
 /// bounds answers only. The entry's owned work keeps the fixed bound below,
-/// which the worker caps with its own `source_start_budget_for_request`, so
-/// a cold index outlives the viewer that asked for it and persists for the
-/// next play. A Start without the header (an older receiver) keeps today's
+/// which the worker caps with its own `source_start_budget_for_request`.
+/// A Start without the header (an older receiver) keeps today's
 /// refusals as well.
 #[derive(Clone)]
 pub(super) struct SourceStartClock {
@@ -2606,6 +2698,13 @@ async fn own_start(
         relays_enhancement,
     ))
     .await?;
+    // A copy is only ever a bounded presentation, which this Start did not ask
+    // for. Refused before the claim, so no durable row is owed a release.
+    if source_presentation == super::hls::SourceCopyPresentation::FullVod && prepared.is_hls_copy()
+    {
+        tracing::warn!(target: "plurx::sharing", stage = "source_start.presentation", "Source copy refused: the receiver asked for no bounded presentation");
+        return Err(SourceStartFailure::Unsupported);
+    }
     #[cfg(test)]
     state
         .source_http_starts
@@ -2632,9 +2731,27 @@ async fn own_start(
         SourceClaimOutcome::Acquired(binding) => binding,
         // A committed old claim/replay without this retained HTTP owner is an
         // unresolved restart outcome, never evidence of no physical activation.
-        SourceClaimOutcome::InFlight(_)
-        | SourceClaimOutcome::Resolved { .. }
-        | SourceClaimOutcome::Retired(_) => return Err(SourceStartFailure::Unresolved),
+        // An older claim's row holds the request, so this one wrote nothing.
+        // Its End must reach that claim, not wait on this entry.
+        SourceClaimOutcome::InFlight(binding) | SourceClaimOutcome::Resolved { binding, .. } => {
+            if binding.incarnation_id() != planned_incarnation {
+                entry.retain_stage(SourceStartTaskStage::Unclaimed {
+                    planned_incarnation,
+                });
+            }
+            return Err(SourceStartFailure::Unresolved);
+        }
+        // The request already ended under another incarnation (an End settled
+        // it before this claim, or this is a late replay). The Store wrote
+        // nothing for the planned one, so there is no row to release.
+        SourceClaimOutcome::Retired(binding) => {
+            if binding.incarnation_id() != planned_incarnation {
+                entry.retain_stage(SourceStartTaskStage::Unclaimed {
+                    planned_incarnation,
+                });
+            }
+            return Err(SourceStartFailure::Unresolved);
+        }
         // Each of these is the Store's own answer for this fresh planned
         // incarnation, and none of them wrote a binding for it. A replayed
         // answer may name another incarnation's row for the same request;
@@ -3168,6 +3285,20 @@ impl SourceFixtureMembershipOwner {
             replication.passive_metrics_loop(std::future::pending()),
         )))
     }
+    /// The heartbeat of a member that peers must keep routing to. A beat
+    /// sampled while the node is catching up publishes it as not ready, and
+    /// placement leaves it out until the next one, so a runner that stalls for
+    /// a second would refuse a request that is not about placement. This one
+    /// beats at the daemon's interval, but only while the node is ready.
+    pub(super) fn start_placed(member: SourceFixturePlacedMember) -> Self {
+        Self(Some(tokio::spawn(async move {
+            loop {
+                member.beat().await;
+                tokio::time::sleep(plurx_core::cluster::timing::membership::HEARTBEAT_INTERVAL)
+                    .await;
+            }
+        })))
+    }
     pub(super) async fn finish(&mut self) {
         let Some(mut task) = self.0.take() else {
             return;
@@ -3184,6 +3315,71 @@ impl Drop for SourceFixtureMembershipOwner {
     fn drop(&mut self) {
         if let Some(task) = &self.0 {
             task.abort();
+        }
+    }
+}
+/// Publishes real heartbeats of a member, repeating one that a stall or an
+/// entry still applying made it publish as not ready.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct SourceFixturePlacedMember {
+    membership: plurx_core::cluster::membership::MembershipManager,
+    replication: plurx_core::cluster::migration::status::ReplicationMonitor,
+    client: hiqlite::Client,
+    node_id: String,
+}
+#[cfg(test)]
+impl SourceFixturePlacedMember {
+    pub(super) async fn beat(&self) {
+        use plurx_core::cluster::timing::membership::HEARTBEAT_INTERVAL;
+        let mut started = std::time::Instant::now();
+        loop {
+            // A young watermark leaves most of its one-second lease for the
+            // heartbeat to sample it in. Its age counts from the request, so a
+            // runner whose quorum answers are slow never has one that young:
+            // the longer the wait, the older the one that will do.
+            let waited = started.elapsed();
+            let passive = self.replication.metrics_handle().snapshot();
+            let ready = passive.watermark_valid
+                && passive
+                    .watermark_age_millis
+                    .is_some_and(|age| u128::from(age) <= waited.as_millis().max(100))
+                && passive
+                    .watermark
+                    .and_then(|sample| sample.apply_lag_entries)
+                    == Some(0);
+            // Never silent for long: a member that stays unready beats too, as
+            // the daemon does, well inside the window its peers allow it.
+            if !ready && waited < HEARTBEAT_INTERVAL {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                continue;
+            }
+            // Always commits, and in order with every other heartbeat. Like the
+            // daemon's, one that fails is simply followed by another.
+            if self
+                .membership
+                .publish_ingress_custody_boot()
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            let rows = self
+                .client
+                .query_consistent(
+                    "SELECT CAST(COUNT(*) AS TEXT) AS payload FROM cluster_node_progress WHERE node_id=$1 AND bounded_read_ready=1",
+                    hiqlite::params!(self.node_id.as_str()),
+                )
+                .await;
+            let ready = rows.is_ok_and(|mut rows| {
+                let ready: String = rows.remove(0).get("payload");
+                ready == "1"
+            });
+            if ready {
+                return;
+            }
+            started = std::time::Instant::now();
         }
     }
 }
@@ -3204,6 +3400,37 @@ pub(crate) struct RealSourceStartFixture {
 }
 #[cfg(test)]
 impl RealSourceStartFixture {
+    /// The receiver's affirmation header lines, for a hand-written request.
+    pub(crate) fn receiver_lines(&self) -> String {
+        self.headers
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "authorization" | "cinemashare-viewer" | "content-type"
+                )
+            })
+            .map(|(name, value)| {
+                format!(
+                    "{name}: {}\r\n",
+                    value.to_str().expect("fixture header text")
+                )
+            })
+            .collect()
+    }
+    /// `bytes` as the ingress reads them from this fixture's receiver, which
+    /// is the recipe the Source registers the Start under.
+    pub(crate) fn received(&self, bytes: &[u8]) -> Vec<u8> {
+        let headers: SourceHeaders = self.headers.clone().into();
+        receiver_presentation::normalize_wire_for_receiver(
+            bytes,
+            receiver_presentation::authenticated_receiver_ready(&headers),
+            receiver_presentation::authenticated_receiver_dolby_vision(&self.headers),
+            receiver_presentation::authenticated_receiver_processed_upgrade(&self.headers),
+            receiver_presentation::authenticated_receiver_split(&self.headers),
+        )
+        .expect("the ingress reads the fixture recipe")
+    }
     /// Diagnostic count of Source media sessions still holding a slot. Row
     /// presence is not physical evidence; the B End receipt is.
     pub(crate) async fn active_source_sessions(&self) -> i64 {
@@ -3249,20 +3476,36 @@ impl RealSourceStartFixture {
             expires_at_ms: self.invitation.expires_at_ms,
         })
     }
-    pub(crate) async fn keep_fixture_membership_stable(&mut self) {
-        // The request assertions use real, fresh membership without racing
-        // its periodic write. The production clock and authority checks run.
+    /// Stops the roster heartbeat for a test that asserts nothing else writes.
+    /// Sharing refuses a member silent for `PROTOCOL_CHANGE_ABSENCE_WINDOW_MS`,
+    /// and placement one silent for `NODE_REACHABLE_WINDOW_MS`, so a test that
+    /// serves a shared session leaves it running, as the daemon does.
+    pub(crate) async fn pause_membership_heartbeat(&mut self) {
         self.membership_owner.finish().await;
-        let membership = self.state.cluster.test_membership();
-        membership
-            .heartbeat()
+        // The stopped loop may have left a proposal in flight. This write
+        // follows it, so nothing is still to be appended.
+        self.state
+            .cluster
+            .test_membership()
+            .publish_ingress_custody_boot()
             .await
-            .expect("publish the real fixture roster");
-        assert!(membership
-            .observe_source_authority()
-            .await
-            .expect("read the fresh fixture roster")
-            .is_some());
+            .expect("the last heartbeat");
+    }
+    /// From here on this member's heartbeats keep it placed for its peers.
+    pub(super) async fn keep_placed(&mut self) -> SourceFixturePlacedMember {
+        self.membership_owner.finish().await;
+        let member = SourceFixturePlacedMember {
+            membership: self.state.cluster.test_membership().clone(),
+            replication: self.state.cluster.test_replication().clone(),
+            client: self
+                .selected
+                .local_client()
+                .expect("actual Source selected voter client"),
+            node_id: self.state.node_id.clone(),
+        };
+        member.beat().await;
+        self.membership_owner = SourceFixtureMembershipOwner::start_placed(member.clone());
+        member
     }
     /// The State a restarted owner process builds over this fixture's store
     /// and node: an empty Source registry and a new accepted-driver registry
@@ -3377,22 +3620,15 @@ fn source_fixture_pgs(start_ms: u32, end_ms: u32) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) fn real_source_start_fixture(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = RealSourceStartFixture> + Send>> {
-    real_source_start_fixture_with(SourceFixtureMode::Copy, None)
+    real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None)
 }
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SourceFixtureMode {
-    Copy,
-    /// The Copy fixture with no pre-built fragment index (its scan facts and
-    /// stored probe evidence are kept), so a Start runs the Source's cold
-    /// index scan, where a test can park it.
-    ColdCopy,
     Encoded,
-    SplitCopy,
     SplitEncoded,
-    NativeCopy,
     NativeEncoded,
-    /// The Copy fixture's MP4 started as direct play.
+    /// The Encoded fixture's MP4 started as direct play.
     Direct,
     /// A Matroska with one embedded SubRip track, started as a copy that
     /// burns it (a burn always encodes).
@@ -3465,6 +3701,12 @@ impl SourceFixtureMode {
     /// Direct play and encoded recipes run through resource custody.
     fn needs_custody(self) -> bool {
         matches!(self, Self::Direct) || self.encoded()
+    }
+
+    /// The modes whose Start copies its video: the Source's growing copy
+    /// owner, through a receiver that affirms bounded ranges.
+    pub(crate) fn copies(self) -> bool {
+        !self.encoded() && !matches!(self, Self::Direct)
     }
 
     /// The modes whose Start resolves an encoded recipe.
@@ -3826,35 +4068,20 @@ async fn build_real_source_start_fixture_with_custody(
         .expect("item");
     let native = matches!(
         mode,
-        SourceFixtureMode::NativeCopy
+        SourceFixtureMode::RangeNativeCopy
             | SourceFixtureMode::NativeEncoded
             | SourceFixtureMode::NativeHdr10Copy
-            | SourceFixtureMode::RangeNativeCopy
             | SourceFixtureMode::RangeWebNativeAudioCopy
     );
-    // The modes a range-affirming receiver starts: a growing H.264 copy.
-    let range_copy = matches!(
-        mode,
-        SourceFixtureMode::RangeCopy
-            | SourceFixtureMode::RangeSplitCopy
-            | SourceFixtureMode::RangeNativeCopy
-            | SourceFixtureMode::RangeAudioCopy
-            | SourceFixtureMode::RangeDolbyVisionConverted
-            | SourceFixtureMode::RangeDolbyVisionScanned4k
-            | SourceFixtureMode::RangeWebNativeAudioCopy
-    );
+    let range_copy = mode.copies();
     // The scanned remux modes' audio: the codec FFmpeg encodes, its scanned
     // name and channel count.
     let split = matches!(
         mode,
-        SourceFixtureMode::SplitCopy
-            | SourceFixtureMode::SplitEncoded
-            | SourceFixtureMode::RangeSplitCopy
+        SourceFixtureMode::RangeSplitCopy | SourceFixtureMode::SplitEncoded
     );
     let audio = match mode {
-        SourceFixtureMode::SplitCopy
-        | SourceFixtureMode::SplitEncoded
-        | SourceFixtureMode::RangeSplitCopy => Some(("aac", 2)),
+        SourceFixtureMode::RangeSplitCopy | SourceFixtureMode::SplitEncoded => Some(("aac", 2)),
         SourceFixtureMode::RangeAudioCopy | SourceFixtureMode::RangeWebNativeAudioCopy => {
             Some(("eac3", 6))
         }
@@ -4325,7 +4552,7 @@ async fn build_real_source_start_fixture_with_custody(
             .await
             .expect("Dolby Vision scan facts");
     }
-    if range_copy && dolby_vision.is_none() {
+    if range_copy && !hdr {
         // The scan's profile for the generated H.264 source.
         client
             .execute(
@@ -4417,33 +4644,12 @@ async fn build_real_source_start_fixture_with_custody(
         file_id: SourceId::parse("1").expect("file"),
         revision: key.file_revision(&witness).expect("actual revision"),
     };
-    // A Dolby Vision copy has no pre-built index: the Source indexes it.
-    if !native && !encoded && dolby_vision.is_none() && !matches!(mode, SourceFixtureMode::ColdCopy)
-    {
-        let media = store.get_file(1).await.expect("file read").expect("file");
-        let crate::fragindex::IndexOutcome::Built(index) = Box::pin(crate::fragindex::build(
-            &media,
-            plurx_core::transcode::CopyVideoOptions::new(false, false),
-            directory.path(),
-            std::time::Duration::from_secs(30),
-        ))
-        .await
-        else {
-            panic!("actual fragment scan")
-        };
-        store
-            .put_fragment_index(1, &index)
-            .await
-            .expect("actual fragment scan committed");
-    }
     let manager = crate::transcode::TranscodeManager::new(
         Arc::clone(&store),
         directory.path().join("workers"),
         plurx_core::transcode::EncoderCaps::default(),
         plurx_core::transcode::Pipeline::Cpu,
     );
-    // An HEVC copy binds the cold index's original-header proof to this
-    // node, which the VOD side reads from its own cluster node identity.
     // The base strip needs this node's measured `dovi_rpu`, as a real
     // node's boot probe would report it.
     let strips = matches!(mode, SourceFixtureMode::DolbyVisionStripped);
@@ -4462,10 +4668,12 @@ async fn build_real_source_start_fixture_with_custody(
             .copy_observation_dir = Some(directory.path().join("copy-ranges").join("observations"));
     }
     let manager = manager.with_dv_strippable(strips);
-    // An encoded recipe runs through the node runtime the daemon's manager
-    // holds, with the regenerable layout the daemon configures.
+    // An encoded successor can follow an initially copied rendition. Carry
+    // the fixture's custody into the manager before either rendition starts.
     #[cfg(target_os = "linux")]
-    let manager = match state.resource_runtime.as_ref().filter(|_| encoded) {
+    let has_resource_runtime = state.resource_runtime.is_some();
+    #[cfg(target_os = "linux")]
+    let manager = match state.resource_runtime.as_ref() {
         Some(runtime) => manager.with_cache_layout(
             directory.path().join("cache"),
             directory.path().join("runtime"),
@@ -4479,16 +4687,18 @@ async fn build_real_source_start_fixture_with_custody(
         ),
         None => manager,
     };
-    let manager =
-        if matches!(mode, SourceFixtureMode::NativeHdr10Copy) || dolby_vision_copy || range_copy {
-            manager.with_cache(
-                directory.path().join("cache"),
-                "fixture".into(),
-                state.node_id.clone(),
-            )
-        } else {
-            manager
-        };
+    let needs_copy_cache = range_copy;
+    #[cfg(target_os = "linux")]
+    let needs_copy_cache = needs_copy_cache && !has_resource_runtime;
+    let manager = if needs_copy_cache {
+        manager.with_cache(
+            directory.path().join("cache"),
+            "fixture".into(),
+            state.node_id.clone(),
+        )
+    } else {
+        manager
+    };
     let manager = Arc::new(
         manager
             .with_source_identity(
@@ -4513,7 +4723,7 @@ async fn build_real_source_start_fixture_with_custody(
     // regenerable namespace, with this manager as an owner; finite encoded
     // output reserves its operator quota from it.
     #[cfg(target_os = "linux")]
-    if encoded && state.resource_runtime.is_some() {
+    if has_resource_runtime {
         let budget = crate::playback_cache::authority_budget_fixture(
             Arc::clone(&state.store),
             ["cache", "runtime", "subs", "renditions", "workers"]
@@ -4591,7 +4801,27 @@ async fn build_real_source_start_fixture_with_custody(
         }
         _ => {}
     }
-    if range_copy {
+    let own_caps = matches!(
+        mode,
+        SourceFixtureMode::NativeHdr10Copy
+            | SourceFixtureMode::DolbyVisionStripped
+            | SourceFixtureMode::DolbyVisionPreserved
+            | SourceFixtureMode::DolbyVisionConverted
+            | SourceFixtureMode::DolbyVisionUnaffirmed
+    );
+    if own_caps {
+        // The player's caps above, with the public range transport.
+        recipe["session"]["caps"]["transports"]
+            .as_array_mut()
+            .expect("fixture transports")
+            .push(serde_json::json!("hls-bounded-range-v1"));
+        headers.insert(
+            receiver_presentation::RECEIVER_HEADER,
+            receiver_presentation::RECEIVER_HEADER_VALUE
+                .parse()
+                .expect("receiver affirmation"),
+        );
+    } else if range_copy {
         // What the web player and a current receiver send: the public range
         // transport beside HLS, Dolby Vision claims on HEVC, and all three
         // receiver affirmations on every operation.

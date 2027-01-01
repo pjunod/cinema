@@ -39,9 +39,12 @@ enum TitleQuickAction: Hashable {
 
     /// The same rules the title's own page follows. A card whose press already
     /// plays (an episode in its season) does not repeat Play in the menu.
+    /// Another server's title keeps its place here but takes no list, and only
+    /// a movie or an episode of it can be played or marked from a card.
     static func actions(for item: Item, onWatchlist: Bool, pressPlays: Bool = false) -> [TitleQuickAction] {
         var actions: [TitleQuickAction] = []
         let isSeries = item.kind == "show" || item.kind == "season"
+        if item.isShared, !item.isMovieOrEpisode { return [.details] }
         if !pressPlays, !item.isOffloaded, item.isPlayable || isSeries {
             actions.append(.play(resumes: !isSeries && item.resumeMs > 0))
         }
@@ -49,6 +52,7 @@ enum TitleQuickAction: Hashable {
         if !item.isBook { actions.append(.watched(!item.isFullyWatched)) }
         // The server leaves a finished show off the list however late it is
         // added, so there is nothing to offer. A movie can be listed again.
+        guard !item.isShared else { return actions }
         let neverStays = item.kind == "show" && item.isFullyWatched && !onWatchlist
         if item.kind == "movie" || item.kind == "show", !neverStays { actions.append(.watchlist(!onWatchlist)) }
         return actions
@@ -102,8 +106,8 @@ private struct TitleQuickActionsModifier: ViewModifier {
 
     private func perform(_ action: TitleQuickAction) {
         switch action {
-        case .play: navigation.requestPlayback(itemID: item.id)
-        case .details: navigation.navigate(to: .item(item.id))
+        case .play: navigation.requestPlayback(item)
+        case .details: navigation.navigate(to: item.route)
         case .watched(let on): Task { await model.markWatched(item, watched: on) }
         case .watchlist(let on): Task { await model.setOnWatchlist(item, listed: on) }
         }

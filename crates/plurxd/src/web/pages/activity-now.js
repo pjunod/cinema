@@ -12,7 +12,7 @@ function activityStripHtml(d){
   const w=activityWatchers(d),rec=ACTIVITY_DVR.rows||[],o=ACTIVITY_DATA.overview;
   const titles=w.filter(x=>!x.live).length,live=w.filter(x=>x.live).length;
   const reconnecting=rec.filter(r=>dvrRowPresentation(r).tone==="warning").length;
-  const attn=activityAttentionItems(d);
+  const {pending:attn,seen}=activityAttentionState(d);
   const newest=attn.reduce((n,a)=>Math.max(n,a.at||0),0);
   const running=o?o.groups.reduce((n,g)=>n+g.running,0):null,queued=o?o.groups.reduce((n,g)=>n+g.queued,0):null,blocked=o?o.groups.reduce((n,g)=>n+g.blocked,0):0;
   const clustered=activityClustered(d),ids=activityNodeIds(d),missing=activityNodeFailures(d);
@@ -22,7 +22,7 @@ function activityStripHtml(d){
     ${cell("Watching",String(w.length),w.length?[titles?actPlural(titles,"title"):"",live?actPlural(live,"live channel"):"",activitySharesLabel(w)].filter(Boolean).join(" · "):"nobody right now")}
     ${cell("Recording",recUnknown&&!rec.length?"—":String(rec.length),recUnknown?"status unavailable":rec.length?(reconnecting?`${reconnecting} reconnecting`:"all writing"):(nextRec?`next at ${liveTvClock(nextRec.capture_start||nextRec.airing_start)}`:"nothing now"))}
     ${cell("Background work",running==null?"—":running?`${running} <span class="s">running</span>`:(queued?"0 <span class=\"s\">running</span>":"Idle"),running==null?(ACTIVITY_DATA.overviewError?"unknown: "+ACTIVITY_DATA.overviewError:activityAdmin()?"reading the queue…":"—"):`${actNum(queued)} queued${blocked?` · ${blocked} blocked`:""}`)}
-    ${cell("Needs attention",attn.length?`<span class="act-dot warn"></span>${attn.length}`:`<span class="act-dot good"></span>Nothing`,attn.length?(newest?`newest ${actAgo(newest)}`:"see below"):"all clear")}
+    ${cell("Needs attention",attn.length?`<span class="act-dot warn"></span>${attn.length}`:seen?'<button class="act-restore" type="button" onclick="activityAcknowledge(null)">Restore acknowledged</button>':`<span class="act-dot good"></span>Nothing`,attn.length?(newest?`newest ${actAgo(newest)}`:"see below"):seen?`${seen} acknowledged`:"all clear")}
     ${clustered?cell("Nodes",`<span class="act-dot ${missing.length?"warn":"good"}"></span>${ids.length-missing.length} of ${ids.length}`,missing.length?`${missing.map(n=>activityNodeName(n.node_id)||"directory").join(", ")} did not answer`:`all answered${d.leader_node_id?` · leader ${activityNodeName(d.leader_node_id)}`:""}`):""}
   </div>`;
 }
@@ -262,18 +262,18 @@ function activitySourceRecovery(d){
     &&holder.lease_expires_at_ms<=observed-180000);
 }
 function activityAttentionItems(d){
-  /** @type {Array<{key:string,tone:string,t:string,s:string,acts:string,at?:number,node?:string,det?:()=>string}>} */
+  /** @type {Array<{key:string,tone:string,t:string,s:string,acts:string,at?:number,revision?:unknown,node?:string,det?:()=>string}>} */
   const items=[];
   const admin=activityAdmin(),o=ACTIVITY_DATA.overview,names=activityNames();
   for(const n of activityNodeFailures(d))items.push({key:"attn:node:"+(n.node_id||"dir"),node:n.node_id||undefined,tone:"bad",t:n.node_id?`${activityNodeName(n.node_id)} did not answer`:"The cluster directory could not be read",s:`${activityNodeStatusText(n.status)}. Streams, recordings and work on ${n.node_id?"it":"other nodes"} may be missing from this page.`,acts:""});
   if(o&&admin){
     const causes=o.causes||[],more=causes.slice(3);
-    for(const c of causes.slice(0,3))items.push({key:`attn:cause:${c.group}:${c.code}`,tone:"bad",at:c.last_ms,t:`${actNum(c.count)} ${activityGroupLabel(c.group).toLowerCase()} ${c.count===1?"job":"jobs"} failed: ${activityCauseTitle(c.code).toLowerCase()}`,s:activityCauseWhere(c),
+    for(const c of causes.slice(0,3))items.push({key:`attn:cause:${c.group}:${c.code}`,tone:activityCauseTone(c,"bad"),at:c.last_ms,t:`${actNum(c.count)} ${activityGroupLabel(c.group).toLowerCase()} ${c.count===1?"job":"jobs"} ${activityCauseInProgress(c)?"being retried":"failed"}: ${activityCauseTitle(c.code).toLowerCase()}`,s:activityCauseWhere(c),
       acts:activityCauseShowButton(c,"Show them",`attn:cause:${c.group}:${c.code}`)+activityCauseRetryButton(c),
       ...(activityCauseRequestOnly(c)?{det:()=>activityCauseRequestsHtml(c)}:{})});
     // The rest are counted, never dropped: each of their groups lists its own
     // causes in Work.
-    if(more.length)items.push({key:"attn:causes-more",tone:"bad",t:`And ${actPlural(more.length,"more cause")}`,s:`${actPlural(more.reduce((n,c)=>n+c.count,0),"failed job")}. Work lists every cause by kind of work.`,
+    if(more.length)items.push({key:"attn:causes-more",revision:more.map(c=>[c.group,c.code,c.last_ms,c.count]),tone:more.every(activityCauseInProgress)?"acc":"bad",t:`And ${actPlural(more.length,"more cause")}`,s:`${actPlural(more.reduce((n,c)=>n+c.count,0),"failed job")}. Work lists every cause by kind of work.`,
       acts:[...new Set(more.map(c=>c.group))].map(g=>`<button onclick='activityShowWork(${esc(JSON.stringify(g))},"failed")'>Show ${esc(activityGroupLabel(g).toLowerCase())}</button>`).join("")});
     // Jobs that wait for one server (they can only run there and it takes no
     // work, or it holds what they copy and cannot be reached) are one thing to
@@ -292,17 +292,17 @@ function activityAttentionItems(d){
     // The analysis queue's own verdict, when it says the queue is not producing
     // or is struggling; the counts behind it are on Work › Analysis.
     const said=analysisVerdictSaid(d&&d.analysis);
-    if(said&&(d.analysis.health.verdict==="dead"||d.analysis.health.verdict==="degraded"))items.push({key:"attn:analysis-health",tone:said[0]==="bad"?"bad":"warn",t:said[1],s:said[2],acts:`<button onclick="activityShowWork('analysis','all')">Open Analysis</button>`});
+    if(said&&(d.analysis.health.verdict==="dead"||d.analysis.health.verdict==="degraded"))items.push({key:"attn:analysis-health",revision:[d.analysis.health.verdict,d.analysis.health.last_ready_at_ms],tone:said[0]==="bad"?"bad":"warn",t:said[1],s:said[2],acts:`<button onclick="activityShowWork('analysis','all')">Open Analysis</button>`});
     if(o.overdue_manual)items.push({key:"attn:manual",tone:"warn",t:`${actPlural(o.overdue_manual,"manual library job")} waiting more than 5 minutes`,s:`A request you made has not started. Check ${activityClustered(d)?"the node that should run it":"this server"} and its source readers.`,acts:`<button onclick="activityShowWork('library','queued')">Show them</button>`});
   }
   for(const row of (ACTIVITY_DVR.rows||[])){const p=dvrRowPresentation(row);if(p.tone==="warning")items.push({key:"attn:rec:"+(row.recording_id||row.id),tone:"warn",t:`Recording “${row.title}” is ${p.label.toLowerCase()}`,s:p.detail||"",acts:`<button onclick='activityOpenRow("rec:${esc(row.recording_id||row.id)}")'>Open recording</button>`});}
-  for(const raw of (ACTIVITY_DVR.attention||[])){const r=raw.recording||raw;items.push({key:"attn:recdone:"+r.id,tone:"warn",t:`Recording “${r.title}” ${dvrSavedLabel(r).toLowerCase()}`,s:r.state_reason||"",acts:`<a class="act-btn" href="#/recordings/attention">Review</a>`});}
+  for(const raw of (ACTIVITY_DVR.attention||[])){const r=raw.recording||raw;items.push({key:"attn:recdone:"+r.id,revision:raw.latest_attention_sequence,tone:"warn",t:`Recording “${r.title}” ${dvrSavedLabel(r).toLowerCase()}`,s:r.state_reason||"",acts:`<a class="act-btn" href="#/recordings/attention">Review</a>`});}
   // Unknown is said, never shown as "no leases": when the server's own answer
   // carries no lease observation (the store could not be read), source
   // capacity is unknown, as the old page said. Judged from the answer alone,
   // never from this browser's clock.
   if(admin&&activitySourceUnreported(d))items.push({key:"attn:leases-unknown",tone:"warn",t:"Source capacity unknown",s:"The server could not read reader leases from the store, so leases that were not collected cannot be checked.",acts:""});
-  if(admin){const holders=activitySourceRecovery(d);if(holders&&holders.length)items.push({key:"attn:leases",tone:"warn",t:`${actPlural(holders.length,"source lease")} not collected`,s:"They expired more than three minutes ago and stopped counting against source capacity, but the store sweep that deletes them is not running.",
+  if(admin){const holders=activitySourceRecovery(d);if(holders&&holders.length)items.push({key:"attn:leases",revision:holders.map(h=>[h.work_id,h.resource_key,h.lease_expires_at_ms]).sort(),tone:"warn",t:`${actPlural(holders.length,"source lease")} not collected`,s:"They expired more than three minutes ago and stopped counting against source capacity, but the store sweep that deletes them is not running.",
     acts:`<button aria-expanded="${activityIsOpen("attn:leases")}" onclick="activityToggle('attn:leases')">${activityIsOpen("attn:leases")?"Hide them":"Show them"}</button>`,det:()=>activityLeasesHtml(d,holders)});}
   for(const sc of activityNodeWork(d,"scans").filter(sc=>sc.status?.running&&sc.status?.phase==="queued"&&sc.status?.error))
     if(!(o&&(o.blocked||[]).some(j=>j.library_id===sc.library_id)))items.push({key:`attn:scan:${sc.node_id||""}:${sc.library_id}`,node:sc.node_id||undefined,tone:"warn",t:`${sc.library} scan is blocked${activityClustered(d)?` on ${activityNodeName(sc.node_id)||"this node"}`:""}`,s:sc.status.error,acts:admin?'<a class="act-btn" href="#/settings/libraries">Review library locations</a>':""});
@@ -436,10 +436,72 @@ function activityRecentHtml(d){
   return actLane("lane:done","Just finished","last 30 minutes",rows.join(""),activityAdmin()?`<a href="#/activity" onclick="activityShowWork('all','finished');return false">All finished work →</a>`:"");
 }
 
+// Acknowledging an alert is a browser preference. It never changes a job.
+// Keep the current occurrence only, and never store titles or error messages.
+let activitySeenOwner="";
+let activitySeen=new Map();
+function activityAlertStamp(a){
+  // Include the latest failure time even if the group and count are unchanged.
+  const description=JSON.stringify([a.tone,a.at,a.t,a.revision??a.s]);
+  let hash=0;
+  for(let i=0;i<description.length;i++)hash=(Math.imul(31,hash)+description.charCodeAt(i))|0;
+  return hash;
+}
+function activitySaveSeen(){
+  try{if(ME?.id!=null)localStorage.setItem(activitySeenOwner,JSON.stringify([...activitySeen]));}catch{}
+}
+function activityAttentionState(d){
+  const owner="activity.seen.v1:"+ME?.id;
+  if(owner!==activitySeenOwner){
+    activitySeenOwner=owner;
+    activitySeen=new Map();
+    ACTIVITY_UI.open.delete("lane:attn");
+  }
+  // Another tab may have restored or acknowledged items since the last poll.
+  try{if(ME?.id!=null)activitySeen=new Map(JSON.parse(localStorage.getItem(owner)||"[]"));}catch{}
+  const items=activityAttentionItems(d);
+  const pending=items.filter(a=>activitySeen.get(a.key)!==activityAlertStamp(a));
+  // A node filter can hide live issues. Only retire missing keys on a full view.
+  if(!ACTIVITY_UI.scope&&d&&ACTIVITY_DATA.overview&&activitySeen.size){
+    const active=new Set(items.map(a=>a.key));
+    const before=activitySeen.size;
+    for(const key of activitySeen.keys())if(!active.has(key))activitySeen.delete(key);
+    if(activitySeen.size!==before)activitySaveSeen();
+  }
+  return {pending,seen:items.length-pending.length};
+}
+function activityAcknowledge(key){
+  const d=ACTIVITY_DATA.detail;
+  activityAttentionState(d);
+  const items=activityAttentionItems(d);
+  for(const a of items){
+    if(key===null)activitySeen.delete(a.key);
+    else if(key===undefined||a.key===key)activitySeen.set(a.key,activityAlertStamp(a));
+  }
+  if(key===null)ACTIVITY_UI.open.add("lane:attn");
+  else if(!items.some(a=>activitySeen.get(a.key)!==activityAlertStamp(a)))ACTIVITY_UI.open.delete("lane:attn");
+  activitySaveSeen();
+  activityRepaint();
+  const target=document.querySelector('#activity-root [data-key="lane:attn"] button, #activity-root .act-strip .act-restore');
+  if(target&&target instanceof HTMLElement)target.focus();
+}
+function activityAttentionLane({pending,seen}){
+  if(!pending.length)return "";
+  const open=activityIsOpen("lane:attn");
+  const stats=[["bad","error"],["warn","warning"],["acc","retry","retries"]].map(([tone,label,many])=>{
+    const n=pending.filter(a=>a.tone===tone).length;
+    return n?actPlural(n,label,many):"";
+  }).filter(Boolean);
+  if(seen)stats.push(`${seen} acknowledged`);
+  const buttons=`<button type="button" aria-expanded="${open}" onclick="activityToggle('lane:attn')">${open?"Hide":"Show"} details</button><button type="button" onclick="activityAcknowledge()">Acknowledge all</button>
+    ${seen?'<button type="button" onclick="activityAcknowledge(null)">Restore acknowledged</button>':""}`;
+  const rows=open?pending.map(a=>`<div class="act-attn" data-key="${esc(a.key)}"><span class="act-dot ${a.tone}"></span><div class="b"><b>${esc(a.t)}</b><span>${esc(a.s)}</span></div><div class="acts">${a.acts}<button type="button" aria-label="Acknowledge: ${esc(a.t)}" data-alert="${esc(a.key)}" onclick="activityAcknowledge(this.dataset.alert)">Acknowledge</button></div></div>${a.det&&activityIsOpen(a.key)?`<div data-key="${esc(a.key)}:det">${a.det()}</div>`:""}`).join(""):"";
+  return actLane("lane:attn","Needs attention",stats.join(" · "),rows,buttons,"attn");
+}
+
 function activityNowHtml(){
   const d=ACTIVITY_DATA.detail,admin=activityAdmin();
-  const attn=activityAttentionItems(d);
-  const attnLane=attn.length?actLane("lane:attn","Needs attention",actPlural(attn.length,"thing"),attn.map(a=>`<div class="act-attn" data-key="${esc(a.key)}"><span class="act-dot ${a.tone}"></span><div class="b"><b>${esc(a.t)}</b><span>${esc(a.s)}</span></div><div class="acts">${a.acts}</div></div>${a.det&&activityIsOpen(a.key)?`<div data-key="${esc(a.key)}:det">${a.det()}</div>`:""}`).join(""),"","attn"):"";
+  const attnLane=activityAttentionLane(activityAttentionState(d));
   const watchers=activityWatchers(d);
   const nodes=new Set(watchers.map(x=>x.live?x.live.owner_node_id:(activityRoute(x.de)?.worker||x.de.node_id)).filter(Boolean));
   const watching=actLane("lane:watch","Watching",watchers.length?`${[actPlural(watchers.length,"viewer"),activitySharesLabel(watchers)].filter(Boolean).join(" · ")}${activityClustered(d)&&nodes.size?` on ${actPlural(nodes.size,"node")}`:""}`:"nobody",watchers.length?watchers.map(x=>activityWatchRow(x,d)).join(""):'<div class="act-idle">Nothing is playing.</div>');

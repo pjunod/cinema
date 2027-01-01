@@ -15,7 +15,17 @@ enum class ThemeId(val storageValue: String, val label: String) {
 }
 
 enum class ViewerLayout(val storageValue: String, val label: String) {
-    Standard("standard", "Standard"), Meridian("meridian", "Meridian"), Marquee("marquee", "Marquee");
+    Standard("standard", "Standard"), Meridian("meridian", "Meridian"), Marquee("marquee", "Marquee"),
+    Encore("encore", "Encore");
+
+    /**
+     * Whether this layout draws with Marquee's building blocks: its chrome,
+     * focus style and shared components (ENCORE-DESIGN-CONTRACT.md §2). Ask
+     * this wherever the block is shared, so a fix to it reaches both layouts;
+     * compare with [Marquee] or [Encore] only where the two differ.
+     */
+    val marqueeFamily: Boolean get() = this == Marquee || this == Encore
+
     companion object {
         fun fromStorage(value: String?): ViewerLayout = entries.firstOrNull { it.storageValue == value } ?: Standard
     }
@@ -46,22 +56,15 @@ enum class PosterSize(val storageValue: String, val label: String, val widthDp: 
     }
 }
 
-enum class HomeGrouping(val storageValue: String, val label: String) {
-    Category("category", "Category"),
-    Library("library", "Share name");
-
-    companion object {
-        fun fromStorage(value: String?): HomeGrouping = entries.firstOrNull {
-            it.storageValue == value
-        } ?: Category
-    }
-}
-
+/** The server's display targets; a value it lacks would be rounded down. */
 enum class HdrDisplayPeak(val storageValue: String, val label: String, val nits: Int?) {
     Auto("auto", "Auto (display report or unknown)", null),
-    N400("400", "400 nits", 400), N600("600", "600 nits", 600),
-    N1000("1000", "1000 nits", 1000), N1600("1600", "1600 nits", 1600),
-    N2000("2000", "2000 nits", 2000), N4000("4000", "4000 nits", 4000);
+    N400("400", "400 nits", 400), N500("500", "500 nits", 500),
+    N600("600", "600 nits", 600), N800("800", "800 nits", 800),
+    N1000("1000", "1000 nits", 1000), N1400("1400", "1400 nits", 1400),
+    N1600("1600", "1600 nits", 1600), N2000("2000", "2000 nits", 2000),
+    N2500("2500", "2500 nits", 2500), N3000("3000", "3000 nits", 3000),
+    N4000("4000", "4000 nits", 4000), N5000("5000", "5000 nits", 5000);
 
     companion object {
         fun fromStorage(value: String?): HdrDisplayPeak = entries.firstOrNull {
@@ -161,7 +164,6 @@ data class ViewerPreferences(
     val posterSize: PosterSize = PosterSize.Medium,
     val libraryPresentation: LibraryPresentation = LibraryPresentation.Rows,
     val libraryPresence: LibraryPresence = LibraryPresence.Disk,
-    val homeGrouping: HomeGrouping = HomeGrouping.Category,
     val playbackQuality: PlaybackQuality = PlaybackQuality.Auto,
     val hdrDisplayPeak: HdrDisplayPeak = HdrDisplayPeak.Auto,
     val subtitleReadiness: SubtitleReadiness = SubtitleReadiness.OnDemand,

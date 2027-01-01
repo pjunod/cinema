@@ -444,7 +444,10 @@ fn restart_closes_only_positive_old_direct_domains_and_validates_close_history()
         }
         assert!(recovered.obligations.is_empty());
         assert_eq!(recovered.total, ResourceVector::default());
-        drop(journal);
+        // Join the journal worker: a plain drop leaves SQLite's last close
+        // racing the reopen below, which could then fail for that reason
+        // instead of the rewritten history.
+        journal.drain().expect("journal worker joined");
         let db =
             rusqlite::Connection::open(root.path().join("resource-custody/obligations.sqlite3"))
                 .unwrap();
@@ -472,14 +475,17 @@ fn restart_closes_only_positive_old_direct_domains_and_validates_close_history()
         drop(db);
         let mut next = super::super::daemon_owner("fixture-node".into(), "fixture-cluster".into());
         next.owner_id = Uuid::new_v4();
-        assert!(
-            crate::resource_custody::CustodyJournal::open(super::super::tests::options(
-                root.path(),
-                next,
-                InstallationContext::Existing,
-            ))
-            .is_err(),
-            "rewritten close history cannot become a valid empty reconstruction"
+        let error = crate::resource_custody::CustodyJournal::open(super::super::tests::options(
+            root.path(),
+            next,
+            InstallationContext::Existing,
+        ))
+        .err()
+        .expect("rewritten close history cannot become a valid empty reconstruction");
+        assert_eq!(
+            error.kind,
+            crate::resource_custody::ErrorKind::UnreadableAuthority,
+            "the rewritten history itself is refused: {error:?}"
         );
     }
 }
@@ -511,9 +517,10 @@ fn ended_direct_daemon(test: &str, root: &std::path::Path, step: &str) -> std::p
 }
 
 /// A direct play that was open when its daemon ended holds nothing once that
-/// daemon's container or boot is gone: nothing is charged, and nothing keeps
-/// this node from draining for a planned restart. A daemon that was not its
-/// container's init proves no such thing. The journal is left as it was.
+/// daemon's container or boot is gone: its rows are settled, nothing is
+/// charged, and nothing keeps this node from draining for a planned restart. A
+/// daemon that was not its container's init proves no such thing: its rows stay
+/// as they were.
 ///
 /// Every restarted daemon here is PID 1 of a real container and is its own
 /// witness, as in production. Only the reboot and the shim are made up.
@@ -643,12 +650,12 @@ fn reopen_after_a_direct_play(root: &std::path::Path, kind: &str) {
         let journal =
             rusqlite::Connection::open(root.join("resource-custody/obligations.sqlite3")).unwrap();
         let mut statement = journal
-            .prepare("SELECT hex(obligation_id),phase,sequence,settlement_json FROM obligations ORDER BY obligation_id")
+            .prepare("SELECT owner_id,phase,sequence,settlement_json FROM obligations ORDER BY obligation_id")
             .unwrap();
         let rows = statement
             .query_map([], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, Option<String>>(3)?,
@@ -669,11 +676,12 @@ fn reopen_after_a_direct_play(root: &std::path::Path, kind: &str) {
         ))
         .expect("restarted daemon"),
     );
-    assert_eq!(runtime.recovery().obligations.len(), 2, "{kind}");
-    let old = runtime.recovery().obligations[0].owner_id;
+    let old = Uuid::from_slice(&left[0].0).expect("the ended daemon");
+    let unsettled = if ended { 0 } else { 2 };
+    assert_eq!(runtime.recovery().obligations.len(), unsettled, "{kind}");
     let accounting = runtime.accounting().expect("restored");
     // The restart gate counts exactly this number.
-    assert_eq!(accounting.unknown_held, if ended { 0 } else { 2 }, "{kind}");
+    assert_eq!(accounting.unknown_held, unsettled, "{kind}");
     assert_eq!(
         accounting.used == ResourceVector::default(),
         ended,
@@ -682,15 +690,14 @@ fn reopen_after_a_direct_play(root: &std::path::Path, kind: &str) {
     assert_eq!(runtime.previous_instance_settled(old), ended, "{kind}");
     assert_eq!(runtime.has_unreconciled_custody(), !ended, "{kind}");
     assert_eq!(runtime.has_recovered_obligations(), !ended, "{kind}");
-    assert_eq!(
-        runtime.ended_custody().unsettled,
-        if ended { 2 } else { 0 },
-        "{kind}"
-    );
+    assert_eq!(runtime.ended_custody().unsettled, 0, "{kind}");
     assert_eq!(runtime.protects_output_path(&film), !ended, "{kind}");
-    assert_eq!(rows(), left, "{kind}: the journal is unchanged");
     if !ended {
+        assert_eq!(rows(), left, "{kind}: the journal is unchanged");
         return;
+    }
+    for (_, phase, _, settlement) in rows() {
+        assert!(phase == "settled" && settlement.is_some(), "{kind}");
     }
 
     // The same film, open in this instance, is charged on its own account.
@@ -959,3 +966,4 @@ async fn source_retry_finishes_after_other_member_finalizes_shared_domain() {
 }
 
 mod application_tests;
+mod refused_tests;

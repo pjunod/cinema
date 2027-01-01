@@ -16,7 +16,10 @@ use serde_json::{json, Value};
 use std::{sync::LazyLock, time::Duration};
 use uuid::Uuid;
 
-const BODY_LIMIT: usize = 16 * 1024;
+/// Room for the longest invitation or address list.
+const BODY_LIMIT: usize = 128 * 1024;
+/// What another Cinema may send: a claim or a rotation, and never a list.
+const PEER_BODY_LIMIT: usize = 16 * 1024;
 /// Admin reads the sharing page needs from every node, whatever its role: the
 /// Tailscale account (from its key's holder), each node's own setup, and this
 /// node's own transport state, which is read from memory.
@@ -38,8 +41,10 @@ fn invalid() -> ApiError {
 }
 /// A store that cannot answer is an outage of this Source, not a refusal:
 /// the typed 503 carries `Retry-After`, which a receiver reads as
-/// "unavailable for now" and never as a revocation.
-fn authority(_: StoreError) -> ApiError {
+/// "unavailable for now" and never as a revocation. The answer does not say
+/// what failed, so the log does.
+fn authority(error: StoreError) -> ApiError {
+    tracing::warn!(%error, "sharing authority unavailable");
     ApiError::TypedRetry {
         status: StatusCode::SERVICE_UNAVAILABLE,
         code: "sharing_authority_unavailable",
@@ -48,7 +53,10 @@ fn authority(_: StoreError) -> ApiError {
     }
 }
 async fn body<T: DeserializeOwned>(body: Body) -> Result<T, ApiError> {
-    let bytes = to_bytes(body, BODY_LIMIT).await.map_err(|_| invalid())?;
+    bounded_body(body, BODY_LIMIT).await
+}
+async fn bounded_body<T: DeserializeOwned>(body: Body, limit: usize) -> Result<T, ApiError> {
+    let bytes = to_bytes(body, limit).await.map_err(|_| invalid())?;
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 fn id(value: &str) -> Result<Uuid, ApiError> {
@@ -116,6 +124,8 @@ pub(crate) fn admin_router(state: AppState) -> Router<AppState> {
         )
         .route("/sharing/nodes", get(nodes))
         .route("/sharing/own-node", delete(remove_own_node))
+        .route("/sharing/route", put(choose_route))
+        .route("/sharing/route/retire", post(retire_route))
         .route("/sharing/connection", post(connection))
         .route("/sharing/endpoints", get(manifest).put(save_manifest))
         .route("/sharing/invitations", get(open_invitations).post(invite))
@@ -124,6 +134,7 @@ pub(crate) fn admin_router(state: AppState) -> Router<AppState> {
         .route("/sharing/exports/{id}/approve", post(approve))
         .route("/sharing/exports/{id}/libraries", put(scope))
         .route("/sharing/exports/{id}/name", put(export_name))
+        .route("/sharing/exports/{id}/device-links", post(device_links))
         .route("/sharing/exports/{id}", delete(revoke))
         .route("/sharing/imports", get(imports).post(create_import))
         .route("/sharing/imports/{id}/re-pair", post(re_pair))
@@ -268,7 +279,7 @@ fn peer_deadline(route: Option<&str>) -> Duration {
             Duration::from_secs(30)
         }
         Some("/sharing/v1/items/{item}/files/{file}/sessions/{request}/control") => {
-            Duration::from_secs(5)
+            crate::sharing::control_wire::SOURCE_CONTROL_PEER_BUDGET
         }
         Some("/sharing/v1/art/{resource}") => super::shared_artwork::SOURCE_GUARD,
         _ => Duration::from_secs(3),
@@ -312,7 +323,7 @@ struct ClaimRequest {
     grant_credential: Secret,
 }
 async fn claim(State(state): State<AppState>, raw: Body) -> Result<Json<Value>, ApiError> {
-    let c: ClaimRequest = body(raw).await?;
+    let c: ClaimRequest = bounded_body(raw, PEER_BODY_LIMIT).await?;
     if c.recipient_name.len() > 128 || c.recipient_name.chars().any(char::is_control) {
         return Err(invalid());
     }
@@ -397,6 +408,18 @@ async fn end_grant(
         )),
     }
 }
+/// The addresses this recipient can read: one from before longer lists refuses
+/// a longer one as a whole, and with it the share's every refresh.
+fn readable_endpoints(mut endpoints: Vec<Endpoint>, headers: &HeaderMap) -> Vec<Endpoint> {
+    use crate::sharing_client::{ENDPOINTS_HEADER, ENDPOINTS_HEADER_VALUE};
+    let any = headers
+        .get(ENDPOINTS_HEADER)
+        .is_some_and(|value| value == ENDPOINTS_HEADER_VALUE);
+    if !any {
+        endpoints.truncate(plurx_core::sharing::OLDER_CINEMA_ENDPOINTS);
+    }
+    endpoints
+}
 async fn peer_manifest(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -432,7 +455,7 @@ async fn peer_manifest(
             )
         })?;
     Ok(Json(
-        json!({"server_id":identity.server_id,"catalogue_epoch":identity.catalogue_epoch,"revision":manifest.revision,"endpoints":manifest.endpoints}),
+        json!({"server_id":identity.server_id,"catalogue_epoch":identity.catalogue_epoch,"revision":manifest.revision,"endpoints":readable_endpoints(manifest.endpoints, &headers)}),
     ))
 }
 #[derive(Deserialize)]
@@ -464,7 +487,7 @@ async fn rotate(
             ))
         }
     };
-    let r: RotationRequest = body(raw).await?;
+    let r: RotationRequest = bounded_body(raw, PEER_BODY_LIMIT).await?;
     mutation(
         state
             .store
@@ -556,6 +579,18 @@ struct ManifestRequest {
     expected_revision: i64,
     endpoints: Vec<Endpoint>,
 }
+async fn every_member_reads(state: &AppState, endpoints: &[Endpoint]) -> Result<(), ApiError> {
+    if endpoints.len() > plurx_core::sharing::OLDER_CINEMA_ENDPOINTS
+        && !crate::sharing_handoff::every_member_records_its_address(state).await
+    {
+        return Err(ApiError::typed(
+            StatusCode::CONFLICT,
+            "sharing_cluster_outdated",
+            "A server in this cluster runs an older Cinema, which reads at most four addresses. Update it first.".to_owned(),
+        ));
+    }
+    Ok(())
+}
 async fn save_manifest(
     _admin: AdminUser,
     State(state): State<AppState>,
@@ -566,6 +601,7 @@ async fn save_manifest(
     if update.expected_revision < 0 {
         return Err(invalid());
     }
+    every_member_reads(&state, &update.endpoints).await?;
     mutation(
         state
             .store
@@ -581,6 +617,10 @@ struct InvitationRequest {
     ttl_seconds: Option<i64>,
     #[serde(default = "external_by_default")]
     include_network: bool,
+    /// The recipient runs a Cinema from before longer address lists, which
+    /// refuses an invitation with more: it carries only the first ones.
+    #[serde(default)]
+    older_recipient: bool,
 }
 fn external_by_default() -> bool {
     true
@@ -637,6 +677,12 @@ async fn invite(
         .map_err(authority)?
         .ok_or_else(|| failure(StatusCode::CONFLICT, "sharing_endpoints_unavailable"))?
         .endpoints;
+    let mut endpoints = crate::sharing_host::invitation_endpoints(&state, endpoints)
+        .await
+        .map_err(authority)?;
+    if request.older_recipient {
+        endpoints.truncate(plurx_core::sharing::OLDER_CINEMA_ENDPOINTS);
+    }
     let invite = Invitation {
         identity,
         name: name(&state).await?,
@@ -678,9 +724,17 @@ async fn invite(
             }
         }
     }
-    Ok(Json(
-        json!({"id":invitation_id,"invitation":blob.expose(),"expires_at_ms":expires_at_ms}),
-    ))
+    // The small text a QR code carries. Absent when it could not restore this
+    // invitation exactly; clients then draw the invitation text itself.
+    let qr = ConnectionInvitation::parse(&blob)
+        .ok()
+        .and_then(|invitation| plurx_core::sharing_invitation_pack::pack(&invitation));
+    let mut created =
+        json!({"id":invitation_id,"invitation":blob.expose(),"expires_at_ms":expires_at_ms});
+    if let Some(qr) = qr {
+        created["invitation_qr"] = json!(qr.expose());
+    }
+    Ok(Json(created))
 }
 async fn open_invitations(
     _admin: AdminUser,
@@ -931,6 +985,7 @@ async fn import_endpoints(
         return Err(invalid());
     }
     validate_endpoints(&request.endpoints).map_err(|_| invalid())?;
+    every_member_reads(&state, &request.endpoints).await?;
     let import_id = id(&value)?;
     let import = state
         .store
@@ -983,6 +1038,7 @@ async fn disconnect(
         .await
         .map_err(authority)?;
     if let Some(before) = before.filter(|i| i.summary.state != "disabled") {
+        crate::sharing_first_viewer::forget(&state, &before.summary).await;
         if before.summary.state != "revoked" {
             tracing::info!(target: "plurx::sharing", "Deleted the share from {}", before.summary.source_name);
         }
@@ -1056,7 +1112,8 @@ pub(crate) fn peer_error_code(error: &crate::sharing_client::PeerError) -> &'sta
         | PeerError::StartNotPrepared { .. }
         | PeerError::StartNotYet { .. }
         | PeerError::DolbyVisionUnsupported
-        | PeerError::SourceRefused { .. } => "sharing_peer_unavailable",
+        | PeerError::SourceRefused { .. }
+        | PeerError::SourceFailed { .. } => "sharing_peer_unavailable",
     }
 }
 fn peer_error(error: crate::sharing_client::PeerError) -> ApiError {
@@ -1172,6 +1229,9 @@ async fn verified_import(
         None,
     )
     .map_err(authority)?;
+    // Another member may finish the claim with the saved invitation.
+    invitation.endpoints =
+        crate::sharing_handoff::storable_endpoints(state, invitation.endpoints).await;
     let blob = invitation.encode().map_err(|_| invalid())?;
     let credential = state
         .sharing
@@ -1245,6 +1305,7 @@ async fn accept_into_ended(
     state: &AppState,
     existing: Uuid,
     request: ImportRequest,
+    user: &plurx_core::domain::User,
 ) -> Result<Json<Value>, ApiError> {
     let conflict = || {
         ApiError::typed_detail(
@@ -1276,7 +1337,7 @@ async fn accept_into_ended(
         return Err(failure(StatusCode::TOO_MANY_REQUESTS, "sharing_capacity"));
     }
     // A share the Source ended still holds its viewers until dismissed:
-    // dismiss it first, so the new share starts with nobody assigned.
+    // dismiss it first, so only whoever accepts the new share is assigned.
     if hidden.summary.state == "revoked" {
         state
             .store
@@ -1340,6 +1401,7 @@ async fn accept_into_ended(
             .await
             .map_err(authority)?;
     }
+    crate::sharing_first_viewer::remember(state, existing, user).await;
     if let Some(import) = state
         .store
         .sharing_import(existing)
@@ -1351,7 +1413,7 @@ async fn accept_into_ended(
     Ok(Json(import_status(state, existing).await?))
 }
 async fn create_import(
-    _admin: AdminUser,
+    AdminUser(user): AdminUser,
     State(state): State<AppState>,
     raw: Body,
 ) -> Result<Json<Value>, ApiError> {
@@ -1376,9 +1438,10 @@ async fn create_import(
     {
         ImportOutcome::Capacity => Err(failure(StatusCode::TOO_MANY_REQUESTS, "sharing_capacity")),
         ImportOutcome::AlreadyImported(existing) => {
-            accept_into_ended(&state, existing, request()?).await
+            accept_into_ended(&state, existing, request()?, &user).await
         }
         ImportOutcome::Created => {
+            crate::sharing_first_viewer::remember(&state, import_id, &user).await;
             if let Some(import) = state
                 .store
                 .sharing_import(import_id)
@@ -1413,7 +1476,7 @@ struct RePairRequest {
     endpoint_overrides: Option<Vec<Endpoint>>,
 }
 async fn re_pair(
-    _admin: AdminUser,
+    AdminUser(user): AdminUser,
     State(state): State<AppState>,
     Path(value): Path<String>,
     raw: Body,
@@ -1433,6 +1496,11 @@ async fn re_pair(
         import_id,
     )
     .await?;
+    let before = state
+        .store
+        .sharing_import(import_id)
+        .await
+        .map_err(authority)?;
     let _repaired = mutation(
         state
             .store
@@ -1440,6 +1508,10 @@ async fn re_pair(
             .await
             .map_err(authority)?,
     )?;
+    if let Some(before) = before {
+        let before = before.summary.assignment_generation;
+        crate::sharing_first_viewer::renew(&state, import_id, before, &user).await;
+    }
     if let Some(import) = state
         .store
         .sharing_import(import_id)
@@ -1534,6 +1606,90 @@ async fn network_authorization(
     tracing::info!("Tailscale account authorization saved on this node");
     Ok(Json(json!({"configured":true})))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteRequest {
+    route: RouteChoice,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RouteChoice {
+    Host,
+    OwnNode,
+}
+fn route_failure(code: &'static str) -> ApiError {
+    let status = match code {
+        "sharing_authority_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        "sharing_route_storage_unavailable" => StatusCode::INTERNAL_SERVER_ERROR,
+        "sharing_route_nothing_to_retire" => StatusCode::NOT_FOUND,
+        _ => StatusCode::CONFLICT,
+    };
+    failure(status, code)
+}
+/// Choose the Tailscale that carries this server's sharing.
+async fn choose_route(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+    raw: Body,
+) -> Result<Json<Value>, ApiError> {
+    let request: RouteRequest = body(raw).await?;
+    let own_node = matches!(request.route, RouteChoice::OwnNode);
+    // In a task of its own: a client that goes away must not stop the change
+    // between its steps.
+    tokio::spawn(async move { crate::sharing_host::choose_route(&state, own_node).await })
+        .await
+        .unwrap_or(Err("sharing_route_storage_unavailable"))
+        .map_err(route_failure)?;
+    Ok(Json(json!({"updated":true})))
+}
+/// End the address this server had on its host's Tailscale.
+async fn retire_route(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::spawn(async move { crate::sharing_host::retire_host_address(&state).await })
+        .await
+        .unwrap_or(Err("sharing_route_storage_unavailable"))
+        .map_err(route_failure)?;
+    Ok(Json(json!({"retired":true})))
+}
+/// Links with which the recipient of an existing share accepts this Cinema's
+/// current Tailscale devices. Nothing about the share itself changes.
+async fn device_links(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+    Path(value): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let grant = id(&value)?;
+    let mut after = None;
+    let invitation = loop {
+        let page = state
+            .store
+            .sharing_exports(after)
+            .await
+            .map_err(authority)?;
+        if let Some(export) = page.iter().find(|export| export.grant.id == grant) {
+            break export.invitation_id;
+        }
+        if page.len() <= 32 {
+            return Err(failure(StatusCode::NOT_FOUND, "sharing_not_found"));
+        }
+        after = Some(page[31].grant.id);
+    };
+    let links = crate::sharing_network::reshare(&state, invitation)
+        .await
+        .map_err(|code| {
+            let status = match code {
+                "sharing_not_found" => StatusCode::NOT_FOUND,
+                "sharing_authority_unavailable" | crate::sharing_network::HOLDER_UNREACHABLE => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+                _ => StatusCode::CONFLICT,
+            };
+            failure(status, code)
+        })?;
+    Ok(Json(json!(links)))
+}
 /// Remove this Cinema's own Tailscale device: delete it from the tailnet with
 /// the saved API key, then wipe its stored node key, so a copy of the data
 /// directory cannot rejoin. Only while sharing is off and the node is stopped.
@@ -1541,17 +1697,26 @@ async fn remove_own_node(
     _admin: AdminUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
-    if state.sharing.own_node_socket().is_none() {
+    let _owner = state.sharing.own_node_lock.lock().await;
+    let chosen = state.sharing.route().0 == crate::sharing_route::Route::OwnNode;
+    // After a switch back to the host's Tailscale the device is stopped but
+    // still in the tailnet, so it can be removed while sharing stays on.
+    if !chosen && !state.sharing.own_node_directory().exists() {
         return Err(failure(StatusCode::NOT_FOUND, "sharing_own_node_absent"));
     }
-    let _owner = state.sharing.own_node_lock.lock().await;
     // The saved switch, read under the lock the setup loop also holds, and
     // the node observed stopped: turning sharing on cannot race the removal.
-    if !matches!(
-        crate::sharing::enabled(state.store.as_ref()).await,
-        Ok(false)
-    ) || state.sharing.status().host_setup.state != crate::sharing_host::SetupState::Disabled
+    if chosen
+        && (!matches!(
+            crate::sharing::enabled(state.store.as_ref()).await,
+            Ok(false)
+        ) || state.sharing.status().host_setup.state
+            != crate::sharing_host::SetupState::Disabled)
     {
+        return Err(failure(StatusCode::CONFLICT, "sharing_own_node_enabled"));
+    }
+    // Right after a switch back the node still runs until the next pass.
+    if !chosen && state.sharing.status().host_setup.route != Some(state.sharing.route().0) {
         return Err(failure(StatusCode::CONFLICT, "sharing_own_node_enabled"));
     }
     let directory = state.sharing.own_node_directory();

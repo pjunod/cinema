@@ -207,6 +207,60 @@ final class LibraryRowsNavigationTests: XCTestCase {
         assertHeading("A", atTopOf: results, in: app)
     }
 
+    /// Encore pins its own letters above the rows. Each one must bring its row
+    /// to the top: near, far, back again, and after the viewer has scrolled.
+    func testEncoreLettersScrollToTheirRows() throws {
+        let server = try LibraryRowsServer()
+        let origin = try server.start()
+        defer { server.stop() }
+        XCUIDevice.shared.orientation = .portrait
+        let app = appAtLogin(origin: origin, launchArguments: ["-plurx.layout", "encore", "-plurx.theme", "marquee"])
+        defer { app.terminate() }
+        signInToFixture(app)
+        let libraries = app.viewerTab("Libraries")
+        XCTAssertTrue(libraries.waitForExistence(timeout: 15), app.debugDescription)
+        libraries.tap()
+        let open = app.buttons["library-open-category:movie"]
+        XCTAssertTrue(open.waitForExistence(timeout: 10), app.debugDescription)
+        open.tap()
+        let last = app.buttons["Jump to Z"]
+        let loaded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in last.exists && last.isEnabled }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [loaded], timeout: 15), .completed, app.debugDescription)
+        keep(app, "encore-letters")
+
+        let results = app.scrollViews["library-results"]
+        // Rows that are not on screen yet, then back to one that is behind.
+        for letter in ["M", "H", "A", "K"] {
+            jump(to: letter, results: results, in: app)
+        }
+        results.swipeUp()
+        jump(to: "K", results: results, in: app)
+
+        // In landscape an iPad shows the whole alphabet at once.
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "A phone scrolls its letters")
+        // A failure stops the test without running its defers.
+        addTeardownBlock { @MainActor in XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let whole = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in last.exists && last.isHittable }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [whole], timeout: 10), .completed, app.debugDescription)
+        for letter in ["T", "C", "W"] {
+            jump(to: letter, results: results, in: app)
+        }
+        keep(app, "encore-letters-landscape")
+    }
+
+    /// Taps a letter and waits for its row to reach the top of the results.
+    private func jump(to letter: String, results: XCUIElement, in app: XCUIApplication) {
+        let key = app.buttons["Jump to \(letter)"]
+        key.tap()
+        let heading = app.staticTexts["library-group-heading-\(letter)"]
+        let aligned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            heading.exists && abs(heading.frame.minY - results.frame.minY) < 16 && key.isSelected
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [aligned], timeout: 5), .completed,
+                       "\(letter) must bring its row to the top\n\(app.debugDescription)")
+    }
+
     func testYearIndexScrollsToItsRowInsteadOfItsOwnButton() throws {
         let server = try LibraryRowsServer()
         let origin = try server.start()
@@ -434,7 +488,19 @@ private final class LibraryRowsServer: @unchecked Sendable {
          "overview": "Page of film \(id)", "poster": "/art/\(id)/wide.png"]
     }
 
+    /// Each library's preview, from the same pages its own route serves.
+    private func homePreviews() -> Data {
+        func read(_ target: String) -> Any { try! JSONSerialization.jsonObject(with: response(target)) }
+        let libraries = read("/api/v1/libraries") as? [[String: Any]] ?? []
+        let previews = libraries.map { library -> [String: Any] in
+            let page = read("/api/v1/libraries/\(library["id"]!)/items?sort=added&limit=24") as? [String: Any] ?? [:]
+            return ["library": library, "items": page["items"] ?? [], "total": page["total"] ?? 0]
+        }
+        return try! JSONSerialization.data(withJSONObject: ["libraries": previews])
+    }
+
     private func response(_ target: String) -> Data {
+        if URLComponents(string: "http://fixture" + target)!.path == "/api/v1/home/previews" { return homePreviews() }
         let url = URLComponents(string: "http://fixture" + target)!
         let path = url.path
         let user: [String: Any] = ["id": 1, "username": "fixture"]

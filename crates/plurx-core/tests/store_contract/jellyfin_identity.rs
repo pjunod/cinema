@@ -209,7 +209,7 @@ async fn jellyfin_import_preserves_live_and_retired_ids_on_another_node() {
         .create_user("replacement", "hash", false)
         .await
         .expect("identity contract operation");
-    assert_eq!(original.id, replacement.id);
+    assert!(replacement.id > original.id);
     let current = local
         .jellyfin_entity_ids(Kind::User, &[replacement.id])
         .await

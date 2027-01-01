@@ -53,6 +53,44 @@ async fn walker_pages_are_bounded_and_ordered() {
     assert_eq!(candidates.len(), 1_100);
 }
 
+/// The names are those `ConversionPaths` in plurxd-media-core derives, which
+/// has the matching test.
+#[tokio::test]
+async fn walker_skips_dolby_vision_conversion_scratch() {
+    let dir = crate::test_tempdir().expect("tmp");
+    let film = dir.path().join("Movie (2020)/Movie (2020).mkv");
+    let hidden = dir.path().join("Movie (2020)/.extras/Interview.mkv");
+    for path in [
+        film.clone(),
+        hidden.clone(),
+        dir.path()
+            .join("Movie (2020)/.Movie (2020).mkv.plurx-dv-17/replacement.mkv"),
+        dir.path()
+            .join("Movie (2020)/.Movie (2020).mkv.plurx-dv-17.cleanup.a1/replacement.mkv"),
+    ] {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, b"").expect("file");
+    }
+    let (mut pages, walker) = spawn_walker(
+        vec![dir.path().to_path_buf()],
+        WalkFilter {
+            kind: LibraryKind::Movies,
+        },
+    );
+    let mut candidates = Vec::new();
+    while let Some(page) = pages.recv().await {
+        for event in page {
+            match event {
+                WalkEvent::Candidate(path) => candidates.push(path),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+    walker.await.expect("walker");
+    candidates.sort();
+    assert_eq!(candidates, [hidden, film]);
+}
+
 #[tokio::test]
 async fn dropping_the_scan_stops_the_walker() {
     let dir = crate::test_tempdir().expect("tmp");
@@ -2573,6 +2611,7 @@ async fn a_probe_only_targeted_scan_records_exactly_the_named_files() {
         &lib,
         &root,
         &TargetedOptions {
+            single_series_tmdb: None,
             force_probe: [dune.clone()].into_iter().collect(),
             only: Some(vec![dune.clone(), outside]),
             offload_hints: Default::default(),
@@ -3158,6 +3197,7 @@ async fn returning_files_are_placed_on_the_offloaded_item_by_ids() {
     )
     .await;
     let hinted = |hint: Option<OffloadHint>| TargetedOptions {
+        single_series_tmdb: None,
         force_probe: [returned.clone()].into_iter().collect(),
         only: Some(vec![returned.clone()]),
         offload_hints: hint
@@ -3291,6 +3331,7 @@ async fn a_returning_episode_is_placed_on_the_offloaded_episode_by_ids() {
     )
     .await;
     let options = TargetedOptions {
+        single_series_tmdb: None,
         force_probe: [returned.clone()].into_iter().collect(),
         only: Some(vec![returned.clone()]),
         offload_hints: [(
@@ -3374,6 +3415,7 @@ async fn a_hint_covers_only_the_files_its_request_named_and_every_part_of_them()
         &lib,
         &root,
         &TargetedOptions {
+            single_series_tmdb: None,
             force_probe: [part_a.clone(), part_b.clone(), stranger.clone()]
                 .into_iter()
                 .collect(),
@@ -3544,4 +3586,378 @@ async fn scan_identity_curator_copy_family_never_uses_a_configured_root_as_owner
         Some(original.id),
         "a configured root cannot serve as family ownership evidence"
     );
+}
+
+#[tokio::test]
+async fn scan_identity_mixed_episode_layouts_survive_rescan_and_keep_distinct_shows() {
+    for reverse in [false, true] {
+        let store = SqliteStore::open_in_memory().expect("store");
+        let dir = crate::test_tempdir().expect("tmp");
+        let library = show_library(&store, dir.path()).await;
+        let mut names = [
+            "City Watch/S01/Alias.S01E01.mkv",
+            "City Watch/Season 01/Other.Name.S01E02.1080p/hash.mkv",
+            "City Watch/Series 1/Alias.S01E03.WEB/Other.S01E03.mkv",
+            "City Watch/City.Watch.S01E04.mkv",
+            "City Watch/City-Watch.S01E05.mkv",
+        ];
+        if reverse {
+            names.reverse();
+        }
+        let mut owner = None;
+        for name in names {
+            let path = write_fake_video(dir.path(), name).await;
+            scan_path(&store, &library, &path)
+                .await
+                .expect("targeted scan");
+            let show = only_show(&store, library.id).await;
+            assert_eq!(show.title, "City Watch");
+            assert_eq!(*owner.get_or_insert(show.id), show.id);
+        }
+        let report = scan_library(&store, &library).await.expect("rescan");
+        assert_eq!(report.added, 0);
+        assert_eq!(report.unchanged + report.updated, names.len());
+        let show = only_show(&store, library.id).await;
+        let seasons = store
+            .get_item_children(show.id)
+            .await
+            .expect("read series hierarchy");
+        assert_eq!(seasons.len(), 1);
+        assert_eq!(
+            store
+                .get_item_children(seasons[0].id)
+                .await
+                .expect("read series hierarchy")
+                .len(),
+            names.len()
+        );
+
+        let dedicated = dir.path().join("Dedicated");
+        std::fs::create_dir_all(&dedicated).expect("dedicated series directory");
+        std::fs::write(dedicated.join("tvshow.nfo"), b"<tvshow/>").expect("series marker");
+        std::fs::write(dir.path().join("tvshow.nfo"), b"<tvshow/>").expect("series marker");
+        for name in [
+            "Dedicated/Alias.S01E01.mkv",
+            "Dedicated/Completely.Different.S01E02.mkv",
+        ] {
+            write_fake_video(dir.path(), name).await;
+        }
+
+        for name in [
+            "Season 01/Alpha.S01E01.mkv",
+            "Season 01/Beta.S01E01.mkv",
+            "Mixed/Gamma.S01E01.mkv",
+            "Mixed/Delta.S01E01.mkv",
+        ] {
+            write_fake_video(dir.path(), name).await;
+        }
+        scan_library(&store, &library).await.expect("mixed scan");
+        let page = store
+            .list_top_items(library.id, ItemSort::Title, 0, 10)
+            .await
+            .expect("titles");
+        assert_eq!(
+            page.items
+                .into_iter()
+                .map(|item| item.title)
+                .collect::<Vec<_>>(),
+            ["Alpha", "Beta", "City Watch", "Dedicated", "Delta", "Gamma"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn scan_identity_series_id_precedes_display_title_and_does_not_claim_another_show() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let dir = crate::test_tempdir().expect("tmp");
+    let library = show_library(&store, dir.path()).await;
+    for (stem, series) in [
+        ("Original.S01E01", 10),
+        ("Alias.S01E02", 10),
+        ("Original.S01E03", 11),
+    ] {
+        let path = write_fake_video(dir.path(), &format!("{stem}.mkv")).await;
+        let options = TargetedOptions {
+            only: Some(vec![path.clone()]),
+            offload_hints: [(
+                path,
+                OffloadHint {
+                    series_tmdb: Some(series),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        scan_path_targeted(
+            &PublicationStore::unfenced(&store),
+            &library,
+            dir.path(),
+            &options,
+        )
+        .await
+        .expect("hinted scan");
+    }
+    let page = store
+        .list_top_items(library.id, ItemSort::Title, 0, 10)
+        .await
+        .expect("read series hierarchy");
+    assert_eq!(page.items.len(), 2);
+    for show in page.items {
+        let seasons = store
+            .get_item_children(show.id)
+            .await
+            .expect("read series hierarchy");
+        let episodes = store
+            .get_item_children(seasons[0].id)
+            .await
+            .expect("read series hierarchy");
+        let mut numbers = episodes
+            .iter()
+            .map(|ep| ep.episode_number.expect("episode number"))
+            .collect::<Vec<_>>();
+        numbers.sort_unstable();
+        match show.tmdb_id {
+            Some(10) => assert_eq!(numbers, [1, 2]),
+            Some(11) => assert_eq!(numbers, [3]),
+            _ => panic!("unexpected series identity"),
+        }
+    }
+}
+
+/// Scan `files` one at a time, then all together, and return each show's title
+/// with its number of episodes.
+async fn scanned_shows(
+    store: &SqliteStore,
+    library: &Library,
+    dir: &Path,
+    files: &[&str],
+) -> Vec<(String, usize)> {
+    for name in files {
+        let path = write_fake_video(dir, name).await;
+        let report = scan_path(store, library, &path)
+            .await
+            .expect("scan file")
+            .report;
+        assert_eq!(report.skipped, 0, "{name}: {:?}", report.problems);
+    }
+    let again = scan_library(store, library).await.expect("rescan");
+    assert_eq!((again.added, again.skipped), (0, 0), "{files:?}");
+    let page = store
+        .list_top_items(library.id, ItemSort::Title, 0, 20)
+        .await
+        .expect("shows");
+    let mut shows = Vec::new();
+    for show in page.items {
+        let mut episodes = 0;
+        for season in store.get_item_children(show.id).await.expect("seasons") {
+            episodes += store
+                .get_item_children(season.id)
+                .await
+                .expect("episodes")
+                .len();
+        }
+        shows.push((show.title, episodes));
+    }
+    shows
+}
+
+#[tokio::test]
+async fn scan_identity_ordinary_names_are_never_skipped_or_split() {
+    for (files, expected) in [
+        (
+            vec![
+                "1923 (2022)/Season 1/1923 - S01E01.mkv",
+                "1923 (2022)/Season 1/1923.S01E02.mkv",
+            ],
+            vec![("1923", 2)],
+        ),
+        (
+            vec![
+                "Reno 911!/Reno.911.S01E02.mkv",
+                "Reno 911!/Season 2/Reno 911 S02E01.mkv",
+            ],
+            vec![("Reno 911!", 2)],
+        ),
+        (
+            vec![
+                "Show.S01E01-E10.1080p/Show.S01E01.mkv",
+                "Show.S01E01-E10.1080p/Show.S01E02.mkv",
+            ],
+            vec![("Show", 2)],
+        ),
+        (
+            vec![
+                "Show/Season 1/Show.S01E01.mkv",
+                "Show/Season 9/Show.2019.S09E01.mkv",
+            ],
+            vec![("Show", 2)],
+        ),
+        // Two productions of one title, loose in one folder.
+        (
+            vec![
+                "Remake/Remake.1990.S01E01.mkv",
+                "Remake/Remake.2024.S01E01.mkv",
+            ],
+            vec![("Remake", 1), ("Remake", 1)],
+        ),
+        // The same in a season folder, in release wrappers, under a dated
+        // folder, and when a later season arrives first.
+        (
+            vec![
+                "Remake/S01/Remake.1990.S01E01.mkv",
+                "Remake/S01/Remake.2024.S01E01.mkv",
+            ],
+            vec![("Remake", 1), ("Remake", 1)],
+        ),
+        (
+            vec![
+                "Remake/Season 1/Remake.1990.S01E01.WEB/x.mkv",
+                "Remake/Season 1/Remake.2024.S01E01.WEB/x.mkv",
+            ],
+            vec![("Remake", 1), ("Remake", 1)],
+        ),
+        (
+            vec![
+                "Remake (1990)/S01/Remake.S01E01.mkv",
+                "Remake (1990)/S01/Remake.2024.S01E01.mkv",
+            ],
+            vec![("Remake", 1), ("Remake", 1)],
+        ),
+        (
+            vec![
+                "Remake/Remake.1990.S01E01.mkv",
+                "Remake/Remake.2024.S02E01.mkv",
+            ],
+            vec![("Remake", 1), ("Remake", 1)],
+        ),
+    ] {
+        for reverse in [false, true] {
+            let mut files = files.clone();
+            if reverse {
+                files.reverse();
+            }
+            let store = SqliteStore::open_in_memory().expect("store");
+            let dir = crate::test_tempdir().expect("tmp");
+            let library = show_library(&store, dir.path()).await;
+            let shows = scanned_shows(&store, &library, dir.path(), &files).await;
+            let shows = shows
+                .iter()
+                .map(|(title, episodes)| (title.as_str(), *episodes))
+                .collect::<Vec<_>>();
+            assert_eq!(shows, expected, "{files:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn scan_identity_a_root_that_is_one_shows_folder_names_its_untitled_files() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let dir = crate::test_tempdir().expect("tmp");
+    let root = dir.path().join("Harbor Lights");
+    std::fs::create_dir_all(&root).expect("root");
+    let library = show_library(&store, &root).await;
+    let files = [
+        "Season 1/S01E06 - Tide.mkv",
+        "Season 1/S01E07 - Ebb.mkv",
+        "S02E01.mkv",
+    ];
+    assert_eq!(
+        scanned_shows(&store, &library, &root, &files).await,
+        [("Harbor Lights".to_owned(), 3)]
+    );
+}
+
+#[tokio::test]
+async fn scan_identity_metadata_years_and_existing_duplicates_accept_new_episodes() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let dir = crate::test_tempdir().expect("tmp");
+    let library = show_library(&store, dir.path()).await;
+    let year = |year| MetadataPatch {
+        year: Some(year),
+        ..Default::default()
+    };
+    // Metadata moves the premiere away from the year in the folder's title.
+    scanned_shows(
+        &store,
+        &library,
+        dir.path(),
+        &["Space 1999/Season 1/Space 1999 S01E01.mkv"],
+    )
+    .await;
+    let show = only_show(&store, library.id).await;
+    store
+        .apply_metadata(show.id, &year(1975))
+        .await
+        .expect("year");
+    let files = [
+        "Space 1999/Season 1/Space 1999 S01E02.mkv",
+        "Space 1999/Season 2/Space.1999.S02E01.mkv",
+    ];
+    scanned_shows(&store, &library, dir.path(), &files).await;
+    assert_eq!(only_show(&store, library.id).await.id, show.id);
+
+    // An older split: the same title twice, one with a year and a provider ID.
+    let duplicate = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Show,
+            parent_id: None,
+            title: show.title.clone(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("duplicate");
+    store
+        .apply_series_tmdb_hint(library.id, show.id, 42)
+        .await
+        .expect("series ID");
+    store
+        .apply_series_tmdb_hint(library.id, duplicate, 42)
+        .await
+        .expect("series ID");
+    let loose = format!("{}.1975.S03E01.mkv", show.title);
+    let path = write_fake_video(dir.path(), &loose).await;
+    let hinted = write_fake_video(dir.path(), "Space 1999/Season 3/Alias.S03E02.mkv").await;
+    let report = scan_path(&store, &library, &path)
+        .await
+        .expect("loose")
+        .report;
+    assert_eq!((report.added, report.skipped), (1, 0));
+    let options = TargetedOptions {
+        only: Some(vec![hinted.clone()]),
+        offload_hints: [(
+            hinted,
+            OffloadHint {
+                series_tmdb: Some(42),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let (outcome, _) = scan_path_targeted(
+        &PublicationStore::unfenced(&store),
+        &library,
+        dir.path(),
+        &options,
+    )
+    .await
+    .expect("hinted");
+    assert_eq!((outcome.report.added, outcome.report.skipped), (1, 0));
+    let seasons = store.get_item_children(show.id).await.expect("seasons");
+    assert_eq!(
+        seasons.len(),
+        3,
+        "the show with the year and files keeps them"
+    );
+    assert!(store
+        .get_item_children(duplicate)
+        .await
+        .expect("duplicate seasons")
+        .is_empty());
 }

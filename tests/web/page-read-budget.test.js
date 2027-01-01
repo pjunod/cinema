@@ -32,6 +32,13 @@ function shippedSource(name) {
   return (end === -1 ? rest : rest.slice(0, end)).trimEnd();
 }
 
+// The three functions that turn one file's conversion snapshot into markup:
+// the policy both read, the Manage menu's offer and the card's status.
+function dvFileRenderers() {
+  return ["dvConversionPolicy", "dvConversionOfferHtml", "dvConversionStateHtml"]
+    .map(shippedSource).join("\n");
+}
+
 function shippedTopLevelSource(name) {
   const source = shippedSource(name);
   const end = source.indexOf("\n}");
@@ -101,7 +108,7 @@ test("saving a new row twice sends one create and moving it saves one entry", as
     location: {hash: "#/"},
   });
   vm.runInContext(source + `
-    HOME_EDIT={entries:[{key:"recently_added",hidden:false}],rows:[]};
+    HOME_EDIT={entries:[{key:"recently_added",hidden:false}],shortcuts:[],libraries:[],destinations:[],rows:[]};
     ROW_EDIT={id:null,title:"Trips",scope:"private",spec:{all_of:[{tag:7}]},saving:false};
   `, context);
 
@@ -129,28 +136,21 @@ test("saving a new row twice sends one create and moving it saves one entry", as
   assert.equal(renders, rendersBeforeNavigation, "a save that finishes after navigation cannot refresh the new route");
 });
 
-test("Home uses one fixed preview batch and preserves category grouping", async () => {
+test("Home uses one fixed preview batch and keeps every library its own section", async () => {
   const libraries = Array.from({ length: 14 }, (_, index) => ({
     id: index + 1,
     name: `Library ${index + 1}`,
     kind: index % 2 === 0 ? "movies" : "shows",
   }));
-  const homeGroup = () => "category";
-  const libCategory = (lib) => lib.kind === "movies"
-    ? { key: "movie", name: "Movies" }
-    : { key: "show", name: "TV Shows" };
-  const catOrder = (key) => key === "movie" ? 0 : 1;
   const buildHomeSections = new Function(
-    "homeGroup", "libCategory", "catOrder",
     `${shippedSource("buildHomeSections")}; return buildHomeSections;`,
-  )(homeGroup, libCategory, catOrder);
+  )();
   const page = buildHomeSections({ libraries: libraries.map((library) => ({
     library, items: [{ id: library.id * 10 }], total: 1,
   })) });
-  assert.deepEqual(page.sections.map((section) => section.key), ["movie", "show"]);
-  assert.equal(page.sections[0].total, 7);
-  assert.deepEqual(page.sections[0].items.map((item) => item.id), [10, 30, 50, 70, 90, 110, 130]);
-  assert.deepEqual(page.sections[1].items.map((item) => item.id), [20, 40, 60, 80, 100, 120, 140]);
+  assert.deepEqual(page.sections.map((section) => section.key), libraries.map((library) => String(library.id)));
+  assert.equal(page.sections[13].href, "#/library/14");
+  assert.equal(page.sections[13].total, 1);
   const source = shippedSource("viewHome");
   assert.match(source, /api\("\/hubs"\)/);
   assert.match(source, /api\("\/home\/previews"\)/);
@@ -666,18 +666,21 @@ test("Home render generations refuse out-of-order route completions", async () =
   const phases = [];
   const api = (url) => new Promise((resolve, reject) => requests.push({ url, resolve, reject }));
   const harness = new Function(
-    "document", "location", "api", "homeGroup", "buildHomeSections", "layoutChrome", "layoutView", "wireRails", "restoreScroll", "setPagePhase", "registerLayoutPresentation", "homeRowsArrived", "bingeHomeRail", "bingeWatchHome",
+    "document", "location", "api", "buildHomeSections", "layoutChrome", "layoutView", "wireRails", "restoreScroll", "setPagePhase", "registerLayoutPresentation", "homeRowsArrived", "bingeHomeRail", "bingeWatchHome", "titleLogoKeep",
     `let PAGE_RENDER_GENERATION=0,PHOTO_SET=[],LB_AT=-1;
      ${shippedTopLevelSource("viewHome")};
+     ${shippedTopLevelSource("homeHydrateShared")};
      return {viewHome,navigate:(hash)=>{location.hash=hash;PAGE_RENDER_GENERATION++;}};`,
   )(
-    document, location, api, () => "share",
-    (batch, group) => ({ libs: batch.libraries.map((row) => row.library), group, sections: batch.libraries }),
+    document, location, api,
+    (batch) => ({ libs: batch.libraries.map((row) => row.library), sections: batch.libraries }),
     (_, inner) => { main.innerHTML = inner; }, (_, page) => JSON.stringify(page),
     () => {}, () => {}, (_, generation, phase) => phases.push({ generation, phase }), () => {},
     (page, value) => { page.homeRows = value; return false; },
     // The Binging rail has its own read (pages/binge.js); Home only waits on it.
     () => Promise.resolve(null), () => {},
+    // A logo already on screen moves into the new markup (detail/helpers.js).
+    () => {},
   );
 
   const current = harness.viewHome();
@@ -1022,7 +1025,11 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
     "ME", "document", "exactWireId", "api", "dvConversionIsActive",
     "dvConversionStateHtml", "esc", "DV_CONVERSION_LEDGER_READ_MAX",
     "DV_CONVERSION_LEDGER_BATCH_MAX",
-    `const PAGE_RENDER_GENERATION=1; ${hydrate}; return hydrateDvFileActions;`,
+    `const PAGE_RENDER_GENERATION=1, DV_FILE_PAGE_FILES=[], dvConversionOfferHtml=()=>"";
+     ${shippedSource("paintDvFile")}
+     ${shippedSource("clearDvFileOffer")}
+     ${hydrate}
+     return hydrateDvFileActions;`,
   )(
     { is_admin: true },
     { getElementById: (id) => mounts.get(id) || null },
@@ -1056,7 +1063,11 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
     "ME", "document", "exactWireId", "api", "dvConversionIsActive",
     "dvConversionStateHtml", "esc", "DV_CONVERSION_LEDGER_READ_MAX",
     "DV_CONVERSION_LEDGER_BATCH_MAX",
-    `const PAGE_RENDER_GENERATION=1; ${hydrate}; return hydrateDvFileActions;`,
+    `const PAGE_RENDER_GENERATION=1, DV_FILE_PAGE_FILES=[], dvConversionOfferHtml=()=>"";
+     ${shippedSource("paintDvFile")}
+     ${shippedSource("clearDvFileOffer")}
+     ${hydrate}
+     return hydrateDvFileActions;`,
   )(
     { is_admin: true },
     { getElementById: (id) => cappedMounts.get(id) || null },
@@ -1087,12 +1098,18 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
     "files beyond the fixed page budget get an explicit state");
 
   for (const mount of cappedMounts.values()) mount.innerHTML = "Checking";
+  const staleOffer = { innerHTML: "Convert" };
+  cappedMounts.set("dv-offer-1", staleOffer);
   let failedCalls = 0;
   const rejectFinalBatch = new Function(
     "ME", "document", "exactWireId", "api", "dvConversionIsActive",
     "dvConversionStateHtml", "esc", "DV_CONVERSION_LEDGER_READ_MAX",
     "DV_CONVERSION_LEDGER_BATCH_MAX",
-    `const PAGE_RENDER_GENERATION=1; ${hydrate}; return hydrateDvFileActions;`,
+    `const PAGE_RENDER_GENERATION=1, DV_FILE_PAGE_FILES=[], dvConversionOfferHtml=()=>"";
+     ${shippedSource("paintDvFile")}
+     ${shippedSource("clearDvFileOffer")}
+     ${hydrate}
+     return hydrateDvFileActions;`,
   )(
     { is_admin: true },
     { getElementById: (id) => cappedMounts.get(id) || null },
@@ -1110,6 +1127,8 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
   );
   assert.equal(await rejectFinalBatch(cappedFiles), false);
   assert.equal(failedCalls, 4);
+  assert.equal(staleOffer.innerHTML, "",
+    "a file whose status could not be read is no longer offered a conversion");
   assert.match(cappedMounts.get("dv-file-1").innerHTML, /final bounded batch failed/,
     "one failed batch makes every selected result explicitly unavailable");
   assert.match(cappedMounts.get("dv-file-1024").innerHTML, /final bounded batch failed/);
@@ -1142,6 +1161,7 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
     "a cap-hit batch tells the operator another bounded pass may be needed");
 
   const fileMount = { innerHTML: "", dataset: {} };
+  const fileOffer = { innerHTML: "Convert" };
   const fileEvents = [];
   const fileResults = [
     { queued: true, conversion: { state: "queued" } },
@@ -1152,9 +1172,11 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
   let fileApiCalls = 0;
   let filePollArms = 0;
   const fileHarness = new Function(
-    "api", "toast", "document", "exactWireId", "dvConversionStateHtml", "armDvFilePoll",
+    "api", "toast", "document", "exactWireId", "dvConversionStateHtml", "dvConversionOfferHtml", "armDvFilePoll",
     `let DV_FILE_PAGE_FILES=[{id:"42"}];
+     const closeManageMenu=(button)=>{ button.menuClosed=true; };
      ${shippedSource("dvConversionIsActive")}
+     ${shippedSource("paintDvFile")}
      ${shippedSource("queueDvFile")}
      return {queue:queueDvFile};`,
   )(
@@ -1165,14 +1187,20 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
       return result;
     },
     (message) => fileEvents.push(message),
-    { getElementById: () => fileMount },
+    { getElementById: (id) => id === "dv-file-42" ? fileMount : id === "dv-offer-42" ? fileOffer : null },
     (file) => String(file.id),
     (_file, snapshot) => `${snapshot.conversion.state}:${snapshot.eligible}`,
+    (_file, snapshot) => `offer after ${snapshot.conversion.state}`,
     () => { filePollArms += 1; },
   );
-  await fileHarness.queue("42", { disabled: false });
+  const queueButton = { disabled: false };
+  await fileHarness.queue("42", queueButton);
+  assert.equal(queueButton.menuClosed, true,
+    "the Manage menu closes before its offer is repainted away, so focus is not left on a removed button");
   assert.equal(fileMount.innerHTML, "queued:true",
     "the file mutation response paints success without a follow-up read");
+  assert.equal(fileOffer.innerHTML, "offer after queued",
+    "the same response repaints the Manage menu's offer, so it cannot outlive a queued conversion");
   assert.equal(fileMount.dataset.dvActive, "true");
   assert.equal(fileApiCalls, 1,
     "file queue success never depends on a second status request");
@@ -1227,8 +1255,11 @@ test("Dolby Vision progress polling runs only for active durable work", async ()
 });
 
 test("Dolby Vision failures follow library policy and explicit request provenance", () => {
-  const render = new Function("exactWireId", "fmtBytes", "dvRecoveryGuardStatusHtml", "esc",
-    `${shippedSource("dvConversionStateHtml")}; return dvConversionStateHtml;`)(
+  // A file's card reports conversion status; the offer to start one is the
+  // Manage menu's. Both read the same policy, so render them together.
+  const {render, offer} = new Function("exactWireId", "fmtBytes", "dvRecoveryGuardStatusHtml", "esc",
+    `${dvFileRenderers()}
+     return {render:dvConversionStateHtml,offer:dvConversionOfferHtml};`)(
     f => String(f.id), () => "0 B", g => g ? " · recovery original retained" : "", String);
   for(const mode of ["off", "manual", "auto"]){
     for(const requested_manually of [undefined, false, true]){
@@ -1239,7 +1270,11 @@ test("Dolby Vision failures follow library policy and explicit request provenanc
       assert.equal(html.includes("Retry conversion"),showFailure);
       assert.match(html,/recovery original retained/,"hiding historical errors must retain recovery information");
       if(mode==="off") assert.doesNotMatch(html,/class="problem"/);
-      if(mode==="manual"&&!showFailure) assert.match(html,/>Convert on disk<\/button>/);
+      const offered=offer({id:42,library_id:7},{eligible:true,capabilities:{available:true},
+        library_modes:{7:mode},conversion:{state:"failed",error:"read-only mount",requested_manually,recovery_guard:{state:"active"}}});
+      assert.equal(/>Convert to Profile 8\.1 on disk<\/button>/.test(offered),!showFailure,
+        `${mode}/${requested_manually}: a hidden failure can be offered again, a shown one retries in place`);
+      assert.doesNotMatch(html,/Convert to Profile 8\.1 on disk/,"the card never carries the offer");
     }
   }
   for(const state of ["queued","running","verified","committed"]){
@@ -1250,7 +1285,8 @@ test("Dolby Vision failures follow library policy and explicit request provenanc
 
 test("Dolby Vision settings controls have accessible names", () => {
   const file = shippedSource("dvConversionStateHtml");
-  assert.match(file, /aria-label="Convert file .* from Dolby Vision Profile 7 to Profile 8\.1 on disk"/);
+  assert.match(shippedSource("dvConversionOfferHtml"),
+    /aria-label="Convert file .* from Dolby Vision Profile 7 to Profile 8\.1 on disk"/);
   assert.match(file, /aria-label="Retry on-disk Dolby Vision conversion for file/);
   assert.ok((file.match(/dvRecoveryGuardStatusHtml\(conversion\.recovery_guard\)/g)||[]).length>=3,
     "attached guard state is visible before commit, after failure, and at the terminal row");
@@ -1306,16 +1342,34 @@ test("Dolby Vision settings controls have accessible names", () => {
   const escapeHtml = (value) => String(value)
     .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
-  const renderFile = new Function(
+  const {renderFile, renderOffer} = new Function(
     "exactWireId", "fmtBytes", "dvRecoveryGuardStatusHtml", "esc",
-    `${file}; return dvConversionStateHtml;`,
+    `${dvFileRenderers()}
+     return {renderFile:dvConversionStateHtml,renderOffer:dvConversionOfferHtml};`,
   )(
     (value) => String(value.id),
     () => "0 B",
     () => "",
     escapeHtml,
   );
-  const eligibleOff = renderFile(
+  assert.equal(renderFile(
+    { id: 42, library_id: 7 },
+    { conversion: null, eligible: true, capabilities: { available: true }, library_modes: { "7": "manual" } },
+  ), "", "a file with no conversion on record adds nothing to its card");
+  assert.equal(renderOffer(
+    { id: 42, library_id: 7 },
+    { conversion: { state: "running" }, eligible: true, capabilities: { available: true }, library_modes: { "7": "manual" } },
+  ), "", "a file that is already converting is not offered a second conversion");
+  assert.equal(renderOffer(
+    { id: 42, library_id: 7 },
+    { conversion: null, eligible: false, capabilities: { available: true }, library_modes: { "7": "manual" } },
+  ), "", "an ineligible file is not offered a conversion");
+  assert.match(renderOffer(
+    { id: 42, library_id: 7 },
+    { conversion: null, eligible: true, capabilities: { available: true }, library_modes: { "7": "manual" } },
+    "Film <4K>.mkv",
+  ), /Film &lt;4K&gt;\.mkv · /, "a title with several files names the one each offer converts");
+  const eligibleOff = renderOffer(
     { id: 42, library_id: 7 },
     {
       conversion: null,
@@ -1324,12 +1378,12 @@ test("Dolby Vision settings controls have accessible names", () => {
       library_modes: {},
     },
   );
-  assert.match(eligibleOff, /<button[^>]* disabled>Convert on disk<\/button>/,
+  assert.match(eligibleOff, /<button[^>]* disabled>Convert to Profile 8\.1 on disk<\/button>/,
     "an eligible file cannot bypass its library's default-Off mutation gate");
   assert.match(eligibleOff, /library Dolby Vision conversion mode is Off/,
     "the disabled file action explains the exact policy gate");
   for (const mode of ["manual", "auto"]) {
-    const eligibleEnabled = renderFile(
+    const eligibleEnabled = renderOffer(
       { id: 42, library_id: 7 },
       {
         conversion: null,
@@ -1338,9 +1392,31 @@ test("Dolby Vision settings controls have accessible names", () => {
         library_modes: { "7": mode },
       },
     );
-    assert.doesNotMatch(eligibleEnabled, /<button[^>]* disabled>Convert on disk<\/button>/,
+    assert.match(eligibleEnabled, /<button[^>]*>Convert to Profile 8\.1 on disk<\/button>/);
+    assert.doesNotMatch(eligibleEnabled, /<button[^>]* disabled>/,
       `${mode} enables an eligible file when the required tools are available`);
   }
+  for (const state of ["queued", "running"]) {
+    assert.match(renderFile(
+      { id: 42, library_id: 7 },
+      {
+        conversion: { state, error: "Not started: <reason>" },
+        waiting_reason: "Waiting for complete-title Dolby Vision scan",
+        eligible: true,
+        capabilities: { available: true },
+        library_modes: {},
+      },
+    ), /Queued for on-disk conversion · Not started: &lt;reason&gt;/, `what holds a ${state} row comes first`);
+  }
+  assert.match(renderFile(
+    { id: 42, library_id: 7 },
+    {
+      conversion: { state: "verified", error: "The original is at /media/<film>" },
+      eligible: true,
+      capabilities: { available: true },
+      library_modes: {},
+    },
+  ), /The original is at \/media\/&lt;film&gt;/, "a held publication says why");
   const failedIneligible = renderFile(
     { id: 42, library_id: 7 },
     {
@@ -1376,10 +1452,20 @@ test("Dolby Vision settings controls have accessible names", () => {
   );
   assert.doesNotMatch(failedOff, /Conversion failed|Retry conversion|class="problem"/,
     "Off hides old failure and retry without presenting disabled policy as an error");
-  assert.match(failedOff, /library Dolby Vision conversion mode is Off/);
+  assert.match(renderOffer(
+    { id: 42, library_id: 7 },
+    {
+      conversion: { state: "failed", error: "controlled failure", requested_manually: true },
+      eligible: true,
+      capabilities: { available: true },
+      library_modes: {},
+    },
+  ), /library Dolby Vision conversion mode is Off/,
+    "the Manage menu's offer is where the Off policy is explained");
   const guardStatus = new Function(
     "esc",
-    `${shippedSource("dvRecoveryGuardStatusHtml")}; return dvRecoveryGuardStatusHtml;`,
+    `${shippedSource("dvRecoveryGuardStatusHtml")}
+     return dvRecoveryGuardStatusHtml;`,
   )(escapeHtml);
   assert.match(guardStatus({ state: "active", recovery_path: "</code><script>" }),
     /&lt;\/code&gt;&lt;script&gt;/,

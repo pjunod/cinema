@@ -25,13 +25,15 @@
 //!
 //! The hash runs inside the existing source arbiter, exactly like a read
 //! attestation ([`super::read_attestation::custodied_hash`]), on its own
-//! reserved lease slot. Playback pressure, a foreground read attestation
+//! reserved lease slot. Playback pressure, a viewer waiting for a job or an
+//! analysis on the same disk (captions on another title included), a foreground read attestation
 //! waiting for the node's hash lane, a demanded promotion waiting behind an
 //! undemanded one, and cancellation park its prefix in promotion's own
 //! parked prefixes, which other verifications never evict. Selection:
 //!
 //! - demanded assets first, and no undemanded hash starts while a demanded
-//!   one waits out a pause;
+//!   one waits out a pause, unless a viewer's stream or captions are what it
+//!   waits for: that can last a whole film, and concerns only its own disk;
 //! - within that, the source with the longest parked prefix, so a paused
 //!   hash resumes instead of starting another from zero;
 //! - a paused source keeps its place; only a failed source moves to the back
@@ -166,7 +168,8 @@ impl Owned {
 struct Backoff {
     retry_at: Instant,
     failures: u32,
-    /// A pause (pressure, a waiting reader), not a failure.
+    /// A pause (pressure, a waiting reader), not a failure or a viewer's
+    /// work on the source's disk.
     paused: bool,
 }
 
@@ -205,6 +208,29 @@ impl Promotions {
     /// and moves it to the back of the queue; a pause waits briefly and keeps
     /// its place, so its parked prefix is resumed first.
     fn hold_back(&mut self, source: &Arc<VerifiedSource>, failed: bool) {
+        self.hold(source, |now, failures| backoff(now, failures, failed));
+        if failed {
+            let (back, rest): (VecDeque<Entry>, VecDeque<Entry>) = self
+                .queue
+                .drain(..)
+                .partition(|entry| Arc::ptr_eq(&entry.promotion.source, source));
+            self.queue = rest;
+            self.queue.extend(back);
+        }
+    }
+
+    /// Hold back every asset on `source` while a viewer's stream or work wants
+    /// its disk.
+    /// Watching a title with captions can last the whole film, so unlike a
+    /// pause this never keeps the hash of a title on another disk waiting.
+    fn leave_to_viewer(&mut self, source: &Arc<VerifiedSource>) {
+        self.hold(source, |now, failures| Backoff {
+            paused: false,
+            ..backoff(now, failures, false)
+        });
+    }
+
+    fn hold(&mut self, source: &Arc<VerifiedSource>, until: impl Fn(Instant, u32) -> Backoff) {
         let now = Instant::now();
         let assets: Vec<String> = self
             .queue
@@ -214,15 +240,7 @@ impl Promotions {
             .collect();
         for asset in assets {
             let failures = self.backoff.get(&asset).map_or(0, |b| b.failures);
-            self.backoff.insert(asset, backoff(now, failures, failed));
-        }
-        if failed {
-            let (back, rest): (VecDeque<Entry>, VecDeque<Entry>) = self
-                .queue
-                .drain(..)
-                .partition(|entry| Arc::ptr_eq(&entry.promotion.source, source));
-            self.queue = rest;
-            self.queue.extend(back);
+            self.backoff.insert(asset, until(now, failures));
         }
     }
 
@@ -557,6 +575,7 @@ pub(super) async fn pass(worker: &LocalWorker<'_>) -> Result<(), StoreError> {
             }
         }
     }
+    leave_to_viewers(scope).await;
     {
         let promotions = scope.translation.promotions();
         if let Some(running) = &promotions.running {
@@ -567,6 +586,64 @@ pub(super) async fn pass(worker: &LocalWorker<'_>) -> Result<(), StoreError> {
     }
     start_next(worker).await;
     Ok(())
+}
+
+/// Hold back the entries that could start now but whose disk a viewer's work
+/// wants: one read for all of them, since this runs ahead of that work. While
+/// a hash runs, also those whose disk a stream reads: they would displace it
+/// only to be refused.
+async fn leave_to_viewers(scope: Scope<'_>) {
+    let (startable, running): (Vec<(i64, Arc<VerifiedSource>)>, bool) = {
+        let promotions = scope.translation.promotions();
+        let running = promotions.running.as_ref().map(|running| running.demanded);
+        let now = Instant::now();
+        let startable = promotions
+            .candidates()
+            .iter()
+            .zip(&promotions.queue)
+            .filter(|(candidate, _)| {
+                candidate.ready(now)
+                    && match running {
+                        None => true,
+                        // Only a demanded entry can displace a running hash.
+                        Some(demanded) => !demanded && candidate.demanded,
+                    }
+            })
+            .map(|(_, entry)| (entry.promotion.file.id, Arc::clone(&entry.promotion.source)))
+            .collect();
+        (startable, running.is_some())
+    };
+    if startable.is_empty() {
+        return;
+    }
+    let mut files: Vec<i64> = startable.iter().map(|(file, _)| *file).collect();
+    files.sort_unstable();
+    files.dedup();
+    let now = crate::clock::clock_ms();
+    let mut wanted = scope
+        .store
+        .files_viewers_wait_for(files.clone(), now)
+        .await
+        .unwrap_or_else(|_| files.clone());
+    if running {
+        for file in files {
+            if !wanted.contains(&file)
+                && scope
+                    .store
+                    .foreground_source_pressure(file, now)
+                    .await
+                    .unwrap_or(true)
+            {
+                wanted.push(file);
+            }
+        }
+    }
+    let mut promotions = scope.translation.promotions();
+    for (file, source) in &startable {
+        if wanted.contains(file) {
+            promotions.leave_to_viewer(source);
+        }
+    }
 }
 
 /// Hold the catalogued source of a promotable binding the queue lost. The
@@ -786,7 +863,7 @@ async fn start_next(worker: &LocalWorker<'_>) {
     if yield_to.waiting() {
         return;
     }
-    // Each pressured source is held back as paused and selection runs again;
+    // Each pressured source is left to its viewer and selection runs again;
     // the queue bounds the loop.
     let (promotion, demanded, demand_yield) = loop {
         let chosen = {
@@ -808,15 +885,16 @@ async fn start_next(worker: &LocalWorker<'_>) {
         };
         // Playback holds this source: starting would only take the lease
         // and park a few bytes.
+        let (file_id, now) = (chosen.0.file.id, crate::clock::clock_ms());
         let pressured = worker
             .store
-            .foreground_source_pressure(chosen.0.file.id, crate::clock::clock_ms())
+            .foreground_source_pressure(file_id, now)
             .await
             .unwrap_or(true);
         if !pressured {
             break chosen;
         }
-        translation.promotions().hold_back(&chosen.0.source, false);
+        translation.promotions().leave_to_viewer(&chosen.0.source);
     };
     let limits = worker.reads.read_attestation_limits().await;
     let Some(lane) = translation.reads.try_hash_lane() else {
@@ -991,6 +1069,22 @@ pub(super) fn clear(translation: &super::Runtime) {
     promotions.backoff.clear();
 }
 
+/// Whether an entry waits in a way that keeps undemanded ones waiting too.
+#[cfg(test)]
+pub(super) fn holds_others(translation: &super::Runtime) -> bool {
+    let now = Instant::now();
+    let candidates = translation.promotions().candidates();
+    candidates.iter().any(|candidate| candidate.pausing(now))
+}
+
+/// Whether every queued entry waits.
+#[cfg(test)]
+pub(super) fn all_wait(translation: &super::Runtime) -> bool {
+    let now = Instant::now();
+    let candidates = translation.promotions().candidates();
+    !candidates.is_empty() && candidates.iter().all(|candidate| !candidate.ready(now))
+}
+
 #[cfg(test)]
 pub(super) fn running(translation: &super::Runtime) -> bool {
     translation.promotions().running.is_some()
@@ -1100,6 +1194,14 @@ mod tests {
         assert_eq!(choose(&[demanded_paused, plain], now), None);
         // Once its pause lapses it is chosen, ahead of the undemanded one.
         assert_eq!(choose(&[plain, demanded_paused], at(now, 3)), Some(1));
+        // Nor does a demanded entry whose disk a viewer's captions want.
+        let demanded_displaced = Candidate {
+            demanded: true,
+            backoff: paused(now).map(|b| Backoff { paused: false, ..b }),
+            ..plain
+        };
+        assert_eq!(choose(&[demanded_displaced, plain], now), Some(1));
+        assert!(!demand_waits(false, &[demanded_displaced], now));
         // A failing demanded entry does not hold the others off.
         let demanded_failing = Candidate {
             demanded: true,

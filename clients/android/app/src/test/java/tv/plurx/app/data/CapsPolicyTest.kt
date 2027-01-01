@@ -26,6 +26,7 @@ class CapsPolicyTest {
         assertEquals(DisplayPeak(4999, DisplayPeakSource.Platform), displayPeak(4999f, HdrDisplayPeak.Auto))
         assertEquals(DisplayPeak(1000, DisplayPeakSource.Viewer), displayPeak(1600f, HdrDisplayPeak.N1000))
         assertEquals(DisplayPeak(600, DisplayPeakSource.Viewer), displayPeak(null, HdrDisplayPeak.N600))
+        assertEquals(DisplayPeak(3000, DisplayPeakSource.Viewer), displayPeak(null, HdrDisplayPeak.fromStorage("3000")))
         assertEquals(HdrDisplayPeak.Auto, HdrDisplayPeak.fromStorage("corrupt"))
     }
 
@@ -728,6 +729,44 @@ class CapsPolicyTest {
             assertFalse(sink.codec, evidence.offload)
             if (evidence.objects) assertTrue(sink.codec in setOf("truehd", "eac3", "dts"))
         }
+    }
+
+    @Test
+    fun flacIsClaimedLosslessUpToWhatTheDecoderTakesOnEveryRoute() {
+        fun flac(route: Int, decoder: Int?) =
+            audioSinkClaims(setOf("audio/eac3"), emptySet(), route, flacDecoderChannels = decoder)
+                .single { it.codec == "flac" }
+        // A phone's speakers play two channels of what its decoder takes.
+        for (route in listOf(2, 8)) {
+            val sink = flac(route, 8)
+            assertEquals(route, sink.max_channels)
+            assertEquals(8, sink.evidence?.decode_max_channels)
+            assertEquals(listOf("5.1(side)", "7.1"), sink.evidence?.lossless_encode_layouts)
+        }
+        assertEquals(8, flac(2, 12).evidence?.decode_max_channels)
+        assertEquals(listOf("5.1(side)"), flac(8, 6).evidence?.lossless_encode_layouts)
+        assertNull(flac(8, 2).evidence?.lossless_encode_layouts)
+        // An unreadable registry claims what it claimed before.
+        assertEquals(AudioSinkEvidence(true, false, false, false), flac(8, null).evidence)
+        val wire = Json.encodeToString(flac(2, 8))
+        assertTrue(wire, wire.contains(""""decode_max_channels":8,"lossless_encode_layouts":["5.1(side)","7.1"]"""))
+        assertFalse(Json.encodeToString(flac(2, null)).contains("null"))
+        // Both the decision and the route check read the decoder.
+        assertEquals(2, java.io.File("src/main/java/tv/plurx/app/data/Caps.kt").readText()
+            .split("flacDecoderChannels(codecs))").size - 1)
+    }
+
+    @Test
+    fun aSharedStartLeavesOutTheLosslessClaim() {
+        val document = capsDocument(
+            video = videoCodecCaps(listOf(VideoDecoderLimit("h264", 1080))),
+            audio = listOf("aac"), hdrTypes = emptySet(), decoderDolbyVisionProfiles = emptyList(),
+            client = ClientInfo("android", "52", "test device"),
+            audioSinks = audioSinkClaims(emptySet(), emptySet(), 8, flacDecoderChannels = 8),
+        )
+        val shared = document.forSharedPlay()
+        assertEquals(document.copy(audio_sinks = audioSinkClaims(emptySet(), emptySet(), 8)), shared)
+        assertTrue(shared.forSharedPlay() === shared)
     }
 
     @Test

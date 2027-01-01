@@ -474,7 +474,7 @@ class Delivery(LauncherCase):
         self.close_at(4)
         self.run_launcher()
         commands = self.mpv.commands()
-        self.assertIn(["sub-add", f"{self.server.origin}/api/v1/files/{FILE_ID}/subs/2", "select", "plurx"], commands)
+        self.assert_caption_attached(2)
         self.assertIn(["set_property", "sub-delay", -60.0], commands, "absolute cues on a session timeline")
         self.assertEqual(self.server.calls("POST", f"/api/v1/files/{FILE_ID}/decision")[0]["query"]["subtitle"], ["2"])
 
@@ -622,7 +622,7 @@ class PolicyDefaults(LauncherCase):
         self.close_at(4)
         self.run_launcher()
         commands = self.mpv.commands()
-        self.assertIn(["sub-add", f"{self.server.origin}/api/v1/files/{FILE_ID}/subs/2", "select", "plurx"], commands)
+        self.assert_caption_attached(2)
         create = self.server.calls("POST", f"/api/v1/files/{FILE_ID}/hls/sessions")[0]["body"]
         self.assertNotIn("audio", create, "an untouched audio picker is not sent back")
         self.assertNotIn("subtitle_burn", create)
@@ -635,8 +635,7 @@ class PolicyDefaults(LauncherCase):
                        "subtitle_burn_in_blocked_by_hdr": False})
         self.close_at(4)
         self.run_launcher()
-        self.assertIn(["sub-add", f"{self.server.origin}/api/v1/files/{FILE_ID}/subs/2", "select", "plurx"],
-                      self.mpv.commands())
+        self.assert_caption_attached(2)
 
     def test_a_bitmap_default_and_an_explicit_off_load_nothing(self):
         for subtitle, tracks in ((None, [{"index": 3, "text": False, "default": True}]),

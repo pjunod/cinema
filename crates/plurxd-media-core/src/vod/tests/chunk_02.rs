@@ -3355,6 +3355,185 @@ async fn prepared_interval_requires_readable_contiguous_media_from_the_exact_att
     assert_eq!(frontier().await, None, "settling the current reservation clears demand");
 }
 
+async fn fill_prepared_entries(rendition: &Rendition, entries: &[u32]) {
+    let mut manifest = rendition.manifest.lock().await;
+    for index in entries {
+        rendition
+            .dir
+            .materialize(&mut manifest, *index, b"fixture-segment", now_ms())
+            .await
+            .expect("write fixture segment");
+    }
+}
+
+/// A split layout names children that are served from its projection. Until
+/// that is published they answer "pending", whatever the producer has on disk.
+#[tokio::test]
+async fn prepared_interval_refuses_a_split_whose_children_are_not_published() {
+    use crate::transcode::VodCopyLayout;
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let rendition = synthetic_rendition(base.path()).await;
+    let session_id = "prepared-split";
+    let incarnation = "prepared-split-owner";
+    insert_control_session(&serve, session_id, Arc::clone(&rendition), Instant::now()).await;
+    let owner = serve
+        .hls_facts(session_id)
+        .await
+        .expect("attachment facts")
+        .response_owner;
+    assert!(
+        serve
+            .mark_prepared_incarnation_for_owner(session_id, &owner, incarnation, false)
+            .await
+    );
+    rendition
+        .dir
+        .write_init(b"fixture-init")
+        .await
+        .expect("init");
+    fill_prepared_entries(&rendition, &[0]).await;
+    let runway = PreparedVodRunway {
+        serve: &serve,
+        session_id,
+        incarnation,
+        owner,
+    };
+    assert!(runway.prepare(0..500).await, "a combined playlist is ready");
+    let soundtrack = plurx_core::transcode::VodSoundtrackIdentity {
+        source_index: 1,
+        rendition_id: "e".repeat(64),
+        init_id: "c".repeat(64),
+        source_copy: true,
+        prepared_truehd: None,
+    };
+    for (layout, name) in [
+        (VodCopyLayout::PendingEncodedV1, "pending_encoded"),
+        (
+            VodCopyLayout::EncodedSplitV1 {
+                producer_id: "a".repeat(64),
+                video_rendition_id: "b".repeat(64),
+                video_init_id: "d".repeat(64),
+                soundtrack: soundtrack.clone(),
+            },
+            "encoded_split",
+        ),
+        (
+            VodCopyLayout::EncodedCompanionV1 {
+                producer_id: "a".repeat(64),
+                video_rendition_id: "b".repeat(64),
+                video_init_id: "d".repeat(64),
+                soundtrack,
+            },
+            "encoded_companion",
+        ),
+    ] {
+        serve
+            .shared
+            .sessions
+            .lock()
+            .await
+            .get_mut(session_id)
+            .expect("prepared session")
+            .vod_copy_layout = Some(layout);
+        assert!(!runway.prepare(0..500).await, "{name}");
+        assert_eq!(runway.layout_name().await, name);
+    }
+}
+
+/// A processed projection needs a GPU encode, so this guards the wiring only:
+/// the claim comes from the recipe, never from a constant.
+#[test]
+fn a_projected_master_takes_its_independent_segments_claim_from_the_recipe() {
+    let source = include_str!("../serve/encoded_split.rs");
+    assert_eq!(source.matches("independent_segments:").count(), 1);
+    assert!(source.contains("encoding.segments_start_closed()"));
+}
+
+/// An independently produced soundtrack is not in the video producer's
+/// segments, so the interval is ready only once both cover it.
+#[tokio::test]
+async fn prepared_interval_requires_every_producer_of_a_companion() {
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let video = synthetic_rendition(&base.path().join("video")).await;
+    let audio = synthetic_rendition(&base.path().join("audio")).await;
+    video.attach_reader("video-reader", 0).await;
+    audio.attach_reader("audio-reader", 0).await;
+    let start_ms = (video.plan.entry(20).expect("first entry").start_ticks * 1_000)
+        .div_ceil(u64::from(video.plan.timescale)) as i64;
+    let end_ms = ticks_to_ms(
+        video.plan.entry(22).expect("last entry").end_ticks(),
+        video.plan.timescale,
+    );
+    let interval = start_ms..end_ms;
+    let delivery = Arc::new(crate::meter::Meter::new());
+    let soundtrack = (Arc::clone(&audio), "audio-reader".to_owned());
+    let ready = || {
+        serve.prepared_producers_cover(
+            &video,
+            "video-reader",
+            Some(&soundtrack),
+            &delivery,
+            &interval,
+        )
+    };
+    let audio_frontier =
+        || async { audio.readers.lock().await["audio-reader"].preparation_frontier };
+    for rendition in [&video, &audio] {
+        rendition
+            .dir
+            .write_init(b"fixture-init")
+            .await
+            .expect("init");
+    }
+    fill_prepared_entries(&audio, &[20, 22]).await;
+    assert!(!ready().await);
+    assert_eq!(
+        video.readers.lock().await["video-reader"].preparation_frontier,
+        Some(20)
+    );
+    assert_eq!(
+        audio_frontier().await,
+        Some(21),
+        "both producers are driven in the same poll"
+    );
+    fill_prepared_entries(&video, &[20, 21, 22]).await;
+    assert!(
+        !ready().await,
+        "complete video does not prove a soundtrack with a hole"
+    );
+    fill_prepared_entries(&audio, &[21]).await;
+    assert!(ready().await);
+    assert_eq!(audio_frontier().await, None, "readiness retires private demand");
+
+    // A runway asked for past the film's end is whole once the film is.
+    let last = video.plan.entries.len() as u32 - 1;
+    let film_end = ticks_to_ms(
+        video.plan.entry(last).expect("the last entry").end_ticks(),
+        video.plan.timescale,
+    );
+    let tail_start = (video.plan.entry(last - 1).expect("tail entry").start_ticks * 1_000)
+        .div_ceil(u64::from(video.plan.timescale)) as i64;
+    let covers = |interval: std::ops::Range<i64>| {
+        let (serve, video, delivery) = (&serve, &video, &delivery);
+        async move {
+            serve
+                .prepared_producers_cover(video, "video-reader", None, delivery, &interval)
+                .await
+        }
+    };
+    let tail = tail_start..film_end + 7_000;
+    fill_prepared_entries(&video, &[last - 1]).await;
+    assert!(!covers(tail.clone()).await, "the last entry is missing");
+    fill_prepared_entries(&video, &[last]).await;
+    assert!(covers(tail).await);
+    assert!(
+        !covers(film_end + 1_000..film_end + 7_000).await,
+        "nothing plays past the end"
+    );
+}
+
 #[tokio::test]
 async fn a_far_seek_reports_the_frontier_the_client_can_actually_fetch() {
     // The two frontiers answer different questions and a far seek pulls

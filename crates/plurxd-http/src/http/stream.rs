@@ -940,6 +940,7 @@ fn audio_tracks(file: &MediaFile) -> Vec<AudioTrackDto> {
             language: a.language.clone(),
             title: a.title.clone(),
             default: a.default,
+            object_audio: a.object_audio(),
         })
         .collect()
 }
@@ -4331,13 +4332,6 @@ fn progressive_sent_stream(
             let (range, profile, hdr10plus) = video_signalling;
             SentVideo::planned_copy(range, profile, hdr10plus)
         });
-    let language_of = |index: i64| {
-        media
-            .audio_streams
-            .iter()
-            .find(|stream| stream.index == index)
-            .and_then(|stream| stream.language.clone())
-    };
     // The remux maps `a:N?`: a stream the file does not have maps nothing,
     // and ffmpeg sends no audio at all.
     let mapped = audio_delivery
@@ -4350,7 +4344,7 @@ fn progressive_sent_stream(
     {
         None
     } else if let Some(delivery) = audio_delivery {
-        SentAudio::planned_from_delivery(delivery, Some(audio_index), language_of)
+        SentAudio::planned_from_delivery(delivery, Some(audio_index), &media.audio_streams)
     } else {
         let mut audio = if transcode_audio {
             SentAudio {
@@ -4362,7 +4356,7 @@ fn progressive_sent_stream(
         } else {
             SentAudio::action(Reading::planned(TrackAction::Copy))
         };
-        audio.set_track(Some(audio_index), language_of);
+        audio.set_track(Some(audio_index), None, &media.audio_streams);
         Some(audio)
     };
     sent

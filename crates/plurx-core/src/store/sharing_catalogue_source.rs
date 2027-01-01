@@ -1,5 +1,6 @@
 //! Consistent source authority, revision and catalogue reads. No foreign user ID.
 use super::sharing::Backend;
+use crate::mediafacts::standard_height_sql;
 use crate::{
     error::StoreError,
     sharing::{invalid, is_hash, SourceId},
@@ -186,13 +187,21 @@ impl<T: Backend> SharingSourceCatalogueStore for T {
             .replace('_', "\\_");
         // Fixed-width keys keep BINARY keyset order exact for every sort:
         // newest, latest year and sharpest first, then title, then id.
-        let height = "(SELECT max(f.height) FROM files f WHERE f.item_id=i.id AND f.height BETWEEN 1 AND 65535)";
+        const HEIGHT: &str = concat!(
+            "(SELECT max(",
+            standard_height_sql!("f."),
+            ") FROM files f WHERE f.item_id=i.id AND f.height BETWEEN 1 AND 65535)"
+        );
         let sort_key = if r.parent_id.is_none() {
             match r.sort {
                 CatalogueSort::Title => "i.sort_title",
                 CatalogueSort::Added => "printf('%020d:%s',9223372036854775807-max(coalesce(i.added_at,0),0),i.sort_title)",
                 CatalogueSort::Year => "printf('%05d:%s',99999-min(max(coalesce(i.year,0),0),99999),i.sort_title)",
-                CatalogueSort::Resolution => "printf('%05d:%s',99999-coalesce((SELECT max(f.height) FROM files f WHERE f.item_id=i.id AND f.height BETWEEN 1 AND 65535),0),i.sort_title)",
+                CatalogueSort::Resolution => concat!(
+                    "printf('%05d:%s',99999-coalesce((SELECT max(",
+                    standard_height_sql!("f."),
+                    ") FROM files f WHERE f.item_id=i.id AND f.height BETWEEN 1 AND 65535),0),i.sort_title)"
+                ),
             }
         } else {
             "printf('%010d:%010d:%s',coalesce(i.season_number,2147483647),coalesce(i.episode_number,2147483647),i.sort_title)"
@@ -212,7 +221,7 @@ impl<T: Backend> SharingSourceCatalogueStore for T {
         } else {
             format!("({sort_key} COLLATE BINARY,i.id) > (json_extract($5,'$.sort_key') COLLATE BINARY,cast(json_extract($5,'$.item_id') AS INTEGER))")
         };
-        let sql=format!("WITH allowed AS (SELECT e.scope_generation,e.catalogue_generation,c.order_revision FROM sharing_exports e JOIN sharing_export_libraries x ON x.grant_id=e.id JOIN libraries l ON l.id=x.library_id JOIN sharing_catalogue_revisions c ON c.library_id=l.id WHERE e.token_hash=$1 AND e.id=$2 AND e.state='active' AND EXISTS(SELECT 1 FROM item_identity_watermark WHERE singleton=1 AND importing=0) AND l.id=$3 AND l.kind IN ('movies','shows') AND (json_type($6,'$')='null' OR EXISTS(SELECT 1 FROM items p WHERE p.id=cast(json_extract($6,'$') AS INTEGER) AND p.library_id=l.id AND p.kind IN ('show','season')))), page AS (SELECT json_set({RECORD},'$.boundary_sort_key',{sort_key},'$.resolution',CASE WHEN i.kind IN ('movie','episode') THEN {height} ELSE NULL END) AS record FROM items i INDEXED BY {index} WHERE i.library_id=$3 AND EXISTS(SELECT 1 FROM allowed) AND i.kind IN ('movie','show','season','episode') AND {parent} AND i.title LIKE '%'||$4||'%' ESCAPE '\\' AND {seek} ORDER BY {sort_key} COLLATE BINARY,i.id LIMIT $7) SELECT json_object('scope_generation',a.scope_generation,'catalogue_generation',a.catalogue_generation,'library_revision',a.order_revision,'records',json(coalesce((SELECT json_group_array(json(record)) FROM page),'[]')),'total',CASE WHEN $8 THEN (SELECT count(*) FROM items i INDEXED BY {index} WHERE i.library_id=$3 AND i.kind IN ('movie','show','season','episode') AND {parent} AND i.title LIKE '%'||$4||'%' ESCAPE '\\') ELSE NULL END) AS payload FROM allowed a");
+        let sql=format!("WITH allowed AS (SELECT e.scope_generation,e.catalogue_generation,c.order_revision FROM sharing_exports e JOIN sharing_export_libraries x ON x.grant_id=e.id JOIN libraries l ON l.id=x.library_id JOIN sharing_catalogue_revisions c ON c.library_id=l.id WHERE e.token_hash=$1 AND e.id=$2 AND e.state='active' AND EXISTS(SELECT 1 FROM item_identity_watermark WHERE singleton=1 AND importing=0) AND l.id=$3 AND l.kind IN ('movies','shows') AND (json_type($6,'$')='null' OR EXISTS(SELECT 1 FROM items p WHERE p.id=cast(json_extract($6,'$') AS INTEGER) AND p.library_id=l.id AND p.kind IN ('show','season')))), page AS (SELECT json_set({RECORD},'$.boundary_sort_key',{sort_key},'$.resolution',CASE WHEN i.kind IN ('movie','episode') THEN {HEIGHT} ELSE NULL END) AS record FROM items i INDEXED BY {index} WHERE i.library_id=$3 AND EXISTS(SELECT 1 FROM allowed) AND i.kind IN ('movie','show','season','episode') AND {parent} AND i.title LIKE '%'||$4||'%' ESCAPE '\\' AND {seek} ORDER BY {sort_key} COLLATE BINARY,i.id LIMIT $7) SELECT json_object('scope_generation',a.scope_generation,'catalogue_generation',a.catalogue_generation,'library_revision',a.order_revision,'records',json(coalesce((SELECT json_group_array(json(record)) FROM page),'[]')),'total',CASE WHEN $8 THEN (SELECT count(*) FROM items i INDEXED BY {index} WHERE i.library_id=$3 AND i.kind IN ('movie','show','season','episode') AND {parent} AND i.title LIKE '%'||$4||'%' ESCAPE '\\') ELSE NULL END) AS payload FROM allowed a");
         let rows = self
             .sharing_read(
                 &sql,
@@ -752,21 +761,22 @@ mod tests {
         let s = SqliteStore::open_in_memory().expect("source fixture");
         let (library, _, grant) = setup(&s).await;
         install(&s).await;
-        // (title, year, added, best height)
+        // (title, year, added, best width, best height). Bravo is a 2.40:1
+        // film: its raster is shorter than 2160 and it is still 2160p.
         let rows = [
-            ("Alpha", 2001, 30, 720),
-            ("Bravo", 2024, 10, 2160),
-            ("Charlie", 2015, 20, 1080),
-            ("Delta", 2015, 40, 0),
+            ("Alpha", 2001, 30, 1280, 720),
+            ("Bravo", 2024, 10, 3840, 1600),
+            ("Charlie", 2015, 20, 1440, 1080),
+            ("Delta", 2015, 40, 0, 0),
         ];
         let mut statements = Vec::new();
-        for (n, (title, year, added, height)) in rows.iter().enumerate() {
+        for (n, (title, year, added, width, height)) in rows.iter().enumerate() {
             let id = 100 + n as i64;
             statements.push(("INSERT INTO items(id,library_id,kind,title,sort_title,year,added_at) VALUES($1,$2,'movie',$3,$4,$5,$6)".into(),
                 vec![id.into(), library.into(), (*title).to_owned().into(), title.to_lowercase().into(), (*year as i64).into(), (*added as i64).into()]));
             if *height > 0 {
-                statements.push(("INSERT INTO files(item_id,path,size,mtime,height) VALUES($1,$2,1,1,$3),($1,$4,1,1,480)".into(),
-                    vec![id.into(), format!("/m/{n}.mkv").into(), (*height as i64).into(), format!("/m/{n}-low.mkv").into()]));
+                statements.push(("INSERT INTO files(item_id,path,size,mtime,width,height) VALUES($1,$2,1,1,$5,$3),($1,$4,1,1,640,480)".into(),
+                    vec![id.into(), format!("/m/{n}.mkv").into(), (*height as i64).into(), format!("/m/{n}-low.mkv").into(), (*width as i64).into()]));
             }
         }
         s.sharing_txn(statements).await.expect("finite fixture");

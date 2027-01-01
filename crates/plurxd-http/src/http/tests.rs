@@ -1737,6 +1737,25 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         &Method::GET,
         &format!("{packets}/extra")
     ));
+    // The artwork peer directory offers learners, and a learner advertises
+    // the artwork it prepared: a peer's copy of one name must get in.
+    let artwork = images::peer_artwork_url("http://learner.invalid:32400", "variant-0123abcd")
+        .expect("peer artwork URL");
+    assert_eq!(
+        artwork.path(),
+        "/api/v1/cluster/artwork/variant-0123abcd",
+        "the caller and the route matrix name one path"
+    );
+    assert!(learner_route_eligible(&Method::GET, artwork.path()));
+    assert!(!learner_route_eligible(&Method::POST, artwork.path()));
+    for path in [
+        images::PEER_PATH_PREFIX,
+        "/api/v1/cluster/artwork",
+        "/api/v1/cluster/artwork/variant-0123abcd/extra",
+        "/api/v1/cluster/artwork/../settings",
+    ] {
+        assert!(!learner_route_eligible(&Method::GET, path), "{path}");
+    }
     // The prefix admits exactly one key and nothing deeper or emptier.
     for path in [
         crate::fragment_index_cluster::PEER_PATH_PREFIX,
@@ -2367,6 +2386,7 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             "recently_added",
             "child_counts",
             "item_max_heights",
+            "title_logos",
         ],
     );
     // K-04 M2: every watch-state read on the browse path goes through the
@@ -8098,6 +8118,49 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     assert_eq!(system["display_name"], "Living Room");
 }
 
+/// Settings → Subtitles → Server details called every server "plurx": each
+/// node reported the server name, which they all share. An admin is told the
+/// machine; a household member is told only the node id.
+#[tokio::test]
+async fn ai_subtitle_server_details_name_the_machine_for_an_admin_only() {
+    let mut state = test_state_without_router();
+    state.server_name = "plurx".into();
+    state.node_hostname = Some("lab6".into());
+    let node_id = state.node_id.clone();
+    let app = router(state);
+    let admin = setup_admin(&app).await;
+    let (status, user) = call(
+        &app,
+        post(
+            "/api/v1/users",
+            Some(&admin),
+            json!({ "username": "kid", "password": "longenough" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{user}");
+    let (status, login) = call(
+        &app,
+        post(
+            "/api/v1/auth/login",
+            None,
+            json!({ "username": "kid", "password": "longenough", "device": "Tablet" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{login}");
+    let kid = login["token"].as_str().expect("kid token");
+
+    for (token, label) in [(admin.as_str(), "lab6"), (kid, node_id.as_str())] {
+        let (status, body) = call(&app, get("/api/v1/ai-subtitles/settings", Some(token))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let nodes = body["readiness"]["nodes"].as_array().expect("nodes");
+        assert_eq!(nodes.len(), 1, "{body}");
+        assert_eq!(nodes[0]["node_id"], node_id.as_str());
+        assert_eq!(nodes[0]["label"], label);
+    }
+}
+
 #[tokio::test]
 async fn setup_then_login_flow() {
     let app = test_app();
@@ -9998,8 +10061,13 @@ async fn retry_cause_retries_failed_analysis_builds_once() {
     let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
     let cause = overview_cause(&overview, "analysis", "worker_failed").expect("cause");
     assert_eq!(
-        (&cause["count"], &cause["retry_count"], &cause["retryable"]),
-        (&json!(1), &json!(0), &json!(false)),
+        (
+            &cause["count"],
+            &cause["retry_count"],
+            &cause["retrying"],
+            &cause["retryable"]
+        ),
+        (&json!(1), &json!(0), &json!(1), &json!(false)),
         "being retried: {cause}"
     );
 
@@ -10097,6 +10165,7 @@ async fn retry_cause_reopens_request_only_analysis_failures() {
         (&json!(1), &json!(1), &json!(1), &json!("skip_markers")),
         "{cause}"
     );
+    assert_eq!(cause["retrying"], 0, "{cause}");
     let retry_cause = || {
         post(
             "/api/v1/cluster/jobs/retry-cause",
@@ -10109,7 +10178,11 @@ async fn retry_cause_reopens_request_only_analysis_failures() {
     assert_eq!(body["retried"], 1, "{body}");
     let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
     let cause = overview_cause(&overview, "analysis", "source_unavailable").expect("cause");
-    assert_eq!(cause["retry_count"], 0, "{cause}");
+    assert_eq!(
+        (&cause["count"], &cause["retry_count"], &cause["retrying"]),
+        (&json!(1), &json!(0), &json!(1)),
+        "its retry is in flight: {cause}"
+    );
     let (status, body) = call(&app, retry_cause()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["retried"], 0, "a second call acts on none: {body}");
@@ -10555,6 +10628,18 @@ async fn retry_acts_on_the_failures_of_a_node_that_does_not_report() {
         .await;
         assert_eq!(status, expected, "{id}: {body}");
     }
+    // The refused one named an engine no node runs: it is settled, durably,
+    // as superseded, and nothing was queued for it.
+    let settled = state
+        .store
+        .analysis_request("retired-one")
+        .await
+        .expect("request")
+        .expect("row");
+    assert_eq!(
+        (settled.state.as_str(), settled.last_error_code.as_str()),
+        ("failed", "pipeline_superseded")
+    );
     let (status, body) = call(
         &app,
         post(
@@ -10566,8 +10651,8 @@ async fn retry_acts_on_the_failures_of_a_node_that_does_not_report() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
-        (&body["retried"], &body["skipped"]),
-        (&json!(1), &json!(0)),
+        (&body["retried"], &body["superseded"], &body["skipped"]),
+        (&json!(1), &json!(0), &json!(0)),
         "{body}"
     );
     // By the work they repeat, not their target: the queue pass a retry kicks
@@ -10672,6 +10757,20 @@ async fn retry_cause_never_recreates_a_dead_analysis_failure() {
 /// queue nothing, and its row stays in the failed history marked settled.
 #[tokio::test]
 async fn a_file_verdict_is_settled_and_never_retried() {
+    // The indexer's refusal of the content, and a video that ends before its
+    // own declared duration on a clean exit, or holds units that do not parse.
+    // Then work a newer index replaced, which another run could not improve on.
+    for code in [
+        "unsupported",
+        "source_video_short",
+        "source_video_damaged",
+        "publication_superseded",
+    ] {
+        file_verdict_is_settled_and_never_retried(code).await;
+    }
+}
+
+async fn file_verdict_is_settled_and_never_retried(code: &str) {
     let (app, state) = test_state();
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
@@ -10691,26 +10790,20 @@ async fn a_file_verdict_is_settled_and_never_retried() {
     .await
     .expect("identities");
     let digest = crate::fragment_index_cluster::pipeline_digest(&file, &engine, identities[0].0);
-    let verdict = failed_fragment_build_coded(
-        &state,
-        &file,
-        digest,
-        "internal:activity-test",
-        None,
-        "unsupported",
-    )
-    .await;
+    let verdict =
+        failed_fragment_build_coded(&state, &file, digest, "internal:activity-test", None, code)
+            .await;
 
     let (status, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK, "{overview}");
-    assert_eq!(overview["causes"], json!([]), "{overview}");
+    assert_eq!(overview["causes"], json!([]), "{code}: {overview}");
 
     let (status, body) = call(
         &app,
         post(
             "/api/v1/cluster/jobs/retry-cause",
             Some(&admin),
-            json!({"group": "analysis", "code": "unsupported"}),
+            json!({"group": "analysis", "code": code}),
         ),
     )
     .await;
@@ -10746,7 +10839,7 @@ async fn a_file_verdict_is_settled_and_never_retried() {
     assert_eq!(row["id"], verdict.as_str(), "{list}");
     assert_eq!(
         (&row["settled"], &row["retry_supported"], &row["error_code"]),
-        (&json!(true), &json!(false), &json!("unsupported")),
+        (&json!(true), &json!(false), &json!(code)),
         "{row}"
     );
 }
@@ -14635,15 +14728,15 @@ async fn authenticated_client_log_stays_bound_to_captured_credential_generation(
         .create_user("paul", &replacement_hash, true)
         .await
         .expect("replacement user");
-    assert_eq!(replacement.id, original.id, "numeric id must be reused");
+    assert_ne!(replacement.id, original.id, "a user id is never reused");
     let same_second_replacement_generation = plurx_core::domain::CredentialGeneration::derive(
-        replacement.id,
+        original.id,
         original.created_at,
         &replacement.password_hash,
     );
     assert_ne!(
         same_second_replacement_generation, original_generation,
-        "the generation must distinguish replacement credentials even at the same second"
+        "the generation must distinguish credentials even at the same id and second"
     );
     let replacement_generation = plurx_core::domain::CredentialGeneration::derive(
         replacement.id,
@@ -15110,9 +15203,7 @@ async fn sharing_connection_probe_reports_failure_preserves_consent_and_does_not
     ));
     // An own node that is not ready must fail closed rather than using an
     // ordinary network route, on every test host.
-    state
-        .sharing
-        .observe_own_node(crate::test_temp_path("sharing-probe-node.sock"));
+    state.sharing.set_route(crate::sharing_route::Saved::OWN);
     let app = router(state.clone());
     let admin = setup_admin(&app).await;
     let invitation = Invitation {
@@ -15237,9 +15328,25 @@ async fn sharing_pinned_transport_recovers_committed_claim_and_rotation_after_re
         .expect("isolated source listener");
     let port = socket.local_addr().expect("fixture port").port();
     let acceptor = SharingTlsListener::new(socket, tls);
-    let (source_app, source) = test_app_with_state();
+    let source_path = temporary.path().join("source.sqlite");
+    let source_store = SqliteStore::open(&source_path).expect("source store");
+    let source = test_state_with_store(Arc::new(source_store), "test-node".into());
+    let source_app = router(source.clone());
     let source_admin = setup_admin(&source_app).await;
     let seeded = seed_content(&source).await;
+    // A grant can be active while the Source still refuses catalogue reads.
+    // Install the same identity and ordering checks as the catalogue fixture
+    // so the first refresh can discover the libraries to assign.
+    {
+        use plurx_core::store::sharing_catalogue_source::{
+            CANDIDATE_ITEM_IDENTITY_SCHEMA, CANDIDATE_SCHEMA,
+        };
+        let db = rusqlite::Connection::open(&source_path).expect("source catalogue");
+        db.execute_batch(CANDIDATE_ITEM_IDENTITY_SCHEMA)
+            .expect("source item identity");
+        db.execute_batch(CANDIDATE_SCHEMA)
+            .expect("source catalogue order");
+    }
     source
         .store
         .put_setting(plurx_core::store::keys::SHARING_ENABLED, "1")
@@ -15423,6 +15530,28 @@ async fn sharing_pinned_transport_recovers_committed_claim_and_rotation_after_re
         .expect("recover approval");
     let active = load(recipient.clone()).await;
     assert_eq!(active.summary.state, "active");
+    recipient
+        .sharing
+        .refresh_active_import(&recipient, active.clone())
+        .await
+        .expect("first refresh of the approved import");
+    let assigned = recipient
+        .store
+        .sharing_import_assignments(id)
+        .await
+        .expect("viewers")
+        .expect("import")
+        .assignments;
+    assert_eq!(assigned.len(), 1, "whoever accepted watches the library");
+    assert_eq!(assigned[0].library_id.as_str(), seeded.lib.to_string());
+    let accepter = recipient
+        .store
+        .get_user_by_username("paul")
+        .await
+        .expect("read recipient administrator")
+        .expect("recipient administrator");
+    assert_eq!(assigned[0].user_ids, [accepter.id]);
+    let active = load(recipient.clone()).await;
     assert!(
         recipient
             .sharing
@@ -15908,6 +16037,14 @@ async fn sharing_http_claim_approval_rotation_and_pending_catalogue_denial() {
             .expect("once-only invitation"),
     ))
     .expect("bounded invitation");
+    let packed = plurx_core::sharing_invitation_pack::pack(
+        &plurx_core::sharing::ConnectionInvitation::parse(&Secret::from_cleartext(
+            created["invitation"].as_str().expect("invitation text"),
+        ))
+        .expect("created invitation"),
+    )
+    .expect("packed invitation");
+    assert_eq!(created["invitation_qr"], packed.expose());
     call(
         &app,
         put(
@@ -15977,6 +16114,65 @@ async fn sharing_http_claim_approval_rotation_and_pending_catalogue_denial() {
             .0,
         StatusCode::OK
     );
+    // A list of any length: an older recipient refuses more than four, so it
+    // is sent the first ones; one that says it reads all of them gets all.
+    let manifest = state.store.sharing_endpoint_manifest().await;
+    let manifest = manifest.expect("read").expect("manifest");
+    let many: Vec<_> = (1..=6)
+        .map(|index| {
+            let mut endpoint = manifest.endpoints[0].clone();
+            endpoint.ts_fqdn = format!("node{index}.tail123.ts.net");
+            endpoint.ipv4 = std::net::Ipv4Addr::new(100, 64, 9, index);
+            endpoint.ipv6 = None;
+            endpoint
+        })
+        .collect();
+    let saved = call(
+        &app,
+        put(
+            "/api/v1/sharing/endpoints",
+            Some(&admin),
+            json!({"expected_revision":manifest.revision,"endpoints":many}),
+        ),
+    )
+    .await;
+    assert_eq!(saved.0, StatusCode::OK, "{}", saved.1);
+    let listed = |value: &serde_json::Value| value["endpoints"].as_array().map(Vec::len);
+    let older = call(&peer, peer_get("/sharing/v1/endpoints", &credential)).await;
+    assert_eq!(listed(&older.1), Some(4));
+    let mut request = peer_get("/sharing/v1/endpoints", &credential);
+    request.headers_mut().insert(
+        crate::sharing_client::ENDPOINTS_HEADER,
+        axum::http::HeaderValue::from_static(crate::sharing_client::ENDPOINTS_HEADER_VALUE),
+    );
+    let all = call(&peer, request).await;
+    assert_eq!(all.1["endpoints"], json!(many));
+    assert_eq!(all.1["revision"], older.1["revision"]);
+    for (older_recipient, count) in [(false, 6), (true, 4)] {
+        let created = call(
+            &app,
+            post(
+                "/api/v1/sharing/invitations",
+                Some(&admin),
+                json!({"library_ids":[seeded.lib.to_string()],"include_network":false,"older_recipient":older_recipient}),
+            ),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+        let text = created.1["invitation"].as_str().expect("invitation");
+        let read = plurx_core::sharing::ConnectionInvitation::parse(&Secret::from_cleartext(
+            text.to_owned(),
+        ))
+        .expect("readable invitation");
+        let read = Invitation::parse(&read.invitation).expect("readable invitation");
+        assert_eq!(read.endpoints.len(), count);
+        let path = format!(
+            "/api/v1/sharing/invitations/{}",
+            created.1["id"].as_str().expect("invitation ID")
+        );
+        let cancelled = call(&app, delete(&path, Some(&admin))).await;
+        assert_eq!(cancelled.0, StatusCode::OK);
+    }
     let replacement = plurx_core::sharing::new_secret().expect("replacement credential");
     let rotation = uuid::Uuid::new_v4();
     let request = Request::builder()
@@ -16562,6 +16758,52 @@ async fn dv_disk_admin_api_queues_once_and_reports_durable_progress() {
         orphaned["recovery_guards"]["orphans"][0]["recovery_path"],
         recovery_path
     );
+    // The deletion left a record, which is told only once it is in trouble.
+    assert_eq!(orphaned["lost_conversions"], json!([]));
+    let path = "/dv-api/profile7.mkv";
+    assert!(state
+        .store
+        .settle_dv_lost_conversion(file, path, Some("the folder is empty"))
+        .await
+        .expect("trouble"));
+    let (_, lost) = call(&app, get("/api/v1/dv-conversions", Some(&admin))).await;
+    assert_eq!(
+        lost["lost_conversions"],
+        json!([{ "path": path, "reason": "the folder is empty" }])
+    );
+    assert_eq!(lost["lost_conversions_truncated"], false);
+    // One more than a page, and then a page.
+    let limit = plurx_core::store::DV_LOST_CONVERSION_READ_MAX;
+    for film in 0..limit {
+        let path = format!("/dv-api/{film}.mkv");
+        let file = state
+            .store
+            .upsert_file(movie, &path, 8_000, 100, &probe)
+            .await
+            .expect("file");
+        state
+            .store
+            .queue_dv_conversion(file, 1)
+            .await
+            .expect("queued");
+        state.store.delete_files(&[file]).await.expect("deleted");
+        assert!(state
+            .store
+            .settle_dv_lost_conversion(file, &path, Some("the folder is empty"))
+            .await
+            .expect("trouble"));
+    }
+    for is_truncated in [true, false] {
+        let (_, lost) = call(&app, get("/api/v1/dv-conversions", Some(&admin))).await;
+        let listed = lost["lost_conversions"].as_array().expect("list");
+        assert_eq!(listed.len() as i64, limit);
+        assert_eq!(lost["lost_conversions_truncated"], is_truncated);
+        state
+            .store
+            .settle_dv_lost_conversion(file, path, None)
+            .await
+            .expect("settled");
+    }
 }
 
 #[tokio::test]
@@ -21374,6 +21616,33 @@ async fn item_detail_carries_the_title_logo_when_there_is_one() {
             format!("/api/v1/images/{filename}?v={}", item["updated_at"]),
             "{detail}"
         );
+        // Home names it the same way, so a layout that fronts the page with
+        // this title draws the same picture.
+        if kind == ItemKind::Movie {
+            let (status, _) = call(
+                &app,
+                post(
+                    &format!("/api/v1/items/{item_id}/progress"),
+                    Some(&admin),
+                    json!({ "position_ms": 600_000, "duration_ms": 6_000_000 }),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, hubs) = call(&app, get("/api/v1/hubs", Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK, "{hubs}");
+        if kind == ItemKind::Movie {
+            for row in ["continue_watching", "recently_added"] {
+                let card = hubs[row]
+                    .as_array()
+                    .expect("row")
+                    .iter()
+                    .find(|card| card["id"] == item_id)
+                    .unwrap_or_else(|| panic!("the movie is in {row}: {hubs}"));
+                assert_eq!(card["logo"], item["logo"], "{row}: {hubs}");
+            }
+        }
     }
 }
 
@@ -27213,6 +27482,151 @@ async fn the_creating_scan_key_reads_its_own_request_and_another_scan_key_gets_4
 }
 
 #[tokio::test]
+async fn duplicate_shows_are_listed_paged_and_combined_through_a_reviewed_plan() {
+    use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let mut libraries = Vec::new();
+    for (name, kind, root) in [
+        ("Shows", LibraryKind::Shows, "/dup/tv"),
+        ("Movies", LibraryKind::Movies, "/dup/movies"),
+    ] {
+        libraries.push(
+            state
+                .store
+                .create_library(&NewLibrary {
+                    name: name.into(),
+                    kind,
+                    paths: vec![root.into()],
+                    anime: false,
+                })
+                .await
+                .expect("library")
+                .id,
+        );
+    }
+    let library_id = libraries[0];
+    let mut shows = Vec::new();
+    let mut episodes = Vec::new();
+    // Two halves of one show, two shows whose years disagree, and a lone show.
+    for (title, year, folder, episode_number) in [
+        ("Split Show", None, "Split Show", 1),
+        ("Split Show Alias", None, "Split Show", 2),
+        ("Remake", Some(1978), "Remake", 1),
+        ("Remake", Some(2004), "Remake", 2),
+        ("Alone", None, "Alone", 1),
+    ] {
+        let mut parent = None;
+        let mut ids = Vec::new();
+        for (kind, season_number, number) in [
+            (ItemKind::Show, None, None),
+            (ItemKind::Season, Some(1), None),
+            (ItemKind::Episode, Some(1), Some(episode_number)),
+        ] {
+            let id = state
+                .store
+                .insert_item(&NewItem {
+                    library_id,
+                    kind,
+                    parent_id: parent,
+                    title: title.into(),
+                    year: year.filter(|_| kind == ItemKind::Show),
+                    season_number,
+                    episode_number: number,
+                })
+                .await
+                .expect("item");
+            parent = Some(id);
+            ids.push(id);
+        }
+        let path = format!("/dup/tv/{folder}/Season 1/{folder}.S01E0{episode_number}.mkv");
+        state
+            .store
+            .upsert_file(ids[2], &path, 1, 1, &ProbeResult::default())
+            .await
+            .expect("file");
+        shows.push(ids[0].to_string());
+        episodes.push(ids[2]);
+    }
+    let base = format!("/api/v1/libraries/{library_id}/identity-repairs");
+    let url = format!("{base}/duplicates");
+
+    let (status, _) = call(&app, get(&url, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let movies = format!(
+        "/api/v1/libraries/{}/identity-repairs/duplicates",
+        libraries[1]
+    );
+    let (status, _) = call(&app, get(&movies, Some(&admin))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&app, get(&format!("{url}?after=nonsense"), Some(&admin))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, first) = call(&app, get(&format!("{url}?limit=1"), Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["total"], 2, "the lone show is not listed: {first}");
+    let group = &first["groups"][0];
+    assert_eq!(group["show_ids"], json!([shows[0], shows[1]]));
+    assert_eq!(group["reason"], "folder");
+    assert_eq!(group["status"], "ready", "{group}");
+    assert_eq!(group["shows"][0]["folders"], json!(["/dup/tv/Split Show"]));
+    assert_eq!(group["shows"][0]["episodes"], 1);
+
+    let next = first["next"].as_str().expect("second page");
+    let (_, second) = call(&app, get(&format!("{url}?after={next}"), Some(&admin))).await;
+    assert_eq!(second["next"], Value::Null);
+    let blocked = &second["groups"][0];
+    assert_eq!(blocked["show_ids"], json!([shows[2], shows[3]]));
+    assert_eq!(blocked["status"], "blocked");
+    assert!(
+        blocked["blockers"]
+            .as_array()
+            .expect("blockers")
+            .iter()
+            .any(|blocker| blocker["code"] == "conflicting_show_years"),
+        "{blocked}"
+    );
+    for id in &shows {
+        let id = id.parse().expect("id");
+        assert!(
+            state.store.get_item(id).await.expect("show").is_some(),
+            "listing changes nothing"
+        );
+    }
+
+    let (status, plan) = call(
+        &app,
+        post(
+            &format!("{base}/preview"),
+            Some(&admin),
+            json!({ "show_ids": group["show_ids"] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let (status, applied) = call(
+        &app,
+        post(
+            &format!("{base}/{}/apply", plan["plan_id"].as_str().expect("plan")),
+            Some(&admin),
+            json!({ "fingerprint": plan["fingerprint"] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["status"], "applied");
+    let (_, after) = call(&app, get(&url, Some(&admin))).await;
+    assert_eq!(after["total"], 1, "the combined pair is gone: {after}");
+    for id in &episodes[..2] {
+        assert!(
+            state.store.get_item(*id).await.expect("episode").is_some(),
+            "both episodes survive"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_admin_can_add_one_library_file_and_read_its_durable_result() {
     use plurx_core::domain::{LibraryKind, NewLibrary};
 
@@ -29043,6 +29457,156 @@ async fn curation_permissions_follow_scope_and_the_manage_tags_grant() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+/// A library is a row, a shortcut or nothing on Home, and the layout
+/// remembers which.
+#[tokio::test]
+async fn home_places_each_library_as_a_row_a_shortcut_or_nothing() {
+    let state = test_state_without_router();
+    let app = router(state.clone());
+    let seed = seed_content(&state).await;
+    let admin = setup_admin(&app).await;
+    let library = format!("library:{}", seed.lib);
+    let layout_keys = |home: &Value| -> Vec<String> {
+        home["layout"]
+            .as_array()
+            .expect("layout")
+            .iter()
+            .map(|e| e["key"].as_str().expect("key").to_owned())
+            .collect()
+    };
+
+    // Standard Home: the library is a row, and an app that predates
+    // per-library rows still finds `libraries` where the first one stands.
+    let (status, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    let keys = layout_keys(&home);
+    let at = keys
+        .iter()
+        .position(|k| *k == library)
+        .expect("library row");
+    assert_eq!(keys[at - 1], "libraries", "{home}");
+    assert_eq!(home["layout"][at]["kind"], "library", "{home}");
+    assert_eq!(home["layout"][at]["library_id"], seed.lib, "{home}");
+    assert!(
+        !keys.contains(&"shortcuts".to_owned()),
+        "an empty row: {home}"
+    );
+    assert_eq!(home["shortcuts"], json!([]), "{home}");
+
+    // A shortcut: the library leaves the rows and becomes a tile, beside a
+    // destination.
+    let (status, body) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts"}, {"key": library, "hidden": true}], "shortcuts": [library, "dest:live_tv"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    let keys = layout_keys(&home);
+    assert_eq!(keys[0], "shortcuts", "{home}");
+    assert_eq!(home["layout"][0]["kind"], "shortcuts", "{home}");
+    assert!(!keys.contains(&library), "{home}");
+    assert!(
+        !keys.contains(&"libraries".to_owned()),
+        "no library is a row: {home}"
+    );
+    assert_eq!(home["shortcuts"][0]["kind"], "library", "{home}");
+    assert_eq!(home["shortcuts"][0]["library_id"], seed.lib, "{home}");
+    assert!(home["shortcuts"][0]["title"].is_string(), "{home}");
+    assert_eq!(
+        home["shortcuts"][1],
+        json!({"key": "dest:live_tv", "kind": "destination", "row_id": null}),
+        "{home}"
+    );
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["source"], "user", "{layout}");
+    assert_eq!(layout["libraries"][0]["place"], "shortcut", "{layout}");
+    assert_eq!(layout["shortcuts"], json!([library, "dest:live_tv"]));
+
+    // A client that predates shortcuts saves entries alone and keeps them.
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "next_up", "hidden": true}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["shortcuts"], json!([library, "dest:live_tv"]));
+    assert_eq!(layout["libraries"][0]["place"], "shortcut", "{layout}");
+
+    // The same client showing that library as a row moves it: the kept
+    // shortcuts are the ones still true, not a reason to refuse the save.
+    let (status, answer) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": library}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["shortcuts"], json!(["dest:live_tv"]), "{layout}");
+    assert_eq!(layout["libraries"][0]["place"], "row", "{layout}");
+
+    // Off: hidden and no tile.
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": library, "hidden": true}], "shortcuts": []}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["libraries"][0]["place"], "off", "{layout}");
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert!(!layout_keys(&home).contains(&library), "{home}");
+
+    // What the caller does not have, or places twice, is refused.
+    for body in [
+        json!({"entries": [{"key": "library:999999"}]}),
+        json!({"entries": [], "shortcuts": ["library:999999"]}),
+        json!({"entries": [], "shortcuts": ["row:999999"]}),
+        json!({"entries": [{"key": "shared:00000000-0000-0000-0000-000000000007:9"}]}),
+        json!({"entries": [{"key": library}], "shortcuts": [library]}),
+        json!({"entries": [{"key": "dest:live_tv"}]}),
+    ] {
+        let (status, answer) =
+            call(&app, put("/api/v1/home/layout", Some(&admin), body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {answer}");
+    }
+
+    // The household default places libraries the same way.
+    let (status, _) = call(&app, delete("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/default-layout",
+            Some(&admin),
+            json!({"entries": [{"key": "libraries", "hidden": true}], "shortcuts": ["dest:recordings"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["source"], "household", "{layout}");
+    assert_eq!(layout["libraries"][0]["place"], "off", "{layout}");
+    assert_eq!(layout["shortcuts"], json!(["dest:recordings"]), "{layout}");
+}
+
 /// §4: the grid filter, `tag:` search, saved rows, Home rows, and a delete
 /// that is refused while a row uses the tag.
 #[tokio::test]
@@ -29135,9 +29699,20 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         .iter()
         .map(|e| e["key"].as_str().expect("key"))
         .collect();
+    // The standard Home: the built-ins, then a row per library.
+    let mut standard: Vec<String> = plurx_core::curation::BUILTIN_HOME
+        .iter()
+        .map(|k| (*k).to_owned())
+        .collect();
+    standard.push(format!("library:{}", seed.lib));
+    assert_eq!(keys, standard, "{layout}");
+    assert_eq!(layout["shortcuts"], json!([]), "{layout}");
+    assert_eq!(layout["libraries"][0]["key"], standard[8], "{layout}");
+    assert_eq!(layout["libraries"][0]["scope"], "local", "{layout}");
+    assert_eq!(layout["libraries"][0]["place"], "row", "{layout}");
     assert_eq!(
-        keys,
-        plurx_core::curation::BUILTIN_HOME.to_vec(),
+        layout["destinations"],
+        json!(["dest:live_tv", "dest:recordings", "dest:channels"]),
         "{layout}"
     );
 

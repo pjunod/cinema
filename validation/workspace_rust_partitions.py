@@ -32,6 +32,9 @@ PREREQUISITES = ("fmt-check", "spike-lock-check", "lint", "test-socket-permissio
 RESTART_CHECK = "vodencode-restart-check"
 OUTPUT = workspace.ROOT / "target/validation/official-rust"
 PLAN = OUTPUT / "plan.json"
+# A test daemon's Unix socket below TMPDIR may have at most 103 characters in
+# all, so the scratch folder's name stays short.
+SCRATCH_PREFIX = "t"
 
 
 def partition(target: str) -> str:
@@ -78,24 +81,16 @@ def run_daemon_shard(executable: str, name: str, env: dict[str, str]) -> None:
     workspace.require(workspace.list_body(command, env) == selected_names,
                       f"Compiled libtest selection differs for {name}")
     print(f"{name}: running {len(selected)} of {len(inventory)} daemon cases", flush=True)
+    # A test may run itself again in a child that shares this output, and the
+    # child prints an outcome too. Only this process writes the log file.
+    log = OUTPUT / "daemon-libtest.log"
+    log.unlink(missing_ok=True)
+    subprocess.run([*command, "--format=pretty", "--logfile", str(log)], env=env, check=True)
     results = []
-    with subprocess.Popen([*command, "--format=pretty"], env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True) as process:
-        for line in process.stdout:
-            print(line, end="", flush=True)
-            match = store_shard.TEST_RESULT.fullmatch(line.rstrip("\n"))
-            if match:
-                case, result = match.groups()
-                # Pretty libtest output decorates expected panics, while
-                # discovery uses the undecorated test name.
-                if case not in selected_names:
-                    undecorated = case.removesuffix(" - should panic")
-                    if undecorated in selected_names:
-                        case = undecorated
-                results.append((case, result.split(",", 1)[0]))
-        return_code = process.wait()
-    if return_code:
-        raise subprocess.CalledProcessError(return_code, command)
+    for line in log.read_text().splitlines() if log.is_file() else ():
+        # `ok <case>`, `failed <case>`, `ignored <case>`, `ignored: <reason> <case>`
+        outcome, _, rest = line.partition(" ")
+        results.append((rest.rpartition(" ")[2], outcome.removesuffix(":")))
     workspace.require(len(results) == len(selected) and dict(results) == daemon_outcomes(selected, ignored),
                       f"Missing, duplicate or unexpected libtest outcomes for {name}")
     with (OUTPUT / "daemon-cases.json").open("x") as record:
@@ -146,7 +141,7 @@ def run_partition(name: str) -> None:
     OUTPUT.mkdir(parents=True, exist_ok=False)
     # Custody fixtures need the checkout's local disk. The container's
     # default /tmp can be on the overlay for any partition.
-    with tempfile.TemporaryDirectory(prefix=f"{name}-tmp-", dir=OUTPUT) as directory:
+    with tempfile.TemporaryDirectory(prefix=SCRATCH_PREFIX, dir=OUTPUT) as directory:
         require_custody_filesystem(directory)
         rust_units.require_test_disk(directory)
         env = {**os.environ, "TMPDIR": directory}
@@ -188,7 +183,13 @@ def verify(directory: Path) -> None:
                           all(receipt[field] == value for field, value in provenance.items()),
                           "Rust partition receipt belongs to another run, source or partition")
         receipts.append(receipt)
+    verify_receipts(receipts)
 
+
+def verify_receipts(receipts: list[dict]) -> None:
+    """Prove that the receipts of every partition ran each compiled test exactly once."""
+    workspace.require([receipt["partition"] for receipt in receipts] == list(PARTITIONS),
+                      "Missing, repeated or unordered Rust partition receipts")
     inventory = receipts[0]["inventory"]
     workspace.require(inventory and inventory == sorted(set(inventory)), "Invalid Cargo target inventory")
     daemon_inventory = None

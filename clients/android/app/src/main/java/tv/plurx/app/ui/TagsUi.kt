@@ -80,11 +80,13 @@ internal fun ItemTagsSection(vm: AppViewModel, itemId: Long) {
         tags = catchingUnlessCancelled { vm.itemTags(itemId) }.getOrDefault(emptyList())
     }
     if (tags.isNotEmpty()) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(if (LocalEncoreTouch.current) Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp) else Modifier, horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             tags.forEach { TagChip(it) }
         }
     }
-    TvOutlinedButton(onClick = { editing = true }) { Text("Tags…") }
+    // In Encore's sheet it is one more of the sheet's lines.
+    if (LocalEncoreTouch.current) EncoreSheetRow("Tags…", null, chosen = false) { editing = true }
+    else TvOutlinedButton(onClick = { editing = true }) { Text("Tags…") }
     if (editing) TagChecklistDialog(vm, itemId, tags, onTags = { tags = it }, onDismiss = { editing = false })
 }
 

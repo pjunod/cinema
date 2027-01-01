@@ -63,7 +63,9 @@ pub struct ToolSet {
 /// pooling, statistics and resume rules (`refit_mode.h`) and the composition
 /// it measures (`refit_compose.h`). Bump it whenever either changes what a
 /// run prints; [`REFIT_MODE_SOURCES`] makes a change to them fail a test
-/// until it is bumped and re-pinned.
+/// until it is bumped and re-pinned. Bump it too when the rule that pairs the
+/// two layers changes, there or in `segment_decode_render.c`: a stored pass
+/// names only this version as the rule it proved a title's pairing under.
 pub const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// Source hash reviewed for [`REFIT_MODE_VERSION`], computed over
 /// `refit_mode.h`, `refit_compose.h`, then `refit_picture.h`. The v3 mapping cross-check
@@ -78,9 +80,16 @@ pub const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// generic decode error; every run that completes prints the same lines.
 /// Re-pinned again without a bump when `--sparse` joined the mode: a run
 /// without it prints the same bytes (compared on two real titles' windows).
+/// Re-pinned for terminal drift diagnosis. A rejected picture can change
+/// the refusal class, while completed statistics and rendered output stay identical.
+/// Not bumped when the helpers' FFmpeg began to accept RPU padding it used to
+/// drop. Completed fits print the same lines, but a title already stored as
+/// refused for "fresh decoder-attached RPU required" keeps that refusal until
+/// its file changes or this version is bumped, which decodes every title in
+/// full. The owner's library held no refused title (0 of 41) on 2026-12-30.
 #[cfg(test)]
 pub(crate) const REFIT_MODE_SOURCES: &str =
-    "5ec95d093ff60fde3e278d652fbb32bac7b8e0abbb5270ac0aa0c3b3a9d30f8e";
+    "3f98d2927bd1f3691eb4605dd8f74825c9ebbe765fef54d1df213437923e04d8";
 
 /// The sparse pass's version (`--refit-stats … --sparse`, `refit_sparse.h`),
 /// which the quick F+ fit reads. Separate from [`REFIT_MODE_VERSION`], so a
@@ -92,7 +101,7 @@ pub const REFIT_SPARSE_VERSION: &str = "plurx-refit-sparse-v1";
 /// `refit_sparse.h`, `refit_mode.h`, `refit_compose.h`, then `refit_picture.h`.
 #[cfg(test)]
 pub(crate) const REFIT_SPARSE_SOURCES: &str =
-    "7b0fa9c712d8d8c25fbe8921f567c4349fe2cd018a31334ecb0ce6d1c65e869f";
+    "a0fff2f9eebea7f030139e7330c0d85fed5285fa04e2454199a086951e44ed54";
 
 /// The version of the picture a FEL qualification measures: the
 /// `pq-ccm001` reconstruction `segment_decode_render` exports and the
@@ -103,11 +112,12 @@ pub(crate) const REFIT_SPARSE_SOURCES: &str =
 /// what the reconstruction exports changes, or when what it refuses changes:
 /// a title whose metadata the renderer refused stores that refusal
 /// (`FelVerdict::refused`), and only a bump measures it again once a
-/// `require_content` check or the RPU parser accepts more.
+/// `require_content` check or the RPU parser accepts more. The same holds for
+/// a title whose layers do not match, if the helper ever learns to pair them.
 /// [`FEL_RECONSTRUCTION_SOURCES`] makes any change to its sources fail a test
 /// until someone decides which.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v4";
+pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v5";
 
 /// The reviewed FEL reconstruction's identity, whichever bundle carries it:
 /// what a reader with no captured tool set (the Picture row) keys a stored
@@ -127,6 +137,10 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// `pq-ccm001` bytes and refuses the same metadata is re-pinned without a
 /// bump. Re-pinned without a bump for the EL pairing exit status (4): the
 /// same bytes render and the same windows refuse, only with that status.
+/// Re-pinned again without a bump when a window whose enhancement layer does
+/// not restart with its base layer took that status: the enhancement decoder,
+/// or the key-frame check behind it, already refused every such window. The
+/// title pass pairs as before, so [`REFIT_MODE_VERSION`] stays too.
 /// Decoder evidence moved format selection into `dv_trace.h`. It still
 /// prefers VA-API, then planar ten-bit software, then refusal. The counters
 /// leave reconstruction and metadata acceptance unchanged.
@@ -149,9 +163,13 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// measured again. Re-pinned within v4 for faster MMR chroma, shared terms and
 /// then the tiled passes: the integers are the same (`run_fel_compose_parity.py`
 /// on an Apple and an Intel GPU: 188 pictures equal, 12 refused by both).
+/// Bumped to v5 because the helpers' FFmpeg refuses less metadata: it takes a
+/// whole zero byte before the RPU CRC and zeros after a CM v2.9 terminator.
+/// Pictures it already accepted render as before, but a title refused for such
+/// padding is measured again only on a bump, so every title is.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "37f9e4201cdfd6256a684ae1337782e33fa0743ba8fb21ba1d02ea9cc096f886";
+    "7272a9bdffe200b39b485656cdee89deadd02fe6b370c8aa6955e967b6ea24b4";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
@@ -161,7 +179,7 @@ pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
 /// waits for an executable no node has. [`TITLE_SCANNER_SOURCE_HISTORY`]
 /// holds one reviewed source hash per generation, so re-pinning the sources
 /// forces the advance.
-pub const TITLE_SCANNER_GENERATION: i64 = 4;
+pub const TITLE_SCANNER_GENERATION: i64 = 5;
 
 /// Title scanner digests whose settled verdicts the scanner built from this
 /// tree reproduces exactly. Title demand holding a complete aggregate such a
@@ -189,7 +207,25 @@ pub(crate) const TITLE_SCANNER_PREDECESSORS: &[&str] = &[
     // built in each dependency image held the same `scan_title` bytes
     // (`84523fa5…` on amd64), so the digest is unchanged and binding at
     // generation 4 keeps each title's revision without a reread.
+    //
+    // Generation 5 lists the amd64 scanner of generation 4 (executable
+    // `84523fa5…`, the one in every server build from 2026-12-20). The
+    // helpers' FFmpeg gained two RPU padding fixes, which changes the linked
+    // bytes but no result: `scan_title` only demuxes with FFmpeg and parses
+    // RPUs with libdovi, which is unchanged. Built in the old and new
+    // dependency images, both scanners printed the same bytes for 35 clips,
+    // every padding sample included. The arm64 and macOS scanners were not
+    // compared, so titles they bound are read again.
+    "2669236e2468864c0ba522719a68aad22f1df1d81694f0c2d185512271df42a6",
 ];
+/// [`TITLE_SCANNER_PREDECESSORS`] as the store's carry-forward takes it. Every
+/// caller that may rotate a title to this scanner carries these first.
+pub fn title_scanner_predecessors() -> Vec<String> {
+    TITLE_SCANNER_PREDECESSORS
+        .iter()
+        .map(|digest| (*digest).to_owned())
+        .collect()
+}
 /// One sha256 per generation, oldest first, of the scanner's whole input:
 /// `scan_title.c` and every local header it compiles in (`m7_title_census.h`,
 /// `coded_au.h`, `m7_limits.h`, `movie_source_io.h`, `title_constants.h`),
@@ -216,6 +252,10 @@ pub(crate) const TITLE_SCANNER_SOURCE_HISTORY: &[&str] = &[
     // for libplacebo; the scanner's own bytes are unchanged (see the
     // predecessor list).
     "8a9596976141eb839fe88d3badc30006bbd1656f31091eeff38ae6f9593a0e5a",
+    // Generation 5: the helpers' FFmpeg takes two upstream RPU padding fixes;
+    // the scanner's own sources and results are unchanged (see the
+    // predecessor list).
+    "27edb2d82017f70171cdf0d0e5d7577ae93ac3cc69c0a9153ba040fd9d81dfb9",
 ];
 
 #[cfg(any(test, feature = "test-support"))]
@@ -302,6 +342,14 @@ fn renderer_source_identity() -> String {
         (
             "dm_pq_tables.h",
             include_bytes!("../../../tools/dv_processing/dm_pq_tables.h"),
+        ),
+        (
+            "dovi-full-alignment-byte.patch",
+            include_bytes!("../../../tools/dv_processing/dovi-full-alignment-byte.patch"),
+        ),
+        (
+            "dovi-strip-zero-padding.patch",
+            include_bytes!("../../../tools/dv_processing/dovi-strip-zero-padding.patch"),
         ),
         (
             "dv_dm.h",

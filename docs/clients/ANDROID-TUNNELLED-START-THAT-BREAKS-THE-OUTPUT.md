@@ -74,6 +74,35 @@ as before. Once the device has sound again, the kind plays untunnelled.
 - The entry lasts until the system build changes, like every other entry, and
   nothing withdraws it sooner. Its cost when wrong is tunnelling for that
   kind, not sound.
-- The device was measured with the refusal written by hand (tunnelled hangs,
-  untunnelled plays, by position, rendered frames and the driver's write
-  counter; nobody listened). This rule itself has not run on the device.
+- Measured on the device on 2026-12-26: one tunnelled start hung, the rule
+  remembered it, and after the audio service restarted the kind played
+  untunnelled (by position, rendered frames and the driver's write counter;
+  nobody listened).
+- On that play the tunnelled output was still opened and closed again 0.2 s
+  later, because the request was turned off only once the tracks were known.
+  The selection itself now leaves a remembered kind untunnelled
+  (`RefusedTunnelingAudioRenderer`), so that output is not opened. The same
+  holds for a kind this playback refused itself and nothing remembers yet
+  (`TunnelingRefusals`): another kind of sound turns tunnelling back on, and
+  the viewer can return to the refused one. This part has not run on the
+  device.
+
+## An output that is only late
+
+A refused open is not always a device that cannot play the sound. On a Ugoos
+AM9 Pro (2026-12-27, build 2816) a seek took the picture away from a tunnelled
+E-AC-3 output that was still waiting for it. The driver held that output for
+2 s and refused every new one until then. Seven quick rewinds fell in that
+window, and the app moved a 4K Dolby Vision film to a 1080p conversion.
+
+- **Media3's retry.** Media3 holds its next try until no output is being
+  released. 1.10.1 lowers that count on the thread of the player that owned
+  the output, and the thread it makes itself ends some 20 ms before the
+  release runs. One closed player therefore left the count up for the life of
+  the process, and no refused open was tried again. `PlaybackThread` gives each
+  player a thread that ends after its last output is released.
+- **The app's judgement.** It waits for the same releases
+  (`AudioOutputReleases`), at most 3 s, before the 500 ms it leaves to Media3.
+  A driver that never lets go still reaches the ordinary recovery.
+
+This part has not run on the device.

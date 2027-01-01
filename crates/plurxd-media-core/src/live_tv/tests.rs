@@ -85,12 +85,24 @@ async fn a_viewer_source_probe_still_gives_up_after_two_seconds() {
 
 use super::guide::LiveTvProgramme;
 use super::*;
+use plurx_core::transcode::EncoderCaps;
 
 /// How long a test waits on an event before calling it a hang. It is not
 /// a latency promise: a loaded runner can take seconds to schedule the
 /// fixture processes these tests drive, and the tests assert on what
 /// happens, not on how quickly.
 const LIVE_TV_TEST_HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// Wait for an event some other task causes.
+async fn eventually(what: &str, happened: impl Fn() -> bool) {
+    tokio::time::timeout(LIVE_TV_TEST_HANG_GUARD, async {
+        while !happened() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never happened: {what}"));
+}
 
 async fn serve_once(response: Vec<u8>) -> (reqwest::Url, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -129,10 +141,19 @@ fn test_manager_and_transcode(
     root: &Path,
     system: SystemInfo,
 ) -> (Arc<LiveTvManager>, Arc<crate::transcode::TranscodeManager>) {
+    test_manager_with_encoders(root, system, EncoderCaps::default())
+}
+
+fn test_manager_with_encoders(
+    root: &Path,
+    system: SystemInfo,
+    encoders: EncoderCaps,
+) -> (Arc<LiveTvManager>, Arc<crate::transcode::TranscodeManager>) {
     test_manager_with_transcode(
         root,
         system,
         crate::serving_fence::ServingAuthority::always_ready(),
+        encoders,
     )
 }
 
@@ -140,15 +161,16 @@ fn test_manager_with_transcode(
     root: &Path,
     system: SystemInfo,
     serving: crate::serving_fence::ServingAuthority,
+    encoders: EncoderCaps,
 ) -> (Arc<LiveTvManager>, Arc<crate::transcode::TranscodeManager>) {
     use plurx_core::store::SqliteStore;
-    use plurx_core::transcode::{EncoderCaps, Pipeline};
+    use plurx_core::transcode::Pipeline;
 
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
     let transcode = Arc::new(crate::transcode::TranscodeManager::new(
         Arc::clone(&store),
         root.join("finite"),
-        EncoderCaps::default(),
+        encoders,
         Pipeline::Cpu,
     ));
     let manager = LiveTvManager::new(
@@ -314,6 +336,115 @@ async fn live_tv_running_work_ends_when_the_fence_closes_during_a_loss() {
     assert!(!authority.running(admitted));
 }
 
+/// A held request waits for what is left of the outage's grace, not a grace of
+/// its own, and one that arrives after the outage expired is refused at once
+/// for as long as authority stays lost.
+#[tokio::test(start_paused = true)]
+async fn a_live_tv_hold_ends_with_the_outage_and_not_a_grace_after_arrival() {
+    let grace = crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+    let second = Duration::from_secs(1);
+    let (fence, authority, _task) = live_tv_authority_under_test();
+    authority.hold_for_outage_resolution().await;
+    let admitted = authority.admit().expect("authority at start");
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    fence.validation_set_ready(false).await;
+    tokio::time::sleep(grace - second).await;
+    let arrived = tokio::time::Instant::now();
+    authority.hold_for_outage_resolution().await;
+    assert!(
+        arrived.elapsed() <= second + Duration::from_millis(5),
+        "held {:?}, past the outage's own expiry",
+        arrived.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(!authority.running(admitted), "the grace has run out");
+
+    for _ in 0..2 {
+        let arrived = tokio::time::Instant::now();
+        authority.hold_for_outage_resolution().await;
+        assert_eq!(
+            arrived.elapsed(),
+            Duration::ZERO,
+            "an expired outage has nothing left to wait for"
+        );
+        tokio::time::sleep(grace + second).await;
+    }
+
+    // Authority back, then a new loss: that one has a grace of its own.
+    fence.validation_set_ready(true).await;
+    tokio::time::sleep(grace + second).await;
+    fence.validation_set_ready(false).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let hold = authority.hold_for_outage_resolution();
+    tokio::pin!(hold);
+    assert!(
+        tokio::time::timeout(second, hold.as_mut()).await.is_err(),
+        "a new outage holds again"
+    );
+    fence.validation_set_ready(true).await;
+    hold.await;
+    assert!(authority.is_ready(), "released by the recovery");
+}
+
+/// A node that starts without quorum is in an outage like any other: a held
+/// request goes as soon as authority arrives, and once the grace has passed
+/// later ones are refused at once.
+#[tokio::test(start_paused = true)]
+async fn a_live_tv_hold_resolves_on_a_node_that_starts_without_authority() {
+    let grace = crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+    let early = Duration::from_millis(800);
+    for arrives in [true, false] {
+        let fence = crate::serving_fence::ServingFence::starting_without_authority_for_test();
+        let authority = LiveTvAuthority::new(fence.authority());
+        let _task = tokio::spawn(authority.clone().serving_fence_loop(fence.subscribe()));
+        let started = tokio::time::Instant::now();
+        let hold = tokio::spawn({
+            let authority = authority.clone();
+            async move { authority.hold_for_outage_resolution().await }
+        });
+        if arrives {
+            tokio::time::sleep(early).await;
+            fence.validation_set_ready(true).await;
+            hold.await.expect("hold");
+            assert!(started.elapsed() < early + Duration::from_millis(5));
+            assert!(authority.is_ready());
+        } else {
+            hold.await.expect("hold");
+            assert!(started.elapsed() >= grace);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let late = tokio::time::Instant::now();
+            authority.hold_for_outage_resolution().await;
+            assert_eq!(late.elapsed(), Duration::ZERO, "already expired");
+        }
+    }
+}
+
+/// After an expired outage, a recovery and a new loss that reach the loop as
+/// one notification are a new outage: the old `Expired` does not answer for
+/// it, and its recovery releases the hold.
+#[tokio::test(start_paused = true)]
+async fn an_expired_live_tv_outage_does_not_answer_for_the_next_one() {
+    let grace = crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+    let (fence, authority, _task) = live_tv_authority_under_test();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    fence.validation_set_ready(false).await;
+    tokio::time::sleep(grace + Duration::from_millis(5)).await;
+    fence.validation_set_ready(true).await;
+    fence.validation_set_ready(false).await;
+    let hold = authority.hold_for_outage_resolution();
+    tokio::pin!(hold);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), hold.as_mut())
+            .await
+            .is_err(),
+        "the new outage is not over"
+    );
+    fence.validation_set_ready(true).await;
+    hold.await;
+    assert!(authority.is_ready());
+}
+
 /// The running session's own fence, through a loss inside the grace and
 /// one that outlasts it: kept and answered retryably first, ended after.
 #[tokio::test]
@@ -323,8 +454,13 @@ async fn a_loss_inside_the_grace_keeps_the_session_and_refuses_requests_retryabl
     let root = crate::test_tempdir().expect("scratch root");
     let fence =
         crate::serving_fence::ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
-    let manager =
-        test_manager_with_transcode(root.path(), SystemInfo::default(), fence.authority()).0;
+    let manager = test_manager_with_transcode(
+        root.path(),
+        SystemInfo::default(),
+        fence.authority(),
+        EncoderCaps::default(),
+    )
+    .0;
     seed_test_config(&manager).await;
     let session = test_session(root.path().join("live-tv-serving-grace"), 1);
     manager
@@ -411,92 +547,7 @@ fn test_encode_delivery(height: u16) -> LiveDeliveryPlan {
 }
 
 fn test_session(directory: PathBuf, generation: i64) -> Arc<LiveTvSession> {
-    let now = tokio::time::Instant::now();
-    Arc::new(LiveTvSession {
-        capability: format!(
-            "ltv1.{}.{}",
-            base64url_encode(b"node-a"),
-            uuid::Uuid::new_v4()
-        ),
-        activation_token: uuid::Uuid::new_v4().to_string(),
-        request: LiveTvStartRequest {
-            expected_owner_node_id: "node-a".into(),
-            source_node_id: "node-a".into(),
-            user_id: 1,
-            user_name: "viewer".into(),
-            // `.simple()`, because that is the only spelling on the wire:
-            // 32 lower-case hex, whether a client minted it or the ingress
-            // did. A fixture carrying a hyphenated UUID is a fixture that
-            // cannot reproduce a real start, and that is how the owner's
-            // version-4 rule survived being wrong.
-            request_id: uuid::Uuid::new_v4().simple().to_string(),
-            channel_id: "7.1".into(),
-            config_generation: generation,
-            source_serving_generation: 0,
-            playback: None,
-            split_ingress: true,
-            client: None,
-        },
-        channel: LiveTvChannel {
-            id: "7.1".into(),
-            guide_number: "7.1".into(),
-            guide_name: "Test".into(),
-            favorite: false,
-            drm: false,
-            support: LiveTvChannelSupport::Ready,
-            hd: None,
-            video_codec: None,
-            audio_codec: None,
-            source_format: None,
-        },
-        device_id: "fixture-device".into(),
-        output: StdMutex::new(LiveTvOutput {
-            container: "hls".into(),
-            video: "h264".into(),
-            audio: "aac".into(),
-            height: 720,
-        }),
-        delivery: StdMutex::new(None),
-        device_ipv4: None,
-        owner_serving_generation: 0,
-        started: now,
-        directory,
-        cancel: CancellationToken::new(),
-        changed: tokio::sync::Notify::new(),
-        startup_waiters: AtomicUsize::new(0),
-        worker: StdMutex::new(None),
-        split_projection: tokio::sync::Mutex::new(split::Projection::default()),
-        resource_admission: Arc::new(tokio::sync::Semaphore::new(LOCAL_RESOURCE_CONCURRENCY)),
-        process: tokio::sync::Mutex::new(None),
-        decoder_unavailable: Arc::new(AtomicBool::new(false)),
-        source_format_changed: Arc::new(AtomicBool::new(false)),
-        encoder_diagnostic: Arc::new(StdMutex::new(None)),
-        source_format: Arc::new(StdMutex::new(None)),
-        source_format_expires_at: Arc::new(AtomicI64::new(0)),
-        tuner_bytes: Arc::new(AtomicU64::new(0)),
-        codec_qualification_counted: AtomicBool::new(false),
-        state: StdMutex::new(LiveTvSessionState {
-            phase: LiveTvSessionPhase::Active,
-            startup: None,
-            activated: true,
-            provisional_at: Some(now),
-            last_touch: now,
-            last_progress: now,
-            newest_listed: None,
-            media_sequence: 0,
-            publication: None,
-            output_progress: LiveTvOutputProgress::default(),
-            encoder: "software".into(),
-            error: None,
-            terminal_error: None,
-            cleanup: None,
-        }),
-        signal_cache: tokio::sync::Mutex::new(None),
-        transport: StdMutex::new(None),
-        seat_reserved: AtomicBool::new(false),
-        start_counted: AtomicBool::new(false),
-        consumer: StdMutex::new(None),
-    })
+    fixture::session("node-a", directory, generation)
 }
 
 /// Put a session in the registry under a public identity, and give it the
@@ -2305,6 +2356,24 @@ async fn start_path_fixture_for_node(
     lineup_gate: usize,
     node: &str,
 ) -> (Arc<LiveTvManager>, FixtureTuner) {
+    let (manager, _, tuner) =
+        start_path_fixture_with_encoders(root, ffmpeg, lineup_gate, node, EncoderCaps::default())
+            .await;
+    (manager, tuner)
+}
+
+#[cfg(unix)]
+async fn start_path_fixture_with_encoders(
+    root: &Path,
+    ffmpeg: &str,
+    lineup_gate: usize,
+    node: &str,
+    encoders: EncoderCaps,
+) -> (
+    Arc<LiveTvManager>,
+    Arc<crate::transcode::TranscodeManager>,
+    FixtureTuner,
+) {
     let ffmpeg_path = root.join("fake-ffmpeg");
     crate::write_test_executable(&ffmpeg_path, format!("#!/bin/sh\n{ffmpeg}\n"), 0o755);
     let ffprobe_path = root.join("fake-ffprobe");
@@ -2319,7 +2388,7 @@ async fn start_path_fixture_for_node(
         ffprobe: ffprobe_path.to_string_lossy().into_owned(),
         ..SystemInfo::default()
     };
-    let mut manager = test_manager_with_system(root, system);
+    let (mut manager, transcode) = test_manager_with_encoders(root, system, encoders);
     Arc::get_mut(&mut manager).expect("unique manager").node_id = node.into();
     seed_test_config(&manager).await;
     let (client, mut tuner) = fixture_tuner(lineup_gate).await;
@@ -2337,7 +2406,7 @@ async fn start_path_fixture_for_node(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }));
-    (manager, tuner)
+    (manager, transcode, tuner)
 }
 
 const PROBED_480: &str = r#"{"streams":[{"codec_type":"video","codec_name":"mpeg2video","width":720,"height":480,"field_order":"tt"},{"codec_type":"audio","codec_name":"ac3","channels":2}]}"#;
@@ -2902,6 +2971,382 @@ async fn a_warm_restart_holds_its_tuner_seat_through_a_slow_reap() {
         "the restart kept its tuner"
     );
     manager.shutdown().await.expect("shutdown");
+}
+
+/// A probe answer for one progressive picture with stereo AAC.
+fn probed(codec: &str, width: u16, height: u16, rate: u16) -> String {
+    serde_json::json!({"streams": [
+        {"codec_type": "video", "codec_name": codec, "profile": "High", "width": width,
+         "height": height, "field_order": "progressive", "pix_fmt": "yuv420p",
+         "avg_frame_rate": format!("{rate}/1")},
+        {"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000", "channels": 2}
+    ]})
+    .to_string()
+}
+
+fn one_hardware_encoder() -> EncoderCaps {
+    EncoderCaps {
+        nvenc: true,
+        ..EncoderCaps::default()
+    }
+}
+
+/// A player that copies H.264 High up to 720p30 and takes 60 frames a second
+/// only as constrained baseline.
+fn h264_player() -> crate::live_tv_delivery::LivePlaybackRequest {
+    serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "caps": {
+            "v": 2,
+            "video": [
+                {"codec": "h264", "profiles": ["high"], "max_width": 1280, "max_height": 720,
+                 "present": ["sdr"], "max_frame_rate": {"numerator": 30, "denominator": 1}},
+                {"codec": "h264", "profiles": ["constrainedbaseline"], "max_width": 1280,
+                 "max_height": 720, "present": ["sdr"]}
+            ],
+            "audio": ["aac"], "containers": ["mpegts"], "transports": ["hls"]
+        },
+        "hls_formats": [{"container": "mpegts", "video": "h264", "audio": "aac"}],
+        "video_limits": [
+            {"codec": "h264", "profile": "high", "max_width": 1280, "max_height": 720,
+             "max_frame_rate": {"num": 30, "den": 1}},
+            {"codec": "h264", "profile": "constrainedbaseline", "max_width": 1280,
+             "max_height": 720, "max_frame_rate": {"num": 60, "den": 1}}
+        ],
+        "audio_limits": [{"codec": "aac", "max_channels": 2}]
+    }))
+    .expect("player")
+}
+
+/// A warm start stopped between the reap of its wrong FFmpeg and its new plan.
+#[cfg(unix)]
+struct HeldWarmRestart {
+    manager: Arc<LiveTvManager>,
+    transcode: Arc<crate::transcode::TranscodeManager>,
+    start: tokio::task::JoinHandle<Result<LiveTvProvisional, LiveTvError>>,
+    _tuner: FixtureTuner,
+}
+
+#[cfg(unix)]
+impl HeldWarmRestart {
+    /// One hardware session and `threads` software threads. The channel was
+    /// last tuned as `cached` and now probes as `now`.
+    async fn new(
+        root: &Path,
+        encoders: EncoderCaps,
+        threads: &str,
+        playback: Option<crate::live_tv_delivery::LivePlaybackRequest>,
+        cached: &str,
+        now: &str,
+    ) -> Self {
+        let (manager, transcode, tuner) = start_path_fixture_with_encoders(
+            root,
+            &publishing_ffmpeg(root, false),
+            1,
+            "node-a",
+            encoders,
+        )
+        .await;
+        manager
+            .store
+            .put_settings(&[
+                (keys::MAX_HW_SESSIONS, "1"),
+                (keys::SW_POOL_THREADS, threads),
+            ])
+            .await
+            .expect("pool sizes");
+        std::fs::write(root.join("probe.json"), cached).expect("cached format");
+        watch_once_cold(&manager).await;
+        std::fs::write(root.join("probe.json"), now).expect("new format");
+        manager.hold_warm_restarts.send_replace(true);
+        let mut request = fixture_request(2);
+        request.playback = playback;
+        let start = spawn_start(&manager, request);
+        eventually("the warm start reaches its restart", || {
+            assert!(!start.is_finished(), "the warm start never disagreed");
+            manager.warm_restarts_held.load(Ordering::Acquire) > 0
+        })
+        .await;
+        Self {
+            manager,
+            transcode,
+            start,
+            _tuner: tuner,
+        }
+    }
+
+    /// (hardware slots, software threads) reserved now.
+    fn pools(&self) -> (usize, usize) {
+        let pool = self.transcode.original_legacy_drain_counts().0;
+        (pool.hardware_used, pool.software_used)
+    }
+
+    async fn finish(&mut self) -> Result<LiveTvProvisional, LiveTvError> {
+        self.manager.hold_warm_restarts.send_replace(false);
+        tokio::time::timeout(LIVE_TV_TEST_HANG_GUARD, &mut self.start)
+            .await
+            .expect("restart deadline")
+            .expect("restart task")
+    }
+
+    fn encoder(&self) -> String {
+        let rows = self.manager.activities();
+        assert_eq!(rows.len(), 1);
+        rows[0].encoder.clone()
+    }
+}
+
+/// With one hardware session allowed, the restart used to give its encoder
+/// back before asking for it again, and whoever asked in between had it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_keeps_its_hardware_slot_from_a_competing_start() {
+    let root = crate::test_tempdir().expect("root");
+    let mut held = HeldWarmRestart::new(
+        root.path(),
+        one_hardware_encoder(),
+        "16",
+        None,
+        PROBED_480,
+        PROBED_H264_180,
+    )
+    .await;
+    let competitor = held
+        .manager
+        .encoding
+        .admit_live_tv(1080, "h264", None, 720, false, Duration::ZERO)
+        .await;
+    assert!(
+        !matches!(&competitor, Ok(admission) if admission.encoder == Encoder::Nvenc),
+        "the slot is still the first viewer's"
+    );
+    // Asked again now, the restart would be sent to software.
+    held.manager
+        .store
+        .put_settings(&[(keys::MAX_HW_SESSIONS, "0")])
+        .await
+        .expect("no hardware for new starts");
+    held.finish().await.expect("restarted start");
+    assert_eq!(held.encoder(), Encoder::Nvenc.label());
+    assert_eq!(held.pools().0, 1);
+    drop(competitor);
+    held.manager.shutdown().await.expect("shutdown");
+    assert_eq!(held.pools(), (0, 0));
+}
+
+/// Same picture, other audio: the software ask is unchanged, so the threads
+/// stay with the viewer that holds them.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_with_the_same_ask_keeps_its_software_threads() {
+    let root = crate::test_tempdir().expect("root");
+    let stereo = PROBED_480;
+    let mono = PROBED_480.replace("\"channels\":2", "\"channels\":1");
+    let mut held = HeldWarmRestart::new(
+        root.path(),
+        EncoderCaps::default(),
+        "2",
+        None,
+        stereo,
+        &mono,
+    )
+    .await;
+    assert_eq!(held.pools(), (0, 2));
+    assert!(
+        held.manager
+            .encoding
+            .admit_live_tv(480, "mpeg2video", None, 480, false, Duration::ZERO)
+            .await
+            .is_err(),
+        "the pool is spent by the first viewer"
+    );
+    held.finish().await.expect("restarted start");
+    assert_eq!(held.pools(), (0, 2));
+    held.manager.shutdown().await.expect("shutdown");
+    assert_eq!(held.pools(), (0, 0));
+}
+
+/// Two threads were weighed for 480 lines. A 720-line picture weighs three,
+/// and the pool has only three: the old ones go back before the new ask.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_with_a_larger_picture_asks_again_at_the_new_weight() {
+    let root = crate::test_tempdir().expect("root");
+    let mut held = HeldWarmRestart::new(
+        root.path(),
+        EncoderCaps::default(),
+        "3",
+        None,
+        PROBED_480,
+        &probed("h264", 1280, 720, 30),
+    )
+    .await;
+    assert_eq!(held.pools(), (0, 2));
+    held.finish().await.expect("restarted start");
+    assert_eq!(held.pools(), (0, 3));
+    held.manager.shutdown().await.expect("shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_that_can_copy_gives_its_encoder_back() {
+    let root = crate::test_tempdir().expect("root");
+    let mut held = HeldWarmRestart::new(
+        root.path(),
+        one_hardware_encoder(),
+        "16",
+        Some(h264_player()),
+        &probed("mpeg2video", 1280, 720, 30),
+        &probed("h264", 1280, 720, 30),
+    )
+    .await;
+    assert_eq!(held.pools(), (1, 0));
+    held.finish().await.expect("restarted start");
+    assert_eq!(held.encoder(), "copy/remux");
+    assert_eq!(held.pools(), (0, 0));
+    held.manager.shutdown().await.expect("shutdown");
+}
+
+/// Constrained baseline is encoded in software, so a hardware slot is no use
+/// to it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_that_needs_constrained_baseline_gives_its_hardware_back() {
+    let root = crate::test_tempdir().expect("root");
+    let mut held = HeldWarmRestart::new(
+        root.path(),
+        one_hardware_encoder(),
+        "16",
+        Some(h264_player()),
+        &probed("mpeg2video", 1280, 720, 30),
+        &probed("mpeg2video", 1280, 720, 60),
+    )
+    .await;
+    assert_eq!(held.pools(), (1, 0));
+    held.finish().await.expect("restarted start");
+    assert_eq!(held.encoder(), Encoder::Software.label());
+    assert_eq!(held.pools(), (0, 3));
+    held.manager.shutdown().await.expect("shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_that_is_cancelled_or_fails_gives_its_encoder_back() {
+    for cancelled in [true, false] {
+        let root = crate::test_tempdir().expect("root");
+        let mut held = HeldWarmRestart::new(
+            root.path(),
+            one_hardware_encoder(),
+            "16",
+            None,
+            PROBED_480,
+            PROBED_H264_180,
+        )
+        .await;
+        assert_eq!(held.pools(), (1, 0));
+        let session = held
+            .manager
+            .registry
+            .lock()
+            .expect("registry")
+            .sessions
+            .values()
+            .next()
+            .cloned()
+            .expect("held session");
+        if cancelled {
+            session.cancel.cancel();
+        } else {
+            // The restart cannot empty its scratch directory.
+            std::fs::remove_dir_all(&session.directory).expect("scratch");
+            std::fs::write(&session.directory, b"not a directory").expect("obstruction");
+        }
+        assert!(held.finish().await.is_err());
+        eventually("the session leaves", || {
+            held.manager.activities().is_empty()
+        })
+        .await;
+        assert_eq!(held.pools(), (0, 0), "cancelled: {cancelled}");
+        assert_eq!(ffmpeg_spawns(root.path()).len(), 2, "nothing restarted");
+    }
+}
+
+/// The wrong FFmpeg's exit is not confirmed: it may still be encoding, so its
+/// admission stays with it instead of going to a replacement.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_without_a_confirmed_reap_leaves_the_encoder_with_the_old_process() {
+    let root = crate::test_tempdir().expect("root");
+    let (manager, transcode, _tuner) = start_path_fixture_with_encoders(
+        root.path(),
+        &publishing_ffmpeg(root.path(), false),
+        1,
+        "node-a",
+        one_hardware_encoder(),
+    )
+    .await;
+    let hardware = || transcode.original_legacy_drain_counts().0.hardware_used;
+    std::fs::write(root.path().join("probe.json"), PROBED_480).expect("probe answer");
+    watch_once_cold(&manager).await;
+    std::fs::write(root.path().join("probe.json"), PROBED_H264_180).expect("new format");
+    manager.withhold_reaps.store(true, Ordering::Release);
+    tokio::time::timeout(
+        LIVE_TV_TEST_HANG_GUARD,
+        manager.start_local(fixture_request(2)),
+    )
+    .await
+    .expect("start deadline")
+    .expect_err("the restart is refused");
+    eventually("the session leaves", || manager.activities().is_empty()).await;
+    assert_eq!(ffmpeg_spawns(root.path()).len(), 2, "nothing restarted");
+    assert_eq!(manager.unreaped_processes(), 1);
+    assert_eq!(hardware(), 1, "the unconfirmed process keeps its slot");
+    confirm_orphans(&manager).await;
+    assert_eq!(hardware(), 0);
+}
+
+/// Which held admissions cover which new ask. One that does not cover it is
+/// released by the refusal itself.
+#[test]
+fn only_a_pure_hardware_admission_covers_a_changed_ask() {
+    let asked = LiveAdmissionAsk {
+        source_height: 480,
+        codec: "mpeg2video".into(),
+        hdr: None,
+        target_height: 480,
+        constrained_baseline: false,
+    };
+    let taller = LiveAdmissionAsk {
+        source_height: 720,
+        target_height: 720,
+        ..asked.clone()
+    };
+    let baseline = LiveAdmissionAsk {
+        constrained_baseline: true,
+        ..asked.clone()
+    };
+    for (encoder, threads, wanted, covers) in [
+        (Encoder::Nvenc, None, Some(&asked), true),
+        (Encoder::Nvenc, None, Some(&taller), true),
+        (Encoder::Nvenc, None, Some(&baseline), false),
+        (Encoder::Nvenc, None, None, false),
+        // Hardware encode with reserved CPU for its decode.
+        (Encoder::Nvenc, Some(2), Some(&asked), true),
+        (Encoder::Nvenc, Some(2), Some(&taller), false),
+        (Encoder::Software, Some(2), Some(&asked), true),
+        (Encoder::Software, Some(2), Some(&taller), false),
+        (Encoder::Software, None, Some(&taller), false),
+        (Encoder::Software, Some(2), None, false),
+    ] {
+        let permit = Arc::new(());
+        let kept = CarriedAdmission {
+            asked: asked.clone(),
+            admission: LiveVideoAdmission::new(encoder, threads, Arc::clone(&permit)),
+        }
+        .covering(wanted);
+        assert_eq!(kept.is_some(), covers, "{encoder:?} {threads:?} {wanted:?}");
+        assert_eq!(Arc::strong_count(&permit), 1 + usize::from(covers));
+    }
 }
 
 /// Plan L-02 §5.3: the warm FFmpeg is fed from the tuner's first byte,
@@ -4844,6 +5289,29 @@ async fn run_session_to_its_end(manager: &Arc<LiveTvManager>, session: &Arc<Live
     .await;
 }
 
+/// An FFmpeg stand-in that outlives the test unless it is killed.
+fn sleeping_child() -> (tokio::process::Child, crate::process_control::ChildJob) {
+    let mut command = tokio::process::Command::new("sleep");
+    command.arg("60");
+    crate::process_control::spawn_job_owned(
+        &mut command,
+        crate::process_control::ChildWork::realtime("Live TV test child"),
+    )
+    .expect("child")
+}
+
+/// Let the kernel confirm every withheld exit, and settle the orphans.
+async fn confirm_orphans(manager: &LiveTvManager) {
+    manager.withhold_reaps.store(false, Ordering::Release);
+    manager
+        .drain_orphans(
+            |_| true,
+            tokio::time::Instant::now() + LIVE_TV_TEST_HANG_GUARD,
+        )
+        .await
+        .expect("orphans settled");
+}
+
 fn orphan_gauges(manager: &LiveTvManager) -> (u64, u64) {
     (
         manager.metrics.orphans[0].load(Ordering::Acquire),
@@ -4887,13 +5355,7 @@ async fn a_failed_cleanup_retires_the_session_and_keeps_the_child_until_reaped()
         admitted_threads > idle_threads,
         "the fixture admission holds threads"
     );
-    let mut command = tokio::process::Command::new("sleep");
-    command.arg("30");
-    let (child, job) = crate::process_control::spawn_job_owned(
-        &mut command,
-        crate::process_control::ChildWork::realtime("Live TV test child"),
-    )
-    .expect("child");
+    let (child, job) = sleeping_child();
     let pid = child.id().expect("child pid");
     *session.process.lock().await = Some(LiveTvProcess {
         child,
@@ -4973,6 +5435,65 @@ async fn a_failed_cleanup_retires_the_session_and_keeps_the_child_until_reaped()
             .expect("drain after reap"),
         0
     );
+}
+
+/// A copied picture holds no encoder permit, so an FFmpeg whose exit is not
+/// confirmed shows in no pool once its session has left the registry. The
+/// drain reads `activities`, then `unreaped_processes`: stopped between the
+/// handover and the retirement, both show it, and afterwards the second still
+/// does until the reap, so no instant lies between them.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unconfirmed_copy_process_is_counted_from_before_its_session_leaves_until_the_reap() {
+    let root = crate::test_tempdir().expect("orphan root");
+    let (manager, transcode) = test_manager_and_transcode(root.path(), SystemInfo::default());
+    let session = test_session(manager.scratch_root.join("live-tv-copy-orphan"), 1);
+    tokio::fs::create_dir_all(&session.directory)
+        .await
+        .expect("session scratch");
+    let idle_threads = transcode.test_software_threads_in_use();
+    let (child, job) = sleeping_child();
+    *session.process.lock().await = Some(LiveTvProcess {
+        child,
+        sink: None,
+        _job: job,
+        _admission: None,
+        stderr: None,
+    });
+    manager.withhold_reaps.store(true, Ordering::Release);
+    manager.hold_orphan_retirement.send_replace(true);
+    assert_eq!(manager.unreaped_processes(), 0);
+
+    let observed = async {
+        eventually("the unconfirmed process reaches the orphan owner", || {
+            manager.unreaped_processes() > 0
+        })
+        .await;
+        let listed = manager.activities().len();
+        manager.hold_orphan_retirement.send_replace(false);
+        listed
+    };
+    let (listed, ()) = tokio::join!(observed, run_session_to_its_end(&manager, &session));
+    assert_eq!(
+        listed, 1,
+        "the orphan is counted while its session is still listed"
+    );
+    assert!(manager.activities().is_empty(), "the session left");
+    assert_eq!(
+        transcode.test_software_threads_in_use(),
+        idle_threads,
+        "no pool shows a copy session"
+    );
+    assert_eq!(manager.unreaped_processes(), 1);
+    manager.retry_orphans().await;
+    assert_eq!(
+        manager.unreaped_processes(),
+        1,
+        "a retry without a confirmed exit changes nothing"
+    );
+
+    confirm_orphans(&manager).await;
+    assert_eq!(manager.unreaped_processes(), 0);
 }
 
 /// The scratch half of the same handoff: the directory could not be
@@ -5541,6 +6062,58 @@ async fn live_hevc_copy_preserves_leading_picture_timestamps() {
             pts.windows(2)
                 .all(|pair| matches!(pair[1] - pair[0], 1501 | 1502)),
             "split={split_av}: expected continuous 60000/1001 Hz video at a 90 kHz timescale"
+        );
+    }
+}
+
+/// The status names the profile the running FFmpeg command pins: the last
+/// `-profile:v` wins, and no `-profile:v` means no reported value.
+#[tokio::test]
+async fn live_status_reports_the_video_profile_its_command_pins() {
+    let system = SystemInfo {
+        ffmpeg: "/fixture/ffmpeg".to_owned(),
+        ..SystemInfo::default()
+    };
+    for (encoder, constrained_baseline, pinned, reported) in [
+        (Encoder::Software, false, Some("high"), Some("high")),
+        (
+            Encoder::Software,
+            true,
+            Some("baseline"),
+            Some("constrainedbaseline"),
+        ),
+        (Encoder::Nvenc, false, None, None),
+    ] {
+        let mut delivery = test_encode_delivery(720);
+        delivery.constrained_baseline = constrained_baseline;
+        let plan = LiveTvTranscodePlan::new(&system, delivery.clone(), Some(encoder), None)
+            .expect("prepare live-TV plan");
+        let command = live_ffmpeg_command(&system, &plan, Path::new("/fixture/live"))
+            .expect("build live-TV command");
+        let arguments = command
+            .as_std()
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let last = arguments
+            .windows(2)
+            .rev()
+            .find(|pair| pair[0] == "-profile:v")
+            .map(|pair| pair[1].as_str());
+        assert_eq!(last, pinned, "{encoder:?}");
+
+        let session = test_session(PathBuf::from("/fixture/live"), 1);
+        session.state.lock().expect("state").encoder = encoder.label().to_owned();
+        session.set_delivery(delivery);
+        let video = session
+            .status("node-a")
+            .sent_stream
+            .and_then(|sent| sent.video)
+            .expect("sent video");
+        assert_eq!(
+            video.profile.map(|profile| profile.value).as_deref(),
+            reported,
+            "{encoder:?}"
         );
     }
 }
@@ -9041,7 +9614,7 @@ async fn idle_live_tv_loops_look_through_the_applied_view() {
             .is_none(),
         "an idle tick takes no Store configuration read"
     );
-    assert!(!super::dvr::recordings_library_viewed_ours(&applied, "node-a").await);
+    assert!(!super::dvr::recordings_library_viewed_on(&applied).await);
 
     let (viewed, _) = crate::live_tv::viewed_configs(&applied, "node-a")
         .await

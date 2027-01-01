@@ -338,12 +338,21 @@ struct SharedProgressOrder {
     }
 }
 
+/// What the viewer asked for when a playback was first prepared. A plan only
+/// keeps what became of it: nothing said reads as Off there, and Auto as Original.
+struct SharedPlaybackAsk: Equatable {
+    let selection: PrePlaySelection
+    let quality: PlaybackQuality
+}
+
 /// An initial Shared subject has no numeric Local item or file identity.
 struct SharedPlaybackSubject {
     let context: PlaybackFileContext
     let title: String
     let resumeMs: Int64
     let watchSequence: Int64
+    /// Nil once the playback has changed since it was prepared.
+    var asked: SharedPlaybackAsk? = nil
     func validate() throws {
         guard context.sessionId == nil, let reference = context.reference,
               let revision = context.revision, title.utf8.count <= 4096,

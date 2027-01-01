@@ -95,7 +95,14 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // The nearby table of device sign-ins checks its committed shape: one more.
     // `settings_with_prefix` lists the sharing key holder's share records,
     // which its caller changes and removes: one more.
-    ("hiqlite.rs", 134),
+    // Deleting an account reads the adaptive ledger's shape and whether the
+    // account has history in it; a refusal reads whether playback is open. The
+    // deleted account ID mark checks its shape and marker: five more.
+    // The queue upkeep command checks its committed statements: one more.
+    // The trigger that settles an answered request's waiter checks its text.
+    // The table of lost Dolby Vision conversions checks its committed shape:
+    // one more.
+    ("hiqlite.rs", 142),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -133,9 +140,12 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // DV packet sample (E-5738724726): that walk's cursor page, one more.
     // Authored HDR10+ (E-A5CB6B03B7): the check's candidate page: one more.
     // Fresh index files (E-D92D1C5E0C): discovery's committed fresh list: one more.
-    // Title logos: the item page's authority fallback and the backfill page: two more.
+    // Title logos: the item page's and Home's authority fallbacks and the
+    // backfill page: three more.
     // The audio sample-entry backfill's candidate page: one more.
-    ("hiqlite_media.rs", 85),
+    // Series identity: the scanner's candidate shows by provider ID or title,
+    // read before it creates one: one more.
+    ("hiqlite_media.rs", 87),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
@@ -621,6 +631,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("hdr10plus_generated_shape", STARTUP),
     ("hdr10plus_authored_shape", STARTUP),
     ("title_logos_shape", STARTUP),
+    ("user_identity_shape", STARTUP),
     ("fragment_index_fresh_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),
@@ -636,10 +647,13 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("subtitle_translation_index_count", STARTUP),
     ("has_waiter_consumer_index", STARTUP),
     ("has_maintenance_indexes", STARTUP),
+    ("has_queue_upkeep", STARTUP),
+    ("has_analysis_ready_interest", STARTUP),
     ("reader_turn_schema", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
     ("dv_active_area_schema", STARTUP),
+    ("dv_lost_conversions_schema", STARTUP),
     ("dv_m7_attempt_schema", STARTUP),
     ("dv_m7_outcome_schema", STARTUP),
     ("dv_m7_supersession_schema", STARTUP),

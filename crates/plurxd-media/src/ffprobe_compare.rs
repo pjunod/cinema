@@ -410,6 +410,32 @@ fn rendered_probe_field(key: &str, inside_tags: bool) -> &'static str {
         .unwrap_or("<unknown-field>")
 }
 
+/// The length of the field path at the start of `text`, when `text` starts with
+/// a difference as [`ProbeComparison::rendered_differences`] writes it: a path
+/// of the comparison's own field names and list positions, then its kind. A
+/// caller that withholds pathnames can let it through.
+pub fn leading_rendered_probe_path(text: &str) -> Option<usize> {
+    let (path, rest) = text.split_once(' ')?;
+    let known = path.strip_prefix('/')?.split('/').all(|segment| {
+        matches!(segment, "<field>" | "<unknown-field>" | "language")
+            || KNOWN_PROBE_FIELDS.contains(&segment)
+            || (!segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()))
+    });
+    let kind = rest
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default();
+    let explained = [
+        ProbeDifferenceKind::Missing,
+        ProbeDifferenceKind::Value,
+        ProbeDifferenceKind::Type,
+        ProbeDifferenceKind::Length,
+    ]
+    .iter()
+    .any(|known| known.as_str() == kind);
+    (known && explained).then_some(path.len())
+}
+
 fn rendered_probe_path(segments: &[String]) -> String {
     let mut path = String::new();
     for segment in segments {

@@ -12,6 +12,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,10 +21,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import retrofit2.HttpException
+import tv.plurx.app.ui.components.qualityFacts
+import tv.plurx.app.ui.components.MediaFact
+import tv.plurx.app.data.asFile
 import java.io.IOException
 import java.net.URI
 import tv.plurx.app.data.ItemAnnotations
 import tv.plurx.app.data.Picture
+import tv.plurx.app.data.libraryChannelGuide
 import tv.plurx.app.data.OffloadAnswer
 import tv.plurx.app.data.RetainOutputReq
 import tv.plurx.app.data.offloadAnswerOrThrow
@@ -33,7 +38,6 @@ import tv.plurx.app.data.Caps
 import tv.plurx.app.data.CapabilitySnapshot
 import tv.plurx.app.data.DecisionCapsReq
 import tv.plurx.app.data.Appearance
-import tv.plurx.app.data.HomeGrouping
 import tv.plurx.app.data.PlaybackQuality
 import tv.plurx.app.data.OfflineNetwork
 import tv.plurx.app.data.OfflineQuality
@@ -46,6 +50,7 @@ import tv.plurx.app.data.CreateSessionReq
 import tv.plurx.app.data.Decision
 import tv.plurx.app.data.ClusterFailover
 import tv.plurx.app.data.ClusterNode
+import tv.plurx.app.data.chosenServerName
 import tv.plurx.app.data.DiscoveredCluster
 import tv.plurx.app.data.DiscoveredServer
 import tv.plurx.app.data.Features
@@ -90,7 +95,11 @@ import tv.plurx.app.player.PlaybackClientLog
 import tv.plurx.app.player.postPlaybackClientLog
 import tv.plurx.app.player.normalizedPlaybackMethod
 import tv.plurx.app.data.ProgressReq
+import tv.plurx.app.data.HomeEditor
+import tv.plurx.app.data.HomeLayoutBody
 import tv.plurx.app.data.HomeRows
+import tv.plurx.app.data.sharedRowKeys
+import tv.plurx.app.data.sharedTileKeys
 import tv.plurx.app.data.Tag
 import tv.plurx.app.data.TagCatalog
 import tv.plurx.app.data.TagIdsBody
@@ -99,6 +108,8 @@ import tv.plurx.app.data.Session
 import tv.plurx.app.data.ServerDiscovery
 import tv.plurx.app.data.Server
 import tv.plurx.app.data.SettingsStore
+import tv.plurx.app.data.SharedItems
+import tv.plurx.app.data.capabilities
 import tv.plurx.app.data.sameCluster
 import tv.plurx.app.data.MediaFileDto
 import tv.plurx.app.data.shouldFallBackToLegacyDecision
@@ -129,12 +140,26 @@ data class HomeState(
     val libraryItems: Map<Long, List<Item>> = emptyMap(),
     /** Each library's whole size, from the same response as its preview. */
     val libraryTotals: Map<Long, Int> = emptyMap(),
-    /** The reader's custom-tags Home layout; null until it lands or when the server has none. */
+    /** What Home draws, from the reader's layout; null until it lands or when the server has none. */
     val homeRows: HomeRows? = null,
+    /** The layout request failed: with no [homeRows] to hold, Home is the standard one. */
+    val homeRowsFailed: Boolean = false,
+    /** The shared libraries [homeRows] draws, as rows or as shortcuts. */
+    val homeShared: HomeShared = HomeShared(),
     /** The Binging rail; null when the person has no plan or invitation, or binge is off or failed. */
     val binging: BingeHome? = null,
     val loading: Boolean = true,
     val error: String? = null,
+    /**
+     * Whether what is in progress and newly added has been answered once.
+     * Libraries land first and end [loading]; a page led by the title in
+     * progress has to know it does not have its subject yet.
+     */
+    val hubsLanded: Boolean = false,
+    /** Encore: titles in progress on other servers, by server. */
+    val sharedContinue: Map<String, List<Item>> = emptyMap(),
+    /** Encore: other servers' libraries, by server, for the Libraries page. */
+    val sharedShelves: Map<String, List<SharedShelf>> = emptyMap(),
 ) {
     /** Anything worth painting. A spinner over real content is a regression. */
     val hasContent: Boolean
@@ -217,6 +242,9 @@ internal fun upNextRefreshed(status: BingeStatus?, viewer: BingeViewer, shown: U
     val next = upNextPlace(status, viewer, shown.after, library, at.takeIf { shown.missing && landed <= UP_NEXT_LANDING_POLLS })
     return if (next?.missing == true && next.episode.id == shown.episode.id) next.copy(landed = landed) else next
 }
+
+/** The shared routes take at most 512 bytes of words. */
+private const val SHARED_QUERY_CHARS = 128
 
 /** How long the end of the library's episodes waits for the plan's read. */
 private const val UP_NEXT_PLAN_WAIT_MS = 3_000L
@@ -320,7 +348,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** One dashboard load at a time — a refresh replaces the one in flight. */
     private var homeJob: Job? = null
+    /** A return to Home that waits its turn ([refreshHome]). */
+    private var homeReturn: Job? = null
+    private var homeAskedAt: Long? = null
     private var featuresJob: Job? = null
+    private var sharedContinueJob: Job? = null
+    private var sharedShelvesJob: Job? = null
+    private var homeSharedJob: Job? = null
+
+    /** The signed-in way to other servers' titles; a test answers in its place. */
+    internal var sharedClient: () -> SharedLibraryClient = { SharedLibraryClient.create() }
 
     private val originMoves = Session.observeOriginMoves {
         // Whatever read noticed the move is on a network thread.
@@ -499,7 +536,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val name = if (node == null) clusterTitle(cluster) else nodeLabel(cluster, node)
                     throw IOException("Couldn't reach $name")
                 }
-                connectToOrigin(address, expected, node?.let { nodeLabel(cluster, it) })
+                connectToOrigin(address, expected, node?.let { nodeLabel(cluster, it) }, clusterTitle(cluster))
                 return
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -528,8 +565,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clusterTitle(cluster: DiscoveredCluster): String =
-        cluster.clusterId?.let { _clusterFacts.value[it] }?.name?.trim()?.takeIf { it.isNotEmpty() }
-            ?: cluster.fallbackTitle
+        cluster.title(cluster.clusterId?.let { _clusterFacts.value[it] }?.name)
 
     /** The cluster's own label for a node, when an earlier sign-in learned one
      *  for its address, before its discovered name. */
@@ -751,7 +787,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * refresh leaves the previous content up with an error beside it.
      */
     fun loadHome() {
+        homeReturn?.cancel()
+        homeAskedAt = SystemClock.elapsedRealtime()
         loadFeatures()
+        loadSharedContinue()
         homeJob?.cancel()
         _home.value = _home.value.copy(loading = true, error = null)
         homeJob = viewModelScope.launch {
@@ -762,34 +801,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // leaves Home exactly as it was without custom tags.
                     launch {
                         val rows = catchingUnlessCancelled { api().homeRows() }.getOrNull()
-                        if (rows != null) _home.value = _home.value.copy(homeRows = rows)
+                        if (rows != null) {
+                            _home.value = _home.value.copy(homeRows = rows, homeRowsFailed = false)
+                            loadHomeShared()
+                        } else {
+                            _home.value = _home.value.copy(homeRowsFailed = true)
+                        }
                     }
                     // The Binging rail, the same way: a failure is no rail.
                     launch { refreshBinging() }
-                    // The reader's lists never cost Home its load.
-                    val watchlist = async { catchingUnlessCancelled { api().list("watchlist").items }.getOrDefault(emptyList()) }
-                    val favorites = async { catchingUnlessCancelled { api().list("favorite").items }.getOrDefault(emptyList()) }
+                    // The reader's lists never cost Home its load, and a list
+                    // that does not answer keeps the row it had.
+                    val watchlist = async { catchingUnlessCancelled { api().list("watchlist").items }.getOrNull() }
+                    val favorites = async { catchingUnlessCancelled { api().list("favorite").items }.getOrNull() }
                     val libraries = async { api().libraries() }
                     val libs = libraries.await()
                     _home.value = _home.value.copy(libraries = libs, loading = false)
-                    // Every preview at once. One library that times out costs
-                    // its own shelf, not the dashboard.
-                    val previews = libs.map { lib ->
-                        lib.id to async {
-                            catchingUnlessCancelled {
-                                api().libraryItems(lib.id, limit = LIBRARY_PREVIEW_LIMIT, sort = "added")
-                            }.getOrNull()
-                        }
-                    }
-                    _home.value = _home.value.copy(hubs = hubs.await(), watchlist = watchlist.await(), favorites = favorites.await(), loading = false)
-                    previews.forEach { (id, preview) ->
-                        val page = preview.await()
+                    // A failure costs the library rows, not the dashboard.
+                    val previews = async { catchingUnlessCancelled { api().homePreviews().libraries }.getOrNull() }
+                    // Every answer first: a row that lands while these are awaited must not be written over.
+                    val landed = hubs.await()
+                    val watching = watchlist.await()
+                    val liked = favorites.await()
+                    _home.value = _home.value.copy(
+                        hubs = landed, hubsLanded = true, loading = false,
+                        watchlist = watching ?: _home.value.watchlist,
+                        favorites = liked ?: _home.value.favorites,
+                    )
+                    // A failed refresh keeps what Home already shows.
+                    previews.await()?.let { pages ->
                         _home.value = _home.value.copy(
-                            // A failed refresh keeps what the card already shows.
-                            libraryItems = _home.value.libraryItems + (id to (page?.items ?: _home.value.libraryItems[id].orEmpty())),
-                            // A response without a total decodes as 0: not a size to show over its own items.
-                            libraryTotals = if (page == null || page.total < page.items.size) _home.value.libraryTotals else _home.value.libraryTotals + (id to page.total),
-                            loading = false,
+                            libraryItems = pages.associate { it.library.id to it.items },
+                            libraryTotals = pages.associate { it.library.id to it.total },
                         )
                     }
                 }
@@ -800,9 +843,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (expired != null) {
                     endExpiredSession(expired.message)
                 } else {
-                    _home.value = _home.value.copy(loading = false, error = e.message ?: "Failed to load")
+                    // A load that failed may have cancelled the layout request before it answered.
+                    _home.value = _home.value.copy(loading = false, error = e.message ?: "Failed to load", homeRowsFailed = true)
                 }
             }
+        }
+    }
+
+    /**
+     * Home is on screen again. One load asks for eight things and every
+     * library's newest, so they are at least [HOME_REFRESH_MS] apart: a return
+     * sooner than that is answered once, when the time is over. It is not
+     * dropped, because what changed may have changed since the last one.
+     */
+    fun refreshHome() {
+        val wait = homeAskedAt?.let { it + HOME_REFRESH_MS - SystemClock.elapsedRealtime() } ?: 0
+        if (wait <= 0) return loadHome()
+        if (homeReturn?.isActive == true) return
+        val signedIn = Session.token
+        homeReturn = viewModelScope.launch {
+            delay(wait)
+            homeReturn = null
+            if (Session.token == signedIn) loadHome()
         }
     }
 
@@ -817,6 +879,86 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         featuresJob = viewModelScope.launch {
             catchingUnlessCancelled { api().features() }
                 .onSuccess { _features.value = it }
+        }
+    }
+
+    /**
+     * Encore's Continue Watching from other servers, apart from [homeJob] so
+     * that this server's page never waits for theirs.
+     */
+    private fun loadSharedContinue() {
+        sharedContinueJob?.cancel()
+        if (preferences.value.layout != tv.plurx.app.data.ViewerLayout.Encore) return
+        if (!features.value.shared_libraries) {
+            _home.value = _home.value.copy(sharedContinue = emptyMap())
+            return
+        }
+        sharedContinueJob = viewModelScope.launch {
+            // A refusal from this server keeps what was last shown.
+            catchingUnlessCancelled {
+                readSharedContinue(sharedClient(), _home.value.sharedContinue) {
+                    _home.value = _home.value.copy(sharedContinue = it)
+                }
+            }
+        }
+    }
+
+    /** Other servers' rows and shortcuts, apart from [homeJob] so that Home never waits for them. */
+    private fun loadHomeShared() {
+        homeSharedJob?.cancel()
+        val rows = _home.value.homeRows ?: return
+        val drawn = sharedRowKeys(rows)
+        val wanted = drawn + sharedTileKeys(rows)
+        if (wanted.isEmpty() || !features.value.shared_libraries) {
+            _home.value = _home.value.copy(homeShared = HomeShared())
+            return
+        }
+        homeSharedJob = viewModelScope.launch {
+            // A refusal from this server keeps the names last shown, never the titles.
+            catchingUnlessCancelled {
+                readHomeShared(sharedClient(), wanted, drawn, _home.value.homeShared) {
+                    _home.value = _home.value.copy(homeShared = it)
+                }
+            }
+        }
+    }
+
+    // ---- Customize Home ----
+
+    /** The layout to edit. Shared libraries arrive unnamed; see [sharedLibraryNames]. */
+    internal suspend fun homeEditor(): HomeEditor = HomeEditor(api().homeLayout(), features.value)
+
+    /** What each shared library is called, published as each server answers. */
+    internal suspend fun sharedLibraryNames(publish: (HomeShared) -> Unit) {
+        if (!features.value.shared_libraries) return
+        catchingUnlessCancelled {
+            readHomeShared(sharedClient(), null, emptySet(), _home.value.homeShared, publish)
+        }
+    }
+
+    internal suspend fun saveHomeLayout(body: HomeLayoutBody) = changeHomeLayout(api().setHomeLayout(body))
+
+    internal suspend fun resetHomeLayout() = changeHomeLayout(api().resetHomeLayout())
+
+    private fun changeHomeLayout(response: retrofit2.Response<Unit>) {
+        if (!response.isSuccessful) throw HttpException(response)
+        loadHome()
+    }
+
+    /** Encore's Libraries page asks on each visit, and on Try again. */
+    internal fun loadSharedShelves() {
+        sharedShelvesJob?.cancel()
+        if (preferences.value.layout != tv.plurx.app.data.ViewerLayout.Encore) return
+        if (!features.value.shared_libraries) {
+            _home.value = _home.value.copy(sharedShelves = emptyMap())
+            return
+        }
+        sharedShelvesJob = viewModelScope.launch {
+            catchingUnlessCancelled {
+                readSharedShelves(sharedClient(), _home.value.sharedShelves) {
+                    _home.value = _home.value.copy(sharedShelves = it)
+                }
+            }
         }
     }
 
@@ -954,7 +1096,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { settings.saveLangs(audio, sub) }
     }
 
-    fun setLayout(layout: tv.plurx.app.data.ViewerLayout) = updatePreferences { copy(layout = layout) }
+    fun setLayout(layout: tv.plurx.app.data.ViewerLayout) {
+        updatePreferences { copy(layout = layout) }
+        if (phase.value == Phase.Ready) loadSharedContinue()
+    }
 
     fun setTheme(theme: ThemeId) = updatePreferences { copy(theme = theme) }
 
@@ -965,7 +1110,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setPosterSize(size: PosterSize) = updatePreferences { copy(posterSize = size) }
 
-    fun setHomeGrouping(grouping: HomeGrouping) = updatePreferences { copy(homeGrouping = grouping) }
 
     fun setHdrDisplayPeak(peak: tv.plurx.app.data.HdrDisplayPeak) = updatePreferences { copy(hdrDisplayPeak = peak) }
 
@@ -1006,6 +1150,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     )
 
     fun queueOffline(item: Item, file: MediaFileDto): String? {
+        if (SharedItems.isShared(item.id) || SharedItems.isShared(file.id)) return "A title from another server cannot be downloaded"
         val instance = serverInstanceId
             ?: return "Reconnect to this Cinema server before downloading"
         val user = currentUserId
@@ -1062,6 +1207,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         title: String,
         posterPath: String?,
     ): String? {
+        if (SharedItems.isShared(itemId) || SharedItems.isShared(file.id)) return "A title from another server cannot be downloaded"
         if (!file.supportsOfflineBookReader) {
             return "Cinema cannot download this ebook format for in-app reading"
         }
@@ -1245,7 +1391,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun search(query: String): List<Item> = api().search(query.trim()).results
 
-    suspend fun itemDetail(id: Long): ItemDetail = api().item(id)
+    /** The shared libraries' answers to [query], published as they arrive. Cancelling it cancels their requests. */
+    internal suspend fun searchShared(query: String, publish: (SharedSearch) -> Unit) {
+        if (!features.value.shared_libraries) return publish(SharedSearch(query, done = true))
+        // This server cannot say which libraries are shared: nothing was searched.
+        catchingUnlessCancelled { readSharedSearch(sharedClient(), query.trim().take(SHARED_QUERY_CHARS)) { publish(it.copy(query = query)) } }
+            .onFailure { publish(SharedSearch(query, done = true)) }
+    }
+
+    // ---- one title or file of this server ------------------------------------
+    //
+    // Everything below that takes an id refuses a shared title's: it would
+    // name nothing here, or worse. A shared title goes by its reference, to
+    // SharedLibraryClient; [markWatched] is the one call that takes either.
+
+    suspend fun itemDetail(id: Long): ItemDetail = api().item(SharedItems.requireLocal(id))
+
+    /** The quality pills of a title's file, read from the server that has it. */
+    internal suspend fun titleFacts(id: Long): List<MediaFact>? {
+        if (!SharedItems.isShared(id)) return itemDetail(id).files.firstOrNull { it.available }?.let(::qualityFacts)
+        val link = SharedItems.link(id) ?: return null
+        return sharedClient().detail(link.reference).files.firstOrNull { it.file_base != null }?.asFile()?.let(::qualityFacts)
+    }
+
+    suspend fun libraryChannelGuide(ids: List<String>, startMs: Long, endMs: Long): List<tv.plurx.app.data.LibraryChannelProgramme> =
+        api().libraryChannelGuide(ids, startMs, endMs)
 
     /**
      * `force` is a verdict override, not a height: the server parses anything
@@ -1270,6 +1440,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         linkReceipt: String? = null,
         retainedPeak: tv.plurx.app.data.DisplayCaps? = null,
     ): PlaybackDecision {
+        SharedItems.requireLocal(fileId)
         fileContext.localId(fileId)
         val measured = Caps.snapshot(getApplication<Application>())
         val snapshot = measured.copy(document = measured.document.copy(
@@ -1297,15 +1468,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return PlaybackDecision(decision, snapshot)
     }
 
-    suspend fun annotations(itemId: Long): ItemAnnotations = api().annotations(itemId)
+    suspend fun annotations(itemId: Long): ItemAnnotations = api().annotations(SharedItems.requireLocal(itemId))
 
-    suspend fun itemTags(itemId: Long): List<Tag> = api().itemTags(itemId).tags
+    suspend fun itemTags(itemId: Long): List<Tag> = api().itemTags(SharedItems.requireLocal(itemId)).tags
 
     suspend fun tagCatalog(): TagCatalog = api().tags()
 
     /** PUT the ticked editable ids; the answer is the title's tags as the reader now sees them. */
     suspend fun setItemTags(itemId: Long, tagIds: List<Long>): List<Tag> =
-        api().setItemTags(itemId, TagIdsBody(tagIds)).tags
+        api().setItemTags(SharedItems.requireLocal(itemId), TagIdsBody(tagIds)).tags
 
     /** Create a private tag; a 409 means the name exists, so return that tag instead. */
     suspend fun createPrivateTag(name: String): Tag = try {
@@ -1319,9 +1490,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         api().rowItems(rowId, offset, limit)
 
     /** Admin: ask Curator for an offloaded title back. Throws with the server's own sentence on a refusal. */
-    suspend fun getItBack(itemId: Long): OffloadAnswer = offloadAnswerOrThrow(api().getItBack(itemId))
+    suspend fun getItBack(itemId: Long): OffloadAnswer = offloadAnswerOrThrow(api().getItBack(SharedItems.requireLocal(itemId)))
 
-    suspend fun offloadStatus(itemId: Long): OffloadAnswer = api().offloadStatus(itemId)
+    suspend fun offloadStatus(itemId: Long): OffloadAnswer = api().offloadStatus(SharedItems.requireLocal(itemId))
 
     /** Re-read the reader's lists after a toggle so Home matches on return. */
     suspend fun refreshLists() {
@@ -1335,6 +1506,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Put an item on, or take it off, the reader's `watchlist` or `favorite` list. */
     suspend fun setListed(itemId: Long, list: String, listed: Boolean) {
+        SharedItems.requireLocal(itemId)
         if (listed) api().addToList(itemId, list) else api().removeFromList(itemId, list)
     }
 
@@ -1344,7 +1516,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * re-asked rather than guessed.
      */
     internal suspend fun prepareEnhancements(fileId: Long): tv.plurx.app.ui.components.PrepareOutcome {
-        val response = api().prepareEnhancements(fileId)
+        val response = api().prepareEnhancements(SharedItems.requireLocal(fileId))
         return if (response.isSuccessful) tv.plurx.app.ui.components.PrepareOutcome(true, null)
         else tv.plurx.app.ui.components.PrepareOutcome(false, tv.plurx.app.ui.components.prepareRefusalMessage(
             runCatching { response.errorBody()?.string() }.getOrNull()))
@@ -1355,7 +1527,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * (nothing is probed by opening an item). Null for a file without video.
      */
     suspend fun picture(fileId: Long): Picture? =
-        api().picture(fileId, DecisionCapsReq(Caps.snapshot(getApplication<Application>()).document)).picture
+        api().picture(SharedItems.requireLocal(fileId), DecisionCapsReq(Caps.snapshot(getApplication<Application>()).document)).picture
 
     suspend fun enhancementWork(jobId: String): tv.plurx.app.data.EnhancementWork = api().enhancementWork(jobId)
 
@@ -1364,9 +1536,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun cancelEnhancementWork(jobId: String): Boolean = api().cancelClusterJob(jobId).isSuccessful
 
     suspend fun setWatched(itemId: Long, watched: Boolean): Int = if (watched) {
-        api().markWatched(itemId).updated
+        api().markWatched(SharedItems.requireLocal(itemId)).updated
     } else {
-        api().markUnwatched(itemId).updated
+        api().markUnwatched(SharedItems.requireLocal(itemId)).updated
+    }
+
+    /** Mark any title a page shows. A shared one keeps its history on this server, under its own reference. */
+    internal suspend fun markWatched(item: Item, watched: Boolean) {
+        val shared = item.shared
+        if (shared == null) { setWatched(item.id, watched); return }
+        require(item.capabilities.markWatched) { "Only a movie or an episode from another server can be marked." }
+        sharedClient().setWatched(shared.reference, watched)
+        _sharedWatchChanges.value++
+    }
+
+    private val _sharedWatchChanges = MutableStateFlow(0L)
+
+    private var sharedStart: Pair<Long, Boolean>? = null
+
+    /** Home's Resume or Start over on a title from another server: its page starts it on arrival. */
+    internal fun startSharedOnArrival(itemId: Long, fromStart: Boolean) { sharedStart = itemId to fromStart }
+
+    /** A page left before it could start the title: opening it later is only looking. */
+    internal fun dropSharedStart(itemId: Long) { if (sharedStart?.first == itemId) sharedStart = null }
+
+    /** The start waiting for [itemId], once: true is from the beginning, null is none. */
+    internal fun takeSharedStart(itemId: Long): Boolean? =
+        sharedStart?.takeIf { it.first == itemId }?.second?.also { sharedStart = null }
+
+    /**
+     * Moves each time this device has changed where the viewer is with a title
+     * from another server: it was marked, or its player closed and stored its
+     * last position. Whatever lists such titles reads them again when this is
+     * not the number it last read under.
+     */
+    internal val sharedWatchChanges: StateFlow<Long> = _sharedWatchChanges
+
+    /** A player of a shared title was left. Its page may be gone before the last position is stored, so this does not depend on it. */
+    internal fun sharedTitleStopped(controller: tv.plurx.app.player.SharedPlayerController) {
+        viewModelScope.launch { kotlinx.coroutines.withTimeoutOrNull(30_000) { controller.stop() }; _sharedWatchChanges.value++ }
+    }
+
+    // What Home and the Libraries page hold of other servers is read again in place.
+    init {
+        viewModelScope.launch {
+            sharedWatchChanges.drop(1).collect {
+                loadSharedContinue()
+                loadHomeShared()
+                if (_home.value.sharedShelves.isNotEmpty()) loadSharedShelves()
+            }
+        }
     }
 
     suspend fun nextEpisode(itemId: Long): PlaybackTarget? = libraryNext(itemId)?.next?.playback
@@ -1489,6 +1708,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * same show, or the person changed while it was in flight.
      */
     internal suspend fun bingeShow(showId: Long): BingeStatus? {
+        SharedItems.requireLocal(showId)
         val caches = bingeCaches()
         val seq = caches.showReads.issue(showId)
         val answer = try {
@@ -1531,12 +1751,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     internal suspend fun bingeStart(showId: Long, from: BingeFrom?, invite: List<Long>) =
-        bingeWrite { api().bingeStart(showId, BingeStartBody(from, invite)) }
-    internal suspend fun bingeJoin(showId: Long, from: BingeFrom?) = bingeWrite { api().bingeJoin(showId, BingeFromBody(from)) }
-    internal suspend fun bingeLeave(showId: Long) = bingeWrite { api().bingeLeave(showId) }
-    internal suspend fun bingeEnd(showId: Long) = bingeWrite { api().bingeEnd(showId) }
-    internal suspend fun bingeSkip(episodeId: Long) = bingeWrite { api().bingeSkip(episodeId) }
-    internal suspend fun bingeUnskip(episodeId: Long) = bingeWrite { api().bingeUnskip(episodeId) }
+        bingeWrite { api().bingeStart(SharedItems.requireLocal(showId), BingeStartBody(from, invite)) }
+    internal suspend fun bingeJoin(showId: Long, from: BingeFrom?) = bingeWrite { api().bingeJoin(SharedItems.requireLocal(showId), BingeFromBody(from)) }
+    internal suspend fun bingeLeave(showId: Long) = bingeWrite { api().bingeLeave(SharedItems.requireLocal(showId)) }
+    internal suspend fun bingeEnd(showId: Long) = bingeWrite { api().bingeEnd(SharedItems.requireLocal(showId)) }
+    internal suspend fun bingeSkip(episodeId: Long) = bingeWrite { api().bingeSkip(SharedItems.requireLocal(episodeId)) }
+    internal suspend fun bingeUnskip(episodeId: Long) = bingeWrite { api().bingeUnskip(SharedItems.requireLocal(episodeId)) }
     internal suspend fun bingeAccept(invitationId: String, from: BingeFrom?) =
         bingeWrite { api().bingeAccept(invitationId, BingeFromBody(from)) }
     internal suspend fun bingeDecline(invitationId: String) = bingeWrite { api().bingeDecline(invitationId) }
@@ -1591,14 +1811,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun seriesPlayback(detail: ItemDetail): EpisodePlaybackTarget? = when (detail.item.kind) {
         "season" -> playableEpisode(orderedEpisodeCandidates(detail.children))
         "show" -> {
-            val children = detail.children
+            // Another server does not say how much of a season is watched. Its episodes do.
+            val read = if (detail.item.shared != null) sharedSeasons(detail.children) else emptyMap()
+            val children = detail.children.map { season -> read[season.id]?.let { season.copy(rollup = watchedOf(it)) } ?: season }
             val seasons = orderedSeasonCandidates(children)
             if (seasons.isEmpty()) {
                 playableEpisode(directShowEpisodeCandidates(children))
             } else {
                 var target: EpisodePlaybackTarget? = null
                 for (season in seasons) {
-                    target = playableEpisode(orderedEpisodeCandidates(itemDetail(season.id).children))
+                    target = playableEpisode(orderedEpisodeCandidates(read[season.id] ?: itemDetail(season.id).children))
                     if (target != null) break
                 }
                 target
@@ -1610,12 +1832,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun episodePlayback(episode: Item): EpisodePlaybackTarget? = playableEpisode(listOf(episode))
 
     /** Home delegates to the same series/file/resume selectors as the detail screen. */
-    internal suspend fun homePlayback(itemId: Long): PlaybackTarget? {
+    /** [startOver] plays from the beginning whatever the watch position is. */
+    internal suspend fun homePlayback(itemId: Long, startOver: Boolean = false): PlaybackTarget? {
         val detail = itemDetail(itemId)
         seriesPlayback(detail)?.let { return it.playback }
         val item = detail.item
         if (!item.isPlayable) return null
-        val position = item.watch?.position_ms ?: 0L
+        val position = if (startOver) 0L else item.watch?.position_ms ?: 0L
         val file = playbackFile(item, detail.files, position) ?: return null
         val start = resumableStartMs(position, file.duration_ms ?: item.runtime_ms)
         return PlaybackTarget(item.id, file.id, if (item.isAudiobook) audiobookLocalPosition(start, file.part_offset_ms) else start)
@@ -1623,7 +1846,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun playableEpisode(episodes: List<Item>): EpisodePlaybackTarget? {
         for (episode in episodes) {
-            val detail = itemDetail(episode.id)
+            val detail = if (episode.shared != null) sharedEpisode(episode.id) else itemDetail(episode.id)
             val file = detail.files.firstOrNull { it.available } ?: continue
             val positionMs = detail.item.watch?.position_ms ?: episode.watch?.position_ms ?: 0L
             val durationMs = file.duration_ms ?: detail.item.runtime_ms ?: episode.runtime_ms
@@ -1646,7 +1869,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** A Shared Start from fresh B details. A null [fileId] takes the first
      * launchable file of those details (the next episode); either way the
      * context, decision and playback id are new, never inherited. */
-    internal suspend fun prepareSharedPlayback(reference: SharedPlaybackReference, fileId: String?, permitted: () -> Boolean = { true }): SharedPlaybackPlan {
+    internal suspend fun prepareSharedPlayback(reference: SharedPlaybackReference, fileId: String?,
+        fromStart: Boolean = false, audio: Int? = null, subtitle: Int? = null, permitted: () -> Boolean = { true }): SharedPlaybackPlan {
         check(permitted())
         val catalogue = SharedLibraryClient.create()
         val detail = catalogue.detail(reference); catalogue.requireCurrent(); check(permitted())
@@ -1655,11 +1879,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val fileId: String = chosen
         val context = PlaybackFileContext.authenticatedDetail(reference, fileId)
         require(context.lifecycleGeneration == detail.lifecycle_generation)
-        val selection = tv.plurx.app.data.SharedSelection(_preferences.value.playbackQuality)
+        val selection = tv.plurx.app.data.SharedSelection(_preferences.value.playbackQuality, audio, subtitle)
         check(permitted())
         val result = SharedDecisionClient.create().decision(context, getApplication<Application>(), selection.decisionQuery())
         check(permitted())
-        val position = detail.watch?.let { if (it.watched) 0 else it.position_ms } ?: 0
+        val position = detail.watch?.takeUnless { fromStart }?.let { if (it.watched) 0 else it.position_ms } ?: 0
         val subject = SharedPlaybackSubject(context, detail.item.title, position, detail.watch?.sequence ?: 0)
         // Direct play when the Source's decision says these caps take the file
         // as it is; Copy or encoded HLS otherwise.
@@ -1677,10 +1901,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val next = catalogue.nextEpisode(current) ?: return null
         check(permitted())
         catalogue.requireCurrent()
-        return next to prepareSharedPlayback(next, null, permitted)
+        return next to prepareSharedPlayback(next, null, permitted = permitted)
     }
 
     suspend fun createHlsSession(fileId: Long, body: CreateSessionReq, fileContext: PlaybackFileContext = PlaybackFileContext.local(fileId), linkReceipt: String? = null): HlsStart {
+        SharedItems.requireLocal(fileId)
         fileContext.localId(fileId)
         requireNotNull(body.caps) {
             "Playback session is missing its decision capabilities."
@@ -1731,8 +1956,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun reportProgress(itemId: Long, positionMs: Long, durationMs: Long?, method: String? = null) {
         try {
-            api().progress(itemId, ProgressReq(positionMs, durationMs, deliveryMethod = normalizedPlaybackMethod(method)))
+            api().progress(SharedItems.requireLocal(itemId), ProgressReq(positionMs, durationMs, deliveryMethod = normalizedPlaybackMethod(method)))
         } catch (_: Exception) {
+            // A shared title's id ends here too: its player reports by reference.
             // Progress is best-effort; a dropped beat shouldn't surface an error.
         }
     }
@@ -1747,7 +1973,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { reportProgress(itemId, positionMs, durationMs, method) }
     }
 
-    private suspend fun connectToOrigin(normalized: String, expecting: String? = null, pinLabel: String? = null) {
+    /** [title] is what the picker called this server, for one that reports no chosen name. */
+    private suspend fun connectToOrigin(
+        normalized: String,
+        expecting: String? = null,
+        pinLabel: String? = null,
+        title: String? = null,
+    ) {
         signIns.advance()
         invalidateLibraryPager()
         // In memory and on disk, the token travels with the origin: this
@@ -1763,6 +1995,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         origin = normalized
         api = candidate
         adoptServerFacts(info)
+        serverName = serverName ?: title
         serverHostname = null
         if (identityOrigin.isEmpty() || !sameCluster(serverInstanceId, info.instance_id)) identityOrigin = normalized
         serverInstanceId = info.instance_id
@@ -1803,7 +2036,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun adoptServerFacts(info: Server) {
-        serverName = info.name
+        serverName = chosenServerName(info.name)
         Session.displayModeMatch = info.display_mode_match
         Session.displayAwareAuto = info.playback_display_aware_auto
         Session.autoAbr = info.playback_auto_abr
@@ -1885,7 +2118,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (known != info.instance_id) invalidateLibraryPager()
                 serverInstanceId = info.instance_id
                 adoptServerFacts(info)
-                serverName = node?.display_name ?: info.name
+                serverName = chosenServerName(node?.display_name) ?: serverName
                 serverHostname = node?.hostname
                 Session.configureCluster(info.instance_id, identityOrigin)
                 settings.saveServerIdentity(expectedOrigin, info.instance_id, expectedOrigin = expectedOrigin)
@@ -1941,6 +2174,9 @@ internal fun acceptHlsSessionPresentation(started: HlsStart): HlsStart = started
  * already on screen: its last node, the saved list, then this network.
  */
 private const val LAUNCH_VALIDATION_TIMEOUT_MS = 60_000L
+
+/** Long enough that stepping in and out of titles is one load, short enough to go unnoticed after a player. */
+internal const val HOME_REFRESH_MS = 5_000L
 
 /** Apply a capability response only to the authenticated profile that fetched it. */
 internal suspend fun refreshAuthenticatedServerInfo(

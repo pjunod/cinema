@@ -10,8 +10,8 @@ use plurx_core::cluster::coordination::ClusterJobAuthority;
 use plurx_core::error::StoreError;
 use plurx_core::store::background_jobs::{
     BackgroundJob, ClaimJob, ClaimOutcome, ClaimPath, ClaimResolution, JobPublishOutcome,
-    JobSettlement, JobToken, PublishTranscodeJob, RenewJobs, RenewOutcome, ResolveClaim, SettleJob,
-    TranscodeJobOutput, JOB_LEASE_MS, JOB_RENEW_INTERVAL_MS,
+    JobSettlement, JobToken, PublishTranscodeJob, ReaderWait, ReaderWaitCursor, RenewJobs,
+    RenewOutcome, ResolveClaim, SettleJob, TranscodeJobOutput, JOB_LEASE_MS, JOB_RENEW_INTERVAL_MS,
 };
 use plurx_core::store::Store;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -345,6 +345,18 @@ struct Inner {
     source_budget: Arc<SourceReadBudget>,
 }
 
+/// What a fenced fragment-index publication did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FragmentPublication {
+    /// The artifact is catalogued and the job succeeded.
+    Published,
+    /// The claim may no longer publish here, so the Store was not asked.
+    NotAttempted,
+    /// The Store refused the artifact. The attempt may still own its job, to
+    /// settle; if it does not, settling writes nothing.
+    Refused,
+}
+
 /// What a fenced F+ publication did.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, PartialEq, Eq)]
@@ -447,6 +459,55 @@ pub async fn want_reader(store: &dyn Store, node_id: &str, jobs: &[String]) {
     };
     if let Err(error) = store.want_reader_for_jobs(jobs, node_id, now_ms).await {
         tracing::debug!(target: "plurxd::background_jobs", %error, "reader want not recorded");
+    }
+}
+
+/// Where this node's search for a job to ask with stands on each full disk.
+///
+/// A queue can hold any number of jobs this node cannot make, so one page may
+/// have none it can. The next pass goes on from there instead of reading the
+/// same page again, which would leave the live jobs behind it unasked for.
+/// One worker owns one of these for one kind of job.
+#[derive(Debug, Default)]
+pub struct ReaderSearch(std::sync::Mutex<std::collections::BTreeMap<String, ReaderWaitCursor>>);
+
+impl ReaderSearch {
+    /// The next page of jobs of `kind` that wait on each full disk.
+    async fn page(
+        &self,
+        store: &dyn Store,
+        kind: plurx_core::store::background_jobs::JobKind,
+        node: &str,
+    ) -> Result<Vec<ReaderWait>, StoreError> {
+        let after = self.places().clone();
+        store
+            .jobs_waiting_for_reader(kind, node, unix_ms()?, &after)
+            .await
+    }
+
+    /// Stay at the job `asked` found on a disk, or move past a page that had
+    /// none. A disk that offered nothing keeps its place: its want is fresh.
+    fn settle(&self, page: &[ReaderWait], asked: &std::collections::BTreeMap<String, String>) {
+        let mut places = self.places();
+        for wait in page {
+            if asked.get(&wait.key).is_none_or(|id| *id == wait.job.id) {
+                places.insert(
+                    wait.key.clone(),
+                    ReaderWaitCursor {
+                        created_at_ms: wait.job.created_at_ms,
+                        id: wait.job.id.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn places(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, ReaderWaitCursor>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -1256,7 +1317,11 @@ impl JobFence {
         Ok(Instant::now() < deadline)
     }
 
+    /// End this claim. A due time that has passed by the time the settlement
+    /// is made means "at once": the Store refuses one, and a refused
+    /// settlement would hold the job until its lease ran out.
     pub async fn settle(&self, settlement: JobSettlement) -> Result<bool, StoreError> {
+        let mut settlement = settlement;
         let mut state = self.0.state.lock().await;
         if self.0.lost.is_cancelled() || Instant::now() >= *self.0.deadline.borrow() {
             return Ok(false);
@@ -1266,13 +1331,19 @@ impl JobFence {
         };
         let binding = original_claim_binding(&token);
         let event = settlement_event(&settlement);
+        let now_ms = unix_ms()?;
+        if let JobSettlement::Yield { not_before_ms, .. }
+        | JobSettlement::Retry { not_before_ms, .. } = &mut settlement
+        {
+            *not_before_ms = (*not_before_ms).max(now_ms);
+        }
         let result = self
             .0
             .store
             .settle_job(SettleJob {
                 token,
                 settlement,
-                now_ms: unix_ms()?,
+                now_ms,
             })
             .await;
         #[cfg(any(test, feature = "test-support"))]
@@ -1550,15 +1621,15 @@ impl JobFence {
     pub async fn publish_fragment(
         &self,
         artifact: plurx_core::store::ClusterFragmentIndexArtifact,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<FragmentPublication, StoreError> {
         let mut state = self.0.state.lock().await;
         if !self.0.authority.may_execute_job(self.0.kind).await || !self.may_publish() {
             metrics::event(self.0.kind, Event::FencedPublication);
-            return Ok(false);
+            return Ok(FragmentPublication::NotAttempted);
         }
         let Some(token) = state.token.clone() else {
             metrics::event(self.0.kind, Event::FencedPublication);
-            return Ok(false);
+            return Ok(FragmentPublication::NotAttempted);
         };
         let mut request = plurx_core::store::background_jobs::PublishFragmentJob {
             token,
@@ -1593,7 +1664,11 @@ impl JobFence {
         if published {
             state.token = None;
         }
-        Ok(published)
+        Ok(if published {
+            FragmentPublication::Published
+        } else {
+            FragmentPublication::Refused
+        })
     }
 
     pub async fn publish_artwork(
@@ -2691,9 +2766,17 @@ pub trait BackgroundAdmission: Sync {
         original_claim: JobToken,
     ) -> Self::Fence;
 
-    fn admit_encoded_preparation(
+    /// The next heavy-lane turn for a viewer-demand output preparation. Both
+    /// wait in the lane's FIFO behind its holder, so maintenance that only
+    /// try-acquires cannot retake the lane first, and neither asks a running
+    /// job to yield. `None` when foreground work has the node at the turn.
+    async fn admit_encoded_preparation(
         &self,
     ) -> Option<crate::fragment_admission::EncodedPreparationAdmission>;
+    async fn admit_copy_preparation(
+        &self,
+        threads: usize,
+    ) -> Option<crate::fragment_admission::FragmentAdmission>;
     async fn admit_fragment(
         &self,
         threads: usize,
@@ -2794,6 +2877,57 @@ pub fn output_reservation(
     }
 }
 
+/// What one claim leaves with its caller besides the claim: the way to end
+/// its wait for the heavy lane, and why it left queued rows where they were.
+#[derive(Default)]
+pub struct PreparationPass {
+    /// Ends a wait for the heavy lane. It never interrupts a claim.
+    pub give_up: CancellationToken,
+    /// Whether the claim is waiting for the lane now.
+    pub waiting: Arc<std::sync::atomic::AtomicBool>,
+    pub refusals: std::collections::BTreeMap<&'static str, u64>,
+}
+
+impl PreparationPass {
+    fn refuse(&mut self, reason: &'static str) {
+        *self.refusals.entry(reason).or_default() += 1;
+    }
+
+    /// Wait for an output preparation's turn. Holds nothing while waiting.
+    async fn turn<T>(&mut self, turn: impl std::future::Future<Output = Option<T>>) -> Option<T> {
+        use std::sync::atomic::Ordering::Release;
+        self.waiting.store(true, Release);
+        let granted = tokio::select! {
+            biased;
+            () = self.give_up.cancelled() => None,
+            granted = turn => Some(granted),
+        };
+        self.waiting.store(false, Release);
+        let Some(granted) = granted else {
+            self.refuse("lane_wait_ended");
+            return None;
+        };
+        if granted.is_none() {
+            self.refuse("lane_turn_refused");
+        }
+        granted
+    }
+}
+
+/// The candidate as it is after a wait for the lane: a later playback may
+/// have refreshed its catalog (a new revision), or it may have been cancelled
+/// or settled meanwhile.
+async fn reread_candidate(
+    store: &dyn Store,
+    id: &str,
+) -> Result<Option<BackgroundJob>, StoreError> {
+    use plurx_core::store::background_jobs::JobState;
+    Ok(store
+        .background_job(id)
+        .await?
+        .filter(|job| matches!(job.state, JobState::Queued | JobState::Running)))
+}
+
 #[allow(clippy::too_many_arguments)] // one claim's complete admission inputs
 pub async fn claim_pretranscode<A: BackgroundAdmission>(
     store: Arc<dyn Store>,
@@ -2805,6 +2939,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
     speculative_capacity: i64,
     output_capacity: i64,
     excluded: &[String],
+    pass: &mut PreparationPass,
 ) -> Result<Option<PreparationClaim<A::Fence>>, StoreError> {
     // Each lane is bounded by the store it publishes into: speculative
     // generations by the pre-transcode cache, output preparations by the
@@ -2832,6 +2967,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
         }
     }
     if kinds.is_empty() {
+        pass.refuse("not_authorized");
         return Ok(None);
     }
     // Re-read authority once more right before this pass first claims:
@@ -2862,6 +2998,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                         .as_i64()
                         .is_some_and(|until| until > unix_ms().unwrap_or(i64::MAX))
                 {
+                    pass.refuse("staged_on_another_node");
                     continue;
                 }
             }
@@ -2876,14 +3013,20 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
             {
                 // An output row is bounded by the retained registry it
                 // publishes into, not by the pre-transcode cache budget.
-                if !kinds.contains(&JobKind::EncodedOutputPrepare)
-                    || intent.target_node_id != node
-                    || !output_preparation_fits(*scratch_bytes, output_room)
+                if !kinds.contains(&JobKind::EncodedOutputPrepare) || intent.target_node_id != node
                 {
                     continue;
                 }
-                let Some(admission) = transcode.admit_encoded_preparation() else {
+                if !output_preparation_fits(*scratch_bytes, output_room) {
+                    pass.refuse("output_capacity");
+                    continue;
+                }
+                let Some(admission) = pass.turn(transcode.admit_encoded_preparation()).await else {
                     return Ok(None);
+                };
+                let Some(candidate) = reread_candidate(store.as_ref(), &candidate.id).await? else {
+                    pass.refuse("settled_while_waiting");
+                    continue;
                 };
                 let now_ms = unix_ms()?;
                 let request = ClaimJob {
@@ -2897,18 +3040,20 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                     now_ms,
                     dispatched_at_ms: now_ms,
                 };
-                if !authority_rechecked {
-                    if !authority
-                        .may_execute_job(JobKind::EncodedOutputPrepare)
-                        .await
-                    {
-                        return Ok(None);
-                    }
-                    authority_rechecked = true;
+                // Read again after every wait, which can outlast the authority
+                // this pass started with.
+                if !authority
+                    .may_execute_job(JobKind::EncodedOutputPrepare)
+                    .await
+                {
+                    pass.refuse("not_authorized");
+                    return Ok(None);
                 }
+                authority_rechecked = true;
                 let Some((job, deadline)) =
                     claim_with_resolution(store.as_ref(), &candidate, request).await?
                 else {
+                    pass.refuse("claim_not_granted");
                     continue;
                 };
                 let active = ActiveBackgroundJob::start(
@@ -2929,15 +3074,22 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                 ..
             } = &payload
             {
-                if !kinds.contains(&JobKind::CopyOutputPrepare)
-                    || intent.target_node_id != node
-                    || !output_preparation_fits(*scratch_bytes, output_room)
-                {
+                if !kinds.contains(&JobKind::CopyOutputPrepare) || intent.target_node_id != node {
                     continue;
                 }
-                let Some(admission) = transcode.admit_fragment(COPY_PREPARATION_THREADS).await
+                if !output_preparation_fits(*scratch_bytes, output_room) {
+                    pass.refuse("output_capacity");
+                    continue;
+                }
+                let Some(admission) = pass
+                    .turn(transcode.admit_copy_preparation(COPY_PREPARATION_THREADS))
+                    .await
                 else {
                     return Ok(None);
+                };
+                let Some(candidate) = reread_candidate(store.as_ref(), &candidate.id).await? else {
+                    pass.refuse("settled_while_waiting");
+                    continue;
                 };
                 let now_ms = unix_ms()?;
                 let request = ClaimJob {
@@ -2951,15 +3103,17 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                     now_ms,
                     dispatched_at_ms: now_ms,
                 };
-                if !authority_rechecked {
-                    if !authority.may_execute_job(JobKind::CopyOutputPrepare).await {
-                        return Ok(None);
-                    }
-                    authority_rechecked = true;
+                // Read again after every wait, which can outlast the authority
+                // this pass started with.
+                if !authority.may_execute_job(JobKind::CopyOutputPrepare).await {
+                    pass.refuse("not_authorized");
+                    return Ok(None);
                 }
+                authority_rechecked = true;
                 let Some((job, deadline)) =
                     claim_with_resolution(store.as_ref(), &candidate, request).await?
                 else {
+                    pass.refuse("claim_not_granted");
                     continue;
                 };
                 let active = ActiveBackgroundJob::start(
@@ -3001,7 +3155,16 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                 .await
             {
                 Ok(Some(admission)) => admission,
-                Ok(None) => return Ok(None),
+                Ok(None) => {
+                    // Speculative work takes only a free lane. Its refusal
+                    // must not hide a viewer's row behind it, which waits.
+                    pass.refuse("speculative_admission_refused");
+                    kinds.retain(|kind| *kind != JobKind::TranscodePrepare);
+                    if kinds.is_empty() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
                 Err(error) => {
                     tracing::debug!(target: "plurxd::background_jobs", job = candidate.id, %error, "candidate cannot use this encoder");
                     continue;
@@ -3021,6 +3184,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
             };
             if !authority_rechecked {
                 if !authority.may_execute_job(JobKind::TranscodePrepare).await {
+                    pass.refuse("not_authorized");
                     return Ok(None);
                 }
                 authority_rechecked = true;
@@ -3028,6 +3192,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
             let Some((job, deadline)) =
                 claim_with_resolution(store.as_ref(), &candidate, request).await?
             else {
+                pass.refuse("claim_not_granted");
                 continue;
             };
             let projection = plurx_core::store::background_jobs_pretranscode::projection(&job)?;
@@ -3074,6 +3239,10 @@ pub trait FragmentCompatibility: Sync {
     ) -> Result<bool, StoreError>;
 }
 
+/// Whether this node can make the build. One whose recipe it cannot work out
+/// is not one it can make now: that is about the file's facts, and must not end
+/// the pass for every build behind it. A Store that cannot read the file at all
+/// does end the pass, or an outage would be retried once for each build.
 async fn fragment_candidate_compatible(
     store: &dyn Store,
     payload: &plurx_core::store::background_jobs::JobPayload,
@@ -3096,9 +3265,14 @@ async fn fragment_candidate_compatible(
     if file.size != *source_size || file.mtime != *source_mtime {
         return Ok(true); // Let the claimed handler settle globally stale input.
     }
-    worker
+    Ok(worker
         .supports_pipeline(store, &file, pipeline_digest)
         .await
+        .unwrap_or_else(|error| {
+            tracing::debug!(target: "plurxd::background_jobs", file_id, %error,
+                "could not tell whether this node can make a build");
+            false
+        }))
 }
 
 /// Reserve this node's actual indexing capacity before acquiring a durable lease.
@@ -3109,6 +3283,7 @@ pub async fn claim_fragment(
     node: &str,
     excluded: &[String],
     worker: &impl FragmentCompatibility,
+    search: &ReaderSearch,
 ) -> Result<
     Option<(
         plurx_core::store::ClusterFragmentIndexJob,
@@ -3241,7 +3416,7 @@ pub async fn claim_fragment(
         }
     }
     if eligible_kinds.contains(&JobKind::FragmentIndexBuild) {
-        want_fragment_reader(store.as_ref(), node, excluded, worker).await?;
+        want_fragment_reader(store.as_ref(), node, excluded, worker, search).await?;
     }
     Ok(None)
 }
@@ -3253,13 +3428,14 @@ async fn want_fragment_reader(
     node: &str,
     excluded: &[String],
     worker: &impl FragmentCompatibility,
+    search: &ReaderSearch,
 ) -> Result<(), StoreError> {
     use plurx_core::store::background_jobs::{JobKind, JobPayload};
-    let waits = store
-        .jobs_waiting_for_reader(JobKind::FragmentIndexBuild, node, unix_ms()?)
+    let waits = search
+        .page(store, JobKind::FragmentIndexBuild, node)
         .await?;
     let mut asked = std::collections::BTreeMap::new();
-    for wait in waits {
+    for wait in &waits {
         if asked.contains_key(&wait.key) {
             continue;
         }
@@ -3269,9 +3445,10 @@ async fn want_fragment_reader(
         if matches!(&payload, JobPayload::FragmentIndexBuild { cache_key, .. } if !excluded.contains(cache_key))
             && fragment_candidate_compatible(store, &payload, worker).await?
         {
-            asked.insert(wait.key, wait.job.id);
+            asked.insert(wait.key.clone(), wait.job.id.clone());
         }
     }
+    search.settle(&waits, &asked);
     let jobs = asked.into_values().collect::<Vec<_>>();
     want_reader(store, node, &jobs).await;
     Ok(())
@@ -3933,6 +4110,7 @@ pub async fn claim_subtitle(
     node: &str,
     request_filter: Option<&str>,
     pipeline_digest: &str,
+    search: &ReaderSearch,
 ) -> Result<Option<(BackgroundJob, ActiveBackgroundJob)>, StoreError> {
     use plurx_core::store::background_jobs::{
         CandidateQuery, JobKind, JobPayload, MAX_ACTIVE_JOBS, MAX_PAGE_SIZE,
@@ -4027,10 +4205,10 @@ pub async fn claim_subtitle(
     // request is live demand and needs no turn.
     if request_filter.is_none() {
         let mut asked = std::collections::BTreeMap::new();
-        for wait in store
-            .jobs_waiting_for_reader(JobKind::SubtitleExtract, node, unix_ms()?)
-            .await?
-        {
+        let waits = search
+            .page(store.as_ref(), JobKind::SubtitleExtract, node)
+            .await?;
+        for wait in &waits {
             let Ok(JobPayload::SubtitleExtract {
                 file_id,
                 track: None,
@@ -4047,9 +4225,10 @@ pub async fn claim_subtitle(
                 continue;
             };
             if tokio::fs::File::open(&file.path).await.is_ok() {
-                asked.insert(wait.key, wait.job.id);
+                asked.insert(wait.key.clone(), wait.job.id.clone());
             }
         }
+        search.settle(&waits, &asked);
         let jobs = asked.into_values().collect::<Vec<_>>();
         want_reader(store.as_ref(), node, &jobs).await;
     }
@@ -4067,6 +4246,161 @@ pub(crate) mod tests {
     use super::*;
     use plurx_core::store::background_jobs::{CancelJob, JobKind, JobPayload, JobState};
     use plurx_core::store::SqliteStore;
+
+    /// Builds only recipes that are not `dead`, cannot tell for one that is
+    /// `eeee`, and counts what it is asked.
+    struct LiveRecipes(std::sync::atomic::AtomicUsize);
+
+    impl FragmentCompatibility for LiveRecipes {
+        async fn supports_pipeline(
+            &self,
+            _store: &dyn Store,
+            _file: &plurx_core::domain::MediaFile,
+            pipeline_digest: &str,
+        ) -> Result<bool, StoreError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            if pipeline_digest.starts_with("eeee") {
+                return Err(StoreError::Task("unreadable recipe facts".into()));
+            }
+            Ok(!pipeline_digest.starts_with("dead"))
+        }
+    }
+
+    /// A changed recipe leaves queued builds no node can make. However many
+    /// stand before it, a build this node can make still asks for its turn.
+    #[tokio::test]
+    async fn a_live_build_asks_for_a_reader_behind_builds_nobody_can_make() {
+        use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+        use plurx_core::store::background_jobs::{EnqueueJob, JobRequest, WAITING_JOBS_PER_KEY};
+        use plurx_core::store::{BackgroundJobStore, LibraryStore, MediaStore, SettingsStore};
+        const DEAD: usize = 300;
+        let store = SqliteStore::open_in_memory().expect("store");
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "1")
+            .await
+            .expect("one root reader");
+        let library = store
+            .create_library(&NewLibrary {
+                name: "dead recipes".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/media".into()],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "film".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let file_id = store
+            .upsert_file(item, "/media/film.mkv", 4_096, 100, &ProbeResult::default())
+            .await
+            .expect("file");
+        let now = unix_ms().expect("clock");
+        let build_id = |n: usize| uuid::Uuid::from_u128(n as u128 + 1).to_string();
+        let build = |n: usize, created_at_ms: i64, digest: &str| {
+            let id = build_id(n);
+            store.enqueue_job(EnqueueJob {
+                id: id.clone(),
+                payload: JobPayload::FragmentIndexBuild {
+                    file_id,
+                    source_generation: format!("source:{n}"),
+                    source_size: 4_096,
+                    source_mtime: 100,
+                    source_sha256: "d".repeat(64),
+                    cache_key: format!("{n:064x}"),
+                    pipeline_digest: digest.repeat(16),
+                },
+                dedupe_key: id.clone(),
+                priority: 1,
+                not_before_ms: created_at_ms,
+                now_ms: created_at_ms,
+                request: JobRequest {
+                    scope: "dead-recipes".into(),
+                    request_id: id.clone(),
+                    request_digest: "b".repeat(64),
+                    consumer_kind: "analysis".into(),
+                    consumer_ref: id,
+                    target_node_id: None,
+                    deadline_ms: None,
+                    retain_identity: false,
+                },
+            })
+        };
+        // One of them fails the check itself, on every pass.
+        for n in 1..=DEAD {
+            let digest = if n == 1 { "eeee" } else { "dead" };
+            build(n, now - 5_000, digest).await.expect("dead build");
+        }
+        // The oldest build of all has the disk's one reader. Claimed last, so
+        // its lease does not run out while the others are queued.
+        build(0, now - 10_000, "cafe").await.expect("running build");
+        let claimed_at = unix_ms().expect("clock");
+        let running = store
+            .background_job(&build_id(0))
+            .await
+            .expect("read")
+            .expect("job");
+        assert!(matches!(
+            store
+                .claim_job(ClaimJob {
+                    job_id: running.id,
+                    expected_revision: running.revision,
+                    node_id: "node-b".into(),
+                    boot_id: uuid::Uuid::new_v4().to_string(),
+                    claim_id: uuid::Uuid::new_v4().to_string(),
+                    kind: JobKind::FragmentIndexBuild,
+                    payload_version: 1,
+                    now_ms: claimed_at,
+                    dispatched_at_ms: claimed_at,
+                })
+                .await
+                .expect("claim"),
+            ClaimOutcome::Claimed { .. }
+        ));
+
+        let (worker, search) = (LiveRecipes(Default::default()), ReaderSearch::default());
+        let asked = || async {
+            want_fragment_reader(&store, "node-a", &[], &worker, &search)
+                .await
+                .expect("pass");
+            // A group with a fresh want is offered nothing more.
+            store
+                .jobs_waiting_for_reader(
+                    JobKind::FragmentIndexBuild,
+                    "node-a",
+                    unix_ms().expect("clock"),
+                    &Default::default(),
+                )
+                .await
+                .expect("waiting")
+                .is_empty()
+        };
+        for pass in 1..=4 {
+            assert!(!asked().await, "pass {pass}: nothing here can be made");
+            assert!(
+                worker.0.load(Ordering::Relaxed) <= pass * WAITING_JOBS_PER_KEY,
+                "pass {pass} checks one page"
+            );
+        }
+
+        build(DEAD + 1, now - 1_000, "cafe")
+            .await
+            .expect("live build");
+        let mut passes = 1;
+        while !asked().await {
+            passes += 1;
+            assert!(passes <= 4, "the live build never asked for a reader");
+        }
+    }
 
     #[tokio::test]
     async fn library_readiness_rejects_observations_of_superseded_roots() {
@@ -4284,6 +4618,39 @@ pub(crate) mod tests {
         active.finish().await;
     }
 
+    /// The clock moves between building a settlement and making it.
+    #[tokio::test]
+    async fn a_due_time_that_has_passed_queues_the_job_at_once() {
+        for retry in [false, true] {
+            let (store, id, active) = active().await;
+            let passed = unix_ms().expect("clock") - 50;
+            let settlement = if retry {
+                JobSettlement::Retry {
+                    error_code: "copy_output_failed".into(),
+                    not_before_ms: passed,
+                }
+            } else {
+                JobSettlement::Yield {
+                    error_code: Some("library_turn_limit".into()),
+                    checkpoint: None,
+                    not_before_ms: passed,
+                }
+            };
+            assert!(active.fence().settle(settlement).await.expect("settle"));
+            let job = store
+                .background_job(&id)
+                .await
+                .expect("job read")
+                .expect("job");
+            assert_eq!(
+                job.state,
+                plurx_core::store::background_jobs::JobState::Queued
+            );
+            assert!(job.not_before_ms > passed);
+            active.finish().await;
+        }
+    }
+
     #[tokio::test]
     async fn source_checkpoint_keeps_ownership_revision_and_survives_yield_without_accepting_stale_writers(
     ) {
@@ -4306,13 +4673,10 @@ pub(crate) mod tests {
             )
             .await
             .expect("stale fence"));
-        // `settle` samples its own request time after this fixture builds the
-        // yield. Keep the due time safely after that second wall-clock read.
         assert!(fence
             .settle(JobSettlement::Yield {
                 error_code: Some("foreground_preempted".into()),
                 checkpoint: Some(serde_json::json!({"staging_node_id":"node-a"})),
-                // Settlement samples its own clock after taking the fence lock.
                 not_before_ms: token.lease_expires_ms,
             })
             .await
@@ -4628,6 +4992,53 @@ pub(crate) mod tests {
             .expect("exact row already retired"));
     }
 
+    /// A job can publish only the key it was claimed for. The refusal leaves
+    /// the claim to settle, so the caller can charge or end the job.
+    #[tokio::test]
+    async fn a_refused_fragment_publication_leaves_the_claim_to_settle() {
+        let (store, id, active) = active().await;
+        let job = store.background_job(&id).await.expect("read").expect("job");
+        let node_id = job.token.clone().expect("token").node_id;
+        let JobPayload::FragmentIndexBuild {
+            file_id,
+            source_size,
+            source_mtime,
+            source_sha256,
+            pipeline_digest,
+            ..
+        } = job.supported_payload().expect("payload")
+        else {
+            panic!("fragment");
+        };
+        let fence = active.fence();
+        let refused = fence
+            .publish_fragment(plurx_core::store::ClusterFragmentIndexArtifact {
+                cache_key: "9".repeat(64),
+                file_id,
+                source_size,
+                source_mtime,
+                source_sha256,
+                pipeline_sha256: pipeline_digest,
+                blob_sha256: "e".repeat(64),
+                bytes: 128,
+                built_by_node_id: node_id,
+                built_at_ms: unix_ms().expect("clock"),
+            })
+            .await
+            .expect("publication resolution");
+        assert_eq!(refused, FragmentPublication::Refused);
+        assert!(fence.snapshot().await.is_some(), "the claim is still held");
+        assert!(fence
+            .settle(JobSettlement::Fail {
+                error_code: "publication_superseded".into(),
+            })
+            .await
+            .expect("settle"));
+        let job = store.background_job(&id).await.expect("read").expect("job");
+        assert_eq!(job.state, JobState::Failed);
+        active.finish().await;
+    }
+
     #[tokio::test]
     async fn lost_publication_acknowledgement_reconciles_one_artifact() {
         let (store, id, active) = active().await;
@@ -4661,7 +5072,10 @@ pub(crate) mod tests {
         let (result, dropped) =
             faults::dropping(faults::PUBLISH, fence.publish_fragment(artifact.clone())).await;
         assert_eq!(dropped, faults::PUBLISH);
-        assert!(result.expect("publication resolution"));
+        assert_eq!(
+            result.expect("publication resolution"),
+            FragmentPublication::Published
+        );
         assert!(fence.snapshot().await.is_none());
         assert_eq!(
             store

@@ -57,7 +57,7 @@ unit stage's keys and receipt checks
   `Makefile`, `scripts/check-standalone-graph`, `scripts/check-macos-cross`,
   `docker/Dockerfile.rust-gate`,
   `tests/workspaces/**`, `tests/support/**`, `vendor/**` and the module itself.
-- **Lookup.** `fast Rust gate: reuse` runs on a `general` runner before a compile
+- **Lookup.** `fast Rust gate: reuse` runs in a light one-job VM before a compile
   VM is asked for. On a proved pass it checks formatting, names the earlier run in
   its summary, and `fast Rust gate` is skipped. If that format check fails, the
   pass is not reused and `fast Rust gate` gives the verdict.
@@ -171,12 +171,11 @@ pids.max=74781                # --pids-limit ignored
 SwapTotal: 8388604 kB         # and the host has 8 GiB of swap
 ```
 
-media1 is a production voter (`validation/runner-fleet.toml`), and a
-swapping, CPU-unbounded build on a voter is the shape behind the 2026-11-01
-leader losses ([PLAYBACK-QUORUM-GAPS-RCA.md](../cluster/PLAYBACK-QUORUM-GAPS-RCA.md)).
-The verification step refuses that container, as it should, so routing the
-gate there would only turn every run that lands on media1 red. No existing
-label selects lab5's high-CPU runners without also selecting media1.
+media1 was a production voter at the time of this measurement. Its replacement,
+media2, now holds the vote (`validation/runner-fleet.toml`). A swapping,
+CPU-unbounded build on a voter caused the 2026-11-01 leader losses
+([PLAYBACK-QUORUM-GAPS-RCA.md](../cluster/PLAYBACK-QUORUM-GAPS-RCA.md)).
+The verification step rejects that container regardless of the host's role.
 
 The gate therefore stays on a bounded nonvoter box (since the heavy label
 class landed, a one-job CI Fleet VM of `ci-fleet-plurx-heavy-v1`) and gains

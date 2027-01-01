@@ -313,14 +313,18 @@ pub(crate) async fn run_source_census(
         }
     };
     input.bound_read_ahead();
-    let mut args =
-        match plurx_core::transcode::copy_head_census_args(file, video, "pipe:6", "pipe:7") {
-            Ok(args) => args,
-            Err(error) => {
-                let _ = input.close_and_wait().await;
-                return Err(error.into());
-            }
-        };
+    let mut args = match plurx_core::transcode::copy_head_census_args(
+        file,
+        video,
+        super::CANONICAL_URL,
+        super::CLOCK_URL,
+    ) {
+        Ok(args) => args,
+        Err(error) => {
+            let _ = input.close_and_wait().await;
+            return Err(error.into());
+        }
+    };
     // This head-only observation does not change a canonical row recipe.
     // AVFormatContext.start_time is physically printed only at info level.
     if let Some(level) = args.iter().position(|arg| arg == "-loglevel") {

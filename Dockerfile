@@ -119,19 +119,19 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
 # (its base, Debian snapshot and package list included) that this image was
 # published from. A contract fails when that recipe changes without a pin.
 # dv-dependency-recipe-sha256: 9872101c8f80468c5e841938d57c8b4582ac8d0c4369aa8130f03ff2f420d280
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:b272a13b6e345c496cf9b3943eefdb11bf5cab99c6fc99bcc99d1508c1a3263e AS dv-processing-dependencies
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:d176b955bd15cea9e96a84be94f986530d9b3d9230ff7b56f66bb64277466442 AS dv-processing-dependencies
 
 # These stages sit before runtime-assets so release packaging keeps them
 # (validation/release_dockerfile.py); they see no daemon source.
 FROM dv-processing-dependencies AS dv-processing-helpers
-ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:dcade695d329d79557ee5af0ef3cb8d11bcf4f55fd6aff9e06bae8e656ae05d3"
+ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:88ac12402f04719328f6afd4592d0fcb5b65c15e7936b8770d17dafbdd68b624"
 COPY vendor/dolby_vision /build-inputs/vendor/dolby_vision/
 COPY vendor/bitvec_helpers /build-inputs/vendor/bitvec_helpers/
 COPY tools/dv_processing /build-inputs/dv_processing
 COPY LICENSE NOTICE /build-inputs/project-notices/
 ENV PLURX_DV_PROJECT_NOTICES=/build-inputs/project-notices PLURX_DV_VENDOR=/build-inputs/vendor
 # The published prefix records the files it was built from. Refuse it when
-# this tree's decoder patch, source pins or dependency recipe differ: the
+# this tree's decoder patches, source pins or dependency recipe differ: the
 # answer is a new dependency publication, never a bundle that claims sources
 # its libraries were not built from.
 RUN sh /build-inputs/dv_processing/dependency-inputs.sh > /build-inputs/application-inputs.sha256 \
@@ -177,6 +177,18 @@ RUN cc -std=c11 -O2 -Wall -Wextra -Werror -I/opt/dv-dependencies/include \
         || exit 1; \
     done \
     && rm /build-inputs/test_libdovi_unknown_levels /build-inputs/libdovi-*.hevc
+# The helpers' FFmpeg must take the whole zero byte some encoders add before
+# the RPU CRC, and zeros after its terminator, and keep refusing malformed
+# RPUs: a refused RPU leaves the picture without the metadata the renderer
+# requires. Original samples through the renderer's decoder settings, CPU only.
+COPY tests/operations/dovi_rpu_samples.py /build-inputs/tests/operations/
+COPY crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4 /build-inputs/
+RUN cc -std=c11 -O2 -Wall -Wextra -Werror /build-inputs/dv_processing/controls/test_rpu_padding.c \
+        $(PKG_CONFIG_PATH=/opt/dv-dependencies/ffmpeg/lib/pkgconfig pkg-config --static --cflags --libs libavformat libavcodec libavutil) \
+        -lm -lpthread -ldl -o /build-inputs/test_rpu_padding \
+    && python3 -B /build-inputs/dv_processing/controls/test_rpu_padding.py \
+        --samples /build-inputs/tests/operations --clip /build-inputs/p5_4k24_fresh.mp4 \
+        --decoder /build-inputs/test_rpu_padding
 # The title scanner's untagged-Matroska completeness controls run the scanner
 # just built over byte-edited copies of a committed fixture. Demux only, so
 # CPU only: a failing case fails the image.
@@ -185,7 +197,9 @@ RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
         --scanner /opt/dv-bundle/bin/scan_title
 # The F+ statistics pass classes an access unit without its enhancement-layer
 # picture as a pairing refusal (exit 4), not a generic decode failure. Its
-# --refit-stats mode decodes in software, so CPU only.
+# --refit-stats mode decodes in software, so CPU only. A served window whose
+# enhancement layer does not restart with its base layer gets the same status
+# before anything is decoded.
 RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
         /build-inputs/dv_processing/controls/test_refit_pairing_exit.py \
         --helper /opt/dv-bundle/bin/segment_decode_render
@@ -210,7 +224,12 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
 # pin whose dovi_tool came from others. A base published before 2026-11-12
 # still carries a DV helper bundle of its own. The runtime stage below
 # discards it and installs the one built from this context.
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2 AS runtime-assets
+# The speech engines are the other exception. The line below identifies their
+# stage of docker/Dockerfile.media-runtime and the files it builds from, as
+# `scripts/media-runtime pin` recorded them. A contract fails when they change
+# without a pin, and the runtime stage compares the image's own record.
+# subtitle-engine-recipe-sha256: 1c754809aa585bf01ced7aaaf6b30f7b8913672baf521f75c116e8ab6a5ae955
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:d4e1d9ef3d15241a29150e3eebfafe779df30506da58acf3da50f1064cca5e3c AS runtime-assets
 
 # M5's CI image uses the shipped runtime's media assets, not a second ffmpeg
 # install on a persistent runner. These two tool images are pinned by index
@@ -358,7 +377,7 @@ RUN npm ci --prefix /opt/plurx-ci/web-types --no-audit --no-fund \
 # runtime assertions could report a result.
 FROM runtime-assets AS runtime
 ARG PLURX_BUILD_SHA=""
-ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2"
+ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:d4e1d9ef3d15241a29150e3eebfafe779df30506da58acf3da50f1064cca5e3c"
 ENV PLURX_MEDIA_RUNTIME_DIGEST=${PLURX_MEDIA_RUNTIME_DIGEST}
 # The fleet rollout inspects this label on the pulled image ID before it trusts
 # checkout-owned deployment policy. Redeclare the build arg in this final stage:
@@ -368,6 +387,9 @@ LABEL org.opencontainers.image.revision="${PLURX_BUILD_SHA}"
 # Which daemon is inside; scripts/shared-image and the fleet rollout match it.
 ARG PLURXD_VARIANT=standalone
 LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT:-standalone}"
+# This plurxd answers `cluster admit-replacement`; scripts/replace-server asks
+# a running container only when its image says so.
+LABEL tv.plurx.replacement-admission="1"
 # Apache-2.0 sec. 4(a)/4(d) and the OFL both condition redistribution on the
 # license text and notices travelling with the work. The web UI is compiled
 # into the binary, fonts and all, so an image carrying only /plurxd
@@ -428,6 +450,22 @@ RUN --mount=type=bind,from=dv-processing-helpers,source=/opt/dv-controls,target=
     || { echo 'FATAL: the pinned media runtime built dovi_tool from another parser than this tree.' >&2; \
          diff /usr/share/doc/dovi_tool/build-inputs.sha256 /opt/dv-controls/dovi-tool-inputs.sha256 >&2; \
          echo 'Publish a new media runtime and pin it: docs/ci/MEDIA-RUNTIME.md.' >&2; exit 1; }
+
+# The runtime's speech engines must have been built from this tree's recipe
+# (scripts/subtitle-engine-inputs.sh): a stale runtime pin would ship without
+# an engine the daemon looks for, and every node would report it missing.
+RUN --mount=type=bind,source=scripts/subtitle-engine-inputs.sh,target=/engine-inputs/scripts/subtitle-engine-inputs.sh \
+    --mount=type=bind,source=scripts/build-subtitle-engine,target=/engine-inputs/scripts/build-subtitle-engine \
+    --mount=type=bind,source=scripts/subtitle-engine-manifest.json,target=/engine-inputs/scripts/subtitle-engine-manifest.json \
+    --mount=type=bind,source=licenses/whisper.cpp.LICENSE.txt,target=/engine-inputs/licenses/whisper.cpp.LICENSE.txt \
+    --mount=type=bind,source=licenses/whisper-models.LICENSE.txt,target=/engine-inputs/licenses/whisper-models.LICENSE.txt \
+    --mount=type=bind,source=crates/plurxd-media-core/src/subtitle_models/self-test.wav,target=/engine-inputs/crates/plurxd-media-core/src/subtitle_models/self-test.wav \
+    sh /engine-inputs/scripts/subtitle-engine-inputs.sh /engine-inputs > /tmp/subtitle-engine-inputs.sha256 \
+    && { cmp /tmp/subtitle-engine-inputs.sha256 /usr/share/doc/subtitle-engine/build-inputs.sha256 \
+      || { echo 'FATAL: the pinned media runtime built its speech engines from other inputs than this tree.' >&2; \
+           diff /usr/share/doc/subtitle-engine/build-inputs.sha256 /tmp/subtitle-engine-inputs.sha256 >&2; \
+           echo 'Publish a new media runtime and pin it: docs/ci/MEDIA-RUNTIME.md.' >&2; exit 1; }; } \
+    && rm /tmp/subtitle-engine-inputs.sha256
 
 # NVIDIA Container Toolkit must also mount the video encode/decode libraries.
 # This default covers direct Docker users; GPU device access is still runtime

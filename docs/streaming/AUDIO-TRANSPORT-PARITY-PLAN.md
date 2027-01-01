@@ -1,6 +1,6 @@
 # Audio: pass through when possible, best supported quality otherwise, on every transport
 
-**Status** In progress · Review R-A5127D4B round 2 · Updated 2026-12-17 · Effort E-7C1CCB6AAD
+**Status** In progress · Review R-A5127D4B round 2 · Updated 2026-12-27 · Effort E-7C1CCB6AAD
 
 The [original audio design](AUDIO-RESOLVED-INDEPENDENTLY.md) covers M1–M5.
 The versioned claim and shared resolver landed in #2321. Split JOC
@@ -431,7 +431,9 @@ on, so a probe republish drops the record.
   later, 55 of them by more than 10 ms, the limit until then. The Wild
   Robot is *different* on two quiet blocks of 164 although its E-AC-3 is the
   same programme, about 24 ms late; revision 3 answers that. Listening checks are still pending.
-  The split rendition and encoded VOD still seal the selected index.
+  The split rendition and encoded VOD still seal the selected index. A fresh
+  split that would encode the selected soundtrack gives way to the muxed copy
+  when that copy delivers a sibling.
 
 ### 3.3 Object audio and profiles as facts
 
@@ -499,6 +501,18 @@ on, so a probe republish drops the record.
 - **Diagnostics:** `delivered_audio` and each client's info panel show the
   delivered essence, the reason, and the device output; badges come from the
   probe.
+- **Built (diagnostics):** a file's and a decision's audio tracks, and
+  `sent_stream.audio`, state `object_audio`. Web, Apple, Android and Linux
+  take their Atmos and DTS:X marks and an "Object audio" row from it and read
+  no title. In a sample of 200 films, 33 Atmos tracks had no "Atmos" in their
+  title and 7 DTS tracks had one. A sibling copied in place of the selected
+  track states its own codec and channels, and `source_index` stays the
+  selected track, so a client does not take it for the original.
+- **Built (parity test):** the route table in `playback/audio.rs` covers
+  direct play, TrueHD Atmos, E-AC-3 JOC, DTS-HD MA 7.1, ALAC and the prepared
+  TrueHD rendition beside the five server routes. Where a route encodes what
+  the client could take, the test requires the reason to name its packager.
+- **Still open:** [who meets the remaining copy cells](AUDIO-CARRIER-QUALIFICATION.md#2-cells-to-qualify).
 
 ### 3.4 Atmos for receivers without TrueHD [F-9]
 

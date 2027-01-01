@@ -401,6 +401,9 @@ mod tests {
     use plurx_core::store::{DvrStore, SqliteStore};
     use std::time::Duration;
 
+    /// Callers run on a paused clock, which Tokio does not advance while the
+    /// store's blocking read runs. So the cutoff cannot pass however long a
+    /// busy machine takes over the read.
     async fn proven_capture_epoch(
         admissions: &Admissions,
         store: &SqliteStore,
@@ -413,7 +416,7 @@ mod tests {
         Some(epoch.with_exclusion(exclusion, None))
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn finished_capture_commit_cannot_disappear_from_an_earlier_trial_epoch() {
         let admissions = Admissions::new();
         let store = SqliteStore::open_in_memory().expect("local capture store");
@@ -435,7 +438,7 @@ mod tests {
         assert!(hold.try_acquire_playback_trial_lane(snapshot).is_some());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn trial_lane_opens_beside_live_owners_while_qualification_requires_idle() {
         let admissions = Admissions::new();
         let store = SqliteStore::open_in_memory().expect("local capture store");
@@ -472,7 +475,7 @@ mod tests {
         drop(incumbent);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn protected_lane_preempts_and_waits_for_original_trial_release() {
         let admissions = Admissions::new();
         let store = SqliteStore::open_in_memory().expect("local capture store");

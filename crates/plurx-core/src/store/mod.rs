@@ -24,6 +24,7 @@ pub mod hdr10plus_authored;
 pub mod hdr10plus_generated;
 pub mod playback_device_caps;
 pub mod title_logos;
+pub(crate) mod user_identity;
 pub use playback_device_caps::PlaybackDeviceCaps;
 pub mod playback_input_keys;
 pub use copy_index_v3::{
@@ -116,10 +117,12 @@ pub use access_tokens::AccessTokenStore;
 pub mod binge;
 pub use binge::BingeStore;
 pub(crate) mod analysis_history_sweep;
+mod analysis_ready_interest;
 pub(crate) mod apply_indexes;
 mod background_job_dispatch;
 mod background_job_maintenance_indexes;
 mod background_job_waiter_indexes;
+mod background_queue_upkeep;
 pub mod delegation;
 pub mod device_sign_ins;
 #[cfg(feature = "hiqlite-store")]
@@ -195,7 +198,9 @@ mod sqlite;
 mod telemetry;
 mod timeline_annotations;
 
+pub(crate) mod catalog_guard;
 // Only the replicated (hiqlite-store) install plans an object set.
+mod duplicate_shows;
 #[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
 pub(crate) mod object_set;
 pub(crate) mod offload;
@@ -206,6 +211,10 @@ mod schema_lineage;
 #[doc(hidden)]
 pub use schema_lineage::{validation_sqlite_bridge_rollback, validation_sqlite_union_fingerprint};
 mod sql_source;
+pub use duplicate_shows::{
+    find_duplicate_shows, DuplicateShow, DuplicateShowGroup, DuplicateShowReason, ShowFile,
+    ShowIdentity, ShowIdentityEvidence,
+};
 pub use scan_identity_repair::{
     plan_identity_repair, IdentityRepairBlocker, IdentityRepairCounts, IdentityRepairFile,
     IdentityRepairFileMove, IdentityRepairItem, IdentityRepairItemMove, IdentityRepairOutcome,
@@ -338,6 +347,7 @@ pub(crate) mod curation_sql;
 mod custody_retention;
 pub mod dv_active_area;
 mod dv_levels_jobs;
+pub mod dv_lost_conversions;
 pub mod dv_m7_attempts;
 pub mod dv_m7_outcomes;
 pub mod dv_m7_receipts;
@@ -397,12 +407,15 @@ pub fn validation_expanded_source_lease_fixture(
     Ok((conn, source_leases::statements(source_leases::CONTRACT)))
 }
 
+pub use dv_lost_conversions::{DvLostConversion, DV_LOST_CONVERSION_READ_MAX};
+
 pub use dv_conversion::{
-    DvConversion, DvConversionCandidate, DvConversionMode, DvConversionProgress,
-    DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState, DvConversionStore,
-    DvRecoveryGuard, DvRecoveryGuardSnapshot, DvRecoveryGuardState, DvRecoveryGuardSummary,
-    QueueDvConversionOutcome, DV_CONVERSION_LEDGER_READ_MAX, DV_CONVERSION_MODE_DISABLED_REASON,
-    DV_CONVERSION_QUEUE_BATCH_MAX, DV_RECOVERY_GUARD_READ_MAX,
+    DvCommittedCleanup, DvConversion, DvConversionCandidate, DvConversionMode,
+    DvConversionProgress, DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState,
+    DvConversionStore, DvRecoveryGuard, DvRecoveryGuardSnapshot, DvRecoveryGuardState,
+    DvRecoveryGuardSummary, QueueDvConversionOutcome, DV_CONVERSION_LEDGER_READ_MAX,
+    DV_CONVERSION_MODE_DISABLED_REASON, DV_CONVERSION_QUEUE_BATCH_MAX, DV_ORIGINAL_KEPT_ANYWAY,
+    DV_RECOVERY_GUARD_READ_MAX,
 };
 
 use std::collections::BTreeMap;
@@ -1527,10 +1540,11 @@ pub use fragment_index_cluster::{
     SubtitleSourceStamp, CONTENT_ANALYSIS_REPAIR_HEADROOM, CONTENT_ANALYSIS_REPAIR_MAX_CANDIDATES,
     CONTENT_ANALYSIS_REPAIR_REVISION, DEFAULT_ANALYSIS_BACKOFF_BASE_SECS,
     DEFAULT_ANALYSIS_BACKOFF_MAX_SECS, DEFAULT_ANALYSIS_LEASE_SECS, DEFAULT_ANALYSIS_MAX_ATTEMPTS,
-    DEFAULT_SUBTITLE_WINDOW_SECS, FRAGMENT_INDEX_CONTRACT, FRAGMENT_PRUNE_CANDIDATES,
-    FRAGMENT_PRUNE_TERMINAL_JOBS, MAX_ACTIVE_ANALYSIS_REQUESTS, MAX_ANALYSIS_BACKOFF_BASE_SECS,
-    MAX_ANALYSIS_BACKOFF_MAX_SECS, MAX_ANALYSIS_CLAIM_EXCLUDED_IDENTITIES, MAX_ANALYSIS_LEASE_SECS,
-    MAX_ANALYSIS_MAX_ATTEMPTS, MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES, MAX_FILE_REQUEST_LOOKUP,
+    DEFAULT_SUBTITLE_WINDOW_SECS, FRAGMENT_DELIVERY_HOLD_MS, FRAGMENT_INDEX_CONTRACT,
+    FRAGMENT_PRUNE_CANDIDATES, FRAGMENT_PRUNE_TERMINAL_JOBS, MAX_ACTIVE_ANALYSIS_REQUESTS,
+    MAX_ANALYSIS_BACKOFF_BASE_SECS, MAX_ANALYSIS_BACKOFF_MAX_SECS,
+    MAX_ANALYSIS_CLAIM_EXCLUDED_IDENTITIES, MAX_ANALYSIS_LEASE_SECS, MAX_ANALYSIS_MAX_ATTEMPTS,
+    MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES, MAX_FILE_REQUEST_LOOKUP,
     MAX_STRANDED_SUBTITLE_RETIREMENTS, MAX_SUBTITLE_WINDOW_SECS, MIN_SUBTITLE_WINDOW_SECS,
     SUBTITLE_SOURCE_MANIFEST_VERSION, SUBTITLE_SOURCE_REPAIR_LIMIT,
     SUBTITLE_SOURCE_REPAIR_WINDOW_MS,
@@ -1689,22 +1703,28 @@ pub(crate) fn normalized_directory(directory: &str) -> Result<&str, StoreError> 
 /// directory; it does not change file paths or make arbitrary editions
 /// equivalent.
 pub(crate) fn directory_family_identity(directory: &str) -> String {
-    static COPY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^(.+) \(Manual copy [0-9a-f]{10}\)(?: \(([2-9]|[1-9][0-9]+)\))?$")
-            .expect("valid manual copy suffix")
-    });
     let separator = if directory.contains('/') { '/' } else { '\\' };
     let directory = directory.trim_end_matches(separator);
     let Some((parent, name)) = directory.rsplit_once(separator) else {
         return directory.to_owned();
     };
-    match COPY.captures(name).and_then(|caps| caps.get(1)) {
-        // Nested copies have no unambiguous single family identity.
-        Some(base) if !COPY.is_match(base.as_str()) => {
-            format!("{parent}{separator}{}", base.as_str())
-        }
-        _ => directory.to_owned(),
+    match original_series_name(name) {
+        Some(base) => format!("{parent}{separator}{base}"),
+        None => directory.to_owned(),
     }
+}
+
+/// A release may have been named after a generated physical copy. Normalize
+/// only that exact reserved spelling, never edition labels or nested copies.
+pub(crate) fn original_series_name(name: &str) -> Option<&str> {
+    static COPY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(.+) \(Manual copy [0-9a-f]{10}\)(?: \(([2-9]|[1-9][0-9]+)\))?$")
+            .expect("valid manual copy suffix")
+    });
+    COPY.captures(name)
+        .and_then(|caps| caps.get(1))
+        .map(|base| base.as_str())
+        .filter(|base| !COPY.is_match(base))
 }
 
 /// Indexable conservative range covering the physical base directory and
@@ -1720,15 +1740,39 @@ pub(crate) fn directory_family_path_bounds(
 }
 
 pub(crate) fn directory_matches_show_path(path: &str, directory: &str) -> bool {
-    let path = std::path::Path::new(path);
-    crate::scan::parse::parse_episode(path)
-        .or_else(|_| crate::scan::parse::parse_anime_episode(path))
-        .ok()
-        .and_then(|parsed| parsed.source_directory)
+    crate::scan::parse::stored_episode(std::path::Path::new(path))
+        .and_then(|candidate| candidate.source_directory)
         .is_some_and(|candidate| {
             directory_family_identity(&candidate.to_string_lossy())
                 == directory_family_identity(directory)
         })
+}
+
+/// A shared folder is only a search bound for a preview, never sufficient
+/// proof of a merge. Include unanchored flat files in the completeness guard
+/// so an omitted third owner cannot be smuggled into a binding.
+fn repair_show_directory(path: &str) -> Option<String> {
+    show_directory_evidence(path).map(|(directory, _)| directory)
+}
+
+/// The folder a file's show would own, and whether the file itself names it.
+/// `false` means the file is merely loose in that folder.
+fn show_directory_evidence(path: &str) -> Option<(String, bool)> {
+    let path = std::path::Path::new(path);
+    let parsed = crate::scan::parse::stored_episode(path)?;
+    let named = parsed.source_directory.is_some();
+    let directory = parsed
+        .source_directory
+        .as_deref()
+        .or_else(|| crate::scan::parse::flat_series_parent(path))?;
+    Some((
+        directory_family_identity(&directory.to_string_lossy()),
+        named,
+    ))
+}
+
+fn repair_directory_owner(path: &str, directory: &str) -> bool {
+    repair_show_directory(path).is_some_and(|candidate| candidate == directory)
 }
 
 pub(crate) fn directory_matches_movie_path(path: &str, directory: &str) -> bool {
@@ -1810,7 +1854,7 @@ pub const ANALYSIS_LIFECYCLE_METRICS: [(&str, &str); 27] = [
 /// the failure codes Activity → Analysis explains
 /// (`crates/plurxd/src/web/pages/analysis.js`, `analysisErrorInfo`), with
 /// every other code — including none — counted as the final `other`.
-pub const ANALYSIS_FAILURE_CODES: [&str; 42] = [
+pub const ANALYSIS_FAILURE_CODES: [&str; 49] = [
     "foreground_preempted",
     "request_reconciled",
     "source_unavailable",
@@ -1822,6 +1866,7 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 42] = [
     "source_changed",
     "source_deleted",
     "pipeline_superseded",
+    "publication_superseded",
     "invalid_cache_identity",
     "queue_write_failed",
     "queue_full_or_busy",
@@ -1835,6 +1880,8 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 42] = [
     "index_source_io",
     "index_process_failed",
     "index_video_shortfall",
+    "source_video_short",
+    "source_video_damaged",
     "index_completion_unverified",
     "index_output_malformed",
     "index_retry_window_expired",
@@ -1843,6 +1890,7 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 42] = [
     "encode_failed",
     "pipeline_version_unavailable",
     "local_publish_failed",
+    "publication_refused",
     "hevc_census_pending",
     "hevc_census_source_unreadable",
     "hevc_census_interrupted",
@@ -1852,6 +1900,9 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 42] = [
     "copy_gap_fill_retry",
     "copy_publication_retry",
     "copy_observation_refused",
+    "copy_target_exceeded",
+    "copy_keyframes_too_far",
+    "scratch_space_exhausted",
     "other",
 ];
 pub const ANALYSIS_FAILURE_CODE_SLOTS: usize = ANALYSIS_FAILURE_CODES.len();
@@ -3152,6 +3203,9 @@ pub trait UserStore: Send + Sync + 'static {
         id: i64,
         claim: Option<&CacheAdminMutationClaim>,
     ) -> Result<bool, StoreError>;
+    /// Whether a server still runs or has yet to release an adaptive playback
+    /// of this account. Such an account is not deleted.
+    async fn user_has_open_adaptive_playback(&self, id: i64) -> Result<bool, StoreError>;
     async fn count_admins(&self) -> Result<i64, StoreError>;
     /// Replace a user's password hash. Callers should also revoke the user's
     /// tokens so old sessions die with the old password.
@@ -3760,6 +3814,12 @@ pub trait MediaStore: Send + Sync + 'static {
         library_id: i64,
         show_ids: &[i64],
     ) -> Result<IdentityRepairSnapshot, StoreError>;
+    /// Every show in a library with its episode files, for
+    /// [`find_duplicate_shows`]. Advisory: a repair preview re-reads the rows.
+    async fn show_identity_evidence(
+        &self,
+        library_id: i64,
+    ) -> Result<ShowIdentityEvidence, StoreError>;
     /// The item carrying these external ids, across every library.
     ///
     /// For resolving something another application named. Matching on ids and
@@ -3829,6 +3889,15 @@ pub trait MediaStore: Send + Sync + 'static {
         title: &str,
         year: Option<i32>,
     ) -> Result<Option<Item>, StoreError>;
+    /// Resolve up to two owners in this library. Two mean the identity is
+    /// ambiguous. A series ID takes precedence over display title and year.
+    async fn scan_show_candidates(
+        &self,
+        library_id: i64,
+        title: &str,
+        year: Option<i32>,
+        series_tmdb: Option<i64>,
+    ) -> Result<Vec<Item>, StoreError>;
     /// Directory candidates ordered with an owner of `season_number` first,
     /// then by `(added_at, id)`. Carrying the incoming season into this query
     /// avoids one catalogue round trip per duplicate show.
@@ -3837,6 +3906,7 @@ pub trait MediaStore: Send + Sync + 'static {
         library_id: i64,
         directory: &str,
         season_number: i32,
+        declared_flat: bool,
     ) -> Result<Vec<Item>, StoreError>;
     async fn find_season(
         &self,
@@ -3891,6 +3961,12 @@ pub trait MediaStore: Send + Sync + 'static {
     /// The artwork file of a movie or show's own logo, for its current TMDB
     /// id. `None` when it has none or has not been asked about.
     async fn title_logo(&self, item_id: i64) -> Result<Option<String>, StoreError>;
+    /// [`Self::title_logo`] for every given item in one statement. Items
+    /// without a logo are absent from the map.
+    async fn title_logos(
+        &self,
+        ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, String>, StoreError>;
     /// Matched titles whose logo TMDB has not been asked for, newest first,
     /// then those due to be asked again at `now`.
     async fn title_logo_candidates(
@@ -4154,8 +4230,9 @@ pub trait MediaStore: Send + Sync + 'static {
         &self,
         ids: &[i64],
     ) -> Result<std::collections::HashMap<i64, i64>, StoreError>;
-    /// Best (max) probed file height per item, for the given item ids. Used to
-    /// badge/section the library grid by resolution without loading every file.
+    /// Best standard height per item (`mediafacts::standard_height_sql`: 2160 for
+    /// a 3840x1600 film, not 1600), for the given item ids. Used to badge/section
+    /// the library grid by resolution without loading every file.
     async fn item_max_heights(
         &self,
         ids: &[i64],
@@ -4635,17 +4712,20 @@ pub(crate) fn item_sort_order_by(sort: ItemSort) -> &'static str {
         ItemSort::Title => "sort_title ASC, id ASC",
         ItemSort::Added => "added_at DESC, id DESC",
         ItemSort::Year => "year IS NULL, year DESC, sort_title ASC, id ASC",
-        // Best (max) file height per item, highest first; no-height items
+        // Best standard file height per item, highest first; no-height items
         // last. Only the kinds that carry a `resolution` on the DTO
         // (`ItemKind::carries_resolution`) are ranked by height: a root photo
         // has a real file height but no `resolution`, and ranking it by one
         // would hand a merging client a cursor that is not sorted under the
         // key it was given.
         ItemSort::Resolution => {
-            "CASE WHEN kind IN ('movie','video') \
-             THEN COALESCE((SELECT MAX(f.height) FROM files f WHERE f.item_id = items.id), -1) \
-             ELSE -1 END DESC, \
-             sort_title ASC, id ASC"
+            concat!(
+                "CASE WHEN kind IN ('movie','video') THEN COALESCE((SELECT MAX(",
+                crate::mediafacts::standard_height_sql!("f."),
+                ") FROM files f WHERE f.item_id = items.id), -1) \
+                 ELSE -1 END DESC, \
+                 sort_title ASC, id ASC"
+            )
         }
         ItemSort::Recorded => "(recorded_at IS NULL), recorded_at DESC, sort_title ASC, id ASC",
     }
@@ -6255,6 +6335,28 @@ pub trait FencedPublicationStore: Send + Sync + 'static {
     async fn delete_dv_recovery_guard_fenced(
         &self,
         guard_id: &str,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError>;
+    async fn retire_dv_recovery_guard_intent_fenced(
+        &self,
+        file_id: i64,
+        guard_id: &str,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError>;
+    async fn settle_dv_lost_conversion_fenced(
+        &self,
+        file_id: i64,
+        source_path: &str,
+        problem: Option<&str>,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError>;
+    async fn note_dv_conversion_held_fenced(
+        &self,
+        file_id: i64,
+        reason: Option<&str>,
         lease: &Lease,
         replacement: &Lease,
     ) -> Result<bool, StoreError>;
@@ -8276,6 +8378,23 @@ impl CatalogueReader {
             return Ok(result);
         }
         self.authority.title_logo(item_id).await
+    }
+
+    pub async fn title_logos(
+        &self,
+        ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, String>, StoreError> {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            let ids = ids.to_vec();
+            if let Some(result) = self
+                .bounded(move |store| async move { store.local_title_logos(&ids).await })
+                .await
+            {
+                return Ok(result);
+            }
+        }
+        self.authority.title_logos(ids).await
     }
 
     pub async fn get_item_children(&self, parent_id: i64) -> Result<Vec<Item>, StoreError> {

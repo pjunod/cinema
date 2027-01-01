@@ -321,6 +321,7 @@ async fn automatic_static_application_fixture(survivor: StaticApplicationSurvivo
         let fence = controller.fence();
         let heavy = manager
             .admit_encoded_preparation()
+            .await
             .expect("existing heavy lane");
         let observation = manager.copy_preparation_attachment_observation();
         assert!(

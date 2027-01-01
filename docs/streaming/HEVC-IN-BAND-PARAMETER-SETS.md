@@ -65,6 +65,12 @@ swept. A run in which any sample failed or overran can record a disagreement
 it saw but never agreement; otherwise it records an `inconclusive` verdict
 against the same revision and the copy keeps the historical behaviour.
 
+**A shared copy does not play a varying title.** Since 2026-12-25 every shared
+video copy is a bounded range, whose source tap ends the copy as
+`hevc_configuration_unsupported` when the configuration changes inside it. The
+viewer is told to convert the title. The retaining copy above serves this
+server's own playback.
+
 **An inconclusive run is recorded, not timed.** Until 2026-11-28 an
 inconclusive run recorded nothing and an in-memory map suppressed the next
 attempt for 600 s per node and per path, so every start after that window
@@ -90,6 +96,17 @@ failure is classed by what stopped it:
   as an empty box, so no run could conclude. Samples are now tagged `hev1`,
   which keeps the source's record, and the sets a record does not configure
   are compared across the samples, in film order, instead of with the record.
+  Until 2026-12-25 an index run could also spend its 128 MiB read ceiling on
+  an ordinary film: each seek discarded a 4 MiB window that had been charged
+  whole. Replaying the seven samples on five production films cost 128 to
+  147 MiB that way; the two replayed again with the bounded read-ahead now
+  used cost about 23 MiB each. Until 2026-12-28 that bounded only the server's
+  half: ffmpeg's receive buffer was the kernel's to size, and on Linux a child
+  too busy to read left 2.4 to 6.4 MB in it at each of about 28 seeks. Samples
+  now also ask for a 256 KiB receive buffer (`-recv_buffer_size`), and the
+  tests hold what a child that stops reading is charged to 2 MiB. The index
+  request's identity advances with the reader, because a finished request
+  blocks another of the same identity.
   An `inconclusive` record now names the reader that could not conclude
   (`reader`); one from an older reader reads as absent, so only those files
   are measured again. Verdicts carry no reader and stand, and the record's
@@ -119,9 +136,9 @@ failure is classed by what stopped it:
   `Ready` for another node's request always means a record answers it. A held read
   refused at the input's sealed ceiling, or failed by the storage (EIO, a
   short object), is the revision's: the same reads fail the same way. (The
-  ceiling counts read-ahead, which follows contention, so a revision near it
-  may spend it on one run and not another; that costs one of the bounded
-  attempts, not a wrong verdict.) A start remembers the revision in its
+  ceiling counts read-ahead, which follows contention up to the bound above,
+  so a revision near it may spend it on one run and not another; that costs
+  one of the bounded attempts, not a wrong verdict.) A start remembers the revision in its
   process (`TRANSIENT_AT_START`, keyed on file, size and mtime, with no
   expiry), so later starts there keep the stored decision instead of waiting
   on the census again; the next process's first start measures it. That is
@@ -196,15 +213,64 @@ copies that actually delete something:
 
 | Copy | Parameter sets | Admission |
 |---|---|---|
-| VOD, census says they vary | kept | no proof needed |
+| VOD, census says they vary | kept, and written into keyframes that lack them (below) | no proof needed |
 | VOD, census says they repeat the record | deleted (today's bytes) | #535's proof, or the Developer override |
-| Rolling (the fallback while a title is unproven) | always kept | no proof, no override |
+| Rolling (the fallback while a title is unproven) | always kept, and written into keyframes that lack them where they vary (below) | no proof, no override |
 | Progressive `stream.mp4` | always kept | no proof, no override |
+| Shared growing copy, census says they vary | kept | no proof; the copy refuses if a random access sample it serves carries no PPS ([packet proof](HEVC-PACKET-CONFIGURATION-PROOF.md) §3) |
 
 So an unanalysed title plays with correct colour through the rolling
 fallback instead of being refused, UNABOMBER plays through VOD once its
 retaining index exists, and the Developer override now matters only for a
 VOD copy that would delete unproven parameter sets.
+
+**A kept set must also be there to find.** Keeping the sets is enough only
+while every keyframe carries its own. A film can redefine its PPS and then
+stop repeating it. Played through, that decodes; a seek to such a keyframe
+decoded with the sample entry's PPS, or whichever came last. Measured on a
+generated title (2026-12-22, FFmpeg 9.1, the retaining filter): every frame
+matched the source played through, 0 of 96 after a seek into the bare part.
+
+VOD and rolling copies therefore write the sets in force into those keyframes
+(`fmp4/entry_sets.rs`). "In force" is the last definition of each VPS, SPS and
+PPS id in decode order, starting from the sample entry's. A set is written only
+if some definition of it differs from the sample entry's, or if it is read
+against a set that does: a decoder that meets a new VPS drops the SPS and PPS
+it held. It is written only where the keyframe does not define it itself, and
+only into the first sample of a fragment, where a segment can start. A film
+whose sets never change, or whose keyframes all carry them, keeps its bytes.
+
+- **VOD.** The index pass reads the whole film, so it records which sets are
+  in force from which row (`PromotionInputs::entry_sets`), including the
+  sample entry's for bare keyframes before the first change: a decoder that
+  seeks back there still holds a later definition. Every generation writes
+  from that record by row, so it does not matter where one starts. The rows
+  keep the sizes the pipe emits, which is what a landing is matched against;
+  the sets go in after the match. The recipe marker `plurx-hevc-entry-sets`
+  re-keys retaining copies only, so those indexes are built once more and no
+  others are. Planned sizes (`est_bytes`) do not count the sets, some tens of
+  bytes for each keyframe; the margin the memory bounds add covers them.
+  During the scan, changes refer to shared definitions. The 32 MiB history
+  budget counts each distinct definition once and the references at each
+  change. If it runs out, the indexer returns Unsupported before recording
+  another change.
+- **Rolling.** The copy follows the sets as it reads (`HevcActiveSets`). With a
+  `varying` census it writes them from the first keyframe; without one, once
+  the stream has shown a change, because a title that never repeats its sets
+  usually never changes them. Without a census, bare keyframes before the first
+  change have already been served without sets, so a seek back to one after
+  playing past the change decodes with the later PPS until the index exists.
+- **Not covered: a rolling start past the last change.** Such a copy never
+  reads the definition in force, and the sample entry's may be stale. Only
+  reading the film from its start would tell, which is what the index pass
+  does. The copy writes nothing it has not read, so until it meets a set in
+  band it serves those keyframes as before, with the wrong PPS. The title
+  plays correctly from any point once its index exists.
+- **The shared growing copy** still refuses a keyframe without its PPS. Its
+  ranges start anywhere, before an index exists, and must be byte-identical
+  wherever they start; a range that had read the change and one that had not
+  would disagree about the same keyframe. An index sealed from its rows has no
+  bare keyframe to record.
 
 **VOD stays available.** The index compares each clean fragment's promotion
 inputs to decide whether one init can describe the film. A type the record
@@ -225,7 +291,7 @@ source repeats them at every keyframe.
 Regressions: `crates/plurxd/src/hevc_census.rs::a_redefined_pps_is_measured_retained_and_decodes_to_the_source_pixels`,
 `::a_retained_film_still_indexes_as_vod_presentable`,
 `::an_unreadable_file_records_nothing_and_is_not_retried_at_once`,
-`crates/plurxd/src/transcode/tests/source_actor.rs::source_first_copy_of_an_uncensused_varying_hevc_title_keeps_its_parameter_sets`,
+`crates/plurxd-media-core/src/transcode/tests/source_actor.rs::source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_played`,
 `crates/plurx-core/src/store/sharing_catalogue_details.rs::recording_the_hevc_census_keeps_the_shared_file_revision`.
 
 ## 5. Open — what is not yet proven

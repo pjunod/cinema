@@ -1,7 +1,13 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package tv.plurx.app.player
 
 import android.content.Context
 import android.os.Build
+import androidx.media3.common.Format
+import androidx.media3.common.util.StuckPlayerException
+import androidx.media3.exoplayer.audio.AudioCapabilities
+import tv.plurx.app.data.Caps
 
 /** PCM shares one refusal. A bitstream refusal applies to the sink's exact encoding. */
 @ConsistentCopyVisibility
@@ -19,6 +25,17 @@ internal data class AudioPathKind private constructor(val encoding: Int?) {
         }
     }
 }
+
+/** The encoding [format] is expected to be passed through as, by the sink's own rule; null when the app decodes it. */
+internal fun expectedPassthroughEncoding(context: Context, format: Format): Int? = runCatching {
+    AudioCapabilities.getCapabilities(context, PLURX_MEDIA_AUDIO_ATTRIBUTES, null)
+        .getEncodingAndChannelConfigForPassthrough(format, PLURX_MEDIA_AUDIO_ATTRIBUTES)?.first
+}.getOrNull()
+
+/** Media3 ended a playback that was ready and asked to play because its playhead did not move. */
+internal fun isStuckPlaying(error: Throwable): Boolean =
+    generateSequence(error) { it.cause }.take(8)
+        .any { it is StuckPlayerException && it.stuckType == StuckPlayerException.STUCK_PLAYING_NO_PROGRESS }
 
 /** How a tunnelled start failed: its clock never ran, or its sound track would not open or write. */
 internal enum class TunnelingEvidence(val wire: String) { Stall("stall"), SinkFailure("sink") }
@@ -68,14 +85,45 @@ internal const val TUNNELED_START_MEDIA_IN_HAND_MS = 2_000L
 internal const val TUNNELED_START_PROGRESS_MS = 1_000L
 
 /**
- * How long a sound track that failed to open is left to Media3 before the
+ * How long a tunnelled sound track may play with media in hand and a still
+ * playhead before the start is given up. It is this track's own clock: a
+ * quality pick restarts the ordinary stall wait, and on a Ugoos AM9 Pro
+ * (2026-12-30) that let Media3's ten-second stuck-player check end the
+ * playback before the untunnelled retry was tried.
+ */
+internal const val TUNNELED_START_DEADLINE_MS = 8_000L
+
+/**
+ * How long a sound track that failed to open is left to Media3, once earlier
+ * outputs are released ([AudioOutputReleases]), before the
  * failure is taken as it stands. Media3 reports the first failed open, tries
- * again for about a tenth of a second and then fails the playback, which the
+ * again for about a fifth of a second and then fails the playback, which the
  * controller already handles. On a Ugoos AM9 Pro (2026-12-20) a tunnelled
  * mono track failed to open and, two times in three, that second try never
  * came: the player sat buffering with nothing to wait for.
  */
 internal const val SOUND_OPEN_RETRY_GRACE_MS = 500L
+
+/**
+ * The kinds of sound one playback has stopped tunnelling, whether or not the
+ * device remembers them. It outlives the player: a quality change may answer a
+ * failed start with a new one. Written on the application thread by
+ * [TunnelingRecovery] and read on the playback thread by the track selection
+ * of that playback's player.
+ */
+internal class TunnelingRefusals {
+    @Volatile private var kinds: Set<AudioPathKind> = emptySet()
+    @Volatile private var all = false
+
+    /** Refuses [kind], or every kind when the failure did not say which. */
+    fun refuse(kind: AudioPathKind?) {
+        if (kind == null) all = true else kinds = kinds + kind
+    }
+
+    fun refuses(kind: AudioPathKind): Boolean = all || kind in kinds
+
+    fun any(): Boolean = all || kinds.isNotEmpty()
+}
 
 /**
  * Tunnelled playback that cannot start falls back to ordinary playback.
@@ -106,7 +154,12 @@ internal const val SOUND_OPEN_RETRY_GRACE_MS = 500L
  * A refusal already remembered for the device ([remembered]) is applied as
  * early as the kind of sound is known: when the tracks are selected
  * ([anticipates], a prediction) and again when the track opens
- * ([trackOpened], the fact).
+ * ([trackOpened], the fact). Both are told after the playback thread has gone
+ * on, so the selection itself also withholds it ([RefusedTunnelingAudioRenderer]).
+ *
+ * What this playback refused itself reaches the selection the same way
+ * ([TunnelingRefusals]): tunnelling is requested again for another kind of
+ * sound, and the viewer can come back to the refused one.
  *
  * [owner] arguments are the player a fact came from. A prepared successor
  * opens its sound track before it serves, so facts are kept per player and a
@@ -116,6 +169,8 @@ internal const val SOUND_OPEN_RETRY_GRACE_MS = 500L
  */
 internal class TunnelingRecovery(
     private val remembered: () -> Set<AudioPathKind>,
+    /** What this playback refuses itself; its player's track selection reads the same object. */
+    private val here: TunnelingRefusals = TunnelingRefusals(),
     private val proved: (AudioPathKind, TunnelingEvidence) -> Unit,
     /** A tunnelled start showed advancing picture and playhead: tunnelling works for it here. */
     private val worked: (AudioPathKind) -> Unit = {},
@@ -127,10 +182,9 @@ internal class TunnelingRecovery(
         val openedAtMs: Long,
         var moved: Boolean = false,
         var renderedFrames: Int? = null,
+        var stillSinceMs: Long? = null,
     )
 
-    private val refusedHere = mutableSetOf<AudioPathKind>()
-    private var refusesAllHere = false
     private val proven = mutableSetOf<AudioPathKind>()
     private var track: Track? = null
     private var awaitingProof: Pair<AudioPathKind, TunnelingEvidence>? = null
@@ -176,10 +230,10 @@ internal class TunnelingRecovery(
     }
 
     /** Whether this playback will not tunnel [kind]: refused here, or remembered for the device. */
-    fun refuses(kind: AudioPathKind): Boolean = refusesAllHere || kind in refusedHere || kind in remembered()
+    fun refuses(kind: AudioPathKind): Boolean = here.refuses(kind) || kind in remembered()
 
     /** Whether any kind is refused; lets the caller skip predicting the kind when none is. */
-    fun refusesAny(): Boolean = refusesAllHere || refusedHere.isNotEmpty() || remembered().isNotEmpty()
+    fun refusesAny(): Boolean = here.any() || remembered().isNotEmpty()
 
     /**
      * Whether to stop requesting tunnelling now, before the sound track
@@ -190,7 +244,9 @@ internal class TunnelingRecovery(
      */
     fun anticipates(owner: Any, kind: AudioPathKind, selectorTunneling: Boolean): Boolean {
         if (!selectorTunneling || !refuses(kind)) return false
-        withheldBeforeOpen = owner
+        // A selection that is already untunnelled opens nothing tunnelled, so
+        // a failed open after it is not this request's doing.
+        if (selection?.takeIf { it.first === owner }?.second != false) withheldBeforeOpen = owner
         withheldFor += kind
         return true
     }
@@ -274,6 +330,30 @@ internal class TunnelingRecovery(
     }
 
     /**
+     * The kind of sound to stop tunnelling once [owner]'s tunnelled start has
+     * been [blamesStall]'s for [TUNNELED_START_DEADLINE_MS] without a break,
+     * else null. [requested] is false while the viewer is not asking for
+     * playback here, which starts the wait again.
+     */
+    fun startOverdue(
+        owner: Any,
+        requested: Boolean,
+        selectorTunneling: Boolean,
+        positionMs: Long,
+        bufferedPositionMs: Long,
+        nowMs: Long,
+    ): AudioPathKind? {
+        val kind = if (requested) blamesStall(owner, selectorTunneling, positionMs, bufferedPositionMs) else null
+        val current = track ?: return null
+        if (kind == null) {
+            if (current.owner === owner) current.stillSinceMs = null
+            return null
+        }
+        val since = current.stillSinceMs ?: nowMs.also { current.stillSinceMs = it }
+        return kind.takeIf { nowMs - since >= TUNNELED_START_DEADLINE_MS }
+    }
+
+    /**
      * Whether [owner]'s sound track that failed to open or write may be
      * tunnelling's doing. [kind] is read from the failure. A failure that
      * does not say is blamed only while no tunnelled start has been proven.
@@ -303,13 +383,8 @@ internal class TunnelingRecovery(
      * kinds here and proves nothing.
      */
     fun refuse(kind: AudioPathKind?, evidence: TunnelingEvidence) {
-        if (kind == null) {
-            refusesAllHere = true
-            awaitingProof = null
-        } else {
-            refusedHere += kind
-            awaitingProof = kind to evidence
-        }
+        here.refuse(kind)
+        awaitingProof = kind?.let { it to evidence }
         if (kind != null) withheldFor += kind
         track = null
         failingOpen = null
@@ -478,6 +553,25 @@ internal object TunnelingMemory {
             if (fingerprint != build || !key.startsWith(prefix) || !key.endsWith(suffix)) null
             else AudioPathKind.fromWire(key.removePrefix(prefix).removeSuffix(suffix))
         }
+    }
+
+    /** The output path sound takes now. Any thread. */
+    fun currentRoute(context: Context): String =
+        routeKey(Caps.audioOutputRoute(context)?.devices?.map { it.type })
+
+    /**
+     * Whether the sound [format] is expected to carry is one this playback
+     * refused ([here]) or one remembered as not starting tunnelled on this
+     * output. For the track selection on the
+     * playback thread, before anything opens; the first call in a process may
+     * read the file, so not for the main thread.
+     */
+    fun refuses(context: Context, format: Format, here: TunnelingRefusals): Boolean {
+        load(context)
+        val refused = if (entries.isEmpty()) emptySet() else refused(currentRoute(context))
+        if (refused.isEmpty() && !here.any()) return false
+        val kind = expectedPassthroughEncoding(context, format)?.let(AudioPathKind::passthrough) ?: AudioPathKind.Decoded
+        return here.refuses(kind) || kind in refused
     }
 
     /** The output path an entry is for: the sorted Android device types of the active media route. */

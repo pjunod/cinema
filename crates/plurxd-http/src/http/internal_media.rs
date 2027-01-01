@@ -252,6 +252,12 @@ pub(crate) async fn fragment_index(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
     let root = crate::fragment_index_cluster::cache_root(&state.runtime_cache_dir);
+    // A copy being evicted is busy, not corrupt: the corrupt arm below would
+    // delete good bytes and this node's holder row.
+    let pin = crate::fragment_index_cluster::cache_path(&root, &cache_key)
+        .map(|path| crate::playback_cache::pin(&path))
+        .transpose()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     match crate::fragment_index_cluster::open_verified_local_blob(&root, &artifact).await {
         Ok(Some(file)) => {
             let stream = FragmentIndexStream {
@@ -296,6 +302,8 @@ pub(crate) async fn fragment_index(
         }
         Err(error) => {
             tracing::warn!(cache_key, %error, "refusing a corrupt fragment-index blob");
+            // Removal refuses a pinned file, this request's own pin included.
+            drop(pin);
             crate::fragment_index_cluster::remove_local_blob(&root, &cache_key).await;
             // Best-effort: the corrupt object was removed and cannot be
             // served; catalogue reconciliation retries stale-row cleanup.
@@ -806,6 +814,29 @@ pub(crate) async fn authorize(
         .unwrap_or(false)
     {
         Ok(node_id)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+/// [`authorize`] for one of many reads in a row, such as the objects of a
+/// rendition. The exact-request class verifies 64 proofs a second for the
+/// whole node, mutations included, so a copy of small objects both met that
+/// limit and spent everyone else's. Idempotent reads have their own budget.
+pub(crate) async fn authorize_read(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+) -> Result<String, StatusCode> {
+    let auth = exact_auth_from_headers(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if state
+        .cluster
+        .authentication()
+        .authorize_read_request(&auth, "GET", path, &[])
+        .await
+        .unwrap_or(false)
+    {
+        Ok(auth.node_id)
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }

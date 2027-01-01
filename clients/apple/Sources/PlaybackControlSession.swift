@@ -247,9 +247,12 @@ final class PlaybackControlSession {
         // The prepared-handoff return path. A `prepare` reaches the player
         // already proven whole — the reporter refuses a malformed one as a
         // protocol violation before this is called — so the player never has
-        // to ask whether a field is present.
-        onPreparedReplacement: @escaping @MainActor @Sendable (PreparedReplacementAction)
-            -> Void = { _ in },
+        // to ask whether a field is present. Every response carrying one
+        // arrives here, replays included, with the sleep-inclusive instant its
+        // request was sent at: that is the origin of the offer's deadline, and
+        // a replay's smaller `expires_in_ms` is how that deadline shortens.
+        onPreparedReplacement: @escaping @MainActor @Sendable (PreparedReplacementAction, ContinuousClock.Instant)
+            -> Void = { _, _ in },
         // An exchange carrying this settlement came back. Until it does, the
         // player keeps the same acknowledgement on every snapshot, which is
         // what makes a commit impossible to lose to coalescing.
@@ -316,7 +319,8 @@ final class PlaybackControlSession {
                     requestSequence: exchange.request.sequence,
                     generation: generation,
                     ownerChanged: exchange.failure == "transport:409:owner_changed",
-                    preparation: exchange.response?.delivery?.preparation
+                    preparation: exchange.response?.delivery?.preparation,
+                    sentAt: exchange.sentAt
                 )
                 scheduleSubtitleReady { [weak self] in
                     guard self?.activeGeneration == generation,
@@ -386,7 +390,7 @@ final class PlaybackControlSession {
                         guard self?.activeGeneration == generation,
                               exchange.capture.hasSameIntent(as: latest.load())
                         else { return }
-                        onPreparedReplacement(prepared)
+                        onPreparedReplacement(prepared, exchange.sentAt)
                     }
                 }
                 guard let action = exchange.response?.action,
@@ -759,6 +763,10 @@ struct PlaybackControlAnswer: Equatable {
     /// `delivery.preparation` off the same response: `staging`, `offered`,
     /// `none`, or nil on a server or relay that does not send it.
     var preparation: String?
+    /// The sleep-inclusive instant that request was sent. An offer's time left
+    /// is counted from it, so it travels with the answer: a waiter can be woken
+    /// before the reporter's own `onPreparedReplacement` callback runs.
+    var sentAt: ContinuousClock.Instant? = nil
 }
 
 private final class PlaybackControlAnswers: @unchecked Sendable {
@@ -820,7 +828,8 @@ private final class PlaybackControlAnswers: @unchecked Sendable {
         requestSequence: Int,
         generation: Int,
         ownerChanged: Bool = false,
-        preparation: String? = nil
+        preparation: String? = nil,
+        sentAt: ContinuousClock.Instant? = nil
     ) {
         lock.lock()
         guard generation == self.generation else {
@@ -830,7 +839,8 @@ private final class PlaybackControlAnswers: @unchecked Sendable {
         answered += 1
         if ownerChanged { ownerChanges += 1 }
         latest = Answer(
-            requestSequence: requestSequence, action: action, preparation: preparation
+            requestSequence: requestSequence, action: action, preparation: preparation,
+            sentAt: sentAt
         )
         let active = Array(listeners.values)
         lock.unlock()

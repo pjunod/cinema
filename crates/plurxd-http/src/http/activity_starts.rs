@@ -635,7 +635,12 @@ pub(crate) fn jobs_by_file(
                     request_id: request.request_id.clone(),
                     state: request.state.clone(),
                 },
-                "failed" | "cancelled" if request.last_error_code != "source_superseded" => {
+                "failed" | "cancelled"
+                    if !matches!(
+                        request.last_error_code.as_str(),
+                        "source_superseded" | "publication_superseded"
+                    ) =>
+                {
                     IndexJob::Terminal {
                         request_id: request.request_id.clone(),
                         state: request.state.clone(),

@@ -1,9 +1,9 @@
 # Vendored Hiqlite 0.14.0
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries forty patches for clustered deployments. An
-upstream release can retire the twelve generic bugs and the one dependency-only
-constraint. Twenty-six patches encode Plurx policies.
+Apache-2.0. Plurx carries forty-six patches for clustered deployments. An
+upstream release can retire the fourteen generic bugs and the one dependency-only
+constraint. Twenty-nine patches encode Plurx policies.
 
 **Owner:** Paul Junod (repository owner). `pending M6` means the generic fix
 still needs a public upstream issue or pull request; it is deliberately not a
@@ -51,6 +51,12 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 38 | Stable SQLite plans on the replicated writer | plurx policy | — | Never; use an upstream writer-only configuration once it provides binding-stable plans and preserves schema invalidation. |
 | 39 | 64 MiB page cache on the replicated writer | plurx policy | — | Never; use an upstream writer-only cache configuration once it exists. |
 | 40 | Stage timing on the slow-apply warning | plurx policy | — | Never; Plurx attributes slow applies from production logs. Retire it once upstream reports prepare, execute and recompile figures per applied entry. |
+| 41 | Settle answers owed by the old leader or a refusing proxy across a handoff | generic bug | pending M6 | Upstream client keeps the old leader's or proxy's stream until it has answered, instead of failing accepted requests when any one of them is forwarded. |
+| 42 | A retained voter's stop does not wait behind its own client queue | plurx policy | — | Never; it corrects the retained-startup drain Plurx added. |
+| 43 | A node holds a committed entry its own storage refuses | generic bug | pending M6 | Upstream release never advances the applied index past an entry that failed for a node-local reason (full disk, I/O, memory, damaged file). |
+| 44 | A voter holding a refused entry reports it, campaigns last and can hand off | plurx policy | — | Never; Plurx moves leadership off a node whose storage refuses entries, and only this crate knows that it does. |
+| 45 | Read cut pinned at one log entry | plurx policy | — | Never; Plurx compares the contents of its replicas at one applied index. Retire it once upstream can hand out a read-only view of the database at a named entry. |
+| 46 | A sharing membership outcome is judged on metrics that show it applied | plurx policy | — | Never; the outcome check belongs to Plurx's sharing membership intents. Retire it with them. |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -310,7 +316,9 @@ made-up URL and prevents the fork from being declared fully tracked.
 
 - The SQLite writer persists the cut metadata and pins a dedicated read-only
   WAL transaction before dequeuing another apply. Online Backup copies that
-  exact reader on the blocking pool. Completion updates only snapshot id on
+  exact reader on the blocking pool. On Windows the builder flushes the
+  existing staged image through a write-capable handle before publication.
+  Completion updates only snapshot id on
   success; later applies and membership stay live. Blank entries now update
   the same last-applied boundary. Builds serialize with install/publication;
   shutdown joins an outstanding copy. The focused `snapshot_cut_tests` and
@@ -357,7 +365,15 @@ made-up URL and prevents the fork from being declared fully tracked.
   `src/store/state_machine/sqlite/state_machine.rs` give that staged start
   cancellation-safe ownership of the WAL, SQLite writer, Raft groups and
   listeners: a dropped startup future drains accepted snapshot work and the
-  actual writer instead of aborting or abandoning them. `src/app_state.rs`,
+  actual writer instead of aborting or abandoning them. The same owner
+  stops and joins both tasks from `src/split_brain_check.rs` at retirement.
+  An idle monitor kept the read pool and mapped log alive after shutdown,
+  blocking the SQLite import's directory rename on Windows. See
+  `staged_shutdown_releases_monitor_state_before_storage_publication`.
+  Retained startup also removes and closes the read pool's connections
+  before handing back the database root. A still-referenced client must not
+  keep the SQLite image or its WAL sidecars open through activation.
+  `src/app_state.rs`,
   `src/client/mod.rs` and `src/client/create.rs` carry the installed
   admission, the deferred backup configuration and the retained listener
   owner; `src/client/mgmt.rs` adds `local_membership_admission`,
@@ -744,12 +760,117 @@ patch description remains the historical/local contract; row 19 stays
   Files: `src/store/state_machine/sqlite/apply_stages.rs`,
   `src/store/state_machine/sqlite/mod.rs`, `writer.rs`, `state_machine.rs` and
   `state_machine/apply_diagnostics.rs` beside it, and `src/applied_mark.rs`.
+- A leader change no longer fails the requests the old leader has not answered
+  yet. One refused request used to close the client's stream and fail every
+  other request on it with `LeaderChange`, although the old leader was up and a
+  server answers nothing after it reads a Close. Those writes may have
+  committed, so they could not be replayed either. The stream manager now hands
+  the old socket and its requests to a retired stream and reconnects at once.
+  The retired stream delivers each real answer, so the existing retry replays
+  only a definitive `ForwardToLeader`, and it sends Close when nothing is owed.
+  After four seconds, or when the old socket ends, the remaining requests fail
+  with an explicit unknown outcome and are not replayed. That error is
+  `Connect`, the class Plurx reads as possibly committed. The manager stops and
+  joins its retired streams before it returns. A proxy-mode client does the
+  same when one refusal moves it to the next proxy. The refusing proxy gets 18
+  seconds, enough for one leader recovery of its own before it answers, and a
+  later refusal from it does not move the client again. The
+  `answers_owed_by_the_old_leader_survive_a_leader_handoff`,
+  `an_old_leader_that_never_answers_fails_its_requests_at_the_bound`,
+  `an_old_leader_that_dies_fails_its_requests_at_once`,
+  `answers_owed_by_a_refusing_proxy_survive_the_proxy_handoff`,
+  `a_refusing_proxy_that_answers_after_its_own_recovery_is_heard`,
+  `a_refusing_proxy_that_never_answers_fails_its_requests_at_the_bound` and
+  `stopping_the_manager_settles_and_joins_its_retired_streams` tests cover it,
+  and `plurx-cluster-check leader-shutdown` covers it with concurrent writers.
+  Source is `src/client/stream.rs`.
+- `shutdown_retained_startup` queued `ClientStreamReq::Shutdown` for
+  each client stream before raising `stream_shutdown`. The queue holds one
+  request and a reconnecting stream does not read it, so a voter that stopped
+  after its peers waited without a limit: the store was closed and the process
+  never exited. The signal alone stops the streams and fails what is queued.
+  `upgraded_voters_start_on_the_previous_releases_cluster_tables` in
+  `crates/plurxd/tests/cluster_activity.rs` stops two voters together.
+  File: `src/client/mgmt.rs`.
+- A committed entry that fails because of this node (a full disk, an I/O
+  error, no memory) is held and retried, and the applied index stays behind
+  it. Upstream recorded the index before it ran the statement and sent the
+  error only to the leader's caller, so a follower or learner on a full disk
+  skipped entries without a log line and with zero lag, and its replica stayed
+  different for good. A failure every node shares (a constraint, a missing
+  table) is still answered once and passed. A damaged file, or a batch that
+  failed after it changed something, stops the core, keeps the lock file and
+  refuses snapshots, so the next start rebuilds the database. Such an image is
+  also marked with `lock.rebuild` until a clean stop, because Plurx otherwise
+  keeps a sole voter's database after a crash. Every teardown
+  releases a held entry before it waits for the snapshot executor, so a node
+  can stop, or give up a startup, while its disk is full; the entry applies at
+  the next start. A stop that cannot record the applied index keeps the lock
+  file instead of panicking. Entries that commit during a hold stay in the log
+  (row 2 of `vendor/openraft/PLURX-PATCH.md`). The
+  `a_full_disk_holds_the_entry_until_it_applies`,
+  `a_failure_every_node_shares_is_answered_and_passed`,
+  `a_batch_whose_first_statement_fails_is_held`,
+  `a_node_holding_an_entry_still_stops`,
+  `a_cancelled_startup_releases_the_entry_it_holds`,
+  `a_stop_that_cannot_record_the_index_forces_a_rebuild` and
+  `a_half_applied_batch_stops_the_node_and_forces_a_rebuild` tests cover it.
+  Files: `src/store/state_machine/sqlite/writer.rs`,
+  `src/store/state_machine/sqlite/state_machine.rs`, `src/error.rs`,
+  `src/startup_cleanup.rs`, `src/client/mgmt.rs`.
+- While row 43 holds an entry, `Client::local_db_held_entry` names it and says
+  since when. The node's own election waits 16 s longer than usual (row 3 of
+  `vendor/openraft/PLURX-PATCH.md`), and it refuses `/cluster/elect/sqlite`,
+  so a healthy voter leads if one can. The held voter can still win when it is
+  the only one able to, because its log may be the longest.
+  Entries refused within 10 s of each other count as one hold, so a disk that
+  takes each entry only after a few seconds also costs the node its leadership.
+  `Client::close_local_db_proposals` stops new proposals without waiting for
+  those in flight: on a held leader these are committed and end only when the
+  entry applies. Plurx's membership heartbeat uses both to hand leadership to
+  another voter after 5 s (`HELD_LEADER_LIMIT` in
+  `crates/plurx-core/src/cluster/timing.rs`). The
+  `a_closed_gate_admits_nothing_behind_a_proposal_that_never_ends` and
+  `entries_refused_one_after_another_are_one_hold` tests and
+  the `plurx-cluster-check held-leader` cases cover it. The
+  `validation-test-helpers` feature adds a page limit that makes SQLite answer
+  a genuine `SQLITE_FULL`.
+  Files: `src/held_entry.rs`, `src/lib.rs`, `src/startup_cleanup.rs`,
+  `src/store/mod.rs`, `src/store/state_machine/sqlite/state_machine.rs`,
+  `src/store/state_machine/sqlite/writer.rs`, `src/helpers.rs`,
+  `src/proposal_gate.rs`, `src/client/mgmt.rs`.
+- `NodeConfig::applied_cut_table` names one table. When the writer commits an
+  entry that inserted into it, it opens a read-only connection and its read
+  transaction before it takes the next request, and hands it to the receiver
+  from `Client::local_db_applied_cuts`. Every node applies the entry at the
+  same index, so the views of two nodes are comparable. Nothing is pinned
+  without a receiver, for a failed entry, or while an earlier cut is held. A
+  snapshot install and a shutdown raise the cut's stop flag. Snapshot builds
+  open their read mark through the same helper. The
+  `a_cut_is_the_database_at_its_own_entry` test covers it.
+  Files: `src/applied_cut.rs`, `src/applied_mark.rs`, `src/config.rs`,
+  `src/config_toml.rs`, `src/client/mgmt.rs`, `src/lib.rs`,
+  `src/store/mod.rs`, `src/store/state_machine/sqlite/writer.rs`.
+- After a join is committed, `sharing_membership_finish` waits until the Raft
+  metrics show the linearizable read's index applied, then judges the outcome.
+  OpenRaft publishes metrics at the end of a core turn and answers
+  `ensure_linearizable` within one, without waiting when the entry is already
+  applied. The snapshot could predate a committed vote, and the joining node
+  stopped with "sharing membership outcome remains unresolved". The
+  `a_membership_outcome_waits_for_metrics_that_show_it_applied` test covers it.
+  A member whose intent outlived its leader repeats the request with the
+  `X-RECONCILE-MEMBERSHIP` header. The leader then proves the membership and
+  releases the intent, or refuses when the membership is not in place; it never
+  proposes one, so a member removed in the meantime is not added again. The
+  `a_restarted_voter_has_the_leader_release_its_leftover_membership_intent`
+  test in `crates/plurx-core/src/cluster/migration/tests.rs` covers it.
+  Files: `src/network/management.rs`, `src/lib.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
-upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34 and 36: the
+upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34, 36, 41 and 43: the
 `generic bug` and `dependency-only` kinds) have met their drop conditions in
 releases Plurx has upgraded to. Second, none of the `plurx policy` rows
-(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39 and 40)
+(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39, 40, 42, 44, 45 and 46)
 still needs a patch. Their drop condition is `Never` by design (ARCHITECTURE §7 decision 10), so no
 upstream release retires them on its own: a policy row leaves only when
 upstream offers a way to express it without patching this source, or when the

@@ -17,11 +17,18 @@ function activityKindLabel(kind){return ({library_scan:"library scan",metadata_r
 // A targeted library request shares the library_scan kind; the row says which it is.
 function activityJobKindLabel(j){return j&&j.targeted&&j.kind==="library_scan"?"targeted scan":activityKindLabel(j&&j.kind);}
 function activityCauseTitle(code){return analysisErrorInfo(code).title;}
+// Failures of a cause whose newest later run is queued or running (the
+// overview's `retrying`): they are being retried, which is not the same as
+// having no retry to offer. A cause made only of them is work in progress.
+function activityCauseRetrying(c){return Math.max(0,Math.min(Number(c&&c.count)||0,Number(c&&c.retrying)||0));}
+function activityCauseInProgress(c){const n=Number(c&&c.count)||0;return n>0&&activityCauseRetrying(c)>=n;}
+function activityCauseTone(c,tone){return activityCauseInProgress(c)?"acc":tone;}
 function activityCauseWhere(c){
   const nodes=(c.nodes||[]).map(activityNodeName).filter(Boolean);
-  const info=analysisErrorInfo(c.code);
-  if(!activityClustered())return info.next;
-  return `${nodes.length===1?`All on ${nodes[0]}. `:nodes.length?`On ${nodes.join(", ")}. `:""}${info.next}`;
+  const info=analysisErrorInfo(c.code),retrying=activityCauseRetrying(c);
+  const where=activityClustered()?(nodes.length===1?`All on ${nodes[0]}. `:nodes.length?`On ${nodes.join(", ")}. `:""):"";
+  if(activityCauseInProgress(c))return `${where}${retrying===1?"It failed and is":"They failed and are"} being retried now; this goes when the retry ends.`;
+  return `${where}${retrying?`${actNum(retrying)} being retried. `:""}${info.next}`;
 }
 function activityPaceText(g){
   if(!g)return "";
@@ -278,8 +285,8 @@ function activityCausesHtml(group,o){
   if(!causes.length)return "";
   const total=causes.reduce((n,c)=>n+c.count,0);
   return actLane("lane:causes","Failed, by cause",`${actPlural(total,"job")} · grouped across the whole queue, not just this page${activityDraining(group)?" · retries are declined while draining":""}`,causes.map(c=>{
-    const info=analysisErrorInfo(c.code),tone=info.tone==="bad"?"bad":info.tone==="warn"?"warn":"",n=activityCauseRetryCount(c),other=n>0&&!activityDraining(c.group)&&activityClustered()&&Object.keys(activityNames()).length>1;
-    return `<div class="act-cause" data-key="cause:${esc(c.code)}"><span class="act-dot ${tone}"></span><div class="b"><b>${esc(info.title)} · ${esc(actPlural(c.count,"job"))}</b><span>${esc(activityCauseWhere(c))}</span></div>${activityCauseShowButton(c,"Show",`cause-requests:${c.group}:${c.code}`)}${activityCauseRetryButton(c)}${other?`<button onclick='activityChooseNode(${esc(JSON.stringify((c.nodes||[])[0]||""))},node=>activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))},node))'>Retry on another node</button>`:""}</div>${activityCauseRequestOnly(c)&&activityIsOpen(`cause-requests:${c.group}:${c.code}`)?`<div data-key="cause-requests:${esc(c.code)}:det">${activityCauseRequestsHtml(c)}</div>`:""}`;
+    const info=analysisErrorInfo(c.code),tone=activityCauseTone(c,info.tone==="bad"?"bad":info.tone==="warn"?"warn":""),n=activityCauseRetryCount(c),other=n>0&&!activityDraining(c.group)&&activityClustered()&&Object.keys(activityNames()).length>1;
+    return `<div class="act-cause" data-key="cause:${esc(c.code)}"><span class="act-dot ${tone}"></span><div class="b"><b>${esc(info.title)} · ${esc(actPlural(c.count,"job"))}${activityCauseInProgress(c)?" · being retried":""}</b><span>${esc(activityCauseWhere(c))}</span></div>${activityCauseShowButton(c,"Show",`cause-requests:${c.group}:${c.code}`)}${activityCauseRetryButton(c)}${other?`<button onclick='activityChooseNode(${esc(JSON.stringify((c.nodes||[])[0]||""))},node=>activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))},node))'>Retry on another node</button>`:""}</div>${activityCauseRequestOnly(c)&&activityIsOpen(`cause-requests:${c.group}:${c.code}`)?`<div data-key="cause-requests:${esc(c.code)}:det">${activityCauseRequestsHtml(c)}</div>`:""}`;
   }).join(""),"","attn");
 }
 // How many failures of a cause "Retry all" would act on now: retryable kinds
@@ -498,14 +505,18 @@ const ACTIVITY_REFUSAL_CODES=new Set(["node_local_refusal","root_unreadable","so
 const ACTIVITY_YIELD_REASONS={
   node_local_refusal:"This node couldn’t read the source",source_attestation_failed:"Couldn’t confirm the source file is the same",
   source_attestation_timeout:"Checking the source file took too long",awaiting_artifact_repair:"Waiting for damaged output to be repaired",
+  artifact_unavailable:"No server could supply the finished file",artifact_repair_failed:"The missing file couldn’t be rebuilt",
+  artifact_delivery_failed:"This server couldn’t save the finished file",artifact_superseded:"A newer version replaced this file",
   cache_maintenance:"Waited for cache maintenance",source_changed:"The source file changed",
   foreground_preempted:"Gave way to someone pressing play",preempted:"Gave way to more urgent work",
   worker_interrupted:"Its worker was interrupted",worker_retired:"Its worker was replaced",
   artwork_holder_unreachable:"Waiting for the server that holds the artwork",
+  artwork_copy_deferred:"Couldn’t ask the server that holds the artwork yet",
   source_registration_unavailable:"The source wasn’t registered yet",refit_interrupted:"Dolby Vision refit was interrupted",
   levels_preempted:"Gave way to playback while measuring levels",levels_source_interrupted:"Lost the source while measuring levels",
   title_interrupted:"Title pass was interrupted",title_yielded_to_probe:"Title pass gave way to a library scan",title_yielded_to_own_playback:"Title pass restarted for a viewer of this title",title_yielded_to_playback_title:"Title pass gave way to a title a viewer is waiting for",title_playback_released:"Its viewer left before the title pass finished",title_source_interrupted:"Lost the source during the title pass",
-  m7_fit_changed:"Dolby Vision fit changed; starting again",fel_recipe_pending:"Waiting for the Dolby Vision recipe",
+  m7_fit_changed:"Dolby Vision fit changed; starting again",fel_recipe_pending:"Waiting for the Dolby Vision recipe",fel_measurement_busy:"Its Dolby Vision measurement slot was busy",
+  fel_measurement_over_budget:"This server’s transcoding limits are too low for the Dolby Vision measurement",
   title_qualification_continuation:"This server’s Dolby Vision measurement is done or wasn’t needed; waiting for its own turn",fel_qualification_failed:"Couldn’t measure the Dolby Vision recipe",
   fel_qualification_unavailable:"This server can’t measure the Dolby Vision recipe as it is set up",
   library_turn_limit:"Gave other libraries a turn",subtitle_admission_busy:"Subtitle work was full",

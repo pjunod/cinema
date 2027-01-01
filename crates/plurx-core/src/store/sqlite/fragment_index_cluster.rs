@@ -1611,8 +1611,11 @@ impl ClusterFragmentIndexStore for SqliteStore {
             ));
         }
         let live = super::super::live_engine_targets_param(live_engines);
+        // Numbered as the replicated twin numbers them.
         let actionable =
-            super::super::fragment_index_cluster::analysis_failure_actionable_sql("original", "?4");
+            super::super::fragment_index_cluster::analysis_failure_actionable_sql("original", "?2");
+        let pipeline =
+            super::super::fragment_index_cluster::analysis_retry_pipeline_sql("original", "?2");
         let coordinator = super::super::analysis_coordination::PIPELINE_PREFIX;
         let request_id = request_id.to_owned();
         let requested_generation = requested_generation.to_owned();
@@ -1628,7 +1631,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
                      lease_expires_ms, attempts, not_before_ms, result_cache_key,
                      last_error_code, cancel_requested, created_at_ms, updated_at_ms)
                  SELECT ?1, original.file_id, original.source_size, original.source_mtime,
-                        original.component, original.pipeline_version,
+                        original.component, {pipeline},
                         original.video_identity, ?1,
                         CASE WHEN original.component = 'skip_markers' THEN COALESCE((
                           SELECT generation_id FROM timeline_annotation_sets
@@ -1638,22 +1641,26 @@ impl ClusterFragmentIndexStore for SqliteStore {
                         ), '') ELSE original.expected_predecessor_generation END,
                         'forced', 'admin', 1,
                         original.target_node_id, 'queued', NULL, 0, NULL, 0,
-                        ?2, NULL, NULL, 0, ?2, ?2
+                        ?3, NULL, NULL, 0, ?3, ?3
                    FROM analysis_requests original
-                  WHERE original.request_id = ?3
+                  WHERE original.request_id = ?4
                     AND original.state IN ('failed', 'cancelled')
                     -- A coordinator's generation is released below instead.
                     AND original.pipeline_version NOT GLOB '{coordinator}*'
                     AND {actionable}
                  ON CONFLICT DO NOTHING"
                 ),
-                params![requested_generation, now_ms, request_id, live],
+                params![requested_generation, live, now_ms, request_id],
+            )?;
+            let superseded = transaction.execute(
+                &super::super::fragment_index_cluster::settle_retired_engine_request_sql(),
+                params![now_ms, request_id, live],
             )?;
             let mut released = 0;
             for sql in super::super::fragment_index_cluster::release_terminal_coordinator_sql() {
                 released = transaction.execute(&sql, params![now_ms, request_id, live])?;
             }
-            let returned = if released == 1 {
+            let returned = if released == 1 || superseded == 1 {
                 &request_id
             } else {
                 &requested_generation
@@ -2769,6 +2776,32 @@ impl ClusterFragmentIndexStore for SqliteStore {
         .await
     }
 
+    async fn owed_cluster_fragment_index_copies(
+        &self,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        use crate::store::fragment_index_cluster::{
+            FRAGMENT_DELIVERY_HOLD_MS, OWED_FRAGMENT_COPIES,
+        };
+        let node_id = node_id.to_owned();
+        self.with_conn(move |conn| {
+            let mut statement = conn.prepare(OWED_FRAGMENT_COPIES)?;
+            let keys = statement
+                .query_map(
+                    params![
+                        node_id,
+                        now_ms,
+                        now_ms.saturating_sub(FRAGMENT_DELIVERY_HOLD_MS)
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<Result<Vec<String>, _>>()?;
+            Ok(keys)
+        })
+        .await
+    }
+
     async fn prune_cluster_fragment_indexes(
         &self,
         older_than_ms: i64,
@@ -2798,6 +2831,8 @@ impl ClusterFragmentIndexStore for SqliteStore {
                 let rows = statement.query_map(params![older_than_ms, limit], |row| row.get(0))?;
                 rows.collect::<Result<Vec<String>, _>>()?
             };
+            let candidate_keys = serde_json::to_string(&candidates)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
             let mut pruned_artifacts = Vec::new();
             for cache_key in candidates {
                 transaction.execute(
@@ -2840,7 +2875,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
             }
             transaction.execute(
                 crate::store::fragment_index_cluster::FRAGMENT_PRUNE_TERMINAL_JOBS,
-                params![older_than_ms, limit],
+                params![candidate_keys, older_than_ms, limit],
             )?;
             transaction.commit()?;
             Ok(pruned_artifacts)

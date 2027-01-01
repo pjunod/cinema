@@ -764,8 +764,27 @@ impl SourceProbeOperation {
             }
         }
     }
+    /// The retained assignment only names the dispatch this operation serves;
+    /// its member observation is as old as the operation. Freshness is a
+    /// property of the proof the caller has just taken for the same dispatch.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn prepare_fixed_inputs(&self, deadline: Instant) -> Result<(), String> {
+    fn check_current_planning(
+        retained: &SourceDispatchAssignment,
+        current: &SourceDispatchAssignment,
+    ) -> Result<(), String> {
+        if !retained.same_identity(current) {
+            return Err("Source original planning assignment changed".into());
+        }
+        current
+            .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
+            .map_err(|_| "Source original planning observation expired".into())
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn prepare_fixed_inputs(
+        &self,
+        current: &SourceDispatchAssignment,
+        deadline: Instant,
+    ) -> Result<(), String> {
         let SourceProbeState::Fixed(state) = &self.state else {
             return Err("Source original fixed planning owner is absent".into());
         };
@@ -781,9 +800,7 @@ impl SourceProbeOperation {
         if work.native_closed {
             return Err("Source original planning is already closed".into());
         }
-        self.assignment
-            .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-            .map_err(|_| "Source original planning observation expired")?;
+        Self::check_current_planning(&self.assignment, current)?;
         work.owner
             .as_mut()
             .ok_or("Source original planning was sealed for cleanup")?
@@ -794,6 +811,7 @@ impl SourceProbeOperation {
     #[cfg(target_os = "linux")]
     pub(crate) async fn fixed_report(
         &self,
+        current: &SourceDispatchAssignment,
         deadline: Instant,
     ) -> Result<
         plurx_core::adaptive_resources::runtime::planning_probe::FixedProbeMetadataLease,
@@ -811,9 +829,7 @@ impl SourceProbeOperation {
         if let Some(report) = &work.report {
             return Ok(report.clone());
         }
-        self.assignment
-            .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-            .map_err(|_| "Source original planning observation expired")?;
+        Self::check_current_planning(&self.assignment, current)?;
         let report = work
             .owner
             .as_mut()
@@ -1023,15 +1039,14 @@ pub(crate) fn fixed_source_requested_bytes() -> usize {
 pub(crate) fn start_source_probe(
     file: MediaFile,
     source: crate::fragment_index_cluster::SourceFence,
-    proof: Box<SourceSessionWriteAuthority>,
+    authority: SourceProbeAuthority,
     permit: crate::vodencode::EncodePermit,
-    store: Arc<dyn Store>,
     deadline: Instant,
     hooks: Arc<SourceProbeHookOwner>,
     burn: Option<SourceBurnAsk>,
     dovi_proof: bool,
 ) -> SourceProbeOperation {
-    let assignment = proof.assignment().clone();
+    let assignment = authority.assignment.clone();
     let state = Arc::new(ProbeState {
         permit: Mutex::new(Some(permit)),
         result: Mutex::new(None),
@@ -1045,8 +1060,7 @@ pub(crate) fn start_source_probe(
         let result = run_probe(
             &file,
             &source,
-            &proof,
-            store.as_ref(),
+            &authority,
             deadline,
             &owned_cancel,
             &hooks,
@@ -1182,6 +1196,74 @@ where
     }
 }
 
+/// The preparation authority every child of one Source probe spawns under.
+///
+/// A member observation lives five seconds and a probe runs many children in
+/// turn: the held reads, a burn's sidecar extraction, then the engine and
+/// font tools. On a loaded node, or for a title whose subtitles take seconds
+/// to extract, the children together outlive any one observation. So the
+/// proof belongs to the operation, not to its first child: while the held
+/// observation is current each spawn asserts it, and once it has expired the
+/// gate observes the members and asserts the same preparation again.
+pub(crate) struct SourceProbeAuthority {
+    gate: Arc<super::source_actor::SourceProducerAuthority>,
+    store: Arc<dyn Store>,
+    assignment: SourceDispatchAssignment,
+    proof: tokio::sync::Mutex<Box<SourceSessionWriteAuthority>>,
+}
+impl SourceProbeAuthority {
+    pub(crate) fn new(
+        gate: Arc<super::source_actor::SourceProducerAuthority>,
+        store: Arc<dyn Store>,
+        proof: Box<SourceSessionWriteAuthority>,
+    ) -> Self {
+        Self {
+            gate,
+            store,
+            assignment: proof.assignment().clone(),
+            proof: tokio::sync::Mutex::new(proof),
+        }
+    }
+    /// Permit one spawn. An expired observation is no evidence either way, so
+    /// it is replaced; a refusal under a current one is final.
+    async fn authorize_spawn(&self) -> Result<(), String> {
+        let current = |proof: &SourceSessionWriteAuthority| {
+            proof
+                .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
+                .is_ok()
+        };
+        let mut proof = self.proof.lock().await;
+        if current(&proof) {
+            let authorized = self
+                .store
+                .authorize_source_media_preparation(&proof)
+                .await
+                .map_err(|_| "Source probe authority write failed".to_owned())?;
+            // The write can itself outlast the observation, which refuses the
+            // assertion for its age alone.
+            if current(&proof) {
+                return if authorized {
+                    Ok(())
+                } else {
+                    Err("Source probe current authority unavailable".to_owned())
+                };
+            }
+        }
+        // Returns only after asserting this same preparation guard.
+        *proof = self
+            .gate
+            .current_preparation(&self.assignment)
+            .await
+            .map_err(|error| {
+                format!("Source probe authority could not be observed again: {error:?}")
+            })?;
+        if !current(&proof) {
+            return Err("Source probe observation expired at spawn".to_owned());
+        }
+        Ok(())
+    }
+}
+
 enum SourceChildFailure {
     OutputBound(&'static str),
     ChildFailed,
@@ -1274,8 +1356,7 @@ const SOURCE_DOVI_PIXEL_PROOF_RUN: Duration = Duration::from_secs(30);
 pub(crate) struct SourceCommandExecutor<'a> {
     file: &'a MediaFile,
     source: &'a crate::fragment_index_cluster::SourceFence,
-    proof: &'a SourceSessionWriteAuthority,
-    store: &'a dyn Store,
+    authority: &'a SourceProbeAuthority,
     deadline: Instant,
     cancel: &'a tokio_util::sync::CancellationToken,
     hooks: &'a SourceProbeHookOwner,
@@ -1301,8 +1382,7 @@ impl SourceCommandExecutor<'_> {
         run_child(
             self.file,
             self.source,
-            self.proof,
-            self.store,
+            self.authority,
             self.deadline,
             self.cancel,
             command,
@@ -1323,10 +1403,7 @@ impl SourceCommandExecutor<'_> {
         run_authorized_child(
             self.file,
             self.source,
-            SourceChildAuthority::Preparation {
-                proof: self.proof,
-                store: self.store,
-            },
+            SourceChildAuthority::Preparation(self.authority),
             self.deadline.min(Instant::now() + bound),
             self.cancel,
             command,
@@ -1352,8 +1429,7 @@ impl SourceCommandExecutor<'_> {
         let (_, sink) = run_child_with(
             self.file,
             self.source,
-            self.proof,
-            self.store,
+            self.authority,
             self.deadline,
             self.cancel,
             command,
@@ -1461,8 +1537,7 @@ async fn prove_dovi_pixels(execution: &SourceCommandExecutor<'_>) -> crate::ffmp
 async fn run_probe(
     file: &MediaFile,
     source: &crate::fragment_index_cluster::SourceFence,
-    proof: &SourceSessionWriteAuthority,
-    store: &dyn Store,
+    authority: &SourceProbeAuthority,
     deadline: Instant,
     cancel: &tokio_util::sync::CancellationToken,
     hooks: &SourceProbeHookOwner,
@@ -1482,8 +1557,7 @@ async fn run_probe(
     let reporter = run_child(
         file,
         source,
-        proof,
-        store,
+        authority,
         deadline.min(Instant::now() + Duration::from_secs(5)),
         cancel,
         reporter,
@@ -1502,8 +1576,7 @@ async fn run_probe(
     let raw = run_child(
         file,
         source,
-        proof,
-        store,
+        authority,
         deadline,
         cancel,
         command,
@@ -1519,8 +1592,7 @@ async fn run_probe(
     let execution = SourceCommandExecutor {
         file,
         source,
-        proof,
-        store,
+        authority,
         deadline,
         cancel,
         hooks,
@@ -1551,7 +1623,7 @@ async fn run_probe(
         source_clock,
         engine,
         build,
-        assignment: proof.assignment().clone(),
+        assignment: authority.assignment.clone(),
         object_version: source.object_version().to_owned(),
         document,
         burn: artifacts,
@@ -1562,8 +1634,7 @@ async fn run_probe(
 pub(super) async fn run_child(
     file: &MediaFile,
     source: &crate::fragment_index_cluster::SourceFence,
-    proof: &SourceSessionWriteAuthority,
-    store: &dyn Store,
+    authority: &SourceProbeAuthority,
     deadline: Instant,
     cancel: &tokio_util::sync::CancellationToken,
     command: tokio::process::Command,
@@ -1571,7 +1642,7 @@ pub(super) async fn run_child(
     hooks: &SourceProbeHookOwner,
 ) -> Result<crate::ffmpeg::BoundedOutput, String> {
     run_child_with(
-        file, source, proof, store, deadline, cancel, command, cap, hooks, None,
+        file, source, authority, deadline, cancel, command, cap, hooks, None,
     )
     .await
     .map(|(output, _)| output)
@@ -1581,22 +1652,19 @@ pub(super) async fn run_child(
 /// Physical work is authorized at the lifecycle boundary that owns it.
 /// A published resource cannot use the pre-activation preparation permission.
 enum SourceChildAuthority<'a> {
-    Preparation {
-        proof: &'a SourceSessionWriteAuthority,
-        store: &'a dyn Store,
-    },
+    Preparation(&'a SourceProbeAuthority),
     Resource(&'a super::source_actor::resource::SourceResourceReadCustody),
 }
 impl SourceChildAuthority<'_> {
     async fn cancelled(&self) {
         match self {
-            Self::Preparation { .. } => std::future::pending::<()>().await,
+            Self::Preparation(_) => std::future::pending::<()>().await,
             Self::Resource(custody) => custody.cancelled().await,
         }
     }
     fn is_cancelled(&self) -> bool {
         match self {
-            Self::Preparation { .. } => false,
+            Self::Preparation(_) => false,
             Self::Resource(custody) => custody.is_cancelled(),
         }
     }
@@ -1653,8 +1721,7 @@ pub(super) async fn run_resource_child(
 async fn run_child_with(
     file: &MediaFile,
     source: &crate::fragment_index_cluster::SourceFence,
-    proof: &SourceSessionWriteAuthority,
-    store: &dyn Store,
+    authority: &SourceProbeAuthority,
     deadline: Instant,
     cancel: &tokio_util::sync::CancellationToken,
     command: tokio::process::Command,
@@ -1665,7 +1732,7 @@ async fn run_child_with(
     run_authorized_child(
         file,
         source,
-        SourceChildAuthority::Preparation { proof, store },
+        SourceChildAuthority::Preparation(authority),
         deadline,
         cancel,
         command,
@@ -1711,20 +1778,20 @@ async fn run_authorized_child(
         return Err(SourceChildFailure::Deadline);
     }
     let generation = match &authority {
-        SourceChildAuthority::Preparation { proof, store } => {
-            proof
-                .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-                .map_err(|_| "Source probe observation expired".to_owned())?;
-            if !store
-                .authorize_source_media_preparation(proof)
-                .await
-                .map_err(|_| "Source probe authority write failed".to_owned())?
-            {
-                return Err("Source probe current authority unavailable".into());
+        SourceChildAuthority::Preparation(authority) => {
+            // Replacing an expired observation is several Store reads. They
+            // only assert, so a cancelled or overdue probe drops them rather
+            // than hold its permit until a slow quorum answers.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err("Source probe cancelled before spawn".into());
+                }
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    return Err(SourceChildFailure::Deadline);
+                }
+                authorized = authority.authorize_spawn() => authorized?,
             }
-            proof
-                .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-                .map_err(|_| "Source probe observation expired at spawn".to_owned())?;
             None
         }
         SourceChildAuthority::Resource(custody) => Some(custody.authorize_work().await?),

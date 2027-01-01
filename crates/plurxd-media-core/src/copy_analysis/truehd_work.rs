@@ -32,6 +32,11 @@ const KIND: JobKind = JobKind::SplitTrueHdPrepare;
 const ASK_AGAIN: Duration =
     Duration::from_millis(plurx_core::store::reader_turns::WANT_REFRESH_MS as u64);
 const PROOF_ALLOWANCE: u64 = 8 * 1024 * 1024;
+/// This source cannot be split. Asking again would only read it again.
+const SOURCE_REFUSED: &str = "split_truehd_source_refused";
+/// The same verdict from a server that misread the packet clock of nearly
+/// every Matroska source. It proves nothing, so the title is tried once more.
+const SOURCE_MISREAD: &str = "split_truehd_source_invalid";
 
 /// A viewer may adopt a ready exact proof. A cold newly issued layout can
 /// queue preparation while it serves its ordinary PCM/AAC-compatible path.
@@ -105,6 +110,7 @@ pub(crate) async fn soundtrack_ready(
         match job.state {
             JobState::Succeeded => {}
             JobState::Cancelled => {}
+            JobState::Failed if job.last_error_code.as_deref() == Some(SOURCE_MISREAD) => {}
             JobState::Failed
                 if matches!(
                     job.last_error_code.as_deref(),
@@ -137,7 +143,10 @@ pub(crate) async fn soundtrack_ready(
             reserve.commit(requests.child_metadata(&key).await?.identity.size);
         }
     }
-    let now = crate::clock::clock_ms();
+    // The latest row speaks for the title, so a retry must follow the one it
+    // replaces also when the clock has stepped back.
+    let now = prior.as_ref().map_or(0, |job| job.created_at_ms + 1);
+    let now = crate::clock::clock_ms().max(now);
     store
         .enqueue_job(EnqueueJob {
             id: uuid::Uuid::new_v4().to_string(),
@@ -199,7 +208,13 @@ pub(crate) async fn want_soundtrack_reader(
             continue;
         }
         for wait in store
-            .jobs_waiting_for_reader(kind, node, crate::clock::clock_ms())
+            .jobs_waiting_for_reader(
+                kind,
+                node,
+                crate::clock::clock_ms(),
+                // The oldest supported check will do, so no place is kept.
+                &std::collections::BTreeMap::new(),
+            )
             .await?
         {
             if wait.job.supported_payload().is_ok() {
@@ -333,28 +348,17 @@ pub async fn work_one(
                     checkpoint: None,
                     not_before_ms: now.saturating_add(5_000),
                 },
-                // The wall limit bounds one whole-file read; another attempt
-                // over the same storage would only reread the file again.
-                _ if packets && super::packet_work::exceeded_wall_limit(&error) => {
-                    JobSettlement::Fail {
-                        error_code: super::packet_work::TIMED_OUT.into(),
+                _ if packets => super::packet_work::final_settlement(&error).unwrap_or_else(|| {
+                    JobSettlement::Retry {
+                        error_code: "audio_packet_prepare_failed".into(),
+                        not_before_ms: now.saturating_add(30_000),
                     }
-                }
+                }),
                 io::ErrorKind::InvalidData => JobSettlement::Fail {
-                    error_code: (if packets {
-                        "audio_packet_source_invalid"
-                    } else {
-                        "split_truehd_source_invalid"
-                    })
-                    .into(),
+                    error_code: SOURCE_REFUSED.into(),
                 },
                 _ => JobSettlement::Retry {
-                    error_code: (if packets {
-                        "audio_packet_prepare_failed"
-                    } else {
-                        "split_truehd_prepare_failed"
-                    })
-                    .into(),
+                    error_code: "split_truehd_prepare_failed".into(),
                     not_before_ms: now.saturating_add(30_000),
                 },
             };

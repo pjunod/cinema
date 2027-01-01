@@ -81,7 +81,7 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurxd-http/src/http/shared_receiver_forwarding_fixture.rs::http::shared_receiver_fixture::forwarding_fixture::sharing_receiver_nonowner_signed_http_resource_and_end_require_actual_driver_closure",
             "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_confirmed_end",
             "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b",
-            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_busy_preserves_same_native_session",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_reuses_session_admission",
             "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_and_logs_one_stage",
             "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_not_yet_rejoins_the_same_source_start",
             "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_ready_in_retry_gap_is_retired_without_delivery",
@@ -89,10 +89,10 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_quality_reopen_preserves_position_and_releases_slot",
             "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_prepared_handoff_commit_and_abort",
             "crates/plurxd-http/src/http/tests.rs::http::tests::sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart",
-            "crates/plurxd/tests/sharing_daemon_restart.rs::sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart",
             "crates/plurxd-http/src/http/sharing_start_decode.rs::http::sharing_start_decode::tests::sharing_start_transport_pinned_source_h1_and_receiver_h1_h2_preserve_raw_envelope",
             "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_receiver_pinned_decision_http1_http2_revalidates_file_assignment_and_login",
             "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_scope",
+            "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_continue_and_detail_name_an_episodes_series_from_a_pinned_source",
             "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_admin_pinned_library_read_bootstraps_empty_matrix_and_fences_connection",
             "crates/plurxd-media-core/src/subtitle_text_translation/engine.rs::subtitle_text_translation::engine::qualification::pinned_publisher_bundle_passes_production_multilingual_self_test",
             "crates/plurxd-http/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_whisper_install_and_verify_qualify_both_speech_tasks",
@@ -333,7 +333,9 @@ class KnownRedContractTest(unittest.TestCase):
             ("adaptive_resources/runtime/direct_source/tests.rs",
              container_restart_check.NAMESPACE_TESTS[:1], needs),
             ("adaptive_resources/runtime/operations/copy_vod/container_restart_tests.rs",
-             container_restart_check.NAMESPACE_TESTS[1:], needs),
+             container_restart_check.NAMESPACE_TESTS[1:-1], needs),
+            ("adaptive_resources/runtime/operations/copy_vod/restart_tests.rs",
+             container_restart_check.NAMESPACE_TESTS[-1:], needs),
             ("adaptive_resources/runtime/operations/copy_vod/container_restart_tests.rs",
              container_restart_check.CONTAINED_TESTS[1:], needs + " and a delegated cgroup"),
             ("process/containment/linux.rs",
@@ -480,6 +482,11 @@ class KnownRedContractTest(unittest.TestCase):
         additional_fixture_reasons[
             "crates/plurx-object-render/src/lib.rs::tests::renders_a_real_atmos_sample"
         ] = "needs PLURX_TRUEHD_ATMOS_SAMPLE"
+        # One client of the Dolby Vision move lab: scripts/dv-nfs-lab.py starts
+        # it on two machines that mount a real NFS server.
+        additional_fixture_reasons[
+            "crates/plurxd-media-core/src/dv_disk/nfs_lab.rs::dv_disk::nfs_lab::nfs_client"
+        ] = "one client of scripts/dv-nfs-lab.py, which needs a real NFS server and two clients"
         additional_fixtures = tuple(
             item for item in ignored if item.identity in additional_fixture_reasons
         )
@@ -487,13 +494,13 @@ class KnownRedContractTest(unittest.TestCase):
             {item.identity: item.reason for item in additional_fixtures},
             additional_fixture_reasons,
         )
-        self.assertEqual(len(additional_fixtures), 20)
+        self.assertEqual(len(additional_fixtures), 21)
         # HDR/DV and the explicit Mac graph check are operator-run fixtures.
         # Explicitly registered CGNAT and private F+ acceptance fixtures are
         # excluded from this unchanged unadmitted-identity bound; each has an
         # exact identity, owner, input requirements and opt-in command above.
         # They are not known-red exemptions.
-        self.assertEqual(len(tuple(item for item in ignored if item.identity not in admitted_identities)), 44)
+        self.assertEqual(len(tuple(item for item in ignored if item.identity not in admitted_identities)), 45)
         validate_listed_tests(public_wires, (public_wire.cargo_name,))
         with self.assertRaisesRegex(KnownRedError, "absent"):
             validate_listed_tests(public_wires, ())

@@ -280,6 +280,8 @@ struct PlayerSurface: UIViewRepresentable {
     /// The share of the surface's width, from the trailing edge, that a panel
     /// covers. Captions of every kind move clear of it; the picture does not.
     var captionClearance: CGFloat = 0
+    /// Actual height of visible Encore controls above the bottom safe area, in points.
+    var bottomChromeHeight: CGFloat = 0
 
     nonisolated static func shouldAllowPictureInPicture(
         isTearingDown: Bool,
@@ -304,7 +306,7 @@ struct PlayerSurface: UIViewRepresentable {
         view.captionPlacementChanged = captionPlacementChanged
         view.applyCaptionHintSource(captionHint)
         view.applyCaptionWindow(captionWindow, to: player.currentItem)
-        view.applyCaptionClearance(captionClearance, items: [player.currentItem, stagedPlayer?.currentItem])
+        view.applyCaptionClearance(captionClearance, bottomChromeHeight: bottomChromeHeight, items: [player.currentItem, stagedPlayer?.currentItem])
         if allowsPictureInPicture {
             context.coordinator.pictureInPicture.attach(to: view.playerLayer)
             pictureInPicture.allowAutomaticStart(allowsAutomaticPictureInPicture)
@@ -325,7 +327,7 @@ struct PlayerSurface: UIViewRepresentable {
         view.captionPlacementChanged = captionPlacementChanged
         view.applyCaptionHintSource(captionHint)
         view.applyCaptionWindow(captionWindow, to: player.currentItem)
-        view.applyCaptionClearance(captionClearance, items: [player.currentItem, stagedPlayer?.currentItem])
+        view.applyCaptionClearance(captionClearance, bottomChromeHeight: bottomChromeHeight, items: [player.currentItem, stagedPlayer?.currentItem])
         if allowsPictureInPicture {
             context.coordinator.pictureInPicture.attach(to: view.playerLayer)
             pictureInPicture.allowAutomaticStart(allowsAutomaticPictureInPicture)
@@ -390,10 +392,18 @@ enum CaptionClearance {
     /// The bitmap-subtitle canvas, scaled to the visible width at the
     /// picture's aspect and kept on the picture's bottom edge.
     static func bitmapFrame(videoRect: CGRect, region: CGRect) -> CGRect {
-        guard region.width < videoRect.width, videoRect.width > 0 else { return videoRect }
-        let scale = region.width / videoRect.width
-        let height = videoRect.height * scale
-        return CGRect(x: region.minX, y: videoRect.maxY - height, width: region.width, height: height)
+        guard videoRect.width > 0, videoRect.height > 0 else { return videoRect }
+        let scale = min(region.width / videoRect.width, region.height / videoRect.height)
+        let width = videoRect.width * scale, height = videoRect.height * scale
+        return CGRect(x: region.midX - width / 2, y: region.maxY - height, width: width, height: height)
+    }
+
+    /// Leave authored cues alone where the controls fit in the letterbox. On edge-to-edge
+    /// video the visible region ends at the top of the controls; the picture keeps its size.
+    static func aboveControls(_ rect: CGRect, bottom: CGFloat?) -> CGRect {
+        guard let bottom, !rect.isEmpty else { return rect }
+        return CGRect(x: rect.minX, y: rect.minY, width: rect.width,
+                      height: min(rect.height, max(0, bottom - rect.minY)))
     }
 
     /// The visible share of the picture's width, 0...1.
@@ -409,14 +419,17 @@ enum CaptionClearance {
     /// MediaToolbox reads a nil markup array as an array and crashes
     /// (`CFArrayGetCount(NULL)` in `itemfig_setTextMarkupArray`) the moment
     /// a panel that moved the captions closes.
-    static func textStyleRules(visibleFraction: CGFloat) -> [AVTextStyleRule] {
-        guard visibleFraction < 1 else { return [] }
-        let size = max(10, visibleFraction * 100 - 4)
-        let attributes: [String: Any] = [
-            kCMTextMarkupAttribute_WritingDirectionSizePercentage as String: size,
-            kCMTextMarkupAttribute_TextPositionPercentageRelativeToWritingDirection as String: visibleFraction * 50,
-            kCMTextMarkupAttribute_Alignment as String: kCMTextMarkupAlignmentType_Middle,
-        ]
+    static func textStyleRules(visibleFraction: CGFloat, visibleHeight: CGFloat = 1) -> [AVTextStyleRule] {
+        guard visibleFraction < 1 || visibleHeight < 1 else { return [] }
+        var attributes: [String: Any] = [:]
+        if visibleFraction < 1 {
+            attributes[kCMTextMarkupAttribute_WritingDirectionSizePercentage as String] = max(10, visibleFraction * 100 - 4)
+            attributes[kCMTextMarkupAttribute_TextPositionPercentageRelativeToWritingDirection as String] = visibleFraction * 50
+            attributes[kCMTextMarkupAttribute_Alignment as String] = kCMTextMarkupAlignmentType_Middle
+        }
+        if visibleHeight < 1 {
+            attributes[kCMTextMarkupAttribute_OrthogonalLinePositionPercentageRelativeToWritingDirection as String] = max(0, visibleHeight * 100 - 8)
+        }
         return AVTextStyleRule(textMarkupAttributes: attributes).map { [$0] } ?? []
     }
 }
@@ -565,7 +578,11 @@ final class PlayerSurfaceView: UIView {
         let region = CaptionClearance.region(videoRect: videoRect, bounds: bounds, clearance: captionClearance)
         // Bitmap subtitles scale into the visible part of the picture, kept on
         // its bottom edge; text captions are placed inside it.
-        synchronizedLayer?.frame = CaptionClearance.bitmapFrame(videoRect: videoRect, region: region)
+        let visible = CaptionClearance.aboveControls(region, bottom: controlsTop)
+        synchronizedLayer?.frame = CaptionClearance.bitmapFrame(videoRect: videoRect, region: visible)
+        if bottomChromeHeight > 0 || captionClearance > 0 {
+            updateTextStyleRules(items: [playerLayer.player?.currentItem, stagedLayer.player?.currentItem])
+        }
         layoutCaptions(videoRect: region)
         let destination = CGRect(origin: .zero, size: synchronizedLayer?.frame.size ?? videoRect.size)
         for node in overlayNodes {
@@ -646,7 +663,7 @@ final class PlayerSurfaceView: UIView {
                     placed = known
                 } else {
                     let picture = CaptionInsets(top: 0, bottom: span.bottom).picture(in: videoRect)
-                    CaptionPlacement.layout(scratch, text: node.text, video: picture, safeArea: safeArea,
+                    CaptionPlacement.layout(scratch, text: node.text, video: picture, raster: videoRect, safeArea: safeArea,
                                             traits: traitCollection, displayScale: windowScale)
                     // No visible picture: leave the model position alone.
                     placed = scratch.bounds.isEmpty ? nil : scratch.position
@@ -669,8 +686,9 @@ final class PlayerSurfaceView: UIView {
     private var captionSafeArea: CGRect {
         // Oversized cues may widen into the margins, but never behind Playback Info.
         let display = captionLayer?.bounds ?? .zero
-        return CaptionClearance.region(videoRect: display.inset(by: safeAreaInsets),
-                                       bounds: display, clearance: captionClearance)
+        let safe = CaptionClearance.region(videoRect: display.inset(by: safeAreaInsets),
+                                           bounds: display, clearance: captionClearance)
+        return CaptionClearance.aboveControls(safe, bottom: controlsTop)
     }
 
     func layoutCaptions(videoRect: CGRect) {
@@ -679,7 +697,7 @@ final class PlayerSurfaceView: UIView {
         let safeArea = captionSafeArea
         let picture = captionInsets.picture(in: videoRect)
         for node in captionNodes {
-            CaptionPlacement.layout(node.layer, text: node.text, video: picture, safeArea: safeArea,
+            CaptionPlacement.layout(node.layer, text: node.text, video: picture, raster: videoRect, safeArea: safeArea,
                                     traits: traitCollection, displayScale: windowScale)
         }
         captionLayoutRect = videoRect
@@ -734,7 +752,11 @@ final class PlayerSurfaceView: UIView {
     private var windowScale: CGFloat { window?.screen.scale ?? 2 }
 
     private(set) var captionClearance: CGFloat = 0
-    private var styledItems: [ObjectIdentifier: CGFloat] = [:]
+    private var bottomChromeHeight: CGFloat = 0
+    private var controlsTop: CGFloat? {
+        bottomChromeHeight > 0 ? bounds.maxY - safeAreaInsets.bottom - bottomChromeHeight : nil
+    }
+    private var styledItems: [ObjectIdentifier: CGSize] = [:]
 
     /// Moves captions clear of a panel over the trailing part of the picture.
     /// Text and bitmap captions this view draws are laid out in the visible
@@ -742,18 +764,25 @@ final class PlayerSurfaceView: UIView {
     /// text) are positioned through the item's text style rules, reapplied
     /// to whichever item is current or staged, and cleared when the panel
     /// closes.
-    func applyCaptionClearance(_ clearance: CGFloat, items: [AVPlayerItem?]) {
-        if clearance != captionClearance {
+    func applyCaptionClearance(_ clearance: CGFloat, bottomChromeHeight: CGFloat = 0, items: [AVPlayerItem?]) {
+        if clearance != captionClearance || bottomChromeHeight != self.bottomChromeHeight {
             captionClearance = clearance
+            self.bottomChromeHeight = bottomChromeHeight
             setNeedsLayout()
         }
-        let fraction = CaptionClearance.visibleFraction(videoRect: playerLayer.videoRect, bounds: bounds,
-                                                        clearance: clearance)
-        var applied: [ObjectIdentifier: CGFloat] = [:]
+        updateTextStyleRules(items: items)
+    }
+
+    private func updateTextStyleRules(items: [AVPlayerItem?]) {
+        let video = playerLayer.videoRect
+        let width = CaptionClearance.visibleFraction(videoRect: video, bounds: bounds, clearance: captionClearance)
+        let height = video.height > 0 ? CaptionClearance.aboveControls(video, bottom: controlsTop).height / video.height : 1
+        let fraction = CGSize(width: width, height: height)
+        var applied: [ObjectIdentifier: CGSize] = [:]
         for case let item? in items {
             let key = ObjectIdentifier(item)
             if styledItems[key] != fraction {
-                item.textStyleRules = CaptionClearance.textStyleRules(visibleFraction: fraction)
+                item.textStyleRules = CaptionClearance.textStyleRules(visibleFraction: width, visibleHeight: height)
             }
             applied[key] = fraction
         }

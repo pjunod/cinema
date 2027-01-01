@@ -154,6 +154,7 @@ impl TranscodeManager {
             copyseg::Limits::default(),
             file,
             video,
+            true,
             None,
             None,
             None,
@@ -359,7 +360,17 @@ impl TranscodeManager {
             source_master_metadata, source_mastering_metadata, source_mastering_minimum,
         };
 
+        let title_pairing = self
+            .title_pairing(
+                file,
+                mode,
+                u32::from(clock.video_index),
+                &tools.refit_helper_identity(),
+                Some(stored),
+            )
+            .await;
         let runtime = RuntimeRecipe {
+            title_pairing,
             tools,
             source,
             source_offsets: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1044,9 +1055,10 @@ impl TranscodeManager {
             .fel_identity(&tools.fel_reconstruction_identity())
             .await?;
         let request = native_fel_request_from_probe(file, probe, identity)?;
+        use plurx_core::transcode::dv_fel_qualification::FelOutcome;
         match native_fel_verdict(probe, &request) {
-            Some(false) => return Ok(false),
-            Some(true) if !render_admitted => return Ok(false),
+            Some(FelOutcome::Refused(_)) => return Ok(false),
+            Some(FelOutcome::Admitted) if !render_admitted => return Ok(false),
             _ => {}
         }
         use plurx_core::store::dv_title_jobs::{FelHeadPurpose, FelHeadRequest};
@@ -1074,16 +1086,159 @@ impl TranscodeManager {
 }
 
 impl TranscodeManager {
-    /// This node's stored verdict covering `file`'s native FEL recipe:
-    /// `Some(admitted)`, or `None` when unmeasured or this node cannot name
-    /// its FEL identity. A read only; it never asks for a measurement.
-    pub async fn native_fel_stored_verdict(&self, file: &MediaFile, probe: &str) -> Option<bool> {
-        let identity = self
-            .fel_identity(&crate::dv_tools::fel_reconstruction_identity())
-            .await
-            .ok()?;
-        let request = native_fel_request_from_probe(file, probe, identity).ok()?;
-        native_fel_verdict(probe, &request)
+    /// What an ordinary Play of `planning`'s converted 8.1 copy on `caps`
+    /// would do about Full FEL, from stored evidence. `None` while no stored
+    /// verdict covers the recipe that play requests, or while the stored probe
+    /// cannot name one. A node that cannot rebuild a FEL itself still answers
+    /// `None` when `peer_may_own`: that play can be placed on a peer that can,
+    /// whose verdicts are its own. A read only: it never asks for a
+    /// measurement.
+    pub async fn native_fel_outlook(
+        &self,
+        planning: &plurx_core::store::PlaybackPlanningSnapshot,
+        caps: Option<&plurx_core::playback::DeviceCaps>,
+        copy_contract: (bool, bool, bool),
+        peer_may_own: bool,
+    ) -> Option<plurx_core::playback::picture::FelAnswer> {
+        use plurx_core::playback::picture::{FelAnswer, FelDecline};
+        match self.device_fel_request(planning, caps, copy_contract).await {
+            Ok(request) => native_fel_verdict(planning.probe_json.as_deref()?, &request)
+                .map(FelAnswer::Measured),
+            Err(Some(FelDecline::NoEncoder)) if peer_may_own => None,
+            Err(decline) => decline.map(FelAnswer::Declined),
+        }
+    }
+
+    super::errors::export_for_test_support! {
+        /// The recipe that play asks `reconstruction_qualified` for, or why it
+        /// declines before asking (`None` when the stored probe names no
+        /// recipe, which says nothing about the node, title or device).
+        pub(crate) async fn device_fel_request(
+            &self,
+            planning: &plurx_core::store::PlaybackPlanningSnapshot,
+            caps: Option<&plurx_core::playback::DeviceCaps>,
+            copy_contract: (bool, bool, bool),
+        ) -> Result<
+            plurx_core::transcode::dv_fel_qualification::FelRecipeRequest,
+            Option<plurx_core::playback::picture::FelDecline>,
+        > {
+            use plurx_core::playback::picture::FelDecline;
+            use plurx_core::transcode::dv_fel_qualification::FelRecipeRequest;
+            if planning
+                .probe_json
+                .as_deref()
+                .is_some_and(plurx_core::scan::dv_title::title_scan_rules_out_fel)
+            {
+                return Err(Some(FelDecline::NoFullLayer));
+            }
+            let identity = self
+                .fel_identity(&crate::dv_tools::fel_reconstruction_identity())
+                .await
+                .map_err(|reason| {
+                    tracing::debug!(target: "plurxd::dv", file_id = planning.file.id, %reason,
+                        "picture row: this node cannot rebuild a FEL");
+                    FelDecline::NoEncoder
+                });
+            // The canonical recipe needs every source fact and no device fact:
+            // without it nothing is the device's fault, and only the node's
+            // own answer is known.
+            let Some(native) = planning.probe_json.as_deref().and_then(|probe| {
+                native_fel_request_from_probe(&planning.file, probe, String::new()).ok()
+            }) else {
+                return Err(identity.err());
+            };
+            let strip_dovi = crate::ffmpeg::has_dovi_rpu().await;
+            // Before the node's answer: no peer can serve this device either.
+            let envelope = caps
+                .ok_or_else(|| "the client did not report its playback capabilities".to_owned())
+                .and_then(|caps| {
+                    self.device_fel_envelope(planning, caps, copy_contract, strip_dovi)
+                })
+                .map_err(|reason| {
+                    tracing::debug!(target: "plurxd::dv", file_id = planning.file.id, %reason,
+                        "picture row: this device admits no FEL recipe");
+                    Some(FelDecline::Device)
+                })?;
+            let identity = identity.map_err(Some)?;
+            Ok(FelRecipeRequest::new(
+                identity,
+                native.source_size,
+                native.source_mtime,
+                envelope,
+                native.output,
+            ))
+        }
+    }
+
+    /// The rate envelope an ordinary start on `caps` freezes for the
+    /// reconstruction, through the same ask, soundtrack and envelope functions
+    /// the processed trial uses.
+    fn device_fel_envelope(
+        &self,
+        planning: &plurx_core::store::PlaybackPlanningSnapshot,
+        caps: &plurx_core::playback::DeviceCaps,
+        copy_contract: (bool, bool, bool),
+        strip_dovi: bool,
+    ) -> Result<plurx_core::transcode::EnhancementRateEnvelope, String> {
+        use plurx_core::transcode::dv_processing::DvDestination;
+        if !Self::client_takes_processed_output(caps, true) {
+            return Err("the client does not report HLS fMP4".into());
+        }
+        let file = &planning.file;
+        let height = file.height.ok_or("the source has no picture height")?;
+        let query = crate::media_pool::QualityCatalogRequest {
+            audio_claim: None,
+            audio_delivery: None,
+            copy_contract: Some(copy_contract),
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            caps: caps.clone(),
+            audio_index: None,
+            audio_offset_ms: 0,
+            subtitle_burn: None,
+            presentation: Presentation::Vod,
+        };
+        let audio = Self::processed_catalog_query(planning, &query)
+            .ok_or("the client has no compatible canonical encoded audio claim")?;
+        let options = Self::encoded_audio_options(
+            file,
+            audio.audio_index,
+            audio.audio_claim.as_ref(),
+            None,
+            self.live_lookup_options(
+                self.rate_control_snapshot(),
+                Encoder::Software,
+                file,
+                height,
+                0.0,
+                audio.audio_index,
+                None,
+                Some(1),
+                OutputGrade::Hdr10,
+            ),
+        )?;
+        let ask = ProcessedUpgradeAsk::accepted(
+            caps.clone(),
+            u32::try_from(height).map_err(|error| error.to_string())?,
+            OutputGrade::Hdr10,
+            true,
+            query,
+        );
+        Self::processed_enhancement_envelope_for(
+            planning,
+            super::manager_candidates::EnvelopeDelivery {
+                source_pictures: true,
+                finite_bitrate_limit_bps: None,
+            },
+            &options,
+            !file.audio_streams.is_empty(),
+            strip_dovi,
+            DvDestination::Profile81,
+            None,
+            &ask,
+            None,
+        )
     }
 }
 
@@ -1101,11 +1256,11 @@ fn native_fel_request_from_probe(
 fn native_fel_verdict(
     probe: &str,
     request: &plurx_core::transcode::dv_fel_qualification::FelRecipeRequest,
-) -> Option<bool> {
+) -> Option<plurx_core::transcode::dv_fel_qualification::FelOutcome> {
     use plurx_core::transcode::dv_fel_qualification::{verdict_for, VerdictState};
     match verdict_for(Some(probe), request) {
         VerdictState::Missing => None,
-        VerdictState::Current(verdict) => Some(verdict.admitted),
+        VerdictState::Current(verdict) => Some(verdict.outcome()),
     }
 }
 

@@ -14,6 +14,12 @@ const vm = require("node:vm");
 const web = path.resolve(__dirname, "../../crates/plurxd/src/web");
 const contract = require("../playback/playback-info-fields.json");
 const stats = fs.readFileSync(path.join(web, "player/stats.js"), "utf8");
+// The object-audio classification the player pages share.
+const dynamicRange = fs.readFileSync(path.join(web, "detail/dynamic-range.js"), "utf8");
+const objectAudio = dynamicRange.slice(dynamicRange.indexOf("function objectAudioName("), dynamicRange.indexOf("function premiumAudio("));
+// The one resolution label, shared with the cards and the title page.
+const helpers = fs.readFileSync(path.join(web, "detail/helpers.js"), "utf8");
+const resLabel = helpers.slice(helpers.indexOf("function resLabel("), helpers.indexOf("function codecLabel("));
 const liveTvPage = fs.readFileSync(path.join(web, "pages/live-tv.js"), "utf8");
 const PlurxLiveTv = require(path.join(web, "live-tv.js"));
 
@@ -29,7 +35,7 @@ function playbackInfo(extra = {}) {
     localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
     console, ...extra,
   });
-  vm.runInContext(`${stats.slice(0, end)}
+  vm.runInContext(`${objectAudio}${resLabel}${stats.slice(0, end)}
     this.api={STATS_ROWS,PLAYBACK_INFO_PAGES,playbackInfoModel,playbackInfoSentStream,playbackInfoComparison,
       playbackInfoPanelHtml,playbackInfoStripHtml,playbackInfoReport,playbackInfoStoredMode,playbackInfoOpeningPage,
       playbackInfoModeFor,playbackInfoRemember,playbackInfoForm,playbackInfoMethod,playbackInfoState,playbackInfoJob,
@@ -38,6 +44,24 @@ function playbackInfo(extra = {}) {
 }
 
 const pi = playbackInfo();
+
+test("a copied sibling is what is sent, with its object audio, and an encode carries none", () => {
+  const key = { kind: "hls", id: "s-1", audioIndex: 0 };
+  const read = (audio) => pi.playbackInfoComparison("R",
+    { audio: { codec: "TrueHD", channels: "7.1", objects: "Dolby Atmos" } },
+    pi.playbackInfoSentStream({ session: { kind: "hls", id: "s-1" }, packaging: { value: "hls", basis: "planned" },
+      audio: Object.fromEntries(Object.entries(audio).map(([k, value]) => [k, { value, basis: "planned" }])) }, key));
+  const row = (table, id) => table.audio.rows.find((r) => r.id === id);
+  // The film's own Atmos E-AC-3 in place of the selected TrueHD.
+  const sibling = read({ action: "copy", source_index: 0, codec: "eac3", channels: 6, object_audio: "eac3_joc" });
+  assert.equal(row(sibling, "codec").sent, "E-AC-3");
+  assert.equal(row(sibling, "objects").sent, "Dolby Atmos");
+  assert.equal(row(sibling, "objects").changed, false);
+  const encode = read({ action: "encode", source_index: 0, codec: "eac3", channels: 6 });
+  assert.equal(row(encode, "objects").sent, "Not carried");
+  // The selected track itself: one column, nothing claimed twice.
+  deepEqual(read({ action: "copy", source_index: 0, object_audio: "truehd_atmos" }).audio.columns, ["Track, sent unchanged"]);
+});
 
 test("rolling and VOD jobs use the producer state even while the viewer is playing", () => {
   const ctx = vm.createContext({ playbackInfoJob: pi.playbackInfoJob });
@@ -88,7 +112,6 @@ test("a row is offered only for the kinds its field applies to", () => {
     }
     for (const field of allFields) {
       if (!field.applies_to.includes(kind) || field.folds_into || field.home === "overview") continue;
-      if (field.group === "Data availability") continue; // a reserved reading; listed, never drawn as a row
       if (["source_video", "source_resolution", "source_bitrate", "container", "stream_frame", "stream_format",
         "frame_comparison", "source_audio", "delivered_audio"].includes(field.id)) continue; // drawn by the comparison
       assert.ok(ids.includes(field.id), `${field.id} applies to ${kind} and has a value, so it is drawn`);
@@ -147,7 +170,7 @@ test("every field a kind offers is reachable on exactly one page", () => {
 
 test("Data availability lists what this session should have and does not, a whole group as one line", () => {
   const model = pi.playbackInfoModel({ kind: "L", methodKind: "T", state: "playing", values: { live_edge: "3.0 s" },
-    unsupported: { source_read: "No measurement exists", reception_strength: "This tuner reports no signal data",
+    unsupported: { reception_strength: "This tuner reports no signal data",
       reception_quality: "This tuner reports no signal data", reception_symbol_quality: "This tuner reports no signal data",
       device_audio: "Not reported by this browser" },
     failed: {}, notices: [{ label: "Audio route", reason: "Not reported by the browser" }], source: {}, sent: null });
@@ -155,7 +178,6 @@ test("Data availability lists what this session should have and does not, a whol
   deepEqual(group.rows.map((r) => [r.label, r.value]), [
     ["Reception", "This tuner reports no signal data"],
     ["Device audio output", "Not reported by this browser"],
-    ["Source read", "No measurement exists"],
     ["Audio route", "Not reported by the browser"],
   ].sort((a, b) => (a[0] === "Reception" ? -1 : b[0] === "Reception" ? 1 : 0)));
   // A reading that is present is never also listed as missing.
@@ -164,6 +186,12 @@ test("Data availability lists what this session should have and does not, a whol
       reception_symbol_quality: "Not reported by this tuner", reception_quality: "should not show" }, source: {}, sent: null });
   const rows = present.pages.find((p) => p.id === "diagnostics").groups.find((g) => g.title === "Data availability").rows;
   deepEqual(rows.map((r) => r.label), ["Signal strength", "Symbol quality"]);
+});
+
+test("no field, player or Live TV page lists a reading nothing can measure", () => {
+  const read = (file) => require("node:fs").readFileSync(require("node:path").join(__dirname, "../..", file), "utf8");
+  for (const file of ["tests/playback/playback-info-fields.json", "crates/plurxd/src/web/player/stats.js", "crates/plurxd/src/web/pages/live-tv.js"])
+    assert.doesNotMatch(read(file), /source_read|No measurement exists/, file);
 });
 
 test("the four stored values keep working, mapped as the design says", () => {
@@ -284,6 +312,22 @@ test("without a description the Sent column is absent: a player value never stan
     { kind: "hls", id: "s-1" });
   const plannedTable = pi.playbackInfoComparison("T", source, planned).picture;
   deepEqual(plannedTable.columns, ["Source", "Planned"]);
+});
+
+test("the change line names a cropped picture by both edges, as its card does", () => {
+  const change = (resolution, width, height) => {
+    const leaf = (value) => ({ value, basis: "planned" });
+    const sent = pi.playbackInfoSentStream({ session: { kind: "hls", id: "s-1" }, packaging: leaf("hls"),
+      video: { action: leaf("encode"), width: leaf(width), height: leaf(height) } }, { kind: "hls", id: "s-1" });
+    const out = pi.playbackInfoComparison("T", { resolution }, sent).pictureChange;
+    return out && `${out.from} → ${out.to}`;
+  };
+  assert.equal(change("3840×1600", 1920, 800), "4K → 1080p");
+  assert.equal(change("1920×800", 1280, 534), "1080p → 720p");
+  assert.equal(change("2560×1072", 854, 356), "1440p → 480p");
+  assert.equal(change("7680×3200", 3840, 1600), "8K → 4K");
+  // The size rows still differ, but both sides have one name.
+  assert.equal(change("1920×1080", 1920, 800), null);
 });
 
 test("direct play and copies draw one column; the badge's words name the method", () => {
@@ -509,7 +553,7 @@ function playerReadings(p, video, { telemetry = {}, now = 10000 } = {}) {
     PlaybackPolicy: { surfaceEntersFailedRouting: () => false }, performance: { now: () => now },
     hdrLabel: (h) => h, langName: (code) => code,
   });
-  vm.runInContext(`${stats.slice(0, top)}\n${stats.slice(from, to)}\nthis.read=playbackInfoPlayerReadings;`, ctx);
+  vm.runInContext(`${objectAudio}${resLabel}${stats.slice(0, top)}\n${stats.slice(from, to)}\nthis.read=playbackInfoPlayerReadings;`, ctx);
   return ctx.read();
 }
 const availability = (readings) => pi.playbackInfoModel(readings).pages.find((page) => page.id === "diagnostics")
@@ -817,4 +861,31 @@ test("Live TV counts Starting from the tune press and lists what it does not mea
   assert.ok(rows.some(([label, value]) => label === "Buffering interruptions" && /does not count/.test(value)), JSON.stringify(rows));
   assert.ok(!rows.some(([label]) => label === "Started in"));
   assert.ok(availability(read(null, playing)).some(([label, value]) => label === "Started in" && /resumed/.test(value)));
+});
+
+test("a copied report never names what is playing; the panel still does", () => {
+  const title = "Sentinel Programme 7Q\nSentinel Episode 8R";
+  for (const kind of KINDS) {
+    const model = pi.playbackInfoModel({ ...everything(kind), title });
+    const report = pi.playbackInfoReport(model);
+    assert.doesNotMatch(report, /Sentinel|7Q|8R/, `${kind}: no title in the report`);
+    const lines = report.split("\n");
+    assert.equal(lines[0], "Playback info");
+    assert.equal(lines[1], `State: ${model.state.word}`);
+    assert.ok(report.includes("v:build"), `${kind}: the diagnostics survive`);
+    assert.match(pi.playbackInfoPanelHtml(model, "overview", "sheet") + pi.playbackInfoPanelHtml(model, "overview", "dock"),
+      /Sentinel Programme 7Q/, `${kind}: the panel keeps its title`);
+  }
+});
+
+test("a copied report leaves out a downloaded subtitle's release name; the panel keeps it", () => {
+  for (const kind of KINDS) {
+    const reading = everything(kind);
+    reading.values.subtitles = "English · OpenSubtitles · Sentinel.2019 · 7Q\nGRP · burned in";
+    const model = pi.playbackInfoModel(reading);
+    const report = pi.playbackInfoReport(model);
+    assert.doesNotMatch(report, /Sentinel|7Q|GRP/, `${kind}: no release name in the report`);
+    assert.match(report, /^  Track: English · OpenSubtitles( \(|$)/m, `${kind}: the track is still described`);
+    assert.match(pi.playbackInfoPanelHtml(model, "audio", "sheet"), /Sentinel\.2019/, `${kind}: the panel keeps it`);
+  }
 });

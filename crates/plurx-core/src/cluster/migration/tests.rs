@@ -523,6 +523,14 @@ const COMPLETED_REMOVAL_ROWS: [&str; 6] = [
 async fn restore_archive_holding(
     rows: &[&str],
 ) -> (tempfile::TempDir, PathBuf, Result<(), StoreError>) {
+    restore_archive_remapping(rows, &[]).await
+}
+
+#[cfg(feature = "hiqlite-store")]
+async fn restore_archive_remapping(
+    rows: &[&str],
+    remaps: &[(PathBuf, PathBuf)],
+) -> (tempfile::TempDir, PathBuf, Result<(), StoreError>) {
     let data = tempfile::tempdir().expect("builder fixture");
     let destination = tempfile::tempdir().expect("destination fixture");
     let snapshot = portable_snapshot_fixture(data.path(), "cluster-backup-test");
@@ -550,10 +558,137 @@ async fn restore_archive_holding(
     let target_parent = tempfile::tempdir().expect("target parent");
     let target = target_parent.path().join("restored");
     let result =
-        restore_cluster_backup_archive(&artifact, &membership_test_config(&target), &[], None)
+        restore_cluster_backup_archive(&artifact, &membership_test_config(&target), remaps, None)
             .await
             .map(|_| ());
     (target_parent, target, result)
+}
+
+/// A film whose replaced original only its guard still names, restored under
+/// another mount: the guard must follow the film.
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn restore_remap_takes_a_dv_recovery_guard_with_its_film() {
+    let (_parent, target, result) = restore_archive_remapping(
+        &[
+            "INSERT INTO dv_recovery_guards VALUES('guard-1',1,1,'/srv/media/movie.mkv',
+               '/srv/media/.movie.mkv.plurx-dv-1/replacement.p81.public-proof','active',1,1);
+             INSERT INTO dv_recovery_guards VALUES('guard-2',2,1,'/other/film.mkv',
+               '/other/.film.mkv.plurx-dv-2/replacement.p81.public-proof','active',1,1);
+             INSERT INTO dv_conversions(file_id,state,queued_at_ms,recovery_guard_id)
+               VALUES(1,'committed',1,'guard-1');",
+        ],
+        &[(PathBuf::from("/srv/media"), PathBuf::from("/mnt/nas/media"))],
+    )
+    .await;
+    result.expect("restore with a remap");
+    let restored = Connection::open(
+        target
+            .join(HIQLITE_ACTIVE_DIRNAME)
+            .join("state_machine/db")
+            .join(HIQLITE_DATABASE_FILENAME),
+    )
+    .expect("restored image");
+    let guards = restored
+        .prepare("SELECT source_path||' '||recovery_path FROM dv_recovery_guards ORDER BY guard_id")
+        .expect("guards")
+        .query_map((), |row| row.get::<_, String>(0))
+        .expect("guard rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("guard paths");
+    assert_eq!(
+        guards,
+        [
+            "/mnt/nas/media/movie.mkv \
+             /mnt/nas/media/.movie.mkv.plurx-dv-1/replacement.p81.public-proof",
+            "/other/film.mkv /other/.film.mkv.plurx-dv-2/replacement.p81.public-proof",
+        ]
+    );
+    assert_eq!(
+        restored_count(
+            &restored,
+            "SELECT COUNT(*) FROM dv_conversions d JOIN files f ON f.id=d.file_id
+               JOIN dv_recovery_guards g ON g.guard_id=d.recovery_guard_id
+              WHERE g.source_path=f.path",
+        ),
+        1,
+        "the guard still names its film"
+    );
+}
+
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn restore_remap_takes_a_lost_dv_conversion_along() {
+    let (_parent, target, result) = restore_archive_remapping(
+        &[r#"INSERT INTO dv_lost_conversions VALUES
+               (7,'/srv/media/a.mkv',3,'["/srv/media","/other"]',NULL),
+               (8,'/other/b.mkv',NULL,NULL,'stuck');"#],
+        &[(PathBuf::from("/srv/media"), PathBuf::from("/mnt/nas/media"))],
+    )
+    .await;
+    result.expect("restore with a remap");
+    let restored = Connection::open(
+        target
+            .join(HIQLITE_ACTIVE_DIRNAME)
+            .join("state_machine/db")
+            .join(HIQLITE_DATABASE_FILENAME),
+    )
+    .expect("restored image");
+    assert_eq!(
+        restored_count(
+            &restored,
+            r#"SELECT COUNT(*) FROM dv_lost_conversions
+                WHERE (file_id=7 AND source_path='/mnt/nas/media/a.mkv'
+                       AND library_paths='["/mnt/nas/media/","/other"]')
+                   OR (file_id=8 AND source_path='/other/b.mkv' AND library_paths IS NULL)"#,
+        ),
+        2
+    );
+}
+
+/// One record gets the path that another one had, and two get one path.
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn restore_remap_joins_lost_dv_conversions_that_get_one_path() {
+    let (_parent, target, result) = restore_archive_remapping(
+        &[r#"INSERT INTO dv_lost_conversions VALUES
+               (7,'/a/film.mkv',NULL,NULL,NULL),
+               (7,'/b/film.mkv',3,'["/b","/x"]','stuck'),
+               (7,'/c/film.mkv',4,'["/x","/c"]',NULL),
+               (8,'/c/film.mkv',NULL,NULL,NULL);"#],
+        &[
+            (PathBuf::from("/a"), PathBuf::from("/b")),
+            (PathBuf::from("/b"), PathBuf::from("/d")),
+            (PathBuf::from("/c"), PathBuf::from("/d")),
+        ],
+    )
+    .await;
+    result.expect("restore with a remap");
+    let restored = Connection::open(
+        target
+            .join(HIQLITE_ACTIVE_DIRNAME)
+            .join("state_machine/db")
+            .join(HIQLITE_DATABASE_FILENAME),
+    )
+    .expect("restored image");
+    let records = restored
+        .prepare(
+            "SELECT format('%d %s %s %s %s', file_id, source_path, library_id, library_paths,
+                           problem) FROM dv_lost_conversions ORDER BY file_id, source_path",
+        )
+        .expect("prepare")
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("read")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("records");
+    assert_eq!(
+        records,
+        [
+            "7 /b/film.mkv   ",
+            r#"7 /d/film.mkv 3 ["/d/","/x"] stuck"#,
+            "8 /d/film.mkv   ",
+        ]
+    );
 }
 
 #[cfg(feature = "hiqlite-store")]
@@ -1975,28 +2110,43 @@ async fn restored_join_admission_fixture() {
 }
 
 #[cfg(feature = "hiqlite-store")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_accepted_join_that_never_answers_is_reported_as_ambiguous() {
     use axum::routing::post;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    const TIMEOUT: Duration = Duration::from_millis(50);
+    // Only the accepted request moves the clock, so the client cannot time out
+    // before the coordinator has the request, however slow the machine is.
+    let _clock_held = crate::occupy_blocking_thread();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("join mock listener");
     let address = listener.local_addr().expect("join mock address");
+    let received = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::clone(&received);
     tokio::spawn(async move {
         let app = axum::Router::new().route(
             "/join",
-            post(|| async { std::future::pending::<axum::http::StatusCode>().await }),
+            post(move || async move {
+                requests.fetch_add(1, Ordering::Relaxed);
+                tokio::time::advance(TIMEOUT).await;
+                std::future::pending::<axum::http::StatusCode>().await
+            }),
         );
         let _ = axum::serve(listener, app).await;
     });
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(50))
-        .timeout(Duration::from_millis(50))
+        .connect_timeout(TIMEOUT)
+        .timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("bounded test client");
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
 
     let error = post_join_url(
         &client,
@@ -2009,7 +2159,12 @@ async fn an_accepted_join_that_never_answers_is_reported_as_ambiguous() {
     assert!(matches!(error, StoreError::Migration(_)));
     assert!(error.to_string().contains("join_request_ambiguous"));
     assert!(error.to_string().contains("re-run the same staged join"));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(started.elapsed(), TIMEOUT);
+    assert_eq!(
+        received.load(Ordering::Relaxed),
+        1,
+        "an accepted join is never sent twice"
+    );
 }
 
 #[cfg(feature = "hiqlite-store")]
@@ -2678,6 +2833,38 @@ fn join_snapshot_runs_outside_the_startup_deadline_on_an_image_sized_budget() {
 
 #[cfg(feature = "hiqlite-store")]
 #[test]
+fn readdress_flushes_the_copied_database_and_the_reset_state_machine() {
+    let dir = tempfile::tempdir().expect("snapshot directory");
+    let source = dir.path().join("source.db");
+    let db = Connection::open(&source).expect("open source database");
+    db.execute_batch(
+        "CREATE TABLE _metadata (id INTEGER PRIMARY KEY);
+         INSERT INTO _metadata VALUES (1);
+         CREATE TABLE records (id INTEGER PRIMARY KEY);
+         INSERT INTO records VALUES (42);",
+    )
+    .expect("seed state machine and user data");
+    drop(db);
+
+    let incoming = dir.path().join("incoming");
+    let state = incoming.join("state_machine/db/plurx.db");
+    let telemetry = incoming.join("telemetry.db");
+    snapshot_hiqlite_state_machine(&source, &state)
+        .expect("copy voter and reset replication metadata");
+    snapshot_sqlite_file(&source, &telemetry).expect("copy local telemetry");
+    for (path, expected) in [(&state, 0), (&telemetry, 1), (&source, 1)] {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("reopen closed database for verification");
+        assert_eq!(
+            restored_count(&db, "SELECT count(*) FROM _metadata"),
+            expected
+        );
+        assert_eq!(restored_count(&db, "SELECT id FROM records"), 42);
+    }
+}
+
+#[cfg(feature = "hiqlite-store")]
+#[test]
 fn readdress_completion_waits_for_a_transferable_database_snapshot() {
     let source = include_str!("../migration.rs");
     let open = source
@@ -3109,6 +3296,99 @@ fn readdress_leaves_a_missing_state_machine_after_a_crash_to_hiqlite() {
             .exists()
             && !activated.path().join(HIQLITE_INCOMING_DIRNAME).exists(),
         "a missing state machine was rebuilt as a sole voter"
+    );
+}
+
+/// A sole voter keeps its database after a crash, because that image is whole.
+/// One Hiqlite marked as damaged or half-applied is not: the snapshot and the
+/// log repair it, so they must survive and the image must not be adopted.
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn readdress_leaves_a_condemned_state_machine_to_hiqlite() {
+    let dir = tempfile::tempdir().expect("port probe dir");
+    let config_probe = membership_test_config(dir.path());
+    let local = ClusterPeer {
+        raft_id: 1,
+        raft_address: format!("127.0.0.1:{}", config_probe.cluster.raft_bind.port()),
+        api_address: format!("127.0.0.1:{}", config_probe.cluster.api_bind.port()),
+    };
+    let membership = LocalMembership {
+        version: 1,
+        cluster_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+        node_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+        raft_id: 1,
+        local: local.clone(),
+        bootstrap: vec![local],
+        join_token_digest: None,
+        role: ClusterRole::Voter,
+    };
+    let activated = activated_dir_for_readdress(&membership);
+    let state_machine = activated
+        .path()
+        .join(HIQLITE_ACTIVE_DIRNAME)
+        .join("state_machine");
+    std::fs::create_dir_all(state_machine.join("snapshots")).expect("snapshots dir");
+    std::fs::create_dir_all(state_machine.join("db")).expect("database dir");
+    let database = state_machine.join("db").join(HIQLITE_DATABASE_FILENAME);
+    let connection = Connection::open(&database).expect("database");
+    connection
+        .execute_batch(
+            "CREATE TABLE cluster_nodes (raft_id INTEGER, removed_at INTEGER);
+             CREATE TABLE _metadata (key TEXT, data BLOB);",
+        )
+        .expect("state machine without peers");
+    drop(connection);
+    let telemetry = activated
+        .path()
+        .join(HIQLITE_ACTIVE_DIRNAME)
+        .join("telemetry.db");
+    Connection::open(telemetry)
+        .expect("telemetry")
+        .execute_batch("CREATE TABLE samples (at INTEGER)")
+        .expect("telemetry schema");
+    let snapshot_id = "01a2906f-54c2-7732-9457-698584ae5a45";
+    let snapshot = state_machine.join("snapshots").join(snapshot_id);
+    Connection::open(&snapshot)
+        .expect("local snapshot")
+        .execute_batch(
+            "CREATE TABLE _metadata (key TEXT, data BLOB);
+             INSERT INTO _metadata VALUES ('meta', x'00');",
+        )
+        .expect("snapshot metadata");
+    std::fs::write(state_machine.join("snapshots").join("current"), snapshot_id)
+        .expect("current snapshot pointer");
+    std::fs::write(state_machine.join("lock"), []).expect("lock");
+    std::fs::write(state_machine.join("lock.rebuild"), []).expect("rebuild mark");
+
+    let mut config = membership_test_config(activated.path());
+    config.cluster.advertise_host = "127.0.0.1".to_owned();
+    config.cluster.raft_bind = config_probe.cluster.raft_bind;
+    config.cluster.api_bind = config_probe.cluster.api_bind;
+    readdress_single_voter_if_needed(&config).expect("recovery is left to Hiqlite");
+    for kept in ["lock", "lock.rebuild", "snapshots/current"] {
+        assert!(state_machine.join(kept).exists(), "{kept} was discarded");
+    }
+    assert!(
+        !activated
+            .path()
+            .join(HIQLITE_READDRESS_BACKUP_DIRNAME)
+            .exists()
+            && !activated.path().join(HIQLITE_INCOMING_DIRNAME).exists(),
+        "a condemned image was adopted"
+    );
+
+    config.cluster.advertise_host = "192.0.2.10".to_owned();
+    let message = readdress_single_voter_if_needed(&config)
+        .expect_err("the rebuild comes before an address change")
+        .to_string();
+    assert!(message.contains("must be rebuilt first"), "{message}");
+
+    let active = activated.path().join(HIQLITE_ACTIVE_DIRNAME);
+    assert!(has_intact_state_machine_snapshot(&active).expect("intact snapshot"));
+    std::fs::write(&snapshot, b"image").expect("damage the snapshot");
+    assert!(
+        !has_intact_state_machine_snapshot(&active).expect("damaged snapshot"),
+        "the only database would be given up for a snapshot that cannot be restored"
     );
 }
 
@@ -6170,6 +6450,169 @@ async fn learner_join_observation_fixture() {
     observed.stop_node(&restart.identity.node_id).await;
 
     http_task.abort();
+    source.shutdown().await.expect("drain the source voter");
+}
+
+/// A leader can commit a membership change and die, or lose its caller, before
+/// it releases the intent that froze the target's roster rows. The member then
+/// holds its vote and can write no heartbeat, so every later start failed.
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn a_restarted_voter_has_the_leader_release_its_leftover_membership_intent() {
+    startup_observer::run_plural_fixture(
+        "leftover-membership-intent",
+        leftover_membership_intent_fixture,
+    );
+}
+
+#[cfg(feature = "hiqlite-store")]
+fn membership_entry(client: &Client) -> Option<(u64, u64, u64)> {
+    client
+        .local_db_raft_metrics()
+        .expect("local metrics")
+        .membership_snapshot()
+        .membership_log
+}
+
+#[cfg(feature = "hiqlite-store")]
+async fn leftover_membership_intent_fixture() {
+    install_default_crypto_provider();
+    let observed = startup_observer::MeasuredPeers::default();
+    let source_dir = tempfile::tempdir().expect("source data dir");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("join coordinator listener");
+    let coordinator_addr = listener.local_addr().expect("coordinator address");
+    let mut source_config = membership_test_config(source_dir.path());
+    source_config.server.bind = coordinator_addr;
+    source_config.cluster.join_url = format!("http://{coordinator_addr}");
+    drop(SqliteStore::open(&source_dir.path().join(SQLITE_FILENAME)).expect("source SQLite"));
+    let source = observed
+        .select(&source_config, None)
+        .await
+        .expect("source voter");
+    let source_client = source.local_client().expect("source client");
+    let coordinator = source.membership_manager();
+    let app = Router::new()
+        .route("/api/v1/cluster/join/redeem", post(redeem_join_for_test))
+        .route(
+            "/api/v1/cluster/join/finalize",
+            post(finalize_join_for_test),
+        )
+        .with_state(coordinator.clone())
+        .merge(startup_observer::MeasuredPeers::route(coordinator.clone()));
+    let http_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve join coordinator");
+    });
+    let issued = coordinator
+        .issue_token(Duration::from_secs(120))
+        .await
+        .expect("issue join token");
+    let joining_dir = tempfile::tempdir().expect("joining data dir");
+    let mut joining_config = membership_test_config(joining_dir.path());
+    let joining_http = owned_http_origin(&mut joining_config);
+    joining_config.cluster.join_token_file = joining_dir.path().join("join.token");
+    std::fs::write(&joining_config.cluster.join_token_file, &issued.token).expect("token file");
+    let mut joined = observed
+        .select(&joining_config, Some(&joining_http))
+        .await
+        .expect("join the second voter");
+    for sql in crate::cluster::membership::sharing_member_admission_guard_schema() {
+        source_client
+            .execute(sql, hiqlite::params!())
+            .await
+            .expect("install the sharing membership guards");
+    }
+
+    // The join left its vote behind; a learner intent is what a leader lost
+    // between the two halves of the same join leaves.
+    for operation in ["voter", "learner"] {
+        let changed = source_client
+            .execute(
+                "INSERT INTO cluster_sharing_membership_intents\
+                 (raft_id,node_id,attempt_id,operation,api_address,raft_address,claimed_at) \
+                 SELECT raft_id,node_id,'lost-leader',$1,api_address,raft_address,1 \
+                 FROM cluster_nodes WHERE raft_id=$2",
+                hiqlite::params!(
+                    operation,
+                    i64::try_from(joined.identity.raft_id).expect("Raft id")
+                ),
+            )
+            .await
+            .expect("leave the intent of a committed membership change");
+        assert_eq!(changed, 1);
+        let before = membership_entry(&source_client);
+        joined.shutdown().await.expect("stop the second voter");
+        observed.stop_node(&joined.identity.node_id).await;
+        // The stopped node holds its data-directory lock until it is dropped.
+        drop(joined);
+        joined = observed
+            .select(&joining_config, Some(&joining_http))
+            .await
+            .unwrap_or_else(|error| panic!("restart with a leftover {operation} intent: {error}"));
+        assert_eq!(
+            source_client
+                .query_consistent(
+                    "SELECT 1 FROM cluster_sharing_membership_intents",
+                    hiqlite::params!(),
+                )
+                .await
+                .expect("remaining intents")
+                .len(),
+            0,
+            "the leader proved the {operation} outcome and released its intent"
+        );
+        assert_eq!(
+            membership_entry(&source_client),
+            before,
+            "releasing the {operation} intent proposed a membership change"
+        );
+    }
+
+    // A node removed while its request was on the way must stay removed, even
+    // with an intent that would let an ordinary request propose it.
+    source_client
+        .execute(
+            "INSERT INTO cluster_sharing_membership_intents VALUES\
+             (99,'removed','lost-leader','learner','localhost:1','localhost:2',1)",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("leave the intent of a removed node");
+    let before = membership_entry(&source_client);
+    let metrics = source_client.metrics_db().await.expect("cluster metrics");
+    let leader = metrics
+        .membership_config
+        .membership()
+        .get_node(&metrics.current_leader.expect("a leader"))
+        .expect("leader node")
+        .addr_api
+        .clone();
+    let secrets = read_existing_secrets(source_dir.path()).expect("cluster secrets");
+    for route in ["add_learner", "become_member"] {
+        assert!(
+            crate::cluster::membership::request_member_admission(
+                &leader,
+                &secrets.api,
+                route,
+                &hiqlite::Node {
+                    id: 99,
+                    addr_api: "localhost:1".to_owned(),
+                    addr_raft: "localhost:2".to_owned(),
+                },
+                true,
+            )
+            .await
+            .is_err(),
+            "{route} reconciled a node that is not a member"
+        );
+    }
+    assert_eq!(membership_entry(&source_client), before);
+
+    http_task.abort();
+    joined.shutdown().await.expect("drain the second voter");
     source.shutdown().await.expect("drain the source voter");
 }
 

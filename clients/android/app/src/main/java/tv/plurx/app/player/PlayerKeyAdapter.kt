@@ -44,7 +44,8 @@ internal fun playerInputSurfaceFor(formFactor: FormFactor): PlayerInputSurface =
 /** The shipped preview-phase bridge used by online and offline players. */
 internal fun Modifier.playerInputAdapter(
     surface: PlayerInputSurface = PlayerInputSurface.TenFoot,
-    state: () -> PlayerInputState,
+    /** The state the input is routed in; a host may answer differently for a skip key (EncorePlayerAbout.routed). */
+    state: (PlayerContractInput) -> PlayerInputState,
     apply: (PlayerInputOutcome, PlayerContractInput, Int) -> Boolean,
 ): Modifier = composed {
     var repeatedInput by remember { mutableStateOf<PlayerContractInput?>(null) }
@@ -64,8 +65,17 @@ internal fun Modifier.playerInputAdapter(
         } else {
             repeatCount = native.repeatCount
         }
-        apply(PlayerInputPolicy.route(surface, state(), input), input, repeatCount)
+        apply(PlayerInputPolicy.route(surface, state(input), input), input, repeatCount)
     }
+}
+
+/** A focusable popup has its own window. Leave Back to Popup's dismiss handler. */
+internal fun Modifier.playerPopupEscape(dismiss: () -> Unit): Modifier = onPreviewKeyEvent { event ->
+    val native = event.nativeKeyEvent
+    if (native.keyCode == KeyEvent.KEYCODE_ESCAPE && native.action == KeyEvent.ACTION_UP) {
+        dismiss()
+        true
+    } else false
 }
 
 /** Keys that keep their meaning in the dark: Back leaves at once, volume is the system's. */

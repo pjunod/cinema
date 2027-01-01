@@ -5,9 +5,9 @@ import SwiftUI
 // show: one end-of-episode path, with a binge plan's states as extra states.
 //
 //   Ready              a playable file: 10 s countdown (autoplay on), Play now, Cancel
-//   Almost ready       Curator is fetching it: progress, countdown held, Skip, Close
+//   Almost ready       Curator is fetching it: progress, countdown held, what happens then, Skip, Close
 //   Not available yet  searching, not aired, removed…: the reason, Skip, Close
-//   Waiting on group   the plan waits for someone: their names, Close
+//   Waiting on group   the plan waits for someone: their names, why, Close
 //
 // The next episode is found by `AppModel.upNextTarget(after:)`, the rule
 // autoplay always used. The library learns of an episode only once its file is
@@ -41,6 +41,7 @@ struct UpNextTarget {
         let itemId: Int
         let showId: Int?
         let episode: BingeEpisodeRef
+        var show: Item? = nil
     }
 
     /// The episode the card should offer: the one the plan is still fetching,
@@ -77,6 +78,19 @@ struct UpNextTarget {
         return next
     }
 
+    var encoreHeading: (show: String?, episode: String?, title: String) {
+        let numbers = [item.seasonNumber.map { "Season \($0)" }, item.episodeNumber.map { "Episode \($0)" }]
+            .compactMap { $0 }.joined(separator: " · ")
+        let hasTitle = !item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return (after?.show?.title ?? item.showTitle, hasTitle && !numbers.isEmpty ? numbers : nil,
+                hasTitle ? item.title : numbers)
+    }
+
+    var artworkPath: String? {
+        [after?.show?.backdrop, item.backdrop, after?.show?.poster, item.poster]
+            .compactMap { $0 }.first { !$0.isEmpty }
+    }
+
     var facts: BingeUpNextFacts {
         BingeUpNextFacts(season: item.seasonNumber ?? 0, episode: item.episodeNumber ?? 0, itemId: item.id,
                          playable: playable && context != nil, offloaded: item.isOffloaded, missing: missing)
@@ -103,7 +117,9 @@ final class UpNextModel: ObservableObject {
         syncCountdown()
     }
 
-    var view: BingeUpNextView { bingeUpNextState(status, target.facts, viewer, people: BingePeopleCache.current(user: viewer.id)) }
+    var view: BingeUpNextView {
+        bingeUpNextState(status, target.facts, viewer, people: BingePeopleCache.current(user: viewer.id), autoplay: autoplay)
+    }
 
     var title: String {
         let item = target.item
@@ -237,8 +253,11 @@ struct UpNextCard: View {
     @StateObject private var card: UpNextModel
     let onPlay: (PlayContext) -> Void
     let onClose: () -> Void
+    let onCancel: () -> Void
     @FocusState private var focus: String?
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var artwork: UIImage?
     @State private var skipTask: Task<Void, Never>?
     /// The card's button that last held focus (or VoiceOver).
     @State private var lastFocus: String?
@@ -247,10 +266,11 @@ struct UpNextCard: View {
     #endif
 
     init(target: UpNextTarget, autoplay: Bool, viewer: BingeViewer,
-         onPlay: @escaping (PlayContext) -> Void, onClose: @escaping () -> Void) {
+         onPlay: @escaping (PlayContext) -> Void, onClose: @escaping () -> Void, onCancel: @escaping () -> Void) {
         _card = StateObject(wrappedValue: UpNextModel(target: target, autoplay: autoplay, viewer: viewer))
         self.onPlay = onPlay
         self.onClose = onClose
+        self.onCancel = onCancel
     }
 
     private struct Action: Identifiable {
@@ -274,52 +294,13 @@ struct UpNextCard: View {
 
     var body: some View {
         let view = card.view
-        VStack(alignment: .leading, spacing: 12) {
-            Text(BingeCopy.text("upnext.kicker"))
-                .font(kickerFont)
-                .foregroundStyle(Palette.muted)
-            Text(card.title)
-                .font(titleFont)
-                .foregroundStyle(Palette.onBg)
-                .lineLimit(2)
-                .accessibilityAddTraits(.isHeader)
-            Text(card.line)
-                .font(lineFont)
-                .foregroundStyle(Palette.onBg)
-                .accessibilityIdentifier("upnext:line")
-            if let reason = view.reason {
-                Text(reason).font(lineFont).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
-            }
-            if view.state == .almost, let pct = view.pct {
-                ProgressView(value: Double(pct), total: 100)
-                    .tint(Palette.accent)
-                    .accessibilityLabel(BingeCopy.text("upnext.almost_plain"))
-                    .accessibilityValue("\(pct)%")
-            }
-            if let error = card.error {
-                Text(error).font(lineFont).foregroundStyle(Palette.accent).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("upnext:error")
-            }
-            HStack(spacing: 14) {
-                ForEach(actions) { action in
-                    Button { perform(action.id) } label: { Text(action.label).lineLimit(1) }
-                        .bingeActionStyle(primary: action.primary)
-                        .disabled(card.busy)
-                        .focused($focus, equals: action.id)
-                        #if os(iOS)
-                        .accessibilityFocused($accessibilityFocus, equals: action.id)
-                        #endif
-                        .accessibilityIdentifier(action.id)
-                }
+        Group {
+            if model.layout == .encore {
+                encoreCard
+            } else {
+                standardCard
             }
         }
-        .padding(cardPadding)
-        .frame(maxWidth: cardWidth, alignment: .leading)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Palette.outline, lineWidth: 1))
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.opacity(0.45).ignoresSafeArea())
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
         .accessibilityIdentifier("upnext:card")
@@ -356,6 +337,147 @@ struct UpNextCard: View {
                 try? await Task.sleep(for: BingeShowModel.pollInterval)
                 guard !Task.isCancelled else { return }
                 guard await card.refresh(model) else { onClose(); return }
+            }
+        }
+    }
+
+    private var encoreCard: some View {
+        let heading = card.target.encoreHeading
+        return GeometryReader { geometry in
+            ZStack(alignment: artwork == nil ? .center : .bottom) {
+                LinearGradient(colors: [Color(red: 0.36, green: 0.23, blue: 0.18),
+                                        Color(red: 0.16, green: 0.11, blue: 0.12), Color(white: 0.045)],
+                               startPoint: .topTrailing, endPoint: .bottomLeading)
+                    .ignoresSafeArea()
+                if let artwork {
+                    VStack(spacing: 0) {
+                        Color.clear.overlay {
+                            Image(uiImage: artwork).resizable().scaledToFill()
+                        }
+                        .clipped()
+                        .mask(LinearGradient(stops: [.init(color: .black, location: 0.30),
+                                                     .init(color: .clear, location: 1)],
+                                             startPoint: .top, endPoint: .bottom))
+                        .frame(height: geometry.size.height * 0.72)
+                        Spacer(minLength: 0)
+                    }
+                    .ignoresSafeArea()
+                    .accessibilityHidden(true)
+                }
+                ViewThatFits(in: .vertical) {
+                    encoreContents(heading)
+                    ScrollView { encoreContents(heading) }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, artwork == nil ? 12 : min(geometry.size.height * 0.075, 80))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .environment(\.colorScheme, .dark)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: artwork != nil)
+        .task(id: card.target.artworkPath) {
+            artwork = nil
+            guard let path = card.target.artworkPath else { return }
+            let pixels = AuthImageCache.fullBleedPoints * AuthImageCache.displayScale
+            let key = AuthImageCache.key(origin: Session.shared.identityOrigin, path: path, maxPixelSize: pixels)
+            var image = await AuthImageCache.shared.localImage(path: path, maxPixelSize: pixels, key: key)?.image
+            if image == nil, !Task.isCancelled {
+                image = await AuthImageCache.shared.refreshImage(path: path, maxPixelSize: pixels, key: key)
+            }
+            if !Task.isCancelled { artwork = image }
+        }
+    }
+
+    private func encoreContents(_ heading: (show: String?, episode: String?, title: String)) -> some View {
+        VStack(spacing: 12) {
+            if let show = heading.show, !show.isEmpty {
+                Text(show).font(.title2.bold()).lineLimit(2)
+            }
+            Text([BingeCopy.text("upnext.kicker"), heading.episode].compactMap { $0 }.joined(separator: "  ·  ").uppercased())
+                .font(kickerFont).tracking(1.4).foregroundStyle(Palette.accent)
+            Text(heading.title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+            if card.view.state != .ready { status }
+            actionRow(encore: true)
+        }
+        .foregroundStyle(.white)
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: cardWidth)
+    }
+
+    private var standardCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(BingeCopy.text("upnext.kicker"))
+                .font(kickerFont)
+                .foregroundStyle(Palette.muted)
+            Text(card.title)
+                .font(titleFont)
+                .foregroundStyle(Palette.onBg)
+                .lineLimit(2)
+                .accessibilityAddTraits(.isHeader)
+            status
+            actionRow(encore: false)
+        }
+        .padding(cardPadding)
+        .frame(maxWidth: cardWidth, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Palette.outline, lineWidth: 1))
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.opacity(0.45).ignoresSafeArea())
+    }
+
+    @ViewBuilder private var status: some View {
+        let view = card.view
+        Text(card.line)
+            .font(lineFont)
+            .foregroundStyle(Palette.onBg)
+            .accessibilityIdentifier("upnext:line")
+        if let reason = view.reason {
+            Text(reason).font(lineFont).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+        }
+        if view.state == .almost, let pct = view.pct {
+            ProgressView(value: Double(pct), total: 100)
+                .tint(Palette.accent)
+                .accessibilityLabel(BingeCopy.text("upnext.almost_plain"))
+                .accessibilityValue("\(pct)%")
+        }
+        if let error = card.error {
+            Text(error).font(lineFont).foregroundStyle(Palette.accent).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("upnext:error")
+        }
+    }
+
+    private func actionRow(encore: Bool) -> some View {
+        HStack(spacing: 14) {
+            ForEach(actions) { action in
+                Button { perform(action.id) } label: {
+                    HStack(spacing: 8) {
+                        if encore && action.id == "upnext:play" { Image(systemName: "play.fill") }
+                        Text(action.label).lineLimit(1)
+                        if encore && action.id == "upnext:play", let seconds = card.countdown {
+                            ZStack {
+                                if !reduceMotion {
+                                    Circle().stroke(lineWidth: 2).opacity(0.25)
+                                    Circle().trim(from: 0, to: CGFloat(seconds) / CGFloat(UpNextModel.countdownSeconds))
+                                        .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                        .rotationEffect(.degrees(-90))
+                                }
+                                Text("\(seconds)").font(.caption.bold().monospacedDigit())
+                            }
+                            .frame(width: 30, height: 30)
+                            .accessibilityHidden(true)
+                        }
+                    }
+                    .padding(.horizontal, encore ? 4 : 0)
+                }
+                    .modifier(UpNextActionStyle(encore: encore, primary: action.primary))
+                    .accessibilityValue(encore && action.id == "upnext:play" && card.countdown != nil ? card.line : "")
+                    .disabled(card.busy)
+                    .focused($focus, equals: action.id)
+                    #if os(iOS)
+                    .accessibilityFocused($accessibilityFocus, equals: action.id)
+                    #endif
+                    .accessibilityIdentifier(action.id)
             }
         }
     }
@@ -399,7 +521,7 @@ struct UpNextCard: View {
                 guard !Task.isCancelled else { return }
                 if more { enter() } else { onClose() }
             }
-        default: onClose()
+        default: onCancel()
         }
     }
 
@@ -446,5 +568,21 @@ struct UpNextCard: View {
         #else
         .callout
         #endif
+    }
+}
+
+private struct UpNextActionStyle: ViewModifier {
+    let encore: Bool
+    let primary: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if encore {
+            #if os(tvOS)
+            content.buttonStyle(EncoreLiveActionStyle(primary: primary))
+            #else
+            content.buttonStyle(EncoreLiveTouchActionStyle(primary: primary))
+            #endif
+        } else {
+            content.bingeActionStyle(primary: primary)
+        }
     }
 }

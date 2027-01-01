@@ -19,6 +19,11 @@ pub enum VerifiedCopyError {
     ExpectedRowMismatch,
     PacketSequence,
     InputLimit,
+    /// The video between two keyframes is longer than a segment may span: the
+    /// file's own, whatever soundtrack is carried beside it.
+    VideoTargetExceeded,
+    /// The merged output, soundtrack included, spans more than a segment may.
+    /// Another soundtrack of the same file may fit.
     TargetExceeded,
     Overflow,
     Merge,
@@ -181,7 +186,7 @@ impl VerifiedCopyKernel {
             return Err(VerifiedCopyError::ExpectedRowMismatch);
         }
         if row.duration > self.max_video_ticks {
-            return Err(VerifiedCopyError::TargetExceeded);
+            return Err(VerifiedCopyError::VideoTargetExceeded);
         }
         let completed = self
             .cursor
@@ -204,7 +209,7 @@ impl VerifiedCopyKernel {
             return Err(VerifiedCopyError::InputLimit);
         }
         if next_ticks > self.max_video_ticks {
-            return Err(VerifiedCopyError::TargetExceeded);
+            return Err(VerifiedCopyError::VideoTargetExceeded);
         }
         // Ordinary cuts keep the canonical boundary. Long audio cannot be
         // inserted before future video: reject an oversized actual merged span.
@@ -669,7 +674,7 @@ mod tests {
         clock.duration = canonical.video_duration(&init);
         assert!(matches!(
             engine.push(&canonical, clock, av, None),
-            Err(VerifiedCopyError::TargetExceeded)
+            Err(VerifiedCopyError::VideoTargetExceeded)
         ));
         assert!(matches!(engine.finish(), Err(VerifiedCopyError::Failed)));
 
@@ -848,11 +853,13 @@ mod tests {
                 let video = merged
                     .track(init.video().expect("video").id)
                     .expect("the first cut has pictures");
-                assert_eq!(
-                    audio.runs[0].data_offset, merged.mdat_payload.start,
-                    "a shared copy's sound leads its pictures"
-                );
-                assert!(video.runs[0].data_offset > audio.runs[0].data_offset);
+                let [picture, rest, ..] = &video.runs[..] else {
+                    panic!("a shared copy's sound splits its pictures");
+                };
+                assert_eq!(picture.data_offset, merged.mdat_payload.start);
+                assert_eq!(picture.samples.len(), 1);
+                assert!(picture.data_offset < audio.runs[0].data_offset);
+                assert!(audio.runs[0].data_offset < rest.data_offset);
             }
             if let Some(audio) = merged.track(audio_id) {
                 audio_ticks += audio.duration();

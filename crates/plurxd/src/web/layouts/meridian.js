@@ -14,7 +14,7 @@ function meridianProfile(){
 function meridianLibraries(){meridianProfile();return MERIDIAN_LIBRARIES||LIBS_CACHE||[];}
 function meridianPrimary(){
   const route=location.hash||"#/";
-  if(/^#\/(library|category)\//.test(route))return "libraries";
+  if(/^#\/(library\/|category\/|shared)/.test(route))return "libraries";
   if(route.startsWith("#/item/"))return NAV_ORIGIN&&/^#\/(library|category)\//.test(NAV_ORIGIN.href)?"libraries":"home";
   if(route.startsWith("#/search/"))return "search";
   if(route==="#/")return "home";
@@ -22,7 +22,7 @@ function meridianPrimary(){
 }
 function meridianDestinations(){
   const entries=[{id:"home",label:"Home",icon:"home",href:"#/"}];
-  for(const [id,label,icon] of [["shared","Shared libraries","folder"],["live-tv","Live TV","tv"],["recordings","Recordings","cam"],["library-channels","Library channels","tv"]]){
+  for(const [id,label,icon] of [["libraries","Libraries","folder"],["live-tv","Live TV","tv"],["recordings","Recordings","cam"],["library-channels","Library channels","tv"]]){
     if(featureVisible(id))entries.push({id,label,icon,href:"#/"+id});
   }
   entries.push({id:"activity",label:"Activity",icon:"act",href:"#/activity"});
@@ -101,7 +101,7 @@ function meridianOpenPanel(opener,mode="all"){
   if(cinemaRemoteInfoPanel()||cinemaRemoteRestrictedOverlay()||cinemaRemoteVod())return;
   meridianRememberFocus();
   const dialog=document.createElement("dialog");dialog.className="md-panel";dialog.setAttribute("aria-label",mode==="libraries"?"Libraries":"Cinema navigation");
-  dialog.innerHTML=`<div class="md-panel-head"><strong>${mode==="libraries"?"Libraries":"Cinema"}</strong><button class="ghost" type="button" aria-label="Close navigation">✕</button></div><nav class="md-nav" aria-label="All destinations">${mode==="libraries"?meridianSources().map(meridianLink).join("")+(featureVisible("shared")?meridianLink({id:"shared",label:"Shared libraries",icon:"folder",href:"#/shared"}):""):meridianNavHtml(true)}</nav>`;
+  dialog.innerHTML=`<div class="md-panel-head"><strong>${mode==="libraries"?"Libraries":"Cinema"}</strong><button class="ghost" type="button" aria-label="Close navigation">✕</button></div><nav class="md-nav" aria-label="All destinations">${mode==="libraries"?meridianSources().map(meridianLink).join("")+meridianLink({id:"libraries",label:"Libraries",icon:"folder",href:"#/libraries"}):meridianNavHtml(true)}</nav>`;
   document.body.append(dialog);const revision=++MERIDIAN_NAV_REVISION;
   const scope=opener.closest(".md-side,.md-top,.md-bottom")||document.getElementById("main");
   const controls=Array.from(scope.querySelectorAll("a,button,input")).filter(meridianVisible),at=controls.indexOf(opener);

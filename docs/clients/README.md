@@ -70,7 +70,7 @@ player obeys, subtitles and overlays, layouts and themes.
 | [ANDROID-DOUBLE-BACK-STATUS.md](ANDROID-DOUBLE-BACK-STATUS.md) | Current branch, milestones, validation, review, PR, and physical acceptance for the Android double-Back fix. | open |
 | [PLAYBACK-INFO-PER-SHOT-L1-DECISION.md](PLAYBACK-INFO-PER-SHOT-L1-DECISION.md) | Whether Playback info should show the current shot's L1 brightness, with the measured per-shot storage and wire cost; decided no. | done |
 | [PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) | What do the playback info screens hold and how do they look on each of the six surfaces? The design the owner accepted on 2026-12-12, with renderings and the repairs it depends on. | live |
-| [PLAYBACK-INFO-FINDING-AMENDMENT.md](PLAYBACK-INFO-FINDING-AMENDMENT.md) | Should Playback info say in one sentence that frames keep dropping, when, and with what suggestion? An addition to that design, accepted on 2026-12-21 and not built yet. | open |
+| [PLAYBACK-INFO-FINDING-AMENDMENT.md](PLAYBACK-INFO-FINDING-AMENDMENT.md) | Should Playback info say in one sentence that frames keep dropping, when, and with what suggestion? An addition to that design, accepted on 2026-12-21 and built on web and Android. Apple says that the picture keeps falling behind (§8). | open |
 | [PLAYBACK-INFO-IMPLEMENTATION.md](PLAYBACK-INFO-IMPLEMENTATION.md) | Which task builds which part of that design, which files each task owns, and the check that closes each milestone. | open |
 | [PLAYBACK-INFO-REDESIGN.md](PLAYBACK-INFO-REDESIGN.md) | Playback info hierarchy, measurement semantics and qualification. | open |
 | [PLAYBACK-INFO-DV-PROVENANCE-PLAN.md](PLAYBACK-INFO-DV-PROVENANCE-PLAN.md) | Playback info rows for Dolby Vision metadata provenance and the display target a stream was mapped for. | open |
@@ -133,7 +133,15 @@ player obeys, subtitles and overlays, layouts and themes.
 | [MERIDIAN-ANDROID-STATE.md](MERIDIAN-ANDROID-STATE.md) | Every Android Meridian destination, presentation/player lifetime, branch/selection migration and focused acceptance gap. | open |
 | [APPLE-UI-REDESIGN.md](APPLE-UI-REDESIGN.md) | What changed in the Apple Shared libraries, Live TV, phone tab bar and Settings screens, and why? Picture sizes, focus map, decisions and evidence. | built |
 | [MARQUEE-IMPLEMENTATION.md](MARQUEE-IMPLEMENTATION.md) | Marquee web/Apple/Android layout and theme: entry points, file ownership per task, acceptance and delivery ledger. | built |
+| [MARQUEE-TV-FOCUS-MAPS.md](MARQUEE-TV-FOCUS-MAPS.md) | Where does the remote go on the player, library and Live TV screens under Marquee, on Apple TV and Android TV? | live |
 | [MARQUEE-DESIGN-CONTRACT.md](MARQUEE-DESIGN-CONTRACT.md) | What does Marquee look like? Identifiers, exact colours, navigation containers, components and screens, shared with Curator and Runner. | open |
+| [ENCORE-DESIGN-CONTRACT.md](ENCORE-DESIGN-CONTRACT.md) | What is the Encore layout? Theater home on Marquee for the five native clients: identifier, navigation, the Back rule, the screen each approved rendering fixes, and the shared defects fixed for every layout. | open |
+| [ENCORE-IMPLEMENTATION.md](ENCORE-IMPLEMENTATION.md) | Encore on Android and Apple: entry points, file ownership per task, acceptance and delivery ledger. | open |
+| [ENCORE-TV-FOCUS-MAPS.md](ENCORE-TV-FOCUS-MAPS.md) | Where does the remote go on each Encore screen on Google TV and Apple TV? | open |
+| [ENCORE-AUDIT-GOOGLE-TV.md](ENCORE-AUDIT-GOOGLE-TV.md) | What was janky or hard to navigate on Google TV on 2026-12-26? 35 findings with cause and rule. | done |
+| [ENCORE-AUDIT-APPLE-TV.md](ENCORE-AUDIT-APPLE-TV.md) | What was janky or hard to navigate on Apple TV on 2026-12-26, and how Theater and Marquee homes differ? 30 findings. | done |
+| [ENCORE-AUDIT-ANDROID.md](ENCORE-AUDIT-ANDROID.md) | What was janky or hard to navigate on Android phones and tablets on 2026-12-26? 30 findings. | done |
+| [ENCORE-AUDIT-IPHONE-IPAD.md](ENCORE-AUDIT-IPHONE-IPAD.md) | What was janky or hard to navigate on iPhone and iPad on 2026-12-26? 18 and 14 findings. | done |
 | [UI-DESIGN-REFERENCE.md](UI-DESIGN-REFERENCE.md) | What rules is every screen held to? Standing UI principles, platform numbers, anti-patterns and the pre-merge checklist. | live |
 | [UI-LAYOUTS-REVIEW.md](UI-LAYOUTS-REVIEW.md) | Ship a smaller, honest first slice. | done |
 | [UI-LAYOUTS-IMPLEMENTATION.md](UI-LAYOUTS-IMPLEMENTATION.md) | The accepted slice, as built. | built |

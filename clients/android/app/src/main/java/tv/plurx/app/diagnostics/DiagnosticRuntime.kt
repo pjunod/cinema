@@ -26,7 +26,9 @@ internal object DiagnosticRuntime {
     private lateinit var store: DiagnosticStore
     private lateinit var platform: DiagnosticPlatform
     lateinit var recorder: DiagnosticRecorder; private set
-    private val owner = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    /** Made by the first report task: every API request names [record], and
+     * that alone must not need a Main dispatcher. */
+    private val owner by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
     private var workRevision = 0L
     private var localExportRevision = 0L
     private var localExport: DiagnosticLocalExport? = null
@@ -107,10 +109,7 @@ internal object DiagnosticRuntime {
             try {
             var result = store.drafts(capture.namespace).firstOrNull { it.id == capture.id }?.copy(capture=capture) ?: draft
             val evidence=platform.projection(capture); result=result.copy(platform=evidence.second,platformReason=evidence.first)
-            try {
-                val (events,components) = client.snapshot(capture); result=result.copy(serverEvents=events,components=components)
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { result=result.copy(components=listOf(DiagnosticComponent("server","unavailable",if (capture.namespace == "anonymous") "context_unavailable" else "connection_failed"))) }
+            result = collectServer(client, result)
             client.current(); if (mutable.value.draft?.id != draft.id) return@launch
             val destination = runCatching { client.supportOrigin() }.getOrNull().orEmpty(); client.current()
             result=result.copy(description=mutable.value.draft?.description.orEmpty()); persist(result)
@@ -313,7 +312,30 @@ internal object DiagnosticRuntime {
         val value=mutable.value.draft ?: return; if (value.consented) return
         if (recorder.startReproduction(value.capture)) mutable.update { it.copy(message="Recording for at most five minutes. Reproduce the issue, then reopen Help and stop. Background ends recording.") }
     }
-    fun stopReproduction() { stopLocalExport(); recorder.stopReproduction()?.let { capture -> mutable.update { it.copy(draft=it.draft?.copy(capture=capture),message="Reproduction stopped and frozen locally.") } } }
+    private suspend fun collectServer(client: DiagnosticTransport, draft: DiagnosticDraft): DiagnosticDraft {
+        return try {
+            val (events, components) = client.snapshot(draft.capture)
+            draft.copy(serverEvents = events, components = components)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            val reason = if (draft.capture.namespace == "anonymous") "context_unavailable" else "connection_failed"
+            draft.copy(serverEvents = emptyList(), components = listOf(DiagnosticComponent("server", "unavailable", reason)))
+        }
+    }
+    fun stopReproduction() {
+        val value = mutable.value
+        if (value.busy || value.draft?.consented != false) return
+        val capture = recorder.stopReproduction() ?: return
+        if (capture.id != value.draft.id) return
+        stopLocalExport()
+        mutable.update { it.copy(draft = it.draft?.copy(capture = capture)) }
+        perform { client, draft ->
+            val collected = collectServer(client, draft)
+            mutable.update { it.copy(message = "Reproduction stopped. Review the evidence before saving.") }
+            collected
+        }
+    }
     fun systemSnapshot() = perform { client,draft ->
         require(!draft.consented); val (events,components)=client.snapshot(draft.capture,true)
         mutable.update { it.copy(message="Administrator snapshot saved: typed version, readiness, producer and hardware admission facts.") }

@@ -8638,15 +8638,16 @@ final class AppleClientTests: XCTestCase {
 
     func testHDRDisplayPeakStorageUsesAndroidsValuesAndFallsBackToAuto() throws {
         XCTAssertEqual(HDRDisplayPeak.allCases.map(\.storageValue),
-                       ["auto", "400", "600", "1000", "1600", "2000", "4000"])
+                       ["auto", "400", "500", "600", "800", "1000", "1400", "1600", "2000", "2500", "3000", "4000", "5000"])
         XCTAssertEqual(HDRDisplayPeak.allCases.map(\.label),
-                       ["Auto (unknown)", "400 nits", "600 nits", "1000 nits", "1600 nits", "2000 nits", "4000 nits"])
+                       ["Auto (unknown)", "400 nits", "500 nits", "600 nits", "800 nits", "1000 nits", "1400 nits",
+                        "1600 nits", "2000 nits", "2500 nits", "3000 nits", "4000 nits", "5000 nits"])
         XCTAssertNil(HDRDisplayPeak.auto.nits)
         for peak in HDRDisplayPeak.allCases {
             XCTAssertEqual(HDRDisplayPeak.fromStorage(peak.storageValue), peak)
         }
         XCTAssertEqual(HDRDisplayPeak.fromStorage(nil), .auto)
-        XCTAssertEqual(HDRDisplayPeak.fromStorage("800"), .auto)
+        XCTAssertEqual(HDRDisplayPeak.fromStorage("700"), .auto)
 
         let suite = "tv.plurx.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -8847,15 +8848,15 @@ final class AppleClientTests: XCTestCase {
         for sink in receiver {
             XCTAssertEqual(sink.evidence,
                            AudioSinkEvidence(decode: true, offload: false, passthrough: false,
-                                             objects: false, decodeMaxChannels: ceilings[sink.codec]),
+                                             objects: false, decodeMaxChannels: ceilings[sink.codec],
+                                             losslessEncodeLayouts: sink.codec == "flac" ? ["5.1(side)", "7.1"] : nil),
                            sink.codec)
             XCTAssertFalse(sink.passthrough, sink.codec)
             XCTAssertEqual(sink.passthrough, sink.evidence?.passthrough, sink.codec)
         }
 
-        // Only the tvOS build, whose AVPlayer has the device receipt, declares
-        // the server's lossless FLAC re-encode tested, and only at the two
-        // layouts the receipt covers; no other codec declares one.
+        // Every build declares the server's lossless FLAC re-encode tested,
+        // only at the two layouts the receipts cover; no other codec does.
         let tv = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi), tvOS: true)
         XCTAssertEqual(tv.filter { $0.evidence?.losslessEncodeLayouts != nil }.map(\.codec), ["flac"])
         XCTAssertEqual(tv.first { $0.codec == "flac" }?.evidence?.losslessEncodeLayouts, ["5.1(side)", "7.1"])
@@ -8891,6 +8892,8 @@ final class AppleClientTests: XCTestCase {
             for sink in route {
                 XCTAssertEqual(sink.evidence?.decodeMaxChannels, ceilings[sink.codec], sink.codec)
             }
+            // The player folds the lossless surround sound to this output itself.
+            XCTAssertEqual(route.first { $0.codec == "flac" }?.evidence?.losslessEncodeLayouts, ["5.1(side)", "7.1"])
             XCTAssertTrue(route.allSatisfy { $0.maxChannels == 2 && !$0.passthrough }, "\(channels)")
         }
         XCTAssertEqual(
@@ -8925,10 +8928,10 @@ final class AppleClientTests: XCTestCase {
             var fields = try XCTUnwrap(sink["evidence"] as? [String: Any], codec)
             let ceiling = ["ac3": 6, "flac": 8, "mp3": 2, "pcm_s24le": 16][codec]
             XCTAssertEqual(fields.removeValue(forKey: "decode_max_channels") as? Int, ceiling, codec)
-            // The tvOS build's FLAC receipt layouts (caps.rs requires a
+            // Both platforms declare the FLAC receipt layouts (caps.rs requires a
             // decoded flac or alac sink for them); nothing else declares one.
             XCTAssertEqual(fields.removeValue(forKey: "lossless_encode_layouts") as? [String],
-                           codec == "flac" && Caps.isTVOS ? ["5.1(side)", "7.1"] : nil, codec)
+                           codec == "flac" ? ["5.1(side)", "7.1"] : nil, codec)
             // caps.rs requires a decoded pcm_s24le sink of 12+ channels.
             XCTAssertEqual(fields.removeValue(forKey: "object_render_layouts") as? [String],
                            codec == "pcm_s24le" ? ["7.1.4"] : nil, codec)
@@ -9534,6 +9537,19 @@ final class AppleClientTests: XCTestCase {
         ))
     }
 
+    /// Atmos and DTS:X marks are the server's probe fact, never the title.
+    func testObjectAudioMarksComeFromTheProbeFactAndNeverTheTitle() {
+        func mark(_ codec: String, title: String?, objects: String?) -> String? {
+            PlayerView.soundLabel(AudioTrack(index: 0, codec: codec, channels: 8, language: "eng", title: title,
+                                             default: true, objectAudio: objects))?.mark
+        }
+        XCTAssertEqual(mark("truehd", title: nil, objects: "truehd_atmos"), "ATMOS 7.1")
+        XCTAssertEqual(mark("eac3", title: nil, objects: "eac3_joc"), "ATMOS 7.1")
+        XCTAssertEqual(mark("dts", title: nil, objects: "dts_x"), "DTS:X 7.1")
+        XCTAssertEqual(mark("dts", title: "Dolby Atmos", objects: "none"), "DTS 7.1")
+        XCTAssertEqual(mark("truehd", title: "Atmos", objects: nil), "TRUEHD 7.1")
+    }
+
     /// The badge row as a whole: the dynamic-range chip is the only one this
     /// pass may touch. Resolution and audio stay source-only by design
     /// (MEDIA-BADGES-PLAN §9), and the defaulted arguments keep every
@@ -9547,7 +9563,7 @@ final class AppleClientTests: XCTestCase {
         )
         let audio = AudioTrack(
             index: 0, codec: "truehd", channels: 8,
-            language: "eng", title: "Atmos", default: true
+            language: "eng", title: "English", default: true, objectAudio: "truehd_atmos"
         )
 
         XCTAssertEqual(
@@ -10024,7 +10040,7 @@ final class AppleClientTests: XCTestCase {
          "bitrate":48200000,
          "audio_streams":[
            {"index":0,"codec":"truehd","channels":8,"language":"eng",
-            "title":"Dolby Atmos","default":true},
+            "title":"English","default":true,"object_audio":"truehd_atmos"},
            {"index":1,"codec":"aac","channels":2,"language":"jpn",
             "default":false}
          ]}
@@ -11252,7 +11268,7 @@ final class AppleClientTests: XCTestCase {
 
         XCTAssertTrue(HomeLayoutPolicy.usesFeaturedHero)
         XCTAssertEqual(
-            HomeLayoutPolicy.continueWatchingShelfItems([first, second]).map(\.id),
+            HomeLayoutPolicy.continueWatchingShelfItems([first, second], layout: .standard).map(\.id),
             [2]
         )
         XCTAssertLessThanOrEqual(HomeHeroMetrics.compactHeight, 250)
@@ -11436,7 +11452,6 @@ final class AppleClientTests: XCTestCase {
             HomeLayoutPolicy.topLevelTabs,
             ["Home", "Libraries", "Search", "Settings"]
         )
-        XCTAssertFalse(HomeLayoutPolicy.showsLibraryShelvesOnHome)
         XCTAssertLessThanOrEqual(LandscapeAccentPanelMetrics.fillOpacity, 0.06)
         XCTAssertLessThanOrEqual(LandscapeAccentPanelMetrics.strokeOpacity, 0.18)
         XCTAssertLessThanOrEqual(LandscapeAccentPanelMetrics.strokeWidth, 0.5)
@@ -11687,6 +11702,8 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(cardShelfMetadata(episode), "S4 E2  44m left")
         XCTAssertEqual(cardShelfMetadata(movie), "2025  115m left")
         XCTAssertEqual(resolutionLabel(movie.resolution), "4K")
+        XCTAssertEqual(resolutionLabel(1_440), "1440p")
+        XCTAssertEqual(resolutionLabel(width: 3_840, height: 1_600), "4K")
         XCTAssertFalse(cardShelfMetadata(movie).contains("4K"))
         XCTAssertFalse(cardShelfMetadata(episode).contains("TV"))
         XCTAssertFalse(cardShelfMetadata(movie).contains("Movies"))

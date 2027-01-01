@@ -6,7 +6,12 @@
 //! node: `ready`, `downloading`, `failed` (with a reason), `unsupported`, or
 //! `unknown` when the node's observation is unavailable or predates
 //! self-install.
+//!
+//! A learner has no state here: it never runs AI subtitle work, so it is not a
+//! server that could become ready. Its worker still reports what the settings
+//! need, usually as `waiting_for_worker`, which on a voter is a passing wait.
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 fn rank(state: &str) -> u8 {
     match state {
@@ -17,8 +22,22 @@ fn rank(state: &str) -> u8 {
     }
 }
 
-fn node(row: &Value) -> Value {
-    let label = row["label"].as_str().unwrap_or("Unavailable worker");
+/// The roster names a node whether or not it answered. A node the roster cannot
+/// name goes by the name it reported for itself.
+fn label<'a>(row: &'a Value, hostnames: Option<&'a BTreeMap<String, String>>) -> &'a str {
+    let node_id = row["node_id"].as_str().unwrap_or("Unavailable worker");
+    let Some(hostnames) = hostnames else {
+        return node_id;
+    };
+    hostnames
+        .get(node_id)
+        .map(String::as_str)
+        .or_else(|| row["label"].as_str())
+        .unwrap_or(node_id)
+}
+
+fn node(row: &Value, hostnames: Option<&BTreeMap<String, String>>) -> Value {
+    let label = label(row, hostnames);
     let base = |state: &str, reason: Option<&str>, tested: Option<i64>| {
         json!({"node_id":row["node_id"],"label":label,"cores":row["cores"].as_u64(),"gpu":null,
             "state":state,"reason":reason,"tested_at_ms":tested})
@@ -55,8 +74,26 @@ fn node(row: &Value) -> Value {
 
 /// `{nodes:[{node_id,label,cores,gpu,state,reason,tested_at_ms}], summary}`
 /// from worker observation rows ([`crate::subtitle_translation_app::models::workers_public`]).
-pub fn build(rows: &[Value]) -> Value {
-    let nodes = rows.iter().map(node).collect::<Vec<_>>();
+///
+/// `hostnames` is the roster's machine names by node id, or `None` for a reader
+/// who may not see machine names; each `label` is then the node id.
+///
+/// `learners` are the ids of the rows whose node is a learner; they are left
+/// out of both `nodes` and `summary`.
+pub fn build(
+    rows: &[Value],
+    learners: &BTreeSet<String>,
+    hostnames: Option<&BTreeMap<String, String>>,
+) -> Value {
+    let nodes = rows
+        .iter()
+        .filter(|row| {
+            row["node_id"]
+                .as_str()
+                .is_none_or(|node_id| !learners.contains(node_id))
+        })
+        .map(|row| node(row, hostnames))
+        .collect::<Vec<_>>();
     let count = |state: &str| nodes.iter().filter(|node| node["state"] == state).count();
     json!({
         "nodes": nodes,
@@ -96,7 +133,7 @@ mod tests {
             json!({"node_id":"f","label":"Old peer","observed_at_ms":1,"cores":2}),
             json!({"node_id":"g","label":"Nothing needed","observed_at_ms":1,"requirements":[]}),
         ];
-        let readiness = build(&rows);
+        let readiness = build(&rows, &BTreeSet::new(), Some(&BTreeMap::new()));
         let nodes = readiness["nodes"].as_array().expect("nodes");
         assert_eq!(nodes.len(), 7);
         for node in nodes {
@@ -141,6 +178,70 @@ mod tests {
         assert_eq!(
             readiness["summary"],
             json!({"nodes":7,"ready":2,"downloading":1,"failed":1,"unsupported":1,"unknown":2})
+        );
+    }
+
+    /// Settings listed every server as "plurx", and one that did not answer as
+    /// "Unavailable worker".
+    #[test]
+    fn servers_are_named_by_the_roster_and_only_for_a_reader_who_may_see_names() {
+        let rows = vec![
+            json!({"node_id":"a","label":"plurx","observed_at_ms":1,"requirements":[]}),
+            json!({"node_id":"b","label":"Unavailable worker","observed_at_ms":null}),
+            json!({"node_id":"c","label":"lab3","observed_at_ms":1,"requirements":[]}),
+        ];
+        let labels = |hostnames: Option<&BTreeMap<String, String>>| {
+            build(&rows, &BTreeSet::new(), hostnames)["nodes"]
+                .as_array()
+                .expect("nodes")
+                .iter()
+                .map(|node| node["label"].as_str().expect("label").to_owned())
+                .collect::<Vec<_>>()
+        };
+        let roster = BTreeMap::from([
+            ("a".to_owned(), "lab1".to_owned()),
+            ("b".to_owned(), "lab2".to_owned()),
+        ]);
+        assert_eq!(labels(Some(&roster)), ["lab1", "lab2", "lab3"]);
+        assert_eq!(labels(None), ["a", "b", "c"]);
+    }
+
+    /// Settings said "Ready on 3 of 4 servers" for good: the fourth was a
+    /// learner, which never runs AI subtitle work and never installs a model.
+    /// A voter that reports the same wait, or no answer at all, still counts.
+    #[test]
+    fn a_learner_is_not_a_server_waiting_to_become_ready() {
+        let waiting = |node_id: &str| {
+            json!({"node_id":node_id,"observed_at_ms":1,"requirements":[
+                {"model_id":"small","state":"downloading","reason":"waiting_for_worker"}]})
+        };
+        let rows = vec![
+            json!({"node_id":"voter","observed_at_ms":1,"requirements":[
+                {"model_id":"small","state":"ready","reason":null,"tested_at_ms":1}]}),
+            waiting("learner"),
+            json!({"node_id":"silent-learner","observed_at_ms":null}),
+            waiting("paused-voter"),
+            json!({"node_id":"silent-voter","observed_at_ms":null}),
+        ];
+        let learners = BTreeSet::from(["learner".to_owned(), "silent-learner".to_owned()]);
+        let readiness = build(&rows, &learners, None);
+        let states = readiness["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .map(|node| (node["node_id"].as_str(), node["state"].as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states,
+            [
+                (Some("voter"), Some("ready")),
+                (Some("paused-voter"), Some("downloading")),
+                (Some("silent-voter"), Some("unknown")),
+            ]
+        );
+        assert_eq!(
+            readiness["summary"],
+            json!({"nodes":3,"ready":1,"downloading":1,"failed":0,"unsupported":0,"unknown":1})
         );
     }
 }

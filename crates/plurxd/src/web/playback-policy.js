@@ -862,12 +862,24 @@
                   !!evidence.passthrough,
                   !!evidence.objects,
                   evidence.decode_max_channels ?? null,
+                  [...(evidence.lossless_encode_layouts || [])].sort(),
+                  [...(evidence.object_render_layouts || [])].sort(),
                 ]
               : null,
             limits ? [limits.version, [...new Set(paths)].sort()] : null,
           ];
         })
         .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+    );
+  }
+
+  // The part of a claim an encoded VOD row depends on: it carries only AAC,
+  // which the server encodes at no more than six channels.
+  function aacClaimKey(sinks) {
+    return audioSinkClaimKey(
+      (Array.isArray(sinks) ? sinks : [])
+        .filter((sink) => sink?.codec === "aac")
+        .map((sink) => ({ ...sink, max_channels: Math.min(6, sink.max_channels) })),
     );
   }
 
@@ -2539,6 +2551,7 @@ function decideCandidateTransition({state, sample, candidates, currentId, target
     stallRecoveryTargetHeight,
     stallReopenSessionOptions,
     audioSinkClaimKey,
+    aacClaimKey,
     audioRouteChanged,
     audioRouteReopenAction,
     routeReopenSessionOptions,

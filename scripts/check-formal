@@ -55,11 +55,14 @@ SMOKE_CONFIGS = (
     "witness-precommit-rollback.cfg",
     "witness-displacement.cfg",
 )
-SMOKE_WALL_BUDGET_SECONDS = 180
+# smoke.cfg takes 33 s at the median on a 3-vCPU CI VM, but one worker host is
+# far slower: docs/ci/CI-THROUGHPUT.md §2b has the measurements. The other
+# configurations share what the first one leaves.
+SMOKE_WALL_BUDGET_SECONDS = 420
 SMOKE_CONFIG_TIMEOUTS = {
-    "smoke.cfg": 60,
-    "recovery.cfg": 30,
-    **{name: 30 for name in SMOKE_CONFIGS if name.startswith("witness-")},
+    "smoke.cfg": 300,
+    "recovery.cfg": 60,
+    **{name: 60 for name in SMOKE_CONFIGS if name.startswith("witness-")},
 }
 PURPOSE_VERDICTS = {
     "safety": "pass",
@@ -69,6 +72,10 @@ PURPOSE_VERDICTS = {
 }
 MAX_LOG_BYTES = 64 * 1024 * 1024
 MAX_HEAP_BYTES = 4 * 1024 * 1024 * 1024
+# CI runs the smoke profile in a 4 GiB container without swap. A model that
+# outgrows this heap ends with Java's OutOfMemoryError in the log; one that
+# outgrows the container is killed without a word.
+SMOKE_HEAP_BYTES = 2560 * 1024 * 1024
 POLL_SECONDS = 0.2
 
 
@@ -1368,10 +1375,16 @@ def mapping_inputs(mapping: dict[str, Any], package: str = "durable-jobs") -> tu
         except RunnerError as exc:
             drift.append(str(exc))
 
+    source_mapping = mapping.get("source_mapping")
+    if "review_basis" in mapping or (isinstance(source_mapping, dict) and "review_basis" in source_mapping):
+        # One line that every review edited made every two such branches conflict.
+        drift.append(
+            "review_basis is retired; record the review as its own file, "
+            f"{package_spec(package)['model_dir']}/reviews/<YYYY-MM-DD>-<slug>.md (formal/README.md)"
+        )
     if package == "worker-refinement":
         drift.extend(worker_correspondence_inputs(mapping, hashes))
         return drift, hashes
-    source_mapping = mapping.get("source_mapping")
     if not isinstance(source_mapping, dict) or source_mapping.get("status") != "reviewed":
         drift.append("authority source mapping is pending review")
         return drift, hashes
@@ -1499,6 +1512,14 @@ def source_git_identity(mapping: dict[str, Any], package: str = "durable-jobs") 
     }
 
 
+def summary(problems: list[str], shown: int = 5) -> str:
+    """The first problems on one bounded line, and how many it leaves out."""
+    parts = [" ".join(problem.split())[:300] for problem in problems[:shown]]
+    if len(problems) > shown:
+        parts.append(f"and {len(problems) - shown} more")
+    return "; ".join(parts)
+
+
 def mapping_check(base: str | None, package: str = "durable-jobs") -> int:
     spec = package_spec(package)
     mapping_path = repo_file(spec["mapping"], "runner mapping")
@@ -1557,8 +1578,12 @@ def mapping_check(base: str | None, package: str = "durable-jobs") -> int:
         "input_sha256": hashes,
         "mapping_sha256": sha256(mapping_path),
     }
-    print(json.dumps(result, sort_keys=True))
-    return 0 if not drift else 1
+    print(json.dumps(result, sort_keys=True), flush=True)
+    if drift:
+        # The lanes send the JSON to a file, so the refusal is said here too.
+        print(f"check-formal: {package} mapping refused: {len(drift)} problem(s): {summary(drift)}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _write_json(path: Path, value: dict[str, Any]) -> None:
@@ -1569,8 +1594,9 @@ def item_pins(package: str, write: bool) -> int:
     """Report each source row whose item pin is absent or stale; --write records the current pins.
 
     Writing a pin is not the review: `check-mapping` names the items that
-    drifted, the reviewer reads those items, and the mapping's review basis
-    says what was concluded. This command only does the arithmetic.
+    drifted, the reviewer reads those items, and a new file in the package's
+    reviews/ folder says what was concluded. This command only does the
+    arithmetic.
     """
     spec = package_spec(package)
     mapping_path = repo_file(spec["mapping"], "runner mapping")
@@ -1922,6 +1948,15 @@ def config_timeout(mode: str, name: str, configured: int, remaining: float | Non
     return float(profile_limit if remaining is None else min(profile_limit, max(0.01, remaining)))
 
 
+def heap_policy(mode: str) -> dict[str, Any]:
+    limit = SMOKE_HEAP_BYTES if mode == "smoke" else MAX_HEAP_BYTES
+    return {
+        "heap_bytes": limit,
+        "heap_arg": f"-Xmx{limit // (1024 * 1024)}m",
+        "heap_scope": "Java heap; process RSS may exceed this bound",
+    }
+
+
 def run(args: argparse.Namespace) -> int:
     package = args.package
     spec = package_spec(package)
@@ -1952,9 +1987,7 @@ def run(args: argparse.Namespace) -> int:
         "source_git": source_git,
         "input_sha256": input_hashes,
         "resource_policy": {
-            "heap_bytes": MAX_HEAP_BYTES,
-            "heap_arg": "-Xmx4g",
-            "heap_scope": "Java heap; process RSS may exceed this bound",
+            **heap_policy(args.mode),
             "wall_timeout_seconds": {
                 name: mapping["configs"][name]["timeout_seconds"] for name in selected
             },

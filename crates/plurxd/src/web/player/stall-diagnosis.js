@@ -90,6 +90,12 @@ async function startTranscodeFallback(reason, note){
      &&hasPendingPlaybackOpen(PLAYER)) return false;
   if(hasPendingPlaybackOpen(PLAYER)
      &&reason!=="stall-manual"&&reason!=="stall-terminal") return false;
+  // A refused height render is not refused video: try the lossless bed first.
+  if(reason==="stream-rejected"&&PLAYER.deliveredAudio&&playbackHeightRender(PLAYER)){
+    const rendered=PLAYER;
+    if(await replaceFailedHeightRender(rendered)){ rendered.triedFallback=false; return true; }
+    if(PLAYER!==rendered) return false;
+  }
   const me=PLAYER, startSec=positionForPlaybackIntent(v,me);
   const viewerInitiated=reason==="stall-manual"||reason==="stall-terminal";
   const originStart=me.hlsStartup?.transport==="native"&&!me.controlSeek&&Math.round(startSec*1000)===0;
@@ -623,7 +629,7 @@ async function refreshQualityCandidates(p){
     p.measuredCandidateOutputs=Array.isArray(decision.measured_candidate_outputs)?decision.measured_candidate_outputs:null;
     p.capsSnapshot=decision._capsSnapshot||currentCapsDocument(p);
     p.abr.candidateContext=key;
-    p.abr.catalogSelectionKey=qualityCatalogSelectionKey(p);
+    installQualityCatalogContext(p);
     // Dropping this exact running recipe changes named Auto into unnamed
     // Auto on the next control exchange. Its ordinary replan can replace
     // HDR10-E with the source's HDR10 base despite no viewer selection change.
@@ -766,7 +772,7 @@ async function naturalBoundaryQualityCandidate(p,seekIntent){
     p.qualityCandidates=candidates;
     p.capsSnapshot=decision._capsSnapshot||currentCapsDocument(p);
     p.abr.candidateContext=candidateQualityContext(p);
-    p.abr.catalogSelectionKey=qualityCatalogSelectionKey(p);
+    installQualityCatalogContext(p);
     p.abr.candidateState={...(p.abr.candidateState||{}),switchTimesMs:[],upgradeSinceMs:null,mildSamples:0};
     return picked&&picked.id!==p.qualityCandidateId?picked:null;
   }catch(e){return null;}

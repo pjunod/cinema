@@ -617,12 +617,17 @@ struct DvrActionButton: View {
     var prominent = false
     var systemImage: String?
     let action: () -> Void
+    @Environment(\.encoreLayout) private var encore
 
     @ViewBuilder var body: some View {
         #if os(tvOS)
-        button
-            .buttonStyle(TVReadableButtonStyle(prominent: prominent, compact: true))
-            .focusEffectDisabled()
+        if encore {
+            button.encoreLiveAction(primary: prominent)
+        } else {
+            button
+                .buttonStyle(TVReadableButtonStyle(prominent: prominent, compact: true))
+                .focusEffectDisabled()
+        }
         #else
         // Two branches rather than one expression: `.bordered` and
         // `.borderedProminent` are different types, and erasing them to pick
@@ -675,6 +680,17 @@ enum DvrRecordingsChip: String, CaseIterable, Identifiable {
 /// page: a viewer deciding what to record and a viewer checking what will be
 /// recorded are the same person two seconds apart.
 struct DvrRecordingsPanel: View {
+    /// Raised by Live TV when this view should take focus as it opens.
+    var focusRequest = 0
+    @Environment(\.encoreLayout) private var encore
+    /// Room for the scroll indicator; Encore's rows end on the page edge.
+    private var rowTrailingInset: CGFloat {
+        #if os(tvOS)
+        12
+        #else
+        encore ? 0 : 12
+        #endif
+    }
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @FocusState private var focusedControl: String?
     @State private var nativePanel: DvrNativePanel?
@@ -706,18 +722,31 @@ struct DvrRecordingsPanel: View {
             ScrollView(.horizontal) {
                 HStack(spacing: 12) {
                     ForEach(DvrRecordingsChip.allCases) { entry in chipButton(entry) }
-                }.padding(12)
-            }.tvNavigationFocusSection()
+                }.encoreRailPadding(12)
+            }.encoreRail().tvNavigationFocusSection()
             #else
-            Picker("Recording view", selection: $chip) {
-                ForEach(DvrRecordingsChip.allCases) { entry in
-                    Text(entry.label).tag(entry)
+            if encore {
+                // The same row of names as on the television.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(DvrRecordingsChip.allCases) { entry in
+                            Button(entry.label) { chip = entry }
+                                .buttonStyle(EncoreLiveTouchSegmentStyle(active: chip == entry, compact: true))
+                                .accessibilityAddTraits(chip == entry ? .isSelected : [])
+                        }
+                    }
                 }
+            } else {
+                Picker("Recording view", selection: $chip) {
+                    ForEach(DvrRecordingsChip.allCases) { entry in
+                        Text(entry.label).tag(entry)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(minHeight: 44)
+                .tint(Palette.tint)
+                .accessibilityLabel("Recording view")
             }
-            .pickerStyle(.menu)
-            .frame(minHeight: 44)
-            .tint(Palette.accent)
-            .accessibilityLabel("Recording view")
             #endif
             if let summary { Text(summary).font(LiveTvType.tertiary).foregroundStyle(Palette.muted) }
             if let serverLine = serverLine { Text(serverLine).font(LiveTvType.tertiary).foregroundStyle(Palette.muted) }
@@ -734,12 +763,13 @@ struct DvrRecordingsPanel: View {
         // route.
         #if os(iOS)
         .navigationDestination(for: Route.self) { route in
-            switch route {
-            case .item(let id): DetailView(itemId: id)
+            switch route.resolved {
+            case .item(let id): TitleDestination(id: id)
             case .collection(let collection): LibraryView(collection: collection)
             case .sharedLibraries: SharedLibrariesView()
             case .sharedLibrary(let library, let parent, let title): SharedLibraryItemsView(library: library, parent: parent, title: title)
             case .sharedItem(let reference, let library): SharedLibraryDetailView(reference: reference, library: library)
+            case .page, .customRow: EmptyView() // Opened from Home and the shell, never from a recording.
             }
         }
         #endif
@@ -753,6 +783,7 @@ struct DvrRecordingsPanel: View {
             nativePresentation.remoteRestricted()
         }
         .onChange(of: focusedControl) { _, key in if let key { lastFocusedControl = key } }
+        .onChange(of: focusRequest, initial: true) { _, request in if request > 0 { restoreTarget = "chip:" + chip.rawValue } }
         .onChange(of: controlOrder) { old, surviving in
             let previousFocus = lastFocusedControl ?? openerKey
             guard nativePanel == nil, !surviving.contains(previousFocus) else { return }
@@ -828,8 +859,7 @@ struct DvrRecordingsPanel: View {
             #endif
         }
         #if os(tvOS)
-        .buttonStyle(TVReadableButtonStyle(prominent: chip == entry, compact: true))
-        .focusEffectDisabled()
+        .modifier(DvrChipStyle(selected: chip == entry))
         .tvSecondaryControl("chip:" + entry.rawValue, focus: $focusedControl, restore: $restoreTarget)
         #else
         .buttonStyle(.plain)
@@ -914,7 +944,7 @@ struct DvrRecordingsPanel: View {
                     manualRecording
                 }
             }
-            .padding(.trailing, 12)
+            .padding(.trailing, rowTrailingInset)
             .padding(.vertical, 8)
         }
         .tvNavigationFocusSection()
@@ -1239,10 +1269,10 @@ struct DvrRecordingsPanel: View {
         HStack(alignment: .center, spacing: 10) {
             content()
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, encore ? 14 : 10)
+        .padding(.vertical, encore ? 14 : 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: encore ? 12 : 8))
     }
 }
 
@@ -1279,7 +1309,7 @@ struct DvrRecordingsRootView: View {
             }
             DvrRecordingsPanel(dvr: dvr, now: now)
         }
-        .padding()
+        .encorePagePadding()
         .background(Palette.bg)
         .navigationTitle("Recordings")
         .task { await dvr.load(origin: model.origin, token: Session.shared.credentials.token) }
@@ -1327,13 +1357,13 @@ struct DvrCaptureActivityView: View {
                     #if os(tvOS)
                     .// A full-width title keeps its ring inside the row and clear of
         // adjacent actions. Scaling it clipped the leading text on TV.
-        buttonStyle(TVReadableButtonStyle(prominent: false, compact: true, focusScale: 1))
+        modifier(DvrTitleStyle())
                     #else
                     .buttonStyle(.plain)
                     #endif
                 }
             }
-            .padding()
+            .encorePagePadding()
         }
         .background(Palette.bg)
         .navigationTitle("Recording activity")
@@ -1436,7 +1466,7 @@ struct DvrRecordingDetailView: View {
                     Text(message).font(LiveTvType.tertiary).foregroundStyle(Palette.muted)
                 }
             }
-            .padding()
+            .encorePagePadding()
         }
         .background(Palette.bg)
         .navigationTitle("Recording details")
@@ -1533,6 +1563,26 @@ private extension View {
         #endif
     }
 }
+
+#if os(tvOS)
+/// The title that opens a recording, in the layout's own button.
+private struct DvrTitleStyle: ViewModifier {
+    @Environment(\.encoreLayout) private var encore
+    @ViewBuilder func body(content: Content) -> some View {
+        if encore { content.buttonStyle(EncoreLiveTitleStyle()).focusEffectDisabled() }
+        else { content.buttonStyle(TVReadableButtonStyle(prominent: false, compact: true, focusScale: 1)) }
+    }
+}
+
+private struct DvrChipStyle: ViewModifier {
+    let selected: Bool
+    @Environment(\.encoreLayout) private var encore
+    @ViewBuilder func body(content: Content) -> some View {
+        if encore { content.encoreLiveTool(active: selected, height: 60) }
+        else { content.buttonStyle(TVReadableButtonStyle(prominent: selected, compact: true)).focusEffectDisabled() }
+    }
+}
+#endif
 
 private enum DvrNativePanel {
     case delete(DvrRecording)

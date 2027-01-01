@@ -166,6 +166,18 @@ struct Item: Codable, Identifiable, Hashable {
     /// metadata and its watch history stay. For a show or season, true only
     /// when every leaf is (`rollup.offloaded` counts a partial offload).
     var offloaded: Bool? = nil
+    /// Set on a title from another server, and only by `SharedItems`. Not part
+    /// of the JSON: a decoded title is always a local one.
+    var shared: SharedItemLink? = nil
+
+    /// Every stored property but `shared`. Add a new field here, or it is
+    /// neither decoded nor encoded (`SharedItemsTests` fails if one is missing).
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case parentId, id, libraryId, kind, title, sortTitle, year, overview, poster, backdrop, logo
+        case seasonNumber, episodeNumber, showTitle, runtimeMs, airDate, recordedAt, tags, author, bookWorkId
+        case bookEditionId, bookMetadataSource, resolution, media, childCount, addedAt, updatedAt, watch
+        case rollup, offloaded
+    }
 
     var isOffloaded: Bool { offloaded == true }
     var hasOffloadedLeaves: Bool { isOffloaded || (rollup?.offloaded ?? 0) > 0 }
@@ -294,13 +306,18 @@ enum LibraryGrouping: String, CaseIterable, Identifiable {
 /// Native themes shared with the Android viewer. Web-only catalogue themes can
 /// be added here once their tokens and platform treatment have an Apple port.
 enum ViewerLayout: String, CaseIterable, Identifiable {
-    case standard, meridian, marquee
+    case standard, meridian, marquee, encore
     var id: String { rawValue }
+    /// Marquee and Encore share one shell, one set of colours on accent and one
+    /// television type floor. This is the only place that says so; ask for a
+    /// layout by name only where the two differ.
+    var isMarqueeFamily: Bool { self == .marquee || self == .encore }
     var label: String {
         switch self {
         case .standard: return "Standard"
         case .meridian: return "Meridian"
         case .marquee: return "Marquee"
+        case .encore: return "Encore"
         }
     }
 }
@@ -433,15 +450,22 @@ enum PlaybackQuality: String, CaseIterable, Identifiable {
 /// Android client's storage values and wording. Apple has no display report
 /// to derive a number from (EDR headroom is a ratio, not nits), so `.auto`
 /// means the peak is unknown and the server serves the unmapped master grade.
-/// A chosen value is sent as `display.max_nits` with `peak_source: "viewer"`.
+/// The choices are the server's display targets; a value it lacks would be
+/// rounded down. A chosen value is sent as `display.max_nits` with `peak_source: "viewer"`.
 enum HDRDisplayPeak: String, CaseIterable, Identifiable {
     case auto
     case nits400 = "400"
+    case nits500 = "500"
     case nits600 = "600"
+    case nits800 = "800"
     case nits1000 = "1000"
+    case nits1400 = "1400"
     case nits1600 = "1600"
     case nits2000 = "2000"
+    case nits2500 = "2500"
+    case nits3000 = "3000"
     case nits4000 = "4000"
+    case nits5000 = "5000"
 
     var id: String { rawValue }
     var storageValue: String { rawValue }
@@ -500,6 +524,16 @@ enum PosterSize: String, CaseIterable, Identifiable {
 /// One browse destination. In category mode this merges several shares (and,
 /// once Phase 4 lands, their replicated cluster storage) into one Movies or TV
 /// grid while retaining each item's library provenance.
+/// `GET /api/v1/home/previews`.
+struct HomePreviews: Decodable {
+    struct Preview: Decodable {
+        let library: Library
+        var items: [Item] = []
+        var total = 0
+    }
+    var libraries: [Preview] = []
+}
+
 struct LibraryCollection: Identifiable, Hashable {
     let id: String
     let title: String
@@ -876,6 +910,22 @@ struct AudioTrack: Codable, Identifiable {
     var language: String?
     var title: String?
     var `default`: Bool
+    /// What object audio the server's probe found (`object_audio`); nil when
+    /// it does not know. A title is only what someone typed, never this fact.
+    var objectAudio: String? = nil
+    /// Sent by the shared-library detail; nil elsewhere.
+    var sampleRate: Int? = nil
+
+    /// "Dolby Atmos" or "DTS:X" for an `object_audio` value, else nil.
+    static func objectAudioName(_ value: String?) -> String? {
+        switch value {
+        case "truehd_atmos", "eac3_joc": return "Dolby Atmos"
+        case "dts_x": return "DTS:X"
+        default: return nil
+        }
+    }
+
+    var objectAudioName: String? { Self.objectAudioName(objectAudio) }
 }
 
 struct SubtitleTrack: Codable, Identifiable {
@@ -1206,7 +1256,7 @@ struct EffectiveProcessingReport: Equatable, Codable {
             if let string = try? decoder.singleValueContainer().decode(String.self) { name = string; return }
             let values = try decoder.container(keyedBy: Keys.self)
             let nits = try values.decode(Target.self, forKey: .target).nits
-            guard [100, 400, 600, 1000, 1600, 2000, 4000].contains(nits) else {
+            guard nits == 100 || HDRDisplayPeak.allCases.contains(where: { $0.nits == nits }) else {
                 throw DecodingError.dataCorruptedError(forKey: .target, in: values, debugDescription: "unsupported display target")
             }
             name = "DisplayTargetMapping:\(nits)"
@@ -1797,15 +1847,19 @@ struct SentStream: Codable, Equatable {
         var channels: Value<Int>?
         var bitrateBps: Value<Int>?
         var language: Value<String>?
+        /// Object audio the sent track carries; nil when none or unreported.
+        var objectAudio: Value<String>?
 
         init(action: Value<String>? = nil, sourceIndex: Value<Int>? = nil, codec: Value<String>? = nil,
-             channels: Value<Int>? = nil, bitrateBps: Value<Int>? = nil, language: Value<String>? = nil) {
+             channels: Value<Int>? = nil, bitrateBps: Value<Int>? = nil, language: Value<String>? = nil,
+             objectAudio: Value<String>? = nil) {
             self.action = action; self.sourceIndex = sourceIndex; self.codec = codec
             self.channels = channels; self.bitrateBps = bitrateBps; self.language = language
+            self.objectAudio = objectAudio
         }
 
         private enum CodingKeys: String, CodingKey {
-            case action, sourceIndex, codec, channels, bitrateBps, language
+            case action, sourceIndex, codec, channels, bitrateBps, language, objectAudio
         }
 
         init(from decoder: Decoder) throws {
@@ -1816,6 +1870,7 @@ struct SentStream: Codable, Equatable {
             channels = try? c.decodeIfPresent(Value<Int>.self, forKey: .channels)
             bitrateBps = try? c.decodeIfPresent(Value<Int>.self, forKey: .bitrateBps)
             language = try? c.decodeIfPresent(Value<String>.self, forKey: .language)
+            objectAudio = try? c.decodeIfPresent(Value<String>.self, forKey: .objectAudio)
         }
     }
 

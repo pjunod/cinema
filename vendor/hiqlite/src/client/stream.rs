@@ -16,9 +16,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf};
 use tokio::sync::oneshot::Sender;
 use tokio::sync::{RwLock, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::{select, task, time};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 use crate::network::api::{ApiStreamRequest, ApiStreamRequestPayload};
@@ -464,7 +464,33 @@ async fn client_stream(
     rx_req: flume::Receiver<ClientStreamReq>,
     rx_control: flume::Receiver<ClientStreamControl>,
     raft_type: RaftType,
+    stream_shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut retired = RetiredStreams::default();
+    manage_client_stream(
+        client,
+        secret,
+        leader,
+        rx_req,
+        rx_control,
+        raft_type,
+        stream_shutdown,
+        &mut retired,
+    )
+    .await;
+    retired.stop().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn manage_client_stream(
+    client: Client,
+    secret: Vec<u8>,
+    leader: Arc<RwLock<(NodeId, String)>>,
+    rx_req: flume::Receiver<ClientStreamReq>,
+    rx_control: flume::Receiver<ClientStreamControl>,
+    raft_type: RaftType,
     mut stream_shutdown: tokio::sync::watch::Receiver<bool>,
+    retired: &mut RetiredStreams,
 ) {
     let mut in_flight: HashMap<usize, oneshot::Sender<Result<ApiStreamResponsePayload, Error>>> =
         HashMap::with_capacity(8);
@@ -706,7 +732,6 @@ async fn client_stream(
                             if !pending_leader_ready.register(target, ready) {
                                 continue;
                             }
-                            let _ = tx_write.try_send(WritePayload::Close);
                             update_leader(&leader, Some(leader_id), Some(node)).await;
                             leader_handoff = true;
                             break;
@@ -723,7 +748,6 @@ async fn client_stream(
                                 }
                                 continue;
                             }
-                            let _ = tx_write.try_send(WritePayload::Close);
                             let ready_target = node_id
                                 .zip(node.as_ref())
                                 .map(|(node_id, node)| (node_id, node.addr_api.clone()));
@@ -973,7 +997,7 @@ async fn client_stream(
                     if client.inner.proxy_mode && proxy_refused {
                         // This response belongs to the current socket. Claim
                         // its one handoff before yielding so the exact retry
-                        // cannot return through the refusing proxy.
+                        // cannot return through the refusing socket.
                         proxy_handoff = true;
                         break;
                     }
@@ -1188,34 +1212,42 @@ async fn client_stream(
 
         handle_buf.abort();
         let _ = handle_buf.await;
-        let mut handle_write = handle_write;
-        let writer_finished = if force_writer_abort {
-            false
-        } else {
-            time::timeout(CLOSE_WRITE_TIMEOUT, async {
-                tx_write.send_async(WritePayload::Close).await.ok()?;
-                Some((&mut handle_write).await)
-            })
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        };
-        if !writer_finished {
-            handle_write.abort();
-            let _ = handle_write.await;
-        }
-        handle_read.abort();
-        let _ = handle_read.await;
 
-        proxy_handoff |= drain_client_reader_responses(
-            &rx_read,
-            &pending_reader_response,
-            &mut in_flight,
-            &mut in_flight_buf,
-            client.inner.proxy_mode,
-        )
-        .await;
+        if leader_handoff || proxy_handoff {
+            // The old leader, or the proxy that refused one request, may have
+            // accepted these requests already, and neither answers anything
+            // after it reads a Close. Its socket stays open for them on its
+            // own, so neither the replacement stream nor a new request waits
+            // for the slowest answer.
+            retired.retire(RetiredStream {
+                peer: connected_leader,
+                handoff: if proxy_handoff {
+                    Handoff::Proxy
+                } else {
+                    Handoff::Leader
+                },
+                in_flight: std::mem::take(&mut in_flight),
+                tx_write,
+                rx_read,
+                pending_reader_response,
+                rx_reader_finished,
+                rx_writer_finished,
+                handle_read,
+                handle_write,
+            });
+        } else {
+            close_client_stream_tasks(tx_write, handle_write, handle_read, force_writer_abort)
+                .await;
+
+            proxy_handoff = drain_client_reader_responses(
+                &rx_read,
+                &pending_reader_response,
+                &mut in_flight,
+                &mut in_flight_buf,
+                client.inner.proxy_mode,
+            )
+            .await;
+        }
 
         if shutdown {
             fail_client_stream_shutdown(&mut in_flight, &mut in_flight_buf, &rx_req);
@@ -1242,6 +1274,212 @@ async fn client_stream(
     }
 }
 
+/// How long an old leader's stream stays open for the answers it still owes.
+///
+/// A leader that handed off is up and settles what it accepted as soon as it
+/// applies or truncates the entry, well inside this. Only a leader that lost
+/// contact with the cluster stays silent, and its callers must not wait long.
+/// The replacement stream opens meanwhile, so this never delays a handoff; it
+/// is still shorter than [`crate::LEADER_STREAM_HANDOFF_TIMEOUT`].
+const OWED_ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long a refusing proxy's stream stays open for the answers it owes.
+///
+/// A proxy sends a request to the leader through a client of its own, which
+/// may first recover from the same leader change. This covers one such
+/// recovery and then the leader's answer.
+const OWED_PROXY_ANSWER_TIMEOUT: Duration =
+    crate::LEADER_RETRY_RECOVERY_TIMEOUT.saturating_add(OWED_ANSWER_TIMEOUT);
+
+/// Why a stream was retired.
+#[derive(Debug, Clone, Copy)]
+enum Handoff {
+    /// The cluster has another leader.
+    Leader,
+    /// The proxy refused a request, so the client moved to the next one.
+    Proxy,
+}
+
+impl Handoff {
+    fn owed_answer_timeout(self) -> Duration {
+        match self {
+            Self::Leader => OWED_ANSWER_TIMEOUT,
+            Self::Proxy => OWED_PROXY_ANSWER_TIMEOUT,
+        }
+    }
+}
+
+/// A stream to a node that is no longer the leader, or to a proxy that refused
+/// a request, with the requests it was sent and has not answered. It takes no
+/// new request.
+struct RetiredStream {
+    peer: (NodeId, String),
+    handoff: Handoff,
+    in_flight: HashMap<usize, Sender<Result<ApiStreamResponsePayload, Error>>>,
+    tx_write: flume::Sender<WritePayload>,
+    rx_read: flume::Receiver<ClientStreamReq>,
+    pending_reader_response: Arc<Mutex<Option<ApiStreamResponse>>>,
+    rx_reader_finished: oneshot::Receiver<Result<(), String>>,
+    rx_writer_finished: oneshot::Receiver<Result<(), String>>,
+    handle_read: JoinHandle<()>,
+    handle_write: JoinHandle<()>,
+}
+
+enum OwedAnswers {
+    Settled,
+    TransportEnded { writer_finished: bool },
+    TimedOut,
+    ManagerStopped,
+}
+
+impl RetiredStream {
+    /// Deliver the real answer to every request that gets one, then close the
+    /// socket. A request without an answer fails with an unknown outcome and
+    /// is never replayed: the old peer may have committed it. A refusal here
+    /// moves nothing, because the client has already left this peer.
+    async fn settle(mut self, mut stop: tokio::sync::watch::Receiver<bool>) {
+        // Answers always match `in_flight`; nothing is buffered across sockets.
+        let mut in_flight_buf = HashMap::new();
+        let deadline = time::sleep(self.handoff.owed_answer_timeout());
+        tokio::pin!(deadline);
+
+        let outcome = loop {
+            if self.in_flight.is_empty() {
+                break OwedAnswers::Settled;
+            }
+            select! {
+                biased;
+                _ = stop.changed() => break OwedAnswers::ManagerStopped,
+                answer = self.rx_read.recv_async() => match answer {
+                    Ok(ClientStreamReq::StreamResponse(answer)) => {
+                        try_forward_response(
+                            &mut self.in_flight,
+                            &mut in_flight_buf,
+                            false,
+                            answer,
+                        )
+                        .await;
+                    }
+                    // The expiry marker of the retired connection.
+                    Ok(_) => {}
+                    Err(_) => break OwedAnswers::TransportEnded { writer_finished: false },
+                },
+                _ = &mut self.rx_reader_finished => {
+                    break OwedAnswers::TransportEnded { writer_finished: false };
+                }
+                _ = &mut self.rx_writer_finished => {
+                    break OwedAnswers::TransportEnded { writer_finished: true };
+                }
+                () = &mut deadline => break OwedAnswers::TimedOut,
+            }
+        };
+
+        let force_writer_abort = matches!(
+            outcome,
+            OwedAnswers::TransportEnded {
+                writer_finished: true
+            }
+        );
+        close_client_stream_tasks(
+            self.tx_write,
+            self.handle_write,
+            self.handle_read,
+            force_writer_abort,
+        )
+        .await;
+        drain_client_reader_responses(
+            &self.rx_read,
+            &self.pending_reader_response,
+            &mut self.in_flight,
+            &mut in_flight_buf,
+            false,
+        )
+        .await;
+
+        if !self.in_flight.is_empty() {
+            warn!(
+                peer = self.peer.1,
+                handoff = ?self.handoff,
+                unanswered = self.in_flight.len(),
+                "a retired stream ended with requests unanswered"
+            );
+        }
+        match outcome {
+            OwedAnswers::ManagerStopped => {
+                for (_, ack) in self.in_flight.drain() {
+                    let _ = ack.send(Err(Error::Connect("client stream manager stopped".into())));
+                }
+            }
+            OwedAnswers::TransportEnded { .. } => {
+                fail_client_stream_transport_end(&mut self.in_flight, &mut in_flight_buf);
+            }
+            OwedAnswers::Settled | OwedAnswers::TimedOut => match self.handoff {
+                Handoff::Leader => {
+                    fail_client_stream_leader_handoff(&mut self.in_flight, &mut in_flight_buf);
+                }
+                Handoff::Proxy => {
+                    fail_client_stream_proxy_handoff(&mut self.in_flight, &mut in_flight_buf);
+                }
+            },
+        }
+    }
+}
+
+/// The retired streams of one manager. They end with it: the manager stops
+/// and joins them before it returns, so client shutdown leaves none behind.
+struct RetiredStreams {
+    stop: tokio::sync::watch::Sender<bool>,
+    streams: JoinSet<()>,
+}
+
+impl Default for RetiredStreams {
+    fn default() -> Self {
+        Self {
+            stop: tokio::sync::watch::channel(false).0,
+            streams: JoinSet::new(),
+        }
+    }
+}
+
+impl RetiredStreams {
+    fn retire(&mut self, stream: RetiredStream) {
+        while self.streams.try_join_next().is_some() {}
+        self.streams.spawn(stream.settle(self.stop.subscribe()));
+    }
+
+    async fn stop(mut self) {
+        self.stop.send_replace(true);
+        while self.streams.join_next().await.is_some() {}
+    }
+}
+
+/// Close the socket and join both of its tasks.
+async fn close_client_stream_tasks(
+    tx_write: flume::Sender<WritePayload>,
+    mut handle_write: JoinHandle<()>,
+    handle_read: JoinHandle<()>,
+    force_writer_abort: bool,
+) {
+    let writer_finished = if force_writer_abort {
+        false
+    } else {
+        time::timeout(CLOSE_WRITE_TIMEOUT, async {
+            tx_write.send_async(WritePayload::Close).await.ok()?;
+            Some((&mut handle_write).await)
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    };
+    if !writer_finished {
+        handle_write.abort();
+        let _ = handle_write.await;
+    }
+    handle_read.abort();
+    let _ = handle_read.await;
+}
+
 fn fail_client_stream_shutdown(
     in_flight: &mut HashMap<usize, Sender<Result<ApiStreamResponsePayload, Error>>>,
     in_flight_buf: &mut HashMap<usize, Sender<Result<ApiStreamResponsePayload, Error>>>,
@@ -1260,8 +1498,23 @@ fn fail_client_stream_leader_handoff(
     in_flight_buf: &mut HashMap<usize, Sender<Result<ApiStreamResponsePayload, Error>>>,
 ) {
     for (_, ack) in in_flight.drain().chain(in_flight_buf.drain()) {
-        let _ = ack.send(Err(Error::LeaderChange(
-            "Action not allowed, Raft leader has changed".into(),
+        // `Connect` is the class callers read as "may have committed".
+        let _ = ack.send(Err(Error::Connect(
+            "the previous leader did not answer after a leader change; \
+             outcome unknown and request was not replayed"
+                .into(),
+        )));
+    }
+}
+
+fn fail_client_stream_transport_end(
+    in_flight: &mut HashMap<usize, Sender<Result<ApiStreamResponsePayload, Error>>>,
+    in_flight_buf: &mut HashMap<usize, Sender<Result<ApiStreamResponsePayload, Error>>>,
+) {
+    for (_, ack) in in_flight.drain().chain(in_flight_buf.drain()) {
+        let _ = ack.send(Err(Error::Connect(
+            "API connection ended after dispatch; outcome unknown and request was not replayed"
+                .into(),
         )));
     }
 }
@@ -1271,8 +1524,10 @@ fn fail_client_stream_proxy_handoff(
     in_flight_buf: &mut HashMap<usize, Sender<Result<ApiStreamResponsePayload, Error>>>,
 ) {
     for (_, ack) in in_flight.drain().chain(in_flight_buf.drain()) {
-        let _ = ack.send(Err(Error::LeaderChange(
-            "Action not allowed, proxy endpoint has changed".into(),
+        let _ = ack.send(Err(Error::Connect(
+            "the previous proxy did not answer after a proxy handoff; \
+             outcome unknown and request was not replayed"
+                .into(),
         )));
     }
 }
@@ -1331,18 +1586,15 @@ async fn finalize_client_stream_disconnect(
     state: ClientDisconnectState,
 ) {
     let rotate_proxy = if state.proxy_handoff {
-        fail_client_stream_proxy_handoff(in_flight, in_flight_buf);
+        // A live socket was retired with its requests. Any left here belonged
+        // to a socket that ended.
+        fail_client_stream_transport_end(in_flight, in_flight_buf);
         true
     } else if state.leader_handoff {
         fail_client_stream_leader_handoff(in_flight, in_flight_buf);
         false
     } else if state.terminal_transport_failure {
-        for (_, ack) in in_flight.drain().chain(in_flight_buf.drain()) {
-            let _ = ack.send(Err(Error::Connect(
-                "API connection ended after dispatch; outcome unknown and request was not replayed"
-                    .into(),
-            )));
-        }
+        fail_client_stream_transport_end(in_flight, in_flight_buf);
         state.rotate_after_disconnect
     } else if state.rotate_after_disconnect {
         for (_, ack) in in_flight.drain().chain(in_flight_buf.drain()) {
@@ -2030,7 +2282,7 @@ mod tests {
             unresolved_rx
                 .await
                 .expect("unresolved request acknowledgement"),
-            Err(Error::LeaderChange(_))
+            Err(Error::Connect(_))
         ));
     }
 
@@ -2066,7 +2318,7 @@ mod tests {
             unresolved_rx
                 .await
                 .expect("unresolved request acknowledgement"),
-            Err(Error::LeaderChange(_))
+            Err(Error::Connect(_))
         ));
     }
 
@@ -2411,6 +2663,513 @@ mod tests {
         ));
         assert_eq!(leader.read().await.1, "node-a:21000");
         assert_eq!(proxy_index, 0);
+    }
+
+    /// One cluster API endpoint under the test's control. It reports every
+    /// request it reads and the client's Close, and answers only when told to.
+    /// Like the production server, it answers nothing after a Close.
+    #[cfg(feature = "sqlite")]
+    #[derive(Clone)]
+    struct ScriptedApiServer {
+        requests: flume::Sender<usize>,
+        answers: flume::Receiver<ApiStreamResponse>,
+        closed: flume::Sender<()>,
+    }
+
+    #[cfg(feature = "sqlite")]
+    struct ScriptedApi {
+        node: Node,
+        requests: flume::Receiver<usize>,
+        answers: flume::Sender<ApiStreamResponse>,
+        closed: flume::Receiver<()>,
+    }
+
+    #[cfg(feature = "sqlite")]
+    const SCRIPTED_API_SECRET: &[u8] = b"scripted-api-secret";
+
+    #[cfg(feature = "sqlite")]
+    async fn scripted_api_stream(
+        axum::extract::State(server): axum::extract::State<ScriptedApiServer>,
+        ws: fastwebsockets::upgrade::IncomingUpgrade,
+    ) -> Result<impl axum::response::IntoResponse, Error> {
+        let (response, socket) = ws.upgrade()?;
+        tokio::spawn(async move {
+            let mut socket = socket.await.expect("upgrade scripted API stream");
+            // A configuration client that names this node dials it too, with
+            // another secret; only the manager under test gets a stream.
+            if crate::network::handshake::HandshakeSecret::server(&mut socket, SCRIPTED_API_SECRET)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let (read, mut write) = socket.split(tokio::io::split);
+            let mut read = FragmentCollectorRead::new(read);
+            let mut reader = tokio::spawn(async move {
+                loop {
+                    let frame = read
+                        .read_frame(&mut |_| async { Ok::<(), Error>(()) })
+                        .await;
+                    match frame {
+                        Ok(frame) if frame.opcode == OpCode::Binary => {
+                            let request = deserialize::<ApiStreamRequest>(&frame.payload)
+                                .expect("decode scripted API request");
+                            let _ = server.requests.send(request.request_id);
+                        }
+                        _ => break,
+                    }
+                }
+                let _ = server.closed.send(());
+            });
+            loop {
+                select! {
+                    biased;
+                    _ = &mut reader => break,
+                    answer = server.answers.recv_async() => {
+                        let Ok(answer) = answer else { break };
+                        write_frame_flushed(
+                            &mut write,
+                            Frame::binary(Payload::from(serialize_network(&answer))),
+                        )
+                        .await
+                        .expect("write scripted API answer");
+                    }
+                }
+            }
+        });
+        Ok(response)
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn scripted_api(id: NodeId) -> ScriptedApi {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted API");
+        let address = listener.local_addr().expect("scripted API address");
+        let (requests_tx, requests) = flume::unbounded();
+        let (answers, answers_rx) = flume::unbounded();
+        let (closed_tx, closed) = flume::unbounded();
+        let router = axum::Router::new()
+            .route(
+                "/stream/{raft_type}",
+                axum::routing::get(scripted_api_stream),
+            )
+            .with_state(ScriptedApiServer {
+                requests: requests_tx,
+                answers: answers_rx,
+                closed: closed_tx,
+            });
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        ScriptedApi {
+            node: Node {
+                id,
+                addr_raft: "127.0.0.1:1".to_owned(),
+                addr_api: address.to_string(),
+            },
+            requests,
+            answers,
+            closed,
+        }
+    }
+
+    /// Fail when `future` waits for the owed-answer bound; a loaded runner may
+    /// still take a while to open a socket.
+    #[cfg(feature = "sqlite")]
+    async fn promptly<T>(what: &str, future: impl Future<Output = T>) -> T {
+        time::timeout(OWED_ANSWER_TIMEOUT - Duration::from_secs(1), future)
+            .await
+            .unwrap_or_else(|_| panic!("{what} took too long"))
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn send_execute(
+        requests: &flume::Sender<ClientStreamReq>,
+        request_id: usize,
+    ) -> oneshot::Receiver<Result<ApiStreamResponsePayload, Error>> {
+        let (ack, answer) = oneshot::channel();
+        requests
+            .send_async(ClientStreamReq::Execute(ClientExecutePayload {
+                request_id,
+                sql: Query {
+                    sql: "INSERT INTO example VALUES (1)".into(),
+                    params: Vec::new(),
+                },
+                ack,
+            }))
+            .await
+            .expect("queue scripted request");
+        answer
+    }
+
+    /// The old leader of a planned handoff is still up and still answers what
+    /// it accepted. Its answers must reach their callers even though another
+    /// request's refusal already moved this client to the successor.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn answers_owed_by_the_old_leader_survive_a_leader_handoff() {
+        let old = scripted_api(1).await;
+        let new = scripted_api(2).await;
+        // The manager only borrows this client's configuration.
+        let client = Client::remote(
+            vec!["127.0.0.1:0".to_owned()],
+            false,
+            false,
+            "unused".to_owned(),
+            true,
+            #[cfg(feature = "cache")]
+            None,
+            None,
+        )
+        .await
+        .expect("create configuration client");
+        let leader = Arc::new(RwLock::new((1, old.node.addr_api.clone())));
+        let (requests, rx_requests) = flume::bounded(1);
+        let (controls, rx_controls) = flume::bounded(1);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let manager = tokio::spawn(client_stream(
+            client.clone(),
+            SCRIPTED_API_SECRET.to_vec(),
+            leader,
+            rx_requests,
+            rx_controls,
+            RaftType::Sqlite,
+            stopped,
+        ));
+
+        let accepted = send_execute(&requests, 1).await;
+        let refused = send_execute(&requests, 2).await;
+        for expected in [1, 2] {
+            let read = promptly("the old leader's read", old.requests.recv_async()).await;
+            assert_eq!(read, Ok(expected));
+        }
+
+        let (ready, reopened) = oneshot::channel();
+        controls
+            .send_async(ClientStreamControl::Leader(ClientLeaderChange {
+                leader_id: 2,
+                node: new.node.clone(),
+                ready: Some(ready),
+            }))
+            .await
+            .expect("queue the leader change");
+        promptly("the handoff, with answers still owed,", reopened)
+            .await
+            .expect("the successor's stream opens");
+
+        // New work is served by the successor while the old answers are owed.
+        let next = send_execute(&requests, 3).await;
+        let read = promptly("the successor's read", new.requests.recv_async()).await;
+        assert_eq!(read, Ok(3));
+        new.answers
+            .send(ApiStreamResponse {
+                request_id: 3,
+                result: ApiStreamResponsePayload::Execute(Ok(3)),
+            })
+            .expect("answer from the successor");
+        assert!(matches!(
+            promptly("the successor's answer", next).await,
+            Ok(Ok(ApiStreamResponsePayload::Execute(Ok(3))))
+        ));
+
+        let _ = old.answers.send(ApiStreamResponse {
+            request_id: 1,
+            result: ApiStreamResponsePayload::Execute(Ok(1)),
+        });
+        let accepted = promptly("the accepted write's answer", accepted).await;
+        assert!(
+            matches!(accepted, Ok(Ok(ApiStreamResponsePayload::Execute(Ok(1))))),
+            "the old leader accepted this write, but its caller saw {accepted:?}"
+        );
+        assert!(
+            old.closed.is_empty(),
+            "the old stream must stay open while it still owes an answer"
+        );
+        let _ = old.answers.send(ApiStreamResponse {
+            request_id: 2,
+            result: ApiStreamResponsePayload::Execute(Err(forward_to_leader_error())),
+        });
+        let refused = promptly("the refused write's answer", refused).await;
+        assert!(
+            matches!(
+                &refused,
+                Ok(Ok(ApiStreamResponsePayload::Execute(Err(error))))
+                    if error.is_forward_to_leader().is_some()
+            ),
+            "a refusal must stay recognizable so that it is replayed, got {refused:?}"
+        );
+        promptly("closing the settled stream", old.closed.recv_async())
+            .await
+            .expect("the settled old stream is closed");
+
+        stop.send_replace(true);
+        promptly("stopping the manager", manager)
+            .await
+            .expect("manager task");
+        client.shutdown().await.expect("stop configuration client");
+    }
+
+    /// One refusal moves a proxy-mode client to its next proxy. The refusing
+    /// proxy is still up and still answers its other requests, so those
+    /// answers must reach their callers, and a second refusal from it must not
+    /// move the client again.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn answers_owed_by_a_refusing_proxy_survive_the_proxy_handoff() {
+        let old = scripted_api(1).await;
+        let new = scripted_api(2).await;
+        // The manager only borrows this client's configuration.
+        let client = Client::remote(
+            vec![old.node.addr_api.clone(), new.node.addr_api.clone()],
+            false,
+            false,
+            "unused".to_owned(),
+            true,
+            #[cfg(feature = "cache")]
+            None,
+            None,
+        )
+        .await
+        .expect("create configuration client");
+        let leader = Arc::new(RwLock::new((0, old.node.addr_api.clone())));
+        let (requests, rx_requests) = flume::bounded(1);
+        let (_controls, rx_controls) = flume::bounded(1);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let manager = tokio::spawn(client_stream(
+            client.clone(),
+            SCRIPTED_API_SECRET.to_vec(),
+            leader.clone(),
+            rx_requests,
+            rx_controls,
+            RaftType::Sqlite,
+            stopped,
+        ));
+        let refuse = |request_id| {
+            let _ = old.answers.send(ApiStreamResponse {
+                request_id,
+                result: ApiStreamResponsePayload::Execute(Err(forward_to_leader_error())),
+            });
+        };
+
+        let accepted = send_execute(&requests, 1).await;
+        let refused = send_execute(&requests, 2).await;
+        let refused_late = send_execute(&requests, 3).await;
+        for expected in [1, 2, 3] {
+            let read = promptly("the first proxy's read", old.requests.recv_async()).await;
+            assert_eq!(read, Ok(expected));
+        }
+
+        refuse(2);
+        let refused = promptly("the refused write's answer", refused).await;
+        assert!(
+            matches!(
+                &refused,
+                Ok(Ok(ApiStreamResponsePayload::Execute(Err(error))))
+                    if error.is_forward_to_leader().is_some()
+            ),
+            "a refusal must stay recognizable so that it is replayed, got {refused:?}"
+        );
+
+        // The replay goes to the next proxy while the first still owes answers.
+        let replayed = send_execute(&requests, 4).await;
+        let read = promptly("the next proxy's read", new.requests.recv_async()).await;
+        assert_eq!(read, Ok(4));
+        new.answers
+            .send(ApiStreamResponse {
+                request_id: 4,
+                result: ApiStreamResponsePayload::Execute(Ok(4)),
+            })
+            .expect("answer from the next proxy");
+        assert!(matches!(
+            promptly("the next proxy's answer", replayed).await,
+            Ok(Ok(ApiStreamResponsePayload::Execute(Ok(4))))
+        ));
+
+        refuse(3);
+        let refused_late = promptly("the late refusal", refused_late).await;
+        assert!(
+            matches!(
+                &refused_late,
+                Ok(Ok(ApiStreamResponsePayload::Execute(Err(error))))
+                    if error.is_forward_to_leader().is_some()
+            ),
+            "a late refusal must stay recognizable too, got {refused_late:?}"
+        );
+        let _ = old.answers.send(ApiStreamResponse {
+            request_id: 1,
+            result: ApiStreamResponsePayload::Execute(Ok(1)),
+        });
+        let accepted = promptly("the accepted write's answer", accepted).await;
+        assert!(
+            matches!(accepted, Ok(Ok(ApiStreamResponsePayload::Execute(Ok(1))))),
+            "the first proxy accepted this write, but its caller saw {accepted:?}"
+        );
+        promptly("closing the settled stream", old.closed.recv_async())
+            .await
+            .expect("the settled first stream is closed");
+
+        let _after = send_execute(&requests, 5).await;
+        let read = promptly("a later read", new.requests.recv_async()).await;
+        assert_eq!(read, Ok(5), "a late refusal must not move the client again");
+        assert_eq!(leader.read().await.1, new.node.addr_api);
+
+        stop.send_replace(true);
+        promptly("stopping the manager", manager)
+            .await
+            .expect("manager task");
+        client.shutdown().await.expect("stop configuration client");
+    }
+
+    /// A retired stream owing request 1, and the old peer's end of it.
+    #[cfg(feature = "sqlite")]
+    fn retired_stream_owing_one(
+        handoff: Handoff,
+    ) -> (
+        RetiredStream,
+        oneshot::Receiver<Result<ApiStreamResponsePayload, Error>>,
+        WebSocket<tokio::io::DuplexStream>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+        let (read, write) =
+            WebSocket::after_handshake(client_io, Role::Client).split(tokio::io::split);
+        let (tx_write, rx_write) = flume::bounded(1);
+        let (tx_read, rx_read) = flume::bounded(1);
+        let pending_reader_response = Arc::new(Mutex::new(None));
+        let reader_pending = pending_reader_response.clone();
+        let (tx_reader_finished, rx_reader_finished) = oneshot::channel();
+        let handle_read = task::spawn(async move {
+            let read = FragmentCollectorRead::new(read);
+            let _ = tx_reader_finished.send(stream_reader(read, tx_read, reader_pending).await);
+        });
+        let (tx_writer_finished, rx_writer_finished) = oneshot::channel();
+        let handle_write = task::spawn(stream_writer(write, rx_write, tx_writer_finished));
+        let (ack, answer) = oneshot::channel();
+        (
+            RetiredStream {
+                peer: (1, "old:21000".to_owned()),
+                handoff,
+                in_flight: HashMap::from([(1, ack)]),
+                tx_write,
+                rx_read,
+                pending_reader_response,
+                rx_reader_finished,
+                rx_writer_finished,
+                handle_read,
+                handle_write,
+            },
+            answer,
+            WebSocket::after_handshake(server_io, Role::Server),
+        )
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test(start_paused = true)]
+    async fn an_old_leader_that_never_answers_fails_its_requests_at_the_bound() {
+        let (stream, answer, _silent_leader) = retired_stream_owing_one(Handoff::Leader);
+        let mut retired = RetiredStreams::default();
+        let started = time::Instant::now();
+        retired.retire(stream);
+
+        let error = answer
+            .await
+            .expect("an explicit failure, not a dropped acknowledgement")
+            .expect_err("nothing answered this request");
+        assert!(matches!(error, Error::Connect(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .ends_with("outcome unknown and request was not replayed")
+        );
+        assert!(started.elapsed() >= OWED_ANSWER_TIMEOUT);
+        assert!(started.elapsed() < crate::LEADER_STREAM_HANDOFF_TIMEOUT);
+        retired.stop().await;
+    }
+
+    /// A proxy may spend a whole leader recovery before it can answer.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test(start_paused = true)]
+    async fn a_refusing_proxy_that_answers_after_its_own_recovery_is_heard() {
+        let (stream, answer, mut proxy) = retired_stream_owing_one(Handoff::Proxy);
+        let mut retired = RetiredStreams::default();
+        retired.retire(stream);
+        time::sleep(crate::LEADER_RETRY_RECOVERY_TIMEOUT).await;
+        crate::network::frame_io::write_socket_frame_flushed(
+            &mut proxy,
+            Frame::binary(Payload::from(serialize_network(&ApiStreamResponse {
+                request_id: 1,
+                result: ApiStreamResponsePayload::Execute(Ok(1)),
+            }))),
+        )
+        .await
+        .expect("answer from the refusing proxy");
+
+        assert!(matches!(
+            answer.await,
+            Ok(Ok(ApiStreamResponsePayload::Execute(Ok(1))))
+        ));
+        retired.stop().await;
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test(start_paused = true)]
+    async fn a_refusing_proxy_that_never_answers_fails_its_requests_at_the_bound() {
+        let (stream, answer, _silent_proxy) = retired_stream_owing_one(Handoff::Proxy);
+        let mut retired = RetiredStreams::default();
+        let started = time::Instant::now();
+        retired.retire(stream);
+
+        let error = answer
+            .await
+            .expect("an explicit failure, not a dropped acknowledgement")
+            .expect_err("nothing answered this request");
+        assert!(matches!(error, Error::Connect(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .ends_with("outcome unknown and request was not replayed")
+        );
+        assert!(started.elapsed() >= OWED_PROXY_ANSWER_TIMEOUT);
+        assert!(started.elapsed() < OWED_PROXY_ANSWER_TIMEOUT + Duration::from_secs(1));
+        retired.stop().await;
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test(start_paused = true)]
+    async fn an_old_leader_that_dies_fails_its_requests_at_once() {
+        let (stream, answer, old_leader) = retired_stream_owing_one(Handoff::Leader);
+        let mut retired = RetiredStreams::default();
+        let started = time::Instant::now();
+        retired.retire(stream);
+        drop(old_leader);
+
+        let error = answer
+            .await
+            .expect("an explicit failure, not a dropped acknowledgement")
+            .expect_err("nothing answered this request");
+        assert!(matches!(error, Error::Connect(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .ends_with("outcome unknown and request was not replayed")
+        );
+        assert!(started.elapsed() < OWED_ANSWER_TIMEOUT);
+        retired.stop().await;
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test(start_paused = true)]
+    async fn stopping_the_manager_settles_and_joins_its_retired_streams() {
+        let (stream, answer, _silent_leader) = retired_stream_owing_one(Handoff::Leader);
+        let mut retired = RetiredStreams::default();
+        let started = time::Instant::now();
+        retired.retire(stream);
+        retired.stop().await;
+
+        assert!(started.elapsed() < OWED_ANSWER_TIMEOUT);
+        let error = answer
+            .await
+            .expect("an explicit failure, not a dropped acknowledgement")
+            .expect_err("the manager stopped before an answer");
+        assert!(error.to_string().contains("client stream manager stopped"));
     }
 
     #[tokio::test]

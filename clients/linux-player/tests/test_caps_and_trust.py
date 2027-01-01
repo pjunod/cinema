@@ -38,7 +38,7 @@ class CapsTests(unittest.TestCase):
         self.assertLessEqual(set(self.caps["client"]), rust_fields(CAPS_RS, "ClientInfo"))
         for sink in self.caps["audio_sinks"]:
             self.assertLessEqual(set(sink), rust_fields(AUDIO_RS, "AudioSink"))
-            # The layout lists are left out: absent declares no receipt.
+            # The per-build layout lists stay out: this player was never qualified for them.
             self.assertEqual(set(sink["evidence"]), rust_fields(AUDIO_RS, "AudioSinkEvidence")
                              - {"lossless_encode_layouts", "object_render_layouts"})
 

@@ -98,7 +98,6 @@ final class AttemptScopesTests: XCTestCase {
         // Startup and display retry work belongs to the captured open and viewer action.
         .startupSurfaceFrame: [.open, .viewerAction],
         .displaySwitchObservation: [.open, .viewerAction],
-        .displaySwitchRetry: [.open, .viewerAction],
         .displaySwitchFallback: [.open, .viewerAction],
         // The exact pre/post-acknowledgement continuations each keep the
         // conjunction of the handler they continue; none is widened.
@@ -126,9 +125,11 @@ final class AttemptScopesTests: XCTestCase {
         .recoveryEvidencePoll: [.open],
         .recoveryEvidenceAfterStagedPoll: [.open],
         .autoInitialLayout: [.initialDecision],
+        .firstOpenSettled: [.initialDecision],
         .autoCatalogRefresh: [.lifecycle, .viewerAction],
         .autoMissingCostCatalogRefresh: [.lifecycle, .viewerAction],
         .autoQualityOffer: [.lifecycle, .viewerAction],
+        .autoStepDownReopen: [.lifecycle, .viewerAction],
         // Rollback keeps the viewer's newer transport intent, so it answers
         // to the title, the attachment and a seek, never to a Pause.
         .preparedPipelineRollback: [.lifecycle, .open, .seek],
@@ -143,14 +144,12 @@ final class AttemptScopesTests: XCTestCase {
         .progressiveCaptionCleanup: [.viewerAction],
         .progressiveCaptionAfterControl: [.viewerAction],
         .progressiveCaptionAfterSubtitleRemoval: [.viewerAction],
-        .progressiveAssetCleanup: [.viewerAction],
-        .progressiveAssetAfterControl: [.viewerAction],
-        .progressiveAssetAfterSubtitleRemoval: [.viewerAction],
         .translatedCaptionDecision: [.viewerAction],
         .translatedCaptionFailure: [.viewerAction],
         .directAudioDecision: [.open, .viewerAction],
         .directAudioRefusal: [.viewerAction],
         .directAudioCreate: [.viewerAction],
+        .displayHDRDecision: [.open],
     ]
 
     func testEachMigratedFenceComparesExactlyTheFieldsItsConjunctionDid() {
@@ -186,7 +185,9 @@ final class AttemptScopesTests: XCTestCase {
     func testEveryMigratedFenceRefusesAContinuationAcrossAViewerPause() {
         for fence in AttemptFence.allCases {
             let controller = PlayerController()
-            start(controller, model: AppModel())
+            let model = AppModel(startServices: false)
+            defer { withExtendedLifetime(model) {} }
+            start(controller, model: model)
             let captured = controller.snapshotAttempt()
             XCTAssertTrue(controller.attemptStillCurrent(captured, fence: fence))
             XCTAssertNil(controller.lastAttemptStaleDetail, "a current fence raised attempt_stale")
@@ -200,10 +201,11 @@ final class AttemptScopesTests: XCTestCase {
             )
             if fence == .recoveryEvidencePoll || fence == .recoveryEvidenceAfterStagedPoll
                 || fence == .seekTelemetrySupersession || fence == .seekPreparationDestination
-                || fence == .autoInitialLayout || fence == .mediaNodeRetryVerified
+                || fence == .autoInitialLayout || fence == .firstOpenSettled
+                || fence == .mediaNodeRetryVerified || fence == .displayHDRDecision
                 || fence == .preparedPipelineRollback {
                 XCTAssertTrue(controller.attemptStillCurrent(captured, fence: fence),
-                              "status sampling, seek telemetry, node retry and prepared rollback must survive a viewer Pause")
+                              "status sampling, seek telemetry, the initial decision, node retry, the display HDR decision and prepared rollback must survive a viewer Pause")
                 XCTAssertNil(controller.lastAttemptStaleDetail)
             } else {
                 XCTAssertFalse(
@@ -236,7 +238,6 @@ final class AttemptScopesTests: XCTestCase {
             .mediaNodeRetryVerified: .open,
             .startupSurfaceFrame: .open,
             .displaySwitchObservation: .open,
-            .displaySwitchRetry: .open,
             .displaySwitchFallback: .open,
             .blackFrameDecoderAcknowledgement: .lifecycle,
             .itemDecoderAcknowledgement: .open,
@@ -251,9 +252,11 @@ final class AttemptScopesTests: XCTestCase {
             .recoveryEvidencePoll: .open,
             .recoveryEvidenceAfterStagedPoll: .open,
             .autoInitialLayout: .initialDecision,
+            .firstOpenSettled: .initialDecision,
             .autoCatalogRefresh: .lifecycle,
             .autoMissingCostCatalogRefresh: .lifecycle,
             .autoQualityOffer: .lifecycle,
+            .autoStepDownReopen: .viewerAction,
             .preparedPipelineRollback: .lifecycle,
             .preparedCommit: .viewerAction,
             .retainedQualityRestart: .viewerAction,
@@ -264,21 +267,19 @@ final class AttemptScopesTests: XCTestCase {
             .progressiveCaptionCleanup: .viewerAction,
             .progressiveCaptionAfterControl: .viewerAction,
             .progressiveCaptionAfterSubtitleRemoval: .viewerAction,
-            .progressiveAssetCleanup: .viewerAction,
-            .progressiveAssetAfterControl: .viewerAction,
-            .progressiveAssetAfterSubtitleRemoval: .viewerAction,
             .translatedCaptionDecision: .viewerAction,
             .translatedCaptionFailure: .viewerAction,
             .directAudioDecision: .open,
             .directAudioRefusal: .viewerAction,
             .directAudioCreate: .viewerAction,
+            .displayHDRDecision: .open,
         ]
         for fence in AttemptFence.allCases {
             // The intent fences are intentionally scoped to the seek and
             // viewer action; the caller checks its seek before awaiting.
             if fence == .seekIntent || fence == .seekIntentAfterControl { continue }
             let controller = PlayerController()
-            let model = AppModel()
+            let model = AppModel(startServices: false)
             start(controller, model: model)
             let captured = controller.snapshotAttempt()
 
@@ -314,7 +315,9 @@ final class AttemptScopesTests: XCTestCase {
     @MainActor
     func testLateSeekContinuationIsRefusedAfterViewerPause() {
         let controller = PlayerController()
-        start(controller, model: AppModel())
+        let model = AppModel(startServices: false)
+        defer { withExtendedLifetime(model) {} }
+        start(controller, model: model)
         controller.seek(toMs: 90_000)
         let recovery = controller.snapshotAttempt()
 
@@ -337,7 +340,9 @@ final class AttemptScopesTests: XCTestCase {
     @MainActor
     func testPreparedAlignmentSurvivesViewerPause() {
         let controller = PlayerController()
-        start(controller, model: AppModel())
+        let model = AppModel(startServices: false)
+        defer { withExtendedLifetime(model) {} }
+        start(controller, model: model)
         let captured = controller.snapshotAttempt()
 
         controller.togglePlayPause()

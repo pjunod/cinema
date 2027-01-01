@@ -8,6 +8,25 @@ impl PreparedVodRunway<'_> {
             .prepared_interval_is_ready(self.session_id, &self.owner, self.incarnation, interval_ms)
             .await
     }
+
+    /// The attachment's current playlist layout, for the log of a refusal.
+    pub async fn layout_name(&self) -> &'static str {
+        use crate::transcode::VodCopyLayout;
+        let sessions = self.serve.shared.sessions.lock().await;
+        let Some(session) = sessions.get(self.session_id) else {
+            return "gone";
+        };
+        match session.vod_copy_layout {
+            None => "none",
+            Some(VodCopyLayout::PendingV1) => "pending",
+            Some(VodCopyLayout::Muxed) => "muxed",
+            Some(VodCopyLayout::PendingEncodedV1) => "pending_encoded",
+            Some(VodCopyLayout::EncodedMuxed) => "encoded_muxed",
+            Some(VodCopyLayout::EncodedCompanionV1 { .. }) => "encoded_companion",
+            Some(VodCopyLayout::EncodedSplitV1 { .. }) => "encoded_split",
+            Some(VodCopyLayout::SplitV1 { .. }) => "split",
+        }
+    }
 }
 
 impl VodServe {
@@ -192,6 +211,10 @@ impl VodServe {
             drop(root_admission);
             rendition.kick();
             let serve = VodServe::callback_handle(shared);
+            // This enum is the owner's final decision. Generic lifecycle
+            // telemetry has no viewer identity and cannot attribute it.
+            crate::telemetry::diagnostics(Arc::clone(&serve.shared.store))
+                .producer_ended(&session_id, cause.durable_reason());
             serve.emit_lifecycle(
                 &session_id,
                 file_id,
@@ -658,6 +681,20 @@ impl VodServe {
         true
     }
 
+    /// Leave this ask to a later exchange; whether this engine owns the session.
+    pub(crate) async fn defer_preparation_ask(&self, session_id: &str, digest: &str) -> bool {
+        let sessions = self.shared.sessions.lock().await;
+        let Some(session) = sessions.get(session_id) else {
+            return false;
+        };
+        session
+            .control
+            .lock()
+            .expect("control lock")
+            .defer_preparation_ask(digest);
+        true
+    }
+
     /// Signalled when a collected finite close waits for application owners
     /// and when it retires.
     #[cfg(target_os = "linux")]
@@ -764,8 +801,9 @@ impl VodServe {
         }
     }
 
-    /// Drive the private reader at the first hole in the requested film interval.
-    /// Only locally readable contiguous bytes prove readiness.
+    /// Drive the private readers at the first hole in the requested film interval.
+    /// Only locally readable contiguous bytes prove readiness, for every
+    /// producer the successor's playlists draw on.
     pub(crate) async fn prepared_interval_is_ready(
         &self,
         session_id: &str,
@@ -773,11 +811,7 @@ impl VodServe {
         incarnation: &str,
         interval_ms: std::ops::Range<i64>,
     ) -> bool {
-        if interval_ms.start < 0
-            || interval_ms.is_empty()
-            || !owner.is_scalar_playlist()
-            || owner.retained_output.is_some()
-        {
+        if interval_ms.start < 0 || interval_ms.is_empty() || owner.retained_output.is_some() {
             return false;
         }
         let Some(rendition) = owner.rendition.as_ref() else {
@@ -789,7 +823,7 @@ impl VodServe {
         else {
             return false;
         };
-        let delivery = {
+        let (delivery, soundtrack) = {
             let sessions = self.shared.sessions.lock().await;
             let Some(session) = sessions.get(session_id).filter(|session| {
                 session
@@ -798,8 +832,72 @@ impl VodServe {
             }) else {
                 return false;
             };
-            Arc::clone(&session.delivery)
+            // The layout is read from the attachment, not from the snapshot:
+            // it settles after the session is first registered.
+            // Its children answer "pending" until the projection is published.
+            let published = session.encoded_projection.is_some();
+            let soundtrack = match session.vod_copy_layout.as_ref() {
+                // Both tracks are projected from this producer's own segments.
+                Some(crate::transcode::VodCopyLayout::EncodedSplitV1 { .. }) if published => None,
+                // The soundtrack has its own producer and its own segments.
+                Some(crate::transcode::VodCopyLayout::EncodedCompanionV1 {
+                    soundtrack, ..
+                }) if published => {
+                    let Some(child) = session
+                        .children
+                        .iter()
+                        .find(|child| child.rendition.key == soundtrack.rendition_id)
+                    else {
+                        return false;
+                    };
+                    Some((Arc::clone(&child.rendition), child.reader_id.clone()))
+                }
+                _ if session.response_owner().is_scalar_playlist() => None,
+                // Unsettled, or a layout whose children this cannot prove.
+                _ => return false,
+            };
+            (Arc::clone(&session.delivery), soundtrack)
         };
+        self.prepared_producers_cover(
+            rendition,
+            session_id,
+            soundtrack.as_ref(),
+            &delivery,
+            &interval_ms,
+        )
+        .await
+    }
+
+    /// Every producer must cover the interval. Each is asked even when an
+    /// earlier one is short, so they all work at once.
+    pub(super) async fn prepared_producers_cover(
+        &self,
+        rendition: &Arc<Rendition>,
+        reader_id: &str,
+        soundtrack: Option<&(Arc<Rendition>, String)>,
+        delivery: &Arc<crate::meter::Meter>,
+        interval_ms: &std::ops::Range<i64>,
+    ) -> bool {
+        let mut ready = self
+            .prepared_rendition_covers(rendition, reader_id, delivery, interval_ms)
+            .await;
+        if let Some((soundtrack, reader_id)) = soundtrack {
+            ready &= self
+                .prepared_rendition_covers(soundtrack, reader_id, delivery, interval_ms)
+                .await;
+        }
+        ready
+    }
+
+    /// Whether one producer has readable contiguous media over the interval.
+    /// Otherwise its private reader is left at the first hole.
+    async fn prepared_rendition_covers(
+        &self,
+        rendition: &Arc<Rendition>,
+        reader_id: &str,
+        delivery: &Arc<crate::meter::Meter>,
+        interval_ms: &std::ops::Range<i64>,
+    ) -> bool {
         let first = media_entry_containing_ms(&rendition.plan, interval_ms.start);
         let to_tick_product = |ms: i64| (ms as u128) * u128::from(rendition.plan.timescale);
         let mut covered_through = to_tick_product(interval_ms.start);
@@ -839,20 +937,23 @@ impl VodServe {
                 return false;
             }
             if !self
-                .open_materialized(rendition, index, &delivery)
+                .open_materialized(rendition, index, delivery)
                 .await
                 .is_ok_and(|segment| segment.is_some_and(|segment| segment.len > 0))
             {
-                Self::set_runway_frontier(rendition, session_id, Some(index)).await;
+                Self::set_runway_frontier(rendition, reader_id, Some(index)).await;
                 return false;
             }
             covered_through = end;
             if covered_through >= required_end {
-                Self::set_runway_frontier(rendition, session_id, None).await;
+                Self::set_runway_frontier(rendition, reader_id, None).await;
                 return init_ready;
             }
         }
-        false
+        // The film ends inside the interval, and all of it to the end is here.
+        // An interval that starts past the end matched no entry above.
+        Self::set_runway_frontier(rendition, reader_id, None).await;
+        init_ready && !rendition.plan.entries.is_empty()
     }
 
     /// VOD-native health for the web diagnostics. Like the live session
@@ -874,6 +975,7 @@ impl VodServe {
         let (
             rendition,
             audio_rendition,
+            companion_of,
             target_height,
             owner,
             delivery,
@@ -895,9 +997,22 @@ impl VodServe {
             )
             .map(Arc::clone)
             .or_else(|| (!rendition.recipe.audio_excluded).then(|| Arc::clone(&rendition)));
+            let companion_of = matches!(
+                session.vod_copy_layout,
+                Some(crate::transcode::VodCopyLayout::EncodedCompanionV1 { .. })
+            )
+            .then(|| {
+                crate::transcode::session_description::selected_copy_audio(
+                    &rendition.recipe.file,
+                    session.requested_audio_index,
+                )
+                .map(|stream| stream.index)
+            })
+            .flatten();
             (
                 rendition,
                 audio_rendition,
+                companion_of,
                 session.target_height,
                 session.response_owner(),
                 Arc::clone(&session.delivery),
@@ -1102,6 +1217,7 @@ impl VodServe {
                     session_id,
                     &rendition,
                     audio_rendition.as_deref(),
+                    companion_of,
                 )),
                 active_encode_milli_realtime: active_production.map(|proof| proof.milli_realtime),
                 active_encode_age_ms: active_production.map(|proof| {

@@ -267,8 +267,9 @@ pub struct FelVerdict {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived_from: Option<String>,
     /// Set when the FEL renderer refused this title's Dolby Vision content
-    /// (its own refusal message): a stored refusal with no windows, so the
-    /// title is not rendered again until its reconstruction identity changes.
+    /// (its own refusal message, or a pairing refusal when a sample window's
+    /// layers do not match): a stored refusal with no windows, so the title is
+    /// not rendered again until its reconstruction identity changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
 }
@@ -284,7 +285,47 @@ pub fn admits(served_mean: f64, dropped_mean: f64, served_p99: f64, dropped_p99:
         && served_p99 <= dropped_p99 + P99_NOISE_TOLERANCE
 }
 
+/// Why a stored verdict refuses a title's reconstruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FelRefusal {
+    /// The renderer cannot reconstruct the title's Dolby Vision metadata.
+    RendererRefused,
+    /// The title's base and enhancement layers do not match somewhere.
+    LayersDoNotMatch,
+    /// Too few sample windows had picture to measure.
+    TooLittlePicture,
+    /// Measured: the reconstruction does not beat the plain conversion.
+    AddsLessThanItLoses,
+}
+
+/// A stored verdict's answer, without its measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FelOutcome {
+    Admitted,
+    Refused(FelRefusal),
+}
+
 impl FelVerdict {
+    /// What this verdict decides for a play of the title.
+    pub fn outcome(&self) -> FelOutcome {
+        if self.admitted {
+            FelOutcome::Admitted
+        } else if self.pairing_refusal().is_some() {
+            FelOutcome::Refused(FelRefusal::LayersDoNotMatch)
+        } else if self.refused.is_some() {
+            FelOutcome::Refused(FelRefusal::RendererRefused)
+        } else if self.windows.len() < MIN_WINDOWS {
+            FelOutcome::Refused(FelRefusal::TooLittlePicture)
+        } else {
+            FelOutcome::Refused(FelRefusal::AddsLessThanItLoses)
+        }
+    }
+
+    /// The stored refusal's message, if the title's layers did not match.
+    fn pairing_refusal(&self) -> Option<&str> {
+        super::dv_processing::el_pairing_refusal_message(self.refused.as_deref()?)
+    }
+
     /// Pool every window's active-picture samples into one title verdict.
     pub fn from_windows(
         identity: String,
@@ -348,7 +389,8 @@ impl FelVerdict {
     }
 
     /// A title whose Dolby Vision content the FEL renderer refuses
-    /// (`reason` is the renderer's own refusal): a stored refusal, so it is
+    /// (`reason` is the renderer's own refusal, or an
+    /// [`super::dv_processing::el_pairing_refusal`]): a stored refusal, so it is
     /// not rendered again until its source, recipe, encoder class or
     /// reconstruction version changes (the version is bumped whenever what
     /// the renderer refuses changes).
@@ -367,6 +409,12 @@ impl FelVerdict {
 
     /// Why a refused title plays the plain conversion, for its FEL row.
     pub fn refusal(&self) -> String {
+        if let Some(checked) = self.pairing_refusal() {
+            return format!(
+                "this title's enhancement layer does not match its picture ({checked}), \
+                 so the title plays without it"
+            );
+        }
         if let Some(reason) = &self.refused {
             return format!(
                 "the FEL renderer refuses this title's Dolby Vision metadata ({reason}), \
@@ -889,6 +937,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pairing_refusal_answers_every_rate_and_says_the_layers_do_not_match() {
+        let (low, high) = (recipe("a", 40_000), recipe("a", 90_000));
+        let mut refused = stored(&low, false, 0);
+        let reason = super::super::dv_processing::el_pairing_refusal("checked at 3509 s");
+        refused.verdict = FelVerdict::renderer_refused(low.identity.clone(), 100, 1, 5, &reason);
+        assert!(covers(&refused, &low) && covers(&refused, &high));
+        assert_eq!(
+            refused.verdict.outcome(),
+            FelOutcome::Refused(FelRefusal::LayersDoNotMatch)
+        );
+        assert_eq!(
+            refused.verdict.refusal(),
+            "this title's enhancement layer does not match its picture (checked at 3509 s), \
+             so the title plays without it"
+        );
+    }
+
+    #[test]
     fn a_renderer_refusal_answers_every_rate_and_says_why() {
         let (low, high) = (recipe("a", 40_000), recipe("a", 90_000));
         let mut refused = stored(&low, false, 0);
@@ -900,6 +966,10 @@ mod tests {
         assert!(
             text.contains("refuses this title's Dolby Vision metadata (fresh P7 FEL profile)"),
             "{text}"
+        );
+        assert_eq!(
+            refused.verdict.outcome(),
+            FelOutcome::Refused(FelRefusal::RendererRefused)
         );
         let json = serde_json::to_string(&refused.verdict).expect("serialize");
         let back: FelVerdict = serde_json::from_str(&json).expect("round trip");
@@ -1077,6 +1147,10 @@ mod tests {
             "{}",
             no.refusal()
         );
+        assert_eq!(
+            no.outcome(),
+            FelOutcome::Refused(FelRefusal::AddsLessThanItLoses)
+        );
     }
 
     #[test]
@@ -1131,6 +1205,10 @@ mod tests {
             "{}",
             few.refusal()
         );
+        assert_eq!(
+            few.outcome(),
+            FelOutcome::Refused(FelRefusal::TooLittlePicture)
+        );
         let enough = FelVerdict::from_windows(
             "id".into(),
             1,
@@ -1142,6 +1220,7 @@ mod tests {
         )
         .expect("verdict");
         assert!(enough.admitted);
+        assert_eq!(enough.outcome(), FelOutcome::Admitted);
         // No lit window at all is still a stored answer.
         let none = FelVerdict::unmeasurable("id".into(), 1, 2, 3);
         assert!(!none.admitted && none.windows.is_empty());

@@ -9,6 +9,7 @@ import kotlinx.serialization.json.*
 import java.util.UUID
 
 import tv.plurx.app.data.SentStream
+import tv.plurx.app.player.HdrPicture
 import tv.plurx.app.player.InfoPage
 import tv.plurx.app.player.InfoPhase
 import tv.plurx.app.player.LiveReadings
@@ -56,7 +57,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Row
@@ -81,6 +81,22 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
+import tv.plurx.app.ui.EncoreChip
+import tv.plurx.app.ui.EncoreMessage
+import tv.plurx.app.ui.EncorePanel
+import tv.plurx.app.ui.EncorePanelTab
+import tv.plurx.app.ui.EncoreTvBottom
+import tv.plurx.app.ui.EncoreTvEdge
+import tv.plurx.app.ui.EncoreIconButton
+import tv.plurx.app.ui.LocalEncoreTouch
+import tv.plurx.app.ui.LocalEncoreTv
+import tv.plurx.app.ui.encoreCorner
+import tv.plurx.app.ui.encoreCovered
+import tv.plurx.app.ui.ClearOfEdge
 import tv.plurx.app.ui.LocalWindowFold
 import tv.plurx.app.ui.rememberNodeFold
 import tv.plurx.app.ui.components.TvIconButton
@@ -93,6 +109,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -110,6 +128,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -126,7 +146,12 @@ import tv.plurx.app.data.Session
 import tv.plurx.app.data.SettingsStore
 import tv.plurx.app.reminders.ReminderAlarms
 import tv.plurx.app.ui.components.safeDisplayInsets
+import tv.plurx.app.ui.encorePageSides
 import tv.plurx.app.ui.FormFactor
+import tv.plurx.app.ui.rememberEntryPresentation
+import tv.plurx.app.ui.LiveTvSwitcher
+import tv.plurx.app.ui.LiveTvView
+import tv.plurx.app.ui.LocalLiveTvSwitcher
 import tv.plurx.app.ui.currentFormFactor
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -139,9 +164,13 @@ fun LiveTvScreen(
     dvrController: DvrController? = null,
     /** A channel a reminder notification asked for; tuned once, when it arrives. */
     initialChannelId: String? = null,
+    /** A view the shell's switcher asked for from another page; shown once. */
+    requestedView: LiveTvView? = null,
+    onRequestedViewShown: () -> Unit = {},
     onOpenItem: (Long) -> Unit = {},
     onOpenRecording: (String) -> Unit = {},
     onOpenRecordingActivity: () -> Unit = {},
+    openRailRecordings: ((DvrChip) -> Unit)? = null,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -154,26 +183,32 @@ fun LiveTvScreen(
     val persistedView by settings.liveTvView.collectAsStateWithLifecycle(initialValue = null)
     val persistedLayout by settings.liveTvLayout.collectAsStateWithLifecycle(initialValue = null)
     val persistedMobileGuide by settings.liveTvMobileGuide.collectAsStateWithLifecycle(initialValue = null)
-    var browse by remember { mutableStateOf(LiveTvBrowseView.List) }
+    var browse by rememberEntryPresentation("live:browse", origin) { mutableStateOf(LiveTvBrowseView.List) }
     var tvLayout by remember { mutableStateOf(TvLiveLayout.GuidePreview) }
+    val persistedExpanded by settings.liveTvGuideExpanded.collectAsStateWithLifecycle(initialValue = null)
+    var guideExpanded by remember { mutableStateOf(false) }
     var mobileGuideGrid by remember { mutableStateOf(false) }
     var scheduleChannelId by remember { mutableStateOf<String?>(null) }
-    var guideWindowStart by remember {
+    var guideWindowStart by rememberEntryPresentation("live:guideWindowStart", origin) {
         val current = System.currentTimeMillis() / 1000
         mutableLongStateOf(current - current.mod(LiveTvGuideReducer.SLOT_SECONDS))
     }
-    var tvFocusedChannelId by remember { mutableStateOf<String?>(null) }
-    var guideFocusTarget by remember { mutableStateOf<LiveTvGuideFocusTarget?>(null) }
-    var guideAnchorTime by remember { mutableStateOf<Long?>(null) }
+    var tvFocusedChannelId by rememberEntryPresentation("live:tvFocusedChannelId", origin) { mutableStateOf<String?>(null) }
+    var guideFocusTarget by rememberEntryPresentation("live:guideFocusTarget", origin) { mutableStateOf<LiveTvGuideFocusTarget?>(null) }
+    var guideAnchorTime by rememberEntryPresentation("live:guideAnchorTime", origin) { mutableStateOf<Long?>(null) }
     // The stored choice arrives asynchronously; adopt it once, then let taps
     // own the value. Re-adopting on every emission would fight the viewer.
+    // A view asked for by name wins over the saved one, which can load after it.
+    val viewAsked = remember { booleanArrayOf(false) }
     LaunchedEffect(persistedView) {
-        persistedView?.let { browse = LiveTvBrowseView.fromStorage(it) }
+        persistedView?.takeUnless { viewAsked[0] }?.let { browse = LiveTvBrowseView.fromStorage(it) }
     }
     LaunchedEffect(persistedLayout) { persistedLayout?.let { tvLayout = TvLiveLayout.fromStorage(it) } }
+    LaunchedEffect(persistedExpanded) { persistedExpanded?.let { guideExpanded = it } }
     LaunchedEffect(persistedMobileGuide) { persistedMobileGuide?.let { mobileGuideGrid = it == "grid" } }
-    var favoritesOnly by remember { mutableStateOf(false) }
-    var hideProtected by remember { mutableStateOf(false) }
+    var favoritesOnly by rememberEntryPresentation("live:favoritesOnly", origin) { mutableStateOf(false) }
+    var hideProtected by rememberEntryPresentation("live:hideProtected", origin) { mutableStateOf(false) }
+    var inspected by rememberEntryPresentation("live:inspected", origin, browse) { mutableStateOf<LiveTvGuideFocusTarget?>(null) }
     var detail by remember { mutableStateOf<Pair<LiveTvChannel, LiveTvProgramme>?>(null) }
     var overlayVisible by remember { mutableStateOf(true) }
     var temporaryGuide by remember { mutableStateOf(false) }
@@ -182,6 +217,7 @@ fun LiveTvScreen(
     var liveStripPinned by remember { mutableStateOf(false) }
     var showingCaptions by remember { mutableStateOf(false) }
     var showingMore by remember { mutableStateOf(false) }
+    var moreOpen by remember { mutableStateOf(false) }
     var lastInteraction by remember { mutableIntStateOf(0) }
     var isInPip by remember { mutableStateOf(false) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis() / 1000) }
@@ -189,6 +225,8 @@ fun LiveTvScreen(
     val backFocus = remember { FocusRequester() }
     val formFactor = currentFormFactor()
     val television = formFactor == FormFactor.Television
+    val encoreTv = LocalEncoreTv.current
+    val encoreTouch = LocalEncoreTouch.current
     val liveInfo = state.watching?.takeIf { showingInfo || liveStripPinned }?.let { channel ->
         rememberLiveTvPlaybackInfo(channel, state.status, state.statusSession, controller.player, state.paused, state.statusObservedAtMs)
     }
@@ -205,6 +243,8 @@ fun LiveTvScreen(
         liveTvTabletopPicture(screenNode, if (wideBrowser) LiveTvTabletopMinGuide else LiveTvUprightMinGuide)
     } else null
     val tabletop = tabletopPicture != null
+    // Encore's own page under a finger: the picture over the channels or the guide.
+    val encorePage = encoreTouch && !fullscreen && !isInPip && !tabletop
     // Full screen's More menu is not drawn in tabletop. Left open, it would
     // hold the remote and the idle timer with nothing on screen, and come
     // back on unfolding.
@@ -239,7 +279,25 @@ fun LiveTvScreen(
         dvr?.state ?: MutableStateFlow(DvrScreenState()).asStateFlow()
     }.collectAsStateWithLifecycle()
     var recordingsOpen by remember { mutableStateOf(false) }
+    // A resized compact window may still have the embedded recordings view open.
     var dvrChip by remember { mutableStateOf(DvrChip.Upcoming) }
+    LaunchedEffect(openRailRecordings != null, recordingsOpen) {
+        if (openRailRecordings != null && recordingsOpen) {
+            recordingsOpen = false
+            openRailRecordings(dvrChip)
+        }
+    }
+    LaunchedEffect(requestedView) {
+        val wanted = requestedView ?: return@LaunchedEffect
+        recordingsOpen = wanted == LiveTvView.Recordings
+        val view = when (wanted) {
+            LiveTvView.OnNow -> LiveTvBrowseView.List
+            LiveTvView.Guide -> LiveTvBrowseView.Guide
+            else -> null
+        }
+        if (view != null) { viewAsked[0] = true; browse = view; settings.saveLiveTvView(view.storage) }
+        onRequestedViewShown()
+    }
     var stopRecordingFor by remember { mutableStateOf<Pair<String, String>?>(null) }
     var deleteFileFor by remember { mutableStateOf<String?>(null) }
     var reminderNow by remember { mutableLongStateOf(now) }
@@ -367,10 +425,26 @@ fun LiveTvScreen(
             showingCaptions -> showingCaptions = false
             showingInfo -> showingInfo = false
             showingMore -> showingMore = false
+            encoreTouch -> fullscreen = false
             overlayVisible -> overlayVisible = false
             else -> fullscreen = false
         }
     }
+
+    // Leaving full screen returns to the channel that was playing, whichever
+    // was in focus when it was entered.
+    LaunchedEffect(encoreTv, fullscreen, state.watching?.id) {
+        val watching = state.watching?.id ?: return@LaunchedEffect
+        if (!encoreTv || !fullscreen) return@LaunchedEffect
+        tvFocusedChannelId = watching
+        if (guideFocusTarget?.channelId != watching) { guideFocusTarget = null; guideAnchorTime = null }
+    }
+
+    // Recordings is a view over the one it was opened from, so Back returns
+    // there; it used to stop the channel and leave Live TV. A tablet shows it
+    // in a sheet, which closes itself; Encore's tablet shows it in the page.
+    // Half folded, a remembered full screen is not drawn and the views are.
+    BackHandler(recordingsOpen && (!fullscreen || tabletop) && (television || encoreTouch || !wideBrowser)) { recordingsOpen = false }
 
     DisposableEffect(componentActivity, canUsePip) {
         val target = componentActivity
@@ -463,8 +537,9 @@ fun LiveTvScreen(
                 detail = null
             }
             LiveTvInputOutcome.Exit -> {
-                controller.stop()
-                onBack()
+                // Encore's page steps back out of full screen before it leaves.
+                if (encoreTouch && fullscreen && !tabletop) fullscreen = false
+                else { controller.stop(); onBack() }
             }
             LiveTvInputOutcome.ChannelUp, LiveTvInputOutcome.ChannelDown -> {
                 val delta = if (outcome == LiveTvInputOutcome.ChannelUp) -1 else 1
@@ -573,6 +648,30 @@ fun LiveTvScreen(
         LiveTvPlayerSurface(controller, livePictureInsets, liveCaptionInsets)
     }
 
+    val showFullscreen = { fullscreen = true; overlayVisible = true; lastInteraction += 1 }
+    val onGuideNavigation: (LiveTvGuideFocusTarget, Long?) -> Unit = { target, anchor ->
+        guideFocusTarget = target
+        guideAnchorTime = anchor
+        tvFocusedChannelId = target.channelId
+    }
+    val paging = LiveTvGuidePaging(
+        canEarlier = guidePage(-1) != guideWindowStart,
+        canLater = guidePage(1) != guideWindowStart,
+        onEarlier = { guideWindowStart = guidePage(-1) },
+        onNow = { guideWindowStart = guideNow() },
+        onLater = { guideWindowStart = guidePage(1) },
+    )
+    // Encore under a finger: a channel plays where it is chosen, on the page or
+    // in full screen, and choosing the one on screen only goes back to it.
+    fun choose(channel: LiveTvChannel) {
+        if (!channel.watchable) return
+        temporaryGuide = false
+        inspected = null
+        tvFocusedChannelId = channel.id
+        lastInteraction += 1
+        if (state.watching?.id != channel.id) controller.watch(channel)
+    }
+
     val touchRecordingsPanel: @Composable (Modifier) -> Unit = { panelModifier ->
         DvrRecordingsPanel(
             dvr = dvrState,
@@ -599,11 +698,19 @@ fun LiveTvScreen(
     }
 
 
-    val screenModifier = if (fullscreen || isInPip || tabletop) {
+    // In parentheses: `.then` after the last branch belongs to that branch, and
+    // every one of these has to measure the page for the fold.
+    val screenModifier = (if (fullscreen || isInPip || tabletop) {
         Modifier.fillMaxSize()
+    } else if (encoreTv) {
+        Modifier.fillMaxSize().padding(horizontal = EncoreTvEdge)
+    } else if (encoreTouch) {
+        // A phone's picture runs to both edges; a tablet's page keeps its margin.
+        Modifier.fillMaxSize().encorePageSides().windowInsetsPadding(safeDisplayInsets())
+            .then(if (wideBrowser) Modifier.padding(start = 32.dp, end = 32.dp, top = 16.dp) else Modifier)
     } else {
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp)
-    }.then(screenNodeModifier)
+    }).then(screenNodeModifier)
     CompositionLocalProvider(LocalRemoteLiveTune provides { channel ->
         RemoteDeferredEffect(RemoteDeferredBinding(remoteScope, controller.remoteOwnerToken, channel.id), { remoteNavigation?.scope == remoteScope }, { check -> controller.admitRemoteChannel(channel, check) })
     }) {
@@ -614,12 +721,70 @@ fun LiveTvScreen(
             // vocabulary. A press on a hidden overlay is consumed whatever it
             // decides, so the focus engine cannot move focus behind a picture
             // that is showing no chrome.
-            .liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip && !tabletop) { input ->
+            .liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip && !tabletop, surface = surface) { input ->
                 val handled = applyOutcome(LiveTvInputPolicy.route(surface, inputState(), input))
                 if (!handled && fullscreen && overlayVisible) lastInteraction += 1
                 handled
             },
     ) {
+        /** A phone's guide: one channel's schedule, or its own grid. */
+        @Composable
+        fun androidx.compose.foundation.layout.ColumnScope.phoneGuide(
+            watch: (LiveTvChannel) -> Unit,
+            /** What the shell's bar covers at the foot of the page. */
+            covered: androidx.compose.ui.unit.Dp,
+        ) {
+            if (wideBrowser || mobileGuideGrid) {
+                val window = remember(now) { LiveTvGuideReducer.window(now) }
+                // The layout allocates the whole row/cell tree; without this it
+                // did so on every recomposition, including every keystroke.
+                val layout = remember(state.guide, visible, window, now) {
+                    LiveTvGuideReducer.gridLayout(
+                        guide = state.guide,
+                        channels = visible,
+                        window = window,
+                        now = now,
+                        pxPerSlot = LiveTvGridMetrics.slotWidth.value,
+                    )
+                }
+                LiveTvGuideGrid(
+                    layout = layout,
+                    slots = remember(window) { LiveTvGuideReducer.gridSlots(window) },
+                    playingChannelId = state.watching?.id,
+                    marks = dvrState.marks,
+                    now = now,
+                    onAiring = { watch(it) },
+                    onFuture = { channel, programme -> detail = channel to programme },
+                    modifier = Modifier.weight(1f),
+                )
+                if (!wideBrowser) {
+                    TextButton(modifier = Modifier.padding(bottom = covered), onClick = {
+                        mobileGuideGrid = false
+                        scope.launch { settings.saveLiveTvMobileGuide("schedule") }
+                    }) { Text("Selected channel schedule") }
+                }
+            } else {
+                val selected = visible.firstOrNull { it.id == scheduleChannelId }
+                    ?: state.watching?.takeIf { watching -> visible.any { it.id == watching.id } }
+                    ?: visible.firstOrNull()
+                LaunchedEffect(selected?.id) { scheduleChannelId = selected?.id }
+                LiveTvMobileSchedule(
+                    channel = selected,
+                    channels = visible,
+                    guide = state.guide,
+                    now = now,
+                    onChannel = { scheduleChannelId = it.id },
+                    onAiring = { channel -> watch(channel) },
+                    onFuture = { channel, programme -> detail = channel to programme },
+                    onGrid = {
+                        mobileGuideGrid = true
+                        scope.launch { settings.saveLiveTvMobileGuide("grid") }
+                    },
+                    covered = covered,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
         // The Back button, the headline, the title line and the status line
         // were four bands of chrome above the content. The phone gets a nav
         // bar; the television gets one 24 dp toolbar inside the browser.
@@ -636,13 +801,15 @@ fun LiveTvScreen(
                 onLeave = { controller.stop(); onBack() },
             )
         }
-        if (!television && !fullscreen && !isInPip && !tabletop) phoneTopBar()
-        if (!fullscreen && !isInPip && !recordingsOpen && !state.busy && !state.playing) {
+        if (!television && !encoreTouch && !fullscreen && !isInPip && !tabletop) phoneTopBar()
+        // Encore's television page offers them in the picture's place.
+        if (!encoreTv && !fullscreen && !isInPip && !recordingsOpen && !state.busy && !state.playing) {
             state.capacityOffer?.let { offer ->
                 val choices = liveTvWatchableChoices(offer, state.channels)
                 if (choices.isNotEmpty()) {
-                    Text("Watch an available channel instead")
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val inset = if (encoreTouch && !wideBrowser) Modifier.padding(horizontal = 16.dp) else Modifier
+                    Text("Watch an available channel instead", modifier = inset)
+                    FlowRow(inset, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         choices.forEach { (row, _) ->
                             TextButton(onClick = { controller.watchOffered(offer, row) }) { Text(row.offer) }
                         }
@@ -650,7 +817,71 @@ fun LiveTvScreen(
                 }
             }
         }
-        if (wideBrowser && (!fullscreen || tabletop) && !isInPip) {
+        if (encorePage) {
+            if (moreOpen) EncorePanel("Live TV", listOf(EncorePanelTab("Live TV", encoreLiveMore(
+                state, dvrState, hideProtected, onProtected = { hideProtected = !hideProtected }, onRefresh = controller::refresh,
+                onActivity = onOpenRecordingActivity, onCleanup = { controller.stop() }, onCaptions = { showingCaptions = true },
+                onInfo = { showingInfo = true }, onPip = if (canUsePip) ::enterPip else null,
+                onSearch = if (wideBrowser) null else ({ searchOpen = true }), favoritesOnly = favoritesOnly,
+                onFavorites = if (wideBrowser) null else ({ favoritesOnly = !favoritesOnly }),
+                onReport = { tv.plurx.app.diagnostics.openDiagnosticReport("playback", null, null) },
+            ))), onClose = { moreOpen = false })
+            val switcher = LocalLiveTvSwitcher.current
+            EncoreLiveTvPage(
+                state = state, controller = controller, channels = visible, now = now, dvr = dvrState, compact = !wideBrowser,
+                browse = browse, recordingsOpen = recordingsOpen, expanded = guideExpanded, search = search, favoritesOnly = favoritesOnly,
+                guideWindowStart = guideWindowStart, paging = paging, focusedChannelId = tvFocusedChannelId,
+                guideFocusTarget = guideFocusTarget, guideAnchorTime = guideAnchorTime, inspected = inspected,
+                actions = EncoreLiveTvActions(
+                    onView = { view ->
+                        if (view == LiveTvView.Channels) switcher?.onView(view)
+                        else {
+                            recordingsOpen = view == LiveTvView.Recordings
+                            if (!recordingsOpen) {
+                                browse = if (view == LiveTvView.Guide) LiveTvBrowseView.Guide else LiveTvBrowseView.List
+                                scope.launch { settings.saveLiveTvView(browse.storage) }
+                            }
+                        }
+                    },
+                    onExpanded = { expanded ->
+                        guideExpanded = expanded
+                        scope.launch { settings.saveLiveTvGuideExpanded(expanded) }
+                    },
+                    onWatch = ::choose,
+                    onFullscreen = showFullscreen,
+                    onMore = { moreOpen = true },
+                    onSearch = { searchOpen = true },
+                    onClearSearch = { search = "" },
+                    onFavorites = { favoritesOnly = !favoritesOnly },
+                    onClearFilters = { search = ""; favoritesOnly = false; hideProtected = false },
+                    onReload = controller::refresh,
+                    onCaptions = { showingCaptions = true },
+                    onInspect = { target ->
+                        inspected = target
+                        if (target != null) {
+                            tvFocusedChannelId = target.channelId
+                            if (browse == LiveTvBrowseView.Guide) guideFocusTarget = target
+                        }
+                    },
+                    onDetail = { channel, programme -> detail = channel to programme },
+                    onRecord = { channel, programme -> dvr?.record(channel.id, programme.start) },
+                    onStopRecording = ::stopRecording,
+                    onFocusedChannel = { tvFocusedChannelId = it.id },
+                    onGuideNavigation = onGuideNavigation,
+                ),
+                playerSurface = playerSurface,
+                details = { channel, programme ->
+                    EncoreProgrammePanel(
+                        channel, programme, dvrState, now, onWatch = { choose(channel) },
+                        onRecord = { dvr?.record(channel.id, programme.start) }, onRecordSeries = { recordSeries(channel.id, programme.start) },
+                        onRemind = { remind(channel.id, programme.start) }, onStop = ::stopRecording, onForgetReminder = { id -> dvr?.forgetReminder(id) },
+                        inline = true, onClose = { inspected = null },
+                    )
+                },
+                recordings = touchRecordingsPanel,
+                schedule = { at -> Column(at) { phoneGuide(::choose, 16.dp + encoreCovered()) } },
+            )
+        } else if (wideBrowser && (!fullscreen || tabletop) && !isInPip) {
             WideLiveTvBrowser(
                 tabletopPicture = tabletopPicture,
                 onInfo = if (tabletop) ({ showingInfo = true }) else null,
@@ -676,20 +907,12 @@ fun LiveTvScreen(
                     scope.launch { settings.saveLiveTvLayout(selected.storageValue) }
                 },
                 guideWindowStart = guideWindowStart,
-                onGuideEarlier = { guideWindowStart = guidePage(-1) },
-                onGuideNow = { guideWindowStart = guideNow() },
-                onGuideLater = { guideWindowStart = guidePage(1) },
-                canGuideEarlier = guidePage(-1) != guideWindowStart,
-                canGuideLater = guidePage(1) != guideWindowStart,
+                paging = paging,
                 focusedChannelId = tvFocusedChannelId,
                 guideFocusTarget = guideFocusTarget,
                 guideAnchorTime = guideAnchorTime,
                 onFocusedChannel = { tvFocusedChannelId = it.id },
-                onGuideNavigation = { target, anchor ->
-                    guideFocusTarget = target
-                    guideAnchorTime = anchor
-                    tvFocusedChannelId = target.channelId
-                },
+                onGuideNavigation = onGuideNavigation,
                 onCaptions = { if (television) remoteCaptions = true else showingCaptions = true },
                 onReload = controller::refresh,
                 onClearFilters = {
@@ -697,7 +920,7 @@ fun LiveTvScreen(
                     favoritesOnly = false
                     hideProtected = false
                 },
-                onFullscreen = { fullscreen = true; overlayVisible = true; lastInteraction += 1 },
+                onFullscreen = showFullscreen,
                 onFullscreenGuide = {
                     fullscreen = true
                     temporaryGuide = true
@@ -707,7 +930,7 @@ fun LiveTvScreen(
                 onDetail = { channel, programme -> detail = channel to programme },
                 onLeave = { controller.stop(); onBack() },
                 dvr = dvrState,
-                recordingsOpen = recordingsOpen && television,
+                recordingsOpen = recordingsOpen && (television || encoreTouch),
                 onRecordings = { recordingsOpen = it },
                 dvrChip = dvrChip,
                 onDvrChip = { dvrChip = it },
@@ -742,7 +965,9 @@ fun LiveTvScreen(
             if (!tabletop || state.watching?.id != channel.id) controller.watch(channel)
         }
         val nowBand = liveTvNowBand(tabletopPicture ?: 0.dp, androidx.compose.ui.platform.LocalDensity.current.fontScale)
-        if (state.playing) {
+        // Encore's full screen keeps its picture, and its way out, while one channel replaces another.
+        val replacing = encoreTouch && wholeScreen && !isInPip && !state.playing && liveTvHoldsPicture(state.playing, state.busy, state.watching != null)
+        if (state.playing || replacing) {
             val tap = remember { MutableInteractionSource() }
             // Hiding the controls disposes the button that had focus, and a
             // remote press with nothing focused never reaches the input
@@ -774,7 +999,8 @@ fun LiveTvScreen(
                     indication = null,
                 ) { applyOutcome(LiveTvInputPolicy.route(surface, inputState(), LiveTvContractInput.TapSurface)) },
             ) {
-                playerSurface()
+                if (replacing) Text(state.message, color = Color.White, style = MaterialTheme.typography.titleMedium, modifier = Modifier.align(Alignment.Center).padding(24.dp))
+                else playerSurface()
                 if (!wholeScreen && !isInPip && !tabletop) {
                     // The chips live on the picture. Six lines of `nowBar`
                     // under it left one list row on an iPhone-sized screen.
@@ -846,15 +1072,17 @@ fun LiveTvScreen(
                             .height(3.dp),
                     )
                 }
-                if (wholeScreen && overlayVisible && !isInPip) {
+                if (wholeScreen && (overlayVisible || replacing) && !isInPip) {
                     LiveTvOverlay(
                         player = controller.player,
                         channel = state.watching,
                         airing = state.watching?.let { controller.airing(it, now) } ?: LiveTvAiring(),
                         status = state.status,
                         neighbours = visible,
-                        onSelect = { controller.requestChannel(it) },
+                        onSelect = { if (encoreTouch) choose(it) else controller.requestChannel(it) },
                         paused = state.paused,
+                        muted = state.muted,
+                        playing = state.playing,
                         temporaryGuide = temporaryGuide,
                         showingInfo = showingInfo,
                         moreOpen = showingMore,
@@ -864,6 +1092,7 @@ fun LiveTvScreen(
                         onGuide = { temporaryGuide = true; lastInteraction += 1 },
                         onChannels = { fullscreen = false },
                         onTogglePause = { controller.togglePause(); lastInteraction += 1 },
+                        onToggleMute = { controller.toggleMute(); lastInteraction += 1 },
                         onInfo = { showingInfo = true; lastInteraction += 1 },
                         onCaptions = { if (television) remoteCaptions = true else showingCaptions = true; lastInteraction += 1 },
                         onMore = { showingMore = true; lastInteraction += 1 },
@@ -877,18 +1106,10 @@ fun LiveTvScreen(
                         },
                         onFuture = { selected, programme -> detail = selected to programme },
                         guideWindowStart = guideWindowStart,
-                        onGuideNow = { guideWindowStart = guideNow() },
-                        onGuideEarlier = { guideWindowStart = guidePage(-1) },
-                        onGuideLater = { guideWindowStart = guidePage(1) },
-                        canGuideEarlier = guidePage(-1) != guideWindowStart,
-                        canGuideLater = guidePage(1) != guideWindowStart,
+                        paging = paging,
                         guideFocusTarget = guideFocusTarget,
                         guideAnchorTime = guideAnchorTime,
-                        onGuideNavigation = { target, anchor ->
-                            guideFocusTarget = target
-                            guideAnchorTime = anchor
-                            tvFocusedChannelId = target.channelId
-                        },
+                        onGuideNavigation = onGuideNavigation,
                         onClosePanel = {
                             temporaryGuide = false
                             showingInfo = false
@@ -958,6 +1179,17 @@ fun LiveTvScreen(
             // The FlowRow of four buttons and the always-visible search field
             // were another 130 dp of chrome above a one-row list.
             // Tuning in tabletop, the picture area already says this.
+            val showView: (LiveTvBrowseView, Boolean) -> Unit = { selected, favorites ->
+                // Favorites is a filter, not a saved browse view: only a
+                // real On now / Guide choice writes `liveTvView`.
+                val changed = selected != browse
+                browse = selected
+                favoritesOnly = favorites
+                recordingsOpen = false
+                if (changed && !favorites) {
+                    scope.launch { settings.saveLiveTvView(selected.storage) }
+                }
+            }
             if (!tabletop || state.playing) LiveTvStatusLine(state.message)
             LiveTvPhoneToolbar(
                 browse = browse,
@@ -971,17 +1203,7 @@ fun LiveTvScreen(
                         append(if (state.guide?.freshness == "stale") " · guide is stale" else " · no guide data")
                     }
                 },
-                onBrowse = { selected, favorites ->
-                    // Favorites is a filter, not a saved browse view: only a
-                    // real On now / Guide choice writes `liveTvView`.
-                    val changed = selected != browse
-                    browse = selected
-                    favoritesOnly = favorites
-                    recordingsOpen = false
-                    if (changed && !favorites) {
-                        scope.launch { settings.saveLiveTvView(selected.storage) }
-                    }
-                },
+                onBrowse = showView,
             )
             dvrState.indicatorLabel()?.let { label ->
                 TextButton(onClick = onOpenRecordingActivity) { Text("● $label · Activity") }
@@ -991,57 +1213,8 @@ fun LiveTvScreen(
                 // habit, and a viewer who last checked the schedule did not ask
                 // for Live TV to open there next time.
                 touchRecordingsPanel(Modifier.weight(1f))
-            } else if (browse == LiveTvBrowseView.Guide && !television &&
-                (formFactor != FormFactor.Compact || mobileGuideGrid)
-            ) {
-                val window = remember(now) { LiveTvGuideReducer.window(now) }
-                // The layout allocates the whole row/cell tree; without this it
-                // did so on every recomposition, including every keystroke.
-                val layout = remember(state.guide, visible, window, now) {
-                    LiveTvGuideReducer.gridLayout(
-                        guide = state.guide,
-                        channels = visible,
-                        window = window,
-                        now = now,
-                        pxPerSlot = LiveTvGridMetrics.slotWidth.value,
-                    )
-                }
-                LiveTvGuideGrid(
-                    layout = layout,
-                    slots = remember(window) { LiveTvGuideReducer.gridSlots(window) },
-                    playingChannelId = state.watching?.id,
-                    marks = dvrState.marks,
-                    now = now,
-                    onAiring = { watch(it) },
-                    onFuture = { channel, programme -> detail = channel to programme },
-                    modifier = Modifier.weight(1f),
-                )
-                if (formFactor == FormFactor.Compact) {
-                    TextButton(onClick = {
-                        mobileGuideGrid = false
-                        scope.launch { settings.saveLiveTvMobileGuide("schedule") }
-                    }) { Text("Selected channel schedule") }
-                }
-            } else if (browse == LiveTvBrowseView.Guide && !television) {
-                val selected = visible.firstOrNull { it.id == scheduleChannelId }
-                    ?: state.watching?.takeIf { watching -> visible.any { it.id == watching.id } }
-                    ?: visible.firstOrNull()
-                LaunchedEffect(selected?.id) { scheduleChannelId = selected?.id }
-                LiveTvMobileSchedule(
-                    channel = selected,
-                    channels = visible,
-                    guide = state.guide,
-                    now = now,
-                    onChannel = { scheduleChannelId = it.id },
-                    onAiring = { channel -> watch(channel) },
-                    onFuture = { channel, programme -> detail = channel to programme },
-                    onGrid = {
-                        mobileGuideGrid = true
-                        scope.launch { settings.saveLiveTvMobileGuide("grid") }
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-            } else {
+            } else if (browse == LiveTvBrowseView.Guide && !television) phoneGuide(::watch, 0.dp)
+            else {
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.weight(1f),
@@ -1090,7 +1263,7 @@ fun LiveTvScreen(
             },
         )
     }
-    if (wideBrowser && !television && recordingsOpen) {
+    if (wideBrowser && !television && !encoreTouch && recordingsOpen) {
         ModalBottomSheet(onDismissRequest = { recordingsOpen = false }) {
             TextButton(onClick = { recordingsOpen = false }) { Text("Close recordings") }
             touchRecordingsPanel(Modifier.fillMaxWidth().fillMaxHeight(0.85f))
@@ -1102,7 +1275,16 @@ fun LiveTvScreen(
         val closeKey = token + ":close"
         val watchKey = token + ":watch"
         val currentAiring = programme.start <= now && now < programme.end && channel.watchable && state.channels.any { it == channel && it.watchable }
-        ModalBottomSheet(onDismissRequest = { detail = null }) {
+        if (encoreTv || encoreTouch) EncoreProgrammePanel(
+            channel, programme, dvrState, now,
+            onWatch = { if (encoreTouch) choose(channel) else controller.watch(channel) },
+            onRecord = { dvr?.record(channel.id, programme.start) },
+            onRecordSeries = { recordSeries(channel.id, programme.start) },
+            onRemind = { remind(channel.id, programme.start) },
+            onStop = ::stopRecording,
+            onForgetReminder = { id -> dvr?.forgetReminder(id) },
+            onClose = { detail = null },
+        ) else ModalBottomSheet(onDismissRequest = { detail = null }) {
             val owned = RemoteOwnedWindow(token, listOf(closeKey) + if (currentAiring) listOf(watchKey) else emptyList(), RemotePresentationKind.ProgrammeDetails) { if (detail == selected) detail = null }
             if (!owned) RemoteRestricted()
             val closeRequester = remember(token) { FocusRequester() }
@@ -1241,10 +1423,12 @@ private fun LiveTvPhoneTopBar(
         Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TextButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) { Text("Back") }
-        Text("Live TV", style = MaterialTheme.typography.titleMedium)
+        // A tab's first page has nowhere to go back to; its first control is Search.
+        val tabRoot = tv.plurx.app.ui.LocalTabRoot.current
+        if (!tabRoot) TextButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) { Text("Back") }
+        Text("Live TV", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(start = if (tabRoot) 12.dp else 0.dp))
         Spacer(Modifier.weight(1f))
-        TvIconButton(onClick = onSearch) {
+        TvIconButton(onClick = onSearch, modifier = if (tabRoot) Modifier.focusRequester(backFocus) else Modifier) {
             Icon(Icons.Filled.Search, contentDescription = "Search channels")
         }
         Box {
@@ -1455,6 +1639,22 @@ private fun LiveTvPhoneToolbar(
     }
 }
 
+/** Live TV's view switcher on a page that holds one of its views; that page's Back control where there is none. */
+@Composable
+internal fun LiveTvViewSwitcher(switcher: LiveTvSwitcher, shown: LiveTvView, focus: FocusRequester = remember { FocusRequester() }) {
+    if (LocalEncoreTouch.current) return EncoreLiveTvSegments(
+        shown, switcher.onView, Modifier.padding(bottom = 8.dp), wide = currentFormFactor() != FormFactor.Compact,
+        item = { if (switcher.views[it] == shown) Modifier.focusRequester(focus) else Modifier },
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        switcher.views.forEach { view ->
+            LiveTvSegment(view.label, view == shown, if (view == shown) Modifier.focusRequester(focus) else Modifier) {
+                if (view != shown) switcher.onView(view)
+            }
+        }
+    }
+}
+
 @Composable
 private fun LiveTvSegment(
     label: String,
@@ -1463,7 +1663,7 @@ private fun LiveTvSegment(
     onClick: () -> Unit,
 ) {
     val television = currentFormFactor() == FormFactor.Television
-    TextButton(onClick = onClick, compact = true, modifier = modifier) {
+    TextButton(onClick = onClick, compact = true, modifier = modifier.semantics { selected = active }) {
         Text(
             label,
             // 13 sp is the phone's segmented-control size; a television row is
@@ -1479,7 +1679,7 @@ private fun LiveTvSegment(
 }
 
 @Composable
-private fun LiveTvMobileSchedule(
+internal fun LiveTvMobileSchedule(
     channel: LiveTvChannel?,
     channels: List<LiveTvChannel>,
     guide: LiveTvGuide?,
@@ -1488,14 +1688,18 @@ private fun LiveTvMobileSchedule(
     onAiring: (LiveTvChannel) -> Unit,
     onFuture: (LiveTvChannel, LiveTvProgramme) -> Unit,
     onGrid: () -> Unit,
+    /** What floats over the end of the list. */
+    covered: androidx.compose.ui.unit.Dp = 0.dp,
     modifier: Modifier = Modifier,
 ) {
+    val rowHeight = if (LocalEncoreTouch.current) 52.dp else 44.dp
     var pickerOpen by remember { mutableStateOf(false) }
     Column(modifier) {
-        // The channel picker and the Grid toggle share one 44 dp row, so the
-        // schedule itself gets the screen.
+        // The channel picker and the Grid toggle share one row, so the schedule
+        // itself gets the screen. Both draw small; the row holds the 48 dp a
+        // finger gets, which would otherwise reach into the first programme.
         Row(
-            Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 12.dp),
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box {
@@ -1516,7 +1720,7 @@ private fun LiveTvMobileSchedule(
         }
         val programmes = channel?.let { LiveTvGuideReducer.channel(guide, it.id)?.programmes }.orEmpty()
             .filter { it.end > now - LiveTvGuideReducer.SLOT_SECONDS }
-        LazyColumn(Modifier.weight(1f)) {
+        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = covered)) {
             if (channel != null && programmes.isEmpty()) {
                 item {
                     TextButton(onClick = { if (channel.watchable) onAiring(channel) }, enabled = channel.watchable) {
@@ -1527,7 +1731,7 @@ private fun LiveTvMobileSchedule(
             items(programmes, key = { "${it.start}:${it.end}:${it.title}" }) { programme ->
                 val airing = programme.start <= now && now < programme.end
                 Row(
-                    Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 12.dp)
+                    Modifier.fillMaxWidth().height(rowHeight).padding(horizontal = if (LocalEncoreTouch.current) 16.dp else 12.dp)
                         .clickable {
                             // Same rule as the grid: the sheet owns the verbs,
                             // and Watch is the first of them.
@@ -1575,11 +1779,7 @@ private fun WideLiveTvBrowser(
     onToggleProtected: () -> Unit,
     onLayout: (TvLiveLayout) -> Unit,
     guideWindowStart: Long,
-    onGuideEarlier: () -> Unit,
-    onGuideNow: () -> Unit,
-    onGuideLater: () -> Unit,
-    canGuideEarlier: Boolean,
-    canGuideLater: Boolean,
+    paging: LiveTvGuidePaging,
     focusedChannelId: String?,
     guideFocusTarget: LiveTvGuideFocusTarget?,
     guideAnchorTime: Long?,
@@ -1622,6 +1822,9 @@ private fun WideLiveTvBrowser(
     var layoutOpen by remember { mutableStateOf(false) }
     var moreOpen by remember { mutableStateOf(false) }
     val guideFocus = remember { FocusRequester() }
+    val encore = LocalEncoreTv.current
+    // The channel this page put focus on, as opposed to one the viewer moved to.
+    var placedOn by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(channels, focusedChannelId) {
         if (channels.none { it.id == focusedChannelId }) {
             val oldIndex = state.channels.indexOfFirst { it.id == focusedChannelId }
@@ -1633,9 +1836,23 @@ private fun WideLiveTvBrowser(
                     kotlin.math.abs(candidateIndex - oldIndex)
                 }
             }
-            replacement?.let(onFocusedChannel)
+            replacement?.let { placedOn = it.id; onFocusedChannel(it) }
         }
     }
+    // Encore arrives on the channel being watched, which a channel resumed a
+    // moment after the list appears still is. A viewer who has moved stays put.
+    LaunchedEffect(encore, state.watching?.id, focusedChannelId) {
+        val watching = state.watching?.takeIf { encore && focusedChannelId == placedOn && it.id != placedOn } ?: return@LaunchedEffect
+        if (channels.none { it.id == watching.id }) return@LaunchedEffect
+        // After the list has taken its first focus, which reports itself here.
+        repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+        placedOn = watching.id
+        onFocusedChannel(watching)
+    }
+    // What Encore's list and guide report. Any other channel than the one the
+    // page chose is the viewer's own move, and coming back to that one is too.
+    fun moved(id: String) { if (id != placedOn) placedOn = null }
+    val focusReported: (LiveTvChannel) -> Unit = { moved(it.id); onFocusedChannel(it) }
     val activeFocusId = if (browse == LiveTvBrowseView.Guide) {
         guideFocusTarget?.channelId ?: focusedChannelId
     } else {
@@ -1653,6 +1870,7 @@ private fun WideLiveTvBrowser(
 
     var searchOpen by remember { mutableStateOf(false) }
     val type = LiveTvTypography.current()
+    val switcher = LocalLiveTvSwitcher.current
 
     // Tabletop: the picture fills the half above the hinge, the same player
     // drawn by one more host (LiveTvPlayerSurface); everything else is below.
@@ -1686,14 +1904,51 @@ private fun WideLiveTvBrowser(
     // and More off the row.
     // Tabletop draws edge to edge for the picture; the rest keeps a margin.
     val tabletopMargin = if (tabletopPicture != null) 16.dp else 0.dp
-    FlowRow(
+    val status = buildString {
+        val shown = channels.size
+        val total = state.channels.size
+        append(if (shown == total) "$total channels" else "$shown of $total channels")
+        if (state.playing) append(" · 1 tuner in use")
+        dvr.indicatorLabel()?.let { append(" · $it") }
+        state.guide?.freshness?.takeIf { it != "fresh" }?.let {
+            append(if (it == "stale") " · guide is stale" else " · no guide data")
+        }
+        // Encore's On now says it in the picture's place.
+        state.message.takeIf { it.isNotEmpty() && it != LIVE_TV_STEADY_MESSAGE && !(encore && !recordingsOpen && browse == LiveTvBrowseView.List) }
+            ?.let { append(" · $it") }
+        // The programme panel closes on a choice, so what came of it is said here.
+        if (encore) dvr.message.takeIf { it.isNotEmpty() }?.let { append(" · $it") }
+    }
+    val viewFocus = remember { FocusRequester() }
+    if (encore) EncoreLiveTvHeader(
+        shown = if (recordingsOpen) LiveTvView.Recordings else if (browse == LiveTvBrowseView.Guide) LiveTvView.Guide else LiveTvView.OnNow,
+        onView = { view ->
+            if (view == LiveTvView.Channels) switcher?.onView(view)
+            else {
+                onRecordings(view == LiveTvView.Recordings)
+                if (view != LiveTvView.Recordings) onBrowse(if (view == LiveTvView.Guide) LiveTvBrowseView.Guide else LiveTvBrowseView.List)
+            }
+        },
+        status = if (recordingsOpen) dvrStatusLine(dvr) else status,
+        viewFocus = viewFocus,
+    ) {
+        if (!recordingsOpen) {
+            EncoreChip(
+                "Favorites", onToggleFavorites, selected = favoritesOnly,
+                icon = if (favoritesOnly) Icons.Filled.Star else Icons.Filled.StarBorder,
+            )
+            EncoreChip(null, { searchOpen = true }, value = search.take(16).ifEmpty { null }, icon = Icons.Filled.Search, description = "Find a channel")
+        }
+        EncoreChip(null, { moreOpen = true }, icon = Icons.Filled.MoreHoriz, description = "More")
+    } else FlowRow(
         Modifier.fillMaxWidth().padding(horizontal = tabletopMargin).padding(bottom = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         // Leaving and stopping are basic controls, so they lead the row
-        // rather than closing out the More menu.
-        TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag("live-tv-leave")) {
+        // rather than closing out the More menu. Opened from the shell's
+        // navigation there is no page to leave to: Stop still leads.
+        if (!tv.plurx.app.ui.LocalTabRoot.current) TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag("live-tv-leave")) {
             Text("‹ Leave", style = type.primary)
         }
         if (state.playing) {
@@ -1714,20 +1969,12 @@ private fun WideLiveTvBrowser(
             onBrowse(LiveTvBrowseView.Guide)
         }
         LiveTvSegment("Recordings", recordingsOpen) { onRecordings(true) }
+        switcher?.takeIf { LiveTvView.Channels in it.views }?.let { switcher ->
+            LiveTvSegment(LiveTvView.Channels.label, false) { switcher.onView(LiveTvView.Channels) }
+        }
         // Tabletop drops the status line so the toolbar keeps to one row.
         if (tabletopPicture == null) Text(
-            buildString {
-                val shown = channels.size
-                val total = state.channels.size
-                append(if (shown == total) "$total channels" else "$shown of $total channels")
-                if (state.playing) append(" · 1 tuner in use")
-                dvr.indicatorLabel()?.let { append(" · $it") }
-                state.guide?.freshness?.takeIf { it != "fresh" }?.let {
-                    append(if (it == "stale") " · guide is stale" else " · no guide data")
-                }
-                state.message.takeIf { it.isNotEmpty() && it != LIVE_TV_STEADY_MESSAGE }
-                    ?.let { append(" · $it") }
-            },
+            status,
             style = type.secondary,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -1795,6 +2042,12 @@ private fun WideLiveTvBrowser(
         }
     }
 
+    if (encore && moreOpen) EncorePanel("Live TV", listOf(EncorePanelTab("Live TV", encoreLiveMore(
+        state, dvr, hideProtected, onProtected = onToggleProtected, onRefresh = onReload, onActivity = onOpenRecordingActivity,
+        onCleanup = { controller.stop() }, onCaptions = onCaptions, onMute = controller::toggleMute,
+        onInfo = onInfo,
+    ))), onClose = { moreOpen = false })
+
     if (searchOpen) {
         AlertDialog(
             onDismissRequest = { searchOpen = false },
@@ -1843,6 +2096,13 @@ private fun WideLiveTvBrowser(
         return
     }
 
+    if (encore && channels.isEmpty()) {
+        RequestInitialFocus(viewFocus, enabled = state.channels.isEmpty() && state.busy)
+        if (state.busy) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(state.message, style = type.primary) }
+        else if (state.channels.isEmpty()) EncoreMessage(state.message, "Try again", onReload)
+        else EncoreMessage("No channel matches.", "Show every channel", onClearFilters, arrives = false)
+        return
+    }
     if (channels.isEmpty()) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             // In tabletop the picture is already drawn above the hinge.
@@ -1873,13 +2133,33 @@ private fun WideLiveTvBrowser(
             controller.watch(channel)
         }
     }
-    val paging = LiveTvGuidePaging(
-        canEarlier = canGuideEarlier,
-        canLater = canGuideLater,
-        onEarlier = onGuideEarlier,
-        onNow = onGuideNow,
-        onLater = onGuideLater,
-    )
+    if (encore) {
+        if (browse == LiveTvBrowseView.Guide) LiveTvTelevisionGrid(
+            state = state, channels = channels, now = now, guideWindowStart = guideWindowStart, paging = paging,
+            playingChannelId = state.watching?.id, marks = dvr.marks, onAiring = selectAiring, onFuture = onDetail,
+            guideFocusTarget = guideFocusTarget, guideAnchorTime = guideAnchorTime, onGuideNavigation = { target, anchor -> moved(target.channelId); onGuideNavigation(target, anchor) },
+            onFocusedChannel = focusReported, onToolbarBoundary = { viewFocus.requestFocus() },
+            modifier = Modifier.fillMaxSize(),
+        ) else Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            val shown = state.watching ?: focused
+            val firstAction = remember { FocusRequester() }
+            EncoreWatchPane(
+                firstAction,
+                state, shown, shown?.let { controller.airing(it, now) }?.now, now, dvr, playerSurface,
+                onFullscreen = onFullscreen, onWatch = selectAiring, onStop = { controller.stop() }, onOffer = controller::watchOffered,
+                onRecord = onRecord, onStopRecording = onStopRecording, modifier = Modifier.width(520.dp),
+            )
+            ClearOfEdge {
+                LiveTvOnNowList(
+                    channels = channels, controller = controller, now = now, watchingChannelId = state.watching?.id,
+                    focusedChannelId = focusedChannelId, onFocused = focusReported, onSelect = selectAiring,
+                    // By position, Left would find the toolbar from the first rows.
+                    modifier = Modifier.weight(1f).focusProperties { onExit = { if (requestedFocusDirection == FocusDirection.Left) runCatching { firstAction.requestFocus() } } },
+                )
+            }
+        }
+        return
+    }
 
     // Tabletop: under the toolbar, what is on and the guide or On now list.
     if (tabletopPicture != null) {
@@ -2244,11 +2524,11 @@ private fun LiveTvStatusLine(message: String) {
 }
 
 /** While a channel plays normally there is nothing to say. */
-private const val LIVE_TV_STEADY_MESSAGE = "Playing live"
+internal const val LIVE_TV_STEADY_MESSAGE = "Playing live"
 
 /** The television grid, sized from the width it is actually given. */
 @Composable
-private fun LiveTvTelevisionGrid(
+internal fun LiveTvTelevisionGrid(
     state: LiveTvPlayerState,
     channels: List<LiveTvChannel>,
     now: Long,
@@ -2264,9 +2544,11 @@ private fun LiveTvTelevisionGrid(
     onFocusedChannel: (LiveTvChannel) -> Unit,
     onToolbarBoundary: () -> Unit,
     modifier: Modifier = Modifier,
+    inspected: LiveTvGuideFocusTarget? = null,
+    bar: (@Composable (@Composable () -> Unit) -> Unit)? = null,
 ) {
     BoxWithConstraints(modifier) {
-        val dimensions = LiveTvGridMetrics.forTelevision(maxWidth)
+        val dimensions = if (LocalEncoreTv.current || LocalEncoreTouch.current) encoreGuideDimensions(maxWidth) else LiveTvGridMetrics.forTelevision(maxWidth)
         val window = remember(guideWindowStart) {
             LiveTvGuideWindow(
                 guideWindowStart,
@@ -2294,18 +2576,20 @@ private fun LiveTvTelevisionGrid(
             onAiring = onAiring,
             onFuture = onFuture,
             dpadNavigation = true,
+            inspected = inspected,
             navigationTarget = guideFocusTarget,
             navigationAnchorTime = guideAnchorTime,
             onNavigationState = onGuideNavigation,
             onFocus = { channel, _ -> onFocusedChannel(channel) },
             onToolbarBoundary = onToolbarBoundary,
+            bar = bar,
             modifier = Modifier.fillMaxSize(),
         )
     }
 }
 
 @Composable
-private fun LiveTvOnNowList(
+internal fun LiveTvOnNowList(
     channels: List<LiveTvChannel>,
     controller: LiveTvPlayer,
     now: Long,
@@ -2314,11 +2598,21 @@ private fun LiveTvOnNowList(
     onFocused: (LiveTvChannel) -> Unit,
     onSelect: (LiveTvChannel) -> Unit,
     modifier: Modifier = Modifier,
+    onInspect: ((LiveTvChannel) -> Unit)? = null,
+    inspectedId: String? = null,
 ) {
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     val requesters = remember { mutableMapOf<String, FocusRequester>() }
     var pendingRequester by remember { mutableStateOf<FocusRequester?>(null) }
+    // The list takes focus when it opens and moves it only while it has it:
+    // turning Favorites on from the toolbar used to throw focus down here.
+    val encore = LocalEncoreTv.current
+    val touch = LocalEncoreTouch.current
+    val listHoldsFocus = remember { booleanArrayOf(false) }
+    val heldFocus = remember(channels) { listHoldsFocus[0] }
+    var arrived by remember { mutableStateOf(false) }
     LaunchedEffect(channels, focusedChannelId, pendingRequester) {
+        if (arrived && !heldFocus && !listHoldsFocus[0]) return@LaunchedEffect
         val index = channels.indexOfFirst { it.id == focusedChannelId }
         if (index < 0) return@LaunchedEffect
         val requester = requesters[channels[index].id]
@@ -2326,6 +2620,7 @@ private fun LiveTvOnNowList(
             listState.scrollToItem(index)
         } else {
             requester.requestFocus()
+            arrived = true
         }
     }
     val remoteWork = rememberCoroutineScope()
@@ -2336,7 +2631,13 @@ private fun LiveTvOnNowList(
         val index = channels.indexOfFirst { "live-channel:" + it.id == key }
         if (index >= 0) remoteWork.launch { listState.scrollToItem(index) }
     }
-    LazyColumn(modifier, state = listState, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    LazyColumn(modifier.onFocusChanged { listHoldsFocus[0] = it.hasFocus }.then(
+        // Encore's list is one stop beside the picture: it is entered on the channel last in focus.
+        if (encore) Modifier.focusProperties { onEnter = { if (requestedFocusDirection == FocusDirection.Right) requesters[focusedChannelId]?.requestFocus() } }.focusGroup() else Modifier,
+    ), state = listState,
+        verticalArrangement = Arrangement.spacedBy(if (encore) 5.dp else if (touch) 4.dp else 2.dp),
+        contentPadding = PaddingValues(bottom = if (encore) EncoreTvBottom else if (touch) 16.dp + encoreCovered() else 0.dp),
+    ) {
         items(channels, key = { it.id }) { channel ->
             val requester = remember(channel.id) { FocusRequester() }
             DisposableEffect(channel.id, requester) {
@@ -2347,14 +2648,30 @@ private fun LiveTvOnNowList(
                     if (pendingRequester === requester) pendingRequester = null
                 }
             }
-            LiveTvBrowserRow(
+            val rowAction = Modifier.remoteAction("live-channel:" + channel.id, channel.title, enabled = channel in semanticChannels, deferred = { action -> if (action.type != "select") null else RemoteDeferredEffect(RemoteDeferredBinding(semanticScope, controller.remoteOwnerToken, channel.id), { semanticNavigation?.scope == semanticScope }, { check -> controller.admitRemoteChannel(channel, check) }) }) { if (channel.watchable) { onSelect(channel); RemoteOutcome.Applied } else RemoteOutcome.Unavailable }
+            val rowModifier = rowAction.focusRequester(requester)
+            if (onInspect != null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    EncoreChannelRow(
+                        channel, controller.stationLogo(channel), controller.airing(channel, now), now, watching = (inspectedId ?: watchingChannelId) == channel.id,
+                        onSelect = { onInspect(channel) }, modifier = Modifier.focusRequester(requester)
+                            .onFocusChanged { if (it.isFocused) onFocused(channel) }
+                            .semantics { selected = (inspectedId ?: watchingChannelId) == channel.id },
+                        couch = false, canInspect = true,
+                    )
+                }
+                if (channel.watchable) EncoreIconButton(Icons.Filled.PlayArrow, "Watch ${channel.guide_name} live", { onSelect(channel) }, rowAction)
+            } else if (encore || touch) EncoreChannelRow(
+                channel, controller.stationLogo(channel), controller.airing(channel, now), now, watchingChannelId == channel.id,
+                onSelect = { onSelect(channel) }, modifier = rowModifier.onFocusChanged { if (it.isFocused) onFocused(channel) }, couch = encore,
+            ) else LiveTvBrowserRow(
                 channel = channel,
                 logo = controller.stationLogo(channel),
                 airing = controller.airing(channel, now),
                 watching = watchingChannelId == channel.id,
                 onFocused = { onFocused(channel) },
                 onSelect = { onSelect(channel) },
-                modifier = Modifier.remoteAction("live-channel:" + channel.id, channel.title, enabled = channel in semanticChannels, deferred = { action -> if (action.type != "select") null else RemoteDeferredEffect(RemoteDeferredBinding(semanticScope, controller.remoteOwnerToken, channel.id), { semanticNavigation?.scope == semanticScope }, { check -> controller.admitRemoteChannel(channel, check) }) }) { if (channel.watchable) { onSelect(channel); RemoteOutcome.Applied } else RemoteOutcome.Unavailable }.focusRequester(requester),
+                modifier = rowModifier,
             )
         }
     }
@@ -2451,10 +2768,11 @@ private fun LiveTvFocusedProgramme(
     val type = LiveTvTypography.current()
     if (eyebrow && channel != null) {
         Text(
-            "FOCUSED · ${channel.guide_number} ${channel.guide_name}" +
+            // Only a remote has a focus to name; a finger chose this one.
+            (if (currentFormFactor() == FormFactor.Television) "FOCUSED · " else "") + "${channel.guide_number} ${channel.guide_name}" +
                 (selectedProgramme?.let { " · ${liveTvTime(it.start)}–${liveTvTime(it.end)}" } ?: ""),
             style = type.eyebrow,
-            color = MaterialTheme.colorScheme.primary,
+            color = if (LocalEncoreTouch.current) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -2558,6 +2876,9 @@ private fun LiveTvOverlay(
     neighbours: List<LiveTvChannel>,
     onSelect: (LiveTvChannel) -> Unit,
     paused: Boolean,
+    muted: Boolean,
+    /** False while one channel replaces another, which only Encore under a finger draws this over. */
+    playing: Boolean,
     temporaryGuide: Boolean,
     showingInfo: Boolean,
     moreOpen: Boolean,
@@ -2567,6 +2888,7 @@ private fun LiveTvOverlay(
     onGuide: () -> Unit,
     onChannels: () -> Unit,
     onTogglePause: () -> Unit,
+    onToggleMute: () -> Unit,
     onInfo: () -> Unit,
     onCaptions: () -> Unit,
     onMore: () -> Unit,
@@ -2575,11 +2897,7 @@ private fun LiveTvOverlay(
     onLayout: (TvLiveLayout) -> Unit,
     onFuture: (LiveTvChannel, LiveTvProgramme) -> Unit,
     guideWindowStart: Long,
-    onGuideEarlier: () -> Unit,
-    onGuideNow: () -> Unit,
-    onGuideLater: () -> Unit,
-    canGuideEarlier: Boolean,
-    canGuideLater: Boolean,
+    paging: LiveTvGuidePaging,
     guideFocusTarget: LiveTvGuideFocusTarget?,
     guideAnchorTime: Long?,
     onGuideNavigation: (LiveTvGuideFocusTarget, Long?) -> Unit,
@@ -2599,17 +2917,90 @@ private fun LiveTvOverlay(
         info?.let { LiveTvPlaybackInformation(it, onClosePanel, stripPinned, onToggleStrip, onPin) }
         return
     }
+    val encore = LocalEncoreTv.current
+    val touch = LocalEncoreTouch.current
+    val guideFocus = remember { FocusRequester() }
+    val pagingFocus = remember { FocusRequester() }
+    val closeFocus = remember { FocusRequester() }
+    val guideGrid: @Composable (Modifier) -> Unit = { at ->
+        BoxWithConstraints(at) {
+            val dimensions = if (encore || LocalEncoreTouch.current) encoreGuideDimensions(maxWidth) else LiveTvGridMetrics.forTelevision(maxWidth)
+            val window = remember(guideWindowStart) {
+                LiveTvGuideWindow(
+                    guideWindowStart,
+                    guideWindowStart +
+                        LiveTvGridMetrics.TELEVISION_VISIBLE_SLOTS *
+                        LiveTvGuideReducer.SLOT_SECONDS,
+                )
+            }
+            val grid = remember(guide, neighbours, window, now, dimensions) {
+                LiveTvGuideReducer.gridLayout(
+                    guide = guide,
+                    channels = neighbours,
+                    window = window,
+                    now = now,
+                    pxPerSlot = dimensions.slotWidth.value,
+                )
+            }
+            LiveTvGuideGrid(
+                extraRemoteKeys = if (encore) emptyList() else listOf("live-guide:close"),
+                layout = grid,
+                slots = remember(window) { LiveTvGuideReducer.gridSlots(window) },
+                playingChannelId = channel?.id,
+                dimensions = dimensions,
+                marks = dvr.marks,
+                now = now,
+                paging = paging,
+                onAiring = onSelect,
+                onFuture = onFuture,
+                dpadNavigation = true,
+                navigationTarget = guideFocusTarget,
+                navigationAnchorTime = guideAnchorTime,
+                onNavigationState = onGuideNavigation,
+                pagingFocus = pagingFocus,
+                abovePaging = closeFocus.takeUnless { encore },
+                bar = if (!touch) null else ({ content ->
+                    EncoreGuideBar("Guide", EncoreGuideSize(
+                        "Hide guide", up = false,
+                        Modifier.focusRequester(closeFocus).remoteAction("live-guide:close", "Hide guide") { onClosePanel(); RemoteOutcome.Applied }, onClosePanel,
+                    ), content = content)
+                }),
+                // Its hours are written for the page, not for a moving picture.
+                modifier = Modifier.fillMaxSize().then(if (touch) Modifier.background(tv.plurx.app.ui.theme.Bg, encoreCorner(16.dp)) else Modifier),
+            )
+        }
+    }
     val remoteTune = LocalRemoteLiveTune.current
     val previousChannel = LiveTvGuideReducer.adjacent(neighbours.filter { it.watchable }.map { it.id }, channel?.id, -1)?.let { id -> neighbours.firstOrNull { it.id == id } }
     val nextChannel = LiveTvGuideReducer.adjacent(neighbours.filter { it.watchable }.map { it.id }, channel?.id, 1)?.let { id -> neighbours.firstOrNull { it.id == id } }
+    if (encore || touch) return EncoreLiveTvOverlay(
+        channel = channel, airing = airing, now = now, paused = paused, muted = muted, playing = playing,
+        recording = channel?.let { dvrRecordingContext(dvr, it, airing.now, now) },
+        panel = when { temporaryGuide -> EncoreOverlayPanel.Guide; moreOpen -> EncoreOverlayPanel.More; else -> null },
+        fromInfo = returnToInfo, guide = guideGrid,
+        onTogglePause = onTogglePause, onToggleMute = onToggleMute, onCaptions = onCaptions, onStop = onStop, onGuide = onGuide, onLeaveFullscreen = onChannels,
+        onInfo = { returnToInfo = false; onInfo() }, onMore = onMore, onDismissMore = onDismissMore,
+        more = buildList {
+            fun choice(key: String, label: String, detail: String? = null, act: () -> Unit) = add(RemoteChoice(key, label, false, detail) { act(); RemoteOutcome.Applied })
+            // Under a finger it has a control of its own.
+            if (encore) choice("captions", "Captions", act = onCaptions)
+            previousChannel?.let { choice("previous", "Previous channel", it.title) { onSelect(it) } }
+            nextChannel?.let { choice("next", "Next channel", it.title) { onSelect(it) } }
+            choice("report", "Report a problem") { tv.plurx.app.diagnostics.openDiagnosticReport("playback", null, null) }
+            choice("leave", "Leave Live TV", "Stops the channel", onLeave)
+        },
+    )
     if (!temporaryGuide && !moreOpen) RemoteOrder(buildList {
         add("live-overlay:guide"); add("live-overlay:channels"); add("live-overlay:playing"); add("live-overlay:captions")
         if (previousChannel != null) add("live-overlay:previous")
         if (nextChannel != null) add("live-overlay:next")
     })
-    val guideFocus = remember { FocusRequester() }
     val type = LiveTvTypography.current()
-    RequestInitialFocus(if (returnToInfo) infoFocus else guideFocus, enabled = !temporaryGuide && !showingInfo && !moreOpen)
+    // The guide closes to the button that opened it, whatever was opened before it.
+    if (temporaryGuide) returnToInfo = false
+    // Not keyed on More: its menu is a window of its own and hands focus back
+    // to More, which asking again here took away.
+    RequestInitialFocus(if (returnToInfo) infoFocus else guideFocus, enabled = !temporaryGuide)
     Column(
         Modifier
             .fillMaxSize()
@@ -2687,54 +3078,11 @@ private fun LiveTvOverlay(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(Modifier.weight(1f))
-                        TextButton(modifier = Modifier.remoteAction("live-guide:close", "Close guide") { onClosePanel(); RemoteOutcome.Applied }, onClick = onClosePanel, compact = true) {
+                        TextButton(modifier = Modifier.focusRequester(closeFocus).focusProperties { down = pagingFocus; left = pagingFocus }.remoteAction("live-guide:close", "Close guide") { onClosePanel(); RemoteOutcome.Applied }, onClick = onClosePanel, compact = true) {
                             Text("Close", style = type.primary)
                         }
                     }
-                    BoxWithConstraints(Modifier.weight(1f)) {
-                        val dimensions = LiveTvGridMetrics.forTelevision(maxWidth)
-                        val window = remember(guideWindowStart) {
-                            LiveTvGuideWindow(
-                                guideWindowStart,
-                                guideWindowStart +
-                                    LiveTvGridMetrics.TELEVISION_VISIBLE_SLOTS *
-                                    LiveTvGuideReducer.SLOT_SECONDS,
-                            )
-                        }
-                        val grid = remember(guide, neighbours, window, now, dimensions) {
-                            LiveTvGuideReducer.gridLayout(
-                                guide = guide,
-                                channels = neighbours,
-                                window = window,
-                                now = now,
-                                pxPerSlot = dimensions.slotWidth.value,
-                            )
-                        }
-                        LiveTvGuideGrid(
-                            extraRemoteKeys = listOf("live-guide:close"),
-                            layout = grid,
-                            slots = remember(window) { LiveTvGuideReducer.gridSlots(window) },
-                            playingChannelId = channel?.id,
-                            dimensions = dimensions,
-                            marks = dvr.marks,
-                            now = now,
-                            paging = LiveTvGuidePaging(
-                                canEarlier = canGuideEarlier,
-                                canLater = canGuideLater,
-                                onEarlier = onGuideEarlier,
-                                onNow = onGuideNow,
-                                onLater = onGuideLater,
-                            ),
-                            onAiring = onSelect,
-                            onFuture = onFuture,
-                            dpadNavigation = true,
-                            navigationTarget = guideFocusTarget,
-                            navigationAnchorTime = guideAnchorTime,
-                            onNavigationState = onGuideNavigation,
-                            onToolbarBoundary = { guideFocus.requestFocus() },
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
+                    guideGrid(Modifier.weight(1f))
                 }
             }
             LinearProgressIndicator(
@@ -2819,6 +3167,7 @@ private fun LiveTvPlayerSurface(
     captionInsets: androidx.compose.foundation.layout.PaddingValues = androidx.compose.foundation.layout.PaddingValues(),
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
+    HdrPicture(controller.player)
     AndroidView(
         factory = { context ->
             PlayerView(context).apply {

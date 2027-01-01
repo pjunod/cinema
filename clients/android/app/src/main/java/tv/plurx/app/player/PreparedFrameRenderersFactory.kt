@@ -14,11 +14,16 @@ import java.nio.ByteBuffer
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
@@ -32,7 +37,23 @@ internal class PreparedFrameRenderersFactory(
     context: Context,
     private val continuousOutput: ContinuousOutputEvidence? = null,
     private val videoDecoderEvidence: VideoDecoderEvidence? = null,
+    /** Asked on the playback thread for each sound format a selection considers. */
+    private val refusesTunneling: ((Format) -> Boolean)? = null,
+    private val playbackThread: PlaybackThread,
 ) : DefaultRenderersFactory(context) {
+    override fun buildAudioRenderers(
+        context: Context, extensionRendererMode: Int, mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean, audioSink: AudioSink, eventHandler: Handler,
+        eventListener: AudioRendererEventListener, out: ArrayList<Renderer>,
+    ) {
+        if (extensionRendererMode != EXTENSION_RENDERER_MODE_OFF) {
+            super.buildAudioRenderers(context, extensionRendererMode, mediaCodecSelector,
+                enableDecoderFallback, audioSink, eventHandler, eventListener, out)
+            return
+        }
+        out.add(PlurxAudioRenderer(context, codecAdapterFactory, mediaCodecSelector,
+            enableDecoderFallback, eventHandler, eventListener, audioSink, refusesTunneling ?: { false }))
+    }
     override fun getCodecAdapterFactory(): MediaCodecAdapter.Factory {
         val original = super.getCodecAdapterFactory()
         return continuousOutput?.let { ContinuousCodecAdapterFactory(original, it) } ?: original
@@ -64,7 +85,9 @@ internal class PreparedFrameRenderersFactory(
             .setEnableDurationToProgressUs(false)
         out.add(PreparedFrameVideoRenderer(builder, continuousOutput, videoDecoderEvidence))
     }
-    override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink? {
+    override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink? =
+        buildEvidenceSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)?.let(playbackThread::watch)
+    private fun buildEvidenceSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink? {
         val evidence = continuousOutput ?: return super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)
         val outputProvider = ContinuousAudioTrackProvider(evidence)
         val sink = DefaultAudioSink.Builder(context)
@@ -98,8 +121,68 @@ internal class PreparedFrameRenderersFactory(
 }
 
 /**
- * Every notice of [listener] passed on, with [released] run before a released
- * sound track is.
+ * The largest FLAC block [streamInfo] allows, stored without compression, or
+ * null when it is not a FLAC header. Fragmented MP4 states no sample size, so
+ * Media3 leaves the decoder's own input buffer: 32 KiB on Android's FLAC
+ * decoder, where a 24-bit 7.1 block of 4096 samples is about twice that and
+ * ends playback (`InsufficientCapacityException`, API 37, 2026-12-28).
+ */
+internal fun flacMaxInputSize(streamInfo: ByteArray?): Int? {
+    // "fLaC", a four-byte block header, then STREAMINFO.
+    if (streamInfo == null || streamInfo.size < 8 + 34 ||
+        String(streamInfo, 0, 4, Charsets.ISO_8859_1) != "fLaC") return null
+    fun byte(at: Int) = streamInfo[8 + at].toInt() and 0xff
+    val blockSamples = (byte(2) shl 8) or byte(3)
+    val channels = ((byte(12) shr 1) and 0x07) + 1
+    val bits = (((byte(12) and 0x01) shl 4) or (byte(13) shr 4)) + 1
+    if (blockSamples == 0) return null
+    // A stereo difference channel carries one more bit per sample; the rest is
+    // room for the frame and subframe headers and the checksums.
+    return blockSamples * channels * ((bits + 7) / 8) + blockSamples / 8 + 256
+}
+
+/**
+ * Media3's sound renderer, except that it gives a FLAC decoder room for a
+ * whole block ([flacMaxInputSize]), and does not offer tunnelling for a
+ * format whose tunnelled start is known to fail here ([refuses]).
+ *
+ * Media3 asks each renderer what it supports, and tunnels only what they all
+ * support, before it opens anything. Turning the request off once the tracks
+ * are known is too late: on a Ugoos AM9 Pro (2026-12-26) the tunnelled output
+ * was opened and closed again 0.2 s later, and sound written to it in that
+ * time would have taken the device's audio down.
+ */
+internal class PlurxAudioRenderer(
+    context: Context,
+    codecAdapterFactory: MediaCodecAdapter.Factory,
+    mediaCodecSelector: MediaCodecSelector,
+    enableDecoderFallback: Boolean,
+    eventHandler: Handler?,
+    eventListener: AudioRendererEventListener?,
+    audioSink: AudioSink,
+    private val refuses: (Format) -> Boolean,
+) : MediaCodecAudioRenderer(context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback,
+    eventHandler, eventListener, audioSink) {
+    override fun getCodecMaxInputSize(
+        codecInfo: MediaCodecInfo, format: Format, streamFormats: Array<Format>,
+    ): Int {
+        val known = super.getCodecMaxInputSize(codecInfo, format, streamFormats)
+        if (format.sampleMimeType != MimeTypes.AUDIO_FLAC) return known
+        return streamFormats.mapNotNull { flacMaxInputSize(it.initializationData.firstOrNull()) }
+            .fold(known, ::maxOf)
+    }
+
+    override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int {
+        val support = super.supportsFormat(mediaCodecSelector, format)
+        if (RendererCapabilities.getTunnelingSupport(support) == RendererCapabilities.TUNNELING_NOT_SUPPORTED ||
+            !refuses(format)) return support
+        return support and RendererCapabilities.TUNNELING_SUPPORT_MASK.inv()
+    }
+}
+
+/**
+ * Every notice of [listener] passed on, with [opened] run before an opened
+ * sound track is, and [released] before a released one.
  *
  * Each one is written out. `object : AudioSink.Listener by listener` forwards
  * only the interface's abstract members: Media3 declares the rest as Java
@@ -110,7 +193,11 @@ internal class PreparedFrameRenderersFactory(
  * advance, a change in what the output can play. Nothing failed; the app
  * never heard.
  */
-internal fun forwardingSinkListener(listener: AudioSink.Listener, released: () -> Unit): AudioSink.Listener =
+internal fun forwardingSinkListener(
+    listener: AudioSink.Listener,
+    opened: () -> Unit = {},
+    released: () -> Unit,
+): AudioSink.Listener =
     object : AudioSink.Listener {
         override fun onPositionDiscontinuity() = listener.onPositionDiscontinuity()
         override fun onPositionAdvancing(playoutStartSystemTimeMs: Long) =
@@ -123,8 +210,10 @@ internal fun forwardingSinkListener(listener: AudioSink.Listener, released: () -
         override fun onOffloadBufferFull() = listener.onOffloadBufferFull()
         override fun onAudioSinkError(audioSinkError: Exception) = listener.onAudioSinkError(audioSinkError)
         override fun onAudioCapabilitiesChanged() = listener.onAudioCapabilitiesChanged()
-        override fun onAudioTrackInitialized(audioTrackConfig: AudioSink.AudioTrackConfig) =
+        override fun onAudioTrackInitialized(audioTrackConfig: AudioSink.AudioTrackConfig) {
+            opened()
             listener.onAudioTrackInitialized(audioTrackConfig)
+        }
         override fun onAudioTrackReleased(audioTrackConfig: AudioSink.AudioTrackConfig) {
             released()
             listener.onAudioTrackReleased(audioTrackConfig)

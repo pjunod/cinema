@@ -38,6 +38,7 @@ Two rounds of performance work, each with its plan, review, and response.
 | [ADAPTIVE-PLAYBACK-DELIVERY.md](ADAPTIVE-PLAYBACK-DELIVERY.md) | Authoritative ordinary VOD V1–V5 OPEN/CLOSED source list; separate R1 recovery, later M0–M7 generality and final acceptance. | open |
 | [ADAPTIVE-PLAYBACK-COPY-START-REVIEW.md](ADAPTIVE-PLAYBACK-COPY-START-REVIEW.md) · [source manifest](ADAPTIVE-PLAYBACK-COPY-START-REVIEW-SOURCE.json) | Accepted Opus copy-start decisions, committed per-state cleanup, emitted task semantics, source pins and remaining unrun coverage. | open |
 | [ADAPTIVE-RESOURCE-CUSTODY.md](ADAPTIVE-RESOURCE-CUSTODY.md) | Local custody storage, live-close restrictions, startup refusal and backup/recovery limits. | open |
+| [ADAPTIVE-RESOURCE-ENDED-OUTPUT.md](ADAPTIVE-RESOURCE-ENDED-OUTPUT.md) | Which output of an ended container or boot the next start removes, what stays held, and the container restart tests. | open |
 | [ADAPTIVE-PLAYBACK-RESOURCE-ACCEPTANCE.md](ADAPTIVE-PLAYBACK-RESOURCE-ACCEPTANCE.md) | Required workload, lifecycle, cluster, platform and latency evidence for adaptive resource management. | open |
 | [ADAPTIVE-PLAYBACK-RESOURCE-REVIEW.md](ADAPTIVE-PLAYBACK-RESOURCE-REVIEW.md) | Fable 5.1 findings, dispositions, reviewed hashes and remaining acceptance. | done |
 | [ADAPTIVE-PLAYBACK-RESOURCE-PLAN.md](ADAPTIVE-PLAYBACK-RESOURCE-PLAN.md) | How every playback pipeline learns per-node capacity, preserves owned resources, and uses eligible cluster workers before quality fallback. | open |

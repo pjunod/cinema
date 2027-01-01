@@ -1184,6 +1184,17 @@ async fn processed_cache_args_match_the_destination_window_encoder() {
         };
         assert_eq!(flag("-compression_level"), compression);
         assert_eq!(flag("-color_trc"), Some(transfer));
+        // What the independent-segments claim rests on, beside one encoder
+        // per window: a closed group as long as the segment, unreordered.
+        let frames = encoding.grid.frames_per_segment.to_string();
+        assert!(encoding.segments_start_closed());
+        assert_eq!(flag("-flags"), Some("+cgop"));
+        assert_eq!(flag("-g"), Some(frames.as_str()));
+        assert_eq!(flag("-bf"), Some("0"));
+        assert_eq!(
+            flag("-force_key_frames"),
+            Some(format!("expr:eq(mod(n,{frames}),0)").as_str())
+        );
     }
 }
 
@@ -1914,6 +1925,7 @@ printf '%s\n' '{}'
         materialize_budget: Duration::from_secs(30),
         report_revision: AtomicU64::new(0),
         published_receipt: std::sync::Mutex::new(None),
+        title_pairing: plurx_core::transcode::dv_processing::DvTitlePairing::Unproven,
     });
     let mut resources = TranscodeResourceEstimate::of(&plan, &Workload::of(file, 64));
     resources.hardware_slot = true;

@@ -10,10 +10,14 @@ struct ServerOwner {
 }
 impl ServerOwner {
     fn serve(observation: Arc<crate::StartupObservationHttp>, router: axum::Router) -> Self {
+        // Before the spawn: a client may connect before the task is polled.
+        observation
+            .activate(router)
+            .expect("fixture router activation");
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             observation
-                .serve_normal(router, async move {
+                .serve_activated(async move {
                     let _ = stopped.await;
                 })
                 .await
@@ -97,7 +101,7 @@ async fn actual_nonowner_b(
     let worker_address = worker_listener.local_addr().expect("worker address");
     let fixture = real_receiver_fixture_at(
         address,
-        SourceFixtureMode::Copy,
+        SourceFixtureMode::RangeCopy,
         worker_listener,
         fixture_body_budget,
     )

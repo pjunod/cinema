@@ -83,6 +83,7 @@ async fn overview_pace_churn_and_causes_follow_known_attempts() {
     let path = directory.path().join("activity.db");
     let store = SqliteStore::open(&path).expect("store");
     let connection = rusqlite::Connection::open(&path).expect("fixture connection");
+    seed_file_at(1, &connection);
     let now = 100 * 24 * 60 * MINUTE;
     // (kind, node, outcome, finished, failed job code + updated time)
     type Attempt<'a> = (&'a str, &'a str, &'a str, i64, Option<(&'a str, i64)>);
@@ -850,11 +851,17 @@ fn file_store() -> (tempfile::TempDir, SqliteStore, rusqlite::Connection) {
 
 /// File 1, at the revision (size 100, mtime 10) most requests here name.
 fn seed_file_one(db: &rusqlite::Connection) {
-    db.execute_batch(
+    seed_file_at(10, db);
+}
+
+/// File 1 at `mtime`; [`fragment_job`] names it at 1. A failed build of a
+/// file the catalogue does not hold at that revision is not counted.
+fn seed_file_at(mtime: i64, db: &rusqlite::Connection) {
+    db.execute_batch(&format!(
         "INSERT INTO libraries (id, name, kind, paths) VALUES (1, 'films', 'movies', '[]');
          INSERT INTO items (id, library_id, kind, title, sort_title) VALUES (1, 1, 'movie', 'one', 'one');
-         INSERT INTO files (id, item_id, path, size, mtime) VALUES (1, 1, '/one.mkv', 100, 10);",
-    )
+         INSERT INTO files (id, item_id, path, size, mtime) VALUES (1, 1, '/one.mkv', 100, {mtime});",
+    ))
     .expect("seed file");
 }
 
@@ -1133,6 +1140,7 @@ async fn retry_count_leaves_out_kinds_without_retry_and_live_retries() {
 #[tokio::test]
 async fn a_fragment_failure_is_retried_and_superseded_by_a_later_request() {
     let (_directory, store, db) = file_store();
+    seed_file_at(1, &db);
     let now = 100 * 24 * 60 * MINUTE;
     let failed = seeded_job(
         &store,
@@ -1461,6 +1469,7 @@ async fn budget_cause(store: &SqliteStore, now: i64) -> (i64, i64) {
 #[tokio::test]
 async fn a_fragment_failure_is_not_superseded_by_a_request_for_other_work() {
     let (_directory, store, db) = file_store();
+    seed_file_at(1, &db);
     let now = 100 * 24 * 60 * MINUTE;
     let failed = seeded_job(
         &store,

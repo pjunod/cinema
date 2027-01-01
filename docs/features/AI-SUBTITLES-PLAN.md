@@ -159,10 +159,25 @@ The automatic re-verify after boot works: `refresh_local` → `requalify_accepte
   so each pull request leaves every client working. The new start keeps the
   request-identity idempotency that the existing starts use.
 
+#### Learners
+
+A learner runs no AI subtitle work (owner, 2026-12-19; design in
+[Architecture](../ARCHITECTURE.md)). A voter's next viewer start, heartbeat or
+60-second sweep moves an operation targeted at a learner to itself.
+
+During a rolling upgrade, a learner upgraded first refuses this work until the
+voters follow. If no voter qualifies (out of maintenance, model verified, source
+readable), captions stop and Activity shows the preparation blocked: verify the
+model on a voter in Settings → AI subtitles. A text translation queued for a
+learner before this rule stays there: cancel it in Activity and retry.
+
 ### 3.4 Quality
 
 - Speech detection (whisper.cpp's Silero VAD) runs before decoding, so
-  silence and music produce no cues.
+  silence and music produce no cues. Detection alone lets some music and
+  noise through, and the recognizer then names the sound (`*music*`,
+  `(laughing)`). A cue that holds only such labels is left out; speech beside
+  a label and sung words are kept.
 - More threads: the worker takes its CPU budget from software admission
   instead of the hard-coded 2.
 - GPU: a Vulkan variant of the engine for the nodes' Intel and AMD iGPUs,
@@ -228,10 +243,11 @@ All routes are under `/api/v1`. All take a signed-in user, and `who` decides whe
 - **`Operation`** is `{id, route, state: "queued"|"working"|"complete"|"failed"|"stopped",
   ready_to_ms, duration_ms, progress, reason, track_index: n|null, spoken_language}`.
   - `ready_to_ms` is how far ahead the cues are ready. It draws the green mark on the timeline.
+  - On the text route, work starts at the viewer's position, follows each heartbeat, and wraps to the beginning once it reaches the end. In a cues response, `ready_from_ms`–`ready_to_ms` is the unbroken run of finished cues that reaches into the requested window, so it can start mid-film. Several viewers of one job take turns, a slice each. If the source track must first be extracted, `POST` answers at once with `queued` and `preparing_source`; the receipt is durable, and any later read of the operation resumes the extraction if the node that started it is gone. One node at a time holds a short claim on that work. If the extraction fails, an `auto` operation continues on the audio (its `route` becomes `audio`) and a `text` operation fails; either outcome is recorded on the receipt. A start still being prepared counts as one of its user's two jobs until its viewer leaves.
   - `track_index` is set once the stored track exists. Clients then select that index as an ordinary subtitle track and stop reading cues.
 - **`PUT /ai-subtitles/operations/{id}/viewer`** with `{position_ms, playback_rate}` is the viewer heartbeat (the demand), sent every 10 s while the entry is selected. A seek past `ready_to_ms` moves the work to the new position. `DELETE` on the same route releases it.
 - **`GET /ai-subtitles/operations/{id}`** reads the current account’s exact operation independently of its subtitle-language preference.
-- **`GET /ai-subtitles/operations/{id}/cues?from_ms&to_ms`** returns `{cues: [{start_ms, end_ms, text}], ready_to_ms, state}`. It is the one in-progress reader for both routes. For the audio route the server reads the asset segments behind it, under the existing lease and attestation rules. For the text route it reads the partial text cues.
+- **`GET /ai-subtitles/operations/{id}/cues?from_ms&to_ms`** returns `{cues: [{start_ms, end_ms, text}], ready_to_ms, state}`. It is the one in-progress reader for both routes. For the audio route the server reads the asset segments behind it, under the existing lease and attestation rules, and fills the parts no segment covers yet with the provisional first captions, which never move `ready_to_ms`. For the text route it reads the partial text cues.
 - **`POST /ai-subtitles/operations/{id}/stop`** stops subtitles for this viewer. The other viewers and the durable finish demand keep their own work. **`DELETE /files/{id}/subtitles/{index}`** deletes a stored AI track; that is the ⋯ Delete. Ahead-of-time work skips that media revision after deletion. A new explicit request can recreate the track. "Redo at Best" is a `POST` with `quality: "best"` and `route: "audio"`.
 - **Stored tracks.** A stored AI track carries `ai: true` in the file's `subtitle_streams`. Clients show the AI badge from that field, and the title is the language name, such as "English".
 - **Settings.** `GET /ai-subtitles/settings` returns the document, its `revision` and `readiness`:
@@ -275,6 +291,9 @@ deploys the effort's landing.
   survives a restart.
 - After a plurxd restart, every node that was ready is still ready, with no
   admin action.
+- A translation in progress continues after an upgrade. It waits for the new
+  build's model self-test; the model digest and adapter contract, not the
+  server executable, decide whether its finished cues still apply.
 - Silence and music produce no cues on the qualification fixtures.
 - A 5.1 film starts live translation without `source_clock_unsupported`.
 

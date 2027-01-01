@@ -230,12 +230,13 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # stays on the two-carrier compile pool.
     HEAVY_CLASS_ROUTE = "[ci-fleet-plurx-heavy-v1]"
     HEAVY_CLASS_JOBS = frozenset({"check", "rust_compile", "cluster_daemon", "probe", "rust_units_baseline",
-                                  "worker_control_proof", "web_layout"})
+                                  "worker_control_proof", "web_layout", "lint"})
     COMPILE_ROUTE = "[ci-nonvoter-compile-amd64]"
     COMPILE_JOBS = frozenset({"rust_units_archive"})
     # Jobs that size Cargo from their verified container instead of pinning
     # CARGO_BUILD_JOBS=1 (docs/ci/RUST-GATE-IMAGE.md).
     SIZED_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
+                            (".forgejo/workflows/lint.yml", "lint"),
                             (".forgejo/workflows/effort-ci.yml", "rust_compile"),
                             (".forgejo/workflows/rust-gate-image.yml", "probe"),
                             (".forgejo/workflows/rust-units.yml", "rust_units_archive"),
@@ -255,12 +256,22 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                            (".forgejo/workflows/ci.yml", "web_layout")})
     GATE_CAPS = {**CAPS, "--memory": "16g", "--memory-swap": "16g"}
     GATE_EFFECTIVE = {**EFFECTIVE, "memory.max": "17179869184"}
+    # The manual lint run takes one Clippy driver at a time: the largest needs about 7 GiB, so
+    # 10 GiB holds it. CI Fleet's catalog gives its VM 2 GiB more (docs/ci/GENERAL-LANE-IMAGE.md).
+    LINT_JOB = (".forgejo/workflows/lint.yml", "lint")
+    LINT_CAPS = {**CAPS, "--memory": "10g", "--memory-swap": "10g", "--cpus": "3", "--cpuset-cpus": "0-2"}
+    LINT_EFFECTIVE = {**EFFECTIVE, "memory.max": "10737418240", "cpu.max": "300000 100000",
+                      "cpuset.cpus.effective": "0-2"}
     # The Rust unit archive job has two routes, and a repository variable picks one: the compile
     # pool with the bounds above, or a VM the AWS overflow scaler launches for that one job, with
     # its own. The job's runner label, its container, the bounds it checks and the runner pool it
     # insists on all read that variable, from `vars` (a needed job's output in `runs-on` would
     # make the forge fail the whole run when that job fails).
     ARCHIVE_JOB = (".forgejo/workflows/rust-units.yml", "rust_units_archive")
+    # On the compile pool its container names no CPUs: the CPU quota is the bound, and the
+    # runner's slice says which CPUs. Fixed to 0-3, a host's two or three builds shared four.
+    POOL_ARCHIVE_CAPS = {flag: value for flag, value in CAPS.items() if flag != "--cpuset-cpus"}
+    POOL_ARCHIVE_EFFECTIVE = {name: value for name, value in EFFECTIVE.items() if name != "cpuset.cpus.effective"}
     ARCHIVE_SWITCH = "vars.RUST_UNITS_ARCHIVE == 'aws'"
     ARCHIVE_RUNS_ON = ("${{ fromJSON(" + ARCHIVE_SWITCH + " && '[\"ci-nonvoter-archive-amd64\"]'"
                        " || '[\"ci-nonvoter-compile-amd64\"]') }}")
@@ -353,13 +364,19 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         jobs.extend((".forgejo/workflows/rust-units.yml", name,
                      self.job(".forgejo/workflows/rust-units.yml", name))
                     for name in ("rust_units_archive", "rust_units_baseline"))
+        jobs.append((".forgejo/workflows/lint.yml", "lint",
+                     self.job(".forgejo/workflows/lint.yml", "lint")))
         return jobs
 
     def caps_of(self, path, name):
-        return self.GATE_CAPS if (path, name) in self.GATE_JOBS else self.CAPS
+        return (self.GATE_CAPS if (path, name) in self.GATE_JOBS
+                else self.LINT_CAPS if (path, name) == self.LINT_JOB
+                else self.POOL_ARCHIVE_CAPS if (path, name) == self.ARCHIVE_JOB else self.CAPS)
 
     def effective_of(self, path, name):
-        return self.GATE_EFFECTIVE if (path, name) in self.GATE_JOBS else self.EFFECTIVE
+        return (self.GATE_EFFECTIVE if (path, name) in self.GATE_JOBS
+                else self.LINT_EFFECTIVE if (path, name) == self.LINT_JOB
+                else self.POOL_ARCHIVE_EFFECTIVE if (path, name) == self.ARCHIVE_JOB else self.EFFECTIVE)
 
     def verifier(self, job, package=False):
         steps = job.split("    steps:\n", 1)[1]
@@ -483,8 +500,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                                              "publish_main"})
                     if (path, name) in self.SIZED_JOBS:
                         self.assertNotIn("CARGO_BUILD_JOBS:", header)
-                        profile = (" --profile archive" if (path, name) == self.ARCHIVE_JOB
-                                   else " --profile check" if name in {"rust_compile", "probe"} else "")
+                        profile = (" --profile archive" if name in {"rust_units_archive", "rust_units_baseline"}
+                                   else " --profile check" if name in {"rust_compile", "probe", "lint"} else "")
                         self.assertIn("      - name: Size Cargo parallelism from the container's limits\n"
                                       f"        run: python3 scripts/ci-cargo-jobs{profile} >> \"$GITHUB_ENV\"\n", job)
                     elif name not in {"publish_main", "worker_control_proof"}:
@@ -499,9 +516,29 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(started)
                     script = script.replace("memory.max=17179869184 ", "memory.max=21474836480 ")
+                if (path, name) == self.LINT_JOB:
+                    # The same check with lint's own memory and CPU bounds, and no other difference.
+                    result, started = self.run_verifier(script, values=self.LINT_EFFECTIVE)
+                    self.assertEqual((result.returncode, started), (0, True), result.stderr)
+                    result, started = self.run_verifier(script)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(started)
+                    lint_bounds = ("memory.max=10737418240 memory.swap.max=0 "
+                                   "'cpu.max=300000 100000' cpuset.cpus.effective=0-2 ")
+                    self.assertEqual(script.count(lint_bounds), 1)
+                    script = script.replace(lint_bounds, "memory.max=21474836480 memory.swap.max=0 "
+                                                         "'cpu.max=400000 100000' cpuset.cpus.effective=0-3 ")
+                if (path, name) == self.ARCHIVE_JOB:
+                    # Any CPUs its slice allows, and no other difference.
+                    self.assertNotIn("cpuset", script)
+                    result, started = self.run_verifier(script, values={**self.EFFECTIVE,
+                                                                        "cpuset.cpus.effective": "4-7"})
+                    self.assertEqual((result.returncode, started), (0, True), result.stderr)
+                    script = script.replace("'cpu.max=400000 100000' ",
+                                            "'cpu.max=400000 100000' cpuset.cpus.effective=0-3 ")
                 scripts.append(script)
-        self.assertEqual(len(scripts), 18)
-        self.assertEqual(len(set(scripts)), 1, "all eighteen routes must execute the same actual cgroup checks")
+        self.assertEqual(len(scripts), 19)
+        self.assertEqual(len(set(scripts)), 1, "all nineteen routes must execute the same actual cgroup checks")
 
     def test_the_archive_vm_route_has_its_own_exact_bounds_and_the_same_check(self):
         path, name = self.ARCHIVE_JOB
@@ -516,6 +553,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         self.assertEqual([a.split()[0] for a, _ in differing], ["runs-on:", "options:", "for", "want=none"])
         # Each route's checked values are its container's options, not a second set of numbers.
         for caps, effective in ((self.CAPS, self.EFFECTIVE), (self.GATE_CAPS, self.GATE_EFFECTIVE),
+                                (self.LINT_CAPS, self.LINT_EFFECTIVE),
                                 (self.ARCHIVE_CAPS, self.ARCHIVE_EFFECTIVE)):
             self.assertEqual(effective, {
                 "memory.max": str(int(caps["--memory"].removesuffix("g")) * 1024**3), "memory.swap.max": "0",
@@ -601,7 +639,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
             effective = self.effective_of(path, name)
             # The other size of the pool's two containers is refused as well.
             other = (self.EFFECTIVE if effective is self.GATE_EFFECTIVE else self.GATE_EFFECTIVE)["memory.max"]
-            for values in [{**effective, **change} for change in (*changes, {"memory.max": other})]:
+            for values in [{**effective, **change} for change in (*changes, {"memory.max": other})
+                           if change.keys() <= effective.keys()]:
                 with self.subTest(workflow=path, job=name, effective=values):
                     result, started = self.run_verifier(script, values=values)
                     self.assertNotEqual(result.returncode, 0)

@@ -155,6 +155,11 @@ fn an_upgrade_is_scheduled_only_by_its_own_sessions_first_frame() {
 #[test]
 fn a_busy_reconstruction_slot_holds_the_waiting_upgrade_without_running_it() {
     let (_, session, incarnation) = waiting(81);
+    // An Automatic upgrade may find a peer with a slot, so it is not held.
+    assert!(!hold_while_reconstruction_busy(81, &session, &incarnation));
+    if let Some(Entry::Waiting { intent, .. }) = lock().get_mut(&session) {
+        intent.auto_policy = false;
+    }
     // Another viewer or generation proves nothing about this session.
     assert!(!hold_while_reconstruction_busy(82, &session, &incarnation));
     assert!(!hold_while_reconstruction_busy(
@@ -390,6 +395,28 @@ fn a_skipped_upgrade_explains_only_its_own_generation_until_release_or_replaceme
     assert!(processing_skip(&session, &generation).is_none());
 }
 
+#[test]
+fn a_scan_without_full_layer_detail_has_a_distinct_status() {
+    let (_, session, generation) = waiting(94);
+    let (_, run) = take_on_first_frame(94, &session).expect("first frame");
+    let message = "No consistent full layer";
+    run.skipped(&crate::transcode::vod_refusal_error(
+        crate::transcode::NO_FEL_CODE,
+        message,
+    ));
+    drop(run);
+    let status = enhancement_status(&session, &generation).expect("scan result");
+    assert_eq!(status.stage, "declined");
+    assert_eq!(status.reason_code.as_deref(), Some("dv_no_full_layer"));
+    assert_eq!(status.reason.as_deref(), Some(message));
+    assert_eq!(
+        processing_skip(&session, &generation)
+            .expect("the scan explains the unused layer")
+            .reason,
+        message
+    );
+}
+
 /// An EL pairing refusal reaches the viewer's status typed: its own reason
 /// code and the readable sentence, not the generic decline.
 #[test]
@@ -409,6 +436,28 @@ fn a_pairing_refusal_declines_with_its_own_reason_code() {
         status.reason.as_deref(),
         Some("renderer could not pair the base and enhancement layers frame for frame")
     );
+    // Playback info's FEL row reads `processing_skip`: the same sentence, and
+    // never the internal refusal tag.
+    assert_eq!(
+        processing_skip(&session, &generation)
+            .expect("the refusal explains the unused enhancement")
+            .reason,
+        "renderer could not pair the base and enhancement layers frame for frame"
+    );
+
+    // The trial window's own wrapper keeps its sentence and drops the tag.
+    let (_, session, generation) = waiting(9301);
+    let (_, run) = take_on_first_frame(9301, &session).expect("first frame");
+    run.skipped(&format!(
+        "processed window refused: {}",
+        crate::transcode::vod_refusal_error("vod_decoder_plan_refused", "no decoder fits")
+    ));
+    drop(run);
+    let shown = "processed window refused: no decoder fits";
+    let status = enhancement_status(&session, &generation).expect("declined status");
+    assert_eq!(status.reason.as_deref(), Some(shown));
+    let skip = processing_skip(&session, &generation).expect("skip reason");
+    assert_eq!(skip.reason, shown);
 
     let (_, session, generation) = waiting(92);
     let (_, run) = take_on_first_frame(92, &session).expect("first frame");
@@ -416,6 +465,118 @@ fn a_pairing_refusal_declines_with_its_own_reason_code() {
     drop(run);
     let status = enhancement_status(&session, &generation).expect("declined status");
     assert_eq!(status.reason_code.as_deref(), Some("declined"));
+
+    // A refusal that names no Dolby Vision fallback stays a generic decline,
+    // and is untagged in both places too.
+    let (_, session, generation) = waiting(93);
+    let (_, run) = take_on_first_frame(93, &session).expect("first frame");
+    run.skipped(&crate::transcode::vod_refusal_error(
+        "vod_dv_planning_invalid",
+        "the Dolby Vision plan does not fit this source",
+    ));
+    drop(run);
+    let status = enhancement_status(&session, &generation).expect("declined status");
+    assert_eq!(status.reason_code.as_deref(), Some("declined"));
+    assert_eq!(
+        status.reason.as_deref(),
+        Some("the Dolby Vision plan does not fit this source")
+    );
+    assert_eq!(
+        processing_skip(&session, &generation).map(|skip| skip.reason),
+        status.reason
+    );
+}
+
+/// An engine attestation's refusal names the font, rule or library file it
+/// stopped on. That is for the log: the viewer reads the sentence a refused
+/// start gives for the same code, in both places a reason is shown.
+#[test]
+fn an_unattested_engine_never_names_a_server_path_to_the_viewer() {
+    let refusal = crate::transcode::vod_refusal_error(
+        "vod_engine_unattested",
+        "Fontconfig rules and resolved font files could not be attested: \
+         /srv/fonts/Face.ttf changed while it was being attested",
+    );
+    let ApiError::Typed { message, .. } =
+        super::super::create::session_start_error(95, refusal.clone())
+    else {
+        panic!("not a typed refusal");
+    };
+    for (file, reason, shown) in [
+        (95, refusal.clone(), message.clone()),
+        (
+            96,
+            format!("processed window refused: {refusal}"),
+            format!("processed window refused: {message}"),
+        ),
+    ] {
+        let (_, session, generation) = waiting(file);
+        let (_, run) = take_on_first_frame(file, &session).expect("first frame");
+        run.skipped(&reason);
+        drop(run);
+        let status = enhancement_status(&session, &generation).expect("declined status");
+        assert_eq!(status.reason.as_deref(), Some(shown.as_str()));
+        let skip = processing_skip(&session, &generation).expect("skip reason");
+        assert_eq!(skip.reason, shown);
+    }
+}
+
+/// A failed encoder's or renderer's refusal carries the tool's own stderr, and
+/// an untagged system error can name the file it failed on. The viewer reads
+/// what failed and never a server path, whichever way the reason is tagged.
+#[test]
+fn a_failed_media_tool_never_shows_the_viewer_its_log_or_a_server_path() {
+    use crate::transcode::{vod_refusal_error, with_helper_log};
+    use plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE;
+    let log = Some("/opt/plurx/ffmpeg: error while loading shared libraries: libva.so.2");
+    let withheld = "this server could not prepare the enhanced stream; its log names the cause";
+    for (file, reason, shown) in [
+        (
+            97,
+            with_helper_log(
+                "processed window refused: DV encoder failed: exit status: 127",
+                log,
+            ),
+            "processed window refused: DV encoder failed: exit status: 127",
+        ),
+        (
+            98,
+            vod_refusal_error(
+                EL_PAIRING_REFUSAL_CODE,
+                with_helper_log("unmatched BL/EL PTS/duration at 24000/1001", log),
+            ),
+            "unmatched BL/EL PTS/duration at 24000/1001",
+        ),
+        (
+            99,
+            "processed window refused: No such file or directory (os error 2) at path \
+             \"/srv/cache/.tmpA1\""
+                .to_owned(),
+            withheld,
+        ),
+        (
+            101,
+            "the probe stopped at stream 0\n/srv/media/Film.mkv: denied".to_owned(),
+            withheld,
+        ),
+        (
+            100,
+            vod_refusal_error(
+                "vod_source_rescan_required",
+                "the source could not be held: opening /srv/media/Film.mkv: denied",
+            ),
+            withheld,
+        ),
+    ] {
+        let (_, session, generation) = waiting(file);
+        let (_, run) = take_on_first_frame(file, &session).expect("first frame");
+        run.skipped(&reason);
+        drop(run);
+        let status = enhancement_status(&session, &generation).expect("declined status");
+        assert_eq!(status.reason.as_deref(), Some(shown));
+        let skip = processing_skip(&session, &generation).expect("skip reason");
+        assert_eq!(skip.reason, shown);
+    }
 }
 
 #[test]
@@ -540,7 +701,7 @@ fn a_fel_offer_requires_a_reachable_materialized_switch_interval() {
         Some(12_000..19_000)
     );
     assert_eq!(fel_offer_interval(16_001, 12_000, android), None);
-    assert_eq!(fel_offer_head_start_ms(Some(ClientPlatform::Web)), None);
+    assert_eq!(fel_offer_head_start_ms(Some(ClientPlatform::Linux)), None);
     assert_eq!(fel_offer_head_start_ms(None), None);
 }
 
@@ -561,6 +722,26 @@ fn an_apple_fel_offer_waits_until_the_viewer_is_inside_prepared_media() {
         assert!(proved.contains(&viewer), "{viewer} outside {proved:?}");
     }
     assert_eq!(fel_offer_interval(10_007, 6_006, apple), None);
+}
+
+/// 2026-12-30: Safari was offered a FEL successor with one entry rendered. It
+/// re-aimed 3 and 4 times and switched after 31 s and 88 s.
+#[test]
+fn a_browser_fel_offer_waits_until_its_aim_is_inside_prepared_media() {
+    use super::{fel_offer_head_start_ms, fel_offer_interval};
+
+    // `PREPARED_CHASE_LEAD_MS` and `PREPARED_BUFFER_LEAD_MS` in the player.
+    const AIM_MS: i64 = 3_000;
+    const BUFFER_MS: i64 = 2_000;
+    let web = fel_offer_head_start_ms(Some(crate::playback_control::ClientPlatform::Web))
+        .expect("browser runway");
+    // The staged entry was 6.006 s and the viewer was at 4.99 s.
+    assert_eq!(fel_offer_interval(4_990, 6_006, web), None);
+    for viewer in [6_006, 8_000, 10_006] {
+        let proved = fel_offer_interval(viewer, 6_006, web).expect("offered");
+        assert!(proved.contains(&(viewer + AIM_MS)), "{viewer}: {proved:?}");
+        assert!(proved.contains(&(viewer + AIM_MS + BUFFER_MS)));
+    }
 }
 
 #[test]
@@ -601,6 +782,496 @@ fn an_upgrade_displaced_by_another_preparation_waits_for_the_free_slot() {
     run.wait_again(intent);
     drop(run);
     assert!(!is_waiting(&session) && !is_running(&session));
+}
+
+/// What the peers a trial selected answer, in place of the Linux-only
+/// placement ([`super::stage_remote_fel_after_capacity_refusal`]).
+#[derive(Clone)]
+pub(in crate::http::hls) enum PeerAnswer {
+    Staged,
+    /// The worker ran the trial and could not produce the recipe.
+    RecipeUnverified,
+    /// The worker had no room after all.
+    Refused,
+    /// The attempt failed and its close was never confirmed.
+    LeftOpen(plurx_core::playback_principal::PlaybackPrincipal),
+}
+
+/// Peers that answer `answer`, and the ones each trial selected.
+pub(in crate::http::hls) struct AnsweringPeers<'a> {
+    pub(in crate::http::hls) answer: PeerAnswer,
+    pub(in crate::http::hls) asked: &'a std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl PeerStage for AnsweringPeers<'_> {
+    async fn stage(
+        &self,
+        ask: PeerAsk<'_>,
+    ) -> Result<super::super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
+        let PeerAsk { run, workers, .. } = ask;
+        self.asked
+            .lock()
+            .expect("asked")
+            .push(workers.iter().map(|peer| peer.node_id.clone()).collect());
+        match &self.answer {
+            PeerAnswer::Staged => Ok(super::super::preparation::PreparationStageOutcome::Staged),
+            PeerAnswer::RecipeUnverified => {
+                assert!(recipe_unverified(Some("processed_recipe_unverified")));
+                run.recipe_refused(workers[0].worker);
+                Err("the worker could not verify the recipe".into())
+            }
+            PeerAnswer::Refused => Err(DeferredFelPeerFailure::AdmissionRefused(
+                "the worker is full".into(),
+            )),
+            PeerAnswer::LeftOpen(principal) => {
+                run.peer_request_opened(PeerRequest {
+                    key: plurx_core::store::adaptive_resource_attempts::RequestKey {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        request_incarnation_id: uuid::Uuid::new_v4(),
+                    },
+                    principal: principal.clone(),
+                    expires: peer_request_expiry(std::time::Instant::now()),
+                });
+                Err("the attempt was not confirmed closed".into())
+            }
+        }
+    }
+}
+
+fn waiting_memory(session: &str) -> SharedCapacityMemory {
+    match lock().get(session) {
+        Some(Entry::Waiting { memory, .. }) => Arc::clone(memory),
+        _ => panic!("the upgrade waits"),
+    }
+}
+
+/// `passed` goes by for everything the waiting upgrade is spacing out.
+pub(in crate::http::hls) fn time_passes(session: &str, passed: std::time::Duration) {
+    let earlier = |at: &mut std::time::Instant| {
+        *at = at.checked_sub(passed).expect("a time still ahead");
+    };
+    if let Some(Entry::Waiting {
+        capacity: Some(wait),
+        ..
+    }) = lock().get_mut(session)
+    {
+        earlier(&mut wait.not_before);
+    }
+    let memory = waiting_memory(session);
+    let mut memory = memory.lock().expect("memory");
+    memory.next_trial.iter_mut().for_each(earlier);
+    memory
+        .workers
+        .iter_mut()
+        .for_each(|known| earlier(&mut known.ask_after));
+    if let Some(request) = memory.open_request.as_mut() {
+        earlier(&mut request.expires);
+    }
+}
+
+#[test]
+fn only_an_unproduced_recipe_counts_against_a_worker() {
+    assert!(recipe_unverified(Some("processed_recipe_unverified")));
+    for passing in [
+        Some("processed_worker_capacity"),
+        Some("processed_cleanup_pending"),
+        None,
+    ] {
+        assert!(!recipe_unverified(passing), "{passing:?}");
+    }
+}
+
+/// One peer's refusal does not end the trial once its attempt is closed; one
+/// that may still be running does. Either way the reason keeps its kind.
+#[test]
+fn only_a_closed_refusal_lets_the_trial_ask_the_next_peer() {
+    use crate::media_sessions::{
+        ADAPTIVE_PROCESSED_CAPACITY_REFUSED as CAPACITY,
+        ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED as UNVERIFIED,
+    };
+    use std::ops::ControlFlow;
+    let (_, session, incarnation) = waiting(75);
+    let (_intent, run) = take_on_rendering(75, &session, &incarnation).expect("due");
+    let ask = |code, settled| {
+        let peer = crate::media_pool::DeferredFelPeer {
+            node_id: "peer".to_owned(),
+            worker: uuid::Uuid::new_v4(),
+            room: crate::media_pool::PeerRoom::Free,
+        };
+        let error = ApiError::typed(StatusCode::SERVICE_UNAVAILABLE, code, "refused");
+        let (goes_on, refusal) = match after_peer_failure(&run, &peer, error, settled) {
+            ControlFlow::Continue(refusal) => (true, refusal),
+            ControlFlow::Break(refusal) => (false, refusal),
+        };
+        let after = |seconds| {
+            let at = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            run.memory().may_ask(peer.worker, at)
+        };
+        assert!(
+            !after(0) && after(301),
+            "{code}: it waits, but not for good"
+        );
+        (
+            goes_on,
+            matches!(refusal, DeferredFelPeerFailure::AdmissionRefused(_)),
+            matches!(refusal, DeferredFelPeerFailure::Unverified(_)),
+            !after(16),
+        )
+    };
+    // (next peer asked, admission reason, unverified reason, long wait)
+    assert_eq!(ask(CAPACITY, true), (true, true, false, false));
+    assert_eq!(ask(UNVERIFIED, true), (true, false, true, true));
+    assert_eq!(ask(CAPACITY, false), (false, true, false, false));
+    assert_eq!(ask(UNVERIFIED, false), (false, false, true, true));
+    assert_eq!(
+        ask("processed_cleanup_pending", false),
+        (false, false, true, false)
+    );
+}
+
+/// Let the waiting upgrade look for room at the next exchange, one look
+/// spacing later.
+pub(in crate::http::hls) fn make_look_due(session: &str) {
+    match lock().get(session) {
+        Some(Entry::Waiting {
+            capacity: Some(_), ..
+        }) => {}
+        _ => panic!("the upgrade waits for capacity"),
+    }
+    time_passes(session, CAPACITY_LOOK_SPACING);
+}
+
+/// 2026-12-30: a film resumed on Apple TV was refused because another play
+/// held the CPU threads, and stayed on the ordinary picture for good.
+#[test]
+fn a_capacity_refusal_waits_with_its_reason_for_as_long_as_the_session_plays() {
+    let (_, session, incarnation) = waiting(77);
+    for expected in [15, 30, 60, 120, 240, 300, 300] {
+        let (intent, run) = take_on_rendering(77, &session, &incarnation).expect("due");
+        run.trial_started();
+        let trial = enhancement_status(&session, &incarnation).expect("running");
+        assert_eq!(trial.stage, "preparing");
+        assert_eq!(
+            (trial.reason_code, trial.reason),
+            (None, None),
+            "a started trial clears the reason of the wait before it"
+        );
+        assert_eq!(run.refused_here().as_secs(), expected);
+        run.capacity_busy("other work holds the threads");
+        assert_eq!(finish_upgrade_run(intent, run, CAPACITY_BUSY), "displaced");
+        // Neither exchange nor commit looks again before it is due.
+        assert!(take_on_rendering(77, &session, &incarnation).is_none());
+        assert!(take_on_first_frame(77, &session).is_none());
+        assert!(is_waiting(&session));
+        let status = enhancement_status(&session, &incarnation).expect("still pending");
+        assert_eq!(status.stage, "preparing");
+        assert_eq!(status.reason_code.as_deref(), Some("capacity_busy"));
+        assert_eq!(
+            status.reason.as_deref(),
+            Some("other work holds the threads")
+        );
+        let wire = status.owner_header().expect("bounded header");
+        assert_eq!(
+            EnhancementStatus::from_owner_wire(wire.as_bytes(), &incarnation),
+            Some(status)
+        );
+        // Nothing was refused for this play: a client must not read both
+        // "preparing" and "not used for this play".
+        assert!(processing_skip(&session, &incarnation).is_none());
+        make_look_due(&session);
+    }
+    // No busy spell ends the wait, however long ago it began.
+    if let Some(Entry::Waiting { registered, .. }) = lock().get_mut(&session) {
+        if let Some(old) = std::time::Instant::now().checked_sub(FIRST_FRAME_WINDOW * 60) {
+            *registered = old;
+        }
+    }
+    let (intent, run) = take_on_rendering(77, &session, &incarnation).expect("still waiting");
+    // A look that finds nobody free keeps the reason and starts no trial.
+    let looking = enhancement_status(&session, &incarnation).expect("looking");
+    assert_eq!(looking.reason_code.as_deref(), Some("capacity_busy"));
+    run.wait_for_capacity(intent);
+    assert!(is_waiting(&session));
+    make_look_due(&session);
+    // The session's release ends it, and the internal label is not recorded.
+    let (intent, run) = take_on_rendering(77, &session, &incarnation).expect("due");
+    cancel_for_session(&session);
+    run.capacity_busy("other work holds the threads");
+    assert_eq!(finish_upgrade_run(intent, run, CAPACITY_BUSY), "displaced");
+    assert!(!is_waiting(&session) && !is_running(&session));
+}
+
+#[test]
+fn a_quality_pick_during_a_wait_takes_the_slot_and_the_wait_goes_on() {
+    let (playback, session, incarnation) = waiting(74);
+    let (intent, run) = take_on_rendering(74, &session, &incarnation).expect("due");
+    run.capacity_busy("other work holds the threads");
+    finish_upgrade_run(intent, run, CAPACITY_BUSY);
+    make_look_due(&session);
+    // The viewer's own change holds the playback's one preparation slot.
+    let pick = super::super::preparation::begin_processed_upgrade(
+        &playback,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .expect("the slot is free");
+    assert!(take_on_rendering(74, &session, &incarnation).is_none());
+    assert!(is_waiting(&session));
+    drop(pick);
+    // A pick that lands during a look displaces it: the wait and its reason
+    // stay, and the next exchange looks again.
+    let (intent, run) = take_on_rendering(74, &session, &incarnation).expect("slot freed");
+    assert_eq!(finish_upgrade_run(intent, run, "cancelled"), "displaced");
+    let status = enhancement_status(&session, &incarnation).expect("still pending");
+    assert_eq!(status.reason_code.as_deref(), Some("capacity_busy"));
+    assert!(take_on_rendering(74, &session, &incarnation).is_some());
+}
+
+/// The cost of a wait: trials run on room that a look saw, at a growing
+/// spacing, or once per [`CAPACITY_RETRY_LONGEST`] when nobody has any.
+#[test]
+fn a_trial_runs_only_on_room_a_look_saw_or_when_none_has_asked_for_long() {
+    use crate::media_pool::PeerRoom::{self, Busy, Free};
+    let look = |slot: Option<&str>, permits_free: bool, peers: Option<PeerRoom>| CapacityLook {
+        slot_held: slot.map(str::to_owned),
+        permits_free,
+        peers,
+    };
+    let start = std::time::Instant::now();
+    let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
+    let local = |ask_busy_peers, room_seen| TrialPlan::Local {
+        ask_busy_peers,
+        room_seen,
+    };
+    let peers = |reason: &str, ask_busy_peers| TrialPlan::PeersOnly {
+        local_reason: reason.to_owned(),
+        ask_busy_peers,
+    };
+
+    // A first trial needs nothing known.
+    let mut memory = CapacityMemory::default();
+    assert_eq!(
+        memory.plan(look(None, true, None), start),
+        local(false, true)
+    );
+    // Another play's reconstruction holds the slot: a peer with room is asked
+    // at once, and a busy or absent one is not.
+    assert_eq!(
+        memory.plan(look(Some("slot"), true, Some(Free)), start),
+        peers("slot", false)
+    );
+    for nobody in [None, Some(Busy)] {
+        let mut memory = CapacityMemory::default();
+        assert_eq!(
+            memory.plan(look(Some("slot"), true, nobody), start),
+            TrialPlan::Wait("slot".to_owned())
+        );
+        // The first look starts the clock of the unconditional trial.
+        assert_eq!(memory.asked_at, Some(start));
+        assert_eq!(
+            memory.plan(look(Some("slot"), true, nobody), at(300)),
+            match nobody {
+                Some(_) => peers("slot", true),
+                None => TrialPlan::Wait("slot".to_owned()),
+            }
+        );
+    }
+
+    let mut memory = CapacityMemory {
+        refusals: 3,
+        asked_at: Some(start),
+        next_trial: Some(at(60)),
+        local_reason: Some("threads".to_owned()),
+        ..Default::default()
+    };
+    // Room that was there and refused: spaced, but a peer with room is not
+    // held back by it.
+    assert_eq!(
+        memory.plan(look(None, true, None), at(30)),
+        TrialPlan::Wait("threads".to_owned())
+    );
+    assert_eq!(
+        memory.plan(look(None, true, Some(Free)), at(30)),
+        peers("threads", false)
+    );
+    assert_eq!(
+        memory.plan(look(None, true, None), at(60)),
+        local(false, true)
+    );
+    // Nobody has room, then a peer does.
+    assert_eq!(
+        memory.plan(look(None, false, Some(Busy)), at(75)),
+        TrialPlan::Wait("threads".to_owned())
+    );
+    assert_eq!(
+        memory.plan(look(None, false, Some(Free)), at(90)),
+        peers("threads", false)
+    );
+    // The estimates have said no for long enough: ask for real.
+    assert_eq!(
+        memory.plan(look(None, false, Some(Busy)), at(300)),
+        local(true, false)
+    );
+
+    // A peer the last trial had no time for goes first, once it has room.
+    let mut memory = CapacityMemory {
+        peer_first: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        memory.plan(look(None, true, Some(Busy)), start),
+        local(false, true)
+    );
+    assert!(matches!(
+        memory.plan(look(None, true, Some(Free)), start),
+        TrialPlan::PeersOnly { .. }
+    ));
+    assert_eq!(
+        memory.plan(look(None, true, Some(Free)), start),
+        local(false, true)
+    );
+}
+
+/// Room that comes and goes but always refuses keeps the spacing its refusals
+/// earned, at a peer and here; the other place, and room that has refused
+/// nothing, is still tried on the first look that sees it.
+#[test]
+fn flapping_room_that_refuses_keeps_its_spacing() {
+    use crate::media_pool::PeerRoom::{Busy, Free};
+    let start = std::time::Instant::now();
+    let looks = || (0..120u64).map(|look| (look, look * 15));
+    let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
+    let expected = [0, 30, 60, 120, 240, 480, 780, 1080, 1380, 1680];
+
+    // Every other look sees room.
+    let peer = uuid::Uuid::new_v4();
+    let mut memory = CapacityMemory::default();
+    let mut asked = Vec::new();
+    for (look, seconds) in looks() {
+        let room = if look % 2 == 0 { Free } else { Busy };
+        let plan = memory.plan(
+            CapacityLook {
+                slot_held: Some("slot".to_owned()),
+                permits_free: true,
+                peers: memory.may_ask(peer, at(seconds)).then_some(room),
+            },
+            at(seconds),
+        );
+        if matches!(plan, TrialPlan::PeersOnly { .. }) {
+            asked.push(seconds);
+            memory.asked_at = Some(at(seconds));
+            memory.peer_failed(peer, at(seconds));
+        }
+    }
+    assert_eq!(asked, expected);
+    // Neither another peer nor this node waits for that one.
+    assert!(memory.may_ask(uuid::Uuid::new_v4(), at(1_690)));
+    let free_here = || CapacityLook {
+        slot_held: None,
+        permits_free: true,
+        peers: None,
+    };
+    assert_eq!(
+        memory.plan(free_here(), at(1_690)),
+        TrialPlan::Local {
+            ask_busy_peers: false,
+            room_seen: true
+        }
+    );
+
+    let mut memory = CapacityMemory::default();
+    let mut tried = Vec::new();
+    for (look, seconds) in looks() {
+        let plan = memory.plan(
+            CapacityLook {
+                slot_held: None,
+                permits_free: look % 2 == 0,
+                peers: None,
+            },
+            at(seconds),
+        );
+        if let TrialPlan::Local { room_seen, .. } = plan {
+            memory.asked_at = Some(at(seconds));
+            if room_seen {
+                tried.push(seconds);
+                memory.refused_here(at(seconds));
+            }
+        }
+    }
+    assert_eq!(tried, expected);
+}
+
+/// One such answer may be a slow cold trial, and the worker may be the only
+/// peer there is.
+#[test]
+fn a_worker_is_excluded_for_good_only_by_its_second_unproduced_recipe() {
+    let start = std::time::Instant::now();
+    let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
+    let (worker, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let mut memory = CapacityMemory::default();
+    assert!(memory.may_ask(worker, start));
+    memory.recipe_refused(worker, start);
+    assert!(!memory.may_ask(worker, at(299)));
+    assert!(memory.may_ask(worker, at(300)));
+    // A capacity refusal in between neither counts as one nor clears one.
+    memory.peer_failed(worker, at(300));
+    assert!(memory.may_ask(worker, at(315)));
+    memory.recipe_refused(worker, at(315));
+    assert!(!memory.may_ask(worker, at(86_400)));
+    assert!(memory.may_ask(other, start));
+}
+
+/// A pause or a seek away from the prepared switch is not a verdict: the
+/// upgrade waits for playback again. A renderer that was too slow is one.
+#[test]
+fn a_viewer_who_left_the_prepared_switch_is_offered_another() {
+    use super::super::preparation::{PreparationStageOutcome, PreparationStageRefusal};
+    let moved = PreparationStageOutcome::Refused(PreparationStageRefusal::FelViewerMoved);
+    let (_, session, incarnation) = waiting(73);
+    for _ in 0..MAX_VIEWER_MOVES {
+        let (intent, run) = take_on_rendering(73, &session, &incarnation).expect("playing");
+        let outcome = run.finish_staging(moved);
+        assert_eq!(finish_upgrade_run(intent, run, outcome), "displaced");
+        assert!(is_waiting(&session));
+        assert!(processing_skip(&session, &incarnation).is_none());
+    }
+    // Each attempt costs a trial, so they end.
+    let (intent, run) = take_on_rendering(73, &session, &incarnation).expect("the last attempt");
+    let outcome = run.finish_staging(moved);
+    assert_eq!(finish_upgrade_run(intent, run, outcome), "not_staged");
+    assert!(processing_skip(&session, &incarnation).is_some());
+
+    let (_, session, incarnation) = waiting(74);
+    let (intent, run) = take_on_rendering(74, &session, &incarnation).expect("playing");
+    let outcome = run.finish_staging(PreparationStageOutcome::Refused(
+        PreparationStageRefusal::FelRunwayUnavailable,
+    ));
+    assert_eq!(finish_upgrade_run(intent, run, outcome), "not_staged");
+    assert!(!is_waiting(&session));
+}
+
+#[test]
+fn only_a_jump_faster_than_playback_is_a_seek() {
+    use super::viewer_sought_forward;
+    let poll = std::time::Duration::from_millis(250);
+    assert!(!viewer_sought_forward(10_000, 10_250, poll));
+    assert!(!viewer_sought_forward(10_000, 10_500, poll), "double speed");
+    assert!(!viewer_sought_forward(10_000, 11_500, poll), "a correction");
+    assert!(!viewer_sought_forward(10_000, 9_000, poll), "backward");
+    assert!(viewer_sought_forward(10_000, 20_000, poll));
+    // The 10 s skip, however long staging had been running.
+    for seconds in [0, 5, 20] {
+        assert!(viewer_sought_forward(
+            10_000,
+            20_000 + seconds * 1_000,
+            std::time::Duration::from_secs(seconds as u64)
+        ));
+    }
+    // A slow poll is elapsed playback, not a seek.
+    assert!(!viewer_sought_forward(
+        10_000,
+        15_000,
+        std::time::Duration::from_secs(5)
+    ));
 }
 
 #[test]
@@ -743,7 +1414,11 @@ fn every_client_that_waits_for_a_runway_starts_rendering_it_early() {
     use crate::playback_control::ClientPlatform;
     use crate::transcode::Presentation;
 
-    for platform in [ClientPlatform::Android, ClientPlatform::Apple] {
+    for platform in [
+        ClientPlatform::Android,
+        ClientPlatform::Apple,
+        ClientPlatform::Web,
+    ] {
         assert!(renders_private_runway_early(
             Some(platform),
             Presentation::Vod,
@@ -755,7 +1430,7 @@ fn every_client_that_waits_for_a_runway_starts_rendering_it_early() {
             false
         ));
     }
-    for platform in [None, Some(ClientPlatform::Web), Some(ClientPlatform::Linux)] {
+    for platform in [None, Some(ClientPlatform::Linux)] {
         assert!(!renders_private_runway_early(
             platform,
             Presentation::Vod,
@@ -774,20 +1449,52 @@ fn an_upgrade_started_before_the_client_is_named_leaves_the_runway_lead() {
     use crate::transcode::Presentation::{Live, Vod};
 
     assert!(leaves_private_runway_lead(None, Vod, true, false));
-    for platform in [ClientPlatform::Android, ClientPlatform::Apple] {
+    for platform in [
+        ClientPlatform::Android,
+        ClientPlatform::Apple,
+        ClientPlatform::Web,
+    ] {
         assert!(leaves_private_runway_lead(Some(platform), Vod, true, false));
     }
     // A named client that never waits, a native split, a live presentation
     // and a node that primes nothing keep the ordinary start.
-    for platform in [ClientPlatform::Web, ClientPlatform::Linux] {
-        assert!(!leaves_private_runway_lead(
-            Some(platform),
-            Vod,
-            true,
-            false
-        ));
-    }
+    assert!(!leaves_private_runway_lead(
+        Some(ClientPlatform::Linux),
+        Vod,
+        true,
+        false
+    ));
     assert!(!leaves_private_runway_lead(None, Vod, true, true));
+    assert!(!leaves_private_runway_lead(
+        Some(ClientPlatform::Web),
+        Vod,
+        true,
+        true
+    ));
     assert!(!leaves_private_runway_lead(None, Live, true, false));
     assert!(!leaves_private_runway_lead(None, Vod, false, false));
+}
+
+/// A busy server and a viewer who skips are counted apart: waiting for room
+/// neither spends nor restores the attempts a moving viewer has left.
+#[test]
+fn a_wait_for_room_keeps_the_count_of_switches_the_viewer_left() {
+    use super::super::preparation::{PreparationStageOutcome, PreparationStageRefusal};
+    let moved = PreparationStageOutcome::Refused(PreparationStageRefusal::FelViewerMoved);
+    let (_, session, incarnation) = waiting(78);
+    for _ in 0..MAX_VIEWER_MOVES {
+        let (intent, run) = take_on_rendering(78, &session, &incarnation).expect("playing");
+        run.capacity_busy("other work holds the threads");
+        assert_eq!(finish_upgrade_run(intent, run, CAPACITY_BUSY), "displaced");
+        make_look_due(&session);
+        let (intent, run) = take_on_rendering(78, &session, &incarnation).expect("due");
+        run.trial_started();
+        let outcome = run.finish_staging(moved);
+        assert_eq!(finish_upgrade_run(intent, run, outcome), "displaced");
+        assert!(is_waiting(&session));
+    }
+    let (intent, run) = take_on_rendering(78, &session, &incarnation).expect("the last attempt");
+    let outcome = run.finish_staging(moved);
+    assert_eq!(finish_upgrade_run(intent, run, outcome), "not_staged");
+    assert!(processing_skip(&session, &incarnation).is_some());
 }

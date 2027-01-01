@@ -35,9 +35,22 @@ pub(crate) fn admission_charge(
 ) -> u64 {
     segment_window(file_size, duration_ms, audio_bits_per_second).saturating_mul(2)
 }
-/// The longest a segment may span, in seconds: a single fragment longer is
-/// `copy_target_exceeded`.
+/// The longest a segment may span, in seconds: video longer than that between
+/// two keyframes is [`KEYFRAMES_TOO_FAR`], and a segment that only its
+/// soundtrack makes longer is [`TARGET_EXCEEDED`].
 pub(crate) const SEGMENT_STRICT_MAX_SECONDS: u32 = 16;
+pub(crate) const KEYFRAMES_TOO_FAR: &str = "copy_keyframes_too_far";
+pub(crate) const TARGET_EXCEEDED: &str = "copy_target_exceeded";
+/// The code of a segment the kernel refused as over-long; None for any other
+/// refusal.
+fn over_long(error: &plurx_core::segplan::verified_copy::VerifiedCopyError) -> Option<String> {
+    use plurx_core::segplan::verified_copy::VerifiedCopyError as E;
+    match error {
+        E::VideoTargetExceeded => Some(KEYFRAMES_TOO_FAR.into()),
+        E::TargetExceeded => Some(TARGET_EXCEEDED.into()),
+        _ => None,
+    }
+}
 /// The bytes of one longest segment of the file at its own rate, capped at
 /// the segment byte ceiling. A size or duration that cannot describe the
 /// file is unknown, and a full segment is assumed: not positive, or a rate
@@ -128,6 +141,8 @@ pub(crate) struct ObservedCopySegment {
 }
 pub(crate) enum CopyMuxEvent {
     Init {
+        /// The canonical output's init before promotion, for the seal.
+        raw_canonical: Arc<Init>,
         canonical: Arc<Init>,
         av: Arc<Init>,
     },
@@ -230,7 +245,12 @@ impl ObservedCopyMux {
             pending_clock: VecDeque::new(),
             queued_bytes: 0,
             queued_fragments: 0,
-            tap: inspect_hevc.then(|| RangeTap::for_copy(video.promotes_parameter_sets())),
+            tap: inspect_hevc.then(|| {
+                RangeTap::for_copy(
+                    video.promotes_parameter_sets(),
+                    video.retains_hevc_parameter_sets(),
+                )
+            }),
             faults: SourceFaults::for_live_copy(),
             inspected: VecDeque::new(),
             inspection: None,
@@ -753,8 +773,13 @@ impl ObservedCopyMux {
             )
             .map_err(|error| format!("copy_kernel_init:{error:?}"))?,
         );
+        let raw_canonical = Arc::new(normalizers.raw_canonical_init().clone());
         self.normalizers = Some(normalizers);
-        events.push(CopyMuxEvent::Init { canonical, av });
+        events.push(CopyMuxEvent::Init {
+            raw_canonical,
+            canonical,
+            av,
+        });
         Ok(())
     }
     fn pair(&mut self, events: &mut Vec<CopyMuxEvent>) -> Result<(), String> {
@@ -863,6 +888,20 @@ impl ObservedCopyMux {
                     return Err(format!("copy_hdr10plus_untimed:{reason}"));
                 }
             }
+            // The tap shows the source with the record's sets written into
+            // every keyframe, so only the samples about to be served can say
+            // whether a seek to one finds the PPS it was coded with.
+            if self.inspect_hevc
+                && self.retain_parameter_sets
+                && !fmp4::hevc_entries_carry_pps(normalizers.av_init(), &av)
+                    .map_err(av_observation_error)?
+            {
+                tracing::warn!(
+                    target: "plurxd::transcode",
+                    "Source copy keeps changing parameter sets but serves a keyframe without its PPS"
+                );
+                return Err(refusal_code(self.faults.fault().is_none()));
+            }
             let av_video = normalizers.av_init().video().ok_or("copy_video_missing")?;
             let av_dts = av
                 .track(av_video.id)
@@ -889,11 +928,9 @@ impl ObservedCopyMux {
                 .as_mut()
                 .ok_or("copy_kernel_missing")?
                 .push(&canonical, clock, av, None)
-                .map_err(|error| match error {
-                    plurx_core::segplan::verified_copy::VerifiedCopyError::TargetExceeded => {
-                        "copy_target_exceeded".to_owned()
-                    }
-                    other => format!("copy_fragment_verification:{other:?}"),
+                .map_err(|error| {
+                    over_long(&error)
+                        .unwrap_or_else(|| format!("copy_fragment_verification:{error:?}"))
                 })?;
             if let Some(inspection) = inspection {
                 if self
@@ -987,11 +1024,8 @@ impl ObservedCopyMux {
             .take()
             .ok_or("copy_kernel_missing")?
             .finish()
-            .map_err(|error| match error {
-                plurx_core::segplan::verified_copy::VerifiedCopyError::TargetExceeded => {
-                    "copy_target_exceeded".to_owned()
-                }
-                other => format!("copy_finish:{other:?}"),
+            .map_err(|error| {
+                over_long(&error).unwrap_or_else(|| format!("copy_finish:{error:?}"))
             })?;
         self.outputs(segments, &mut events)?;
         if !self.row_inspections.is_empty() {
@@ -1938,7 +1972,9 @@ mod hold_tests {
 
     fn tapped(mux: &mut ObservedCopyMux) {
         mux.inspect_hevc = true;
-        mux.tap = Some(plurx_core::hevc_configuration::RangeTap::for_copy(false));
+        mux.tap = Some(plurx_core::hevc_configuration::RangeTap::for_copy(
+            false, false,
+        ));
         mux.tap_eof = false;
     }
 

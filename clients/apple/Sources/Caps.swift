@@ -374,10 +374,9 @@ enum Caps {
     /// so the server's lossless rung can keep a TrueHD or DTS-HD MA bed
     /// sample-exact: AVPlayer decodes FLAC 5.1/7.1 in HLS fMP4 at full channel
     /// count on tvOS (Bedroom Apple TV receipt, AUDIO-CARRIER-QUALIFICATION.md),
-    /// and FLAC itself stops at 8 channels. Only the tvOS build declares those
-    /// two layouts as tested; iOS has no receipt and keeps the lossy ladder.
-    /// The FLAC layout receipt is per platform build (see `audioSinks`), and
-    /// so is the tvOS-only 7.1.4 PCM sink that receives the object render.
+    /// and FLAC itself stops at 8 channels. iPhone and iPad play the same two
+    /// layouts (simulator receipt, same document) and fold them to their own
+    /// output. The 7.1.4 PCM sink that receives the object render is tvOS only.
     #if os(tvOS)
     static let isTVOS = true
     #else
@@ -408,7 +407,7 @@ enum Caps {
             sink("ac3", dolby, decodeLimit: 6),
             sink("eac3", dolby, objects: route.spatial),
             sink("alac", decoded),
-            sink("flac", decoded, decodeLimit: 8, tested: tvOS ? ["5.1(side)", "7.1"] : nil),
+            sink("flac", decoded, decodeLimit: 8, tested: ["5.1(side)", "7.1"]),
             sink("mp3", [32_000, 44_100, 48_000], decodeLimit: 2),
         ]
         if tvOS {
@@ -633,6 +632,13 @@ enum Caps {
             lastPreparation = nil
             lastSwitch = nil
         }
+    }
+
+    /// The display half of `snapshot`, spelled as its document spells it.
+    static var displayHDRClaim: DisplayHDRSource.Claim {
+        let hdr = displayIsHDR
+        return .init(hdr: hdr, dolbyVision: hdr && dolbyVisionIsAvailable
+            && VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC))
     }
 
     private static var dolbyVisionIsAvailable: Bool {

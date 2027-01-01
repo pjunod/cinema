@@ -122,7 +122,7 @@ async fn a_qualifier_run_writes_nothing_to_the_replicated_store() {
     let mut fixture =
         real_source_start_fixture_with(SourceFixtureMode::RangeDolbyVisionConverted, None).await;
     // Stops the roster heartbeat, the fixture's one periodic writer.
-    fixture.keep_fixture_membership_stable().await;
+    fixture.pause_membership_heartbeat().await;
     let state = (*fixture.state).clone();
     let admin = || {
         AdminUser(plurx_core::domain::User {

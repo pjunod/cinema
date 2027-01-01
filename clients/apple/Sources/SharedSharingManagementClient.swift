@@ -43,13 +43,13 @@ struct SharedSharingManagementClient {
         ReadAfterHTTP.bindCaptured(origin: auth.origin, token: auth.token, generation: auth.generation, to: &request)
         if let body {
             let data = try JSONEncoder().encode(body)
-            guard data.count <= 16_384 else { throw SharedSharingManagementError.invalid("Sharing update exceeds the server’s 16 KiB mutation limit. No request was sent.") }
+            guard data.count <= 131_072 else { throw SharedSharingManagementError.invalid("Sharing update exceeds the server’s 128 KiB mutation limit. No request was sent.") }
             request.httpBody = data; request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: transport, refuseRedirects: true); try requireCurrent()
         guard let http = response as? HTTPURLResponse, Session.shared.answered(http.url, for: url) else { throw APIError.badURL }
         if http.statusCode == 401 || http.statusCode == 403 { SharedSharingSecretDraft.retireAuthorization(generation: auth.generation) }
-        guard data.count <= ((path == "libraries" || path == "users" || path.hasSuffix("/assignments")) ? 4_194_304 : 131_072) else { throw APIError.badURL }
+        guard data.count <= ((path == "libraries" || path == "users" || path == "sharing/imports" || path.hasSuffix("/assignments")) ? 4_194_304 : 131_072) else { throw APIError.badURL }
         guard (200...299).contains(http.statusCode) else {
             struct Refusal: Decodable { let code: String; let message: String }
             if let refusal = try? JSONDecoder().decode(Refusal.self, from: data) { throw APIError.refused(status: http.statusCode, code: refusal.code, message: refusal.message, positionMs: nil) }
@@ -93,14 +93,17 @@ struct SharedSharingManagementClient {
               reply.next.map({ PlaybackFileContext.canonicalUUID($0) && $0 != after }) ?? true else { throw APIError.badURL }
         try reply.exports.forEach { try $0.validate() }; return (reply.exports, reply.next)
     }
-    func invite(libraries: [String], ttlSeconds: Int64 = 86400) async throws -> SharedSharingInvitation {
+    /// `olderRecipient`: the other Cinema refuses an invitation with more than four servers.
+    func invite(libraries: [String], ttlSeconds: Int64 = 86400, olderRecipient: Bool = false) async throws -> SharedSharingInvitation {
         try SharedSharingValidation.ids(libraries)
         guard !libraries.isEmpty, (1...604800).contains(ttlSeconds) else { throw APIError.badURL }
-        let row = try decode(SharedSharingInvitation.self, await request("sharing/invitations", method: "POST", body: ["library_ids": .array(libraries.map(SharedPlaybackJSON.string)), "ttl_seconds": .integer(ttlSeconds)]))
+        var body: [String: SharedPlaybackJSON] = ["library_ids": .array(libraries.map(SharedPlaybackJSON.string)), "ttl_seconds": .integer(ttlSeconds)]
+        if olderRecipient { body["older_recipient"] = .bool(true) }
+        let row = try decode(SharedSharingInvitation.self, await request("sharing/invitations", method: "POST", body: body))
         guard PlaybackFileContext.canonicalUUID(row.id), Self.validInvitation(row.invitation) else { throw APIError.badURL }; return row
     }
     private static func validInvitation(_ value: String) -> Bool {
-        PlaybackFileContext.matches(value, "^(cinema-share-v1:[A-Za-z0-9_-]{1,10923}|cinema-connect-v1:[A-Za-z0-9_-]{1,15000})$")
+        PlaybackFileContext.matches(value, "^(cinema-share-v1:[A-Za-z0-9_-]{1,32768}|cinema-connect-v1:[A-Za-z0-9_-]{1,65535})$")
     }
     private func invitation(_ value: String) throws -> SharedPlaybackJSON {
         guard Self.validInvitation(value) else { throw SharedSharingManagementError.invalid("Paste a valid Cinema invitation.") }; return .string(value)
@@ -161,7 +164,7 @@ struct SharedSharingManagementClient {
     }
     private func checked(_ data: Data) throws -> Connection {
         let row = try decode(Connection.self, data)
-        guard row.network.count <= 4, Set(row.network.map(\.tsFqdn)).count == row.network.count,
+        guard Set(row.network.map(\.tsFqdn)).count == row.network.count,
               row.network.allSatisfy({ PlaybackFileContext.matches($0.inviteUrl, "^https://login\\.tailscale\\.com/admin/invite/[A-Za-z0-9_-]{1,256}$") }) else { throw APIError.badURL }
         return row
     }
@@ -202,13 +205,13 @@ struct SharedSharingManagementClient {
         struct Reply: Decodable { let manifest: SharedSharingEndpointManifest? }
         let value = try decode(Reply.self, await request("sharing/endpoints")).manifest
         if let value {
-            guard value.revision >= 0, (1...4).contains(value.endpoints.count) else { throw APIError.badURL }
+            guard value.revision >= 0, !value.endpoints.isEmpty else { throw APIError.badURL }
             try value.endpoints.forEach { try $0.validate() }
         }
         return value
     }
     private func endpointBody(_ endpoints: [SharedSharingEndpoint]) throws -> SharedPlaybackJSON {
-        guard (1...4).contains(endpoints.count) else { throw APIError.badURL }
+        guard !endpoints.isEmpty else { throw APIError.badURL }
         try endpoints.forEach { try $0.validate() }
         return .array(endpoints.map { endpoint in .object([
             "ipv4": .string(endpoint.ipv4), "ipv6": endpoint.ipv6.map(SharedPlaybackJSON.string) ?? .null,

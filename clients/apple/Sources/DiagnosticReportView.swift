@@ -1,5 +1,4 @@
 import SwiftUI
-import CoreImage.CIFilterBuiltins
 
 @MainActor
 final class DiagnosticReportModel: ObservableObject {
@@ -85,14 +84,7 @@ final class DiagnosticReportModel: ObservableObject {
         let client = DiagnosticTransport(scope: capture.namespace); transport = client
         operation = Task {
             var collected = value
-            do {
-                let projection = try await client.snapshot(capture)
-                collected.serverEvents = projection.events ?? []; collected.serverComponents = projection.components ?? []
-                if let n = UInt64(projection.dropped_events ?? "0"), n > 0,
-                   let index = collected.serverComponents.firstIndex(where: { $0.name == "server" }) { collected.serverComponents[index].state = "partial"; collected.serverComponents[index].reason = "overflow" }
-            } catch {
-                collected.serverComponents = [DiagnosticReport.Component(name: "server", state: "unavailable", reason: capture.namespace == "anonymous" ? "context_unavailable" : "connection_failed")]
-            }
+            await collectServer(client, into: &collected)
             guard !Task.isCancelled, Session.shared.playbackAuthorization.generation == capture.generation, draft?.id == value.id else { return }
             if let origin = try? await client.supportOrigin() { destination = origin }
             guard !Task.isCancelled, draft?.id == value.id else { return }
@@ -301,9 +293,26 @@ final class DiagnosticReportModel: ObservableObject {
             self?.message = "Checks saved alongside the original incident. No media transfer was requested; unavailable phases are explicit."
         }
     }
+    private func collectServer(_ client: DiagnosticTransport, into collected: inout DiagnosticStore.Draft) async {
+        let capture = collected.capture
+        do {
+            let projection = try await client.snapshot(capture)
+            collected.serverEvents = projection.events ?? []; collected.serverComponents = projection.components ?? []
+            if let n = UInt64(projection.dropped_events ?? "0"), n > 0,
+               let index = collected.serverComponents.firstIndex(where: { $0.name == "server" }) { collected.serverComponents[index].state = "partial"; collected.serverComponents[index].reason = "overflow" }
+        } catch {
+            collected.serverEvents = []
+            collected.serverComponents = [DiagnosticReport.Component(name: "server", state: "unavailable", reason: capture.namespace == "anonymous" ? "context_unavailable" : "connection_failed")]
+        }
+    }
     func stopReproduction() {
-        stopLocalExport()
-        if let capture = DiagnosticRecorder.shared.stopReproduction() { draft?.capture = capture; message = "Reproduction stopped and frozen locally." }
+        guard !busy, let capture = DiagnosticRecorder.shared.stopReproduction(),
+              draft?.id == capture.id, draft?.consented == false else { return }
+        draft?.capture = capture
+        perform { [weak self] client, value in
+            await self?.collectServer(client, into: &value)
+            self?.message = "Reproduction stopped. Review the evidence before saving."
+        }
     }
     func deleteLocal(_ row: DiagnosticStore.Draft) {
         stopLocalExport()
@@ -333,10 +342,12 @@ struct DiagnosticReportButton: View {
     var title: String?
     var owner = "root"
     var label = "Report a problem"
+    /// Encore's Settings draws it as one of its rows.
+    var help: String?
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @FocusState private var focused: Bool
     var body: some View {
-        Button(label) {
+        Button {
             DiagnosticReportModel.shared.open(category: category, title: title, owner: owner)
             #if os(tvOS)
             let scope = navigation.activeScope
@@ -349,6 +360,12 @@ struct DiagnosticReportButton: View {
                     focused = true
                 }
             }
+            #endif
+        } label: {
+            #if os(tvOS)
+            if let help { EncoreTVSettingLabel(title: label, help: help, opens: true) } else { Text(label) }
+            #else
+            if let help { EncoreSettingLabel(title: label, help: help, opens: true) } else { Text(label) }
             #endif
         }
         .focused($focused)
@@ -528,7 +545,7 @@ struct DiagnosticReportView: View {
                             Button("Stop local download") { reports.stopLocalExport() }.accessibilityIdentifier("diagnostics-stop-export")
                         }
                         #endif
-                        if DiagnosticRecorder.shared.recording { Button("Stop reproduction recording") { reports.stopReproduction() } }
+                        if DiagnosticRecorder.shared.recording { Button("Stop reproduction recording") { reports.stopReproduction() }.disabled(reports.busy) }
                         else { Button("Record reproduction (five minutes)") { reports.startReproduction() }.disabled(draft.consented || reports.busy) }
                         Button("Check this Cinema connection (15 seconds)") { reports.checks() }.disabled(draft.consented || reports.busy)
                         Button("Collect administrator system snapshot") { reports.systemSnapshot() }.disabled(draft.consented || reports.busy)
@@ -551,13 +568,9 @@ struct DiagnosticReportView: View {
 
 private struct DiagnosticLocalExportView: View {
     let url: URL
-    private var qr: UIImage? {
-        let filter = CIFilter.qrCodeGenerator(); filter.message = Data(url.absoluteString.utf8)
-        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)), let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
-        return UIImage(cgImage: image)
-    }
+    private var qr: UIImage? { QRCodeImage.make(url.absoluteString) }
     var body: some View {
-        if let qr { Image(uiImage: qr).interpolation(.none).resizable().scaledToFit().frame(width: 256, height: 256).accessibilityLabel("Scan to save this TV's diagnostic ZIP") }
+        if let qr { Image(uiImage: qr).interpolation(.high).resizable().scaledToFit().frame(width: 280, height: 280).accessibilityLabel("Scan to save this TV's diagnostic ZIP") }
         Text(url.absoluteString).font(.caption).lineLimit(2).accessibilityIdentifier("diagnostics-export-url")
         Text("Your phone must be on the same local network. Save the ZIP, then attach it to an issue.").font(.caption).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
     }
@@ -568,13 +581,11 @@ struct DiagnosticHandoffView: View {
     @ObservedObject var reports = DiagnosticReportModel.shared
     private var qr: UIImage? {
         guard let text = draft.handoff?.url, text.utf8.count <= 1024 else { return nil }
-        let filter = CIFilter.qrCodeGenerator(); filter.message = Data(text.utf8)
-        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)), let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
-        return UIImage(cgImage: image)
+        return QRCodeImage.make(text)
     }
     var body: some View {
         if let offer = draft.handoff {
-            if let qr { Image(uiImage: qr).interpolation(.none).resizable().scaledToFit().frame(width: 256, height: 256).accessibilityLabel("Scan to claim this report on your phone") }
+            if let qr { Image(uiImage: qr).interpolation(.high).resizable().scaledToFit().frame(width: 280, height: 280).accessibilityLabel("Scan to claim this report on your phone") }
             Text("Open \(draft.origin ?? "support") on your phone. Manual code: \(offer.manual_code)").font(.headline)
             Text("Claim expires in ten minutes. Keep this screen open and compare the phrase on both devices.")
             Text("Handoff: " + reports.handoffState)

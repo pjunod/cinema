@@ -115,6 +115,8 @@ struct PlaybackSourceFacts: Equatable {
     var audioBitrateBps: Int?
     var audioLanguage: String?
     var audioTitle: String?
+    /// The selected track's `object_audio`.
+    var audioObjects: String?
 }
 
 /// What identifies the session being played, so a description from any
@@ -314,12 +316,7 @@ enum PlaybackInfoFormat {
 
     /// A short picture name: "4K Dolby Vision 7", "1080p HDR10".
     static func shortPicture(width: Int?, height: Int?, range: String?) -> String? {
-        var parts = [String]()
-        if let height, height > 0 {
-            let w = width ?? 0
-            if w >= 3_800 || height >= 2_100 { parts.append("4K") } else { parts.append("\(height)p") }
-        }
-        if let range { parts.append(range) }
+        let parts = [resolutionLabel(width: width, height: height), range].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 }
@@ -390,7 +387,7 @@ extension PlaybackComparison {
         return PlaybackComparison(provenance: sent.hasSampledValue ? .sent : .planned, rows: rows, copied: copy)
     }
 
-    /// The Audio comparison: codec, channels, bitrate, language.
+    /// The Audio comparison: codec, channels, bitrate, language, object audio.
     static func audio(kind: PlaybackSessionKind, source: PlaybackSourceFacts,
                       sent: SentStream?) -> PlaybackComparison? {
         let sourceRows: [(String, String?)] = [
@@ -398,19 +395,28 @@ extension PlaybackComparison {
             ("Channels", PlaybackInfoFormat.channels(source.audioChannels)),
             ("Bitrate", source.audioBitrateBps.map(PlaybackInfoFormat.bitrate)),
             ("Language", PlaybackInfoFormat.language(source.audioLanguage)),
+            ("Object audio", AudioTrack.objectAudioName(source.audioObjects)),
         ]
         let fileUnchanged = kind == .directPlay || kind == .offline || sent?.packaging?.value == "file"
         let audio = sent?.audio
         if fileUnchanged { return single(.fileUnchanged, sourceRows) }
         // No audio description: none yet, or it describes another soundtrack.
         guard audio != nil else { return single(.sourceOnly, sourceRows) }
+        // A copy that names another codec is a different track of the same
+        // program sent in place of the selected one: its values, not the source's.
+        let sentCodec = PlaybackInfoFormat.codec(audio?.codec?.value)
         let copy = audio?.action?.value == "copy"
+            && (sentCodec == nil || sourceRows[0].1 == nil || sentCodec == sourceRows[0].1)
         func pick(_ own: String?, _ sourceValue: String?) -> String? { own ?? (copy ? sourceValue : nil) }
         let sentValues = [
-            pick(PlaybackInfoFormat.codec(audio?.codec?.value), sourceRows[0].1),
+            pick(sentCodec, sourceRows[0].1),
             pick(PlaybackInfoFormat.channels(audio?.channels?.value), sourceRows[1].1),
             pick(audio?.bitrateBps.map { PlaybackInfoFormat.bitrate($0.value) }, sourceRows[2].1),
             PlaybackInfoFormat.language(audio?.language?.value) ?? (copy ? sourceRows[3].1 : nil),
+            // Silence on a copy is no answer; an encode carries none, and
+            // another track says so itself.
+            AudioTrack.objectAudioName(audio?.objectAudio?.value)
+                ?? (!copy && sourceRows[4].1 != nil ? "Not carried" : nil),
         ]
         guard sentValues.contains(where: { $0 != nil }) else { return single(.sourceOnly, sourceRows) }
         let rows = zip(sourceRows, sentValues).compactMap { pair, sentValue -> PlaybackComparisonRow? in
@@ -463,11 +469,26 @@ struct PlaybackInfoRow: Equatable, Identifiable {
     }
 }
 
+/// A sentence that opens a page, with a suggestion when there is one.
+struct PlaybackInfoStatement: Equatable {
+    let text: String
+    var suggestion: String? = nil
+
+    var spokenPhrase: String {
+        ["Warning, \(text.prefix(1).lowercased() + text.dropFirst())", suggestion].compactMap { $0 }.joined(separator: " ")
+    }
+}
+
 /// One group of a page: a comparison, rows, or both.
 struct PlaybackInfoGroup: Equatable, Identifiable {
     let id: String
     /// Nil for the comparison group, whose columns carry its heading.
     let title: String?
+    /// Drawn above the heading, inside the group, so it adds no focus stop.
+    var lead: PlaybackInfoStatement? = nil
+    /// A television pages as if `lead` were there, so that a sentence coming or
+    /// going never moves a group to another screen or takes focus with it.
+    var leadSpace: PlaybackInfoStatement? = nil
     var comparison: PlaybackComparison? = nil
     var rows: [PlaybackInfoRow] = []
     /// A warning line under the group (the Shape warning).
@@ -486,15 +507,22 @@ struct PlaybackInfoTopic: Equatable, Identifiable {
     var changed: String? = nil
     var tone: PlaybackInfoTone = .neutral
     var symbol: String? = nil
+    /// The sentence about playback, a line of its own with a warning glyph.
+    var finding: String? = nil
+    /// The line a television keeps room for, so that the sentence never moves
+    /// another row.
+    var findingSpace: String? = nil
     var id: String { group.map { "\(page.rawValue).\($0)" } ?? page.rawValue }
 
     var spokenPhrase: String {
         var parts = [title]
+        if page == .health, tone == .warn { parts += ["warning", "buffering"] }
         if let line { parts.append(PlaybackInfoSpeech.spoken(line)) }
         if let changed {
             let pieces = changed.components(separatedBy: " → ")
             parts.append(pieces.count == 2 ? "changed from \(PlaybackInfoSpeech.spoken(pieces[0]))" : PlaybackInfoSpeech.spoken(changed))
         }
+        if let finding { parts += ["warning", finding.prefix(1).lowercased() + finding.dropFirst()] }
         return parts.joined(separator: ", ")
     }
 }
@@ -638,7 +666,15 @@ enum PlaybackInfoModel {
         // Playback health (§2.4)
         var healthGroups = [PlaybackInfoGroup]()
         let healthPlayer = [row("client_loaded"), row("stalls"), row("started_in")].compactMap { $0 }
-        if !healthPlayer.isEmpty { healthGroups.append(PlaybackInfoGroup(id: "health.player", title: "Player", rows: healthPlayer)) }
+        // The sentence opens the page, inside its first group.
+        let finding = reading("finding")
+        if finding != nil { drawn.insert("finding") }
+        if !healthPlayer.isEmpty || finding != nil {
+            healthGroups.append(PlaybackInfoGroup(id: "health.player", title: "Player",
+                                                  lead: finding.map { PlaybackInfoStatement(text: "\($0.value).", suggestion: $0.note) },
+                                                  leadSpace: allowed.contains("finding") ? PictureLagSentence.space : nil,
+                                                  rows: healthPlayer))
+        }
         let network = [row("observed_rate"), row("stream_rate")].compactMap { $0 }
         if !network.isEmpty { healthGroups.append(PlaybackInfoGroup(id: "health.network", title: "Network", rows: network)) }
         let server = [row("status"), row("server_ready"), row("encoder"), row("encode_speed")].compactMap { $0 }
@@ -663,10 +699,6 @@ enum PlaybackInfoModel {
         for field in applePlaybackInfoFields where field.applies(to: kind) && field.foldsInto == nil {
             if drawn.contains(field.id) { continue }
             if receptionIds.contains(field.id) { continue }
-            if field.id == "source_read" {
-                availability.append(.init(id: field.id, label: field.label, reason: "no measurement exists"))
-                continue
-            }
             if !field.measuredHere {
                 // Unsupported here; listed when its home is a reading page.
                 if field.home.isTopic {
@@ -762,7 +794,9 @@ enum PlaybackInfoModel {
             let buffering = snapshot.state == .buffering
             topics.append(PlaybackInfoTopic(page: .health, title: "Playback health", line: line.isEmpty ? nil : line,
                                             tone: buffering ? .warn : .neutral,
-                                            symbol: buffering ? "exclamationmark.triangle.fill" : nil))
+                                            symbol: buffering ? "exclamationmark.triangle.fill" : nil,
+                                            finding: finding?.value,
+                                            findingSpace: allowed.contains("finding") ? PictureLagSentence.sentence : nil))
         }
         if kind == .liveTv, !liveGroups.isEmpty {
             let line = [reading("live_edge").map { "\($0.value) behind the live edge" },
@@ -824,7 +858,8 @@ enum PlaybackInfoModel {
         guard let before = PlaybackInfoFormat.shortPicture(width: from.0, height: from.1, range: range?.source),
               let after = PlaybackInfoFormat.shortPicture(width: to.0, height: to.1, range: range?.sent)
         else { return nil }
-        return "\(before) → \(after)"
+        // Two sizes with one name are no change worth a line; the rows show them.
+        return before == after ? nil : "\(before) → \(after)"
     }
 
     /// "TrueHD 7.1 → E-AC-3 5.1" when the server converts the audio.
@@ -838,10 +873,19 @@ enum PlaybackInfoModel {
         return "\(before) → \(after)"
     }
 
+    /// The server titles a downloaded subtitle "OpenSubtitles · <release name>",
+    /// and a release name says which film it is. The panel shows it; a report
+    /// must not.
+    private static func reportedSubtitle(_ value: String) -> String {
+        guard let marker = value.range(of: "OpenSubtitles · ") else { return value }
+        return value[..<marker.lowerBound] + "OpenSubtitles"
+    }
+
     /// Every reading as text, including those whose home is another page,
-    /// for Share report (design §2.6). Televisions have no such button.
+    /// for Share report (design §2.6). It never names what is playing: a
+    /// report is sent to other people. Televisions have no such button.
     static func report(_ document: PlaybackInfoDocument) -> String {
-        var lines = ["Playback info · \(document.title)",
+        var lines = ["Playback info",
                      "\(document.state.word) · \(document.method.label)"]
         if let reason = document.reason { lines.append(reason) }
         for page in document.pages where page != .overview {
@@ -850,6 +894,9 @@ enum PlaybackInfoModel {
             lines.append("")
             lines.append(page.label.uppercased())
             for group in groups {
+                if let lead = group.lead {
+                    lines.append("Playback finding: \(lead.text)" + (lead.suggestion.map { " (\($0))" } ?? ""))
+                }
                 if let comparison = group.comparison {
                     let single = comparison.provenance.singleColumn
                     lines.append(single ? comparison.provenance.columnTitle : "Source / \(comparison.provenance.columnTitle)")
@@ -860,7 +907,7 @@ enum PlaybackInfoModel {
                 }
                 if let title = group.title { lines.append("[\(title)]") }
                 for row in group.rows {
-                    lines.append("\(row.label): \(row.value)")
+                    lines.append("\(row.label): \(row.id == "subtitles" ? reportedSubtitle(row.value) : row.value)")
                     lines.append(contentsOf: row.lines.map { "  \($0)" })
                 }
                 if let warning = group.warning { lines.append(warning) }

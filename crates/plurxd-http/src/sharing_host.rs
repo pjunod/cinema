@@ -1,12 +1,14 @@
 //! Node-local host reconciliation. Host facts are observations, never authority
-//! to disable Sharing or admit a peer. A native install uses its host's
-//! Tailscale; a container runs its own node ([`crate::sharing_node`]) and needs
-//! nothing from its host.
+//! to disable Sharing or admit a peer. [`crate::sharing_route`] says whether
+//! sharing uses the host's Tailscale or Cinema's own node
+//! ([`crate::sharing_node`]), which needs nothing from the host.
 use crate::clock::clock_ms;
 use crate::state::AppState;
 use plurx_core::{
     config::SharingListenerProfile,
-    sharing::{is_tailnet_address, validate_endpoints, Endpoint, MutationOutcome},
+    sharing::{
+        is_tailnet_address, validate_endpoints, Endpoint, MutationOutcome, OLDER_CINEMA_ENDPOINTS,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,24 +22,6 @@ const LIMIT: usize = 256 * 1024;
 const TARGET: &str = "127.0.0.1:32444";
 const PORT: u16 = 32443;
 const POLL: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HostMode {
-    ManagedNative,
-    UnmanagedNative,
-    OwnNode,
-}
-impl HostMode {
-    fn select(managed: bool, container: bool) -> Self {
-        if container {
-            Self::OwnNode
-        } else if managed {
-            Self::ManagedNative
-        } else {
-            Self::UnmanagedNative
-        }
-    }
-}
 
 #[cfg(any(target_os = "macos", test))]
 fn legacy_launchd_identity(output: &[u8], service: &str) -> Option<(u32, PathBuf, PathBuf)> {
@@ -184,9 +168,30 @@ pub(crate) struct SetupStatus {
     /// expiry is disabled for its device.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_expiry: Option<String>,
-    /// This Cinema runs its own Tailscale node (a container).
+    /// This Cinema runs its own Tailscale node.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub own_node: bool,
+    /// Cinema runs in a container, where its own node is the only choice.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub container: bool,
+    /// The chosen Tailscale; `None` before the first pass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<crate::sharing_route::Route>,
+    /// Cinema's own node is chosen but not ready yet, so the host's Tailscale
+    /// still carries sharing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub switching: bool,
+    /// Cinema was installed with its own Tailscale programs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_node_available: bool,
+    /// The host's Tailscale carries sharing, and this server still holds the
+    /// sign-in of an own node it used before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_node_kept: bool,
+    /// The address this server had on its host's Tailscale, still published
+    /// until the owner retires it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retiring: Option<String>,
     /// A host sharing component from an earlier release is still installed or
     /// configured; `scripts/uninstall-sharing-host` removes it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -260,7 +265,7 @@ fn bounded_label(value: Option<&str>) -> Option<String> {
 }
 impl SetupState {
     fn status(self) -> SetupStatus {
-        SetupStatus { state: self, detail: String::new(), checked_at_ms: Some(clock_ms()), tailscale_online: None, tailscale: None, sign_in_url: None, key_expiry: None, own_node: false, legacy_host_component: false, message: match self {
+        SetupStatus { state: self, detail: String::new(), checked_at_ms: Some(clock_ms()), tailscale_online: None, tailscale: None, sign_in_url: None, key_expiry: None, own_node: false, container: false, route: None, switching: false, own_node_available: false, own_node_kept: false, retiring: None, legacy_host_component: false, message: match self {
             Self::Pending => "Setting up the private connection…",
             Self::Disabled => "Sharing is disabled.",
             Self::Ready => "Private host setup is configured. Pair another Cinema to verify the connection.",
@@ -753,10 +758,9 @@ pub(crate) struct VisiblePeer {
 pub(crate) async fn visible_peers(
     own_node: Option<PathBuf>,
 ) -> Option<std::collections::HashMap<IpAddr, VisiblePeer>> {
-    let program = tailscale_program().ok()?;
     let cli = match own_node {
-        Some(socket) => Cli::own(&program, socket),
-        None => Cli::host(&program),
+        Some(socket) => Cli::own(&crate::sharing_node::bundled_program("tailscale")?, socket),
+        None => Cli::host(&tailscale_program().ok()?),
     };
     let args = cli.args(&["status", "--json"]);
     let output = command_with_env(
@@ -862,7 +866,7 @@ async fn native_setup(
     native_setup_with_program(
         directory,
         enabled,
-        state.store.as_ref(),
+        Some(state.store.as_ref()),
         discovered,
         managed,
         &Cli::host(&program),
@@ -870,10 +874,25 @@ async fn native_setup(
     .await
 }
 
+/// The saved switch still says `enabled`, read again before a host change.
+async fn unchanged(store: Option<&dyn plurx_core::store::Store>, enabled: bool) -> Setup<()> {
+    let Some(store) = store else { return Ok(()) };
+    if crate::sharing::enabled(store)
+        .await
+        .map_err(|_| Failure::new(SetupState::Unavailable, SWITCH_UNREADABLE))?
+        == enabled
+    {
+        Ok(())
+    } else {
+        Err(SetupState::Pending.into())
+    }
+}
 async fn native_setup_with_program(
     directory: &Path,
     enabled: bool,
-    store: &dyn plurx_core::store::Store,
+    // `None` when the rule goes although sharing stays on: its address was
+    // retired, so the saved switch has no say.
+    store: Option<&dyn plurx_core::store::Store>,
     discovered: &mut Option<HostAddress>,
     managed: bool,
     cli: &Cli,
@@ -905,13 +924,7 @@ async fn native_setup_with_program(
         read_json(&marker).is_ok_and(|v| v == serde_json::json!({"port":PORT,"target":TARGET}));
     match (enabled, serve_rule(&config), owned) {
         (true, ServeRule::Missing, _) => {
-            if crate::sharing::enabled(store)
-                .await
-                .map_err(|_| Failure::new(SetupState::Unavailable, SWITCH_UNREADABLE))?
-                != enabled
-            {
-                return Err(SetupState::Pending.into());
-            }
+            unchanged(store, enabled).await?;
             // Persist the finite creation intent before crossing the host
             // boundary so a restart can finish or clean up this exact rule.
             write_json(&marker, &serde_json::json!({"port":PORT,"target":TARGET}))
@@ -929,13 +942,7 @@ async fn native_setup_with_program(
             return Err(conflict(&config))
         }
         (false, ServeRule::Ours, true) => {
-            if crate::sharing::enabled(store)
-                .await
-                .map_err(|_| Failure::new(SetupState::Unavailable, SWITCH_UNREADABLE))?
-                != enabled
-            {
-                return Err(SetupState::Pending.into());
-            }
+            unchanged(store, enabled).await?;
             cli.mutate(&["serve", "--tcp=32443", "off"]).await?;
             std::fs::remove_file(marker)
                 .map_err(|_| Failure::new(SetupState::Unavailable, MARKER_UNWRITABLE))?;
@@ -948,19 +955,26 @@ async fn native_setup_with_program(
     }
     Ok(address)
 }
+/// The published list with this server's address in it, or `None` when it
+/// needs no change. `retiring` is the address this server had on its host's
+/// Tailscale, which stays published beside the new one. `longer` says that every
+/// member reads a list longer than earlier releases accept; until then this
+/// server's address waits, and each pass asks again.
 fn merge_endpoint(
     mut endpoints: Vec<Endpoint>,
     endpoint: Endpoint,
+    retiring: Option<&str>,
+    longer: bool,
 ) -> Result<Option<Vec<Endpoint>>, SetupState> {
-    if let Some(existing) = endpoints
-        .iter_mut()
-        .find(|e| e.ts_fqdn == endpoint.ts_fqdn || e.spki_sha256 == endpoint.spki_sha256)
-    {
+    if let Some(existing) = endpoints.iter_mut().find(|e| {
+        e.ts_fqdn == endpoint.ts_fqdn
+            || (e.spki_sha256 == endpoint.spki_sha256 && retiring != Some(e.ts_fqdn.as_str()))
+    }) {
         if existing.port != PORT || *existing == endpoint {
             return Ok(None);
         }
         *existing = endpoint;
-    } else if endpoints.len() < 4 {
+    } else if longer || endpoints.len() < OLDER_CINEMA_ENDPOINTS {
         endpoints.push(endpoint);
     } else {
         return Ok(None);
@@ -968,7 +982,247 @@ fn merge_endpoint(
     validate_endpoints(&endpoints).map_err(|_| SetupState::Unavailable)?;
     Ok(Some(endpoints))
 }
-async fn publish_endpoint(state: &AppState, address: &HostAddress) -> Setup<()> {
+/// The replicated name of the address this server is retiring. Every member
+/// reads it, so that no member puts that address in a new invitation.
+fn retiring_key(node: &str) -> String {
+    format!("{RETIRING_PREFIX}{node}")
+}
+pub(crate) const RETIRING_PREFIX: &str = "sharing.endpoint.retiring.";
+pub(crate) async fn retiring(
+    state: &AppState,
+) -> Result<Option<String>, plurx_core::error::StoreError> {
+    state.store.get_setting(&retiring_key(&state.node_id)).await
+}
+/// The addresses a new invitation carries: all but the retiring ones.
+pub(crate) async fn invitation_endpoints(
+    state: &AppState,
+    endpoints: Vec<Endpoint>,
+) -> Result<Vec<Endpoint>, plurx_core::error::StoreError> {
+    let retiring = state.store.settings_with_prefix(RETIRING_PREFIX).await?;
+    Ok(without_retiring(endpoints, |name| {
+        retiring.iter().any(|(_, value)| value == name)
+    }))
+}
+fn without_retiring(endpoints: Vec<Endpoint>, retiring: impl Fn(&str) -> bool) -> Vec<Endpoint> {
+    let current: Vec<Endpoint> = endpoints
+        .iter()
+        .filter(|endpoint| !retiring(&endpoint.ts_fqdn))
+        .cloned()
+        .collect();
+    // An old address reaches this Cinema; no address reaches nothing.
+    if current.is_empty() {
+        endpoints
+    } else {
+        current
+    }
+}
+/// Remove `name` from the published list and forget that it was retiring.
+pub(crate) async fn unpublish(state: &AppState, names: &[String]) -> Result<(), &'static str> {
+    const AUTHORITY: &str = "sharing_authority_unavailable";
+    if let Some(manifest) = state
+        .store
+        .sharing_endpoint_manifest()
+        .await
+        .map_err(|_| AUTHORITY)?
+    {
+        let kept: Vec<Endpoint> = manifest
+            .endpoints
+            .iter()
+            .filter(|endpoint| !names.contains(&endpoint.ts_fqdn))
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            return Err("sharing_route_last_address");
+        }
+        if kept.len() != manifest.endpoints.len() {
+            match state
+                .store
+                .set_sharing_endpoint_manifest(manifest.revision, kept)
+                .await
+                .map_err(|_| AUTHORITY)?
+            {
+                MutationOutcome::Applied => {}
+                _ => return Err("sharing_generation_conflict"),
+            }
+        }
+    }
+    Ok(())
+}
+/// The administrator's choice of Tailscale for this server.
+pub(crate) async fn choose_route(state: &AppState, own_node: bool) -> Result<(), &'static str> {
+    if in_container(state) {
+        return Err("sharing_route_container");
+    }
+    let _owner = state.sharing.own_node_lock.lock().await;
+    let mut lifted = None;
+    let programs = Programs {
+        own_node: crate::sharing_node::available(),
+        host: tailscale_program().is_ok(),
+    };
+    let result = apply_route(state, own_node, programs, &mut lifted).await;
+    if let (Err(_), Some(name)) = (&result, lifted) {
+        // The host stays retired, so its old shares must still end.
+        crate::sharing_network::retire_device(state, &name).await?;
+    }
+    result
+}
+/// The Tailscale programs a choice can use on this computer.
+#[derive(Clone, Copy)]
+pub(crate) struct Programs {
+    /// Cinema's own, installed with it.
+    pub own_node: bool,
+    /// The host's.
+    pub host: bool,
+}
+pub(crate) async fn apply_route(
+    state: &AppState,
+    own_node: bool,
+    programs: Programs,
+    lifted: &mut Option<String>,
+) -> Result<(), &'static str> {
+    use crate::sharing_route::{Route, Saved};
+    const STORAGE: &str = "sharing_route_storage_unavailable";
+    const AUTHORITY: &str = "sharing_authority_unavailable";
+    let (route, _) = state.sharing.route();
+    if route
+        == if own_node {
+            Route::OwnNode
+        } else {
+            Route::Host
+        }
+    {
+        return Ok(());
+    }
+    let saved = if own_node {
+        if !programs.own_node {
+            return Err("sharing_own_node_unavailable");
+        }
+        if route == Route::Unresolved && state.sharing.own_node_directory().join("state").exists() {
+            // The node was in use before the choice became unreadable. The
+            // host's address may be retired, so the host carries nothing.
+            Saved::SWITCHED.joined()
+        } else if route == Route::Unresolved && !state.sharing.host_directory().exists() {
+            // The host's Tailscale never carried this server's sharing, so
+            // it does not start to while the node joins.
+            Saved::OWN
+        } else {
+            Saved::SWITCHED
+        }
+    } else {
+        // Nothing waits for the host to be ready as a switch to the own node
+        // does, so a host without Tailscale would only end sharing.
+        if !programs.host {
+            return Err("sharing_route_host_unavailable");
+        }
+        // This device is in use again: shares made from now on are live.
+        *lifted = crate::sharing_network::unretire_device(state).await?;
+        // The old address is still published when it was never retired: it
+        // simply stays, and the own node's goes. Otherwise the host's
+        // address replaces the own node's when it is published.
+        if let Some(old) = retiring(state).await.map_err(|_| AUTHORITY)? {
+            let manifest = state.store.sharing_endpoint_manifest().await;
+            let endpoints = manifest
+                .map_err(|_| AUTHORITY)?
+                .map(|manifest| manifest.endpoints)
+                .unwrap_or_default();
+            let pin = endpoints
+                .iter()
+                .find(|endpoint| endpoint.ts_fqdn == old)
+                .map(|endpoint| endpoint.spki_sha256.clone());
+            let own: Vec<String> = endpoints
+                .into_iter()
+                .filter(|e| e.ts_fqdn != old && Some(&e.spki_sha256) == pin.as_ref())
+                .map(|e| e.ts_fqdn)
+                .collect();
+            unpublish(state, &own).await?;
+            state
+                .store
+                .delete_settings(&[&retiring_key(&state.node_id)])
+                .await
+                .map_err(|_| AUTHORITY)?;
+        }
+        Saved::HOST
+    };
+    let data = state.sharing.data_directory();
+    if !own_node {
+        crate::sharing_route::set_node_unused(data, true).map_err(|_| STORAGE)?;
+    }
+    crate::sharing_route::save(data, saved).map_err(|_| STORAGE)?;
+    if own_node {
+        // The saved choice already decides; the mark only matters without it.
+        let _ = crate::sharing_route::set_node_unused(data, false);
+    }
+    state.sharing.set_route(saved);
+    tracing::info!(route = ?saved.route(), "an administrator chose this server's sharing connection");
+    Ok(())
+}
+/// Remove the Serve rule Cinema made on the host's Tailscale. Without a usable
+/// host Tailscale the record of it stays, and a later pass tries again.
+async fn remove_host_rule(directory: &Path) -> Setup<()> {
+    let owned = directory.join("serve-owned.json");
+    if !owned.exists() {
+        return Ok(());
+    }
+    let Ok(program) = tailscale_program() else {
+        return Ok(());
+    };
+    match native_setup_with_program(
+        directory,
+        false,
+        None,
+        &mut None,
+        true,
+        &Cli::host(&program),
+    )
+    .await
+    {
+        // Somebody replaced the rule: it is not Cinema's to remove.
+        Err(error) if error.state == SetupState::PortConflict => std::fs::remove_file(&owned)
+            .map_err(|_| {
+                Failure::new(
+                    SetupState::Unavailable,
+                    "The record of the old forwarding rule could not be removed.",
+                )
+            }),
+        other => other.map(|_| ()),
+    }
+}
+/// End the host's old address after a switch: unpublish it, remove the Serve
+/// rule Cinema made for it, and mark its device's shares for removal. Each
+/// step can be repeated, so a failed retirement is finished by another try.
+pub(crate) async fn retire_host_address(state: &AppState) -> Result<(), &'static str> {
+    use crate::sharing_route::{Route, Saved};
+    const AUTHORITY: &str = "sharing_authority_unavailable";
+    let _owner = state.sharing.own_node_lock.lock().await;
+    let (route, saved) = state.sharing.route();
+    let Some(old) = retiring(state).await.map_err(|_| AUTHORITY)? else {
+        return Err("sharing_route_nothing_to_retire");
+    };
+    if route != Route::OwnNode
+        || saved.joining
+        || state.sharing.status().host_setup.state != SetupState::Ready
+    {
+        return Err("sharing_route_not_ready");
+    }
+    unpublish(state, std::slice::from_ref(&old)).await?;
+    let directory = state.sharing.host_directory();
+    remove_host_rule(&directory).await.map_err(|error| {
+        tracing::warn!(state = ?error.state, detail = %error.detail, "the host's old sharing forward could not be removed");
+        "sharing_route_host_unavailable"
+    })?;
+    crate::sharing_network::retire_device(state, &old).await?;
+    crate::sharing_route::save(state.sharing.data_directory(), Saved::OWN)
+        .map_err(|_| "sharing_route_storage_unavailable")?;
+    state.sharing.set_route(Saved::OWN);
+    state
+        .store
+        .delete_settings(&[&retiring_key(&state.node_id)])
+        .await
+        .map_err(|_| AUTHORITY)?;
+    tracing::info!(ts_fqdn = %old, "retired this server's address on its host's Tailscale");
+    Ok(())
+}
+async fn publish_endpoint(state: &AppState, address: &HostAddress, from_host: bool) -> Setup<()> {
     let Some(certificate) = state.sharing.status().certificate else {
         return Err(Failure::new(
             SetupState::Pending,
@@ -983,10 +1237,43 @@ async fn publish_endpoint(state: &AppState, address: &HostAddress) -> Setup<()> 
         )
     })?;
     let revision = manifest.as_ref().map_or(0, |m| m.revision);
-    // A Cinema can advertise four ingress hosts. Preserve that selection on
-    // larger clusters; configuring another host does not evict one.
-    let Some(endpoints) = merge_endpoint(manifest.map_or_else(Vec::new, |m| m.endpoints), endpoint)
-        .map_err(|state| {
+    let published = manifest.map_or_else(Vec::new, |m| m.endpoints);
+    let longer = published.len() < OLDER_CINEMA_ENDPOINTS
+        || crate::sharing_handoff::every_member_records_its_address(state).await;
+    let mut old = None;
+    if from_host {
+        let unsaved = |_| {
+            Failure::new(
+                SetupState::Unavailable,
+                "This server's old address could not be kept in the store.",
+            )
+        };
+        let recorded = retiring(state).await.map_err(unsaved)?;
+        // The certificate is the same one, so this is the address the host's
+        // Tailscale gave this server.
+        old = recorded
+            .clone()
+            .or_else(|| replaced_address(&published, &endpoint));
+        if old.is_some()
+            && !longer
+            && published.len() >= OLDER_CINEMA_ENDPOINTS
+            && !published.iter().any(|e| e.ts_fqdn == endpoint.ts_fqdn)
+        {
+            return Err(Failure::new(SetupState::Unavailable, "The published address list has no room beside this server's old address until every server in this cluster runs this version of Cinema. Keep using this computer's Tailscale until then."));
+        }
+        // Recorded before the new address is published, so no pass can take
+        // the old one for a stale address; and only once the new one fits, so
+        // invitations never leave out this server's only address.
+        if let (None, Some(old)) = (&recorded, &old) {
+            state
+                .store
+                .put_setting(&retiring_key(&state.node_id), old)
+                .await
+                .map_err(unsaved)?;
+        }
+    }
+    let Some(endpoints) =
+        merge_endpoint(published, endpoint, old.as_deref(), longer).map_err(|state| {
             Failure::new(
                 state,
                 "This node's address could not be added to the published address list.",
@@ -1019,12 +1306,18 @@ async fn publish_endpoint(state: &AppState, address: &HostAddress) -> Setup<()> 
         )),
     }
 }
+fn replaced_address(published: &[Endpoint], new: &Endpoint) -> Option<String> {
+    published
+        .iter()
+        .find(|e| e.spki_sha256 == new.spki_sha256 && e.ts_fqdn != new.ts_fqdn)
+        .map(|e| e.ts_fqdn.clone())
+}
 /// What one own-node pass observed, beyond the setup result itself.
 #[derive(Default)]
 struct NodeSeen {
     sign_in_url: Option<String>,
     key_expiry: Option<String>,
-    socks: Option<std::net::SocketAddr>,
+    dialer: Option<plurx_core::sharing_tls::NodeSocket>,
 }
 /// How long a freshly started node may take to answer its control socket
 /// before that counts as a failure rather than as starting.
@@ -1043,17 +1336,17 @@ async fn own_node_setup(
     if !enabled {
         // Offline while sharing is off; the device and its Serve rule stay
         // in the node's state for the next enable.
-        node.stop();
+        node.settle().await;
         return Ok(None);
     }
     let running = node
         .ensure_running()
         .await
         .map_err(|detail| Failure::new(SetupState::Unavailable, detail))?;
-    let program = tailscale_program().map_err(|state| {
+    let program = crate::sharing_node::bundled_program("tailscale").ok_or_else(|| {
         Failure::new(
-            state,
-            "This Cinema image does not include the Tailscale command-line tool. Update the image.",
+            SetupState::Unavailable,
+            "This Cinema was installed without its built-in Tailscale (tailscale). Update Cinema.",
         )
     })?;
     let cli = Cli::own(&program, node.socket());
@@ -1114,19 +1407,19 @@ async fn own_node_setup(
     let address = native_setup_with_program(
         node.directory(),
         true,
-        state.store.as_ref(),
+        Some(state.store.as_ref()),
         discovered,
         true,
         &cli,
     )
     .await?;
-    if !node.owns_socks() {
+    seen.dialer = node.dialer();
+    if seen.dialer.is_none() {
         return Err(Failure::new(
             SetupState::Unavailable,
-            format!("Cinema's own Tailscale node is not the only process listening on its private outbound port {}.", crate::sharing_node::SOCKS),
+            "Another process answers for Cinema's own Tailscale node.",
         ));
     }
-    seen.socks = Some(crate::sharing_node::SOCKS);
     Ok(address)
 }
 /// Tailnet Lock refuses an unsigned node; tailscaled says so in its health.
@@ -1309,16 +1602,94 @@ fn in_container(state: &AppState) -> bool {
         || Path::new("/.dockerenv").exists()
         || Path::new("/run/.containerenv").exists()
 }
-/// Before any sharing dial can happen, mark a container's egress as its own
-/// node's, so nothing leaves through the container network meanwhile.
-pub(crate) fn claim_own_node_egress(state: &AppState) {
-    if in_container(state) {
-        let node = crate::sharing_node::OwnNode::new(state.sharing.own_node_directory());
-        state.sharing.observe_own_node(node.socket());
+/// Before any sharing dial can happen, decide which Tailscale carries this
+/// server's sharing. A choice that cannot be read dials nothing.
+pub(crate) fn claim_route(state: &AppState) {
+    let container = in_container(state);
+    if container {
+        crate::sharing_node::runs_in_image();
+    }
+    let defaults = plurx_core::config::SharingNetworkConfig::default();
+    let network = &state.sharing.network;
+    let install = crate::sharing_route::Install {
+        container,
+        bundled: crate::sharing_node::available(),
+        configured: network.bind != defaults.bind || network.egress != defaults.egress,
+    };
+    match crate::sharing_route::resolve(state.sharing.data_directory(), install) {
+        Ok(saved) => {
+            tracing::info!(route = ?saved.route(), bundled = install.bundled, "sharing route selected");
+            state.sharing.set_route(saved);
+        }
+        Err(error) => {
+            tracing::error!(%error, "this server's saved sharing route could not be read; nothing is dialled until an administrator chooses one");
+            state.sharing.route_unresolved();
+        }
     }
 }
-pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_managed: bool) {
+/// One pass over the host's Tailscale, as every direct install did before the
+/// built-in node, and as a switch still does until that node is ready.
+async fn host_pass(
+    state: &AppState,
+    shutdown: &CancellationToken,
+    enabled: bool,
+    managed: bool,
+    discovered: &mut Option<HostAddress>,
+) -> Setup<Option<HostAddress>> {
     let directory = state.sharing.host_directory();
+    if private_directory(&directory).is_err() {
+        return Err(Failure::new(
+            SetupState::Unavailable,
+            "Cinema's private sharing-host directory is missing or has unsafe permissions.",
+        ));
+    }
+    if enabled && state.sharing.network.bind.to_string() != TARGET {
+        return Err(Failure::new(
+            SetupState::NativeSetupRequired,
+            format!(
+                "Cinema's sharing listener is configured at {}; automatic native setup forwards only to {TARGET}.",
+                state.sharing.network.bind
+            ),
+        ));
+    }
+    // Signal the child owner and await settlement; dropping this
+    // future on shutdown would skip its confirmed reap path.
+    plurx_core::process::bounded::cancellable(
+        shutdown.clone(),
+        native_setup(&directory, enabled, state, discovered, managed),
+    )
+    .await
+}
+async fn own_node_pass(
+    state: &AppState,
+    shutdown: &CancellationToken,
+    node: &mut crate::sharing_node::OwnNode,
+    enabled: bool,
+    discovered: &mut Option<HostAddress>,
+    seen: &mut NodeSeen,
+) -> Setup<Option<HostAddress>> {
+    if enabled
+        && !matches!(
+            state.sharing.network.bind.to_string().as_str(),
+            TARGET | "0.0.0.0:32444"
+        )
+    {
+        return Err(Failure::new(
+            SetupState::NativeSetupRequired,
+            format!(
+                "Cinema's sharing listener is configured at {}; its own Tailscale node forwards only to {TARGET}.",
+                state.sharing.network.bind
+            ),
+        ));
+    }
+    plurx_core::process::bounded::cancellable(
+        shutdown.clone(),
+        own_node_setup(state, node, enabled, discovered, seen),
+    )
+    .await
+}
+pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_managed: bool) {
+    use crate::sharing_route::Route;
     let container = in_container(&state);
     #[cfg(target_os = "macos")]
     let native_managed = native_managed
@@ -1328,103 +1699,123 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
             })
             .await
             .unwrap_or(false));
-    let mode = HostMode::select(native_managed, container);
-    tracing::info!(?mode, "sharing host setup mode selected");
-    let mut node = (mode == HostMode::OwnNode).then(|| {
-        let node = crate::sharing_node::OwnNode::new(state.sharing.own_node_directory());
-        state.sharing.observe_own_node(node.socket());
+    let mut node = crate::sharing_node::OwnNode::new(state.sharing.own_node_directory());
+    let directory = state.sharing.host_directory();
+    if container {
         // An earlier release's host worker acts only on a fresh request from
         // this directory; with none, it stops changing anything.
         let _ = std::fs::remove_file(directory.join("request.json"));
-        node
-    });
-    state.sharing.observe_native_host(mode != HostMode::OwnNode);
-    let legacy = node.is_some() && legacy_host_component(&state.sharing.network, &directory);
+    }
+    state.sharing.observe_native_host(!container);
+    let legacy = container && legacy_host_component(&state.sharing.network, &directory);
     if legacy {
         tracing::warn!("an earlier release's sharing host component is still installed; run scripts/uninstall-sharing-host on the Docker host");
     }
-    let mut last_setup: Option<(SetupState, String)> = None;
+    let mut last_setup: Option<(Route, SetupState, String)> = None;
     loop {
         if shutdown.is_cancelled() {
-            if let Some(node) = node.as_mut() {
-                node.stop();
-            }
+            node.stop();
             return;
         }
+        // Held for the whole pass: a switch, a retirement or the device's
+        // removal happens between two passes, never inside one.
+        let owner = state.sharing.own_node_lock.lock().await;
+        let (route, saved) = state.sharing.route();
         if let Ok(enabled) = crate::sharing::enabled(state.store.as_ref()).await {
             let mut discovered = None;
             let mut seen = NodeSeen::default();
-            let result: Setup<Option<HostAddress>> = if private_directory(&directory).is_err() {
-                Err(Failure::new(
-                    SetupState::Unavailable,
-                    "Cinema's private sharing-host directory is missing or has unsafe permissions.",
-                ))
-            } else if let Some(node) = node.as_mut() {
-                let _owner = state.sharing.own_node_lock.lock().await;
-                // The removal route may have run while this waited: act on
-                // the switch as it is now, under the lock.
-                let enabled = match crate::sharing::enabled(state.store.as_ref()).await {
-                    Ok(now) => now,
-                    Err(_) => enabled,
-                };
-                if enabled
-                    && !matches!(
-                        state.sharing.network.bind.to_string().as_str(),
-                        TARGET | "0.0.0.0:32444"
-                    )
-                {
+            // While a switch waits for Cinema's own node, the host keeps
+            // carrying sharing exactly as before.
+            // The old address keeps its Serve rule until it is retired, and
+            // loses it like any other while sharing is off.
+            let mut carried = None;
+            let old = if saved.from_host {
+                retiring(&state).await
+            } else {
+                Ok(None)
+            };
+            if route == Route::OwnNode && !saved.joining && !container && matches!(old, Ok(None)) {
+                // No host address is published, so no rule may lead there. A
+                // switch from a host that never published one leaves a rule.
+                let _ = remove_host_rule(&directory).await;
+            }
+            let old = old.ok().flatten();
+            if route == Route::OwnNode
+                && saved.from_host
+                && (saved.joining || !enabled || old.is_some())
+            {
+                let mut seen = None;
+                // As on the host route, an address whose inbound side is not
+                // ready still carries what this server dials.
+                carried = host_pass(&state, &shutdown, enabled, native_managed, &mut seen)
+                    .await
+                    .ok()
+                    .flatten()
+                    .or(seen);
+            }
+            let result: Setup<Option<HostAddress>> = match route {
+                Route::Unresolved => {
+                    node.settle().await;
                     Err(Failure::new(
-                        SetupState::NativeSetupRequired,
-                        format!(
-                            "Cinema's sharing listener is configured at {}; its own Tailscale node forwards only to {TARGET}.",
-                            state.sharing.network.bind
-                        ),
+                        SetupState::Unavailable,
+                        "This server's saved sharing connection could not be read. Choose it again under Sharing.",
                     ))
-                } else {
-                    plurx_core::process::bounded::cancellable(
-                        shutdown.clone(),
-                        own_node_setup(&state, node, enabled, &mut discovered, &mut seen),
+                }
+                Route::Host => {
+                    node.settle().await;
+                    host_pass(&state, &shutdown, enabled, native_managed, &mut discovered).await
+                }
+                Route::OwnNode => {
+                    own_node_pass(
+                        &state,
+                        &shutdown,
+                        &mut node,
+                        enabled,
+                        &mut discovered,
+                        &mut seen,
                     )
                     .await
                 }
-            } else if enabled && state.sharing.network.bind.to_string() != TARGET {
-                Err(Failure::new(
-                    SetupState::NativeSetupRequired,
-                    format!(
-                        "Cinema's sharing listener is configured at {}; automatic native setup forwards only to {TARGET}.",
-                        state.sharing.network.bind
-                    ),
-                ))
-            } else {
-                // Signal the child owner and await settlement; dropping this
-                // future on shutdown would skip its confirmed reap path.
-                plurx_core::process::bounded::cancellable(
-                    shutdown.clone(),
-                    native_setup(
-                        &directory,
-                        enabled,
-                        &state,
-                        &mut discovered,
-                        mode == HostMode::ManagedNative,
-                    ),
-                )
-                .await
             };
             let observed = match &result {
                 Ok(Some(address)) => Some(address.clone()),
                 _ => discovered.clone(),
             };
             let (setup, detail, address) = match result {
-                Ok(Some(address)) if enabled => match publish_endpoint(&state, &address).await {
-                    Ok(()) => (SetupState::Ready, String::new(), Some(address)),
-                    Err(error) => (error.state, error.detail, Some(address)),
-                },
+                Ok(Some(address)) if enabled => {
+                    match publish_endpoint(&state, &address, saved.from_host).await {
+                        Ok(()) => (SetupState::Ready, String::new(), Some(address)),
+                        Err(error) => (error.state, error.detail, Some(address)),
+                    }
+                }
                 Ok(_) => (SetupState::Disabled, String::new(), None),
                 Err(error) => (error.state, error.detail, discovered),
             };
-            let changed = last_setup
-                .as_ref()
-                .is_none_or(|(state, text)| *state != setup || *text != detail);
+            crate::sharing_handoff::record_address(
+                &state,
+                address
+                    .as_ref()
+                    .filter(|_| setup == SetupState::Ready)
+                    .map(|address| address.ts_fqdn.as_str()),
+            )
+            .await;
+            let mut joining = saved.joining;
+            if joining && setup == SetupState::Ready {
+                let joined = saved.joined();
+                match crate::sharing_route::save(state.sharing.data_directory(), joined) {
+                    Ok(()) => {
+                        joining = false;
+                        state.sharing.set_route(joined);
+                        tracing::info!("sharing moved to Cinema's own Tailscale node");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "the finished sharing switch could not be saved; retrying")
+                    }
+                }
+            }
+            let changed = last_setup.as_ref().is_none_or(|(before, state, text)| {
+                *before != route || *state != setup || *text != detail
+            });
             if changed {
                 let account = observed
                     .as_ref()
@@ -1434,57 +1825,120 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
                     setup,
                     SetupState::Ready | SetupState::Disabled | SetupState::Pending
                 ) {
-                    tracing::info!(?mode, ?setup, %detail, %account, "sharing host setup changed");
+                    tracing::info!(?route, native_managed, ?setup, %detail, %account, "sharing host setup changed");
                 } else {
-                    tracing::warn!(?mode, ?setup, %detail, %account, "sharing host setup needs attention");
+                    tracing::warn!(?route, native_managed, ?setup, %detail, %account, "sharing host setup needs attention");
                 }
-                last_setup = Some((setup, detail.clone()));
+                last_setup = Some((route, setup, detail.clone()));
             }
             let mut observation = setup.status();
             observation.detail = detail;
             observation.tailscale_online = observed.as_ref().and_then(|a| a.tailscale_online);
             observation.tailscale = observed.as_ref().map(HostAddress::identity);
-            observation.own_node = node.is_some();
+            observation.own_node = route == Route::OwnNode;
+            observation.container = container;
+            observation.route = Some(route);
+            observation.switching = joining;
+            observation.own_node_available = crate::sharing_node::available();
+            observation.own_node_kept = route == Route::Host
+                && !container
+                && state.sharing.own_node_directory().join("state").exists();
+            if route == Route::OwnNode && !container {
+                // Read again: this pass may have published the new address.
+                // Without `from_host` a retirement stopped before its last
+                // step, and the page must still offer to finish it.
+                observation.retiring = retiring(&state).await.ok().flatten().or(old);
+            }
             observation.legacy_host_component = legacy;
             observation.sign_in_url = seen.sign_in_url;
             observation.key_expiry = seen.key_expiry;
-            // Cinema's own node is the only route its sharing sockets have:
-            // it is published only after the node is ready and its port checked.
-            let route = if setup == SetupState::Ready {
-                seen.socks
-            } else {
-                None
-            };
+            // Published only after the node is ready and its socket was
+            // checked, and only once it carries sharing.
+            let dialer = (setup == SetupState::Ready && !joining)
+                .then_some(seen.dialer)
+                .flatten();
+            let source = if joining { carried } else { address };
             state.sharing.observe_host_setup(
                 observation,
-                address.map(|address| IpAddr::V4(address.ipv4)),
-                route,
+                source.map(|address| IpAddr::V4(address.ipv4)),
+                dialer,
             );
         } else {
             let mut observation = SetupState::Unavailable.status();
             observation.detail = SWITCH_UNREADABLE.into();
+            observation.own_node = route == Route::OwnNode;
+            observation.container = container;
+            observation.route = Some(route);
             state.sharing.observe_host_setup(observation, None, None);
         }
+        drop(owner);
         tokio::select! { () = shutdown.cancelled() => {
-            if let Some(node) = node.as_mut() {
-                node.stop();
-            }
+            node.stop();
             return;
         }, () = tokio::time::sleep(POLL) => {} }
     }
 }
+
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_copy_publishes_and_replaces_bounded_payloads_in_the_held_directory() {
+        use plurx_core::fs_secure::SecureDirectory;
+
+        let root = tempfile::tempdir().expect("private copy fixture");
+        let parent = SecureDirectory::open(root.path())
+            .await
+            .expect("payload parent");
+        let payload = parent
+            .create_child_directory("payload")
+            .await
+            .expect("payload");
+        for bytes in [b"initial".as_slice(), b"next"] {
+            payload
+                .atomic_write_child_with_commit("init.mp4", bytes, |publish| publish())
+                .await
+                .expect("commit copy init");
+            assert_eq!(
+                std::fs::read(root.path().join("payload/init.mp4")).expect("read committed init"),
+                bytes
+            );
+        }
+        payload
+            .create_new_child("staged", b"pending")
+            .await
+            .expect("stage second copy");
+        assert!(!payload
+            .rename_child_noreplace("staged", "init.mp4")
+            .await
+            .expect("preserve winner"));
+        assert_eq!(
+            std::fs::read(root.path().join("payload/init.mp4")).expect("retained init"),
+            b"next"
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
-    fn native_host_mode_keeps_unmanaged_hosts_out_of_container_handoff() {
-        assert_eq!(HostMode::select(false, false), HostMode::UnmanagedNative);
-        assert_eq!(HostMode::select(true, false), HostMode::ManagedNative);
-        assert_eq!(HostMode::select(false, true), HostMode::OwnNode);
-        assert_eq!(HostMode::select(true, true), HostMode::OwnNode);
-        assert!(!SetupState::NativeSetupRequired
-            .status()
-            .message
-            .contains("Docker"));
+    fn private_startup_files_and_directories_can_be_hardened_and_reopened() {
+        use plurx_core::fs_secure::{harden_private_path_blocking, open_read_nofollow_blocking};
+        use std::io::Read;
+
+        let root = tempfile::tempdir().expect("fixture root");
+        let directory = root.path().join("service");
+        std::fs::create_dir(&directory).expect("create service directory");
+        harden_private_path_blocking(&directory, true).expect("protect directory");
+
+        let path = directory.join("startup.dat");
+        std::fs::write(&path, b"fixture").expect("create startup file");
+        // Startup repeats this on each reopen, including an already private file.
+        for _ in 0..2 {
+            harden_private_path_blocking(&path, false).expect("protect file");
+            let mut file = open_read_nofollow_blocking(&path).expect("reopen file");
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).expect("read fixture");
+            assert_eq!(content, b"fixture");
+        }
     }
 
     #[cfg(unix)]
@@ -1590,7 +2044,7 @@ esac
         let address = native_setup_with_program(
             directory.path(),
             true,
-            &store,
+            Some(&store),
             &mut discovered,
             true,
             &Cli::host(&program),
@@ -1622,7 +2076,7 @@ esac
         native_setup_with_program(
             directory.path(),
             false,
-            &store,
+            Some(&store),
             &mut discovered,
             true,
             &Cli::host(&program),
@@ -1656,7 +2110,7 @@ esac
             let result = native_setup_with_program(
                 directory.path(),
                 true,
-                &store,
+                Some(&store),
                 &mut discovered,
                 false,
                 &Cli::host(&program),
@@ -1681,7 +2135,7 @@ esac
         native_setup_with_program(
             directory.path(),
             false,
-            &store,
+            Some(&store),
             &mut None,
             false,
             &Cli::host(&program),
@@ -1876,12 +2330,17 @@ esac
     #[test]
     fn automatic_endpoint_publication_preserves_cluster_selection_and_custom_ports() {
         let selected = (1..=4).map(endpoint).collect::<Vec<_>>();
-        assert!(merge_endpoint(selected.clone(), endpoint(5))
+        // Earlier releases read four: a fifth waits until none is left.
+        assert!(merge_endpoint(selected.clone(), endpoint(5), None, false)
             .expect("synthetic sharing host fixture")
             .is_none());
+        let longer = merge_endpoint(selected.clone(), endpoint(5), None, true)
+            .expect("synthetic sharing host fixture")
+            .expect("a longer list");
+        assert_eq!(longer, (1..=5).map(endpoint).collect::<Vec<_>>());
         let mut corrected = endpoint(2);
         corrected.spki_sha256 = "a".repeat(64);
-        let updated = merge_endpoint(selected.clone(), corrected.clone())
+        let updated = merge_endpoint(selected.clone(), corrected.clone(), None, false)
             .expect("synthetic sharing host fixture")
             .expect("synthetic sharing host fixture");
         assert_eq!(updated.len(), 4);
@@ -1890,12 +2349,89 @@ esac
         assert_eq!(updated[2..], selected[2..]);
         let mut custom = endpoint(2);
         custom.port = 8443;
-        assert!(merge_endpoint(vec![custom], endpoint(2))
+        assert!(merge_endpoint(vec![custom], endpoint(2), None, false)
             .expect("synthetic sharing host fixture")
             .is_none());
-        assert!(merge_endpoint(selected, endpoint(2))
+        assert!(merge_endpoint(selected, endpoint(2), None, false)
             .expect("synthetic sharing host fixture")
             .is_none());
+    }
+    #[test]
+    fn a_switch_publishes_the_new_address_beside_the_old_one() {
+        let old = endpoint(1);
+        let other = endpoint(3);
+        let mut new = endpoint(2);
+        // One server keeps one certificate across the switch.
+        new.spki_sha256.clone_from(&old.spki_sha256);
+        let published = vec![old.clone(), other.clone()];
+        assert_eq!(
+            replaced_address(&published, &new),
+            Some(old.ts_fqdn.clone())
+        );
+        assert_eq!(replaced_address(&published, &old), None);
+        let both = merge_endpoint(published, new.clone(), Some(&old.ts_fqdn), false)
+            .expect("valid")
+            .expect("changed");
+        assert_eq!(both, [old.clone(), other.clone(), new.clone()]);
+        // The next pass changes nothing, and neither address replaces the other.
+        assert!(
+            merge_endpoint(both.clone(), new.clone(), Some(&old.ts_fqdn), false)
+                .expect("valid")
+                .is_none()
+        );
+        // A renamed own device still replaces its own address only.
+        let mut renamed = new.clone();
+        renamed.ts_fqdn = "cinema9.tail123.ts.net".into();
+        assert_eq!(
+            merge_endpoint(both.clone(), renamed.clone(), Some(&old.ts_fqdn), false)
+                .expect("valid")
+                .expect("changed"),
+            [old.clone(), other.clone(), renamed]
+        );
+        // New invitations carry the new address only, but never none at all.
+        assert_eq!(
+            without_retiring(both, |name| name == old.ts_fqdn),
+            [other, new]
+        );
+        assert_eq!(
+            without_retiring(vec![old.clone()], |name| name == old.ts_fqdn),
+            [old]
+        );
+    }
+    #[test]
+    fn a_switch_keeps_the_host_until_the_own_node_was_ready_once() {
+        use crate::sharing_route::{Route, Saved};
+        use plurx_core::sharing_tls::PinnedEgress;
+        let manager = crate::sharing::SharingManager::new(
+            std::sync::Arc::new(plurx_core::secrets::CredentialKey::from_bytes([19; 32])),
+            PathBuf::from("unused/sharing-tls"),
+            Default::default(),
+        );
+        let host = |manager: &crate::sharing::SharingManager| match manager.egress() {
+            PinnedEgress::Interface(_) => true,
+            PinnedEgress::LocalAddress(ip) => !ip.is_unspecified(),
+            PinnedEgress::OwnNode(_) => false,
+        };
+        let address = Some(IpAddr::V4(Ipv4Addr::new(100, 80, 1, 1)));
+        manager.set_route(Saved::SWITCHED);
+        manager.observe_host_setup(SetupState::Pending.status(), address, None);
+        assert!(host(&manager));
+        assert_eq!(manager.carrier(), Route::Host);
+        assert!(manager.own_node_socket().is_none());
+        manager.set_route(Saved::SWITCHED.joined());
+        // From here on the host is no fallback.
+        assert!(matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if ip.is_unspecified()));
+        manager.observe_host_setup(
+            SetupState::Ready.status(),
+            address,
+            Some(plurx_core::sharing_tls::NodeSocket {
+                path: PathBuf::from("unused/tailscaled.sock"),
+                pid: 1,
+            }),
+        );
+        assert!(matches!(manager.egress(), PinnedEgress::OwnNode(_)));
+        manager.route_unresolved();
+        assert!(matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if ip.is_unspecified()));
     }
     #[test]
     fn only_the_installed_host_component_is_reported_as_legacy() {
@@ -1946,11 +2482,14 @@ esac
             PathBuf::from("unused-own-node-sharing-fixture"),
             config,
         );
-        manager.observe_own_node(PathBuf::from("unused-own-node.sock"));
+        manager.set_route(crate::sharing_route::Saved::OWN);
         assert!(matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if ip.is_unspecified()));
-        let proxy = crate::sharing_node::SOCKS;
-        manager.observe_host_setup(SetupState::Ready.status(), None, Some(proxy));
-        assert!(matches!(manager.egress(), PinnedEgress::OwnNode(route) if route == proxy));
+        let node = plurx_core::sharing_tls::NodeSocket {
+            path: PathBuf::from("unused/tailscaled.sock"),
+            pid: 1,
+        };
+        manager.observe_host_setup(SetupState::Ready.status(), None, Some(node.clone()));
+        assert!(matches!(manager.egress(), PinnedEgress::OwnNode(route) if route == node));
         manager.observe_host_setup(SetupState::Pending.status(), None, None);
         assert!(matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if ip.is_unspecified()));
     }

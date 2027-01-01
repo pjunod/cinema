@@ -19,48 +19,20 @@
 // renderers behind the layout chrome until a gate converts them.
 //
 // Turn the fixed-size server batch into the layout-neutral Home model. The
-// browser never fans out by library: every roster size is the same four HTTP
-// requests (/hubs, /home/previews, /coming-soon, and /home/rows for the
-// reader's order and custom rows).
-function buildHomeSections(batch,group=homeGroup()){
+// browser never fans out by local library: every roster size is the same four
+// HTTP requests (/hubs, /home/previews, /coming-soon, and /home/rows for the
+// reader's order, library placement, Shortcuts and custom rows). Only a shared
+// library the reader chose to show is read on its own, from its Source.
+function buildHomeSections(batch){
   const previews=(batch&&batch.libraries)||[];
-  const libs=previews.map(preview=>preview.library);
-  const sections=[];
-  if(libs.length){
-    const byId=Object.fromEntries(previews.map(preview=>[preview.library.id,preview]));
-    if(group==="category"){
-      // Bucket libraries by category, keeping Movies before TV before others.
-      const order=[], byKey={};
-      for(const lib of libs){ const c=libCategory(lib); if(!byKey[c.key]){ byKey[c.key]={cat:c,libs:[]}; order.push(c.key); } byKey[c.key].libs.push(lib); }
-      order.sort((a,b)=>catOrder(a)-catOrder(b)||a.localeCompare(b));
-      for(const key of order){
-        const g=byKey[key];
-        const pages=g.libs.map(l=>byId[l.id]);
-        sections.push({
-          key,
-          name:g.cat.name,
-          items:[].concat(...pages.map(p=>p.items)).slice(0,24),
-          total:pages.reduce((n,p)=>n+(p.total||0),0),
-          unavailable:false,
-          // One share in this category → link straight to it; several → merged category page.
-          href:g.libs.length===1 ? `#/library/${g.libs[0].id}` : `#/category/${encodeURIComponent(key)}`,
-        });
-      }
-    } else {
-      for(const lib of libs){
-        const page=byId[lib.id];
-        sections.push({key:String(lib.id), name:lib.name, items:page.items, total:page.total,
-          unavailable:false, href:`#/library/${lib.id}`});
-      }
-    }
-  }
-  return {libs,group,sections};
+  return {libs:previews.map(preview=>preview.library),
+    sections:previews.map(({library,items,total})=>({key:String(library.id),name:library.name,items,total,href:`#/library/${library.id}`}))};
 }
 async function viewHome(generation=++PAGE_RENDER_GENERATION){
   const route=location.hash;
   const page={kind:"home",
     hubs:{continue_watching:[],next_up:[],recently_added:[]},lists:{watchlist:[],favorite:[]},
-    soon:{configured:false,entries:[]},libs:[],group:homeGroup(),sections:[],
+    soon:{configured:false,entries:[]},libs:[],sections:[],shared:{},sharedCapture:null,
     hubsPending:true,previewsPending:true,soonPending:true,rowsPending:true,bingePending:true,
     hubsError:false,previewsError:false,soonError:false,rowsError:false,bingeError:false,
     homeRows:null,homeReorder:false,binge:null};
@@ -71,23 +43,26 @@ async function viewHome(generation=++PAGE_RENDER_GENERATION){
     const main=document.getElementById("main"); if(!main) return;
     // The reader's order differs from what was drawn: redraw Home whole
     // rather than shuffle regions that are already painted.
-    if(name==="rows"&&page.homeReorder){
+    if(page.homeReorder){
       page.homeReorder=false;
-      main.innerHTML=layoutView("home",page)||`<div class="empty">Nothing here yet.</div>`;
-      wireRails();
-      return;
-    }
-    const template=document.createElement("template");
-    const keepPhotos=name==="previews"?null:PHOTO_SET, keepLightboxAt=LB_AT;
-    template.innerHTML=layoutView("home",page)||`<div class="empty">Nothing here yet.</div>`;
-    if(keepPhotos){ PHOTO_SET=keepPhotos; LB_AT=keepLightboxAt; }
-    const incoming=template.content.querySelectorAll(`[data-home-region="${name}"]`);
-    for(const next of incoming){
-      const slot=next.dataset.homeSlot;
-      const old=main.querySelector(`[data-home-region="${name}"][data-home-slot="${slot}"]`);
-      if(old) old.replaceWith(next);
+      const whole=document.createElement("template");
+      whole.innerHTML=layoutView("home",page)||`<div class="empty">Nothing here yet.</div>`;
+      titleLogoKeep(main,whole.content);
+      main.replaceChildren(whole.content);
+    }else{
+      const template=document.createElement("template");
+      const keepPhotos=name==="previews"?null:PHOTO_SET, keepLightboxAt=LB_AT;
+      template.innerHTML=layoutView("home",page)||`<div class="empty">Nothing here yet.</div>`;
+      if(keepPhotos){ PHOTO_SET=keepPhotos; LB_AT=keepLightboxAt; }
+      const incoming=template.content.querySelectorAll(`[data-home-region="${name}"]`);
+      for(const next of incoming){
+        const slot=next.dataset.homeSlot;
+        const old=main.querySelector(`[data-home-region="${name}"][data-home-slot="${slot}"]`);
+        if(old){ titleLogoKeep(old,next); old.replaceWith(next); }
+      }
     }
     wireRails();
+    homeHydrateShared(page,main);
     if(content) setPagePhase(route,generation,"content");
     if(name==="previews") restoreScroll();
   };
@@ -100,6 +75,7 @@ async function viewHome(generation=++PAGE_RENDER_GENERATION){
     if(error&&error.status===401) throw error;
     if(!current()) return;
     page[`${name}Pending`]=false; page[`${name}Error`]=true;
+    if(name==="rows") page.homeReorder=true;
     const visible=name==="hubs"||name==="previews";
     if(visible) setPageFailure(route,generation,`${name}_error`);
     commit(name,visible);
@@ -110,12 +86,27 @@ async function viewHome(generation=++PAGE_RENDER_GENERATION){
       return ["continue_watching","next_up","recently_added"].some(key=>(value[key]||[]).length);
     }),
     region("previews",api("/home/previews"),value=>{
-      Object.assign(page,buildHomeSections(value,page.group));
+      Object.assign(page,buildHomeSections(value));
+      // Without /home/rows the order is derived from this roster.
+      if(page.rowsError) page.homeReorder=true;
       return true; // even an empty roster paints the useful "No libraries" state
     }),
     region("soon",api("/coming-soon"),value=>{ page.soon=value; return !!(value.entries||[]).length; }),
-    // The reader's Home order and custom rows (CUSTOM-TAGS-PLAN.md §4).
-    region("rows",api("/home/rows"),value=>{ page.homeReorder=homeRowsArrived(page,value); return false; }),
+    // The reader's Home order, Shortcuts and custom rows (HOME-LIBRARY-PLACEMENT.md §2).
+    region("rows",api("/home/rows"),value=>{
+      page.homeReorder=homeRowsArrived(page,value);
+      // Not awaited: a slow Source must not hold Home's settled state.
+      if([...(value.layout||[]),...(value.shortcuts||[])].some(e=>e.kind==="shared_library")){
+        page.sharedCapture={generation,auth:AUTH_GENERATION,token:TOKEN,origin:API,route};
+        void sharedCatalogueHome(value,page.sharedCapture,(key,library)=>{
+          if(!current()) return;
+          page.shared[key]=library;
+          commit("shared");
+          commit("rows");   // the Shortcuts tile for it
+        }).catch(()=>{ /* Home stays whole without shared libraries. */ });
+      }
+      return false;
+    }),
     // The Binging rail (GET /binge): absent until it lands, absent if it fails.
     region("binge",bingeHomeRail(),value=>{ page.binge=value; return false; }),
     // The reader's lists paint into the hubs region, so a person with none
@@ -129,6 +120,11 @@ async function viewHome(generation=++PAGE_RENDER_GENERATION){
   if(!current()) return;
   setPagePhase(route,generation,"settled");
   bingeWatchHome(page,current);
+}
+// Shared posters are authorized canvases: they paint only once they are in the
+// document.
+function homeHydrateShared(page,root){
+  if(page.sharedCapture) SHARED_ARTWORK.hydrate(root);
 }
 
 // #/list/watchlist · #/list/favorite — one of the reader's lists, whole.

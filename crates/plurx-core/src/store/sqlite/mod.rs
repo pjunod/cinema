@@ -270,6 +270,16 @@ const _: () = assert!(migration_is(
     MAINTENANCE_INDEXES_VERSION,
     super::background_job_maintenance_indexes::SCHEMA
 ));
+const QUEUE_UPKEEP_VERSION: i64 = 180;
+const _: () = assert!(migration_is(
+    QUEUE_UPKEEP_VERSION,
+    super::background_queue_upkeep::SCHEMA
+));
+const ANALYSIS_READY_INTEREST_VERSION: i64 = 181;
+const _: () = assert!(migration_is(
+    ANALYSIS_READY_INTEREST_VERSION,
+    super::analysis_ready_interest::SCHEMA
+));
 const _: () = assert!(migration_is(
     super::reader_turns::SQLITE_INTRODUCED_SCHEMA,
     super::reader_turns::SCHEMA
@@ -309,6 +319,10 @@ const _: () = assert!(migration_is(
 const _: () = assert!(migration_is(
     super::dv_active_area::SQLITE_INTRODUCED_SCHEMA,
     super::dv_active_area::SCHEMA
+));
+const _: () = assert!(migration_is(
+    super::dv_lost_conversions::SQLITE_INTRODUCED_SCHEMA,
+    super::dv_lost_conversions::SCHEMA
 ));
 
 /// Ordered, append-only migration list. `PRAGMA user_version` tracks the last
@@ -1644,6 +1658,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::subtitle_engine_receipts_schema::SCHEMA,
     // v179: kinds of background work take turns at a full disk's readers.
     super::reader_turns::SCHEMA,
+    // v180: the queue maintenance write visits only the rows a reader found.
+    super::background_queue_upkeep::SCHEMA,
+    // v181: a request answered by another job leaves the build it waits for.
+    super::analysis_ready_interest::SCHEMA,
+    // v182: what the deletion of a film leaves of its unfinished Dolby Vision
+    // conversion, so that a film which is away from its path is put back.
+    super::dv_lost_conversions::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -1653,9 +1674,15 @@ pub(crate) const MIGRATIONS: &[&str] = &[
 /// migration list prevents the import gate from drifting away from `open`.
 pub const SQLITE_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
+#[cfg(test)]
+thread_local! {
+    static SCRATCH_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The catalogue (`name`, `sql`) of a fresh database migrated through
 /// `version`: the shape oracle for extensions whose objects changed between
 /// versions.
+#[cfg(test)]
 pub(crate) fn catalogue_through(version: usize) -> Result<Vec<(String, String)>, StoreError> {
     catalogue(&SqliteStore::open_migrated_through(version)?)
 }
@@ -2021,6 +2048,9 @@ impl SqliteStore {
         super::hdr10plus_authored::install_sqlite(&conn)?;
         // Each movie and show's own artwork logo, the same additive shape.
         super::title_logos::install_sqlite(&conn)?;
+        // The highest deleted account ID, so that none is ever reused: the
+        // same additive extension shape.
+        super::user_identity::install_sqlite(&conn)?;
         // Files a scan published, ahead of index discovery's backlog: the
         // same additive extension shape.
         super::fragment_index_fresh::install_sqlite(&conn)?;
@@ -2512,11 +2542,29 @@ impl SqliteStore {
 
     /// A fresh in-memory database migrated through `version`.
     pub(crate) fn open_migrated_through(version: usize) -> Result<Connection, StoreError> {
+        #[cfg(test)]
+        SCRATCH_REPLAYS.with(|replays| replays.set(replays.get() + 1));
         let conn = Connection::open_in_memory()?;
-        for (index, sql) in MIGRATIONS.iter().enumerate().take(version) {
-            Self::run_migration_step(&conn, index as i64 + 1, sql, false)?;
-        }
+        Self::migrate_scratch(&conn, 0, version)?;
         Ok(conn)
+    }
+
+    /// How many scratch databases this thread has migrated from empty.
+    #[cfg(test)]
+    pub(crate) fn scratch_replays() -> usize {
+        SCRATCH_REPLAYS.with(std::cell::Cell::get)
+    }
+
+    /// Take a scratch database already at `from` through the steps to `to`.
+    pub(crate) fn migrate_scratch(
+        conn: &Connection,
+        from: usize,
+        to: usize,
+    ) -> Result<(), StoreError> {
+        for (index, sql) in MIGRATIONS.iter().enumerate().take(to).skip(from) {
+            Self::run_migration_step(conn, index as i64 + 1, sql, false)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
@@ -2687,6 +2735,7 @@ impl SqliteStore {
         super::dv_m7_outcomes::verify_sqlite(conn)?;
         super::dv_active_area::verify_sqlite(conn)?;
         super::reader_turns::verify_sqlite(conn)?;
+        super::dv_lost_conversions::verify_sqlite(conn)?;
         if !Self::native_authority_schema_exists(conn)? {
             return Err(StoreError::Migration(
                 "missing native storage identity schema".into(),
@@ -2782,7 +2831,7 @@ impl SqliteStore {
         F: FnOnce(&Connection) -> Result<T, StoreError> + Send + 'static,
         T: Send + 'static,
     {
-        let operation = self.lifecycle.admit()?;
+        let operation = self.lifecycle.admit_write()?;
         let conn = Arc::clone(&self.conn);
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
@@ -2801,8 +2850,33 @@ impl SqliteStore {
     /// Wait for already admitted blocking readers and writers without closing
     /// SQLite. Callers must first fence and drain any work that can issue the
     /// operations they need to account for.
-    pub async fn wait_for_pending_operations(&self) {
+    #[cfg(test)]
+    pub(crate) async fn wait_for_pending_operations(&self) {
         self.lifecycle.wait_idle().await;
+    }
+
+    /// Whether `node_id` has no unclosed adaptive attempt, counting every
+    /// write admitted before this call: a claim can time out at its caller
+    /// while the blocking worker still owns the write. Reads and the
+    /// background integrity check cannot change the answer and are not waited
+    /// for. The query itself still takes its turn on the writer connection,
+    /// so callers bound the whole call.
+    pub async fn settled_adaptive_inventory_is_empty(
+        &self,
+        node_id: &str,
+    ) -> Result<bool, StoreError> {
+        use super::adaptive_resource_attempts::{
+            AdaptiveResourceAttemptStore, AttemptInventoryQuery,
+        };
+        self.lifecycle.wait_admitted_writes().await;
+        let page = self
+            .unclosed_adaptive_attempts(&AttemptInventoryQuery {
+                worker_node_id: node_id.to_owned(),
+                after_attempt_id: None,
+                limit: 1,
+            })
+            .await?;
+        Ok(page.entries.is_empty() && page.next_cursor.is_none())
     }
 
     /// Stop new SQL, drain already admitted blocking readers/writers, and

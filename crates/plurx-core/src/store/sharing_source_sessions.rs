@@ -27,7 +27,32 @@ pub(crate) const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE sharing_source_lo
 ) STRICT";
 pub(crate) const NATIVE_DISPATCH_GUARD_SCHEMA: &str = "CREATE TABLE sharing_source_dispatch_guard (singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1),passed INTEGER NOT NULL CONSTRAINT plurx_source_layout_guard_v1 CHECK(passed=1)) STRICT";
 
-const MAX_SOURCE_ROWS: i64 = 4096;
+/// Starts one grant may resolve inside `GRANT_START_WINDOW_MS`.
+///
+/// A released binding is never deleted: it is the only durable proof that its
+/// request can never start again, and no age makes a late Start impossible (a
+/// receiver's retry clock stops while its machine sleeps). A bound on
+/// all retained rows would therefore refuse every new Start for good once it
+/// filled, so growth is bounded by rate, and by grant: one grant's use never
+/// refuses another. Request rows need no bound of their own, since each has a
+/// binding and maintenance deletes it within a day of its release.
+const MAX_GRANT_WINDOW_STARTS: i64 = 4096;
+const GRANT_START_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+/// Released bindings of grant `{grant}` whose Start resolved inside the
+/// window, as an exact range on `sharing_source_binding_reservations`.
+fn window_starts(grant: &str, now: &str) -> String {
+    format!("(SELECT count(*) FROM sharing_source_session_bindings recent WHERE recent.reservation_state='released' AND recent.share_grant_id={grant} AND recent.start_resolved_at_ms>={now}-{GRANT_START_WINDOW_MS})")
+}
+/// Session maintenance must keep the request and route of a held Source
+/// binding whatever their age: the guarded release reads both, so deleting
+/// either would leave the reservation held, and its slot spent, forever.
+/// `installed` is the principal layout, which creates the binding table.
+pub(crate) fn unheld_filter(alias: &str, installed: bool) -> String {
+    if !installed {
+        return "1".into();
+    }
+    format!("NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings held WHERE held.incarnation_id={alias}.incarnation_id AND held.reservation_state='held')")
+}
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 
 /// Candidate fixture/activation statements only. This never installs itself.
@@ -105,20 +130,21 @@ pub(crate) fn native_adaptive_layout_guard() -> String {
 }
 
 fn layout_schema_guard(local: bool, require_catalogue_key: bool) -> String {
-    let mut guards = candidate_statements()
+    // `(type, name, sql)` of every object that must match exactly, compared
+    // with the catalog in one pass at the end.
+    let object = |statement: &str| {
+        let words = statement.split_whitespace().collect::<Vec<_>>();
+        (
+            words[1].to_ascii_lowercase(),
+            words[2].to_owned(),
+            statement.to_owned(),
+        )
+    };
+    let mut objects = candidate_statements()
         .iter()
-        .map(|statement| {
-            let words = statement.split_whitespace().collect::<Vec<_>>();
-            let kind = words[1].to_ascii_lowercase();
-            let name = words[2];
-            format!(
-                "EXISTS(SELECT 1 FROM sqlite_master WHERE type={} AND name={} AND sql={})",
-                quote(&kind),
-                quote(name),
-                quote(statement)
-            )
-        })
+        .map(|statement| object(statement))
         .collect::<Vec<_>>();
+    let mut guards = Vec::new();
     for statement in super::sharing_catalogue_source::candidate_statements()
         .into_iter()
         .chain(super::sharing_catalogue_source::candidate_item_identity_statements())
@@ -130,14 +156,7 @@ fn layout_schema_guard(local: bool, require_catalogue_key: bool) -> String {
         let Some(start) = statement.find("CREATE ") else {
             continue;
         };
-        let statement = statement[start..].trim().trim_end_matches(';');
-        let words = statement.split_whitespace().collect::<Vec<_>>();
-        guards.push(format!(
-            "EXISTS(SELECT 1 FROM sqlite_master WHERE type={} AND name={} AND sql={})",
-            quote(&words[1].to_ascii_lowercase()),
-            quote(words[2]),
-            quote(statement)
-        ));
+        objects.push(object(statement[start..].trim().trim_end_matches(';')));
     }
     for table in [
         "media_session_requests",
@@ -161,11 +180,7 @@ fn layout_schema_guard(local: bool, require_catalogue_key: bool) -> String {
             })
             .expect("frozen candidate table");
         let renamed = original.replacen(&marker, &format!("CREATE TABLE \"{table}\" ("), 1);
-        guards.push(format!(
-            "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name={} AND sql={})",
-            quote(table),
-            quote(&renamed)
-        ));
+        objects.push(("table".into(), table.into(), renamed));
     }
     let mut required = vec![
         "settings",
@@ -190,11 +205,7 @@ fn layout_schema_guard(local: bool, require_catalogue_key: bool) -> String {
                 NATIVE_DISPATCH_GUARD_SCHEMA,
             ),
         ] {
-            guards.push(format!(
-                "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name={} AND sql={})",
-                quote(name),
-                quote(ddl)
-            ));
+            objects.push(("table".into(), name.into(), ddl.into()));
         }
     } else {
         required.extend([
@@ -229,6 +240,7 @@ fn layout_schema_guard(local: bool, require_catalogue_key: bool) -> String {
     ] {
         guards.push(format!("EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='owner_key' AND type='TEXT' AND \"notnull\"=1 AND pk=1) AND EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='{second}' AND pk=2)"));
     }
+    guards.push(super::catalog_guard::typed_objects(&objects));
     guards.join(" AND ")
 }
 
@@ -393,7 +405,7 @@ struct SupersededRow {
 }
 /// The session and control epoch the dead process published for this
 /// incarnation, read from its durable Start response.
-fn published_lineage(response: Option<&str>) -> Option<(Uuid, i64)> {
+pub(super) fn published_lineage(response: Option<&str>) -> Option<(Uuid, i64)> {
     let value: serde_json::Value = serde_json::from_str(response?).ok()?;
     let session = Uuid::parse_str(value.get("session_id")?.as_str()?).ok()?;
     let epoch = match value.get("control") {
@@ -499,24 +511,29 @@ async fn superseded_incarnations<T: Backend>(
 
 fn occupancy(local: bool) -> String {
     // Restore retains the old identity's bindings and custody. They remain
-    // part of the retained-row bounds but cannot consume this identity's
-    // live slots. The complete binding still witnesses each obligation.
-    let active_identity = if local {
-        "incarnation_id IN (SELECT b.incarnation_id FROM sharing_source_session_bindings b JOIN sharing_identity s ON s.singleton=1 AND s.server_id=b.source_server_id AND s.catalogue_epoch=b.catalogue_epoch)"
-    } else {
-        "1"
+    // retained but cannot consume this identity's live slots. The complete binding still witnesses each obligation.
+    let active_identity = |row: &str| {
+        if local {
+            format!("EXISTS(SELECT 1 FROM sharing_source_session_bindings b JOIN sharing_identity s ON s.singleton=1 AND s.server_id=b.source_server_id AND s.catalogue_epoch=b.catalogue_epoch WHERE b.incarnation_id={row}.incarnation_id)")
+        } else {
+            "1".to_owned()
+        }
     };
+    let active_obligation = active_identity("obligations");
+    let active_binding = active_identity("sharing_source_session_bindings");
     format!("WITH obligations(incarnation_id,grant_id) AS (
  SELECT incarnation_id,share_grant_id FROM sharing_source_session_bindings WHERE reservation_state='held'
  UNION SELECT incarnation_id,share_grant_id FROM media_session_requests WHERE principal_kind='sharing' AND state='starting'
  UNION SELECT incarnation_id,share_grant_id FROM media_sessions WHERE principal_kind='sharing' AND state IN('starting','active')
  UNION SELECT staged_incarnation_id,share_grant_id FROM media_session_preparations WHERE principal_kind='sharing'),
- counts AS(SELECT count(*) AS source_slots,coalesce(sum(grant_id=$5),0) AS grant_slots FROM obligations WHERE {active_identity}),
- pending AS(SELECT count(*) AS grant_starts FROM sharing_source_session_bindings WHERE share_grant_id=$5 AND reservation_state='held' AND start_resolved_at_ms IS NULL AND {active_identity})")
+ counts AS(SELECT count(*) AS source_slots,coalesce(sum(grant_id=$5),0) AS grant_slots FROM obligations WHERE {active_obligation}),
+ pending AS(SELECT count(*) AS grant_starts FROM sharing_source_session_bindings WHERE share_grant_id=$5 AND reservation_state='held' AND start_resolved_at_ms IS NULL AND {active_binding})")
 }
 
+/// Every sharing row that is or can become an obligation has its binding.
+/// A settled request is neither, so its history is not read here.
 fn coherent_bindings() -> &'static str {
-    "NOT EXISTS(SELECT 1 FROM media_session_requests r LEFT JOIN sharing_source_session_bindings b ON b.incarnation_id=r.incarnation_id WHERE r.principal_kind='sharing' AND (b.incarnation_id IS NULL OR b.owner_key<>r.owner_key OR b.share_grant_id<>r.share_grant_id OR b.share_viewer_key<>r.share_viewer_key OR b.request_id<>r.request_id OR b.request_fingerprint<>r.request_fingerprint OR b.playback_id<>r.playback_id))
+    "NOT EXISTS(SELECT 1 FROM media_session_requests r LEFT JOIN sharing_source_session_bindings b ON b.incarnation_id=r.incarnation_id WHERE r.principal_kind='sharing' AND r.state='starting' AND (b.incarnation_id IS NULL OR b.owner_key<>r.owner_key OR b.share_grant_id<>r.share_grant_id OR b.share_viewer_key<>r.share_viewer_key OR b.request_id<>r.request_id OR b.request_fingerprint<>r.request_fingerprint OR b.playback_id<>r.playback_id))
  AND NOT EXISTS(SELECT 1 FROM media_sessions s LEFT JOIN sharing_source_session_bindings b ON b.incarnation_id=s.incarnation_id WHERE s.principal_kind='sharing' AND (b.incarnation_id IS NULL OR b.owner_key<>s.owner_key OR b.share_grant_id<>s.share_grant_id OR b.share_viewer_key<>s.share_viewer_key OR b.request_fingerprint<>s.request_fingerprint OR b.playback_id<>s.playback_id))
  AND NOT EXISTS(SELECT 1 FROM media_session_preparations p LEFT JOIN sharing_source_session_bindings b ON b.incarnation_id=p.staged_incarnation_id WHERE p.principal_kind='sharing' AND (b.incarnation_id IS NULL OR b.owner_key<>p.owner_key OR b.share_grant_id<>p.share_grant_id OR b.share_viewer_key<>p.share_viewer_key OR b.playback_id<>p.playback_id))"
 }
@@ -595,20 +612,33 @@ async fn authorized<T: Backend>(
 /// This deliberately narrow predicate requires proved global file quiescence.
 /// Offline nodes and expired leases never establish physical stop. Locate and
 /// the first-claim CAS use the identical predicate.
+///
+/// File work blocks only once started: claiming a job or beginning an analysis
+/// phase is what takes Source custody. Work still waiting to be claimed (a
+/// queued job, or a request queued or submitted to one) holds no reader and can
+/// wait for days, so it must not keep a file on a node that has left.
+///
+/// Released bindings are retained for good, so no clause may walk a file's
+/// history. A held peer is found by reservation; every other obligation is
+/// found from its own table, which holds only recent work, and joined to its
+/// binding by key. A released peer needs no custody check: each release
+/// requires a sealed ledger with every slot closed, and neither reopens.
+/// Its settled request row is deleted after a day, so the anchor may have
+/// none; one in any other state still refuses.
 fn designation_retirable(d: &str) -> String {
     let same = format!("peer.source_server_id={d}.server_id AND peer.catalogue_epoch={d}.catalogue_epoch AND peer.file_id={d}.file_id AND peer.file_revision={d}.file_revision");
-    format!("{d}.designation_epoch<9223372036854775807 AND EXISTS(SELECT 1 FROM sharing_source_session_bindings old JOIN media_session_requests request ON request.owner_key=old.owner_key AND request.request_id=old.request_id AND request.incarnation_id=old.incarnation_id AND request.request_fingerprint=old.request_fingerprint AND request.playback_id=old.playback_id WHERE old.owner_key={d}.anchor_owner_key AND old.request_id={d}.anchor_request_id AND old.incarnation_id={d}.anchor_incarnation_id AND old.source_server_id={d}.server_id AND old.catalogue_epoch={d}.catalogue_epoch AND old.file_id={d}.file_id AND old.file_revision={d}.file_revision AND old.reservation_state='released' AND old.start_resolved_at_ms IS NOT NULL AND old.released_at_ms IS NOT NULL AND length(old.release_fingerprint)=64 AND request.state IN('failed','resolved'))
- AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer WHERE {same} AND (peer.reservation_state<>'released' OR peer.released_at_ms IS NULL OR length(COALESCE(peer.release_fingerprint,''))<>64))
- AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer JOIN media_sessions route ON route.incarnation_id=peer.incarnation_id WHERE {same} AND route.state<>'ended')
- AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer JOIN sharing_ingress_custody custody ON custody.principal_kind='source' AND custody.incarnation_id=peer.incarnation_id WHERE {same} AND (COALESCE(json_extract(custody.custody_json,'$.sealed'),0)<>1 OR EXISTS(SELECT 1 FROM json_each(custody.custody_json,'$.slots') slot WHERE json_extract(slot.value,'$.closed_confirmation') IS NULL)))
- AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer JOIN job_leases lease ON lease.resource='session:'||peer.incarnation_id WHERE {same})
- AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer JOIN cache_consumer_pins pin ON pin.consumer_kind='media_session' AND pin.consumer_id=peer.incarnation_id WHERE {same})
- AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer JOIN media_session_preparations preparation ON preparation.staged_incarnation_id=peer.incarnation_id WHERE {same})
- AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer JOIN media_playback_pointers pointer ON pointer.current_incarnation_id=peer.incarnation_id WHERE {same})
- AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer JOIN library_channel_session_recipes recipe ON recipe.incarnation_id=peer.incarnation_id WHERE {same})
- AND NOT EXISTS(SELECT 1 FROM analysis_requests analysis WHERE analysis.file_id=CAST({d}.file_id AS INTEGER) AND analysis.state IN('queued','running','submitted'))
+    format!("{d}.designation_epoch<9223372036854775807 AND EXISTS(SELECT 1 FROM sharing_source_session_bindings old WHERE old.owner_key={d}.anchor_owner_key AND old.request_id={d}.anchor_request_id AND old.incarnation_id={d}.anchor_incarnation_id AND old.source_server_id={d}.server_id AND old.catalogue_epoch={d}.catalogue_epoch AND old.file_id={d}.file_id AND old.file_revision={d}.file_revision AND old.reservation_state='released' AND old.start_resolved_at_ms IS NOT NULL AND old.released_at_ms IS NOT NULL AND length(old.release_fingerprint)=64
+  AND NOT EXISTS(SELECT 1 FROM media_session_requests request WHERE request.owner_key=old.owner_key AND request.request_id=old.request_id AND NOT(request.incarnation_id=old.incarnation_id AND request.request_fingerprint=old.request_fingerprint AND request.playback_id=old.playback_id AND request.state IN('failed','resolved'))))
+ AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings peer WHERE peer.reservation_state='held' AND {same})
+ AND NOT EXISTS(SELECT 1 FROM media_sessions route CROSS JOIN sharing_source_session_bindings peer ON peer.incarnation_id=route.incarnation_id WHERE route.principal_kind='sharing' AND route.state<>'ended' AND {same})
+ AND NOT EXISTS(SELECT 1 FROM job_leases lease CROSS JOIN sharing_source_session_bindings peer ON peer.incarnation_id=substr(lease.resource,9) WHERE lease.resource>='session:' AND lease.resource<'session;' AND {same})
+ AND NOT EXISTS(SELECT 1 FROM cache_consumer_pins pin CROSS JOIN sharing_source_session_bindings peer ON peer.incarnation_id=pin.consumer_id WHERE pin.consumer_kind='media_session' AND {same})
+ AND NOT EXISTS(SELECT 1 FROM media_session_preparations preparation CROSS JOIN sharing_source_session_bindings peer ON peer.incarnation_id=preparation.staged_incarnation_id WHERE {same})
+ AND NOT EXISTS(SELECT 1 FROM media_playback_pointers pointer CROSS JOIN sharing_source_session_bindings peer ON peer.incarnation_id=pointer.current_incarnation_id WHERE {same})
+ AND NOT EXISTS(SELECT 1 FROM library_channel_session_recipes recipe CROSS JOIN sharing_source_session_bindings peer ON peer.incarnation_id=recipe.incarnation_id WHERE {same})
+ AND NOT EXISTS(SELECT 1 FROM analysis_requests analysis WHERE analysis.file_id=CAST({d}.file_id AS INTEGER) AND analysis.state='running')
  AND NOT EXISTS(SELECT 1 FROM analysis_coordination_roles role WHERE role.file_id=CAST({d}.file_id AS INTEGER) AND role.active_custody_id IS NOT NULL)
- AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=+CAST({d}.file_id AS INTEGER) AND job.state IN('queued','running','cancelling'))
+ AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=+CAST({d}.file_id AS INTEGER) AND job.state IN('running','cancelling'))
  AND NOT EXISTS(SELECT 1 FROM source_leases custody JOIN analysis_requests analysis ON custody.owner_kind='analysis' AND custody.work_id=analysis.request_id WHERE analysis.file_id=CAST({d}.file_id AS INTEGER))
  AND NOT EXISTS(SELECT 1 FROM source_leases custody JOIN background_jobs job ON custody.owner_kind='job' AND custody.work_id=job.id WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=CAST({d}.file_id AS INTEGER))")
 }
@@ -625,6 +655,7 @@ fn fresh_statements(
     local: bool,
 ) -> Vec<Statement> {
     let occupancy = occupancy(local);
+    let window = window_starts("$5", "$3");
     let node = quote(designated_node);
     let designation=format!("EXISTS(SELECT 1 FROM copy_source_owner_designations d WHERE d.server_id=$11 AND d.catalogue_epoch=$12 AND d.file_id=$15 AND d.file_revision=$16 AND d.owner_node_id={node})");
     let guarded = format!("({guard}) AND ({designation})");
@@ -638,8 +669,7 @@ fn fresh_statements(
       (format!("{occupancy} INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms)
  SELECT $10,$4,$5,$6,$7,$8,$9,$11,$12,$13,$14,$15,$16,'held',NULL,0,$3 FROM counts,pending
  WHERE {guard} AND $19>$3 AND source_slots<8 AND grant_slots<4 AND grant_starts<2
- AND (SELECT count(*) FROM sharing_source_session_bindings)<{MAX_SOURCE_ROWS}
- AND (SELECT count(*) FROM media_session_requests WHERE principal_kind='sharing')<{MAX_SOURCE_ROWS}
+ AND {window}<{MAX_GRANT_WINDOW_STARTS}
  AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings WHERE incarnation_id=$10 OR(owner_key=$4 AND request_id=$7))
  AND NOT EXISTS(SELECT 1 FROM media_session_requests WHERE owner_key=$4 AND request_id=$7)
  AND NOT EXISTS(SELECT 1 FROM media_sessions WHERE incarnation_id=$10)
@@ -696,36 +726,38 @@ fn source_index_preparation_condition(
     Ok(Some((condition, values)))
 }
 
-enum SourceIndexPermissionRead {
+enum SourcePreparationPermissionRead {
     Ready,
     Unavailable,
     AssertionRefused,
 }
 
-async fn source_index_permission<B: Backend>(
+async fn source_preparation_permission<B: Backend>(
     backend: &B,
     authority: &SourceSessionWriteAuthority,
 ) -> Result<bool, StoreError> {
     Ok(matches!(
-        source_index_permission_read(backend, authority).await?,
-        SourceIndexPermissionRead::Ready
+        source_preparation_permission_read(backend, authority).await?,
+        SourcePreparationPermissionRead::Ready
     ))
 }
 
-async fn source_index_permission_read<B: Backend>(
+async fn source_preparation_permission_read<B: Backend>(
     backend: &B,
     authority: &SourceSessionWriteAuthority,
-) -> Result<SourceIndexPermissionRead, StoreError> {
+) -> Result<SourcePreparationPermissionRead, StoreError> {
     let Some((condition, values)) = source_index_preparation_condition(authority)? else {
         // A preflight refusal executed no assertion. It cannot establish the
         // concrete guarded-write rejection required for heartbeat refresh.
-        return Ok(SourceIndexPermissionRead::Unavailable);
+        return Ok(SourcePreparationPermissionRead::Unavailable);
     };
     let assertion = format!("INSERT INTO sharing_source_session_bindings(incarnation_id) SELECT NULL WHERE NOT ({condition})");
     match backend.sharing_txn(vec![(assertion, values)]).await {
-        Ok(counts) if counts.as_slice() == [0] => Ok(SourceIndexPermissionRead::Ready),
+        Ok(counts) if counts.as_slice() == [0] => Ok(SourcePreparationPermissionRead::Ready),
         Ok(_) => Err(invalid()),
-        Err(error) if lost_proposal(&error) => Ok(SourceIndexPermissionRead::AssertionRefused),
+        Err(error) if lost_proposal(&error) => {
+            Ok(SourcePreparationPermissionRead::AssertionRefused)
+        }
         Err(error) => Err(error),
     }
 }
@@ -828,15 +860,15 @@ struct OccupancyRow {
     source_slots: i64,
     grant_slots: i64,
     grant_starts: i64,
-    bindings: i64,
-    requests: i64,
+    window_starts: i64,
 }
 async fn capacity<T: Backend>(
     backend: &T,
     grant: Uuid,
 ) -> Result<Option<SourceCapacity>, StoreError> {
     let sql = occupancy(backend.local_source_authority().is_some()).replace("$5", "$1");
-    let rows=backend.sharing_read(&format!("{sql} SELECT json_object('source_slots',source_slots,'grant_slots',grant_slots,'grant_starts',grant_starts,'bindings',(SELECT count(*) FROM sharing_source_session_bindings),'requests',(SELECT count(*) FROM media_session_requests WHERE principal_kind='sharing')) AS payload FROM counts,pending"),vec![grant.into()]).await?;
+    let window = window_starts("$1", &now_ms()?.to_string());
+    let rows=backend.sharing_read(&format!("{sql} SELECT json_object('source_slots',source_slots,'grant_slots',grant_slots,'grant_starts',grant_starts,'window_starts',{window}) AS payload FROM counts,pending"),vec![grant.into()]).await?;
     let [row] = rows.as_slice() else {
         return Err(invalid());
     };
@@ -847,10 +879,8 @@ async fn capacity<T: Backend>(
         Some(SourceCapacity::GrantSlots)
     } else if row.grant_starts >= 2 {
         Some(SourceCapacity::PendingStarts)
-    } else if row.bindings >= MAX_SOURCE_ROWS {
-        Some(SourceCapacity::RetainedBindings)
-    } else if row.requests >= MAX_SOURCE_ROWS {
-        Some(SourceCapacity::RetainedRequests)
+    } else if row.window_starts >= MAX_GRANT_WINDOW_STARTS {
+        Some(SourceCapacity::GrantWindow)
     } else {
         None
     })
@@ -1041,12 +1071,12 @@ async fn prepare_media_authority<B: Backend>(
     let rejected_phase = if rejected {
         Some(SourcePreparationPhase::Activation)
     } else {
-        match source_index_permission_read(backend, &authority).await? {
-            SourceIndexPermissionRead::Ready => None,
-            SourceIndexPermissionRead::AssertionRefused => {
+        match source_preparation_permission_read(backend, &authority).await? {
+            SourcePreparationPermissionRead::Ready => None,
+            SourcePreparationPermissionRead::AssertionRefused => {
                 Some(SourcePreparationPhase::Preparation)
             }
-            SourceIndexPermissionRead::Unavailable => {
+            SourcePreparationPermissionRead::Unavailable => {
                 return Ok(SourcePreparationAuthorityRead::Unavailable)
             }
         }
@@ -1597,13 +1627,44 @@ async fn settle_terminal_worker<T: Backend>(
     {
         return Ok(SourceReleaseOutcome::Refused);
     }
-    let PlaybackPrincipal::Sharing {
-        grant_id,
-        viewer_key,
-    } = &binding.principal
-    else {
-        return Err(invalid());
+    let Some(mut observed) = terminal_release_witness(backend, assignment, terminal).await? else {
+        return Ok(SourceReleaseOutcome::Refused);
     };
+    for _ in 0..4 {
+        let outcome = propose_terminal_release(backend, assignment, terminal, &observed).await?;
+        if outcome != SourceReleaseOutcome::Refused {
+            return Ok(outcome);
+        }
+        // Revoking the grant expires this ended session's job lease, and can
+        // commit between the witness read and the release. Propose again only
+        // when a compared row moved; an unchanged witness is a real refusal,
+        // and a row that is no longer this owner's yields no witness.
+        let Some(current) = terminal_release_witness(backend, assignment, terminal).await? else {
+            return Ok(SourceReleaseOutcome::Refused);
+        };
+        if current == observed {
+            return Ok(SourceReleaseOutcome::Refused);
+        }
+        observed = current;
+    }
+    Err(invalid())
+}
+
+/// The mutable rows a terminal release compares in its own write.
+#[derive(PartialEq, Eq)]
+struct TerminalReleaseWitness {
+    /// The exact job lease as an SQL predicate; `0` when there is none.
+    lease_guard: String,
+    previous_update: i64,
+}
+
+/// `None` when a row is not this owner's to release.
+async fn terminal_release_witness<T: Backend>(
+    backend: &T,
+    assignment: &SourceDispatchAssignment,
+    terminal: &crate::domain::MediaSessionRoute,
+) -> Result<Option<TerminalReleaseWitness>, StoreError> {
+    let binding = &assignment.binding;
     let resource = format!("session:{}", binding.incarnation_id);
     let leases = backend.sharing_read("SELECT json_array(owner_node_id,fence,revision,expires_at_ms) AS payload FROM job_leases WHERE resource=$1",vec![resource.into()]).await?;
     let lease_guard = match leases.as_slice() {
@@ -1617,7 +1678,7 @@ async fn settle_terminal_worker<T: Backend>(
                 || expires < 0
                 || expires > terminal.lease_expires_at_ms
             {
-                return Ok(SourceReleaseOutcome::Refused);
+                return Ok(None);
             }
             format!("owner_node_id={} AND fence={fence} AND revision={revision} AND expires_at_ms={expires}",quote(&node))
         }
@@ -1629,8 +1690,33 @@ async fn settle_terminal_worker<T: Backend>(
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|value| *value >= 0 && *value < i64::MAX)
     else {
-        return Ok(SourceReleaseOutcome::Refused);
+        return Ok(None);
     };
+    Ok(Some(TerminalReleaseWitness {
+        lease_guard,
+        previous_update,
+    }))
+}
+
+async fn propose_terminal_release<T: Backend>(
+    backend: &T,
+    assignment: &SourceDispatchAssignment,
+    terminal: &crate::domain::MediaSessionRoute,
+    witness: &TerminalReleaseWitness,
+) -> Result<SourceReleaseOutcome, StoreError> {
+    let binding = &assignment.binding;
+    let PlaybackPrincipal::Sharing {
+        grant_id,
+        viewer_key,
+    } = &binding.principal
+    else {
+        return Err(invalid());
+    };
+    let TerminalReleaseWitness {
+        lease_guard,
+        previous_update,
+    } = witness;
+    let previous_update = *previous_update;
     let now = now_ms()?.max(previous_update + 1);
     let receipt = format!(
         "{:x}",
@@ -1790,10 +1876,6 @@ pub trait SharingSourceSessionStore: Send + Sync {
         &self,
         authority: &SourceSessionWriteAuthority,
     ) -> Result<bool, StoreError>;
-    async fn authorize_source_index_preparation(
-        &self,
-        authority: &SourceSessionWriteAuthority,
-    ) -> Result<bool, StoreError>;
     /// Reobserve one already assigned preparation. Only an assertion-only
     /// rejection can consume a subsequent same-floor heartbeat attempt.
     async fn prepare_source_media_authority(
@@ -1863,6 +1945,17 @@ pub trait SharingSourceSessionStore: Send + Sync {
         members: &SourceAuthority,
         limit: usize,
     ) -> Result<Vec<SupersededSourceIncarnation>, StoreError>;
+    /// Settle an End for a request this Source never admitted, by making that
+    /// permanent. Absence alone proves nothing: the Start may still be on its
+    /// way to a claim. This records the request as already released in the row
+    /// every claim must create, so exactly one of the two commits. `None` when
+    /// the credential is unknown or still pending, when the request does have
+    /// a binding (the End must reach its owner), or at the grant's fence limit.
+    /// A replay returns the first call's binding.
+    async fn fence_unadmitted_source_request(
+        &self,
+        request: &UnadmittedSourceRequest,
+    ) -> Result<Option<SourceBindingHandle>, StoreError>;
     /// This callback is limited to the immutable, provably undispatched CAS.
     async fn release_source_never_dispatched(
         &self,
@@ -2053,14 +2146,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         &self,
         authority: &SourceSessionWriteAuthority,
     ) -> Result<bool, StoreError> {
-        source_index_permission(self, authority).await
-    }
-
-    async fn authorize_source_index_preparation(
-        &self,
-        authority: &SourceSessionWriteAuthority,
-    ) -> Result<bool, StoreError> {
-        source_index_permission(self, authority).await
+        source_preparation_permission(self, authority).await
     }
 
     async fn prepare_source_media_authority(
@@ -2335,6 +2421,13 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         release_never_dispatched(self, &binding, Some(intent)).await
     }
 
+    async fn fence_unadmitted_source_request(
+        &self,
+        request: &UnadmittedSourceRequest,
+    ) -> Result<Option<SourceBindingHandle>, StoreError> {
+        fence_unadmitted(self, request, now_ms()?).await
+    }
+
     async fn release_source_never_dispatched(
         &self,
         binding: &SourceBindingHandle,
@@ -2424,6 +2517,118 @@ async fn release_never_dispatched<T: Backend>(
     } else {
         SourceReleaseOutcome::Refused
     })
+}
+
+/// Unadmitted-request fences one grant may write inside
+/// `GRANT_START_WINDOW_MS`, so a receiver cannot spend its Starts on them. Like every
+/// released binding, a fence itself is never deleted.
+const MAX_GRANT_FENCES: i64 = 1024;
+/// A binding only the fence below writes: a claim always writes a custody row
+/// and a designation epoch in its own transaction, and is released later.
+const FENCE_ROW: &str = "b.reservation_state='released' AND b.dispatch_generation=0 AND b.released_at_ms=b.created_at_ms AND b.start_resolved_at_ms=b.created_at_ms AND NOT EXISTS(SELECT 1 FROM sharing_ingress_custody c WHERE c.principal_kind='source' AND c.incarnation_id=b.incarnation_id) AND NOT EXISTS(SELECT 1 FROM copy_source_designation_bindings d WHERE d.incarnation_id=b.incarnation_id) AND NOT EXISTS(SELECT 1 FROM media_session_requests q WHERE q.owner_key=b.owner_key AND q.request_id=b.request_id)";
+
+/// The grant an End's credential names. A receiver ends with the credential it
+/// dispatched with, so the one its last rotation replaced still counts. Like
+/// the credential hash a claimed row keeps, it authenticates cleanup only and
+/// does not expire with the rotation's exchange window.
+const FENCE_CREDENTIAL: &str = "state IN('active','disabled','revoked') AND (token_hash=$1 OR EXISTS(SELECT 1 FROM sharing_rotations r WHERE r.grant_id=sharing_exports.id AND r.old_hash=$1 AND r.new_hash=sharing_exports.token_hash))";
+
+async fn fence_unadmitted<T: Backend>(
+    store: &T,
+    request: &UnadmittedSourceRequest,
+    now: i64,
+) -> Result<Option<SourceBindingHandle>, StoreError> {
+    if !is_hash(&request.credential_hash)
+        || !is_hash(&request.viewer_key)
+        || !is_hash(&request.request_fingerprint)
+        || !(1..=128).contains(&request.request_id.len())
+        || !(1..=128).contains(&request.playback_id.len())
+    {
+        return Err(invalid());
+    }
+    if !present(store).await? {
+        return Ok(None);
+    }
+    // Cleanup, not admission: an ended grant can never claim again but its
+    // receiver still owes this End. A pending grant has never started.
+    let grants = store
+        .sharing_read(
+            &format!(
+                "SELECT json_quote(id) AS payload FROM sharing_exports WHERE {FENCE_CREDENTIAL}"
+            ),
+            vec![request.credential_hash.clone().into()],
+        )
+        .await?;
+    let [grant] = grants.as_slice() else {
+        return Ok(None);
+    };
+    let grant: Uuid = serde_json::from_str(grant).map_err(|_| invalid())?;
+    let principal =
+        PlaybackPrincipal::sharing(grant, &request.viewer_key).map_err(|_| invalid())?;
+    let owner = principal.owner_key();
+    let incarnation = Uuid::new_v4();
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(
+            format!(
+                "sharing-source-unadmitted-v1:{incarnation}:{owner}:{}",
+                request.request_id
+            )
+            .as_bytes()
+        )
+    );
+    let scope = store_scope(store);
+    let authenticated = FENCE_CREDENTIAL.replace("$1", "$16");
+    let fence = format!("INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms,released_at_ms,release_fingerprint)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'released',$14,0,$14,$14,$15
+ WHERE ({scope})
+ AND EXISTS(SELECT 1 FROM sharing_exports WHERE id=$3 AND {authenticated})
+ AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings WHERE owner_key=$2 AND request_id=$5)
+ AND NOT EXISTS(SELECT 1 FROM media_session_requests WHERE owner_key=$2 AND request_id=$5)
+ AND (SELECT count(*) FROM sharing_source_session_bindings b WHERE b.share_grant_id=$3 AND b.start_resolved_at_ms>=$14-{GRANT_START_WINDOW_MS} AND {FENCE_ROW})<{MAX_GRANT_FENCES}");
+    store
+        .sharing_txn(vec![(
+            fence,
+            vec![
+                incarnation.into(),
+                owner.clone().into(),
+                grant.into(),
+                request.viewer_key.clone().into(),
+                request.request_id.clone().into(),
+                request.request_fingerprint.clone().into(),
+                request.playback_id.clone().into(),
+                request.source_server_id.into(),
+                request.catalogue_epoch.into(),
+                request.library_id.as_str().to_owned().into(),
+                request.item_id.as_str().to_owned().into(),
+                request.file_id.as_str().to_owned().into(),
+                request.file_revision.as_str().to_owned().into(),
+                now.into(),
+                fingerprint.into(),
+                request.credential_hash.clone().into(),
+            ],
+        )])
+        .await?;
+    // Read back what stands: this fence, an earlier End's, or the binding of
+    // a claim that committed first, which is not a fence and settles nothing.
+    let rows = store
+        .sharing_read(
+            &format!("SELECT {BINDING_JSON} AS payload FROM sharing_source_session_bindings b LEFT JOIN media_session_requests r ON 0 WHERE b.owner_key=$1 AND b.request_id=$2 AND {FENCE_ROW}"),
+            vec![owner.into(), request.request_id.clone().into()],
+        )
+        .await?;
+    let [row] = rows.as_slice() else {
+        return Ok(None);
+    };
+    let row: BindingRow = serde_json::from_str(row).map_err(|_| invalid())?;
+    let binding = row.handle()?;
+    Ok((binding.source_server_id == request.source_server_id
+        && binding.catalogue_epoch == request.catalogue_epoch
+        && binding.library_id == request.library_id
+        && binding.item_id == request.item_id
+        && binding.file_id == request.file_id
+        && binding.file_revision == request.file_revision)
+        .then_some(binding))
 }
 
 async fn prepare_intent<T: Backend>(

@@ -103,6 +103,8 @@ enum QualifyEnd {
     NotMeasurable,
     /// The reconstruction slot or the GPU was taken; the request stays.
     Busy,
+    /// This node's allowance is too small for the measurement even when idle.
+    OverBudget,
     /// Foreground work, a preempting play or shutdown stopped the step.
     Interrupted,
     /// The step ended in an error and stored nothing.
@@ -123,6 +125,7 @@ fn qualify_end(
         Ok(Qualification::NotDue) => QualifyEnd::NotDue,
         Ok(Qualification::NotMeasurable) => QualifyEnd::NotMeasurable,
         Ok(Qualification::Busy) => QualifyEnd::Busy,
+        Ok(Qualification::OverBudget) => QualifyEnd::OverBudget,
         Err(_) if cancelled => QualifyEnd::Interrupted,
         Err(_) => QualifyEnd::Failed,
     }
@@ -134,8 +137,11 @@ fn qualify_end(
 const CONTINUATION: &str = "title_qualification_continuation";
 
 /// The code a turn that ran only the qualification step hands its job back
-/// under. `measurement_owed`: a request this turn could have answered is
-/// still pending on the title for this node's identity. `interruption`: the
+/// under. How the step ended comes first: a slot that was taken, a stop and an
+/// error are different things to Activity, and each may leave its request
+/// pending. `measurement_owed`: a request this turn could have answered is
+/// still pending on the title for this node's identity, which is the reason
+/// only when the step itself had nothing else to report. `interruption`: the
 /// scheduler's reason, when the step was stopped.
 fn hand_back_code(
     end: QualifyEnd,
@@ -144,9 +150,10 @@ fn hand_back_code(
 ) -> &'static str {
     match end {
         QualifyEnd::NotMeasurable => "fel_qualification_unavailable",
-        _ if measurement_owed => "fel_recipe_pending",
+        QualifyEnd::Stored | QualifyEnd::NotDue if measurement_owed => "fel_recipe_pending",
         QualifyEnd::Stored | QualifyEnd::NotDue => CONTINUATION,
-        QualifyEnd::Busy => "fel_recipe_pending",
+        QualifyEnd::Busy => "fel_measurement_busy",
+        QualifyEnd::OverBudget => "fel_measurement_over_budget",
         QualifyEnd::Interrupted => interruption,
         QualifyEnd::Failed => "fel_qualification_failed",
     }
@@ -169,9 +176,14 @@ fn hand_back(
     now: i64,
 ) -> JobSettlement {
     let code = hand_back_code(end, measurement_owed, interruption);
-    let delay = match code {
-        "fel_recipe_pending" | "fel_qualification_failed" | "fel_qualification_unavailable" => 5000,
-        _ => 1000,
+    let settled = matches!(
+        end,
+        QualifyEnd::Stored | QualifyEnd::NotDue | QualifyEnd::Interrupted
+    );
+    let delay = if settled && !measurement_owed {
+        1000
+    } else {
+        5000
     };
     JobSettlement::Yield {
         error_code: Some(code.into()),
@@ -549,15 +561,15 @@ impl TitleTask {
                 (demands, None)
             }
             TitleDispatch::Maintenance => {
-                let (demands, after) = maintenance
+                let page = maintenance
                     .next_page(state.store.as_ref(), &scanner, generation, now_ms())
                     .await?;
-                (demands, Some(after))
+                if page.evaluations_ended {
+                    reopen_stale_m7_titles(state, &tools).await;
+                }
+                (page.demands, None)
             }
         };
-        if demands.is_empty() && dispatch == TitleDispatch::Maintenance {
-            reopen_stale_m7_titles(state, &tools).await;
-        }
         let deferred = if dispatch == TitleDispatch::Maintenance {
             let files: Vec<_> = demands.iter().map(|d| d.file_id).collect();
             state
@@ -570,6 +582,9 @@ impl TitleTask {
         for mut demand in demands {
             if let Some(after) = after.as_deref_mut() {
                 *after = demand.probe_revision;
+            }
+            if dispatch == TitleDispatch::Maintenance {
+                maintenance.examined(&demand, &scanner);
             }
             if deferred.contains(&demand.file_id) {
                 continue;
@@ -788,6 +803,9 @@ impl TitleTask {
             else {
                 continue;
             };
+            if dispatch == TitleDispatch::Maintenance {
+                maintenance.claimed(&demand, &scanner);
+            }
             let token = job
                 .token
                 .clone()
@@ -1107,14 +1125,15 @@ async fn eligible_file(
 
 /// A settled title's M7 outcome is recorded under the M7 identity (the M7
 /// sources this daemon was built from and the tools it runs) and the fitted
-/// F+ table it saw. While no title work waits, reopen a bounded batch of
+/// F+ table it saw. At the end of the walk over open evaluations, reopen a
+/// bounded batch of
 /// titles with no recorded outcome, or refused (`unsupported`) under another
 /// identity or table, each with a queued title job; a later maintenance turn
 /// runs them from their stored aggregate, without rescanning the title. The
 /// store marks each reopen so a title reopens at most once per identity and
-/// table. Only on an empty page, unlike the stale-FEL pass: an M7 outcome is
-/// a record of the experiment that no playback decision waits for, so it
-/// yields to every title still to be scanned or measured.
+/// table. An M7 outcome is a record of the experiment that no playback
+/// decision waits for, so the maintenance walk offers a reopened title behind
+/// the titles still to be scanned ([`TitleMaintenanceCursor`]).
 async fn reopen_stale_m7_titles(state: &ProbeDeps, tools: &ToolSet) {
     if state.m7_experiment_dir.is_none() {
         return;
@@ -1148,10 +1167,7 @@ async fn carry_title_aggregates(state: &ProbeDeps, scanner: &str, generation: i6
         .carry_forward_dv_title_verdicts(
             scanner,
             generation,
-            &crate::dv_tools::TITLE_SCANNER_PREDECESSORS
-                .iter()
-                .map(|digest| (*digest).to_owned())
-                .collect::<Vec<_>>(),
+            &crate::dv_tools::title_scanner_predecessors(),
         )
         .await
     {

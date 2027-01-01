@@ -60,6 +60,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
     val preferences = vm?.preferences?.collectAsStateWithLifecycle()?.value
     val surfaceFocus = remember { FocusRequester() }
     val focus = remember { PlayerControlFocus() }
+    val encoreBounds = remember { EncoreTransportBounds() }
+    var playerView by remember { mutableStateOf<PlayerView?>(null) }
     var failure by remember(downloadId) { mutableStateOf<String?>(null) }
     // Half folded on a table, the picture sits above the hinge and the
     // transport below it, as in the library player (PlayerStage.kt). A
@@ -80,6 +82,10 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
     var timelineFocused by remember { mutableStateOf(false) }
     var pendingMs by remember(player) { mutableStateOf<Long?>(null) }
     var lastInteraction by remember { mutableLongStateOf(0L) }
+    // Encore's About shelf is open; a menu, to the input contract (EncorePlayerAbout.kt).
+    var aboutOpen by remember { mutableStateOf(false) }
+    // A hand holds the About bar mid-drag: the controls wait under it.
+    var aboutHeld by remember { mutableStateOf(false) }
     // As in the library player: a stage change ends a drag without choosing.
     LaunchedEffect(stage::class) { pendingMs = null }
     // The sleep timer, the bedside view and listening, as in the library player (PlayerNight.kt).
@@ -155,10 +161,13 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         // Chrome-hidden first: the timeline flag is cleared by a focus
         // callback that may not have arrived yet. See PlayerScreen.
         !controlsVisible -> PlayerInputState.Hidden
+        aboutOpen -> PlayerInputState.Menu
         timelineFocused && pendingMs != null -> PlayerInputState.Scrub
         timelineFocused -> PlayerInputState.Timeline
         else -> PlayerInputState.Transport
     }
+    // About is not in the way of a skip key (EncorePlayerAbout.routed); it is this player's only menu.
+    fun inputState(input: PlayerContractInput): PlayerInputState = EncorePlayerAbout.routed(inputState(), aboutOpen, input)
 
     fun requestFocus(control: PlayerControlId) {
         focusAfterComposition = control
@@ -270,9 +279,15 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
                 poke()
                 false
             }
-            PlayerInputOutcome.CloseMenu,
-            PlayerInputOutcome.MenuFocus,
-            -> false
+            // The About shelf is this player's one menu; it is left for the control the viewer came from.
+            PlayerInputOutcome.CloseMenu -> aboutOpen.also {
+                if (it) {
+                    aboutOpen = false
+                    focusTransport()
+                    poke()
+                }
+            }
+            PlayerInputOutcome.MenuFocus -> false
             // Consumed for the media keys only — see PlayerScreen.
             PlayerInputOutcome.Ignore -> input == PlayerContractInput.PlayPause ||
                 input == PlayerContractInput.SkipBack ||
@@ -363,8 +378,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         }
     }
 
-    LaunchedEffect(lastInteraction, isPlaying, infoOpen, pendingMs, failure, stage.docked) {
-        if (idleHideArmed(isPlaying, infoOpen, pendingMs != null, failure != null, stage.docked)) {
+    LaunchedEffect(lastInteraction, isPlaying, infoOpen, aboutOpen, aboutHeld, pendingMs, failure, stage.docked) {
+        if (idleHideArmed(isPlaying, infoOpen || aboutOpen || aboutHeld, pendingMs != null, failure != null, stage.docked)) {
             delay(PlayerInputPolicy.HIDE_AFTER_MS)
             applyOutcome(
                 PlayerInputPolicy.route(playerSurface, inputState(), PlayerContractInput.Idle),
@@ -391,7 +406,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
             .focusRequester(surfaceFocus)
             .focusable()
             .dockDimInput(dimmer)
-            .playerInputAdapter(surface = playerSurface, state = ::inputState) { outcome, input, repeats ->
+            .playerInputAdapter(surface = playerSurface, state = { inputState(it) }) { outcome, input, repeats ->
                 repeatCount = repeats
                 applyOutcome(outcome, input)
             },
@@ -399,16 +414,21 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         val infoSurface = rememberInfoSurface()
         val panelOpen = infoOpen && failure == null
         val captionInsets = playbackInfoCaptionInsets(panelOpen, infoSurface)
+        // About's words lift the picture with the controls, as in the library player.
+        val aboutLift = rememberEncoreAboutLift(
+            encoreBounds, stageNode?.let { DpSize(it.width, it.height) }, rememberPictureAspect(player),
+            stays = stage != PlayerStage.Overlay || television || bedsideUp || panelOpen || failure != null,
+        )
+        NativeCaptionInsets(playerView, captionInsets.calculateEndPadding(LayoutDirection.Ltr), { encoreBounds.stripTop }) { aboutLift.value }
+        HdrPicture(player, shown = failure == null && PlaybackCarry.listen == null)
         AndroidView(
             factory = { PlayerView(it).apply { useController = false; this.player = player } },
             update = { view ->
                 view.resizeMode = if (bedsideUp) androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM else androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-                // The television panel covers the trailing 40%; captions move clear of it.
-                val end = (captionInsets.calculateEndPadding(LayoutDirection.Ltr).value * view.resources.displayMetrics.density).roundToInt()
-                view.subtitleView?.let { if (it.paddingEnd != end) it.setPaddingRelative(0, 0, end, 0) }
+                playerView = view
             },
             // The phone sheet leaves the picture clear; the picture refits above it.
-            modifier = Modifier.fillMaxSize().padding(
+            modifier = Modifier.encoreAboutLift(aboutLift).fillMaxSize().padding(
                 combinedInsets(if (bedsideUp) androidx.compose.foundation.layout.PaddingValues() else stage.pictureInsets(stageNode?.height ?: 0.dp),
                     playbackInfoPictureInsets(panelOpen, infoSurface)),
             ),
@@ -430,6 +450,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         if (stage.docked && !bedsideUp) PlayerDockBackdrop(stage)
         if (controlsVisible && !infoOpen && failure == null && !nightCovers(coverWindow)) {
             Controls(
+                encoreBounds = encoreBounds,
+                about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { player.seekTo(0L); poke() }, onTouched = ::poke, onHeld = { aboutHeld = it }),
                 stage = stage,
                 foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, stage.docked && stage !is PlayerStage.Cover), night.propped) { vm?.setBedsideOnTent(it) },
                 window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,

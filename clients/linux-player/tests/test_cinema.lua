@@ -394,13 +394,13 @@ eq(#commands,0);assert(not overlay.data:find('Playback quality',1,true))
 click(1035,681);for i=1,9 do press('down') end;press('enter')
 eq(last()[2],'cinema-autoplay');eq(last()[3],'no')
 -- Quality pills: what is playing, the web player's fact badges, beside the title.
-local function pills_case(video, renderer, source, enhancement)
+local function pills_case(video, renderer, source, enhancement, audio)
     P['video-params']=video
     P['track-list']={{type='video',id=1,selected=true,['dolby-vision-profile']=video.profile},
-        {type='audio',id=2,selected=true,codec='truehd',title='TrueHD Atmos 7.1',['demux-channel-count']=8}}
+        {type='audio',id=2,selected=true,codec='truehd',title='English',['demux-channel-count']=8}}
     reset()
     update('user-data/cinema-video',{source=source or {hdr='dolby_vision',dv_profile=7,dv_el_present=true},
-        renderer=renderer,enhancement=enhancement})
+        renderer=renderer,enhancement=enhancement,audio=audio or {objects={'Dolby Atmos'}}})
     return overlay.data
 end
 -- A pill is its own ASS event: the escaped text right after the override block.
@@ -495,6 +495,23 @@ timers[1]()
 assert(overlay.data:find("● EL: plurx Player's Dolby renderer composed the enhancement layer",1,true))
 assert(overlay.data:find('(full or minimal is not reported)',1,true))
 update('native-dovi-target-state',nil)
+-- Object audio is the server's probe fact for the playing track, never a title.
+test('audio_pill_reads_object_facts_not_titles',function()
+    local picture={w=1280,h=720,gamma='bt.1886'}
+    assert(has(pills_case(picture,nil,{},nil,{objects={'DTS:X'}}),'DTS:X 7.1'))
+    assert(has(pills_case(picture,nil,{},nil,{objects={''}}),'TRUEHD 7.1'),'no objects found')
+    assert(has(pills_case(picture,nil,{},nil,{objects={'','Dolby Atmos'}}),'TRUEHD 7.1'),'lists that do not match mark nothing')
+    assert(has(pills_case(picture,nil,{},nil,{delivered='Copy · EAC3 · 6 ch · Dolby Atmos',playing='Dolby Atmos'}),'ATMOS 7.1'))
+    P['track-list'][2].title='Dolby Atmos';update('user-data/cinema-video',{source={},audio={playing=''}})
+    assert(has(overlay.data,'TRUEHD 7.1'),'a title is not a fact')
+end)
+test('playback_info_says_what_audio_is_delivered_and_why',function()
+    pills_case({w=1280,h=720,gamma='bt.1886'},nil,{},nil,{delivered='Copy · EAC3 · 6 ch · Dolby Atmos',playing='Dolby Atmos',reason='Its own track is sent'})
+    click(1125,681)
+    for i=1,60 do if overlay.data:find('Its own track is sent',1,true) then break end; press('down') end
+    assert(overlay.data:find('Delivered audio: Copy · EAC3 · 6 ch · Dolby Atmos',1,true))
+    assert(overlay.data:find('Its own track is sent',1,true))
+end)
 -- The server's complete-title scan names the layer: a MEL title's EL pill says
 -- the composed layer is minimal and adds no picture detail, never FEL.
 local mel_row='MEL: minimal enhancement layer delivered for the display — it adds no picture detail; the Dolby grade is in the RPU'

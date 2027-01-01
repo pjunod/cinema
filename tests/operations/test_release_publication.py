@@ -553,6 +553,14 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
             with self.subTest(wider=wider), self.assertRaisesRegex(ValueError, "daemon's sources"):
                 render(dv_vectors.replace("crates/plurx-core/tests/fixtures/dv-synthetic/", wider))
 
+        padding_clip = source.replace(
+            "COPY tools/helpers /inputs",
+            "COPY crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4 /inputs",
+        )
+        render(padding_clip)
+        with self.assertRaisesRegex(ValueError, "daemon's sources"):
+            render(padding_clip.replace("linux-dolby/p5_4k24_fresh.mp4", "linux-dolby"))
+
         published = render(source, "forge.lan:3000/noirr/plurx-media-runtime@sha256:" + "b" * 64)
         self.assertNotIn("helper", published.lower())
 
@@ -1094,6 +1102,7 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
         self.assertIn('mat_eof_patch_sha256 0002-preserve-pending-truehd-mat.patch', extract)
         self.assertIn('hls_seek_patch_sha256 0003-anchor-hls-seeks-to-first-output-packet.patch', extract)
         self.assertIn('dovi_feature_flags_patch_sha256 0007-preserve-dovi-feature-flags.patch', extract)
+        self.assertIn('dovi_alignment_patch_sha256 0009-skip-full-dovi-alignment-byte.patch', extract)
         self.assertIn('"ffmpeg_planning_elf_sha256" not in json.load(sys.stdin)', extract)
         self.assertIn('docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/ffmpeg-planning-elf.json"', extract)
         self.assertIn('docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/$name"', extract)

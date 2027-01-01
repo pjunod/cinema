@@ -3129,6 +3129,41 @@ fn decision_names_the_highest_decoder_compatible_rung_below_an_incompatible_auto
     );
 }
 
+/// The file and the decision both state what the probe saw, whatever the
+/// track is titled, so no client has to read a title for it.
+#[test]
+fn an_audio_track_states_its_object_audio_from_the_probe_and_not_its_title() {
+    let stream = |profile: Option<&str>, title: &str| plurx_core::domain::AudioStream {
+        codec: "truehd".into(),
+        profile: profile.map(str::to_owned),
+        title: Some(title.into()),
+        ..Default::default()
+    };
+    let fact = |stream: plurx_core::domain::AudioStream| {
+        let mut file = hevc_file(None);
+        file.audio_streams = vec![stream.clone()];
+        let track = serde_json::to_value(&audio_tracks(&file)[0]).expect("serializes");
+        let listed =
+            serde_json::to_value(crate::http::dto::FileAudioDto::from(stream)).expect("serializes");
+        assert_eq!(track.get("object_audio"), listed.get("object_audio"));
+        assert_eq!(listed["codec"], "truehd", "the stream's own fields stay");
+        track.get("object_audio").cloned()
+    };
+    assert_eq!(
+        fact(stream(Some("Dolby TrueHD + Dolby Atmos"), "English")),
+        Some("truehd_atmos".into())
+    );
+    assert_eq!(
+        fact(stream(Some("Dolby TrueHD"), "Dolby Atmos")),
+        Some("none".into())
+    );
+    assert_eq!(
+        fact(stream(None, "Dolby Atmos")),
+        None,
+        "unknown is omitted"
+    );
+}
+
 /// A progressive remux's sent-stream description (playback info §6 item 9)
 /// follows the same inputs as its ffmpeg arguments: the video is a copy and
 /// repeats nothing of the source, and the audio is the typed delivery, the

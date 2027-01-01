@@ -105,6 +105,7 @@ facts = {
         **({"dovi_split_patch_sha256": source["dovi_split_patch_sha256"]}
            if "dovi_split_patch_sha256" in source else {}),
         "dovi_feature_flags_patch_sha256": source["dovi_feature_flags_patch_sha256"],
+        "dovi_alignment_patch_sha256": source["dovi_alignment_patch_sha256"],
         "quilt_digest": hashlib.sha256(json.dumps(quilt, sort_keys=True,
             separators=(",", ":")).encode()).hexdigest(),
     },

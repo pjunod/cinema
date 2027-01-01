@@ -666,8 +666,14 @@ impl CopyRangeProduction {
             let mut published = None;
             let mut files = self.files.lock().await;
             match event {
-                CopyMuxEvent::Init { canonical, av } => {
-                    files.set_init(canonical, av, &self.stop).await?
+                CopyMuxEvent::Init {
+                    raw_canonical,
+                    canonical,
+                    av,
+                } => {
+                    files
+                        .set_init(raw_canonical, canonical, av, &self.stop)
+                        .await?
                 }
                 CopyMuxEvent::Origin {
                     first_packet,

@@ -25,6 +25,9 @@
  * @property {string} [method]             direct_play | remux | transcode — mutates as the session moves
  * @property {string} [decidedMethod]      the DECISION's method; never mutated (sessionHeight)
  * @property {WeakMap<object, any>} [sessionAudioClaims] audio negotiated per pending create response
+ * @property {WeakMap<object, any>} [sessionAudioTransports] the HLS engine each pending create's audio claim names
+ * @property {string|null} [audioClaimTransport] the HLS engine the installed audio claim names
+ * @property {any} [heightRenderFailedFile] the file whose 7.1.4 render failed, so its creates claim no heights
  * @property {any} [capsSnapshot]          the capability document the decision was asked with
  * @property {{inFlight:boolean,refused:string|null}} [audioRoute] output-route reopen state: one in flight, the last refused (session|claim)
  * @property {boolean} [requiresHls]       the delivery can only be served as HLS
@@ -245,7 +248,7 @@
  * @property {any} [controlOwner]          the owner the reporter was started for (flushPreparedSettlement)
  * @property {any} [controlLastRequest]    the reporter's last request, for the Developer card
  * @property {any} [controlLastResponse]   the server's last answer
- * @property {{sessionId:string|null,selection:any}|null} [deliveredSelection] the effective selection the server last said a session delivers: its control answer, or the prepared offer it committed
+ * @property {{sessionId:string|null,selection:any}|null} [deliveredSelection] the effective selection the server last said a session delivers: its create response, its control answer, or the prepared offer it committed
  * @property {number|null} [controlLastExchangeAt] Date.now() of that answer
  * @property {{at:number,message:string}|null} [controlLastError] the last refused exchange, until one succeeds
  * @property {number|null} [controlLastFailureLogAt] Date.now() the last refusal was logged (one per minute)

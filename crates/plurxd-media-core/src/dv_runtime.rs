@@ -548,7 +548,10 @@ impl PrivateWindow {
         // the current one for exactly this query.
         let reporter =
             crate::ffmpeg::EncodedExecutable::capture_program(&crate::ffmpeg::ffprobe_bin())
-                .await?;
+                .await
+                .map_err(|error| {
+                    crate::transcode::vod_refusal_error("vod_engine_unattested", error)
+                })?;
         let document = crate::ffmpeg::held_artifact_probe_json_bound(
             held.as_file(),
             crate::process_control::ChildWork::realtime("DV completed output header probe"),
@@ -699,6 +702,9 @@ pub(crate) struct RuntimeRecipe {
     pub(crate) destination: plurx_core::transcode::dv_processing::DvDestination,
     pub(crate) hdr10_splice_video: bool,
     pub(crate) mode: plurx_core::transcode::dv_processing::DvProcessingMode,
+    /// The title's scan-time pairing record, cited by every receipt that
+    /// composes the enhancement layer. It never decides whether one does.
+    pub(crate) title_pairing: plurx_core::transcode::dv_processing::DvTitlePairing,
     /// Where the renderer was admitted to decode; it sized the graph's CPU debit.
     pub(crate) decode: crate::dv_segment::RendererDecode,
     /// The node's live FEL reconstruction slot, held for this graph's life
@@ -981,6 +987,7 @@ impl RuntimeRecipe {
         if owners.mark_report_logged(physical_owner, &generation) {
             tracing::info!(target: "plurxd::vodserve",
                 effective_processing = %serde_json::to_string(&report).expect("bounded processing report"),
+                title_pairing = %serde_json::to_string(&receipt.title_pairing()).expect("bounded pairing record"),
                 "accepted DV processing report");
         }
         Some(report)
@@ -1583,7 +1590,8 @@ impl RuntimeRecipe {
                         &durations,
                         &source_rpus,
                     )
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())?
+                    .with_title_pairing(self.title_pairing.clone()),
                 );
                 trace_window_stage(entry.index, "receipt", &mut stage_started);
                 Ok(WindowOutcome::Completed((verified, selected)))
@@ -1888,16 +1896,16 @@ fn private_window_outcome(
     status: std::process::ExitStatus,
 ) -> Result<Vec<u8>, String> {
     if !status.success() {
-        return Err(match encoder_diagnostic_tail(diagnostic) {
-            Some(line) => format!("DV encoder failed: {status}: {line}"),
-            None => format!("DV encoder failed: {status}"),
-        });
+        return Err(crate::transcode::with_helper_log(
+            &format!("DV encoder failed: {status}"),
+            encoder_diagnostic_tail(diagnostic).as_deref(),
+        ));
     }
     if bytes.is_empty() {
-        return Err(match encoder_diagnostic_tail(diagnostic) {
-            Some(line) => format!("DV encoder exited cleanly with no output: {line}"),
-            None => "DV encoder exited cleanly with no output".to_owned(),
-        });
+        return Err(crate::transcode::with_helper_log(
+            "DV encoder exited cleanly with no output",
+            encoder_diagnostic_tail(diagnostic).as_deref(),
+        ));
     }
     Ok(bytes)
 }
@@ -3425,6 +3433,10 @@ mod private_window_outcome_tests {
             .expect_err("a failed encoder is refused");
         assert!(error.starts_with("DV encoder failed:"), "{error}");
         assert!(error.contains("Impossible to convert"), "{error}");
+        assert!(
+            !crate::transcode::without_helper_log(&error).contains("Impossible"),
+            "a viewer reads the failure without ffmpeg's line: {error}"
+        );
         assert_eq!(
             private_window_outcome(vec![7], b"", ok).expect("a successful output is kept"),
             vec![7]

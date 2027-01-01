@@ -1713,8 +1713,9 @@ impl HiqliteAuthStore {
     }
 
     /// [`Self::retire_analysis_requests_where`] for every node membership
-    /// has removed. A store used before membership created `cluster_nodes`
-    /// (the store contract, a fresh install) has no removed node to consult.
+    /// has removed, and the settlement of the queued jobs that wait for one. A
+    /// store used before membership created `cluster_nodes` (the store
+    /// contract, a fresh install) has no removed node to consult.
     async fn retire_requests_of_removed_nodes(
         &self,
         method: &'static str,
@@ -1752,16 +1753,26 @@ impl HiqliteAuthStore {
             .await?
             .first()
             .is_some_and(|row| row.0 != 0);
-        if !owed {
-            return Ok(0);
+        let retired = if owed {
+            self.retire_analysis_requests_where(
+                method,
+                "target_node_id <> '' AND target_node_id IN (
+                   SELECT node_id FROM cluster_nodes WHERE removed_at IS NOT NULL)",
+                params!(now_ms),
+            )
+            .await?
+        } else {
+            0
+        };
+        // Their queued jobs after the requests: cancelling a job ends the
+        // request waiting on it, which would then lose its `node_removed`.
+        // Housekeeping beside the requests, so a failure here is only logged.
+        match super::background_jobs::settle_jobs_of_departed_nodes(self, now_ms).await {
+            Ok(0) => {}
+            Ok(settled) => tracing::info!(settled, "settled a removed node's queued jobs"),
+            Err(error) => tracing::warn!(%error, "settling a removed node's queued jobs"),
         }
-        self.retire_analysis_requests_where(
-            method,
-            "target_node_id <> '' AND target_node_id IN (
-               SELECT node_id FROM cluster_nodes WHERE removed_at IS NOT NULL)",
-            params!(now_ms),
-        )
-        .await
+        Ok(retired)
     }
 }
 
@@ -3202,8 +3213,12 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             ));
         }
         let live = super::live_engine_targets_param(live_engines);
+        // `$2` is the live engines: the successor's engine is the select
+        // list's second placeholder, and `validate_parameter_order` wants
+        // each to first appear in number order.
         let actionable =
-            super::fragment_index_cluster::analysis_failure_actionable_sql("original", "$4");
+            super::fragment_index_cluster::analysis_failure_actionable_sql("original", "$2");
+        let pipeline = super::fragment_index_cluster::analysis_retry_pipeline_sql("original", "$2");
         let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
         let mut statements = vec![(
             format!(
@@ -3215,7 +3230,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                          lease_expires_ms, attempts, not_before_ms, result_cache_key,
                          last_error_code, cancel_requested, created_at_ms, updated_at_ms)
                      SELECT $1, original.file_id, original.source_size, original.source_mtime,
-                            original.component, original.pipeline_version,
+                            original.component, {pipeline},
                             original.video_identity, $1,
                             CASE WHEN original.component = 'skip_markers' THEN COALESCE((
                               SELECT generation_id FROM timeline_annotation_sets
@@ -3225,17 +3240,21 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                             ), '') ELSE original.expected_predecessor_generation END,
                             'forced', 'admin', 1,
                             original.target_node_id, 'queued', NULL, 0, NULL, 0,
-                            $2, NULL, NULL, 0, $2, $2
+                            $3, NULL, NULL, 0, $3, $3
                        FROM analysis_requests original
-                      WHERE original.request_id = $3
+                      WHERE original.request_id = $4
                         AND original.state IN ('failed', 'cancelled')
                         -- A coordinator's generation is released below instead.
                         AND original.pipeline_version NOT GLOB '{coordinator}*'
                         AND {actionable}
                      ON CONFLICT DO NOTHING"
             ),
-            params!(requested_generation, now_ms, request_id, live.clone()),
+            params!(requested_generation, live.clone(), now_ms, request_id),
         )];
+        statements.push((
+            super::fragment_index_cluster::settle_retired_engine_request_sql(),
+            params!(now_ms, request_id, live.clone()),
+        ));
         statements.extend(
             super::fragment_index_cluster::release_terminal_coordinator_sql()
                 .into_iter()
@@ -3249,7 +3268,8 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(database_error)?;
         let released = counts.last().is_some_and(|released| *released == 1);
-        self.analysis_request(if released {
+        let superseded = counts.get(1).is_some_and(|settled| *settled == 1);
+        self.analysis_request(if released || superseded {
             request_id
         } else {
             requested_generation
@@ -4224,6 +4244,25 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             == 1)
     }
 
+    async fn owed_cluster_fragment_index_copies(
+        &self,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let since = now_ms.saturating_sub(super::fragment_index_cluster::FRAGMENT_DELIVERY_HOLD_MS);
+        Ok(self
+            .client()
+            .query_map::<CacheKeyRow, _>(
+                "owed_cluster_fragment_index_copies",
+                super::fragment_index_cluster::OWED_FRAGMENT_COPIES,
+                params!(node_id, now_ms, since),
+            )
+            .await?
+            .into_iter()
+            .map(|row| row.0)
+            .collect())
+    }
+
     async fn prune_cluster_fragment_indexes(
         &self,
         older_than_ms: i64,
@@ -4258,13 +4297,13 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .into_iter()
             .map(|row| row.0)
             .collect::<Vec<_>>();
-        // Every row the terminal delete can match has its key among the
-        // candidates, whose conditions are a subset of the delete's. With no
-        // candidate the delete would only make every node read the whole
-        // retained history again on its serial apply path.
+        // The terminal delete only looks at the candidates' jobs, so with no
+        // candidate there is nothing to replicate.
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
+        let candidate_keys = serde_json::to_string(&candidates)
+            .map_err(|error| StoreError::Task(error.to_string()))?;
         let mut statements = Vec::with_capacity(candidates.len() * 2 + 1);
         for cache_key in &candidates {
             statements.push((
@@ -4306,7 +4345,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         }
         statements.push((
             super::fragment_index_cluster::FRAGMENT_PRUNE_TERMINAL_JOBS.to_owned(),
-            params!(older_than_ms, limit),
+            params!(candidate_keys, older_than_ms, limit),
         ));
         let results = self
             .client()

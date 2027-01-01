@@ -244,7 +244,7 @@ int main(int argc, char **argv) {
     dovi_rpu_free_vdr_dm_data(dm);
     dovi_rpu_free(raw);
   }
-  static const unsigned buckets[] = {100, 400, 600, 1000, 1600, 2000, 4000};
+  static const unsigned buckets[] = {100, 400, 500, 600, 800, 1000, 1400, 1600, 2000, 2500, 3000, 4000, 5000};
   rpu c4, c4n, c29, c29n;
   base(&c4, 0, 1600, 3500); cm4(&c4);
   add_l8(&c4, 1, 2300, 2100, 1800, 2300, 1700, 160);

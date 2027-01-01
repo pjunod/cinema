@@ -22,10 +22,10 @@ use crate::store::{
     ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, DvPacketSampleCandidate,
     IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
     IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ReconcileOutcome,
-    RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, StoredAudioStreams,
-    IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX,
-    IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX,
-    TOP_LEVEL_ITEM_PREDICATE,
+    RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, ShowFile, ShowIdentity,
+    ShowIdentityEvidence, StoredAudioStreams, IDENTITY_REPAIR_EPISODES_MAX,
+    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
+    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
 };
 
 /// One row of the artwork inventory: item, poster, backdrop, title logo.
@@ -63,9 +63,15 @@ pub(super) fn identity_repair_snapshot(
         .map_err(|error| StoreError::Task(format!("encode repair show IDs: {error}")))?;
     let library = conn
         .query_row(
-            "SELECT kind, paths FROM libraries WHERE id = ?1",
+            "SELECT kind, paths, anime FROM libraries WHERE id = ?1",
             params![library_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
         )
         .optional()?
         .ok_or_else(|| StoreError::Task("identity repair library not found".to_owned()))?;
@@ -78,7 +84,7 @@ pub(super) fn identity_repair_snapshot(
                 UNION SELECT e.id FROM items e JOIN items s ON s.id = e.parent_id
                      JOIN requested r ON s.parent_id = r.id)
          SELECT id, library_id, kind, parent_id, tmdb_id, season_number, episode_number,
-                added_at, json_array({REPAIR_ITEM_COLS})
+                added_at, imdb_id, year, json_array({REPAIR_ITEM_COLS})
            FROM items WHERE id IN (SELECT id FROM selected) ORDER BY id"
     ))?;
     let items = item_statement
@@ -92,7 +98,9 @@ pub(super) fn identity_repair_snapshot(
                 season_number: row.get(5)?,
                 episode_number: row.get(6)?,
                 added_at: row.get(7)?,
-                row: row.get(8)?,
+                imdb_id: row.get(8)?,
+                year: row.get(9)?,
+                row: row.get(10)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -126,7 +134,7 @@ pub(super) fn identity_repair_snapshot(
     }
 
     let mut watch_statement = conn.prepare(
-        "SELECT user_id, item_id, position_ms, duration_ms, watched, updated_at
+        "SELECT user_id, item_id, position_ms, duration_ms, watched, updated_at, signal_phase, signal_watched
            FROM watch_state WHERE item_id IN (SELECT value FROM json_each(?1))
           ORDER BY item_id, user_id",
     )?;
@@ -139,6 +147,8 @@ pub(super) fn identity_repair_snapshot(
                 duration_ms: row.get(3)?,
                 watched: row.get(4)?,
                 updated_at: row.get(5)?,
+                signal_phase: row.get(6)?,
+                signal_watched: row.get(7)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -148,15 +158,7 @@ pub(super) fn identity_repair_snapshot(
 
     let mut directories = files
         .iter()
-        .filter_map(|file| {
-            crate::scan::parse::parse_episode(std::path::Path::new(&file.path))
-                .or_else(|_| {
-                    crate::scan::parse::parse_anime_episode(std::path::Path::new(&file.path))
-                })
-                .ok()
-                .and_then(|parsed| parsed.source_directory)
-                .map(|path| directory_family_identity(&path.to_string_lossy()))
-        })
+        .filter_map(|file| crate::store::repair_show_directory(&file.path))
         .collect::<Vec<_>>();
     directories.sort();
     directories.dedup();
@@ -180,7 +182,7 @@ pub(super) fn identity_repair_snapshot(
             directory_guard_rows.push(serde_json::to_string(&(&path, show_id)).map_err(
                 |error| StoreError::Task(format!("encode directory evidence: {error}")),
             )?);
-            if directory_matches_show_path(&path, directory) {
+            if crate::store::repair_directory_owner(&path, directory) {
                 directory_owner_ids.push(show_id);
             }
         }
@@ -192,6 +194,7 @@ pub(super) fn identity_repair_snapshot(
 
     let retiring_ids = crate::store::plan_identity_repair(IdentityRepairSnapshot {
         library_id,
+        library_anime: library.2,
         library_kind: library.0.clone(),
         library_paths: library.1.clone(),
         input_show_ids: sorted_ids.clone(),
@@ -330,6 +333,7 @@ pub(super) fn identity_repair_snapshot(
 
     Ok(IdentityRepairSnapshot {
         library_id,
+        library_anime: library.2,
         library_kind: library.0,
         library_paths: library.1,
         input_show_ids: sorted_ids,
@@ -466,6 +470,9 @@ fn library_page_statements(order: &str, presence: crate::domain::ItemPresence) -
     )
 }
 
+const STANDARD_HEIGHT: &str = crate::mediafacts::standard_height_sql!("");
+const BEST_FILE_ORDER: &str = crate::mediafacts::best_file_order_sql!();
+
 impl SqliteStore {
     async fn read_playback_planning_snapshot(
         &self,
@@ -546,6 +553,45 @@ impl MediaStore for SqliteStore {
         let show_ids = show_ids.to_vec();
         self.with_conn(move |conn| identity_repair_snapshot(conn, library_id, &show_ids))
             .await
+    }
+
+    async fn show_identity_evidence(
+        &self,
+        library_id: i64,
+    ) -> Result<ShowIdentityEvidence, StoreError> {
+        self.with_read_txn(move |conn| {
+            let shows = conn
+                .prepare(
+                    "SELECT id, title, year, tmdb_id, imdb_id FROM items WHERE library_id = ?1 AND kind = 'show' ORDER BY id",
+                )?
+                .query_map(params![library_id], |row| {
+                    Ok(ShowIdentity {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        year: row.get(2)?,
+                        tmdb_id: row.get(3)?,
+                        imdb_id: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let files = conn
+                .prepare(
+                    "SELECT season.parent_id AS show_id, episode.id AS episode_id, f.path AS path
+                      FROM files f JOIN items episode ON episode.id = f.item_id AND episode.kind = 'episode'
+                      JOIN items season ON season.id = episode.parent_id AND season.kind = 'season'
+                      WHERE episode.library_id = ?1 AND season.parent_id IS NOT NULL ORDER BY f.id",
+                )?
+                .query_map(params![library_id], |row| {
+                    Ok(ShowFile {
+                        show_id: row.get(0)?,
+                        episode_id: row.get(1)?,
+                        path: row.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ShowIdentityEvidence { shows, files })
+        })
+        .await
     }
 
     async fn item_by_external_id(
@@ -772,11 +818,37 @@ impl MediaStore for SqliteStore {
         .await
     }
 
+    async fn scan_show_candidates(
+        &self,
+        library_id: i64,
+        title: &str,
+        year: Option<i32>,
+        series_tmdb: Option<i64>,
+    ) -> Result<Vec<Item>, StoreError> {
+        let title = title.to_owned();
+        self.with_conn(move |conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {ITEM_COLS} FROM items WHERE library_id = ?1 AND kind = 'show'
+                     AND ((?2 IS NOT NULL AND tmdb_id = ?2)
+                       OR (?2 IS NULL AND title = ?3 COLLATE NOCASE
+                       AND (?4 IS NULL OR year IS NULL OR year = ?4)))
+                     ORDER BY (year = ?4) DESC, id LIMIT 2"
+            ))?;
+            let rows = statement
+                .query_map(params![library_id, series_tmdb, title, year], |row| {
+                    item_from_row(row, 0)
+                })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
     async fn find_shows_by_directory(
         &self,
         library_id: i64,
         directory: &str,
         season_number: i32,
+        declared_flat: bool,
     ) -> Result<Vec<Item>, StoreError> {
         let directory = normalized_directory(directory)?.to_owned();
         let (lower, upper) = directory_family_path_bounds(&directory)?;
@@ -810,7 +882,9 @@ impl MediaStore for SqliteStore {
                 })?
             {
                 let (path, owns_season, item) = row?;
-                if directory_matches_show_path(&path, &directory) {
+                if directory_matches_show_path(&path, &directory)
+                    || (declared_flat && crate::store::repair_directory_owner(&path, &directory))
+                {
                     candidates
                         .entry(item.id)
                         .and_modify(|(_, owns)| *owns |= owns_season)
@@ -1021,6 +1095,20 @@ impl MediaStore for SqliteStore {
                     |row| row.get(0),
                 )
                 .optional()?)
+        })
+        .await
+    }
+
+    async fn title_logos(&self, ids: &[i64]) -> Result<HashMap<i64, String>, StoreError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids = serde_json::json!(ids).to_string();
+        self.with_read(move |conn| {
+            Ok(conn
+                .prepare(crate::store::title_logos::CURRENT_FOR_ITEMS)?
+                .query_map(params![ids], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?)
         })
         .await
     }
@@ -3067,12 +3155,11 @@ impl MediaStore for SqliteStore {
     async fn files_for_item(&self, item_id: i64) -> Result<Vec<MediaFile>, StoreError> {
         self.with_read(move |conn| {
             // Best version first: an item can have several source files (a 4K
-            // and a 1080p rip of the same movie). Order by resolution, then
-            // bitrate, so clients default to the highest quality; SQLite
-            // sorts NULLs last under DESC.
+            // and a 1080p rip of the same movie). `item_media_facts` picks by
+            // the same order, so a card describes the version this lists first.
             let sql = format!(
                 "SELECT {FILE_COLS} FROM files WHERE item_id = ?1
-                 ORDER BY height DESC, bitrate DESC, path"
+                 ORDER BY {BEST_FILE_ORDER}"
             );
             super::trace_statement("files_for_item", &sql);
             let mut stmt = conn.prepare(&sql)?;
@@ -3136,8 +3223,8 @@ impl MediaStore for SqliteStore {
         let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         self.with_read(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT item_id, MAX(height) FROM files
-                 WHERE height IS NOT NULL AND item_id IN ({list})
+                "SELECT item_id, MAX({STANDARD_HEIGHT}) FROM files
+                 WHERE height > 0 AND item_id IN ({list})
                  GROUP BY item_id"
             ))?;
             let rows = stmt
@@ -3159,11 +3246,8 @@ impl MediaStore for SqliteStore {
             // ONE statement for the whole page. The window functions do both
             // halves of the aggregation rule documented on `MediaFacts`:
             // COUNT/SUM describe every file of the item, ROW_NUMBER picks the
-            // single best file whose columns describe it. Ordering: height
-            // first, so this can never disagree with the `resolution` badge's
-            // MAX(height); then bitrate (a remux beats a re-encode at equal
-            // height); then size and id purely so equal versions resolve the
-            // same way on every render instead of flickering.
+            // single best file whose columns describe it, by the order
+            // `files_for_item` lists them.
             //
             // NULL heights sort last via COALESCE rather than being filtered
             // out — an unprobed file is still a file, and dropping it here
@@ -3175,17 +3259,15 @@ impl MediaStore for SqliteStore {
                             SUM(size) OVER (PARTITION BY item_id) AS total_bytes,
                             ROW_NUMBER() OVER (
                                 PARTITION BY item_id
-                                ORDER BY COALESCE(height, 0) DESC,
-                                         COALESCE(bitrate, 0) DESC,
-                                         size DESC,
-                                         id ASC) AS pick,
-                            container, video_codec, height, hdr, hdr_format,
+                                ORDER BY {BEST_FILE_ORDER}) AS pick,
+                            container, video_codec,
+                            {STANDARD_HEIGHT} AS standard_height, hdr, hdr_format,
                             audio_streams
                      FROM files
                      WHERE item_id IN ({list})
                  )
                  SELECT item_id, n_files, total_bytes, container, video_codec,
-                        height, hdr, hdr_format, audio_streams
+                        standard_height, hdr, hdr_format, audio_streams
                  FROM ranked WHERE pick = 1"
             );
             super::trace_statement("item_media_facts", &sql);

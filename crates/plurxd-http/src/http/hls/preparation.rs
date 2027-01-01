@@ -962,6 +962,8 @@ pub(super) fn cancel_preparations_for_incumbent_wait(
         i64,
     )>,
 ) {
+    let kept_change = accepted
+        .and_then(|(_, request, _)| crate::playback_control::change_to_keep_through_wait(request));
     // Decide while entries stay registered. A cached keeper may still share
     // its token with the pending guard until the candidate task returns.
     let cancelled = {
@@ -975,6 +977,13 @@ pub(super) fn cancel_preparations_for_incumbent_wait(
                     return None;
                 }
                 let (route, request, deadline) = accepted?;
+                if kept_change.is_some()
+                    && active.executor.asked() == kept_change.as_deref()
+                    && matches!(active.purpose, PreparationPurpose::SelectionChange)
+                    && !active.processed_upgrade
+                {
+                    return Some((id.clone(), active.planning_registration.clone()));
+                }
                 let fresh = (route.owner_node_id == active.state.node_id
                     && cached_recovery_matches_accepted_wait(active, route, request, deadline)
                         == Some(true))
@@ -1020,7 +1029,8 @@ pub(super) fn cancel_preparations_for_incumbent_wait(
                         Arc::ptr_eq(registration, &candidate.registered)
                     })
                 });
-                if !same_keeper {
+                let kept = kept_change.as_deref() == Some(candidate.desired_digest.as_str());
+                if !same_keeper && !kept {
                     candidate.cancelled.cancel();
                 }
             }
@@ -2982,6 +2992,8 @@ pub(super) enum PreparationStageRefusal {
     PrimeFailed,
     PrimeNotReady,
     FelRunwayUnavailable,
+    /// The runway was missed because the viewer paused or sought.
+    FelViewerMoved,
     ActivationRefused,
     ActivationError,
     ActivationTaskClosed,
@@ -3027,6 +3039,9 @@ pub(super) struct StagedProcessingDelivery {
     pub(super) dolby_vision_profile: Option<u8>,
     pub(super) fel: Option<bool>,
     pub(super) may_wait_for_private_runway: bool,
+    /// Where the viewer was when staging was asked for, so that a skip while
+    /// it reserves and primes is still seen as one.
+    pub(super) viewer: Option<(i64, std::time::Instant)>,
 }
 
 /// [`stage_prepared_successor_with_prime`] under identities the caller minted.
@@ -4003,7 +4018,8 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             });
         if let Some(head_start_ms) = private_runway_head_start {
             use super::processed_upgrade::{
-                fel_minimum_runway, fel_offer_interval, SUCCESSOR_MAX_HEAD_START_MS,
+                fel_minimum_runway, fel_offer_interval, viewer_sought_forward,
+                SUCCESSOR_MAX_HEAD_START_MS, VIEWER_MOVED,
             };
 
             let runway = tokio::select! {
@@ -4016,28 +4032,41 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                 ) => runway.ok().flatten(),
             };
             let Some(runway) = runway else {
+                tracing::info!(target: "plurxd::http::hls",
+                    session = %crate::transcode::session_log_id(session_id),
+                    cause = "no_attachment", "FEL successor runway not ready");
                 return PreparationStageOutcome::refused(
                     session_id,
                     PreparationStageRefusal::FelRunwayUnavailable,
                 );
             };
+            let mut seen = processing.and_then(|delivery| delivery.viewer);
+            let mut sought = false;
             let fill = async {
                 loop {
                     let viewer = state
                         .transcode
                         .session_playhead_estimate_ms(session_id)
                         .await;
-                    if viewer.is_some_and(|ms| {
-                        ms > resume_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS)
-                    }) {
-                        return false;
+                    if let Some(now) = viewer {
+                        sought |= seen.is_some_and(|(then, at)| {
+                            viewer_sought_forward(then, now, at.elapsed())
+                        });
+                        seen = Some((now, std::time::Instant::now()));
+                        if now > resume_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS) {
+                            return Err(if sought {
+                                VIEWER_MOVED
+                            } else {
+                                "viewer_passed_switch"
+                            });
+                        }
                     }
                     let offer =
                         viewer.and_then(|ms| fel_offer_interval(ms, resume_ms, head_start_ms));
                     let in_offer_window = offer.is_some();
                     let interval = offer.unwrap_or_else(|| fel_minimum_runway(resume_ms));
                     if runway.prepare(interval).await && in_offer_window {
-                        return true;
+                        return Ok(());
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
@@ -4045,7 +4074,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             let ready = tokio::select! {
                 biased;
                 () = active.cancelled.cancelled() => None,
-                ready = tokio::time::timeout_at(prime_deadline.into(), fill) => Some(ready.unwrap_or(false)),
+                ready = tokio::time::timeout_at(prime_deadline.into(), fill) => Some(ready.unwrap_or(Err("deadline"))),
             };
             // Readiness retires the frontier. On failure or cancellation the
             // reservation guard shuts down this exact owner. Keep that cleanup
@@ -4056,10 +4085,25 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     PreparationStageCancellation::PrimeReadiness,
                 );
             };
-            if !ready {
+            // The switch is seconds ahead of a playing viewer. One who has still
+            // not reached it when the budget ends paused, or sought back.
+            let ready = ready.map_err(|cause| match seen {
+                Some((viewer, _)) if cause == "deadline" && viewer < resume_ms => VIEWER_MOVED,
+                _ => cause,
+            });
+            if let Err(cause) = ready {
+                let layout = runway.layout_name().await;
+                tracing::info!(target: "plurxd::http::hls",
+                    session = %crate::transcode::session_log_id(session_id),
+                    cause, layout,
+                    "FEL successor runway not ready");
                 return PreparationStageOutcome::refused(
                     session_id,
-                    PreparationStageRefusal::FelRunwayUnavailable,
+                    if cause == VIEWER_MOVED {
+                        PreparationStageRefusal::FelViewerMoved
+                    } else {
+                        PreparationStageRefusal::FelRunwayUnavailable
+                    },
                 );
             }
         }
@@ -4264,6 +4308,15 @@ fn arm_preparation_deadline(active: ActivePreparedSuccessor) {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(deadline_ms.max(0) as u64)).await;
         if let Some(active) = take_active_preparation(&staged_incarnation_id) {
+            // The one place a reap is visible in the log: correlate it with a
+            // client that withdrew on its own `expires_in_ms` deadline.
+            tracing::info!(
+                target: "plurxd::http::hls",
+                session = %crate::transcode::session_log_id(&active.preparation.session_id),
+                playback = %active.preparation.playback_id,
+                staged_ms = unix_ms().saturating_sub(active.preparation.now_ms),
+                "prepared successor reached its deadline uncommitted; reaping it"
+            );
             settle_cancelled_preparation(active, "prepared successor expired").await;
         }
     });

@@ -32,7 +32,10 @@ final class LiveTvStationLogoLoader: @unchecked Sendable {
     private var failures: [String: Date] = [:]
     private let session: URLSession
 
-    init() {
+    private let decodePoints: CGFloat
+
+    init(decodePoints: CGFloat = LiveTvStationLogoLoader.maxPoints, countLimit: Int = 256) {
+        self.decodePoints = decodePoints
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieAcceptPolicy = .never
         configuration.httpShouldSetCookies = false
@@ -40,7 +43,7 @@ final class LiveTvStationLogoLoader: @unchecked Sendable {
         configuration.timeoutIntervalForRequest = 15
         configuration.httpMaximumConnectionsPerHost = 4
         session = URLSession(configuration: configuration, delegate: HttpsOnlyRedirects(), delegateQueue: nil)
-        images.countLimit = 256
+        images.countLimit = countLimit
     }
 
     func cached(_ address: String) -> UIImage? {
@@ -65,8 +68,8 @@ final class LiveTvStationLogoLoader: @unchecked Sendable {
             return nil
         }
         if let existing = flights[address] { return existing }
-        let flight = Task.detached(priority: .utility) { [session] in
-            await Self.fetch(address, session: session)
+        let flight = Task.detached(priority: .utility) { [session, decodePoints] in
+            await Self.fetch(address, session: session, decodePoints: decodePoints)
         }
         flights[address] = flight
         return flight
@@ -88,13 +91,13 @@ final class LiveTvStationLogoLoader: @unchecked Sendable {
         }
     }
 
-    private static func fetch(_ address: String, session: URLSession) async -> UIImage? {
+    private static func fetch(_ address: String, session: URLSession, decodePoints: CGFloat) async -> UIImage? {
         guard let url = URL(string: address) else { return nil }
         var request = URLRequest(url: url)
         request.setValue("image/*", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
-        return AuthImageCache.downsample(data, maxPixelSize: maxPoints * AuthImageCache.displayScale)
+        return AuthImageCache.downsample(data, maxPixelSize: decodePoints * AuthImageCache.displayScale)
     }
 }
 
@@ -105,7 +108,8 @@ private final class HttpsOnlyRedirects: NSObject, URLSessionTaskDelegate {
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(request.url?.scheme?.lowercased() == "https" ? request : nil)
+        guard let next = request.url, next.scheme?.lowercased() == "https" else { completionHandler(nil); return }
+        completionHandler(request)
     }
 }
 
