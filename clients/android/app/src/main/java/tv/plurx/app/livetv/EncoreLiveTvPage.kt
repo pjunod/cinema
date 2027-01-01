@@ -301,8 +301,11 @@ internal class EncoreGuideExpansion(private val keep: (Boolean) -> Unit) {
     var expanded by mutableStateOf(false)
         private set
 
-    fun adopt(kept: Boolean) { expanded = kept }
-    fun choose(expanded: Boolean) { this.expanded = expanded; keep(expanded) }
+    /** Saving a choice sends it back here, and an earlier one can arrive after the viewer's next. */
+    private var chosen = false
+
+    fun adopt(kept: Boolean) { if (!chosen) expanded = kept }
+    fun choose(expanded: Boolean) { chosen = true; this.expanded = expanded; keep(expanded) }
 }
 
 @Composable

@@ -147,6 +147,8 @@ APPLE_PATHS = (
 
 ANDROID_JVM_PATHS = (
     "clients/android/**",
+    # The app packages these for Settings → Help → Setup check.
+    "clients/linux-player/plurx_player/checks/**",
     # `make android` runs it on the APK the fast Android compile builds.
     "scripts/android-tv-feature-gate",
     "tests/contracts/native-api.json",
@@ -244,8 +246,9 @@ HELPER_TREES = (
 )
 
 RUST_GATE_ONLY_TOOLING = (
-    # The gate's macOS type-check step.
+    # The gate's macOS type-check, and what runs it beside the standalone Clippy.
     "scripts/check-macos-cross",
+    "scripts/run-together",
     # `make standalone-graph-check`, a prerequisite of fast-rust-gate.
     "scripts/check-standalone-graph",
     # Wraps cargo in unit-core and cluster-wal-check (`override CARGO := ...`).

@@ -2093,6 +2093,8 @@ impl TranscodeManager {
         let base_grade = self
             .grade_preview_with_preference(&file, hdr10, target_height, None, &preference)
             .await;
+        let burn_costs_hdr =
+            base_grade == OutputGrade::Hdr10 && !self.hdr10_burn_with_preference(&preference).await;
         let Tracks {
             audio_index,
             subtitle_burn,
@@ -2101,7 +2103,7 @@ impl TranscodeManager {
             audio_override,
             subtitle_override,
             &Self::lang_prefs_from(&settings),
-            base_grade == OutputGrade::Hdr10,
+            burn_costs_hdr,
         );
 
         // The cache, before anything is claimed. A hit needs no encoder, no
@@ -2379,6 +2381,7 @@ impl TranscodeManager {
             .ensure_text_subtitle(
                 &file,
                 subtitle_burn.as_ref(),
+                grade,
                 crate::process_control::ChildWork::realtime("text subtitle for a session start"),
             )
             .await?;
@@ -3476,7 +3479,7 @@ impl TranscodeManager {
         // the create's plan (D3b).
         let RollingStartInputs {
             mut file,
-            probe_json: mut stored_probe,
+            probe_json: stored_probe,
             settings,
             item_title,
             #[cfg(target_os = "linux")]
@@ -3602,24 +3605,10 @@ impl TranscodeManager {
         let probe_json = if let Some(report) = selected_planning.as_ref() {
             Some(report.report.document().to_owned())
         } else {
-            crate::hevc_census::probe_json_for_copy_from(
-                self.store.as_ref(),
-                &file,
-                stored_probe.take(),
-            )
-            .await
-            .ok()
-            .flatten()
+            stored_probe.clone()
         };
         #[cfg(not(target_os = "linux"))]
-        let probe_json = crate::hevc_census::probe_json_for_copy_from(
-            self.store.as_ref(),
-            &file,
-            stored_probe.take(),
-        )
-        .await
-        .ok()
-        .flatten();
+        let probe_json = stored_probe.clone();
         file.audio_offset_ms = if file.audio_streams.is_empty() {
             0
         } else {
@@ -3646,6 +3635,7 @@ impl TranscodeManager {
                 OutputGrade::Sdr,
             ),
             true,
+            false,
         );
         let audio_index = Self::select_tracks_with_prefs(
             &file,
@@ -3734,6 +3724,9 @@ impl TranscodeManager {
             preserve,
             options.convert_dolby_vision,
         );
+        // The census is in the stored probe only. An unmeasured revision does
+        // not hold the start: `measure_after_first_publication` records it.
+        let video_options = video_options.with_rolling_census(&file, stored_probe.as_deref());
         // Generated HDR10+ for a stripped copy on a display with no known
         // peak, from the title's current scan. Its picture clock needs a
         // timestamped container: `-copyts` passes a transport stream's

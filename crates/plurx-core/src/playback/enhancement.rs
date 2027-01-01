@@ -303,8 +303,8 @@ pub fn playback_enhancement(facts: &EnhancementFacts<'_>) -> Option<PlaybackEnha
             details.push(detail(
                 Dyn,
                 true,
-                "DYN: Dolby Vision dynamic metadata carried to the display in the \
-                 converted Profile 8.1 stream",
+                "DYN: Dolby Vision dynamic metadata carried in the converted \
+                 Profile 8.1 stream",
             ));
         }
         EnhancementRoute::ReconstructedProfile81 { fel_contributed } => {
@@ -333,7 +333,7 @@ pub fn playback_enhancement(facts: &EnhancementFacts<'_>) -> Option<PlaybackEnha
             details.push(detail(
                 Dyn,
                 true,
-                "DYN: Dolby Vision dynamic metadata carried to the display",
+                "DYN: Dolby Vision dynamic metadata carried in the delivered stream",
             ));
         }
         EnhancementRoute::ProcessedHdr10 {

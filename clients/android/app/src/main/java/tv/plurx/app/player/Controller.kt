@@ -390,6 +390,7 @@ class Controller internal constructor(
     val selectedVideoCodecMime: String? get() = videoDecodersByPlayer[player]?.codecMimeType
     /** The decoder component the current player configured, for Playback info. */
     val selectedVideoDecoderName: String? get() = videoDecodersByPlayer[player]?.name
+    val selectedVideoDecoderHardware: Boolean? get() = videoDecodersByPlayer[player]?.hardwareAccelerated
 
     private val autoTransfersByPlayer = java.util.WeakHashMap<ExoPlayer, AutoTransferEvidence>().apply {
         put(builtPlayer.player, builtPlayer.autoTransfers)
@@ -434,7 +435,7 @@ class Controller internal constructor(
         }
         val track = plan.subtitles.firstOrNull { it.index == selected }
         selected.takeUnless {
-            subtitleBurnWouldDiscardHdr(track, plan.deliveredDynamicRange)
+            subtitleBurnWouldDiscardHdr(track, plan.deliveredDynamicRange, plan.burnKeepsHdr10Encode)
         }
     }
         private set
@@ -524,6 +525,7 @@ class Controller internal constructor(
     private var continuousAttempt: ContinuousEnrollment? = null
     private var continuousUsed = false
     private var continuousFailedRequest: String? = null
+    private val ordinaryInstead = OrdinaryInstead()
     private var continuousAttachment: ContinuousAttachment? = null
 
     /** A replaced continuous session's End, held while its commit is outstanding. */
@@ -539,13 +541,22 @@ class Controller internal constructor(
         if (body.request_id != null && body.request_id == continuousFailedRequest) {
             throw java.io.IOException("Controlled parent failed after admission; a new request identity is required")
         }
+        ordinaryInstead.of(body)?.let {
+            return vm.createHlsSession(plan.fileId, it, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(it))
+        }
         if (continuousUsed || player !== continuousPlayer || predecessorAttached() || plan.isAudioOnly) {
             Log.i("PlurxPlayback", "continuous enrollment not offered: used=$continuousUsed ownPlayer=${player === continuousPlayer} " +
                 "predecessor=${predecessorAttached()} audioOnly=${plan.isAudioOnly}")
             return vm.createHlsSession(plan.fileId, body, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(body))
         }
         val enrollment = continuousAttempt ?: ContinuousEnrollment(Session.origin, Session.token.orEmpty()).also { continuousAttempt = it }
-        val started = enrollment.open(plan.fileId, body)
+        val started = try { enrollment.open(plan.fileId, body) } catch (givenUp: FamilyGivenUp) {
+            enrollment.close()
+            continuousAttempt = null
+            Log.i("PlurxPlayback", "continuous enrollment declined: ${givenUp.cause?.message ?: "no longer offered"}")
+            val ordinary = ordinaryInstead.move(body)
+            return vm.createHlsSession(plan.fileId, ordinary, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(ordinary))
+        }
         if (started == null) {
             enrollment.close()
             continuousAttempt = null
@@ -807,11 +818,13 @@ class Controller internal constructor(
         if (transport == PlaybackMediaTransport.Direct || transport == PlaybackMediaTransport.ProgressiveRemux) {
             localAudioRevision = ++localAudioCounter
             sessionAudioClaim = decisionCaps.audio_sinks
-            // A notification during bootstrap may have preceded this attachment.
-            noteAudioRouteChange()
         } else {
             localAudioRevision = null
         }
+        // A notification before this attachment had nothing to compare: a
+        // display mode switched for the start drops HDMI while the session is
+        // still being created. An unchanged route gives an equal claim.
+        noteAudioRouteChange()
         sinkRetryUsed = false
         selectionRecipe = recipe
         textSelectionArmed = true
@@ -944,6 +957,21 @@ class Controller internal constructor(
             }
         }
 
+    /**
+     * Whether the picture now playing is an HDR10 encode that keeps its grade
+     * when a subtitle is drawn into it. The plan describes the first session;
+     * Original, or a prepared switch, can have put a copy in its place.
+     */
+    private val attachedBurnKeepsHdr10: Boolean
+        get() = burnKeepsHdr10Now(
+            planKeeps = plan.burnKeepsHdr10Encode,
+            deliveryMode = deliveryMode,
+            quality = playbackIntent.desiredQuality,
+            videoAction = sessionId?.let { id ->
+                tv.plurx.app.data.SentStream.fromJson(sessionStatus?.sent_stream)?.forSession("hls", id)
+            }?.video?.action?.value,
+        )
+
     val pgsOverlayIsActive: Boolean
         get() = pgsOverlayStatus != PGSOverlayStatus.Off
 
@@ -994,6 +1022,13 @@ class Controller internal constructor(
     private val audioTrackOutputs = AudioTrackOutputs<ExoPlayer>()
     private var activeRouteSummary by mutableStateOf(tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context)))
     val currentDeviceAudio: String? get() = audioTrackOutputs.summary(player, activeRouteSummary)
+
+    /**
+     * Whether playback is tunnelled now, from the sound track the player has
+     * open rather than the request or the selector's prediction
+     * ([tunnelingInEffect]). Null while no sound track is open.
+     */
+    val currentTunneling: Boolean? get() = audioTrackOutputs.tunneled(player)
 
     /** What this app decided about that output; the device did not report it. */
     val currentDeviceAudioNote: String?
@@ -1660,7 +1695,7 @@ class Controller internal constructor(
                 selected = session.selected, hasSource = session.source != null, support = session.support,
                 serverCaptions = progressiveCaptions.selected != null || progressiveCaptions.aiSelected,
                 storedAiTrack = progressiveCaptions.aiOptions?.existing_index != null,
-                tracks = plan.subtitles, deliveredRange = deliveredRange,
+                tracks = plan.subtitles, deliveredRange = deliveredRange, burnKeepsHdr10 = attachedBurnKeepsHdr10,
                 spoken = session.language, preferred = vm.subLang,
             )
         }
@@ -1796,6 +1831,11 @@ class Controller internal constructor(
             // Reopening an existing transcode with the same recipe is not a rescue.
             transcodeRescueAlreadyUsed = compatibilityTranscodeUsed || deliveryMode == "transcode",
             untunneledRetryAvailable = blame != SinkBlame.None,
+            // A failed route query names no output to remember a refusal for.
+            bitstreamRefused = {
+                currentRoute != null && tv.plurx.app.data.passthroughCodec(failedSoundFormat(error)?.sampleMimeType)
+                    ?.let { Caps.notePassthroughRefused(context, it) } == true
+            },
         )
         playbackTelemetry.report(
             event = "playback_audio_sink_failure",
@@ -1826,6 +1866,11 @@ class Controller internal constructor(
             AudioSinkRecovery.UntunneledRetry ->
                 if (blame == SinkBlame.Overtaken) reopenAfterOvertakenOpen(refusal)
                 else retryUntunneled(failedKind, TunnelingEvidence.SinkFailure, refusal)
+            AudioSinkRecovery.ConvertSound -> {
+                // The reload reads the claim again, now without this format.
+                replan(realPosition(), "audio-route", playbackIntent.desiredQuality)
+                raiseRecoveryStep(refusal, "Switching to compatible sound.")
+            }
             AudioSinkRecovery.TranscodeRescue -> retryAsCompatibilityTranscode(refusal)
             AudioSinkRecovery.FailDisconnected ->
                 stopAndRaisePlaybackFailure(null, "Audio output disconnected.")
@@ -1837,6 +1882,12 @@ class Controller internal constructor(
 
     /** Whether the failed sound track carried decoded samples or a bitstream, when the failure says. */
     private fun failedAudioPathKind(error: PlaybackException): AudioPathKind? {
+        val format = failedSoundFormat(error) ?: return null
+        return if (format.sampleMimeType == androidx.media3.common.MimeTypes.AUDIO_RAW) AudioPathKind.Decoded
+        else passthroughEncoding(format)?.let(AudioPathKind::passthrough)
+    }
+
+    private fun failedSoundFormat(error: PlaybackException): Format? {
         var cause: Throwable? = error
         repeat(8) {
             val format = when (val current = cause) {
@@ -1846,10 +1897,7 @@ class Controller internal constructor(
                 null -> return null
                 else -> null
             }
-            if (format != null) {
-                return if (format.sampleMimeType == androidx.media3.common.MimeTypes.AUDIO_RAW) AudioPathKind.Decoded
-                else passthroughEncoding(format)?.let(AudioPathKind::passthrough)
-            }
+            if (format != null) return format
             cause = cause?.cause
         }
         return null
@@ -3328,7 +3376,7 @@ class Controller internal constructor(
         // An index the decision never listed cannot be routed, and guessing
         // here means guessing "burn". Ignore it instead.
         if (index != null && track == null) return false
-        if (subtitleBurnWouldDiscardHdr(track, deliveredRange)) {
+        if (subtitleBurnWouldDiscardHdr(track, deliveredRange, attachedBurnKeepsHdr10)) {
             raiseDegradedNotice(HDR_SUBTITLE_NOTICE)
             return false
         }
@@ -3978,7 +4026,9 @@ class Controller internal constructor(
                         deliveredDynamicRange = plan.deliveredDynamicRange,
                         compatibilityTranscode = recipe.recipe.compatibilityTranscode,
                         delivery = recipe.recipe.subtitleDelivery,
+                        burnKeepsHdr10 = plan.burnKeepsHdr10Encode,
                     ),
+                    quality = recipe.recipe.quality,
                 ).let(::applyQualityIntent)
                 val hls = try {
                     sessionCreateCoordinator.reopenAfterStall(
@@ -4213,11 +4263,13 @@ class Controller internal constructor(
                 override val deliveredDynamicRange = d.delivered_dynamic_range
                 override val deliveredDolbyVisionProfile = d.delivered_dolby_vision_profile
                 override val deliveredHdr10Plus = d.delivered_hdr10plus
+                override val burnKeepsHdr10 = d.subtitle_burn_keeps_hdr10
                 override val audioOutputRoute = result.capabilities.audioOutputRoute
                 override val enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(d.enhancement)
             }
             val recipe = incumbent.forAudioRoute(mode, next.requiresHls, forceCompatibilityRemux,
-                trackFor(incumbent.subtitleIndex), subtitleReadiness, hasNativeSubtitleTrack, deliveredRange)
+                trackFor(incumbent.subtitleIndex), subtitleReadiness, hasNativeSubtitleTrack, deliveredRange,
+                next.burnKeepsHdr10Encode)
             if (recipe == null) {
                 settleAudioRouteReopen(false)
                 return@launch
@@ -4446,7 +4498,9 @@ class Controller internal constructor(
             deliveredDynamicRange = requestPlan.deliveredDynamicRange,
             compatibilityTranscode = recipe.compatibilityTranscode,
             delivery = recipe.subtitleDelivery,
+            burnKeepsHdr10 = requestPlan.burnKeepsHdr10Encode,
         ),
+        quality = recipe.quality,
     ).let { playbackIntent.applyRetention(bindQualityIntent(it, requestPlan, requestCaps, recipe.subtitleDelivery)) }
 
     private fun applyQualityIntent(body: CreateSessionReq): CreateSessionReq =
@@ -6473,18 +6527,6 @@ class Controller internal constructor(
     }
 
     /**
-     * Is this create refusal the fixture's `create_503_not_yet` row (M5)?
-     *
-     * The server's own code is what says so. A bodiless 503 is not a "still
-     * building" answer — it is a 503 nobody explained — and retrying one would
-     * be guessing.
-     */
-    private fun createIsStillBuilding(failure: Throwable): Boolean {
-        val code = (failure as? RefusalException)?.code ?: return false
-        return code in CreateRetry.codes
-    }
-
-    /**
      * A create refusal as a contract source id.
      *
      * The VOD refusals have their own terminal rows, and 401/403 keeps its Sign
@@ -8190,6 +8232,9 @@ interface PlanLike {
      * Defaults to null so a plan that predates the field needs no change.
      */
     val deliveredHdr10Plus: String? get() = null
+
+    /** `decision.subtitle_burn_keeps_hdr10`: what the server can do, whatever this plan sends. */
+    val burnKeepsHdr10: Boolean get() = false
 }
 
 /**

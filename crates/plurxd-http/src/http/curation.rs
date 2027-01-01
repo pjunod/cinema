@@ -1701,7 +1701,8 @@ pub struct HomeRowsResponse {
 }
 
 /// GET /api/v1/home/rows — what Home draws: the ordered visible entries, the
-/// Shortcuts row's tiles and each custom row's first page. Built-in and
+/// Shortcuts row's tiles and the first page of each custom row Home draws or
+/// a tile opens. Built-in and
 /// library rows keep coming from `/hubs`, `/home/previews`, `/coming-soon`
 /// and the shared catalogue, so their read budgets are unchanged; an empty
 /// custom row is left out rather than drawn blank.
@@ -1712,12 +1713,31 @@ pub async fn home_rows(
 ) -> Result<Json<HomeRowsResponse>, ApiError> {
     let rows = state.store.visible_rows(user.id).await?;
     let (layout, _, libraries) = resolved_layout(&state, &user, &rows, SharedScope::Placed).await?;
-    let wanted: Vec<&SavedRow> = layout
+    // A row Home draws, or one a Shortcuts tile opens: the tile shows its
+    // newest titles. A hidden Shortcuts row draws no tiles.
+    let tiles = layout
+        .entries
+        .iter()
+        .any(|e| e.key == SHORTCUTS && !e.hidden);
+    let mut wanted_ids: Vec<i64> = layout
         .entries
         .iter()
         .filter(|e| !e.hidden)
-        .filter_map(|e| parse_row_key(&e.key))
-        .filter_map(|id| rows.iter().find(|r| r.id == id))
+        .map(|e| e.key.as_str())
+        .chain(
+            layout
+                .shortcuts
+                .iter()
+                .filter(|_| tiles)
+                .map(String::as_str),
+        )
+        .filter_map(parse_row_key)
+        .collect();
+    wanted_ids.sort_unstable();
+    wanted_ids.dedup();
+    let wanted: Vec<&SavedRow> = wanted_ids
+        .iter()
+        .filter_map(|id| rows.iter().find(|r| r.id == *id))
         .collect();
     let pages = try_join_all(wanted.iter().map(|row| {
         let state = &state;

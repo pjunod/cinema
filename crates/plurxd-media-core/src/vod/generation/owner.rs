@@ -27,7 +27,9 @@ pub(super) struct GenerationResources {
     /// launched this producer: the job may be gone before the child is.
     pub(super) _job_admission: Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
     pub(super) _output: Arc<GenerationOutput>,
-    /// The object render feeding this producer's PCM input, if any.
+    /// The object render feeding this producer's PCM input, if any, when it
+    /// reads the source by itself. One that reads the producer's source input
+    /// belongs to that input.
     pub(super) _object_render: Option<crate::object_render_stage::ObjectRenderStage>,
 }
 

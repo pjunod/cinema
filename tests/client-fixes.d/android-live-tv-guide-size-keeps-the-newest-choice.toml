@@ -1,0 +1,9 @@
+# Live TV adopted every saved guide size, so the first of two quick choices
+# could come back after the second and undo it.
+[[fixes]]
+id = "android.live-tv-guide-size-keeps-the-newest-choice"
+commits = ["994ca970d5bc486eaffd476664d47eb70db4ae0b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/EncoreLiveTvPage.kt"
+source_anchor = "fun adopt(kept: Boolean) { if (!chosen) expanded = kept }"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/EncoreTouchTest.kt"
+test_anchor = "@Test fun anEarlierGuideChoiceThatArrivesLateChangesNothing() {"

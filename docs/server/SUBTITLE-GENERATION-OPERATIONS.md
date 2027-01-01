@@ -1,8 +1,9 @@
 # Generate subtitles offline — operations
 
-**Status:** current · **Updated:** 2026-11-26 · Moved from [Operations](../OPERATIONS.md#generate-subtitles-offline) to keep that page under its size ceiling.
+**Status:** current · **Updated:** 2027-01-01 · Moved from [Operations](../OPERATIONS.md#generate-subtitles-offline) to keep that page under its size ceiling.
 
-Offline generation is optional and runs locally on CPU. In
+Offline generation is optional and runs locally, on the CPU or the GPU
+([which one](#speech-on-the-gpu)). In
 **Settings → Maintenance → Generate subtitles**, open **Configure transcription**
 and choose Managed mode. The service package supplies the recognizer; choose
 **Base English** (`base.en`) for English speech or **Base multilingual**
@@ -58,10 +59,60 @@ saved. Do not assume universal mixed-version atomicity.
 
 The admission ceiling is four hours of finite, probed audio/video. This is a
 safety bound, not a qualified four-hour workload or throughput promise. Recognition
-uses two CPU threads and no GPU. Managed processing rejects exact digital
+uses two CPU threads, or the GPU where that measured faster. Managed processing rejects exact digital
 silence and bounds cue times to decoded media; it does not remove every
 hallucination or guarantee accuracy. A silence refusal means choose another
 audio track. Recognition language is the speech language, not a translation
 target. See the [implementation and qualification ledger](../features/SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md)
 for the current platform, workload and client evidence; incomplete acceptance
 is not a reason to overwrite the saved enable choice.
+
+## Speech on the GPU
+
+This covers AI subtitles made from the soundtrack as well as offline
+generation. There is no switch: each node decides for itself, per model.
+
+| Node | GPU engine | Needs |
+|---|---|---|
+| Linux x86_64 | Vulkan | A render node (`/dev/dri/renderD*`) the service may open, a Mesa Vulkan driver, Linux 6.2 or newer with Landlock, and a processor with AVX2 |
+| macOS on Apple silicon | Metal | Nothing to install |
+| Anything else | none | Runs on the CPU |
+
+The Docker image carries the Vulkan loader and the Mesa drivers. The container
+still needs the device and its group; `make docker-up` adds both when the host
+has them ([GPU access](../../deploy/README.md)). The proprietary NVIDIA driver
+is expected to fall back to the CPU, and AMD is unmeasured. Neither OpenVINO
+nor an Intel or AMD NPU is used. Translating the text runs on the CPU.
+
+**How a node chooses.** After each start it checks the CPU engine, then proves
+the GPU engine on a short recording and times both. The GPU is used only where
+it was strictly faster for that model and that kind of work: one window at a
+time for captions being watched, a whole file for generation. A job also needs
+a free hardware session. Playback takes the session first, and with none free
+the job runs on the CPU.
+
+**When the GPU fails.** The job is retried on the CPU engine, and that GPU
+engine stays out of use for the model until the model is verified again
+(**Test**) or the server restarts. If the CPU returns the same unusable output,
+the recording was the cause and the GPU stays in use. The node log names the
+reason:
+
+```
+GPU speech engine failed; retrying on the CPU engine  device=vulkan model=small reason=accelerator_inference_failed
+```
+
+**Seeing the choice.** No settings page shows it yet. As an admin, read the
+`subtitle_speech_engine` item of `GET /api/v1/developer/readiness`: both
+engines, both times for each model, and which one runs. A GPU engine that
+cannot be used, or is not proved yet, has one of these reasons:
+
+| Reason | Meaning |
+|---|---|
+| `gpu_verification_pending`, `interrupted` | The proof has not finished; it runs by itself |
+| `hardware_session_unavailable` | Playback holds every hardware session; the proof is tried again later |
+| `hardware_sessions_disabled` | The node allows no hardware sessions |
+| `gpu_self_test_failed` | The engine or driver failed the proof; the log line `GPU speech engine failed its self-test` says how |
+| `gpu_write_confinement_unavailable` | The kernel, or the container's seccomp profile, does not offer Landlock ABI 3 |
+
+Design, measurements and open work:
+[GPU and NPU acceleration](../features/AI-SUBTITLES-ACCELERATION-PLAN.md).

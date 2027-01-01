@@ -3390,3 +3390,179 @@ fn a_dvb_subtitle_burn_composites_its_bitmaps_on_an_sdr_delivery() {
         cue.last()
     );
 }
+
+/// FFmpeg's parsing filters make its MOV muxer delete in-band parameter sets
+/// under an `hvc1` tag, so a rolling pipe carries none for a Dolby Vision
+/// strip. The writers with no reader after them still strip in FFmpeg.
+#[test]
+fn a_rolling_pipe_leaves_the_dolby_vision_strip_to_its_reader() {
+    let media = file(Some("dolby_vision"));
+    let video = CopyVideoOptions::new(true, false)
+        .with_parameter_set_retention(true)
+        .with_dolby_vision_dropped_after_mux(true);
+    let filter = |args: &[String]| {
+        let at = args.iter().position(|arg| arg == "-bsf:v").expect("filter");
+        args[at + 1].clone()
+    };
+    let pipe = rolling_copy_pipe_args(&media, 0.0, None, false, Pacing::unpaced(), video, None);
+    assert_eq!(filter(&pipe), "null");
+    assert!(pipe.iter().all(|arg| !arg.starts_with("--plurx-")));
+    assert!(video.leaves_a_stale_dolby_vision_record(&media));
+
+    let strip = "dovi_rpu=strip=1,filter_units=remove_types=62-63";
+    let hls =
+        hls_copy_args_with_dolby_vision(&media, 0.0, None, false, Pacing::unpaced(), video, "out");
+    assert_eq!(filter(&hls), strip);
+    assert_eq!(
+        filter(&copy_index_output_args(&media, video, "pipe:1")),
+        strip
+    );
+    assert_eq!(
+        indexed_copy_video_args(&media, video),
+        indexed_copy_video_args(&media, video.with_dolby_vision_dropped_after_mux(false)),
+        "the index keeps its identity"
+    );
+
+    // Anything that is not a plain strip keeps the filter it had.
+    for other in [
+        video.with_parameter_set_retention(false),
+        video.with_parameter_set_promotion(true),
+        video.with_dolby_vision_conversion(true),
+    ] {
+        assert!(!other.drops_dolby_vision_after_mux(&media));
+        assert_eq!(
+            copy_video_args(&media, other),
+            copy_video_args(&media, other.with_dolby_vision_dropped_after_mux(false))
+        );
+    }
+    assert!(!video.drops_dolby_vision_after_mux(&file(Some("hdr10"))));
+}
+
+/// Run a production HDR10 burn over black PQ pictures: every luma sample of
+/// the frame at 2 s, in 10-bit code values, or `None` without the filters.
+fn hdr10_burn_luma(
+    input: &std::path::Path,
+    burn: SubtitleBurn,
+    script: Option<std::path::PathBuf>,
+) -> Option<Vec<u16>> {
+    let filters = crate::testfixtures::run(
+        std::process::Command::new(crate::testfixtures::ffmpeg())
+            .args(["-hide_banner", "-filters"]),
+    );
+    let filters = String::from_utf8_lossy(&filters).into_owned();
+    for name in ["zscale", "subtitles", "alphamerge", "alphaextract"] {
+        if !filters.contains(&format!(" {name} ")) {
+            eprintln!("skipping: this ffmpeg has no {name} filter");
+            return None;
+        }
+    }
+    let mut source = file(Some("hdr10"));
+    source.path = input.to_path_buf();
+    source.width = Some(640);
+    source.height = Some(360);
+    source.bit_depth = Some(10);
+    let bitmap = burn.bitmap;
+    let args = hls_args(
+        &source,
+        Encoder::Software,
+        &TranscodeOptions {
+            tone_map: ToneMap::None,
+            pipeline: Pipeline::Hdr10Passthrough,
+            target_height: 360,
+            subtitle_burn: Some(burn),
+            subtitle_file: script,
+            ..Default::default()
+        },
+        Pacing::unpaced(),
+        "/tmp/session",
+    );
+    let flag = if bitmap { "-filter_complex" } else { "-vf" };
+    let graph = &args[args.iter().position(|arg| arg == flag).expect("a graph") + 1];
+    let mut command = std::process::Command::new(crate::testfixtures::ffmpeg());
+    command.args(["-v", "error", "-nostdin", "-i"]).arg(input);
+    command.args([flag, graph]);
+    if bitmap {
+        let label = graph.rsplit('[').next().expect("an output label");
+        command.args(["-map", &format!("[{label}")]);
+    }
+    // The encoder's own format: a grey one would be expanded to full range.
+    let frames = crate::testfixtures::run(command.args([
+        "-frames:v",
+        "60",
+        "-pix_fmt",
+        "yuv420p10le",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ]));
+    let frame = frames.chunks_exact(640 * 360 * 3).nth(50).expect("frame");
+    let frame = &frame[..640 * 360 * 2];
+    Some(
+        frame
+            .chunks_exact(2)
+            .map(|sample| u16::from_le_bytes([sample[0], sample[1]]))
+            .collect(),
+    )
+}
+
+#[test]
+fn an_hdr10_vaapi_burn_is_drawn_before_the_upload() {
+    for bitmap in [false, true] {
+        let args = hls_args(
+            &file(Some("hdr10")),
+            Encoder::Vaapi,
+            &TranscodeOptions {
+                tone_map: ToneMap::None,
+                pipeline: Pipeline::Hdr10Passthrough,
+                target_height: 1080,
+                subtitle_burn: Some(SubtitleBurn {
+                    subtitle_index: 0,
+                    bitmap,
+                }),
+                ..Default::default()
+            },
+            Pacing::unpaced(),
+            "/tmp/session",
+        );
+        let flag = if bitmap { "-filter_complex" } else { "-vf" };
+        let graph = &args[args.iter().position(|arg| arg == flag).expect("a graph") + 1];
+        let drawn = graph
+            .find(if bitmap { "]overlay=" } else { "subtitles=" })
+            .expect("the burn");
+        let upload = graph.find("format=p010le,hwupload").expect("the upload");
+        assert!(drawn < upload, "{graph}");
+    }
+}
+
+/// SDR white is 203 nits in the encoded picture: luma 573 of 1023, not the
+/// 940 (10,000 nits) an unconverted colour would give.
+#[test]
+fn an_hdr10_burn_draws_subtitle_white_at_the_reference_level() {
+    let input = crate::testfixtures::dvb_subtitle_source();
+    let script = std::env::temp_dir().join(format!("plurx-hdr10-burn-{}.ass", std::process::id()));
+    let authored = "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n\n\
+        [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
+        OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, \
+        Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+        Style: Default,Sans,20,&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,0,0,0,0,100,100,0,0,\
+        1,0,0,7,0,0,0,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, \
+        MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,\
+        {\\an7\\pos(100,100)\\p1}m 0 0 l 200 0 200 100 0 100\n";
+    std::fs::write(&script, burn_color::ass_script_to_pq(authored)).expect("script");
+    let text = SubtitleBurn {
+        subtitle_index: 0,
+        bitmap: false,
+    };
+    if let Some(luma) = hdr10_burn_luma(&input, text, Some(script.clone())) {
+        let white = luma[150 * 640 + 200];
+        assert!((570..=576).contains(&white), "text white {white}");
+        assert_eq!(luma[20 * 640 + 20], 64, "the picture is untouched");
+    }
+    let _ = std::fs::remove_file(&script);
+
+    let image = SubtitleBurn::for_codec(0, "dvb_subtitle").expect("an image format");
+    if let Some(luma) = hdr10_burn_luma(&input, image, None) {
+        let white = luma.iter().copied().max().expect("samples");
+        assert!((540..=580).contains(&white), "image white {white}");
+    }
+}

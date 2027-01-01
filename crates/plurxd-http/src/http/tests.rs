@@ -1006,7 +1006,7 @@ fn the_metrics_layer_is_outside_the_capacity_gate_and_the_id_layer_is_outermost(
         .find("http_store_attribution,")
         .expect("attribution layer");
     let metrics = router
-        .find("from_fn(http_request_metrics)")
+        .find("            http_request_metrics,\n")
         .expect("metrics layer");
     let id = router.find("from_fn(http_request_id)").expect("id layer");
     assert!(gate < attribution, "gate then attribution");
@@ -23936,6 +23936,209 @@ async fn the_shipped_default_answers_an_index_refusal_with_the_retained_engine()
         .await;
 }
 
+/// The first play of an unindexed HEVC film: neither the decision nor the
+/// create opens it for the parameter-set census, the rolling copy serves it,
+/// and the census is recorded once that session has published.
+#[tokio::test]
+async fn a_first_hevc_play_starts_before_its_census_and_records_it_after() {
+    use plurx_core::domain::ProbeResult;
+    use plurx_core::transcode::hevc_census;
+
+    crate::transcode::require_ffmpeg();
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let s = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(s.file)
+        .await
+        .expect("file read")
+        .expect("file");
+    let made = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=20",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=20"])
+        .args([
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .args(["-x265-params", "keyint=24:min-keyint=24:log-level=error"])
+        .args(["-c:a", "aac", "-shortest", "-f", "matroska"])
+        .arg(&file.path)
+        .status()
+        .expect("ffmpeg");
+    assert!(made.success(), "the HEVC fixture encodes");
+    let held = std::fs::File::open(&file.path).expect("held fixture source");
+    let raw_json = crate::ffmpeg::held_source_probe_json(
+        &held,
+        crate::process_control::ChildWork::background("test fixture probe"),
+    )
+    .await
+    .expect("fixture probe");
+    let metadata = std::fs::metadata(&file.path).expect("fixture metadata");
+    let mtime = metadata
+        .modified()
+        .expect("fixture mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("fixture after Unix epoch")
+        .as_secs() as i64;
+    state
+        .store
+        .upsert_file(
+            file.item_id,
+            &file.path.to_string_lossy(),
+            metadata.len() as i64,
+            mtime,
+            &ProbeResult {
+                duration_ms: Some(20_000),
+                container: Some("mkv".into()),
+                video_codec: Some("hevc".into()),
+                width: Some(320),
+                height: Some(180),
+                audio_streams: file.audio_streams.clone(),
+                raw_json: Some(raw_json),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("refresh fixture probe");
+    let file = state
+        .store
+        .get_file(s.file)
+        .await
+        .expect("file read")
+        .expect("file");
+    let recorded = || async {
+        let probe = state
+            .store
+            .get_file_probe_json(s.file)
+            .await
+            .expect("probe read");
+        hevc_census::stored(&file, probe.as_deref())
+    };
+
+    let (status, decision) = call(
+        &app,
+        get(
+            &format!(
+                "/api/v1/files/{}/decision?vcodec=h264,hevc&acodec=aac&container=mp4",
+                s.file
+            ),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["method"], "remux", "{decision}");
+    assert!(
+        recorded().await.is_none(),
+        "the decision must not wait for a census"
+    );
+
+    let (status, body) = start_recovery_copy(&app, &admin, s.file, "pb-first-hevc").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["vod"], false, "{body}");
+    assert!(
+        recorded().await.is_none(),
+        "the create must not wait for a census"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let census = loop {
+        // The player asks for its playlist, which is what publication serves.
+        let playlist = body["playlist_url"].as_str().expect("playlist url");
+        let _ = app.clone().oneshot(get(playlist, Some(&admin))).await;
+        if let Some(census) = recorded().await {
+            break census;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session that published must record the census"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(census.verdict, hevc_census::Verdict::Constant);
+
+    // The fixture's keyframes are bare, so sets in the first segment are the
+    // ones an unmeasured copy writes as for a title that varies.
+    let read = |url: String| {
+        let (app, admin) = (app.clone(), admin.clone());
+        async move {
+            let response = app
+                .oneshot(get(&url, Some(&admin)))
+                .await
+                .expect("media response");
+            assert_eq!(response.status(), StatusCode::OK, "{url}");
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("media body")
+        }
+    };
+    let playlist_url = body["playlist_url"].as_str().expect("playlist url");
+    let base = playlist_url
+        .split('?')
+        .next()
+        .and_then(|path| path.rsplit_once('/'))
+        .expect("playlist path")
+        .0;
+    let resolve = |uri: &str| {
+        if uri.starts_with('/') {
+            uri.to_owned()
+        } else {
+            format!("{base}/{uri}")
+        }
+    };
+    let playlist = String::from_utf8(read(playlist_url.to_owned()).await.to_vec()).expect("utf-8");
+    let init_uri = playlist
+        .lines()
+        .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no init segment in {playlist}"));
+    let segment_uri = playlist
+        .lines()
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or_else(|| panic!("no segment in {playlist}"));
+    let mut reader = plurx_core::fmp4::FragmentReader::new();
+    reader.push(&read(resolve(init_uri)).await);
+    reader.push(&read(resolve(segment_uri)).await);
+    let mut init = None;
+    let mut first = None;
+    while let Some(unit) = reader.next_unit().expect("served fragments parse") {
+        match unit {
+            plurx_core::fmp4::Unit::Init(read) => init = Some(read),
+            plurx_core::fmp4::Unit::Fragment(read) => {
+                first = Some(read);
+                break;
+            }
+            plurx_core::fmp4::Unit::Trailer => break,
+        }
+    }
+    assert!(
+        plurx_core::fmp4::carries_in_band_parameter_sets(
+            &init.expect("init"),
+            &first.expect("first fragment")
+        ),
+        "an unmeasured copy writes its sets into a bare keyframe"
+    );
+
+    state
+        .transcode
+        .stop_session(
+            body["session_id"].as_str().expect("session id"),
+            "test cleanup",
+        )
+        .await;
+}
+
 /// S-05: with VOD switched off (`playback.vod_presentation=0`) the
 /// rolling engine is the only presentation left, so an ordinary create
 /// is served by it and attributed to `vod_disabled`. The surface
@@ -25421,6 +25624,35 @@ async fn hls_create_refuses_hdr_downgrades_and_preserves_an_existing_sdr_plan() 
         "selection preflight must preserve the established HDR refusal: {preflight}"
     );
     assert_eq!(preflight["reasons"], json!([]), "{preflight}");
+
+    // mpv draws the same track from the original file, so nothing burns. With
+    // another delivery there is no image track left for it to draw.
+    for (force, method, burns) in [
+        ("auto", "direct_play", false),
+        ("transcode", "transcode", true),
+    ] {
+        let (status, mpv) = call(
+            &app,
+            get(
+                &format!(
+                    "/api/v1/files/{file}/decision?vcodec=h264&acodec=aac&container=mp4&hdr=1&subtitle=2&transport=mpv&force={force}"
+                ),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{mpv}");
+        assert_eq!(mpv["method"], method, "{mpv}");
+        assert_eq!(
+            mpv["selection"]["subtitle_requires_burn_in"], burns,
+            "{mpv}"
+        );
+        assert_eq!(
+            mpv["selection"]["subtitle_route"],
+            if burns { "burn" } else { "native" },
+            "{mpv}"
+        );
+    }
 
     // The HDR delivery: a copy of the source, which is what the preflight
     // above says this client is getting. There is no encode to burn into,
@@ -29166,7 +29398,9 @@ async fn source_readers_per_root_setting_round_trips_and_rejects_only_bad_input(
                     source_generation: "source:1".into(),
                     source_size: 100,
                     source_mtime: 1,
-                    source_sha256: "d".repeat(64),
+                    // Different bytes each: one process at a time builds
+                    // the indexes of the same bytes.
+                    source_sha256: format!("{index:064}"),
                     cache_key: format!("{index:064}"),
                     pipeline_digest: "a".repeat(64),
                 },
@@ -29783,6 +30017,54 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         format!("row:{row_id}"),
         "{home}"
     );
+
+    // A row that is only a Shortcuts tile still sends its first page: the
+    // tile is drawn from its newest titles.
+    let row_key = format!("row:{row_id}");
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts"}, {"key": row_key, "hidden": true}], "shortcuts": [row_key]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert_eq!(home["shortcuts"][0]["key"], row_key, "{home}");
+    assert_eq!(home["rows"][row_id.to_string()]["total"], 1, "{home}");
+    assert_eq!(
+        home["rows"][row_id.to_string()]["items"]
+            .as_array()
+            .expect("items")
+            .len(),
+        1,
+        "{home}"
+    );
+    assert!(
+        home["layout"]
+            .as_array()
+            .expect("layout")
+            .iter()
+            .all(|e| e["key"] != row_key),
+        "{home}"
+    );
+    // With the Shortcuts row hidden no tile is drawn, so the row is not read.
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts", "hidden": true}, {"key": row_key, "hidden": true}], "shortcuts": [row_key]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert!(home["rows"].get(row_id.to_string()).is_none(), "{home}");
+    let (status, _) = call(&app, delete("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Customize Home says which listed rows are empty and why; Home leaves
     // them out. A row on a tag nobody has applied names that tag.

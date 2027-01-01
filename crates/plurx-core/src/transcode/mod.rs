@@ -14,6 +14,7 @@
 
 pub mod audio_packets;
 mod avc_qualification;
+pub mod burn_color;
 mod decode;
 pub mod decoder_inventory;
 mod dolby;
@@ -560,6 +561,7 @@ pub struct CopyVideoOptions {
     hevc_parameter_sets_vary: bool,
     packet_clock_timescale: Option<u32>,
     enhancement_track: Option<u8>,
+    drop_dolby_vision_after_mux: bool,
 }
 
 impl CopyVideoOptions {
@@ -575,7 +577,39 @@ impl CopyVideoOptions {
             hevc_parameter_sets_vary: false,
             packet_clock_timescale: None,
             enhancement_track: None,
+            drop_dolby_vision_after_mux: false,
         }
+    }
+
+    /// Let the reader of the pipe drop the Dolby Vision layers a stripping
+    /// copy removes, instead of FFmpeg's bitstream filters.
+    ///
+    /// Any FFmpeg filter that parses HEVC units (`dovi_rpu`, `filter_units`)
+    /// has two costs. It rebuilds every packet, which took ten times as long
+    /// as the copy itself on a 50 Mb/s film. And with an `hvc1` tag the MOV
+    /// muxer then deletes the in-band VPS/SPS/PPS, even the ones
+    /// [`Self::with_parameter_set_retention`] asked to keep.
+    ///
+    /// Only for a pipe read by [`crate::copy_segmenter`], which does the drop.
+    /// FFmpeg's own HLS writer and the fragment index have no such reader, so
+    /// their argument builders turn this off again.
+    pub const fn with_dolby_vision_dropped_after_mux(mut self, drop: bool) -> Self {
+        self.drop_dolby_vision_after_mux = drop;
+        self
+    }
+
+    /// Whether the pipe still carries Dolby Vision layers its reader must drop.
+    ///
+    /// A promoting copy needs its filter chain anyway, and a copy that does
+    /// not retain parameter sets relies on the filter to delete them.
+    pub fn drops_dolby_vision_after_mux(self, source: &MediaFile) -> bool {
+        self.drop_dolby_vision_after_mux
+            && self.retain_hevc_parameter_sets
+            && !self.promote_hevc_parameter_sets
+            && !self.preserve_dolby_vision
+            && !self.dv_convert
+            && source.hdr.as_deref() == Some("dolby_vision")
+            && matches!(source.video_codec.as_deref(), Some("hevc" | "h265"))
     }
 
     /// Where a converting copy finds its RPUs, for a source that keeps them
@@ -622,13 +656,30 @@ impl CopyVideoOptions {
         self.retain_hevc_parameter_sets
     }
 
-    /// Whether the source's census recorded that its in-band parameter sets
-    /// redefine the record. A rolling copy keeps the sets of every title, so
+    /// Whether the source's in-band parameter sets redefine the record, or, on
+    /// a rolling copy, may do so because nobody has measured it yet
+    /// ([`Self::with_rolling_census`]). A rolling copy keeps the sets of every title, so
     /// there retention alone does not say this. It decides from which point the
     /// rolling copy writes sets into bare keyframes, so it is in no argv, and
     /// a VOD copy, which reads the whole film first, does not ask it.
     pub const fn hevc_parameter_sets_vary(self) -> bool {
         self.hevc_parameter_sets_vary
+    }
+
+    /// What a rolling copy's writer assumes about the source's parameter sets,
+    /// from the census in the catalog's stored probe.
+    ///
+    /// A start may plan from a probe it has just taken of the source, which
+    /// has the media facts but not that record, so the record is read here.
+    /// A revision with no record is copied like a varying one: the start does
+    /// not wait for the census, and writing sets a constant title only repeats
+    /// costs bytes, while leaving out sets a varying title redefines breaks a
+    /// seek back.
+    pub fn with_rolling_census(mut self, source: &MediaFile, stored_probe: Option<&str>) -> Self {
+        self.hevc_parameter_sets_vary |=
+            hevc_census::in_band_parameter_sets_vary(source, stored_probe)
+                || hevc_census::needs_census(source, stored_probe);
+        self
     }
 
     pub const fn with_parameter_set_promotion(mut self, required: bool) -> Self {
@@ -745,7 +796,7 @@ impl CopyVideoOptions {
             self.have_dovi_bsf,
             self.preserve_dolby_vision,
             self.dv_convert,
-        )
+        ) || self.drops_dolby_vision_after_mux(source)
     }
 }
 
@@ -1297,10 +1348,20 @@ fn bitmap_overlay_for_size(
 ) -> Option<String> {
     let burn = opts.subtitle_burn.as_ref().filter(|b| b.bitmap)?;
     let (w, h) = output_size?;
-    Some(format!(
-        "[0:s:{idx}]scale={w}:{h}[sburn]",
-        idx = burn.subtitle_index
-    ))
+    let idx = burn.subtitle_index;
+    if opts.pipeline.output_grade() == OutputGrade::Hdr10 {
+        // sRGB to PQ/BT.2020 at the subtitle's own canvas size, before the
+        // resize. The alpha plane goes round the conversion: zscale scales
+        // colour by a translucent alpha, and PQ code values are not light.
+        return Some(format!(
+            "[0:s:{idx}]format=rgba,split[scolor][salpha];[salpha]alphaextract[smask];\
+             [scolor]format=gbrp,zscale=rin=full:min=gbr:tin=iec61966-2-1:pin=bt709:\
+             t=smpte2084:p=bt2020:m=bt2020nc:r=limited:npl={white},format=yuv444p10le[spq];\
+             [spq][smask]alphamerge,scale={w}:{h}:flags=bicubic,format=yuva420p10le[sburn]",
+            white = burn_color::REFERENCE_WHITE_NITS,
+        ));
+    }
+    Some(format!("[0:s:{idx}]scale={w}:{h}[sburn]"))
 }
 
 /// Build the video filter chain: deinterlace (when required) → scale
@@ -1513,6 +1574,16 @@ fn with_subtitles(mut chain: Vec<String>, opts: &TranscodeOptions, source_path: 
         // A bitmap burn is not part of this chain: it is a second stream
         // composited over the chain's output, built by `bitmap_overlay`.
         if !burn.bitmap {
+            if opts.pipeline.output_grade() == OutputGrade::Hdr10 {
+                // The file holds PQ/BT.2020 colours (`burn_color`). libass
+                // turns them into YUV with the frame's own matrix, and a
+                // hardware download leaves that unset.
+                chain.push(
+                    "setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:\
+                     colorspace=bt2020nc"
+                        .to_owned(),
+                );
+            }
             if let Some(path) = &opts.subtitle_file {
                 let escaped = escape_filter_path(&path.to_string_lossy());
                 chain.push(format!("subtitles='{escaped}'{provider}"));
@@ -2595,7 +2666,7 @@ pub fn copy_origin_probe_args(
 
 /// Shared canonical index recipe, before codec-specific output transforms.
 pub fn indexed_copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<String> {
-    let mut args = copy_video_args(source, options);
+    let mut args = copy_video_args(source, options.with_dolby_vision_dropped_after_mux(false));
     if options.dolby_vision_refit().is_none() && options.hdr10plus_generated().is_none() {
         args.push(format!(
             "--plurx-copy-landing-clock={}",
@@ -2711,6 +2782,10 @@ pub fn copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<Str
             }
             args.push("-bsf:v".into());
             args.push(filters.join(","));
+        } else if options.drops_dolby_vision_after_mux(source) {
+            args.push("-bsf:v".into());
+            args.push("null".into());
+            args.push(DV_DROP_AFTER_MUX_MARKER.into());
         } else if !promote_profile5_parameter_sets {
             args.push("-bsf:v".into());
             args.push(hevc_copy_bsf_for_copy_retaining(
@@ -2797,6 +2872,10 @@ pub const HEVC_RETAIN_PARAMETER_SETS_MARKER: &str = "--plurx-hevc-parameter-sets
 /// then removed, and anything that reached an exec would fail loudly rather
 /// than being interpreted.
 pub const DV_CONVERT_MARKER: &str = "--plurx-dv-convert=p7-to-p81";
+
+/// The argv token for Dolby Vision layers that plurx drops after the muxer
+/// ([`CopyVideoOptions::with_dolby_vision_dropped_after_mux`]).
+const DV_DROP_AFTER_MUX_MARKER: &str = "--plurx-dv-drop=after-mux";
 
 /// Remove plurx's own markers from an argv before it is executed.
 ///
@@ -3597,7 +3676,10 @@ fn copy_index_output_args_with_timeline(
         "-an".into(),
         "-sn".into(),
     ];
-    args.extend(strip_plurx_markers(&copy_video_args(source, video)));
+    args.extend(strip_plurx_markers(&copy_video_args(
+        source,
+        video.with_dolby_vision_dropped_after_mux(false),
+    )));
     append_copy_mp4_output_with_timeline(&mut args, url, timeline);
     args
 }
@@ -4257,7 +4339,8 @@ pub fn hls_copy_args_with_audio_delivery(
         audio_index,
         transcode_audio,
         pacing,
-        dolby_vision,
+        // FFmpeg writes these segments itself, so nothing reads them after it.
+        dolby_vision.with_dolby_vision_dropped_after_mux(false),
         audio,
     );
 

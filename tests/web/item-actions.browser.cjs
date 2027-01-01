@@ -9,7 +9,7 @@ const root=path.resolve(__dirname,"../../crates/plurxd/src/web"),output=process.
 const LONG="A cartographer returns to the estuary she left at nineteen, hired to redraw a coast the sea has been quietly taking back. ".repeat(6).trim();
 const art='<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900"><rect width="1600" height="900" fill="#2b3a55"/></svg>';
 
-async function open(browser,{layout="theater",theme="noirr",overview=LONG,admin=true,viewport={width:1440,height:900}}={}){
+async function open(browser,{layout="theater",theme="noirr",overview=LONG,admin=true,viewport={width:1440,height:900},lists=null}={}){
   const page=await browser.newPage({viewport,reducedMotion:"reduce"});
   page.problems=[];page.on("pageerror",error=>page.problems.push(error.message));
   await page.addInitScript(({layout,theme})=>{
@@ -35,6 +35,7 @@ async function open(browser,{layout="theater",theme="noirr",overview=LONG,admin=
     else if(key==="/items/1") data={item,files,ancestors:[],children:[]};
     else if(key==="/items/1/tags") data={tags:[]};
     else if(key==="/tags") data={tags:[]};
+    else if(key==="/items/1/annotations") await lists;
     else if(key==="/dvr/reminders/due") data=[];
     return route.fulfill({contentType:"application/json",body:JSON.stringify(data)});
   });
@@ -43,10 +44,39 @@ async function open(browser,{layout="theater",theme="noirr",overview=LONG,admin=
   return page;
 }
 const keep=(page,name)=>output?page.screenshot({path:path.join(output,`${name}.png`)}):null;
+// The page places the menu in its toggle event, which the browser sends after
+// the click returns. Measure once that has run.
+const openMenu=async page=>{
+  await page.evaluate(()=>{
+    const menu=document.querySelector("#main details.manage");
+    window.menuPlaced=new Promise(done=>menu.addEventListener("toggle",()=>done(),{once:true}));
+  });
+  await page.click("#main details.manage > summary");
+  await page.evaluate(()=>window.menuPlaced);
+};
 const synopsis=page=>page.evaluate(()=>{
   const text=document.getElementById("item-overview"),more=text.nextElementSibling;
   return {cut:text.scrollHeight>text.clientHeight+1,open:text.hasAttribute("data-open"),
     more:more.matches(".overview-more")&&!more.hidden,label:more.textContent,expanded:more.getAttribute("aria-expanded")};
+});
+
+test("an open Manage menu stays on the page when the list buttons arrive and move it",async()=>{
+  const browser=await chromium.launch();
+  try{
+    // Wide enough for the menu before the buttons arrive, and not after.
+    const viewport={width:1400,height:900};let arrive;const page=await open(browser,{layout:"catalog",viewport,lists:new Promise(done=>{arrive=done;})});
+    const button=()=>page.evaluate(()=>document.querySelector("#main details.manage").getBoundingClientRect().x);
+    const menu=()=>page.locator("#main .manage-menu").boundingBox();
+    await openMenu(page);
+    const before=await button(),first=await menu();
+    assert.ok(first.x+first.width<=viewport.width+0.5,JSON.stringify(first));
+    arrive();
+    await page.waitForSelector("#main .listtoggle");
+    assert.ok(await button()>before,"the list buttons push the menu's button along the row");
+    const box=await menu();
+    assert.ok(box.x>=0&&box.x+box.width<=viewport.width+0.5,`the menu follows its button and stays on the page (${JSON.stringify(box)})`);
+    assert.deepEqual(page.problems,[]);
+  }finally{await browser.close();}
 });
 
 test("the Manage menu is the action row's last control and opens on the page",async()=>{
@@ -61,7 +91,7 @@ test("the Manage menu is the action row's last control and opens on the page",as
           text:menu&&menu.querySelector("summary").textContent.trim(),name:menu&&menu.querySelector("summary").getAttribute("aria-label")};
       });
       assert.deepEqual(placed,{count:1,inRow:true,last:true,inTrail:false,text:"⋯",name:"Manage Salt Road"},label);
-      await page.click("#main details.manage > summary");
+      await openMenu(page);
       const box=await page.locator("#main .manage-menu").boundingBox();
       assert.ok(box&&box.x>=0&&box.x+box.width<=viewport.width+0.5,`${label}: the open menu is inside the page (${JSON.stringify(box)})`);
       // Reachable means painted and on top, not merely present: a menu below
