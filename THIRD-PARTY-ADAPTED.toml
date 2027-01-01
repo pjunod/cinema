@@ -1,0 +1,533 @@
+# Third-party code that plurx changed, one table for each file or tree.
+# tests/operations/test_third_party_adapted.py fails when one is missing, when a
+# file no longer matches its digest, or when a backport names no commit.
+# Unmodified third-party files are listed in THIRD-PARTY-NOTICES.md.
+#
+# kind: adapted  - a source file derived from one upstream file
+#       backport - an upstream change carried to an older version
+#       patch    - plurx's own change to upstream source
+#       own      - a patch to plurx's own source, with no third-party text
+#       vendored - an upstream tree; `record` says what plurx changed in it
+
+[[adapted]]
+path = "vendor/bitvec_helpers"
+origin = "https://github.com/quietvoid/bitvec_helpers"
+upstream_version = "4.0.2"
+license = "MIT"
+kind = "vendored"
+record = "vendor/bitvec_helpers/PLURX-PATCH.md"
+changes = "Two Exp-Golomb overflows are refused."
+
+[[adapted]]
+path = "vendor/dolby_vision"
+origin = "https://github.com/quietvoid/dovi_tool"
+upstream_version = "3.4.0"
+license = "MIT"
+kind = "vendored"
+record = "vendor/dolby_vision/PLURX-PATCH.md"
+changes = "Malformed RPUs are refused and unknown extension blocks kept verbatim."
+
+[[adapted]]
+path = "vendor/gemm-common"
+origin = "https://github.com/sarah-ek/gemm"
+upstream_version = "0.19.0"
+license = "MIT"
+kind = "vendored"
+record = "vendor/gemm-common/PLURX-PATCH.md"
+changes = "Function-local ARM FP16 requirements."
+
+[[adapted]]
+path = "vendor/hiqlite"
+origin = "https://github.com/sebadob/hiqlite"
+upstream_version = "0.14.0"
+license = "Apache-2.0"
+kind = "vendored"
+record = "vendor/hiqlite/PLURX-PATCH.md"
+changes = "Clustering repairs and plurx policies."
+
+[[adapted]]
+path = "vendor/hiqlite-wal"
+origin = "https://github.com/sebadob/hiqlite"
+upstream_version = "0.14.0"
+license = "Apache-2.0"
+kind = "vendored"
+record = "vendor/hiqlite-wal/PLURX-PATCH.md"
+changes = "Restart-recovery and writer-reply repairs, and plurx policies."
+
+[[adapted]]
+path = "vendor/ksni"
+origin = "https://github.com/iovxw/ksni"
+upstream_version = "0.3.6"
+license = "Unlicense"
+kind = "vendored"
+record = "vendor/ksni/PLURX-PATCH.md"
+changes = "Consistent D-Bus menu item IDs."
+
+[[adapted]]
+path = "vendor/openraft"
+origin = "https://github.com/databendlabs/openraft"
+upstream_version = "0.9.25"
+license = "Apache-2.0"
+kind = "vendored"
+record = "vendor/openraft/PLURX-PATCH.md"
+changes = "Negotiated pre-vote."
+
+[[adapted]]
+path = "vendor/rust_decimal"
+origin = "https://github.com/paupino/rust-decimal"
+upstream_version = "1.42.1"
+license = "MIT"
+kind = "vendored"
+record = "vendor/rust_decimal/PLURX-PATCH.md"
+changes = "The unused rkyv 0.7 integration is removed."
+
+[[adapted]]
+path = "vendor/s3-simple"
+origin = "https://github.com/sebadob/s3-simple"
+upstream_version = "0.8.0"
+license = "Apache-2.0"
+kind = "vendored"
+record = "vendor/s3-simple/PLURX-PATCH.md"
+changes = "Dependency constraints only."
+
+[[adapted]]
+path = ".github/actions/android-emulator-ready"
+origin = "https://github.com/ReactiveCircus/android-emulator-runner"
+upstream_version = "4c44018e59b4"
+upstream_commit = "4c44018e59b437e86cdfc41da381398f93ed8808"
+license = "Apache-2.0"
+kind = "vendored"
+record = ".github/actions/android-emulator-ready/upstream.json"
+changes = "Waits for the emulator to finish starting before the script runs."
+
+[[adapted]]
+path = "crates/plurxd-media-core/src/subtitle_text_translation/tokenizer.rs"
+origin = "https://github.com/huggingface/candle"
+upstream_version = "b3b76d073797"
+upstream_commit = "b3b76d073797d9bab3bc3906b04dcefb6f9b1718"
+upstream_path = "candle-examples/examples/marian-mt/spm.rs"
+license = "MIT"
+kind = "adapted"
+sha256 = "96951ca629fc212829435ce6e3a7d7485e814dde8660f258814378614bc23cf8"
+changes = "Bounded input, strict protobuf overflow and the tokenizers 0.22 API."
+
+[[adapted]]
+path = "scripts/linux-video-ffmpeg-patches/0001-require-current-dolby-state.patch"
+origin = "https://github.com/jellyfin/jellyfin-ffmpeg"
+upstream_version = "v8.1.3-2"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "467cecbbf0e70a406cb6bc47130ad49cdda2d81adcdf4d6d4e2d960c5e3b9fe8"
+changes = "A Dolby Vision picture without its own RPU is refused."
+
+[[adapted]]
+path = "scripts/linux-video-ffmpeg-patches/0002-preserve-pending-truehd-mat.patch"
+origin = "https://github.com/FFmpeg/FFmpeg"
+upstream_version = "v8.1.3-2"
+upstream_commit = "75679cb578d5d3cf8cd282592cbb0af5cf2707b0"
+license = "LGPL-2.1-or-later"
+kind = "backport"
+sha256 = "03c80a25bd4fe2a1b32f6fe35c0b0e73323a03e305286cfa9d64aa3e516754a4"
+changes = "FFmpeg pull request 24424, not merged upstream, fitted to the two-buffer MAT muxer."
+
+[[adapted]]
+path = "scripts/linux-video-ffmpeg-patches/0003-anchor-hls-seeks-to-first-output-packet.patch"
+origin = "https://github.com/jellyfin/jellyfin-ffmpeg"
+upstream_version = "v8.1.3-2"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "1620cd241f08212e78d819aa42ae992b72ac9668d58d5fc7c944459e15a708c4"
+changes = "An HLS seek is measured from the first packet sent out."
+
+[[adapted]]
+path = "scripts/linux-video-ffmpeg-patches/0004-backport-dovi-split-bitstream-filter.patch"
+origin = "https://github.com/FFmpeg/FFmpeg"
+upstream_version = "v8.1.3-2"
+upstream_commit = "0a35c76cc5e69edc53074c05cfcda7589a421ba5"
+license = "LGPL-2.1-or-later"
+kind = "backport"
+sha256 = "9afd2adf8d4f1f4dac0d9991ef7071a5343f64ceff1408f5887d2e8d9e8fe1d5"
+changes = "The dovi_split bitstream filter, unchanged in behaviour."
+
+[[adapted]]
+path = "scripts/linux-video-ffmpeg-patches/0005-check-length-of-split-NAL-units.patch"
+origin = "https://github.com/FFmpeg/FFmpeg"
+upstream_version = "v8.1.3-2"
+upstream_commit = "b604c5e2f8c4a1ab94989df74ce878105b89af73"
+license = "LGPL-2.1-or-later"
+kind = "backport"
+sha256 = "65960b05916664884e77a40ce2b1f494fffb96468aa1db7f4d56f48da79e861d"
+changes = "NAL units too long for the length field are refused."
+
+[[adapted]]
+path = "scripts/linux-video-ffmpeg-patches/0006-use-upstream-HEVC-configuration-packet-side-data.patch"
+origin = "https://github.com/FFmpeg/FFmpeg"
+upstream_version = "v8.1.3-2"
+upstream_commit = "5f6dff5e7dbd9b1f3221f7c37225365dbf1e1038"
+license = "LGPL-2.1-or-later"
+kind = "backport"
+sha256 = "8a3c404464b749c8cfc084200efd3bf1f86071306162f07d58dae64817deaf26"
+changes = "The enhancement-layer configuration side data, fitted to the 8.1 packet enum."
+
+[[adapted]]
+path = "scripts/linux-video-ffmpeg-patches/0007-preserve-dovi-feature-flags.patch"
+origin = "https://github.com/jellyfin/jellyfin-ffmpeg"
+upstream_version = "v8.1.3-2"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "b643510a8299acc450c459170193e19e3ff7eebeb4fcb88be6f419a6ba980ceb"
+changes = "The Dolby Vision feature flags are kept through MOV and Matroska."
+
+[[adapted]]
+path = "scripts/linux-video-ffmpeg-patches/0009-skip-full-dovi-alignment-byte.patch"
+origin = "https://github.com/FFmpeg/FFmpeg"
+upstream_version = "v8.1.3-2"
+upstream_commit = "5e95a3ddfbdb68e81bbe58db10c75961566c7c02"
+license = "LGPL-2.1-or-later"
+kind = "backport"
+sha256 = "ee3830f85abd6823948286fe51ad86ec0bfca0e3b447758397dab7b34be2823f"
+changes = "A whole alignment byte before the RPU's end is skipped."
+
+[[adapted]]
+path = "scripts/macos-video-ffmpeg-patches/0001-require-effective-dolby-and-hardware-decode.patch"
+origin = "https://github.com/jellyfin/jellyfin-ffmpeg"
+upstream_version = "v8.1.3-2"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "0b87c1d90c90ff0d45c72b7e445c510e4e38cf48e32cb0cff16e6e1f885b031b"
+changes = "Dolby Vision state and hardware decoding are required, not assumed."
+
+[[adapted]]
+path = "scripts/macos-video-ffmpeg-patches/0002-bind-bwdif-metal-parameters.patch"
+origin = "https://github.com/jellyfin/jellyfin-ffmpeg"
+upstream_version = "v8.1.3-2"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "4534f1bfc0be92a2a329688a1bc4705a29ed86c5cdae4a453620912827615581"
+changes = "The bwdif Metal parameter block is bound where the shader reads it."
+
+[[adapted]]
+path = "scripts/macos-video-ffmpeg-patches/0004-prepare-and-composite-videotoolbox-subtitles.patch"
+origin = "https://github.com/jellyfin/jellyfin-ffmpeg"
+upstream_version = "v8.1.3-2"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "82a53d7eb735d88fe8fb1fe104931ef73fd5e549419bc7052912482d18b08833"
+changes = "Subtitles are composited on VideoToolbox frames."
+
+[[adapted]]
+path = "scripts/macos-video-ffmpeg-patches/0005-match-metal-hable-reference-white.patch"
+origin = "https://github.com/jellyfin/jellyfin-ffmpeg"
+upstream_version = "v8.1.3-2"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "6a84e858d7b1651220a15ef3554455c23c635c2a9cc0242b6c60a7b47c35c514"
+changes = "The Metal Hable tone map uses the CPU filter's reference white."
+
+[[adapted]]
+path = "scripts/macos-video-ffmpeg-patches/0006-fix-static-vulkan-package-probe.patch"
+origin = "https://github.com/jellyfin/jellyfin-ffmpeg"
+upstream_version = "v8.1.3-2"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "c695600334571f32f086d5a3d4a4f017938c56ca03faecd317b9601508b8c0f9"
+changes = "The static Vulkan probe tests a real symbol."
+
+[[adapted]]
+path = "scripts/macos-video-ffmpeg-patches/0007-preserve-dovi-feature-flags.patch"
+origin = "https://github.com/jellyfin/jellyfin-ffmpeg"
+upstream_version = "v8.1.3-2"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "b643510a8299acc450c459170193e19e3ff7eebeb4fcb88be6f419a6ba980ceb"
+changes = "The Dolby Vision feature flags are kept through MOV and Matroska."
+
+[[adapted]]
+path = "scripts/macos-video-ffmpeg-patches/0008-recover-unusable-dolby-scene-peaks.patch"
+origin = "https://github.com/jellyfin/jellyfin-ffmpeg"
+upstream_version = "v8.1.3-2"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "3226744a7c42518d364471bbffc8476521a14ae4198908d890cde2588907f389"
+changes = "An unusable Dolby Vision scene peak falls back to the mastering display's."
+
+[[adapted]]
+path = "scripts/macos-video-ffmpeg-patches/0009-skip-full-dovi-alignment-byte.patch"
+origin = "https://github.com/FFmpeg/FFmpeg"
+upstream_version = "v8.1.3-2"
+upstream_commit = "5e95a3ddfbdb68e81bbe58db10c75961566c7c02"
+license = "LGPL-2.1-or-later"
+kind = "backport"
+sha256 = "ee3830f85abd6823948286fe51ad86ec0bfca0e3b447758397dab7b34be2823f"
+changes = "A whole alignment byte before the RPU's end is skipped."
+
+[[adapted]]
+path = "clients/linux-player/packaging/patches/mpv/0001-wayland-don-t-send-an-unknown-MaxCLL-or-MaxFALL.patch"
+origin = "https://github.com/mpv-player/mpv"
+upstream_version = "0.41.0+git20261026"
+upstream_commit = "e59d90c843339fe3c22f6e3d032216bb50a06725"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "2b2e67dec3f089a955ca0f7b7f7c1918a429a27c11aa5dbca1e1fe0981de5c61"
+changes = "An unknown MaxCLL or MaxFALL is not sent to the compositor."
+
+[[adapted]]
+path = "clients/linux-player/packaging/patches/mpv/0002-demux-dovi_split-split-the-enhancement-layer-without.patch"
+origin = "https://github.com/mpv-player/mpv"
+upstream_version = "0.41.0+git20261026"
+upstream_commit = "e59d90c843339fe3c22f6e3d032216bb50a06725"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "89fdffcacb0ec7423f27ec4bd7c2b373bcd12495df6d66679c6be506ce22024a"
+changes = "The enhancement layer is split without FFmpeg 9's filter."
+
+[[adapted]]
+path = "clients/linux-player/packaging/patches/mpv/0003-vo_gpu_next-map-Dolby-Vision-with-plurx-s-closed-for.patch"
+origin = "https://github.com/mpv-player/mpv"
+upstream_version = "0.41.0+git20261026"
+upstream_commit = "e59d90c843339fe3c22f6e3d032216bb50a06725"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "ded4d83e8ad459ff44dd8ef685e49127974b4721f39cb09c865700bd5e4fbfce"
+changes = "Dolby Vision is mapped with plurx's own display management."
+
+[[adapted]]
+path = "clients/linux-player/packaging/patches/mpv/0004-vulkan-context-start-Wayland-swapchains-pass-through.patch"
+origin = "https://github.com/mpv-player/mpv"
+upstream_version = "0.41.0+git20261026"
+upstream_commit = "e59d90c843339fe3c22f6e3d032216bb50a06725"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "92e0fc704a8c6f4fd5a2c0dc3a5a1fa38a62c091eecd4d7b09d576782e90d205"
+changes = "Wayland swapchains start in pass-through."
+
+[[adapted]]
+path = "clients/linux-player/packaging/patches/mpv/0005-osc-draw-a-film-timeline-the-application-provides.patch"
+origin = "https://github.com/mpv-player/mpv"
+upstream_version = "0.41.0+git20261026"
+upstream_commit = "e59d90c843339fe3c22f6e3d032216bb50a06725"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "fa3c47b2c804f3898df58787177728e7d8ce747b8caf19c6d0b1565bbb3ddb87"
+changes = "The on-screen controller can draw the whole film's timeline."
+
+[[adapted]]
+path = "clients/linux-player/packaging/patches/mpv/0006-vo_gpu_next-normalize-DV-reconstruction-metadata.patch"
+origin = "https://github.com/mpv-player/mpv"
+upstream_version = "0.41.0+git20261026"
+upstream_commit = "e59d90c843339fe3c22f6e3d032216bb50a06725"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "a92fcd49dbf58d4732b4cd12559aa7cbc63b5db75b54a21500fe64789846fc5c"
+changes = "Dolby Vision reconstruction inherits no tone mapping."
+
+[[adapted]]
+path = "clients/linux-player/packaging/patches/mpv/0007-vo_gpu_next-preserve-DV-software-sampling-precision.patch"
+origin = "https://github.com/mpv-player/mpv"
+upstream_version = "0.41.0+git20261026"
+upstream_commit = "e59d90c843339fe3c22f6e3d032216bb50a06725"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "b8e440ebd7cea59e590546947a7d3bc596bf1d4ac348f0f4eb25e72bf6fe796b"
+changes = "10-bit planes keep their precision while filtered."
+
+[[adapted]]
+path = "clients/linux-player/packaging/patches/mpv/0008-vo_gpu_next-round-the-final-DV-UNORM16-cache-exactly.patch"
+origin = "https://github.com/mpv-player/mpv"
+upstream_version = "0.41.0+git20261026"
+upstream_commit = "e59d90c843339fe3c22f6e3d032216bb50a06725"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "98f3e488d51e5d5c0116e7605be17615c35002490ffcb10b0b19ed4a0d7e327e"
+changes = "The final 16-bit cache is rounded exactly."
+
+[[adapted]]
+path = "clients/linux-player/packaging/patches/mpv/0009-wayland-stop-dispatching-after-a-fatal-display-error.patch"
+origin = "https://github.com/mpv-player/mpv"
+upstream_version = "0.41.0+git20261026"
+upstream_commit = "e59d90c843339fe3c22f6e3d032216bb50a06725"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "3884b0a9cc407f044448fc11c043fc99a51279085a3827de1db7cc7326d7a52e"
+changes = "Dispatch stops after a fatal display error."
+
+[[adapted]]
+path = "tools/dv_processing/dovi-full-alignment-byte.patch"
+origin = "https://github.com/FFmpeg/FFmpeg"
+upstream_version = "bf1b838f2ab8"
+upstream_commit = "5e95a3ddfbdb68e81bbe58db10c75961566c7c02"
+license = "LGPL-2.1-or-later"
+kind = "backport"
+sha256 = "ee3830f85abd6823948286fe51ad86ec0bfca0e3b447758397dab7b34be2823f"
+changes = "A whole alignment byte before the RPU's end is skipped."
+
+[[adapted]]
+path = "tools/dv_processing/dovi-strip-zero-padding.patch"
+origin = "https://github.com/FFmpeg/FFmpeg"
+upstream_version = "bf1b838f2ab8"
+upstream_commit = "22b96de8034f5441f0e407184269c60310f0142a"
+license = "LGPL-2.1-or-later"
+kind = "backport"
+sha256 = "3defae73c5f04ef5aefe3eee0dfa0f46f4e3c392860d322563ae62259453a7ec"
+changes = "Zero padding after an RPU is trimmed."
+
+[[adapted]]
+path = "tools/dv_processing/hevc-rasl-frame-thread.patch"
+origin = "https://github.com/FFmpeg/FFmpeg"
+upstream_version = "bf1b838f2ab8"
+upstream_commit = "bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "9dc79590b0cdf49b78bcacf1bd718d90e359e97df1ceb7ef269ab22405179953"
+changes = "Suppressed leading pictures are skipped before a frame worker reads their parameter set."
+
+[[adapted]]
+path = "tools/dv_processing/diagnostics/fel_quality/patches/bitdepth-only.patch"
+origin = "https://code.videolan.org/videolan/libplacebo"
+upstream_version = "7.387.0"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "9127b0b339eda5e368fcd1947e3a7576bb006b9c6f0ed44a0f7ba5dae0c5e60f"
+changes = "Diagnostic only. Logs the source signal depth."
+
+[[adapted]]
+path = "tools/dv_processing/diagnostics/fel_quality/patches/bitdepth-precise.patch"
+origin = "https://code.videolan.org/videolan/libplacebo"
+upstream_version = "7.387.0"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "f825c16ee05e7dd52b1c9108b2446f6117fa3aaf86bc90633e9307e6eaf77ff8"
+changes = "Diagnostic only. Marks the enhancement-layer sum precise."
+
+[[adapted]]
+path = "tools/dv_processing/diagnostics/fel_quality/patches/lib-guessed-fullrange-only.patch"
+origin = "https://code.videolan.org/videolan/libplacebo"
+upstream_version = "7.387.0"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "cf6fa86c9af7e7e32317781fb18c5b653d3377c6b71ac67ad5b3c01b6454cfb1"
+changes = "Diagnostic only. Applies the full-range test to the guessed levels."
+
+[[adapted]]
+path = "tools/dv_processing/diagnostics/fel_quality/patches/precision-only.patch"
+origin = "https://code.videolan.org/videolan/libplacebo"
+upstream_version = "7.387.0"
+license = "LGPL-2.1-or-later"
+kind = "patch"
+sha256 = "7fed98c8ca732c963b9cbf878247687a147404a41b7383fa184291854c92fa93"
+changes = "Diagnostic only. Marks the enhancement-layer sum precise."
+
+[[adapted]]
+path = "tools/dv_processing/diagnostics/fel_quality/patches/base-color-reset.patch"
+origin = "plurx"
+upstream_version = "tools/dv_processing"
+license = "Apache-2.0"
+kind = "own"
+sha256 = "a5766025ca3a5762081dfe6b432c2f2a35138b2cfb8eb7bcf7c1984d2a562bc2"
+changes = "Diagnostic only, a change to plurx's own helper. Resets the base layer's colour description."
+
+[[adapted]]
+path = "tools/dv_processing/diagnostics/fel_quality/patches/canonical-dump-observer-only.patch"
+origin = "plurx"
+upstream_version = "tools/dv_processing"
+license = "Apache-2.0"
+kind = "own"
+sha256 = "15b2edc19f338e8d094849806be2fbb8e24fd7f3a18f929ac938a36c2135bd6c"
+changes = "Diagnostic only, a change to plurx's own helper. Adds a dump of the decoded frames."
+
+[[adapted]]
+path = "tools/dv_processing/diagnostics/fel_quality/patches/helper-calibration-only.patch"
+origin = "plurx"
+upstream_version = "tools/dv_processing"
+license = "Apache-2.0"
+kind = "own"
+sha256 = "26f139b990aa209ddd6ef361402a8aedf97614ef7ee0912141113821ac1f9faa"
+changes = "Diagnostic only, a change to plurx's own helper. Shifts chroma by a calibrated amount."
+
+[[adapted]]
+path = "tools/dv_processing/diagnostics/fel_quality/patches/point-export-only.patch"
+origin = "plurx"
+upstream_version = "tools/dv_processing"
+license = "Apache-2.0"
+kind = "own"
+sha256 = "4998878fc733b1843e469747fa7d95c8c6b614ad172b64d099ba7b064f54f13e"
+changes = "Diagnostic only, a change to plurx's own helper. Exports point-sampled chroma."
+
+[[adapted]]
+path = "tools/dv_processing/diagnostics/fel_quality/patches/relative-chroma-only.patch"
+origin = "plurx"
+upstream_version = "tools/dv_processing"
+license = "Apache-2.0"
+kind = "own"
+sha256 = "fe271bbb848c368f3dadde9e2f7bd9ea25491b60c08ebebfa3de2122d4d1856e"
+changes = "Diagnostic only, a change to plurx's own helper. Applies the sampling shift to chroma only."
+
+[[adapted]]
+path = "tools/dv_quality/backends/dovibaker/build-portability.patch"
+origin = "https://github.com/quietvoid/dovi_tool"
+upstream_version = "83e1fdad6dcd"
+upstream_commit = "83e1fdad6dcd5995556235946e7c5c0f9010d5a1"
+license = "MIT"
+kind = "patch"
+sha256 = "2b7ad77f59b8019a8fb1c7536c639e767a44124d97f615c274e30ebdbc7209e0"
+changes = "Measurement tool only. The build reads its own workspace."
+
+[[adapted]]
+path = "tools/dv_quality/backends/dovibaker/lockfile-resolution.patch"
+origin = "https://github.com/quietvoid/dovi_tool"
+upstream_version = "83e1fdad6dcd"
+upstream_commit = "83e1fdad6dcd5995556235946e7c5c0f9010d5a1"
+license = "MIT"
+kind = "patch"
+sha256 = "5469ad1df3efb027086eaeae40d089632bb8f90092b91e47dc732324c8951071"
+changes = "Measurement tool only. The lockfile that workspace resolves to."
+
+[[adapted]]
+path = "deploy/packaging/tailscale-gvisor-wifi.patch"
+origin = "https://github.com/google/gvisor"
+upstream_version = "as pinned by Tailscale 1.104.7"
+upstream_path = "pkg/tcpip/transport/tcp/cubic.go"
+license = "Apache-2.0"
+kind = "patch"
+sha256 = "0b3ca22d2d4cf6886583986a62c6023e8b72deac0e7dc012826266950850a68f"
+changes = "Slow start resumes if the rise in delay that ended it passes."
+
+[[adapted]]
+path = "deploy/pi-runtime-assets/jellyfin-8.1.3-rpi.patch"
+origin = "https://github.com/jc-kynesim/rpi-ffmpeg"
+upstream_version = "on jellyfin-ffmpeg 8.1.3"
+upstream_commit = "f60aae17021abae85b1ba9759e8b2da33f723902"
+license = "LGPL-2.1-or-later AND GPL-2.0-only AND ((GPL-2.0-or-later WITH Linux-syscall-note) OR BSD-3-Clause) AND MIT AND BSD-3-Clause"
+kind = "backport"
+sha256 = "a407e98fffa4c3694cd83106118e57224bae1c3ab1f8d74c51a3a03b7bf9d202"
+changes = "Raspberry Pi's V4L2 request decoder and output, fitted to Jellyfin's FFmpeg. GPL-2.0-only covers three bundled Linux headers (hevc-ctrls-v1 to v3), compiled only when the system headers have no V4L2_PIX_FMT_HEVC_SLICE."
+
+[[adapted]]
+path = "deploy/container-native-root/seccomp.json"
+origin = "https://github.com/moby/profiles"
+upstream_version = "seccomp/v0.3.0"
+upstream_commit = "4b8214fc4971e06172938a1f1554ccff6647ee80"
+license = "Apache-2.0"
+kind = "adapted"
+sha256 = "28a9548ccbaae94eeecdacfd8a0030f15021174e7c477c1b8998d368ccd4e4cb"
+changes = "clone3 is allowed; the unmodified original is beside it."
+
+[[adapted]]
+path = "deploy/pi-runtime-assets/pi-worker-seccomp.json"
+origin = "https://github.com/moby/moby"
+upstream_version = "26.1.5"
+upstream_commit = "411e817ddf710ff8e08fa193da80cb78af708191"
+upstream_path = "profiles/seccomp/default.json"
+license = "Apache-2.0"
+kind = "adapted"
+sha256 = "dbd0f6fda508aa173beeacfad39355d1441812d73dea96992434a8d63e74f1d8"
+changes = "Rules for the worker sandbox are appended; manifest.json lists them."
+
+[[adapted]]
+path = "crates/plurxd/src/web/vendor/qrcodegen.js"
+origin = "https://www.nayuki.io/page/qr-code-generator-library"
+upstream_version = "copied 2026-10-28"
+license = "MIT"
+kind = "patch"
+sha256 = "449a6936dd0d143584af83870256dc05495724e4b5789df786919a0d37073012"
+changes = "Trailing whitespace removed and an origin comment added."

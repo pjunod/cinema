@@ -9621,6 +9621,18 @@ pub(super) fn names_absolute_path(text: &str) -> bool {
     false
 }
 
+/// What a client may read of `text`, a failure told as plain text: nothing of
+/// a media tool's own log, and `withheld` in place of a sentence that names
+/// one of the server's files. The caller logs `text`.
+pub(super) fn public_failure_text<'a>(text: &'a str, withheld: &'a str) -> &'a str {
+    let shown = crate::transcode::without_helper_log(text);
+    if shown.trim().is_empty() || names_absolute_path(shown) {
+        withheld
+    } else {
+        shown
+    }
+}
+
 /// A failed start as the client may read it. The error crosses many layers as
 /// plain text, and an operating system error can name the source, cache or
 /// tool file it stopped on, so a sentence with an absolute path is withheld

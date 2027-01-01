@@ -601,8 +601,19 @@ fn rolling_delivery_recipe(recipe_json: &str) -> bool {
     )
 }
 
+/// The sentences a client reads when a failure's own words name the server's
+/// files. The log line beside each keeps the words.
+pub(super) const PRODUCER_FAILED_WITHHELD: &str = "the server could not produce this stream";
+const PUBLICATION_FAILED_WITHHELD: &str = "the server could not store part of this stream";
+const CAPACITY_WITHHELD: &str = "the server is waiting to produce this stream";
+
 /// Map a VOD serving refusal to its typed response (plan §2.3).
+///
+/// A producer's cause crosses many layers as plain text: a media tool's log, or
+/// an operating system error with the file it stopped on. It is logged whole
+/// and answered through [`super::create::public_failure_text`].
 pub(super) fn vod_error(session: &str, err: crate::vodserve::VodError) -> ApiError {
+    use super::create::public_failure_text;
     use crate::vodserve::VodError;
     let log = |code: &str, message: &str| {
         tracing::warn!(
@@ -653,7 +664,11 @@ pub(super) fn vod_error(session: &str, err: crate::vodserve::VodError) -> ApiErr
         }
         VodError::ProducerFailed(reason) => {
             log("producer_failed", &reason);
-            ApiError::typed(StatusCode::BAD_GATEWAY, "producer_failed", &reason)
+            ApiError::typed(
+                StatusCode::BAD_GATEWAY,
+                "producer_failed",
+                public_failure_text(&reason, PRODUCER_FAILED_WITHHELD),
+            )
         }
         // The deadline expired while the encoder pool refused the permit: no
         // producer ran, so this is a "not yet", not a 502. On the wire it is
@@ -668,6 +683,7 @@ pub(super) fn vod_error(session: &str, err: crate::vodserve::VodError) -> ApiErr
             retry_after,
         } => {
             log("transcode_capacity_pending", &reason);
+            let reason = public_failure_text(&reason, CAPACITY_WITHHELD);
             ApiError::typed_detail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "segment_pending",
@@ -680,12 +696,22 @@ pub(super) fn vod_error(session: &str, err: crate::vodserve::VodError) -> ApiErr
             ApiError::typed(
                 StatusCode::BAD_GATEWAY,
                 "segment_publication_failed",
-                &reason,
+                public_failure_text(&reason, PUBLICATION_FAILED_WITHHELD),
             )
         }
         VodError::FiniteMaterialization(failure) => {
             log(failure.diagnostic_code(), failure.message());
-            ApiError::FiniteMaterialization(failure)
+            // Its body is already serialized with the whole message, so one
+            // that may not be read is answered with a body of its own.
+            match public_finite_failure(
+                failure.status(),
+                failure.code(),
+                failure.diagnostic_code(),
+                failure.message(),
+            ) {
+                Some(answer) => answer,
+                None => ApiError::FiniteMaterialization(failure),
+            }
         }
         VodError::Gone(cause) => {
             log("media_session_ended", &format!("{cause:?}"));
@@ -697,6 +723,35 @@ pub(super) fn vod_error(session: &str, err: crate::vodserve::VodError) -> ApiErr
         }
         VodError::Io(error) => ApiError::Internal(error.to_string()),
     }
+}
+
+/// The answer for a finite failure whose `message` a client may not read whole,
+/// with the fields its own body carries, or `None` when that body can be sent.
+pub(super) fn public_finite_failure(
+    status: StatusCode,
+    code: &'static str,
+    diagnostic_code: &'static str,
+    message: &str,
+) -> Option<ApiError> {
+    let withheld = match diagnostic_code {
+        "transcode_capacity_pending" => CAPACITY_WITHHELD,
+        "segment_publication_failed" => PUBLICATION_FAILED_WITHHELD,
+        _ => PRODUCER_FAILED_WITHHELD,
+    };
+    let shown = super::create::public_failure_text(message, withheld);
+    if shown == message {
+        return None;
+    }
+    Some(if diagnostic_code == code {
+        ApiError::typed(status, code, shown)
+    } else {
+        ApiError::typed_detail(
+            status,
+            code,
+            format!("{shown}; retry shortly"),
+            serde_json::json!({ "cause": diagnostic_code }),
+        )
+    })
 }
 
 async fn resolved_vod_segment_response(

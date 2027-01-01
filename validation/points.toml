@@ -1630,6 +1630,8 @@ paths = [
   "crates/plurx-core/src/fmp4/copied_audio/evidence.rs",
   "crates/plurx-core/src/fmp4/copied_audio/tests.rs",
   "crates/plurx-core/src/fmp4/child_iter.rs",
+  "crates/plurx-core/src/fmp4/empty_sample_table.rs",
+  "crates/plurx-core/src/fmp4/empty_sample_table_tests.rs",
   "crates/plurx-core/src/fmp4/dts_core.rs",
   "crates/plurx-core/src/fmp4/init_view.rs",
   "crates/plurx-core/src/fmp4/bounded_reader.rs",
