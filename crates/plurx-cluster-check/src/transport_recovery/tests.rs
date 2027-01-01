@@ -187,6 +187,7 @@ fn artifact() -> ClusterTransportRecoveryArtifact {
         resource_owned_async_task_envelope_allowance: OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE,
         resource_cleanup_horizon_millis: duration_millis(RESOURCE_CLEANUP_HORIZON),
         resource_stable_samples: RESOURCE_STABLE_SAMPLES,
+        resource_thread_floor_samples: RESOURCE_THREAD_FLOOR_SAMPLES,
         learner: role_campaign(RecoveryRole::Learner, TRANSPORT_RECOVERY_SMALL_IMAGE_BYTES),
         voter: role_campaign(RecoveryRole::Voter, TRANSPORT_RECOVERY_LARGE_IMAGE_BYTES),
     }
@@ -213,6 +214,7 @@ fn role_report(role: RecoveryRole, cycles_required: u32) -> TransportRecoveryRol
         resource_owned_async_task_envelope_allowance: OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE,
         resource_cleanup_horizon_millis: duration_millis(RESOURCE_CLEANUP_HORIZON),
         resource_stable_samples: RESOURCE_STABLE_SAMPLES,
+        resource_thread_floor_samples: RESOURCE_THREAD_FLOOR_SAMPLES,
         campaign,
     }
 }
@@ -1918,6 +1920,15 @@ fn resource_counts(
     )
 }
 
+/// A sampler that has seen `samples` idle samples in a row.
+fn progress(samples: usize) -> SettlingResources {
+    SettlingResources {
+        alike: samples,
+        repeated: samples,
+        ..SettlingResources::default()
+    }
+}
+
 /// A recovery that never finished has to be named, because a longer
 /// horizon is the wrong answer to it and the right answer to the case
 /// below.
@@ -1927,7 +1938,7 @@ fn an_expired_resource_wait_names_every_node_still_owning_work() {
         resource_counts(1, 10, 10, 10),
         resource_counts(3, 10, 10, 10),
     ];
-    let report = describe_resource_wait(&[1, 3], &[], false, &current, None, 0);
+    let report = describe_resource_wait(&[1, 3], &[], false, &current, None, &progress(0));
     assert!(
         report.contains("node(s) 1, 3 still owning transport work"),
         "{report}"
@@ -2084,7 +2095,14 @@ fn a_sample_needs_one_agreed_leader() {
         agreed_leader(&[(1, sample(Some(7))), (2, sample(Some(7)))]),
         None
     );
-    let report = describe_resource_wait(&[], &[], true, &[resource_counts(1, 10, 10, 10)], None, 0);
+    let report = describe_resource_wait(
+        &[],
+        &[],
+        true,
+        &[resource_counts(1, 10, 10, 10)],
+        None,
+        &progress(0),
+    );
     assert_eq!(report, "the nodes to agree on one database Raft leader");
 }
 
@@ -2147,7 +2165,7 @@ fn raft_streams_are_paired_across_the_sampled_nodes() {
         false,
         &current,
         None,
-        0,
+        &progress(0),
     );
     assert!(
         report.starts_with("Raft streams open on one end only (node 1 -> node 2 sqlite"),
@@ -2168,7 +2186,7 @@ fn an_unstable_resource_wait_names_what_moved_between_the_two_samples() {
         resource_counts(1, 10, 10, 10),
         resource_counts(2, 10, 10, 8),
     ];
-    let report = describe_resource_wait(&[], &[], false, &current, Some(&previous), 1);
+    let report = describe_resource_wait(&[], &[], false, &current, Some(&previous), &progress(1));
     assert!(report.contains("node 1 sockets 9 -> 10"), "{report}");
     assert!(
         report.contains("node 2 owned async tasks 10 -> 8"),
@@ -2176,11 +2194,133 @@ fn an_unstable_resource_wait_names_what_moved_between_the_two_samples() {
     );
     assert!(!report.contains("node 1 threads"), "{report}");
 
-    let settled = describe_resource_wait(&[], &[], false, &current, Some(&current), 1);
+    let settled = describe_resource_wait(&[], &[], false, &current, Some(&current), &progress(1));
     assert!(
         settled.contains("the last two samples were identical"),
         "{settled}"
     );
+}
+
+type NodeCounts = Vec<(u64, ProcessResourceCount)>;
+
+/// Feed `(leader, samples)` to the sampler; what it settled on, and when.
+fn settle(samples: &[(Option<u64>, NodeCounts)]) -> Option<(usize, NodeCounts, u64)> {
+    let mut settling = SettlingResources::default();
+    samples
+        .iter()
+        .enumerate()
+        .find_map(|(index, (leader, sample))| {
+            settling
+                .observe(*leader, sample)
+                .map(|(settled, leader)| (index + 1, settled, leader))
+        })
+}
+
+#[test]
+fn identical_samples_settle_at_once_on_what_they_read() {
+    let at = |threads| (Some(1), vec![resource_counts(2, threads, 9, 10)]);
+    // Node 2 in cycle 4 of CI run 23364 read 12, 13, 10, 10.
+    assert_eq!(
+        settle(&[at(12), at(13), at(10), at(10)]),
+        Some((4, vec![resource_counts(2, 10, 9, 10)], 1))
+    );
+    // Threads that block after the first idle sample are still counted.
+    assert_eq!(
+        settle(&[at(10), at(13), at(13)]),
+        Some((3, vec![resource_counts(2, 13, 9, 10)], 1))
+    );
+}
+
+/// Node 1 flickers, so only the five-sample rule can settle these. Threads that
+/// block while node 4 settles must not be hidden behind a lower, older count.
+#[test]
+fn threads_that_rise_while_settling_are_counted() {
+    for (read, recorded) in [
+        ([10, 11, 12, 13, 14], 12),
+        ([13, 12, 13, 14, 15], 13),
+        ([10, 11, 11, 11, 11], 11),
+        ([11, 10, 11, 10, 11], 10),
+    ] {
+        let samples = read
+            .iter()
+            .zip([13, 14, 13, 14, 13])
+            .map(|(&threads, flickering)| {
+                let nodes = vec![
+                    resource_counts(1, flickering, 19, 40),
+                    resource_counts(4, threads, 8, 7),
+                ];
+                (Some(1), nodes)
+            })
+            .collect::<Vec<_>>();
+        let floor = vec![
+            resource_counts(1, 13, 19, 40),
+            resource_counts(4, recorded, 8, 7),
+        ];
+        assert_eq!(settle(&samples), Some((5, floor, 1)), "{read:?}");
+    }
+}
+
+/// Cycle 9 of CI run 23364: every count but threads had settled, and the
+/// threads never read the same twice running on all four nodes.
+#[test]
+fn flickering_threads_settle_on_each_nodes_floor() {
+    let at = |first, third| {
+        let nodes = vec![
+            resource_counts(1, first, 19, 40),
+            resource_counts(3, third, 9, 10),
+        ];
+        (Some(1), nodes)
+    };
+    let samples = [at(14, 13), at(14, 12), at(13, 13), at(14, 11), at(14, 12)];
+    assert_eq!(settle(&samples[..4]), None, "four samples are too few");
+    assert_eq!(
+        settle(&samples),
+        Some((
+            5,
+            vec![
+                resource_counts(1, 13, 19, 40),
+                resource_counts(3, 11, 9, 10)
+            ],
+            1
+        ))
+    );
+}
+
+/// Threads alone are let off. A count that moved, another leader or a busy
+/// sample starts again, and nothing read before it is reported.
+#[test]
+fn anything_but_threads_starts_the_settling_again() {
+    let sample = |threads, change: fn(&mut ProcessResourceCount)| {
+        let mut nodes = vec![resource_counts(1, threads, 10, 10)];
+        change(&mut nodes[0].1);
+        nodes
+    };
+    let before = (1..=4)
+        .map(|threads| (Some(1), sample(threads, |_| {})))
+        .collect::<Vec<_>>();
+    let changes: [fn(&mut ProcessResourceCount); 5] = [
+        |count| count.sockets += 1,
+        |count| count.owned_async_tasks += 1,
+        |count| count.raft_stream_sockets += 1,
+        |count| count.raft_stream_async_tasks += 1,
+        |count| count.raft_streams_in_use += 1,
+    ];
+    for change in changes {
+        let after = sample(20, change);
+        for busy_first in [false, true] {
+            let mut samples = before.clone();
+            samples.push(((!busy_first).then_some(1), after.clone()));
+            samples.extend([(Some(1), after.clone()), (Some(1), after.clone())]);
+            let settled = if busy_first { 7 } else { 6 };
+            assert_eq!(settle(&samples), Some((settled, after.clone(), 1)));
+        }
+    }
+    let idle = (Some(1), sample(1, |_| {}));
+    let busy = (None, idle.1.clone());
+    assert_eq!(settle(&[idle.clone(), busy, idle]), None, "a busy sample");
+    let mut led_elsewhere = before.clone();
+    led_elsewhere.extend((5..=6).map(|threads| (Some(2), sample(threads, |_| {}))));
+    assert_eq!(settle(&led_elsewhere), None);
 }
 
 /// The case a longer horizon does fix: nothing is wrong, the machine is
@@ -2188,11 +2328,12 @@ fn an_unstable_resource_wait_names_what_moved_between_the_two_samples() {
 #[test]
 fn an_expired_resource_wait_that_is_only_unstable_says_exactly_that() {
     let current = vec![resource_counts(1, 10, 10, 10)];
-    let report = describe_resource_wait(&[], &[], false, &current, None, 1);
+    let report = describe_resource_wait(&[], &[], false, &current, None, &progress(1));
     assert!(report.contains("every node idle"), "{report}");
     assert!(
         report.contains(&format!(
-            "1 of {RESOURCE_STABLE_SAMPLES} consecutive repeated samples"
+            "1 of {RESOURCE_STABLE_SAMPLES} consecutive repeated samples and \
+             1 of {RESOURCE_THREAD_FLOOR_SAMPLES} alike in all but threads"
         )),
         "{report}"
     );
