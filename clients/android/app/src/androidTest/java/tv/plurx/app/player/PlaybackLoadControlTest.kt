@@ -48,7 +48,7 @@ class PlaybackLoadControlTest {
     }
 
     @Test
-    fun byteBudgetStopsLoadingBeforeTimeTargetOnceThePlayerHasItsRunway() {
+    fun byteBudgetStopsLoadingBeforeTimeTargetForNetworkAndLocalMedia() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val heapMb = (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).memoryClass
         for (uri in listOf("https://example.invalid/movie.mp4", "file:///movie.mp4")) {
