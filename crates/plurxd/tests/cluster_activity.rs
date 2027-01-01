@@ -4257,9 +4257,10 @@ async fn measure_create_shapes() -> Result<(), String> {
     };
     // Pin the observed methods as well as their sum. On Linux, Auto goes
     // through software-worker discovery and the bounded planning snapshot.
-    // The worker offer still makes separate Store reads, including the six
-    // individual setting reads measured in placement. Keep them visible so a
-    // later reduction must be verified rather than absorbed by a total.
+    // The worker offer still makes separate Store reads in placement: two
+    // settings, and the planned limits read whole four times. Keep them
+    // visible so a later reduction must be verified rather than absorbed by
+    // a total.
     // This fixture has the Legacy layout. A fleet with permanent v82 layout
     // installed does not pay these `session_layout` marker and guard reads.
     #[allow(clippy::type_complexity)]
@@ -4323,12 +4324,13 @@ async fn measure_create_shapes() -> Result<(), String> {
                     ("claim_media_session_request", (1, 0, 1)),
                     ("get_file", (1, 0, 0)),
                     ("get_file_probe_json", (2, 0, 0)),
-                    ("get_setting", (6, 0, 0)),
+                    ("get_setting", (2, 0, 0)),
                     ("get_settings", (1, 0, 0)),
                     (auto_planning_method, (0, 1, 0)),
                     ("media_session_route_for_playback", (1, 0, 0)),
                     ("publish_media_session_activation", (2, 0, 1)),
                     ("queue_sql", (1, 0, 0)),
+                    ("resource_capacity_snapshot", (4, 0, 0)),
                     ("session_layout", (7, 0, 0)),
                     ("settle_media_session_activation", (1, 0, 2)),
                     ("timeline_annotation_set", (2, 0, 0)),
@@ -4383,12 +4385,13 @@ async fn measure_create_shapes() -> Result<(), String> {
                     ("claim_media_session_request", (2, 0, 1)),
                     ("get_file", (1, 0, 0)),
                     ("get_file_probe_json", (2, 0, 0)),
-                    ("get_setting", (6, 0, 0)),
+                    ("get_setting", (2, 0, 0)),
                     ("get_settings", (1, 0, 0)),
                     (auto_planning_method, (0, 1, 0)),
                     ("media_session_route_for_playback", (1, 0, 0)),
                     ("publish_media_session_activation", (2, 0, 1)),
                     ("queue_sql", (1, 0, 0)),
+                    ("resource_capacity_snapshot", (4, 0, 0)),
                     ("session_layout", (8, 0, 0)),
                     ("settle_media_session_activation", (1, 0, 2)),
                     ("timeline_annotation_set", (2, 0, 0)),
