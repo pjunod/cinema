@@ -204,7 +204,9 @@ fun LiveTvScreen(
         persistedView?.takeUnless { viewAsked[0] }?.let { browse = LiveTvBrowseView.fromStorage(it) }
     }
     LaunchedEffect(persistedLayout) { persistedLayout?.let { tvLayout = TvLiveLayout.fromStorage(it) } }
-    LaunchedEffect(persistedExpanded) { persistedExpanded?.let { guideExpanded = it } }
+    // Saving a choice sends it back here, and an earlier one can arrive after the viewer's next.
+    val expandedChosen = remember { booleanArrayOf(false) }
+    LaunchedEffect(persistedExpanded) { persistedExpanded?.takeUnless { expandedChosen[0] }?.let { guideExpanded = it } }
     LaunchedEffect(persistedMobileGuide) { persistedMobileGuide?.let { mobileGuideGrid = it == "grid" } }
     var favoritesOnly by rememberEntryPresentation("live:favoritesOnly", origin) { mutableStateOf(false) }
     var hideProtected by rememberEntryPresentation("live:hideProtected", origin) { mutableStateOf(false) }
@@ -844,6 +846,7 @@ fun LiveTvScreen(
                         }
                     },
                     onExpanded = { expanded ->
+                        expandedChosen[0] = true
                         guideExpanded = expanded
                         scope.launch { settings.saveLiveTvGuideExpanded(expanded) }
                     },

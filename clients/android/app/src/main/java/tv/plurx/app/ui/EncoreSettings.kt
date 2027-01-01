@@ -121,6 +121,7 @@ internal class SettingsState(
     val onOpenSharing: () -> Unit,
     val onOpenRemotes: () -> Unit,
     val onOpenDiagnostics: () -> Unit,
+    val onOpenSetupCheck: () -> Unit,
     val onApproveDevice: () -> Unit,
     val onSignOut: () -> Unit,
 )
@@ -244,6 +245,7 @@ internal fun SettingsPane(state: SettingsState, category: SettingsCategory, pane
         SettingsCategory.Help -> SettingsGroup(null) {
             Opens(pane, "Report a problem", if (touch) "Saves a private report to send to support" else "Saves a private report to send to support or finish on a phone") { openDiagnosticReport("other", null, null) }
             Opens(pane, "Diagnostics", "What playback, the display and captions can do on $device", state.onOpenDiagnostics)
+            Opens(pane, "Setup check", "Short clips to check the picture and the speakers", state.onOpenSetupCheck)
         }
         SettingsCategory.About -> SettingsGroup(null) {
             SettingFact("App version", appVersionLabel(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE))

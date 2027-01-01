@@ -10,13 +10,20 @@ internal object LiveTvSeed {
     val names = listOf("Bay News", "Harbor 7", "Kestrel TV", "Northfield", "Open Kitchen", "Public Eye", "Retro Reel", "Sable Sports", "Tidewater", "Vista", "Westerly", "Kiln")
     private val shows = listOf("Evening Report", "The Long Tide", "Ferry Tales", "Snow Fence", "Bread and Salt", "City Hall Live", "Night Ferry", "Quarter Final: Rovers at Northfield", "Harvest Radio", "Glasshouse", "Low Winter Sun", "Clay")
 
-    /**
-     * When the guide was laid out. The screen reads the real clock, and this object outlives one test, so a guide laid
-     * out once has its "upcoming" programme on air for every test after the next half hour. [apply] lays it out again.
-     */
-    var now: Long = System.currentTimeMillis() / 1000
+    var now = System.currentTimeMillis() / 1000
         private set
     private val slot get() = now - now.mod(LiveTvGuideReducer.SLOT_SECONDS)
+
+    /**
+     * Starts the guide from the present. Call it before the page opens: the page
+     * reads the real clock, and a programme that begins while a test runs is no
+     * longer one to be reminded of. So no test begins in a half hour's last minute.
+     */
+    fun renew() {
+        val left = LiveTvGuideReducer.SLOT_SECONDS - (System.currentTimeMillis() / 1000).mod(LiveTvGuideReducer.SLOT_SECONDS)
+        if (left <= 60) Thread.sleep(left * 1000)
+        now = System.currentTimeMillis() / 1000
+    }
 
     val channels: List<LiveTvChannel> = names.mapIndexed { i, name ->
         LiveTvChannel(id = "c$i", guide_number = "${2 + i}.1", guide_name = name, favorite = i in listOf(3, 5), hd = true)
@@ -43,18 +50,10 @@ internal object LiveTvSeed {
 
     val shown: LiveTvPlayerState get() = state.value
 
-    /** Before the screen is drawn: lets a half hour that is about to end do so, rather than end in the middle of a test. */
-    fun awaitClock() {
-        val slotMs = LiveTvGuideReducer.SLOT_SECONDS * 1000
-        val left = slotMs - System.currentTimeMillis().mod(slotMs)
-        if (left < 30_000) Thread.sleep(left + 1)
-    }
-
     /** The player's own load talks to a server that is not there; wait for it to say so first. */
     fun apply(watching: Int? = null, change: (LiveTvPlayerState) -> LiveTvPlayerState = { it }) {
         val until = System.currentTimeMillis() + 20_000
         while (state.value.busy && System.currentTimeMillis() < until) { ShadowLooper.idleMainLooper(); Thread.sleep(20) }
-        now = System.currentTimeMillis() / 1000
         state.value = change(LiveTvPlayerState(channels = channels, guide = guide, playing = watching != null, watching = watching?.let(channels::get), message = if (watching == null) "Select a channel" else "Playing live"))
         ShadowLooper.idleMainLooper()
     }

@@ -652,6 +652,7 @@ internal fun MainNav(
                 onOpenSharing = { nav.navigate("sharing-settings") },
                 onOpenRemotes = { nav.navigate("remote-devices") },
                 onOpenDiagnostics = { nav.navigate("settings-diagnostics") },
+                onOpenSetupCheck = { nav.navigate("settings-setup-check") },
             )
             }
         }
@@ -748,6 +749,7 @@ internal fun MainNav(
         }
         composable("remote-devices") { entry -> ViewerPage(nav, entry) { RemoteDeviceSettings(remote) { back(entry) } } }
         composable("settings-diagnostics") { entry -> ViewerPage(nav, entry, behindBar = true) { EncoreDiagnostics(vm.origin) { back(entry) } } }
+        composable("settings-setup-check") { entry -> ViewerPage(nav, entry, behindBar = true) { tv.plurx.app.setupcheck.SetupCheckScreen({ back(entry) }) } }
         composable("live-tv-settings") { entry ->
             ViewerPage(nav, entry) {
             LiveTvSettingsScreen(origin = vm.origin, onBack = { back(entry) })

@@ -45,7 +45,7 @@ class EncoreSettingsTest {
                 else -> error("No $name in this test")
             }
         }
-        rig.host(encore) { SettingsScreen(vm, onBack = {}, onOpenSharing = { rig.nav.navigate("detail") }) }
+        rig.host(encore) { SettingsScreen(vm, onBack = {}, onOpenSharing = { rig.nav.navigate("detail") }, onOpenSetupCheck = { rig.nav.navigate("detail") }) }
     }
 
     @Test fun theRemoteWalksCategoriesAndThePaneFollows() {
@@ -73,6 +73,19 @@ class EncoreSettingsTest {
         assertTrue(rig.shows("The title page"))
         rig.back()
         assertTrue(rig.focused, rig.focused.startsWith("Shared libraries"))
+    }
+
+    @Test fun setupCheckOpensFromHelpAndFocusComesBackToIt() {
+        settings()
+        rig.press(Key.DirectionDown, 6)
+        assertEquals("Help", rig.focused)
+        rig.press(Key.DirectionRight)
+        rig.press(Key.DirectionDown, 2)
+        assertTrue(rig.focused, rig.focused.startsWith("Setup check"))
+        rig.press(Key.DirectionCenter)
+        assertTrue(rig.shows("The title page"))
+        rig.back()
+        assertTrue(rig.focused, rig.focused.startsWith("Setup check"))
     }
 
     @Test fun aPaneWithNothingToSetKeepsFocusOnItsCategory() {

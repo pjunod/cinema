@@ -275,7 +275,11 @@ pub fn rolling_copy_video_options(
     let options = CopyVideoOptions::from_probe(file, probe_json, have_dovi, preserve_dolby_vision)
         .with_dolby_vision_conversion(convert_dolby_vision);
     if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
-        options.with_parameter_set_retention(true)
+        // The segmenter reads every rolling pipe, so it can drop the layers
+        // itself. FFmpeg's filter would delete the sets retained here.
+        options
+            .with_parameter_set_retention(true)
+            .with_dolby_vision_dropped_after_mux(true)
     } else {
         options
     }

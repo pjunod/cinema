@@ -27,7 +27,7 @@ class LiveTvRemoteFocusTest {
     private val rig = EncoreTvRig(compose)
 
     private fun open(watching: Int? = 1) {
-        LiveTvSeed.awaitClock()
+        LiveTvSeed.renew()
         rig.viewModel { name, _ -> error(name) }
         rig.host(encore = false) { LiveTvScreen("http://127.0.0.1:9", onBack = {}) }
         LiveTvSeed.apply(watching)

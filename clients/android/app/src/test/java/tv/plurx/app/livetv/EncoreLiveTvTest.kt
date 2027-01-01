@@ -36,7 +36,7 @@ class EncoreLiveTvTest {
     private var view by mutableStateOf<LiveTvView?>(null)
 
     private fun open(shown: LiveTvView, watching: Int? = 1, change: (LiveTvPlayerState) -> LiveTvPlayerState = { it }) {
-        LiveTvSeed.awaitClock()
+        LiveTvSeed.renew()
         rig.viewModel { name, _ -> error(name) }
         view = shown
         rig.host { LiveTvScreen("http://127.0.0.1:9", requestedView = view, onRequestedViewShown = { view = null }, onBack = {}) }

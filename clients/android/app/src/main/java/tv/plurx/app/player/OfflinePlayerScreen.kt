@@ -553,6 +553,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
                     subtitles = if (record?.subtitleIndex == null) "Off" else record.subtitleLabel,
                     subtitlesShownBy = record?.subtitleIndex?.let { "Drawn by this device" },
                     frames = videoFramesSummary(player),
+                    displayOutput = tv.plurx.app.data.Caps.displayOutput(context),
+                    displayHdr = displayHdrLabel(tv.plurx.app.data.Caps.displayHdrTypes(context)),
                     streamRate = player.videoFormat?.bitrate?.takeIf { it > 0 }?.toLong()?.let(::formatBitrate),
                     build = "${tv.plurx.app.BuildConfig.VERSION_NAME} (${tv.plurx.app.BuildConfig.VERSION_CODE})",
                     transport = "Offline Media3 cache",
