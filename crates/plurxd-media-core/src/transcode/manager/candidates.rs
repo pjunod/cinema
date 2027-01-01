@@ -1,3 +1,4 @@
+use super::manager_source_scans::{SourceFactsPending, SourceScan, SourceScanKey};
 use super::*;
 use plurx_core::playback::candidate::{
     CandidateId, CandidateRoute, QualityCandidate, CONSTRAINED_BASELINE_CODEC,
@@ -759,9 +760,6 @@ pub struct ResolvedQualityCatalog {
     /// running). The catalog is unfinished, not a verdict on the title.
     pub(crate) source_facts_pending: bool,
 }
-
-/// This source's facts were not known by the deadline; asking again can answer.
-struct SourceFactsPending;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -2089,61 +2087,51 @@ impl TranscodeManager {
         else {
             return Ok(Some(facts));
         };
-        // Reopen against the already held object version and scanner identity;
-        // this demuxer then owns an independent offset lane.
         let Some(source) = source else {
-            return Ok(None);
-        };
-        let Ok(source) = source.reopen(file).await else {
             return Ok(None);
         };
         let Ok(catalog) = DecodeCatalogMetadata::from_media_file(file) else {
             return Ok(None);
         };
+        let key = SourceScanKey::new(file, source, &catalog);
+        if let Some(running) = self.source_scans.running(&key) {
+            return running.verdict_by(deadline).await;
+        }
+        // Reopen against the already held object version and scanner identity;
+        // this demuxer then owns an independent offset lane.
+        let Ok(source) = source.reopen(file).await else {
+            return Ok(None);
+        };
         let Ok(handle) = source.handle.try_clone().map(Arc::new) else {
             return Ok(None);
         };
-        let fact_source = self.hooks.get().decode_fact_source(
-            BoundPlanCaller::Vod
-                .decode_fact_source(handle, Arc::new(tokio::sync::Semaphore::new(1))),
-        );
-        let collected = match self
-            .decode_facts
-            .get_or_probe(
-                probe,
-                fact_source,
-                Some(&catalog),
-                crate::decode_facts::ProbeStreamSelection::LegacyVideoOrdinal(0),
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-                None,
-            )
-            .await
-        {
-            Ok(collected) => collected,
-            Err(crate::decode_facts::DecodeFactError::Deadline) => return Err(SourceFactsPending),
-            Err(_) => return Ok(None),
+        let scan = SourceScan {
+            decode_facts: Arc::clone(&self.decode_facts),
+            store: Arc::clone(&self.store),
+            probe: probe.clone(),
+            fact_source: self.hooks.get().decode_fact_source(
+                BoundPlanCaller::Vod
+                    .decode_fact_source(handle, Arc::new(tokio::sync::Semaphore::new(1))),
+            ),
+            source,
+            catalog,
+            file_id: file.id,
+            size: file.size,
+            mtime: file.mtime,
         };
-        if !source.unchanged().await {
-            return Ok(None);
+        // A job's reads end with the job that was admitted for them, so its
+        // check stays inside the caller.
+        if crate::background_jobs::source_budget().is_some()
+            || plurx_core::process::bounded::original_keeper().is_some()
+        {
+            return scan
+                .run(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                .await;
         }
-        // Persist the verdict for this source revision, so the next plan reads
-        // it from stored facts instead of probing the source again.
-        if let Some(evidence) = collected.hevc_scan_evidence() {
-            // Best effort: an unpersisted verdict is probed again next time.
-            crate::store_result::observe(
-                crate::store_result::Operation::MergeProbeHevcScan,
-                crate::store_result::Discard::BestEffort,
-                self.store
-                    .merge_file_probe_hevc_scan(
-                        file.id,
-                        file.size,
-                        file.mtime,
-                        &evidence.to_string(),
-                    )
-                    .await,
-            );
-        }
-        Ok(Some(collected))
+        self.source_scans
+            .start(key, scan.run(self.source_scans.budget))
+            .verdict_by(deadline)
+            .await
     }
 
     pub async fn quality_source_facts(
@@ -5066,11 +5054,21 @@ mod snapshot_catalog_regression {
         }
     }
 
-    /// Hardware acceptance: stored Unknown must not advertise CPU while the
-    /// fresh held-source plan proves progressive and selects Metal.
+    /// An HEVC source whose stored probe has no scan type, and a manager bound
+    /// to a scripted FFprobe that answers for it.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn hevc_catalog_and_prepared_source_share_refined_scan_recipe() {
+    struct HevcScanFixture {
+        root: tempfile::TempDir,
+        media: PathBuf,
+        probe_path: PathBuf,
+        store: Arc<dyn Store>,
+        snapshot: plurx_core::store::PlaybackPlanningSnapshot,
+        manager: TranscodeManager,
+        caps: plurx_core::playback::DeviceCaps,
+    }
+
+    #[cfg(unix)]
+    async fn hevc_scan_fixture(case: &str) -> HevcScanFixture {
         use plurx_core::{
             domain::{ItemKind, LibraryKind, NewItem, NewLibrary},
             transcode::{
@@ -5078,6 +5076,248 @@ mod snapshot_catalog_regression {
             },
         };
         use std::os::unix::fs::MetadataExt;
+        let root = crate::test_tempdir().expect("fixture root");
+        let media = root.path().join("source.mkv");
+        std::fs::write(&media, b"bounded HEVC fixture").expect("source");
+        let metadata = std::fs::metadata(&media).expect("metadata");
+        let mut document = macos_test_sdr_document();
+        let video = &mut document["streams"][0];
+        video.as_object_mut().expect("stream").remove("field_order");
+        video["width"] = serde_json::json!(3840);
+        video["height"] = serde_json::json!(2160);
+        video["profile"] = serde_json::json!("Main 10");
+        video["pix_fmt"] = serde_json::json!("yuv420p10le");
+        video["color_transfer"] = serde_json::json!("smpte2084");
+        video["color_primaries"] = serde_json::json!("bt2020");
+        video["color_space"] = serde_json::json!("bt2020nc");
+        let store: Arc<dyn Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let library = store
+            .create_library(&NewLibrary {
+                name: "scan".into(),
+                kind: LibraryKind::Movies,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "fixture".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let id = store
+            .upsert_file(
+                item,
+                media.to_str().expect("path"),
+                i64::try_from(metadata.len()).expect("size"),
+                metadata.mtime(),
+                &plurx_core::scan::probe::parse_probe_json(&document),
+            )
+            .await
+            .expect("file");
+        store
+            .put_setting(keys::HWACCEL, "videotoolbox")
+            .await
+            .expect("backend");
+        let snapshot = store
+            .playback_planning_snapshot(id, &QUALITY_PLANNING_KEYS)
+            .await
+            .expect("snapshot")
+            .expect("source");
+        let mut configuration: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../crates/plurx-core/tests/fixtures/hevc-progressive-configuration.json"
+        ))
+        .expect("captured PTL");
+        if case == "missing" {
+            configuration["streams"][0]
+                .as_object_mut()
+                .expect("stream")
+                .remove("extradata");
+        }
+        if case == "contradictory" {
+            let data = configuration["streams"][0]["extradata"]
+                .as_str()
+                .expect("data")
+                .replace("b000", "f000");
+            configuration["streams"][0]["extradata"] = serde_json::json!(data);
+        }
+        std::fs::write(root.path().join("document.json"), document.to_string()).expect("document");
+        std::fs::write(
+            root.path().join("configuration.json"),
+            configuration.to_string(),
+        )
+        .expect("configuration");
+        let probe_path = root.path().join("ffprobe-scan");
+        crate::write_test_executable(
+            &probe_path,
+            r#"#!/bin/sh
+if test "$1" = "-version"; then printf '%s\n' 'ffprobe version hevc-catalog'; exit 0; fi
+touch "$PLURX_TEST_PROBE_PATH.invoked"
+test ! -e "$PLURX_TEST_PROBE_PATH.blocked" || exit 71
+test ! -e "$PLURX_TEST_PROBE_PATH.slow" || sleep 5
+if test -e "$PLURX_TEST_PROBE_PATH.outlasting"; then case "$*" in *-show_data*) ;; *)
+  if test -e "$PLURX_TEST_PROBE_PATH.collections"; then again=1; fi
+  echo collection >> "$PLURX_TEST_PROBE_PATH.collections"
+  test -z "$again" || sleep 30
+  until test -e "$PLURX_TEST_PROBE_PATH.released"; do sleep 0.05; done;;
+esac; fi
+case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuration.json";;
+*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/document.json";; esac
+"#,
+            0o755,
+        );
+        let probe = crate::decode_facts::DecodeProbeIdentity::discover_fixture(
+            probe_path.to_str().expect("probe path"),
+        )
+        .await
+        .expect("bound parser");
+        let manager = TranscodeManager::new(
+            Arc::clone(&store),
+            root.path().join("work"),
+            EncoderCaps {
+                videotoolbox: true,
+                ..Default::default()
+            },
+            Pipeline::Cpu,
+        )
+        .with_cache(
+            root.path().join("cache"),
+            "fixture-ffmpeg".into(),
+            "fixture".into(),
+        )
+        .with_decoders(vec!["hevc".into()])
+        .with_decode_probe(Some(probe));
+        let identity = MacosProcessingIdentity::new(
+            "1".repeat(64),
+            "2".repeat(64),
+            "3".repeat(64),
+            "4".repeat(64),
+            "fixture".into(),
+            "arm64".into(),
+            "fixture".into(),
+        )
+        .expect("identity");
+        manager
+            .macos_video_probe
+            .publish_context_for_test(&MacosProcessingContext::new(
+                true,
+                identity,
+                MacosProcessingAvailability::Available,
+                MacosProcessingAvailability::Available,
+            ));
+        manager.set_macos_video_processing_enabled(case != "off");
+        let caps = serde_json::from_value(serde_json::json!({"v":2,"containers":["mp4"],"transports":["hls"],"video":[{"codec":"h264","present":["sdr"]}]})).expect("caps");
+        HevcScanFixture {
+            root,
+            media,
+            probe_path,
+            store,
+            snapshot,
+            manager,
+            caps,
+        }
+    }
+
+    /// A source whose scan always takes longer than one catalogue stage. Every
+    /// start used to cancel the check it had waited for and begin another, so
+    /// no number of retries could reach a verdict.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_check_slower_than_the_catalog_deadline_serves_a_later_start() {
+        let mut fixture = hevc_scan_fixture("progressive").await;
+        // Room for a loaded machine; the starts keep their own deadline.
+        fixture.manager.source_scans.budget = Duration::from_secs(60);
+        let manager = &fixture.manager;
+        let caps = &fixture.caps;
+        std::fs::write(fixture.probe_path.with_extension("outlasting"), b"")
+            .expect("every collection outlasts the stage");
+        let start = |snapshot: plurx_core::store::PlaybackPlanningSnapshot| async move {
+            manager
+                .quality_catalog_from_snapshot_with_probe_policy(
+                    &snapshot,
+                    caps,
+                    None,
+                    0,
+                    None,
+                    Presentation::Vod,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    None,
+                )
+                .await
+        };
+        let first = start(fixture.snapshot.clone()).await;
+        assert!(first.source_facts_pending, "unfinished is not a refusal");
+        assert!(first
+            .candidates
+            .iter()
+            .all(|row| row.route != CandidateRoute::Encode));
+
+        // The collection the first start gave up on finishes now. One begun
+        // by a later start never would inside a catalogue stage.
+        std::fs::write(fixture.probe_path.with_extension("released"), b"")
+            .expect("release the first collection");
+        let mut retries = 0;
+        let ready = loop {
+            let snapshot = fixture
+                .store
+                .playback_planning_snapshot(fixture.snapshot.file.id, &QUALITY_PLANNING_KEYS)
+                .await
+                .expect("snapshot")
+                .expect("source");
+            let catalog = start(snapshot).await;
+            if !catalog.source_facts_pending {
+                break catalog;
+            }
+            retries += 1;
+            assert!(retries < 20, "retries must reach the verdict");
+        };
+        assert!(
+            ready
+                .candidates
+                .iter()
+                .any(|row| row.route == CandidateRoute::Encode),
+            "the later start has an encode to play: {:?}",
+            ready.candidates
+        );
+        let collections = std::fs::read_to_string(fixture.probe_path.with_extension("collections"))
+            .expect("recorded collections");
+        assert_eq!(
+            collections.lines().count(),
+            1,
+            "one check served both starts"
+        );
+        let stored = fixture
+            .store
+            .get_file_probe_json(fixture.snapshot.file.id)
+            .await
+            .expect("stored probe")
+            .expect("probe document");
+        let facts = TranscodeManager::quality_facts_from_probe(
+            &fixture.snapshot.file,
+            &serde_json::from_str(&stored).expect("document"),
+        )
+        .expect("stored facts");
+        assert_ne!(facts.scan_type(), plurx_core::domain::ScanType::Unknown);
+    }
+
+    /// Hardware acceptance: stored Unknown must not advertise CPU while the
+    /// fresh held-source plan proves progressive and selects Metal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hevc_catalog_and_prepared_source_share_refined_scan_recipe() {
         for case in [
             "progressive",
             "off",
@@ -5086,137 +5326,15 @@ mod snapshot_catalog_regression {
             "collection_error",
             "slow_copy",
         ] {
-            let root = crate::test_tempdir().expect("fixture root");
-            let media = root.path().join("source.mkv");
-            std::fs::write(&media, b"bounded HEVC fixture").expect("source");
-            let metadata = std::fs::metadata(&media).expect("metadata");
-            let mut document = macos_test_sdr_document();
-            let video = &mut document["streams"][0];
-            video.as_object_mut().expect("stream").remove("field_order");
-            video["width"] = serde_json::json!(3840);
-            video["height"] = serde_json::json!(2160);
-            video["profile"] = serde_json::json!("Main 10");
-            video["pix_fmt"] = serde_json::json!("yuv420p10le");
-            video["color_transfer"] = serde_json::json!("smpte2084");
-            video["color_primaries"] = serde_json::json!("bt2020");
-            video["color_space"] = serde_json::json!("bt2020nc");
-            let store: Arc<dyn Store> =
-                Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
-            let library = store
-                .create_library(&NewLibrary {
-                    name: "scan".into(),
-                    kind: LibraryKind::Movies,
-                    paths: vec![],
-                    anime: false,
-                })
-                .await
-                .expect("library");
-            let item = store
-                .insert_item(&NewItem {
-                    library_id: library.id,
-                    kind: ItemKind::Movie,
-                    parent_id: None,
-                    title: "fixture".into(),
-                    year: None,
-                    season_number: None,
-                    episode_number: None,
-                })
-                .await
-                .expect("item");
-            let id = store
-                .upsert_file(
-                    item,
-                    media.to_str().expect("path"),
-                    i64::try_from(metadata.len()).expect("size"),
-                    metadata.mtime(),
-                    &plurx_core::scan::probe::parse_probe_json(&document),
-                )
-                .await
-                .expect("file");
-            store
-                .put_setting(keys::HWACCEL, "videotoolbox")
-                .await
-                .expect("backend");
-            let snapshot = store
-                .playback_planning_snapshot(id, &QUALITY_PLANNING_KEYS)
-                .await
-                .expect("snapshot")
-                .expect("source");
-            let mut configuration: serde_json::Value = serde_json::from_str(include_str!("../../../../../crates/plurx-core/tests/fixtures/hevc-progressive-configuration.json")).expect("captured PTL");
-            if case == "missing" {
-                configuration["streams"][0]
-                    .as_object_mut()
-                    .expect("stream")
-                    .remove("extradata");
-            }
-            if case == "contradictory" {
-                let data = configuration["streams"][0]["extradata"]
-                    .as_str()
-                    .expect("data")
-                    .replace("b000", "f000");
-                configuration["streams"][0]["extradata"] = serde_json::json!(data);
-            }
-            std::fs::write(root.path().join("document.json"), document.to_string())
-                .expect("document");
-            std::fs::write(
-                root.path().join("configuration.json"),
-                configuration.to_string(),
-            )
-            .expect("configuration");
-            let probe_path = root.path().join("ffprobe-scan");
-            crate::write_test_executable(
-                &probe_path,
-                r#"#!/bin/sh
-if test "$1" = "-version"; then printf '%s\n' 'ffprobe version hevc-catalog'; exit 0; fi
-touch "$PLURX_TEST_PROBE_PATH.invoked"
-test ! -e "$PLURX_TEST_PROBE_PATH.blocked" || exit 71
-test ! -e "$PLURX_TEST_PROBE_PATH.slow" || sleep 5
-case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuration.json";;
-*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/document.json";; esac
-"#,
-                0o755,
-            );
-            let probe = crate::decode_facts::DecodeProbeIdentity::discover_fixture(
-                probe_path.to_str().expect("probe path"),
-            )
-            .await
-            .expect("bound parser");
-            let manager = TranscodeManager::new(
-                Arc::clone(&store),
-                root.path().join("work"),
-                EncoderCaps {
-                    videotoolbox: true,
-                    ..Default::default()
-                },
-                Pipeline::Cpu,
-            )
-            .with_cache(
-                root.path().join("cache"),
-                "fixture-ffmpeg".into(),
-                "fixture".into(),
-            )
-            .with_decoders(vec!["hevc".into()])
-            .with_decode_probe(Some(probe));
-            let identity = MacosProcessingIdentity::new(
-                "1".repeat(64),
-                "2".repeat(64),
-                "3".repeat(64),
-                "4".repeat(64),
-                "fixture".into(),
-                "arm64".into(),
-                "fixture".into(),
-            )
-            .expect("identity");
-            manager
-                .macos_video_probe
-                .publish_context_for_test(&MacosProcessingContext::new(
-                    true,
-                    identity,
-                    MacosProcessingAvailability::Available,
-                    MacosProcessingAvailability::Available,
-                ));
-            manager.set_macos_video_processing_enabled(case != "off");
-            let caps = serde_json::from_value(serde_json::json!({"v":2,"containers":["mp4"],"transports":["hls"],"video":[{"codec":"h264","present":["sdr"]}]})).expect("caps");
+            let HevcScanFixture {
+                root: _root,
+                media,
+                probe_path,
+                store: _store,
+                snapshot,
+                manager,
+                caps,
+            } = hevc_scan_fixture(case).await;
             if case == "slow_copy" {
                 let copy_caps = serde_json::from_value(serde_json::json!({"v":2,"containers":["mp4"],"transports":["hls"],"video":[{"codec":"hevc","present":["pq"]},{"codec":"h264","present":["sdr"]}]})).expect("HDR copy caps");
                 std::fs::write(probe_path.with_extension("slow"), b"").expect("slow collection");
@@ -5242,6 +5360,21 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                     .iter()
                     .any(|row| row.route == CandidateRoute::Remux));
                 assert!(!probe_path.with_extension("invoked").exists());
+                // Before any catalogue check, which would keep the probe lane.
+                let handle = Arc::new(std::fs::File::open(&media).expect("held source"));
+                let error = manager
+                    .probe_vod_source_with_budget(
+                        &snapshot.file,
+                        handle,
+                        Duration::from_millis(300),
+                        false,
+                        manager.decode_probe_identity.identity(),
+                    )
+                    .await
+                    .err()
+                    .expect("the slow held-source check runs out of time");
+                assert!(is_source_proof_pending_error(&error), "{error}");
+                assert!(vod_refusal(&error).is_none(), "{error}");
                 let progress = std::sync::Mutex::new(Vec::new());
                 let timed = tokio::time::timeout(
                     Duration::from_secs(2),
@@ -5310,20 +5443,6 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                     )
                     .await;
                 assert!(timed_out.source_facts_pending);
-                let handle = Arc::new(std::fs::File::open(&media).expect("held source"));
-                let error = manager
-                    .probe_vod_source_with_budget(
-                        &snapshot.file,
-                        handle,
-                        Duration::from_millis(300),
-                        false,
-                        manager.decode_probe_identity.identity(),
-                    )
-                    .await
-                    .err()
-                    .expect("the slow held-source check runs out of time");
-                assert!(is_source_proof_pending_error(&error), "{error}");
-                assert!(vod_refusal(&error).is_none(), "{error}");
                 continue;
             }
             if case == "collection_error" {
