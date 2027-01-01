@@ -152,19 +152,26 @@ pub const API_ERROR_CODES_JSON: &str = include_str!("../tests/fixtures/diagnosti
 struct CodeList {
     reserved: Vec<String>,
     codes: Vec<String>,
+    start_causes: Vec<String>,
 }
-static CODE_LIST: std::sync::LazyLock<(BTreeSet<String>, BTreeSet<String>)> =
+static CODE_LIST: std::sync::LazyLock<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)> =
     std::sync::LazyLock::new(|| {
         let list: CodeList =
             serde_json::from_str(API_ERROR_CODES_JSON).expect("diagnostics-codes-v1.json parses");
         (
             list.codes.into_iter().collect(),
             list.reserved.into_iter().collect(),
+            list.start_causes.into_iter().collect(),
         )
     });
 /// Whether plurxd may answer with this typed error `code`.
 pub fn api_error_code(code: &str) -> bool {
     CODE_LIST.0.contains(code)
+}
+/// Whether a `start_cause` fact may carry this value: why a start was refused
+/// before it had a session, for a `code` that covers several causes.
+pub fn start_cause(value: &str) -> bool {
+    CODE_LIST.2.contains(value)
 }
 /// Whether a diagnostic `code` fact may carry this value.
 pub fn code_fact(value: &str) -> bool {
@@ -604,6 +611,7 @@ impl Event {
                 }),
                 "observed" => v.is_boolean(),
                 "code" => v.as_str().is_some_and(code_fact),
+                "start_cause" => v.as_str().is_some_and(start_cause),
                 _ => false,
             };
             valid(allowed, "forbidden/invalid fact")?;
@@ -620,6 +628,10 @@ impl Event {
                         .and_then(Value::as_u64)
                         .is_some_and(|n| n >= 400)),
             "code outside a refused request",
+        )?;
+        valid(
+            !self.facts.contains_key("start_cause") || self.facts.contains_key("code"),
+            "start cause without a code",
         )?;
         valid(
             serde_json::to_vec(self)

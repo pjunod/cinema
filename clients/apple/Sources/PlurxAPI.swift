@@ -292,7 +292,7 @@ struct PlurxAPI {
         let resp: URLResponse
         do { (data, resp) = try await ReadAfterHTTP.shared.data(for: req, using: session ?? self.session) }
         catch { observed.unanswered(error); throw Self.transportError(from: error, origin: origin) }
-        observed.answered((resp as? HTTPURLResponse)?.statusCode ?? 0, body: data)
+        observed.answered(resp, body: data)
         try Self.check(resp, data: data)
         return try Self.decoder.decode(T.self, from: data)
     }
@@ -838,7 +838,7 @@ struct PlurxAPI {
         let response: URLResponse
         do { (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: preparationSession) }
         catch { observed.unanswered(error); throw error }
-        observed.answered((response as? HTTPURLResponse)?.statusCode ?? 0, body: data)
+        observed.answered(response, body: data)
         try Self.check(response, data: data)
     }
 

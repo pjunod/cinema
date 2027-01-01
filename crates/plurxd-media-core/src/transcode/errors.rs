@@ -159,6 +159,16 @@ pub fn is_start_infrastructure_error(error: &str) -> bool {
     error.starts_with(START_INFRASTRUCTURE_PREFIX)
 }
 
+pub fn start_store_error(message: impl AsRef<str>) -> String {
+    format!("{START_STORE_PREFIX}{}", message.as_ref())
+}
+
+/// A subset of [`is_start_infrastructure_error`], so every consumer of that
+/// class is unchanged; only the cause a refused start names differs.
+pub fn is_start_store_error(error: &str) -> bool {
+    error.starts_with(START_STORE_PREFIX)
+}
+
 export_for_test_support! {
     pub(crate) fn source_proof_pending_error(message: impl AsRef<str>) -> String {
         format!("{SOURCE_PROOF_PENDING_PREFIX}{}", message.as_ref())

@@ -12,6 +12,7 @@ function createCinemaDiagnosticRecorder({ now = () => Date.now(), monotonic = ()
     source_range: ['unknown','sdr','hdr10','hlg','dv'], delivered_range: ['unknown','sdr','hdr10','hlg','dv'], render_range: ['unknown','sdr','hdr10','hlg','dv'],
     mode: ['unknown','direct','remux','transcode'],
     terminal_cause: CinemaDiagnosticWire.terminalCauses,
+    start_cause: CinemaDiagnosticWire.startCauses,
     failure: [...CinemaDiagnosticWire.reasons,'network','tls','dns','connect','authentication','http','decode','delivery','process_exit','browser_network'],
     reason: [...CinemaDiagnosticWire.reasons,'network','tls','dns','connect','authentication','http','decode','delivery','process_exit','browser_network'],
     action: ['play','pause','stop','seek','audio','subtitle','quality','navigate','report','reproduce','cancel','check'],
@@ -59,6 +60,7 @@ function createCinemaDiagnosticRecorder({ now = () => Date.now(), monotonic = ()
     // A code belongs only to a refused request, as the wire requires.
     if (Object.hasOwn(kept,'terminal_cause') && !(domain === 'producer' && kind === 'terminal')) delete kept.terminal_cause;
     if (Object.hasOwn(kept,'code') && !(domain === 'network' && kind === 'request' && kept.status >= 400)) delete kept.code;
+    if (!Object.hasOwn(kept,'code')) delete kept.start_cause;
     const event = { run_id:run, sequence:String(sequence++), utc:new Date(now()).toISOString().slice(0,19)+'Z', elapsed_ms:Math.min(604800000,Math.max(0,Math.floor(monotonic()-started))), domain, kind, facts:kept };
     const size = JSON.stringify(event).length + 1;
     if (kind === 'sample' && (rows.length >= 8000 || bytes + size > 1677721)) { if(dropped<18446744073709551615n)dropped++; return false; }

@@ -1155,8 +1155,8 @@ async fn local_start_pin_timeout_is_retryable_service_unavailable() {
     tokio::time::advance(Duration::from_secs(5)).await;
     assert!(matches!(
         pending.await,
-        Err(ApiError::ServiceUnavailable(message))
-            if message == crate::transcode::start_infrastructure_error(
+        Err(ApiError::StartRefused { message, .. })
+            if message == crate::transcode::start_store_error(
                 "shared cache pin exceeded the start deadline"
             )
     ));

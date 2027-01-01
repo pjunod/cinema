@@ -64,7 +64,7 @@ impl axum::response::IntoResponse for FundedStartReply {
                     axum::body::Body::from(bytes),
                 )
                     .into_response(),
-                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                Err(_) => ApiError::AdaptiveOriginUnavailable.into_response(),
             };
         }
         Json(response).into_response()
@@ -124,7 +124,8 @@ fn clone_origin_activation(
                 n > plurx_core::adaptive_resources::runtime::attempt_root::CONTROL_BYTES
             })
     {
-        return Err(ApiError::ServiceUnavailable(
+        return Err(start_refused(
+            StartCause::OriginCapacity,
             "adaptive origin activation actual copy capacities exceed the paid partition".into(),
         ));
     }
@@ -146,6 +147,7 @@ async fn run_funded_origin_activation(
         adopt_adaptive_origin(state, selected, activation, deadline),
     )
     .await
+    .map_err(|error| refused_at(StartCause::WorkerActivationFailed, error))
 }
 
 #[cfg(target_os = "linux")]
@@ -222,7 +224,8 @@ fn original_remote_adopt_attached(
             if answer.status == StatusCode::SERVICE_UNAVAILABLE
                 && answer.body == crate::serving_fence::SERVING_FENCED_JSON.as_bytes() =>
         {
-            Err(create_owner_transition(
+            Err(start_refused(
+                StartCause::OwnerAuthorityLost,
                 "the original adaptive worker lost serving authority during Adopt",
             ))
         }
@@ -458,7 +461,8 @@ async fn adopt_adaptive_origin(
                 ))
             }
             Ok(Ok(Err(error))) if error.adopt_authority_lost() => {
-                return Err(create_owner_transition(
+                return Err(start_refused(
+                    StartCause::OwnerAuthorityLost,
                     "the original adaptive worker lost serving authority during Adopt",
                 ));
             }
@@ -4987,8 +4991,13 @@ pub async fn create_continuous(
         state.media_sessions.control_route(&playback.session_id),
     )
     .await
-    .map_err(|_| ApiError::ServiceUnavailable("continuous_family_owner_timeout".into()))?
-    .map_err(|error| ApiError::ServiceUnavailable(format!("reading family owner: {error}")))?
+    .map_err(|_| {
+        start_refused(
+            StartCause::StoreUnavailable,
+            "continuous_family_owner_timeout",
+        )
+    })?
+    .map_err(|error| session_store_error("reading family owner", error))?
     .ok_or_else(|| ApiError::Conflict("continuous_family_owner_missing".into()))?;
     let quality = ContinuousQualityBootstrap::from_route(&route)?;
     Ok(Json(CreateContinuousResponse {
@@ -5631,12 +5640,13 @@ pub(crate) fn create_still_starting(message: &'static str) -> ApiError {
 /// is changing. `media_owner_transition` is on every client's create-retry
 /// ladder, and the re-post with the same `request_id` meets whichever owner
 /// holds the claim by then.
-fn create_owner_transition(message: impl Into<String>) -> ApiError {
-    ApiError::TypedRetry {
-        status: StatusCode::SERVICE_UNAVAILABLE,
-        code: "media_owner_transition",
+///
+/// One code covers many faults, so the refusal also names its `cause`: a
+/// closed word the refused client keeps in its problem report.
+fn start_refused(cause: StartCause, message: impl Into<String>) -> ApiError {
+    ApiError::StartRefused {
+        cause,
         message: message.into(),
-        retry_after_seconds: CREATE_STILL_STARTING_RETRY_AFTER_SECS,
     }
 }
 
@@ -5652,11 +5662,17 @@ async fn initial_hardware_peer_after_busy(
         return Ok(None);
     }
     if !is_current() {
-        return Err(create_owner_transition(HARDWARE_INGRESS_LOST));
+        return Err(start_refused(
+            StartCause::IngressAuthorityLost,
+            HARDWARE_INGRESS_LOST,
+        ));
     }
     let peer = find_peer.await;
     if !is_current() {
-        return Err(create_owner_transition(HARDWARE_INGRESS_LOST));
+        return Err(start_refused(
+            StartCause::IngressAuthorityLost,
+            HARDWARE_INGRESS_LOST,
+        ));
     }
     Ok(peer)
 }
@@ -5673,8 +5689,8 @@ async fn initial_hardware_peer_discovery_waits_for_busy_and_current_ingress() {
     let transition = |error| {
         matches!(
             error,
-            ApiError::TypedRetry {
-                code: "media_owner_transition",
+            ApiError::StartRefused {
+                cause: StartCause::IngressAuthorityLost,
                 ..
             }
         )
@@ -5746,7 +5762,8 @@ async fn record_channel_session_recipe(
     if recorded {
         return Ok(());
     }
-    Err(ApiError::ServiceUnavailable(
+    Err(start_refused(
+        StartCause::OwnerAssignmentLost,
         match stage {
             RecipeStage::Purpose => {
                 "the channel session purpose could not be recorded; retry shortly"
@@ -5754,8 +5771,7 @@ async fn record_channel_session_recipe(
             RecipeStage::Sealed => {
                 "the sealed channel session recipe could not be bound; retry shortly"
             }
-        }
-        .to_owned(),
+        },
     ))
 }
 
@@ -5764,16 +5780,72 @@ async fn record_channel_session_recipe(
 /// that cannot be right. The sites that know their cause say it; a refusal
 /// still bare here came from a step that could not settle a serving
 /// authority, a Store write, a shared-cache pin or a worker's activation in
-/// time, all of which are the cluster changing under this start.
+/// time, all of which are the cluster changing under this start. Its cause is
+/// `unclassified`: name one with [`start_refused`] where the step fails.
 fn coded_create_unavailable(error: ApiError) -> ApiError {
     match error {
         ApiError::ServiceUnavailable(message) => {
             tracing::debug!(target: "plurxd::http::hls", %message,
                 "create refusal carried no code; answering media_owner_transition");
-            create_owner_transition(message)
+            start_refused(StartCause::Unclassified, message)
         }
         error => error,
     }
+}
+
+/// Give a refusal that is still codeless the cause of the step it left. One
+/// that already names its own code or cause keeps it.
+fn refused_at(cause: StartCause, error: ApiError) -> ApiError {
+    match error {
+        ApiError::ServiceUnavailable(message) => start_refused(cause, message),
+        error => error,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_start_refusal_names_the_step_that_failed() {
+    let cause = |error: ApiError| coded_create_unavailable(error).start_cause();
+    assert_eq!(
+        cause(session_start_error(
+            1,
+            crate::transcode::start_store_error("reading the stored source probe: busy"),
+        )),
+        Some(StartCause::StoreUnavailable)
+    );
+    assert_eq!(
+        cause(session_start_error(
+            1,
+            crate::transcode::start_infrastructure_error("no encoder admission"),
+        )),
+        Some(StartCause::StartInfrastructure)
+    );
+    assert_eq!(
+        cause(refused_at(
+            StartCause::AdaptivePreparation,
+            start_refused(StartCause::StoreUnavailable, "the step's own cause wins"),
+        )),
+        Some(StartCause::StoreUnavailable)
+    );
+    assert_eq!(
+        cause(session_start_error(
+            1,
+            crate::transcode::serving_fence_error("the node lost authority"),
+        )),
+        Some(StartCause::OwnerAuthorityLost)
+    );
+    assert_eq!(
+        cause(session_store_error(
+            "claiming the media-session request",
+            plurx_core::error::StoreError::Database("busy".into()),
+        )),
+        Some(StartCause::StoreUnavailable)
+    );
+    assert_eq!(
+        cause(ApiError::ServiceUnavailable("a step nobody named".into())),
+        Some(StartCause::Unclassified)
+    );
+    assert_eq!(cause(create_still_starting("still working")), None);
 }
 
 /// How long a viewer told `startup_timeout` waits before re-posting: about
@@ -5954,9 +6026,12 @@ async fn create_with_purpose_attempt(
         None => None,
     };
     let ingress_serving_authority = state.cluster.authority();
-    let ingress_serving_generation = ingress_serving_authority
-        .admit()
-        .ok_or_else(|| create_owner_transition("the ingress node has no serving authority"))?;
+    let ingress_serving_generation = ingress_serving_authority.admit().ok_or_else(|| {
+        start_refused(
+            StartCause::IngressAuthorityLost,
+            "the ingress node has no serving authority",
+        )
+    })?;
     // The source height answers three things now: Auto, the ladder in the
     // response, and the snap's source-height escape. The create's one plan
     // (D3b): the file row, its probe and every planning setting in one
@@ -6124,7 +6199,10 @@ async fn create_with_purpose_attempt(
         super::super::network::stored_prior(state.store.as_ref(), identity.as_ref())
             .await
             .map_err(|error| {
-                ApiError::ServiceUnavailable(format!("reading the network prior: {error:?}"))
+                start_refused(
+                    StartCause::StoreUnavailable,
+                    format!("reading the network prior: {error:?}"),
+                )
             })?;
     crate::media_pool::mark_create_phase("settings");
     let exact_fel_create =
@@ -6360,7 +6438,8 @@ async fn create_with_purpose_attempt(
                     .commit_guard_before(ingress_serving_generation, replay_deadline.into_std())
                     .await
                     .ok_or_else(|| {
-                        ApiError::ServiceUnavailable(
+                        start_refused(
+                            StartCause::IngressAuthorityLost,
                             "the ingress lost serving authority before resolved replay".to_owned(),
                         )
                     })?;
@@ -6372,7 +6451,8 @@ async fn create_with_purpose_attempt(
                 )
                 .await
                 .map_err(|_| {
-                    ApiError::ServiceUnavailable(
+                    start_refused(
+                        StartCause::ReplayNotCurrent,
                         "resolved media-session replay freshness check timed out".to_owned(),
                     )
                 })?
@@ -6382,7 +6462,8 @@ async fn create_with_purpose_attempt(
                         && resolved_replay_is_live(current, unix_ms())
                 })
                 .ok_or_else(|| {
-                    ApiError::ServiceUnavailable(
+                    start_refused(
+                        StartCause::ReplayNotCurrent,
                         "the resolved media-session replay is no longer current".to_owned(),
                     )
                 })?;
@@ -6464,7 +6545,8 @@ async fn create_with_purpose_attempt(
                         )
                         .await
                         .ok_or_else(|| {
-                            ApiError::ServiceUnavailable(
+                            start_refused(
+                                StartCause::IngressAuthorityLost,
                                 "the ingress lost serving authority before replay publication"
                                     .to_owned(),
                             )
@@ -6482,7 +6564,8 @@ async fn create_with_purpose_attempt(
                     )
                     .await
                     .map_err(|_| {
-                        ApiError::ServiceUnavailable(
+                        start_refused(
+                            StartCause::ReplayNotCurrent,
                             "media-session replay publication exceeded its fixed deadline"
                                 .to_owned(),
                         )
@@ -6490,7 +6573,8 @@ async fn create_with_purpose_attempt(
                     .map_err(|error| session_store_error("publishing the session replay", error))?
                     .filter(|published| replay_publication_matches(published, &route))
                     .ok_or_else(|| {
-                        ApiError::ServiceUnavailable(
+                        start_refused(
+                            StartCause::ReplayNotCurrent,
                             "the media-session replay lost its exact activation".to_owned(),
                         )
                     })?;
@@ -7017,7 +7101,8 @@ async fn create_with_purpose_attempt(
             .adaptive_fel_workers(&crate::media_pool::MediaPoolDeps::from(&state), false)
             .await;
         if owner_candidates.is_empty() {
-            return Err(ApiError::ServiceUnavailable(
+            return Err(start_refused(
+                StartCause::NoEligibleWorker,
                 "no eligible worker advertises exact FEL preparation".into(),
             ));
         }
@@ -7181,7 +7266,8 @@ async fn create_with_purpose_attempt(
                     )
                     .await
                     .map_err(|_| {
-                        ApiError::ServiceUnavailable(
+                        start_refused(
+                            StartCause::PlacementDeadline,
                             "adaptive worker quote exceeded the original placement deadline".into(),
                         )
                     })?
@@ -7215,9 +7301,10 @@ async fn create_with_purpose_attempt(
                     );
                 }
             }
-            last_error = Some(ApiError::ServiceUnavailable(format!(
-                "media worker {candidate} has no current adaptive admission quote"
-            )));
+            last_error = Some(start_refused(
+                StartCause::NoEligibleWorker,
+                format!("media worker {candidate} has no current adaptive admission quote"),
+            ));
             continue;
         }
         #[cfg(target_os = "linux")]
@@ -7241,7 +7328,7 @@ async fn create_with_purpose_attempt(
                     )
                 })
             {
-                last_error = Some(error);
+                last_error = Some(refused_at(StartCause::NoEligibleWorker, error));
                 continue;
             }
             // The root claim has entered the versioned attempt protocol.
@@ -7286,13 +7373,13 @@ async fn create_with_purpose_attempt(
                     selection
                 }
                 Err(AdaptiveOriginFailure::NextWorker(error)) => {
-                    last_error = Some(error);
+                    last_error = Some(refused_at(StartCause::AdaptivePreparation, error));
                     continue;
                 }
                 Err(
                     AdaptiveOriginFailure::Hold(error)
                     | AdaptiveOriginFailure::SettledDeferredFelRefusal(error),
-                ) => return Err(error),
+                ) => return Err(refused_at(StartCause::AdaptivePreparation, error)),
             };
             // The parsed preview's actual capacities were checked before
             // retention. Admit the second and final origin holder BEFORE
@@ -7302,13 +7389,15 @@ async fn create_with_purpose_attempt(
                     ._reply_permit
                     .as_mut()
                     .ok_or_else(|| {
-                        ApiError::ServiceUnavailable(
+                        start_refused(
+                            StartCause::OriginCapacity,
                             "adaptive origin response funding is absent".into(),
                         )
                     })?
                     .fork_origin()
                     .map_err(|_| {
-                        ApiError::ServiceUnavailable(
+                        start_refused(
+                            StartCause::OriginCapacity,
                             "adaptive origin response handoff refused".into(),
                         )
                     })?,
@@ -7321,7 +7410,8 @@ async fn create_with_purpose_attempt(
         }
         #[cfg(target_os = "linux")]
         if adaptive_context.is_some() {
-            last_error = Some(ApiError::ServiceUnavailable(
+            last_error = Some(start_refused(
+                StartCause::NoEligibleWorker,
                 "adaptive request has no further eligible quoted worker".into(),
             ));
             continue;
@@ -7329,7 +7419,8 @@ async fn create_with_purpose_attempt(
         let mut initial_hardware_busy = false;
         let result = if candidate == state.node_id {
             if !ingress_serving_authority.is_current(ingress_serving_generation) {
-                last_error = Some(create_owner_transition(
+                last_error = Some(start_refused(
+                    StartCause::IngressAuthorityLost,
                     "the local media worker has no serving authority",
                 ));
                 continue;
@@ -7443,7 +7534,10 @@ async fn create_with_purpose_attempt(
             if initial_hardware_cutoff.is_some()
                 && !ingress_serving_authority.is_current(ingress_serving_generation)
             {
-                last_error = Some(create_owner_transition(HARDWARE_INGRESS_LOST));
+                last_error = Some(start_refused(
+                    StartCause::IngressAuthorityLost,
+                    HARDWARE_INGRESS_LOST,
+                ));
                 break;
             }
             if remote_request.candidate_catalog.is_none() && !unbound_confirmed {
@@ -7482,7 +7576,10 @@ async fn create_with_purpose_attempt(
             };
             let remote_start = if let Some((cutoff, start)) = initial_hardware.as_ref() {
                 if !ingress_serving_authority.is_current(ingress_serving_generation) {
-                    last_error = Some(create_owner_transition(HARDWARE_INGRESS_LOST));
+                    last_error = Some(start_refused(
+                        StartCause::IngressAuthorityLost,
+                        HARDWARE_INGRESS_LOST,
+                    ));
                     break;
                 }
                 if start.grant_cutoff_unix_ms().is_none() {
@@ -7551,15 +7648,18 @@ async fn create_with_purpose_attempt(
                             ))
                         }
                         crate::media_sessions::RemoteSessionStartOwnership::LegacyAmbiguous => {
-                            return Err(ApiError::ServiceUnavailable(format!(
+                            return Err(start_refused(StartCause::WorkerContractInvalid, format!(
                                 "media worker {candidate} does not support safe activation ownership"
                             )));
                         }
                     };
                     let Some(target_generation) = target_generation else {
-                        return Err(ApiError::ServiceUnavailable(format!(
-                            "media worker {candidate} did not return an activation generation"
-                        )));
+                        return Err(start_refused(
+                            StartCause::WorkerContractInvalid,
+                            format!(
+                                "media worker {candidate} did not return an activation generation"
+                            ),
+                        ));
                     };
                     Ok((started.info, guard, Some(target_generation), None))
                 }
@@ -7582,16 +7682,17 @@ async fn create_with_purpose_attempt(
                         format!("media worker {candidate} cannot take this start"),
                     ))
                 }
-                Err(crate::media_sessions::RemoteStartFailure::IngressFenced) => {
-                    Err(create_owner_transition(HARDWARE_INGRESS_LOST))
-                }
+                Err(crate::media_sessions::RemoteStartFailure::IngressFenced) => Err(
+                    start_refused(StartCause::IngressAuthorityLost, HARDWARE_INGRESS_LOST),
+                ),
                 Err(crate::media_sessions::RemoteStartFailure::OriginalDeadlineExpired) => {
                     Err(create_still_starting(HARDWARE_CUTOFF_EXPIRED))
                 }
                 Err(crate::media_sessions::RemoteStartFailure::Transport(error)) => {
-                    Err(create_owner_transition(format!(
-                        "media worker {candidate} could not start the session: {error:?}"
-                    )))
+                    Err(start_refused(
+                        StartCause::WorkerUnreachable,
+                        format!("media worker {candidate} could not start the session: {error:?}"),
+                    ))
                 }
                 // The worker's plan at this create's binding differs from
                 // this node's even at Authority (D3b, contract §4.3): this
@@ -7663,9 +7764,10 @@ async fn create_with_purpose_attempt(
                     owner_node_id = %candidate,
                     "media worker returned an invalid start contract"
                 );
-                last_error = Some(ApiError::ServiceUnavailable(format!(
-                    "media worker {candidate} returned an invalid start contract"
-                )));
+                last_error = Some(start_refused(
+                    StartCause::WorkerContractInvalid,
+                    format!("media worker {candidate} returned an invalid start contract"),
+                ));
                 if initial_hardware_cutoff.is_some() {
                     break;
                 }
@@ -7705,8 +7807,12 @@ async fn create_with_purpose_attempt(
     crate::media_pool::mark_create_phase("dispatch");
     let Some((owner_node_id, info, guard, local_serving_generation, degraded_processing)) = started
     else {
-        return Err(last_error
-            .unwrap_or_else(|| create_owner_transition("no eligible media worker was available")));
+        return Err(last_error.unwrap_or_else(|| {
+            start_refused(
+                StartCause::NoEligibleWorker,
+                "no eligible media worker was available",
+            )
+        }));
     };
     placement_log.placed(
         &info.session_id,
@@ -7729,7 +7835,8 @@ async fn create_with_purpose_attempt(
                 n > plurx_core::adaptive_resources::runtime::attempt_root::ENVELOPE_BYTES
             })
         {
-            return Err(ApiError::ServiceUnavailable(
+            return Err(start_refused(
+                StartCause::OriginCapacity,
                 "adaptive origin decoded recipe exceeds its actual capacity partition".into(),
             ));
         }
@@ -7792,7 +7899,8 @@ async fn create_with_purpose_attempt(
         remote_request.request = worker_request;
     }
     if !ingress_serving_authority.is_current(ingress_serving_generation) {
-        return Err(ApiError::ServiceUnavailable(
+        return Err(start_refused(
+            StartCause::IngressAuthorityLost,
             "the ingress node lost serving authority during worker placement".to_owned(),
         ));
     }
@@ -7810,7 +7918,8 @@ async fn create_with_purpose_attempt(
         )
         .await?
         {
-            return Err(ApiError::ServiceUnavailable(
+            return Err(start_refused(
+                StartCause::SharedCacheChanged,
                 "shared cache generation changed before session activation".to_owned(),
             ));
         }
@@ -7818,13 +7927,15 @@ async fn create_with_purpose_attempt(
             && local_serving_generation
                 .is_some_and(|generation| !ingress_serving_authority.is_current(generation))
         {
-            return Err(ApiError::ServiceUnavailable(
+            return Err(start_refused(
+                StartCause::OwnerAuthorityLost,
                 "the local media worker lost serving authority before activation".to_owned(),
             ));
         }
     }
     if !ingress_serving_authority.is_current(ingress_serving_generation) {
-        return Err(ApiError::ServiceUnavailable(
+        return Err(start_refused(
+            StartCause::IngressAuthorityLost,
             "the ingress node lost serving authority before owner assignment".to_owned(),
         ));
     }
@@ -7844,7 +7955,8 @@ async fn create_with_purpose_attempt(
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => {
                 // The armed guard aborts the exact worker and fails this claim.
-                return Err(ApiError::ServiceUnavailable(
+                return Err(start_refused(
+                    StartCause::OwnerAssignmentLost,
                     "session ownership changed while placement was being committed".to_owned(),
                 ));
             }
@@ -7855,14 +7967,16 @@ async fn create_with_purpose_attempt(
                 ));
             }
             Err(_) => {
-                return Err(ApiError::ServiceUnavailable(
+                return Err(start_refused(
+                    StartCause::OwnerAssignmentLost,
                     "session ownership assignment timed out".to_owned(),
                 ));
             }
         }
     }
     if !ingress_serving_authority.is_current(ingress_serving_generation) {
-        return Err(ApiError::ServiceUnavailable(
+        return Err(start_refused(
+            StartCause::IngressAuthorityLost,
             "the ingress node lost serving authority before session activation".to_owned(),
         ));
     }
@@ -7896,7 +8010,8 @@ async fn create_with_purpose_attempt(
         .request
         .seal_vod_copy_layout(info.vod_copy_layout.clone(), matching_vod)
     {
-        return Err(ApiError::ServiceUnavailable(
+        return Err(start_refused(
+            StartCause::WorkerContractInvalid,
             "the media worker did not seal the VOD copy layout".to_owned(),
         ));
     }
@@ -8130,7 +8245,8 @@ async fn create_with_purpose_attempt(
                 n > plurx_core::adaptive_resources::runtime::attempt_root::CONTROL_BYTES
             })
     {
-        return Err(ApiError::ServiceUnavailable(
+        return Err(start_refused(
+            StartCause::OriginCapacity,
             "adaptive origin activation actual capacities exceed its paid copy partition".into(),
         ));
     }
@@ -8156,7 +8272,10 @@ async fn create_with_purpose_attempt(
     // commit is BLOCKED and cannot be renewed or taken over before this owner
     // confirms it.
     let owner_activation_generation = local_serving_generation.ok_or_else(|| {
-        ApiError::ServiceUnavailable("media worker omitted its activation authority".to_owned())
+        start_refused(
+            StartCause::WorkerContractInvalid,
+            "media worker omitted its activation authority".to_owned(),
+        )
     })?;
     // The activation is awaited on this request's critical path, so its Store
     // operations are this request's: count them into its accounting (and the
@@ -8177,7 +8296,8 @@ async fn create_with_purpose_attempt(
         if origin_activation_frame_bytes().is_none_or(|n| {
             n > plurx_core::adaptive_resources::runtime::attempt_root::COORDINATOR_BYTES
         }) {
-            return Err(ApiError::ServiceUnavailable(
+            return Err(start_refused(
+                StartCause::OriginCapacity,
                 "adaptive origin activation frame exceeds its paid partition".into(),
             ));
         }
@@ -8194,7 +8314,8 @@ async fn create_with_purpose_attempt(
         if std::mem::size_of_val(&future)
             > plurx_core::adaptive_resources::runtime::attempt_root::COORDINATOR_BYTES
         {
-            return Err(ApiError::ServiceUnavailable(
+            return Err(start_refused(
+                StartCause::OriginCapacity,
                 "adaptive origin activation frame exceeds its paid partition".into(),
             ));
         }
@@ -8248,9 +8369,12 @@ async fn create_with_purpose_attempt(
                     .activate_remote(&activation_owner, &request, activation_deadline)
                     .await
                     .map_err(|error| {
-                        ApiError::ServiceUnavailable(format!(
+                        start_refused(
+                            StartCause::WorkerActivationFailed,
+                            format!(
                         "media worker {activation_owner} could not activate the session: {error:?}"
-                    ))
+                    ),
+                        )
                     })?;
                 let mut guard = guard;
                 let route = match wait_for_publishable_activation(
@@ -8271,7 +8395,7 @@ async fn create_with_purpose_attempt(
                         "the predecessor handoff remains durably owned; retry this request",
                     ));
                 }
-                PublishableActivationWait::Gone => return Err(ApiError::ServiceUnavailable(format!(
+                PublishableActivationWait::Gone => return Err(start_refused(StartCause::WorkerActivationFailed, format!(
                     "media worker {activation_owner} did not confirm the session before its owner lease"
                 ))),
             };
@@ -8348,7 +8472,8 @@ async fn create_with_purpose_attempt(
                     }
                 }
             });
-            return Err(ApiError::ServiceUnavailable(
+            return Err(start_refused(
+                StartCause::ActivationReconciling,
                 "session activation is still being reconciled".to_owned(),
             ));
         }
@@ -8364,7 +8489,8 @@ async fn create_with_purpose_attempt(
         .commit_guard_before(ingress_serving_generation, publication_deadline.into_std())
         .await
         .ok_or_else(|| {
-            ApiError::ServiceUnavailable(
+            start_refused(
+                StartCause::IngressAuthorityLost,
                 "the ingress lost serving authority before start response publication".to_owned(),
             )
         })?;
@@ -8379,7 +8505,8 @@ async fn create_with_purpose_attempt(
     )
     .await
     .map_err(|_| {
-        ApiError::ServiceUnavailable(
+        start_refused(
+            StartCause::ResponsePublication,
             "media-session response publication exceeded its fixed deadline".to_owned(),
         )
     })?
@@ -8404,7 +8531,8 @@ async fn create_with_purpose_attempt(
         exact
     })
     .ok_or_else(|| {
-        ApiError::ServiceUnavailable(
+        start_refused(
+            StartCause::ResponsePublication,
             "media-session response publication lost its exact activation".to_owned(),
         )
     })?;
@@ -8728,7 +8856,8 @@ pub(in crate::http) async fn activate_session_under_authority(
         .commit_guard_before(admitted_generation, lease_deadline.into_std())
         .await
         .ok_or_else(|| {
-            ApiError::ServiceUnavailable(
+            start_refused(
+                StartCause::OwnerAuthorityLost,
                 "the media owner lost serving authority before durable activation".to_owned(),
             )
         })?;
@@ -8742,7 +8871,8 @@ pub(in crate::http) async fn activate_session_under_authority(
         Ok(Ok(Some(_))) | Ok(Ok(None)) => {
             spawn_activation_abandonment(state.clone(), activation.clone());
             drop(serving_transition);
-            return Err(ApiError::ServiceUnavailable(
+            return Err(start_refused(
+                StartCause::OwnerAssignmentLost,
                 "session ownership could not be prepared".to_owned(),
             ));
         }
@@ -8766,7 +8896,8 @@ pub(in crate::http) async fn activate_session_under_authority(
             // the late prepare from publishing any route.
             spawn_activation_abandonment(state.clone(), activation.clone());
             drop(serving_transition);
-            return Err(ApiError::ServiceUnavailable(
+            return Err(start_refused(
+                StartCause::WorkerActivationFailed,
                 "session preparation exceeded its fixed owner lease".to_owned(),
             ));
         }
@@ -8774,7 +8905,8 @@ pub(in crate::http) async fn activate_session_under_authority(
     if tokio::time::Instant::now() >= lease_deadline {
         spawn_activation_abandonment(state.clone(), activation.clone());
         drop(serving_transition);
-        return Err(ApiError::ServiceUnavailable(
+        return Err(start_refused(
+            StartCause::WorkerActivationFailed,
             "session preparation exhausted its publication lease".to_owned(),
         ));
     }
@@ -8807,7 +8939,8 @@ pub(in crate::http) async fn activate_session_under_authority(
             let Some(route) = confirmed else {
                 spawn_activation_abandonment(state.clone(), activation.clone());
                 drop(serving_transition);
-                return Err(ApiError::ServiceUnavailable(
+                return Err(start_refused(
+                    StartCause::WorkerActivationFailed,
                     "session confirmation did not settle before its fixed owner lease".to_owned(),
                 ));
             };
@@ -9226,7 +9359,8 @@ pub(super) async fn settle_activation_predecessor(
             }
             ActivationHandoffVerdict::Pending => {}
             ActivationHandoffVerdict::AuthorityLost => {
-                return Err(ApiError::ServiceUnavailable(
+                return Err(start_refused(
+                    StartCause::OwnerAuthorityLost,
                     "the media owner lost serving authority during session handoff".to_owned(),
                 ));
             }
@@ -9651,6 +9785,7 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
         | ApiError::TypedRetry { message, .. }
         | ApiError::Conflict(message)
         | ApiError::BadRequest(message)
+        | ApiError::StartRefused { message, .. }
         | ApiError::ServiceUnavailable(message) => {
             let shown = crate::transcode::without_helper_log(message);
             if names_absolute_path(shown) {
@@ -9736,10 +9871,14 @@ fn classified_start_error(error: String) -> ApiError {
             }
         };
     }
-    if crate::transcode::is_serving_fence_error(&error)
-        || crate::transcode::is_start_infrastructure_error(&error)
-    {
-        return ApiError::ServiceUnavailable(error);
+    if crate::transcode::is_serving_fence_error(&error) {
+        return start_refused(StartCause::OwnerAuthorityLost, error);
+    }
+    if crate::transcode::is_start_store_error(&error) {
+        return start_refused(StartCause::StoreUnavailable, error);
+    }
+    if crate::transcode::is_start_infrastructure_error(&error) {
+        return start_refused(StartCause::StartInfrastructure, error);
     }
     if let Some(reason) = crate::transcode::invalid_reopen_reason(&error) {
         return ApiError::BadRequest(reason.to_owned());
@@ -9826,7 +9965,10 @@ fn session_store_error(operation: &'static str, error: plurx_core::error::StoreE
         target: "plurxd::http::hls",
         %error, operation, "media-session Store operation failed"
     );
-    ApiError::ServiceUnavailable(format!("{operation}: {error}"))
+    start_refused(
+        StartCause::StoreUnavailable,
+        format!("{operation}: {error}"),
+    )
 }
 
 #[path = "source_start_rehearsal_plan.rs"]

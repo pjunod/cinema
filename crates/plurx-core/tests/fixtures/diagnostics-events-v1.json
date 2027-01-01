@@ -210,6 +210,21 @@
       "name": "session termination is not a request fact",
       "valid": false,
       "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"network\",\"kind\":\"request\",\"facts\":{\"state\":\"stopped\",\"terminal_cause\":\"unknown\"}}"
+    },
+    {
+      "name": "refused start names its cause",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"network\",\"kind\":\"request\",\"facts\":{\"route\":\"playback\",\"method\":\"POST\",\"status\":503,\"duration_ms\":202,\"code\":\"media_owner_transition\",\"start_cause\":\"store_unavailable\"}}"
+    },
+    {
+      "name": "unlisted start cause refused",
+      "valid": false,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"network\",\"kind\":\"request\",\"facts\":{\"route\":\"playback\",\"method\":\"POST\",\"status\":503,\"duration_ms\":202,\"code\":\"media_owner_transition\",\"start_cause\":\"reading /CANARY_PATH failed\"}}"
+    },
+    {
+      "name": "start cause without a code refused",
+      "valid": false,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"network\",\"kind\":\"request\",\"facts\":{\"route\":\"playback\",\"status\":503,\"start_cause\":\"store_unavailable\"}}"
     }
   ]
 }

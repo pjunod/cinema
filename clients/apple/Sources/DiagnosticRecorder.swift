@@ -26,6 +26,7 @@ enum DiagnosticFact: Codable, Equatable {
             if ["app_version", "build"].contains(key) { return DiagnosticWire.matches(s, "^[A-Za-z0-9._+-]{1,64}$") }
             if key == "node" { return DiagnosticWire.matches(s, "^node-[1-8]$") }
             if key == "code" { return DiagnosticCodes.codes.contains(s) || DiagnosticCodes.reserved.contains(s) }
+            if key == "start_cause" { return DiagnosticCodes.startCauses.contains(s) }
 
             return Self.enums[key]?.contains(s) == true
         }
@@ -63,6 +64,7 @@ struct DiagnosticEvent: Codable, Equatable {
             && facts.count <= 16 && facts.allSatisfy { $0.value.allowed($0.key) }
             && (facts["terminal_cause"] == nil || (domain == "producer" && kind == "terminal"))
             && (facts["code"] == nil || Self.mayCarryCode(domain, kind, facts))
+            && (facts["start_cause"] == nil || facts["code"] != nil)
     }
     /// A code is what a server answered a refused request with; on any other
     /// event it would name nothing.
@@ -181,6 +183,7 @@ final class DiagnosticRecorder: @unchecked Sendable {
         var kept = facts.filter { $0.value.allowed($0.key) }
         if domain != "producer" || kind != "terminal" { kept.removeValue(forKey: "terminal_cause") }
         if !DiagnosticEvent.mayCarryCode(domain, kind, kept) { kept["code"] = nil }
+        if kept["code"] == nil { kept["start_cause"] = nil }
         let event = DiagnosticEvent(run_id: run, sequence: String(sequence), utc: timestampFormat.string(from: Date()),
                                     elapsed_ms: min(604_800_000, UInt64(max(0, (ProcessInfo.processInfo.systemUptime - started) * 1_000))),
                                     domain: domain, kind: kind, facts: kept)

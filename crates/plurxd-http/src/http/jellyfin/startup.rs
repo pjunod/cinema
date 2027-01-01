@@ -24,6 +24,10 @@ fn retry_delay(
             retry_after_seconds,
             ..
         } => std::time::Duration::from_secs(*retry_after_seconds).max(backoff),
+        ApiError::StartRefused { .. } => {
+            std::time::Duration::from_secs(crate::api_error::START_REFUSED_RETRY_AFTER_SECS)
+                .max(backoff)
+        }
         _ => backoff,
     })
 }
@@ -39,7 +43,9 @@ fn public_failure(error: ApiError) -> ApiError {
         ApiError::Conflict(_) => StatusCode::CONFLICT,
         ApiError::UnsupportedMedia(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
         ApiError::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
-        ApiError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        ApiError::ServiceUnavailable(_) | ApiError::StartRefused { .. } => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         ApiError::Internal(_) => StatusCode::BAD_GATEWAY,
         ApiError::FiniteMaterialization(failure) => failure.status(),
         #[cfg(target_os = "linux")]

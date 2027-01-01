@@ -27,7 +27,7 @@ function environment(){
   vm.runInContext(slice(liveTvSource,'async function liveTvRequest(','\nfunction liveTvMessage('),context);
   vm.runInContext(slice(measurementsSource,'function newAttempt(','\nfunction playbackContext('),context);
   vm.runInContext('var ATTEMPT_SEQ=0;',context);
-  const refuse=(status,body)=>replies.push(async()=>({ok:false,status,headers:{get:()=>null},
+  const refuse=(status,body,cause=null)=>replies.push(async()=>({ok:false,status,headers:{get:name=>name==='x-plurx-start-cause'?cause:null},
     text:async()=>typeof body==='string'?body:JSON.stringify(body),json:async()=>typeof body==='string'?JSON.parse(body):body}));
   const events=()=>{
     const captured=vm.runInContext('CinemaDiagnostics.freeze()',context).events;
@@ -68,6 +68,17 @@ test('every movie-start request is classed as playback and Live TV as live_tv',(
     '/diagnostics/reports':'diagnostics',
   };
   for(const [path,route] of Object.entries(cases))assert.equal(run(`diagnosticRouteFor(${JSON.stringify(path)})`),route,path);
+});
+
+test('a refused start keeps its cause from the closed list and nothing else',async()=>{
+  for(const [sent,kept] of [['store_unavailable','store_unavailable'],['CANARY_PATH',undefined],[null,undefined]]){
+    const f=environment();
+    f.refuse(503,{code:'media_owner_transition',message:'reading /CANARY_PATH'},sent);
+    await assert.rejects(f.run('api("/files/7/hls/sessions",{method:"POST",body:{}})'),e=>e.status===503);
+    const [request]=f.requests();
+    assert.equal(request.facts.code,'media_owner_transition');assert.equal(request.facts.start_cause,kept);
+    assert(!JSON.stringify(f.events()).includes('CANARY'));
+  }
 });
 
 test('a refused session create is recorded as playback with the server typed code',async()=>{

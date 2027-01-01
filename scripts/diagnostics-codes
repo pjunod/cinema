@@ -33,7 +33,7 @@ function vocabulary() {
   const list = JSON.parse(fs.readFileSync(LIST, "utf8"));
   // The values become string literals in three languages: refuse anything that
   // would need escaping in one of them.
-  for (const code of [...list.codes, ...list.reserved])
+  for (const code of [...list.codes, ...list.reserved, ...list.start_causes])
     if (!/^[a-z][a-z0-9_]*$/.test(code)) throw new Error(`not a snake_case code: ${code}`);
   return list;
 }
@@ -43,7 +43,8 @@ function embed(source) {
   const start = source.indexOf(BEGIN), end = source.indexOf(END);
   if (start < 0 || end < start) throw new Error("diagnostics-wire.js has no generated codes block");
   const block = `  const codes = ${JSON.stringify(list.codes).replaceAll('"', "'")};\n` +
-    `  const reservedCodes = ${JSON.stringify(list.reserved).replaceAll('"', "'")};\n`;
+    `  const reservedCodes = ${JSON.stringify(list.reserved).replaceAll('"', "'")};\n` +
+    `  const startCauses = ${JSON.stringify(list.start_causes).replaceAll('"', "'")};\n`;
   return source.slice(0, start + BEGIN.length) + block + source.slice(end);
 }
 
@@ -55,6 +56,7 @@ function swift() {
     "enum DiagnosticCodes {\n" +
     `    static let codes: Set<String> = [\n${lines(list.codes, "        ")}    ]\n` +
     `    static let reserved: Set<String> = [\n${lines(list.reserved, "        ")}    ]\n` +
+    `    static let startCauses: Set<String> = [\n${lines(list.start_causes, "        ")}    ]\n` +
     "}\n";
 }
 
@@ -65,6 +67,7 @@ function kotlin() {
     "internal object DiagnosticCodes {\n" +
     `    val codes: Set<String> = setOf(\n${lines(list.codes, "        ")}    )\n` +
     `    val reserved: Set<String> = setOf(\n${lines(list.reserved, "        ")}    )\n` +
+    `    val startCauses: Set<String> = setOf(\n${lines(list.start_causes, "        ")}    )\n` +
     "}\n";
 }
 

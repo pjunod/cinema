@@ -161,6 +161,11 @@ impl Recorder {
         let Some(user) = raw.user_id.filter(|id| *id > 0) else {
             return;
         };
+        // A start refused before it had a session says nothing here that its
+        // client's own report does not, and would count as a producer event.
+        if raw.event == "start_attempt" && raw.session_id.is_none() {
+            return;
+        }
         let mut facts = BTreeMap::new();
         if let Some(ms) = raw.ms.filter(|n| (0..=604_800_000).contains(n)) {
             facts.insert("duration_ms".into(), ms.into());

@@ -2653,7 +2653,7 @@ fn a_failed_start_never_names_a_server_path_to_the_client() {
         (
             start_infrastructure_error(format!("opening /srv/cache/7.vtt: {denied}")),
             StatusCode::SERVICE_UNAVAILABLE,
-            None,
+            Some("media_owner_transition"),
         ),
         (
             format!("catalog_input_unavailable: opening /srv/media/Film.mkv: {denied}"),
@@ -2708,6 +2708,7 @@ fn a_failed_start_never_names_a_server_path_to_the_client() {
             | ApiError::TypedRetry { message, .. }
             | ApiError::Conflict(message)
             | ApiError::BadRequest(message)
+            | ApiError::StartRefused { message, .. }
             | ApiError::ServiceUnavailable(message) => message.clone(),
             other => panic!("unexpected class for {error}: {other:?}"),
         };

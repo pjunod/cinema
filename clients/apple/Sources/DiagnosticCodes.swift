@@ -581,4 +581,23 @@ enum DiagnosticCodes {
         "unlisted",
         "untyped",
     ]
+    static let startCauses: Set<String> = [
+        "activation_reconciling",
+        "adaptive_preparation",
+        "ingress_authority_lost",
+        "no_eligible_worker",
+        "origin_capacity",
+        "owner_assignment_lost",
+        "owner_authority_lost",
+        "placement_deadline",
+        "replay_not_current",
+        "response_publication",
+        "shared_cache_changed",
+        "start_infrastructure",
+        "store_unavailable",
+        "unclassified",
+        "worker_activation_failed",
+        "worker_contract_invalid",
+        "worker_unreachable",
+    ]
 }

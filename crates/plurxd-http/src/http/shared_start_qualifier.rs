@@ -186,6 +186,7 @@ fn is_hdr(file: &MediaFile) -> bool {
 fn plan_refusal(error: &ApiError) -> String {
     match error {
         ApiError::Typed { code, .. } | ApiError::TypedRetry { code, .. } => (*code).to_owned(),
+        ApiError::StartRefused { cause, .. } => cause.as_str().to_owned(),
         ApiError::Unprocessable(body) => body
             .get("code")
             .and_then(serde_json::Value::as_str)

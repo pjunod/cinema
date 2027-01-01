@@ -371,7 +371,10 @@ impl RefusalTrace {
     fn refuse(self, path: &'static str, error: ApiError) -> Response {
         // A typed retry (a full credit pool, a start still preparing on the
         // viewer's clock) is an answer the caller acts on, not a refusal.
-        let answer = matches!(error, ApiError::TypedRetry { .. });
+        let answer = matches!(
+            error,
+            ApiError::TypedRetry { .. } | ApiError::StartRefused { .. }
+        );
         let response = error.into_response();
         let error_class = match response.status() {
             StatusCode::UNAUTHORIZED => "unauthorized",

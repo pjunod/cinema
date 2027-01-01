@@ -11,6 +11,78 @@ use serde_json::json;
 pub static ADAPTIVE_ORIGIN_UNAVAILABLE_JSON: [u8; 68] =
     *br#"{"error":"adaptive origin error response exceeded its paid storage"}"#;
 
+/// Why a start was refused before it had a session, for a refusal whose code
+/// covers several causes. Closed words only, never the server's text: the
+/// refused client keeps it in its problem report. The list every client carries
+/// is `start_causes` in `diagnostics-codes-v1.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartCause {
+    /// The activation's outcome was not known yet.
+    ActivationReconciling,
+    /// The chosen server could not prepare the media within its reservation.
+    AdaptivePreparation,
+    /// The server that took the request lost its authority to serve.
+    IngressAuthorityLost,
+    /// No server could take this start.
+    NoEligibleWorker,
+    /// The start's reserved resources were not available.
+    OriginCapacity,
+    /// The session's owner changed while it was being assigned.
+    OwnerAssignmentLost,
+    /// The server preparing the media lost its authority to serve.
+    OwnerAuthorityLost,
+    /// Choosing a server took too long.
+    PlacementDeadline,
+    /// An earlier answer to this request was no longer current.
+    ReplayNotCurrent,
+    /// The finished start could not be published.
+    ResponsePublication,
+    /// The shared cache entry changed before the session began.
+    SharedCacheChanged,
+    /// A file, proof or encoder this start needs was not available.
+    StartInfrastructure,
+    /// The database refused or did not answer.
+    StoreUnavailable,
+    /// The refusing step has not been given a cause.
+    Unclassified,
+    /// The chosen server did not confirm the session.
+    WorkerActivationFailed,
+    /// The chosen server's answer was unusable.
+    WorkerContractInvalid,
+    /// The chosen server could not be reached.
+    WorkerUnreachable,
+}
+
+impl StartCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ActivationReconciling => "activation_reconciling",
+            Self::AdaptivePreparation => "adaptive_preparation",
+            Self::IngressAuthorityLost => "ingress_authority_lost",
+            Self::NoEligibleWorker => "no_eligible_worker",
+            Self::OriginCapacity => "origin_capacity",
+            Self::OwnerAssignmentLost => "owner_assignment_lost",
+            Self::OwnerAuthorityLost => "owner_authority_lost",
+            Self::PlacementDeadline => "placement_deadline",
+            Self::ReplayNotCurrent => "replay_not_current",
+            Self::ResponsePublication => "response_publication",
+            Self::SharedCacheChanged => "shared_cache_changed",
+            Self::StartInfrastructure => "start_infrastructure",
+            Self::StoreUnavailable => "store_unavailable",
+            Self::Unclassified => "unclassified",
+            Self::WorkerActivationFailed => "worker_activation_failed",
+            Self::WorkerContractInvalid => "worker_contract_invalid",
+            Self::WorkerUnreachable => "worker_unreachable",
+        }
+    }
+}
+
+/// The response header that carries a [`StartCause`].
+pub const START_CAUSE_HEADER: &str = "x-plurx-start-cause";
+/// What a refused start answers with. Every client's create ladder retries it.
+const START_REFUSED_CODE: &str = "media_owner_transition";
+pub const START_REFUSED_RETRY_AFTER_SECS: u64 = 1;
+
 #[derive(Debug)]
 pub enum ApiError {
     NotFound(&'static str),
@@ -39,6 +111,11 @@ pub enum ApiError {
         message: String,
         retry_after_seconds: u64,
     },
+    /// A 503 `media_owner_transition` that also names its cause.
+    StartRefused {
+        cause: StartCause,
+        message: String,
+    },
     /// A typed error whose recovery needs data the client cannot recompute —
     /// the durable film position a lost playback session reached, say. The
     /// extra fields join `code` and `message` in the same object, so a client
@@ -58,6 +135,7 @@ pub enum ApiError {
     AdaptiveOrigin {
         status: StatusCode,
         code: Option<&'static str>,
+        start_cause: Option<StartCause>,
         retry_after_seconds: Option<u64>,
         body: bytes::Bytes,
     },
@@ -121,9 +199,22 @@ impl ApiError {
             ApiError::Typed { code, .. }
             | ApiError::TypedRetry { code, .. }
             | ApiError::TypedDetail { code, .. } => Some(code),
+            ApiError::StartRefused { .. } => Some(START_REFUSED_CODE),
             ApiError::FiniteMaterialization(failure) => Some(failure.code()),
             #[cfg(target_os = "linux")]
             ApiError::AdaptiveOrigin { code, .. } => *code,
+            _ => None,
+        }
+    }
+
+    /// Why a start was refused, when the refusing step named it.
+    pub fn start_cause(&self) -> Option<StartCause> {
+        match self {
+            ApiError::StartRefused { cause, .. } => Some(*cause),
+            #[cfg(target_os = "linux")]
+            ApiError::AdaptiveOrigin { start_cause, .. } => *start_cause,
+            #[cfg(target_os = "linux")]
+            ApiError::AdaptiveOriginUnavailable => Some(StartCause::OriginCapacity),
             _ => None,
         }
     }
@@ -136,7 +227,9 @@ impl ApiError {
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "admin privileges required".into()),
             ApiError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
             ApiError::UnsupportedMedia(msg) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, msg.clone()),
-            ApiError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.clone()),
+            ApiError::ServiceUnavailable(msg) | ApiError::StartRefused { message: msg, .. } => {
+                (StatusCode::SERVICE_UNAVAILABLE, msg.clone())
+            }
             // Handled in `into_response`, which needs the whole body.
             ApiError::Unprocessable(v) => (StatusCode::UNPROCESSABLE_ENTITY, v.to_string()),
             ApiError::Typed {
@@ -211,7 +304,14 @@ impl ApiErrorCode {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let code = self.code();
+        let start_cause = self.start_cause();
         let mut response = self.render();
+        if let Some(cause) = start_cause {
+            response.headers_mut().insert(
+                START_CAUSE_HEADER,
+                axum::http::HeaderValue::from_static(cause.as_str()),
+            );
+        }
         if let Some(code) = code {
             response.extensions_mut().insert(ApiErrorCode::new(code));
         }
@@ -229,7 +329,9 @@ impl ApiError {
         // The existing wire status/code/retry/body are retained exactly. The
         // core then owns the original bytes independently of task completion.
         let code = self.code();
+        let start_cause = self.start_cause();
         let retry_after_seconds = match &self {
+            Self::StartRefused { .. } => Some(START_REFUSED_RETRY_AFTER_SECS),
             Self::TypedRetry {
                 retry_after_seconds,
                 ..
@@ -260,6 +362,10 @@ impl ApiError {
                 *status,
                 serde_json::to_vec(&json!({ "code": code, "message": message })),
             ),
+            Self::StartRefused { message, .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::to_vec(&json!({ "code": START_REFUSED_CODE, "message": message })),
+            ),
             Self::TypedDetail {
                 status,
                 code,
@@ -284,6 +390,7 @@ impl ApiError {
             Some(body) => Self::AdaptiveOrigin {
                 status,
                 code,
+                start_cause,
                 retry_after_seconds,
                 body,
             },
@@ -337,6 +444,15 @@ impl ApiError {
         }
         if let ApiError::Unprocessable(body) = self {
             return (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response();
+        }
+        if let ApiError::StartRefused { message, .. } = self {
+            return ApiError::TypedRetry {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: START_REFUSED_CODE,
+                message,
+                retry_after_seconds: START_REFUSED_RETRY_AFTER_SECS,
+            }
+            .render();
         }
         if let ApiError::Typed {
             status,
@@ -432,5 +548,69 @@ impl From<StoreError> for ApiError {
             code,
             message: reason.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod start_refusal_tests {
+    use super::*;
+
+    const ALL: [StartCause; 17] = [
+        StartCause::ActivationReconciling,
+        StartCause::AdaptivePreparation,
+        StartCause::IngressAuthorityLost,
+        StartCause::NoEligibleWorker,
+        StartCause::OriginCapacity,
+        StartCause::OwnerAssignmentLost,
+        StartCause::OwnerAuthorityLost,
+        StartCause::PlacementDeadline,
+        StartCause::ReplayNotCurrent,
+        StartCause::ResponsePublication,
+        StartCause::SharedCacheChanged,
+        StartCause::StartInfrastructure,
+        StartCause::StoreUnavailable,
+        StartCause::Unclassified,
+        StartCause::WorkerActivationFailed,
+        StartCause::WorkerContractInvalid,
+        StartCause::WorkerUnreachable,
+    ];
+
+    #[test]
+    fn every_start_cause_is_one_the_clients_carry() {
+        let list: serde_json::Value =
+            serde_json::from_str(plurx_core::diagnostics::API_ERROR_CODES_JSON).expect("list");
+        let sent: Vec<_> = ALL.iter().map(|cause| cause.as_str()).collect();
+        assert_eq!(list["start_causes"], json!(sent));
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_answers_its_code_and_names_its_cause_in_a_header() {
+        let response = ApiError::StartRefused {
+            cause: StartCause::StoreUnavailable,
+            message: "reading the file: /CANARY_PATH/film.mkv".into(),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[START_CAUSE_HEADER], "store_unavailable");
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+        assert_eq!(
+            response
+                .extensions()
+                .get::<ApiErrorCode>()
+                .map(|c| c.code()),
+            Some("media_owner_transition")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(body["code"], "media_owner_transition");
+    }
+
+    #[test]
+    fn a_refusal_with_its_own_code_names_no_start_cause() {
+        let response = ApiError::typed(StatusCode::SERVICE_UNAVAILABLE, "startup_timeout", "wait")
+            .into_response();
+        assert!(response.headers().get(START_CAUSE_HEADER).is_none());
     }
 }

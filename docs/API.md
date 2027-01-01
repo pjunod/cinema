@@ -2716,7 +2716,26 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
 | 503 | `media_session_handoff_pending` | the predecessor owner has not finished handoff; on a continuous start, `pending_session_id` names the session this request already owns: repeat the same request to receive it, or `DELETE /api/v1/hls/{session}` when giving up |
 | 503 | `media_session_superseded` / `playback_target_superseded` | the client has since settled on a later destination |
 | 503 | `media_session_overloaded` + `Retry-After` | too many session starts already active for this user; the caps free as this user's other starts activate or end |
-| 503 | `media_owner_transition` + `Retry-After` | the ingress or the chosen worker lost serving authority, a worker did not answer, or the session's durable owner could not be committed in time; re-post the same body. Every create 503 carries a code; one with no more specific cause carries this one |
+| 503 | `media_owner_transition` + `Retry-After` | the ingress or the chosen worker lost serving authority, a worker did not answer, or the session's durable owner could not be committed in time; re-post the same body. Every create 503 carries a code; one with no more specific cause carries this one. `x-plurx-start-cause` names which of these it was (below) |
+
+**Why a start was refused.** `media_owner_transition` covers many faults, so
+that answer also carries the response header `x-plurx-start-cause`, one word
+from the closed `start_causes` list in
+`crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json`. It is for problem
+reports, not for client behaviour: the retry contract above is unchanged, and
+it never holds server text. An older server sends no header.
+
+| Cause | What failed |
+|---|---|
+| `store_unavailable` | the database refused or did not answer a read or write |
+| `start_infrastructure` | a file, proof or encoder this start needs was not available |
+| `ingress_authority_lost` / `owner_authority_lost` | the server that took the request, or the one preparing the media, lost its authority to serve |
+| `no_eligible_worker` / `placement_deadline` | no server could take the start, or choosing one took too long |
+| `worker_unreachable` / `worker_contract_invalid` / `worker_activation_failed` | the chosen server did not answer, answered unusably, or did not confirm the session |
+| `adaptive_preparation` / `origin_capacity` | the chosen server could not prepare the media, or its reserved resources were not available |
+| `owner_assignment_lost` / `activation_reconciling` / `replay_not_current` | the session's owner changed, its activation was still being settled, or an earlier answer to this request was no longer current |
+| `shared_cache_changed` / `response_publication` | the cache entry changed, or the finished start could not be published |
+| `unclassified` | the refusing step names no cause yet |
 
 **Start budget.** A client sends `X-Plurx-Startup-Remaining-Ms`: what its
 own start sequence has left, in milliseconds, on every attempt. The server

@@ -930,7 +930,7 @@ final class LiveTvAPI: LiveTvRequests, @unchecked Sendable {
         do { (data, answer) = try await ReadAfterHTTP.shared.data(for: request, using: session ?? control, refuseRedirects: true) }
         catch { observed.unanswered(error); throw error }
         guard let response = answer as? HTTPURLResponse else { throw LiveTvFailure(code: "owner_unavailable") }
-        observed.answered(response.statusCode, body: data)
+        observed.answered(response, body: data)
         guard (200..<300).contains(response.statusCode) else {
             // Snake-case aware, because a typed refusal carries more than its
             // code — the envelope's flat `owner_decided`, and the recovery

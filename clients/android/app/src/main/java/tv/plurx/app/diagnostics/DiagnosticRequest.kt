@@ -37,10 +37,13 @@ internal class DiagnosticRequest(request: Request, private val generation: Long?
     fun answered(response: Response, readRefusal: Boolean = true): Response {
         val body = response.body
         if (response.code < 400) { record(response.code, emptyMap()); return response }
-        if (!readRefusal || body == null) { refused(response.code, null); return response }
-        return response.newBuilder().body(ObservedBody(body) { refused(response.code, it) }).build()
+        val cause = response.header(START_CAUSE_HEADER)
+        if (!readRefusal || body == null) { refused(response.code, null, cause); return response }
+        return response.newBuilder().body(ObservedBody(body) { refused(response.code, it, cause) }).build()
     }
-    private fun refused(status: Int, body: ByteArray?) = record(status, mapOf("code" to JsonPrimitive(code(body))))
+    /** The recorder keeps only a [cause] from the closed list. */
+    private fun refused(status: Int, body: ByteArray?, cause: String?) = record(status,
+        mapOf("code" to JsonPrimitive(code(body))) + (cause?.let { mapOf("start_cause" to JsonPrimitive(it)) } ?: emptyMap()))
 
     /** A request that never came back, or was given up on. OkHttp cancels a
      * call that ran out of time as well; that one was not given up on. */
@@ -90,6 +93,8 @@ internal class DiagnosticRequest(request: Request, private val generation: Long?
         private const val DISCARD_NANOS = 100_000_000L
         /** A refusal body longer than this names no typed code. */
         const val MAX_REFUSAL_BYTES = 16_384
+        /** Names why a start was refused; the code alone covers many causes. */
+        const val START_CAUSE_HEADER = "x-plurx-start-cause"
         private val channelStart = Regex("^/library-channels/[^/]+/(resolve|sessions)(/|$)")
         private val fileStart = Regex("/files/[^/]+/(decision|direct|stream\\.mp4|hls)(/|$)")
 

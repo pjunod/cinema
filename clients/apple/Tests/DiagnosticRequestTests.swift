@@ -3,13 +3,14 @@ import XCTest
 
 private final class RefusingHTTP: URLProtocol {
     static var answer: ((URLRequest) throws -> (Int, Data))?
+    static var startCause: String?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         do {
             guard let (status, body) = try Self.answer?(request) else { throw URLError(.badServerResponse) }
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
-                headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
+                headerFields: ["Content-Type": "application/json"].merging(Self.startCause.map { ["X-Plurx-Start-Cause": $0] } ?? [:]) { $1 })!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: body); client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
@@ -32,7 +33,7 @@ final class DiagnosticRequestTests: XCTestCase {
         transport = URLSession(configuration: configuration)
     }
     override func tearDown() {
-        RefusingHTTP.answer = nil; transport.invalidateAndCancel()
+        RefusingHTTP.answer = nil; RefusingHTTP.startCause = nil; transport.invalidateAndCancel()
         Session.shared.setCredentials(origin: saved.origin, token: saved.token)
     }
     private func refuse(_ status: Int, _ body: String) { RefusingHTTP.answer = { _ in (status, Data(body.utf8)) } }
@@ -64,6 +65,16 @@ final class DiagnosticRequestTests: XCTestCase {
         do { try await startMovie(); XCTFail("the start was refused") } catch { XCTAssertEqual((error as? APIError)?.httpStatus, 409) }
         let recorded = try requests(); XCTAssertEqual(recorded.count, 1)
         expect(recorded.first, "playback", "POST", 409, "hevc_configuration_unverified")
+    }
+
+    func testRefusedMovieStartNamesItsCauseFromTheClosedListOnly() async throws {
+        refuse(503, #"{"code":"media_owner_transition","message":"reading /CANARY_PATH"}"#)
+        for (sent, kept) in [("store_unavailable", "store_unavailable"), ("CANARY_PATH", nil), (nil, nil)] as [(String?, String?)] {
+            RefusingHTTP.startCause = sent; try? await startMovie()
+            let last = try requests().last
+            expect(last, "playback", "POST", 503, "media_owner_transition")
+            XCTAssertEqual(last?["start_cause"], kept.map { .text($0) })
+        }
     }
 
     func testRefusedLiveTvStartNamesItsRouteAndTypedCode() async throws {

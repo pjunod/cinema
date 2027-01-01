@@ -52,7 +52,20 @@ struct DiagnosticRequest {
         return code(object["code"] as? String)
     }
 
-    func answered(_ status: Int, body: Data?) { record(status, status >= 400 ? ["code": .text(Self.code(body: body))] : [:]) }
+    /// Names why a start was refused; the code alone covers many causes.
+    static let startCauseHeader = "x-plurx-start-cause"
+
+    func answered(_ response: URLResponse?, body: Data?) {
+        let http = response as? HTTPURLResponse
+        answered(http?.statusCode ?? 0, body: body, cause: http?.value(forHTTPHeaderField: Self.startCauseHeader))
+    }
+    /// The recorder keeps only a `cause` from the closed list.
+    func answered(_ status: Int, body: Data?, cause: String? = nil) {
+        guard status >= 400 else { return record(status, [:]) }
+        var facts: [String: DiagnosticFact] = ["code": .text(Self.code(body: body))]
+        if let cause { facts["start_cause"] = .text(cause) }
+        record(status, facts)
+    }
 
     /// A request that never came back, or was given up on.
     func unanswered(_ error: Error) {

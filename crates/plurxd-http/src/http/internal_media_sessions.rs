@@ -162,12 +162,10 @@ where
     tokio::time::timeout_at(deadline, pin)
         .await
         .map_err(|_| {
-            crate::transcode::start_infrastructure_error(
-                "shared cache pin exceeded the start deadline",
-            )
+            crate::transcode::start_store_error("shared cache pin exceeded the start deadline")
         })?
         .map_err(|error| {
-            crate::transcode::start_infrastructure_error(format!(
+            crate::transcode::start_store_error(format!(
                 "pinning the shared cache session: {error}"
             ))
         })
@@ -3545,7 +3543,7 @@ mod tests {
         .await;
         assert_eq!(
             result,
-            Err(crate::transcode::start_infrastructure_error(
+            Err(crate::transcode::start_store_error(
                 "pinning the shared cache session: database error: injected pin failure"
             ))
         );
@@ -3561,7 +3559,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(5)).await;
         assert_eq!(
             pending.await,
-            Err(crate::transcode::start_infrastructure_error(
+            Err(crate::transcode::start_store_error(
                 "shared cache pin exceeded the start deadline"
             ))
         );

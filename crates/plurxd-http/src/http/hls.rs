@@ -29,7 +29,7 @@ use plurx_core::domain::{
 use plurx_core::error::StoreError;
 use plurx_core::tracks::is_native_text_subtitle;
 
-use super::error::ApiError;
+use super::error::{ApiError, StartCause};
 use super::extract::AuthUser;
 use super::peer_transport::PeerTransportError;
 use super::slow_delivery;
@@ -97,7 +97,10 @@ where
         .await
         .map_err(|error| {
             if crate::transcode::is_start_infrastructure_error(&error) {
-                ApiError::ServiceUnavailable(error)
+                ApiError::StartRefused {
+                    cause: StartCause::StoreUnavailable,
+                    message: error,
+                }
             } else {
                 ApiError::Internal(error)
             }

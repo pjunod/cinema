@@ -23,9 +23,11 @@ function diagnosticRouteFor(path){
 // the status alone cannot tell a 409 `vod_reopen_required` from a 409
 // `hevc_configuration_unverified`.
 /** @param {string} route @param {string} method @param {number} status @param {number} started @param {unknown} [code] */
-function observeDiagnosticResponse(route,method,status,started,code){
+function observeDiagnosticResponse(route,method,status,started,code,cause){
   const facts={route,method,status,duration_ms:Math.round(performance.now()-started)};
   if(status>=400&&typeof CinemaDiagnosticWire!=="undefined") facts.code=CinemaDiagnosticWire.code(code);
+  // Why a start was refused. The recorder keeps only a cause it knows.
+  if(status>=400&&cause) facts.start_cause=cause;
   observeDiagnosticRequest("network","request",facts);
 }
 // Session-scoped watch-write floor. Keep the decimal string intact: Raft
@@ -167,7 +169,7 @@ async function api(path, {method="GET", body=null, raw=false, signal=null, keepa
       m=b.error||b.message||m;
       code=b.code||null;
     }catch(e){}
-    if(authGeneration===AUTH_GENERATION) observeDiagnosticResponse(diagnosticRoute,method,res.status,diagnosticStarted,code);
+    if(authGeneration===AUTH_GENERATION) observeDiagnosticResponse(diagnosticRoute,method,res.status,diagnosticStarted,code,res.headers?.get("x-plurx-start-cause"));
     const error=new Error(m);
     error.status=res.status;
     // The stable refusal code, when the route sent one. A caller that has a

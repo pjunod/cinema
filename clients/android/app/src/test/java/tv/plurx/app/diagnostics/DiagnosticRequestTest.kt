@@ -33,6 +33,7 @@ class DiagnosticRequestTest {
     private lateinit var recorder: DiagnosticRecorder
     private lateinit var saved: Session.PlaybackAuthorization
     @Volatile private var answer: () -> Pair<Int, String> = { 500 to "" }
+    @Volatile private var startCause: String? = null
     private val origin get() = "http://127.0.0.1:${server.address.port}"
 
     @Before fun setup() {
@@ -40,6 +41,7 @@ class DiagnosticRequestTest {
         server.createContext("/") { exchange ->
             exchange.requestBody.use { it.readBytes() }
             val (status, body) = answer(); val bytes = body.toByteArray()
+            startCause?.let { exchange.responseHeaders.add("X-Plurx-Start-Cause", it) }
             exchange.sendResponseHeaders(status, if (bytes.isEmpty()) -1 else bytes.size.toLong())
             exchange.responseBody.use { if (bytes.isNotEmpty()) it.write(bytes) }
         }
@@ -72,6 +74,16 @@ class DiagnosticRequestTest {
         val error = runCatching { startMovie() }.exceptionOrNull() as retrofit2.HttpException
         assertEquals("the caller still reads the whole refusal", body, error.response()!!.errorBody()!!.string())
         expect(requests().single(), "playback", "POST", 409, "hevc_configuration_unverified")
+    }
+
+    @Test fun refusedMovieStartNamesItsCauseFromTheClosedListOnly() = runBlocking {
+        answer = { 503 to """{"code":"media_owner_transition","message":"reading /CANARY_PATH"}""" }
+        for ((sent, kept) in listOf("store_unavailable" to "store_unavailable", "CANARY_PATH" to null, null to null)) {
+            startCause = sent; runCatching { startMovie() }.exceptionOrNull().let { (it as retrofit2.HttpException).response()!!.errorBody()!!.string() }
+            val last = requests().last()
+            expect(last, "playback", "POST", 503, "media_owner_transition")
+            assertEquals(kept?.let(::JsonPrimitive), last["start_cause"])
+        }
     }
 
     @Test fun refusedLiveTvStartNamesItsRouteAndTypedCode() = runBlocking {

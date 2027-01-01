@@ -81,6 +81,10 @@ const CLUSTER_REPLACEMENT_HOLD_CEILING: Duration = Duration::from_secs(120);
 const MAX_CLUSTER_REPLACEMENT_REENTRIES: usize = 4;
 const SERVING_FENCE_PREFIX: &str = "media serving authority is unavailable: ";
 const START_INFRASTRUCTURE_PREFIX: &str = "media session infrastructure is unavailable: ";
+/// A strict subset of the start-infrastructure class: the database could not
+/// answer a read or write this start needs.
+const START_STORE_PREFIX: &str =
+    "media session infrastructure is unavailable: the database did not answer: ";
 /// A strict subset of the start-infrastructure class: a proof this start needs
 /// about its source did not finish. Either the Dolby Vision pixel proof (a
 /// probe timed out, could not start, or exited non-zero) or the held source's

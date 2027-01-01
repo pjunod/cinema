@@ -1867,7 +1867,7 @@ impl TranscodeManager {
             .get_setting(plurx_core::store::keys::VOD_LIVE_RECOVERY)
             .await
             .map_err(|error| {
-                start_infrastructure_error(format!("reading live-HLS recovery setting: {error}"))
+                start_store_error(format!("reading live-HLS recovery setting: {error}"))
             })?;
         Ok(plurx_core::store::stored_switch(
             configured.as_deref(),
@@ -4566,7 +4566,7 @@ impl TranscodeManager {
             self.store.get_file_probe_json(file.id).await
         }
         .map_err(|error| {
-            start_infrastructure_error(format!("reading the stored source probe: {error}"))
+            start_store_error(format!("reading the stored source probe: {error}"))
         })?;
         let decode_probe = self.decode_probe_identity.settled().await;
         let needs_legacy_reporter = source_evidence.is_none() && decode_probe.is_none();
@@ -6223,7 +6223,7 @@ impl TranscodeManager {
                     .playback_planning_snapshot(req.file_id, &[])
                     .await
                     .map_err(|error| {
-                        start_infrastructure_error(format!("reading the source file: {error}"))
+                        start_store_error(format!("reading the source file: {error}"))
                     })?
                     .ok_or_else(|| "the file no longer exists".to_owned())?;
                 (snapshot.file, snapshot.item_title)
@@ -6626,9 +6626,7 @@ impl TranscodeManager {
                 plurx_core::store::keys::VOD_OUTPUT_PREPARATION,
             ])
             .await
-            .map_err(|error| {
-                start_infrastructure_error(format!("reading VOD serving settings: {error}"))
-            })?;
+            .map_err(|error| start_store_error(format!("reading VOD serving settings: {error}")))?;
         Ok(self.vod_settings_from(req, &settings))
     }
 

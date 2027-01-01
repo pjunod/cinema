@@ -38,7 +38,7 @@ enum GrowingPlaylistPreparation {
             let response: URLResponse
             do { (data, response) = try await (transport ?? session).data(for: request) }
             catch { observed.unanswered(error); throw error }
-            observed.answered((response as? HTTPURLResponse)?.statusCode ?? 0, body: data)
+            observed.answered(response, body: data)
             try Task.checkCancellation()
             guard let response = response as? HTTPURLResponse else { throw PlaybackPreparationError.failed }
             guard response.statusCode == 200 else { throw APIError.http(response.statusCode) }
