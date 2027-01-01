@@ -123,7 +123,9 @@ a thread blocked in that run alone is not ruled out.
   same twice running on all four nodes, though the last ten agreed on
   everything else. Two identical samples still settle a cycle at once. So do
   five in a row that differ only in threads (`RESOURCE_THREAD_FLOOR_SAMPLES`),
-  recorded at each node's lowest: a thread left blocked is in all five.
+  recorded at each node's lowest in the last three
+  (`RESOURCE_THREAD_FLOOR_WINDOW`): a thread left blocked is in all three
+  unless it blocked within the last two.
   Sockets, tasks, streams and the leader must still repeat exactly. The five is
   in the evidence (schema version 5, role report 4).
 - **Withdrawn:** the rule that passed a rise of up to four threads that stopped
@@ -132,7 +134,7 @@ a thread blocked in that run alone is not ruled out.
   threads are replaced differs, and the campaign does not measure that.
 - **Still hidden:** a leak of one thread every fourth recovery or slower, inside
   the allowance, and leaked work that uses a thread only now and then, when one
-  of the five samples misses it. Thread names are still not recorded; Tokio gives its workers
+  of the last three samples misses it. Thread names are still not recorded; Tokio gives its workers
   and blocking threads the same one, so names would not tell them apart.
 
 These replace `THREAD_MARGIN` / `SOCKET_MARGIN` / `OWNED_ASYNC_TASK_MARGIN`
