@@ -242,6 +242,25 @@ fn analysis_film_digest_unknown_sql() -> &'static str {
 /// or running another engine.
 pub const ANALYSIS_PART_READ_HOLD_MS: i64 = 6 * 60 * 60 * 1_000;
 
+/// The least a node must have read of a film to have it kept: some ten
+/// seconds of a disk. A reading saves its place however early it is stopped,
+/// and repeating less than this costs less than waiting.
+pub const ANALYSIS_PART_READ_MIN_BYTES: i64 = 1 << 30;
+
+/// Whether the place being saved (`excluded`, in the upsert that records it)
+/// leaves the recorded one standing: another node read further, recently
+/// enough that the film still waits for it. A viewer's claim can take a film
+/// from the node that read most of it, and must not take its place too.
+pub(crate) fn analysis_recorded_place_stands_sql(now: &str) -> String {
+    format!(
+        "(analysis_source_checkpoints.owner_node_id <> excluded.owner_node_id
+        AND json_extract(analysis_source_checkpoints.artifact_json, '$.read_at_ms')
+          > {now} - {ANALYSIS_PART_READ_HOLD_MS}
+        AND json_extract(analysis_source_checkpoints.artifact_json, '$.source_attestation.offset')
+          > json_extract(excluded.artifact_json, '$.source_attestation.offset'))"
+    )
+}
+
 /// Whether a queued request leaves its film to a node that has read part of
 /// it, when `node` would claim it.
 ///
@@ -250,9 +269,9 @@ pub const ANALYSIS_PART_READ_HOLD_MS: i64 = 6 * 60 * 60 * 1_000;
 /// Between turns nobody is reading, so without this any node could take the
 /// next turn and start from its own earlier place, or from byte 0. Only the
 /// node that got furthest reads on, so two part reads never wait for each
-/// other. The wait ends with [`ANALYSIS_PART_READ_HOLD_MS`], with the holder's
-/// removal, and for the reasons [`analysis_film_being_read_sql`] ends its own.
-fn analysis_film_part_read_elsewhere_sql(now: &str, node: &str) -> String {
+/// other. The wait ends [`ANALYSIS_PART_READ_HOLD_MS`] after the holder last
+/// read, with the holder's removal, and for the reasons [`analysis_film_being_read_sql`] ends its own.
+pub(crate) fn analysis_film_part_read_elsewhere_sql(now: &str, node: &str) -> String {
     let viewer = analysis_live_viewer_clause(now);
     format!(
         "(analysis_requests.component = 'fragment_index' AND NOT {viewer}
@@ -262,14 +281,17 @@ fn analysis_film_part_read_elsewhere_sql(now: &str, node: &str) -> String {
            WHERE part.state = 'queued' AND part.cancel_requested = 0
              AND part.component = 'fragment_index'
              AND part.pipeline_version NOT LIKE 'coordination-contract:%'
-             AND part.updated_at_ms > {now} - {ANALYSIS_PART_READ_HOLD_MS}
+             AND json_extract(place.artifact_json, '$.read_at_ms')
+               > {now} - {ANALYSIS_PART_READ_HOLD_MS}
+             AND json_extract(place.artifact_json, '$.source_attestation.offset')
+               >= {ANALYSIS_PART_READ_MIN_BYTES}
              AND place.owner_node_id <> {node}
              AND NOT EXISTS (SELECT 1 FROM settings
                WHERE key = 'internal.cluster_job_owner_removed.' || place.owner_node_id)
              AND NOT EXISTS (SELECT 1 FROM analysis_source_checkpoints own
                JOIN analysis_requests mine ON mine.request_id = own.request_id
                WHERE own.owner_node_id = {node} AND mine.file_id = part.file_id
-                 AND mine.state = 'queued' AND mine.source_size = part.source_size
+                 AND mine.source_size = part.source_size
                  AND mine.source_mtime = part.source_mtime
                  AND json_extract(own.artifact_json, '$.source_attestation.offset')
                    >= json_extract(place.artifact_json, '$.source_attestation.offset')))

@@ -49692,11 +49692,14 @@ async fn one_node_at_a_time_reads_a_film_for_analysis_on_every_backend() {
 
 /// Between two turns at a film, the node holding the place it was read to is
 /// the one that reads on: others leave it alone, it comes before that node's
-/// older work, and the wait ends at its bound, for a viewer, and for the node
-/// that got further.
+/// older work. A viewer's claim neither waits nor takes that place, the node
+/// that got further reads on, and the wait ends at its bound. A few seconds of
+/// reading hold nobody.
 #[tokio::test]
 async fn a_part_read_film_waits_for_the_node_that_read_it_on_every_backend() {
-    use plurx_core::store::ANALYSIS_PART_READ_HOLD_MS as HOLD;
+    use plurx_core::store::{
+        AnalysisRequest, ANALYSIS_PART_READ_HOLD_MS as HOLD, ANALYSIS_PART_READ_MIN_BYTES,
+    };
     for_each_backend(|store, backend| async move {
         // Two libraries, so the storage readers never decide these claims.
         let (_, film) = seed_file(&store, "part-film").await;
@@ -49746,25 +49749,20 @@ async fn a_part_read_film_waits_for_the_node_that_read_it_on_every_backend() {
                 .await
                 .expect(backend);
         }
-        // One turn: claim the film, save the place reached, hand it back.
-        let turn = |node: &'static str, offset: i64, now: i64| {
+        let gib = ANALYSIS_PART_READ_MIN_BYTES;
+        // Save the place reached and hand the film back.
+        let hand_back = |claimed: AnalysisRequest, offset: i64, now: i64| {
             let store = &store;
             async move {
-                let claimed = store
-                    .claim_analysis_request(node, now, now + 30_000)
-                    .await
-                    .expect(backend)
-                    .unwrap_or_else(|| panic!("{backend}: {node} reads on at {now}"));
-                assert_eq!(claimed.file_id, film, "{backend}: {node}");
                 assert!(store
                     .checkpoint_analysis_source(
                         claimed.clone(),
                         serde_json::json!({"source_attestation": {
-                            "version": 1, "node_id": node,
+                            "version": 1, "node_id": claimed.owner_node_id,
                             "artifact": format!("{}.json", "a".repeat(64)),
                             "offset": offset, "payload_sha256": "c".repeat(64),
                         }}),
-                        now + 1,
+                        now,
                     )
                     .await
                     .expect(backend));
@@ -49772,12 +49770,25 @@ async fn a_part_read_film_waits_for_the_node_that_read_it_on_every_backend() {
                     .retry_analysis_request(
                         &claimed,
                         "foreground_preempted",
+                        now + 1,
                         now + 2,
-                        now + 3,
                         false
                     )
                     .await
                     .expect(backend));
+            }
+        };
+        // One background turn at the film.
+        let turn = |node: &'static str, offset: i64, now: i64| {
+            let (store, hand_back) = (&store, &hand_back);
+            async move {
+                let claimed = store
+                    .claim_analysis_request(node, now, now + 30_000)
+                    .await
+                    .expect(backend)
+                    .unwrap_or_else(|| panic!("{backend}: {node} reads on at {now}"));
+                assert_eq!(claimed.file_id, film, "{backend}: {node} at {now}");
+                hand_back(claimed, offset, now).await;
             }
         };
         let refused = |node: &'static str, now: i64| {
@@ -49793,46 +49804,86 @@ async fn a_part_read_film_waits_for_the_node_that_read_it_on_every_backend() {
                 );
             }
         };
-        turn("node-a", 600, 1_000_000).await;
+        // A viewer wants `target`'s index, and idle `reader` takes the read.
+        let viewed = |target: &'static str, reader: &'static str, now: i64| {
+            let store = &store;
+            let wanted = request(target, film, 0);
+            async move {
+                assert!(store
+                    .join_analysis_viewer(AnalysisViewerInterest {
+                        analysis_request_id: wanted.request_id.clone(),
+                        requested_generation: wanted.requested_generation.clone(),
+                        pipeline_version: wanted.pipeline_version.clone(),
+                        video_identity: wanted.video_identity.clone(),
+                        target_node_id: wanted.target_node_id.clone(),
+                        principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                            user_id: 1,
+                        },
+                        playback_id: format!("part-viewer-{now}"),
+                        now_ms: now,
+                    })
+                    .await
+                    .expect(backend));
+                let claimed = store
+                    .claim_analysis_request_for_capacity(
+                        reader,
+                        Some(wanted.pipeline_version.as_str()),
+                        now + 1,
+                        now + 30_001,
+                        true,
+                        false,
+                        true,
+                        &[],
+                    )
+                    .await
+                    .expect(backend)
+                    .unwrap_or_else(|| panic!("{backend}: a viewer does not wait at {now}"));
+                assert_eq!(claimed.request_id, wanted.request_id, "{backend}");
+                claimed
+            }
+        };
+        let step = 1_000_000;
+        turn("node-a", 6 * gib, step).await;
         // Past every slot the returned reading could still hold.
-        refused("node-b", 2_000_000).await;
+        refused("node-b", 2 * step).await;
+        let held = store
+            .analysis_preparation_observation(&request("node-b", film, 0).request_id, 2 * step)
+            .await
+            .expect(backend)
+            .expect("observation");
+        assert!(held.film_being_read, "{backend}: the wait names its cause");
         // node-a resumes it before older work of its own.
         store
             .enqueue_analysis_request(&request("node-a", older, 1))
             .await
             .expect(backend);
-        turn("node-a", 700, 3_000_000).await;
-        refused("node-b", 4_000_000).await;
+        turn("node-a", 7 * gib, 3 * step).await;
+        refused("node-b", 4 * step).await;
 
-        // The holder never came back: the film is anyone's.
-        let late = 3_000_002 + HOLD;
-        refused("node-b", late - 1).await;
-        turn("node-b", 900, late + 1_000_000).await;
-        // Both have a place now, and only the further one reads on.
-        refused("node-c", late + 2_000_000).await;
-        turn("node-b", 950, late + 3_000_000).await;
-        let waiting = request("node-c", film, 12);
-        assert!(store
-            .join_analysis_viewer(AnalysisViewerInterest {
-                analysis_request_id: waiting.request_id.clone(),
-                requested_generation: waiting.requested_generation.clone(),
-                pipeline_version: waiting.pipeline_version.clone(),
-                video_identity: waiting.video_identity.clone(),
-                target_node_id: waiting.target_node_id.clone(),
-                principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
-                    user_id: 1,
-                },
-                playback_id: "part-viewer".into(),
-                now_ms: late + 4_000_000,
-            })
-            .await
-            .expect(backend));
-        let viewed = store
-            .claim_analysis_request("node-c", late + 4_000_001, late + 4_030_001)
+        // node-b reads node-a's own request for a viewer, from the start. The
+        // viewer leaves, and node-a still holds the further place.
+        let claimed = viewed("node-a", "node-b", 5 * step).await;
+        hand_back(claimed, 2 * gib, 5 * step + 2).await;
+        refused("node-b", 6 * step).await;
+        turn("node-a", 8 * gib, 7 * step).await;
+
+        // For another viewer node-b gets further than node-a's live place.
+        let claimed = viewed("node-b", "node-b", 8 * step).await;
+        hand_back(claimed, 9 * gib, 8 * step + 2).await;
+        turn("node-b", 10 * gib, 9 * step).await;
+        let older_first = store
+            .claim_analysis_request("node-a", 10 * step, 10 * step + 30_000)
             .await
             .expect(backend)
-            .expect("a viewer does not wait for the node that read part of it");
-        assert_eq!(viewed.request_id, waiting.request_id, "{backend}");
+            .expect("node-a has other work");
+        assert_eq!(older_first.file_id, older, "{backend}: node-b reads on");
+
+        // The holder never comes back: after the bound the film is anyone's.
+        let ends = 9 * step + HOLD;
+        refused("node-c", ends - 1).await;
+        // A few seconds of reading keep it from nobody.
+        turn("node-c", gib - 1, ends).await;
+        turn("node-b", 11 * gib, ends + step).await;
     })
     .await;
 }
