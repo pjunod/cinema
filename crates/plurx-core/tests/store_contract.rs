@@ -47742,6 +47742,20 @@ async fn watch_summary_and_progress_rails_match_the_separate_reads_on_every_back
             vec![Some("show-wide.jpg"), None],
             "{backend}: an episode carries its own show's backdrop"
         );
+        let found = store
+            .search_items("Episode", 500)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: search: {error}"));
+        for (episode, backdrop) in [
+            (fixture.episodes[1], Some("show-wide.jpg")),
+            (fixture.second_show_episodes[1], None),
+        ] {
+            let hit = found
+                .iter()
+                .find(|hit| hit.item.id == episode)
+                .unwrap_or_else(|| panic!("{backend}: search finds episode {episode}"));
+            assert_eq!(hit.show_backdrop.as_deref(), backdrop, "{backend}: search");
+        }
         let rails = store
             .progress_rails(fixture.user, 20)
             .await

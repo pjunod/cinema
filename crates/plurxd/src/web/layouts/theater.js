@@ -174,9 +174,9 @@ function theaterHeroHtml(pick){
   // reach for `poster` first, which is a 2:3 image and the WRONG picture for a
   // 21:9 band — and on the cards below it is already being loaded at card
   // size, so using it here would be a second full-resolution decode of an
-  // image the page has in another size. One URL, one request, and it is the
-  // same URL the item's own detail page uses, so clicking through is a cache
-  // hit rather than a fresh load.
+  // image the page has in another size. One URL, one request, and the item's
+  // own backdrop is the same URL its detail page uses, so clicking through is
+  // a cache hit rather than a fresh load.
   //
   // An episode has no backdrop of its own, so the server sends its show's
   // beside it, as it sends the season's poster for the cards below.

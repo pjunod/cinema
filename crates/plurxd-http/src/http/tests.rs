@@ -21756,6 +21756,16 @@ async fn home_and_search_send_an_episode_its_shows_backdrop() {
     }
     let movie = card(&hubs, "recently_added", seeded.movie);
     assert!(movie.get("show_backdrop").is_none(), "{movie}");
+
+    let (status, found) = call(&app, get("/api/v1/search?q=target", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let episode = card(&found, "results", seeded.ep);
+    assert_eq!(
+        episode["show_backdrop"],
+        format!("/api/v1/images/show-wide.jpg?v={}", episode["updated_at"]),
+        "search"
+    );
+    assert!(episode["backdrop"].is_null(), "{episode}");
 }
 
 #[tokio::test]
