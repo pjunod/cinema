@@ -2060,6 +2060,8 @@ async fn plan_preparation_with_candidate(
     .then_some(selection.subtitle.track)
     .flatten();
     let body = CreateSession {
+        shared_link: None,
+        shared_max_kbps: None,
         // A server-built successor never reads the per-start caps token from
         // the retained caps: it is muxed here, and `preserve_prepared_audio`
         // carries a split predecessor's alternates onto a successor copy.
