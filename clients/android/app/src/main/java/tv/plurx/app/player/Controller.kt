@@ -6527,18 +6527,6 @@ class Controller internal constructor(
     }
 
     /**
-     * Is this create refusal the fixture's `create_503_not_yet` row (M5)?
-     *
-     * The server's own code is what says so. A bodiless 503 is not a "still
-     * building" answer — it is a 503 nobody explained — and retrying one would
-     * be guessing.
-     */
-    private fun createIsStillBuilding(failure: Throwable): Boolean {
-        val code = (failure as? RefusalException)?.code ?: return false
-        return code in CreateRetry.codes
-    }
-
-    /**
      * A create refusal as a contract source id.
      *
      * The VOD refusals have their own terminal rows, and 401/403 keeps its Sign
