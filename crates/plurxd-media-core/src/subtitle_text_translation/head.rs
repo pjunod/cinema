@@ -15,7 +15,7 @@ use plurx_core::{domain::MediaFile, store::subtitle_translation::TranslationCue}
 use std::{
     collections::BTreeMap,
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{atomic::AtomicUsize, Arc},
     time::{Duration, Instant},
 };
@@ -25,6 +25,9 @@ use tokio_util::sync::CancellationToken;
 const SPAN_SECONDS: i64 = 60;
 /// How far ahead of the viewer the head runs before it pauses.
 const AHEAD_MS: i64 = 180_000;
+/// With less than this read ahead, a read asks as the viewer's own work, which
+/// background work makes room for. Beyond it, it only takes what is spare.
+const SOON_MS: i64 = 30_000;
 const SLICE: usize = 8;
 const PAUSE: Duration = Duration::from_secs(2);
 /// How long one read waits for a CPU thread.
@@ -72,7 +75,7 @@ where
     let translated = AtomicUsize::new(0);
     run(
         playhead,
-        |anchor| read(state, file, index, anchor, span),
+        |anchor, soon| read(state, file, index, anchor, span, soon),
         |cues| {
             let first = translated.load(std::sync::atomic::Ordering::Relaxed) == 0;
             translate(state, Arc::clone(&bundle), cues, first, &cancel)
@@ -106,7 +109,7 @@ async fn run<P, PF, R, RF, T, TF>(
 where
     P: Fn() -> PF,
     PF: Future<Output = Result<Option<i64>, String>>,
-    R: Fn(i64) -> RF,
+    R: Fn(i64, bool) -> RF,
     RF: Future<Output = Result<Vec<TextCue>, String>>,
     T: Fn(Vec<TextCue>) -> TF,
     TF: Future<Output = Result<Vec<TextCue>, String>>,
@@ -115,6 +118,7 @@ where
     // The unbroken stretch already read around the viewer.
     let (mut from, mut to) = (0, 0);
     let mut failures = 0;
+    let mut waited = false;
     while failures < ATTEMPTS {
         let at = match playhead().await {
             Ok(Some(at)) => at,
@@ -169,7 +173,7 @@ where
             tokio::time::sleep(PAUSE).await;
             Ok(())
         } else {
-            read(to / 1_000).await.map(|cues| {
+            read(to / 1_000, to - at < SOON_MS).await.map(|cues| {
                 for cue in cues {
                     lines
                         .entry((cue.start_ms, cue.end_ms, cue.text))
@@ -182,6 +186,9 @@ where
             Ok(()) => failures = 0,
             // A busy server is a wait: nothing is wrong with the track.
             Err(why) if why == NO_CAPACITY || crate::subtitles::is_sidecar_pending_error(&why) => {
+                if !std::mem::replace(&mut waited, true) {
+                    tracing::info!(why, "provisional subtitle lines wait for the server");
+                }
                 tokio::time::sleep(PAUSE).await;
             }
             Err(why) => {
@@ -209,23 +216,53 @@ async fn read(
     index: i64,
     anchor_seconds: i64,
     span_seconds: i64,
+    soon: bool,
 ) -> Result<Vec<TextCue>, String> {
-    tokio::fs::create_dir_all(state.subs_dir)
+    let access = state.source.open_access();
+    crate::source_custody::with_request(
+        access.foreground_source_request(file, "subtitle-text-head"),
+        read_window(
+            state.subs_dir,
+            access.flight_admission().cloned(),
+            file,
+            index,
+            anchor_seconds,
+            span_seconds,
+            soon,
+        ),
+    )
+    .await
+}
+
+pub(crate) async fn read_window(
+    subs_dir: &Path,
+    admission: Option<crate::subtitle_source::FlightAdmission>,
+    file: &MediaFile,
+    index: i64,
+    anchor_seconds: i64,
+    span_seconds: i64,
+    soon: bool,
+) -> Result<Vec<TextCue>, String> {
+    tokio::fs::create_dir_all(subs_dir)
         .await
         .map_err(|error| error.to_string())?;
-    let scratch = Scratch(
-        state
-            .subs_dir
-            .join(format!(".tmp-{}.vtt", uuid::Uuid::new_v4())),
-    );
-    let access = state.source.open_access();
-    let window = crate::source_custody::with_request(
-        access.foreground_source_request(file, "subtitle-text-head"),
-        crate::subtitles::extract_vtt_window(&scratch.0, file, index, anchor_seconds, span_seconds),
-    );
-    match access.flight_admission().cloned() {
+    let scratch = Scratch(subs_dir.join(format!(".tmp-{}.vtt", uuid::Uuid::new_v4())));
+    let window =
+        crate::subtitles::extract_vtt_window(&scratch.0, file, index, anchor_seconds, span_seconds);
+    match admission {
         Some(admission) => {
-            crate::subtitles::with_companion_steps(admission, CPU_WAIT, window).await?;
+            let admissions = admission.admissions().clone();
+            let read = if soon {
+                crate::subtitles::with_viewer_steps(admission, CPU_WAIT, window).await
+            } else {
+                crate::subtitles::with_companion_steps(admission, CPU_WAIT, window).await
+            };
+            read.map_err(|why| {
+                // What was in the way, for the node log.
+                let threads = admissions.software_in_use();
+                let waiting = admissions.live_is_waiting();
+                format!("{why} ({threads} threads in use, a viewer waiting: {waiting})")
+            })?;
         }
         None => window.await?,
     }
@@ -304,6 +341,7 @@ mod tests {
     #[derive(Default)]
     struct Seen {
         reads: Mutex<Vec<i64>>,
+        soon: Mutex<Vec<bool>>,
         slices: Mutex<Vec<Vec<i64>>>,
         published: Mutex<Vec<i64>>,
         gave_up: bool,
@@ -326,8 +364,9 @@ mod tests {
         let next = || turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let gave_up = run(
             || std::future::ready(positions.get(next()).cloned().unwrap_or(Ok(None))),
-            |anchor| {
+            |anchor, soon| {
                 seen.reads.lock().expect("reads").push(anchor);
+                seen.soon.lock().expect("soon").push(soon);
                 let refuse = failing
                     .fetch_update(
                         std::sync::atomic::Ordering::Relaxed,
@@ -362,6 +401,11 @@ mod tests {
     async fn the_first_read_is_at_the_playhead_and_the_head_stays_a_little_ahead() {
         let seen = watch(vec![302_500; 30], 0).await;
         assert_eq!(*seen.reads.lock().expect("reads"), [302, 362, 422, 482]);
+        assert_eq!(
+            *seen.soon.lock().expect("soon"),
+            [true, false, false, false],
+            "only the lines the viewer needs now ask others to make room"
+        );
         let slices = seen.slices.lock().expect("slices");
         assert_eq!(
             slices[0],
