@@ -527,6 +527,7 @@ jobs:
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true')
     # Use the approved fleet image and heavy label class from the main fast
     # lane. Fresh Firecracker workers pull this pinned image from the fleet registry.
+    # CARGO_BUILD_JOBS is derived from the container limits the first step verifies.
     runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:6c84c1b2165eeefc84dd3b69414db6f04a0f3c59ab578943c26dc64364471bbb
@@ -535,8 +536,6 @@ jobs:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "1"
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -581,12 +580,17 @@ jobs:
           rustc --version | grep -F 'rustc 1.97.1 '
           cargo clippy --version
           node --version | grep -Fx 'v22.23.4'
+      - name: Size Cargo parallelism from the container's limits
+        run: python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV"
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:
           lane: rust-compile
       - name: Compile every Rust target without executing tests
         run: make effort-rust-check
+      - name: Report the build's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         # This lane answers one narrow question: does the app compile? Cache

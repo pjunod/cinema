@@ -238,6 +238,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     SIZED_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
                             (".forgejo/workflows/lint.yml", "lint"),
                             (".forgejo/workflows/effort-ci.yml", "rust_compile"),
+                            (".forgejo/workflows/ci.yml", "rust_compile"),
                             (".forgejo/workflows/rust-gate-image.yml", "probe"),
                             (".forgejo/workflows/rust-units.yml", "rust_units_archive"),
                             (".forgejo/workflows/rust-units.yml", "rust_units_baseline")})
