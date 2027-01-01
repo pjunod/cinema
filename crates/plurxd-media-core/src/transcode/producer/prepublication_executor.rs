@@ -1143,15 +1143,20 @@ async fn classify_successful_transcode_exit(
             if let (Some(collection), Some(playlist)) = (&session.rolling_collection, bytes.as_deref()) {
                 let copy_measurement = session.copy_output_measurement.lock().expect("copy observation lock").clone();
                 let inventory = match copy_measurement {
-                    Some(measurement) => measurement.lock().ok().and_then(|measurement| measurement.complete_inventory(playlist)),
-                    None => session.upload.as_ref().and_then(|upload| upload.observed_complete_inventory()),
+                    Some(measurement) => measurement.lock().ok().and_then(|measurement| measurement.complete_inventory(playlist))
+                        .ok_or("the playlist and the copied objects do not match"),
+                    None => session.upload.as_ref().ok_or("this session has no upload endpoint")
+                        .and_then(|upload| upload.observed_complete_inventory()),
                 };
-                if let Some(inventory) = inventory {
-                    let _ = collection.finish(inventory, playlist, probe.producer_attempt).await;
+                match inventory {
+                    Ok(inventory) => { let _ = collection.finish(inventory, playlist, probe.producer_attempt).await; }
+                    // The exit is classified once, so nothing finishes this
+                    // collection later: release its links and allowance now.
+                    Err(reason) => collection.refuse(reason),
                 }
             }
         } else if let Some(collection) = &session.rolling_collection {
-            collection.refuse();
+            collection.refuse("the finished output's duration is unverified");
         }
     }
     tracing::info!(

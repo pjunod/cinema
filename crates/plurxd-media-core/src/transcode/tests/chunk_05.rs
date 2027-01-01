@@ -2303,7 +2303,7 @@ async fn abandon_releases_links_while_session_alive() {
     let collection = session.rolling_collection.as_ref().expect("collection");
     let directory = collection.directory_for_test();
     d3_wait_for_links(&directory).await;
-    collection.abandon();
+    collection.abandon("test");
     // A published link can still hold the capture gate. Collection is
     // deferred until that owned capture settles, even with a live session.
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -2344,7 +2344,7 @@ async fn abandon_is_a_no_op_once_published() {
         .rolling_collection
         .as_ref()
         .expect("collection")
-        .abandon();
+        .abandon("test");
     manager.vod.maintain().await;
     assert!(
         manager.vod.acquire_rolling_output(production).is_some(),
@@ -2391,7 +2391,7 @@ async fn capture_racing_abandon_leaves_no_link() {
         .await
         .expect("join")
         .expect("the capture reached its link");
-    collection.abandon();
+    collection.abandon("test");
     assert!(collection.abandoned());
     manager.vod.maintain().await;
     assert!(
@@ -2426,7 +2426,7 @@ async fn captures_behind_a_slow_link_are_queued_and_published() {
         .rolling_collection
         .as_ref()
         .expect("session collection")
-        .abandon();
+        .abandon("test");
     let production = session.rolling_provenance.as_ref().expect("production");
     let collection = manager
         .vod
@@ -2623,7 +2623,7 @@ async fn an_abandoned_artifact_does_not_block_the_queue_behind_it() {
         .expect("second collection");
     let directory = collection.directory_for_test();
     d3_wait_for_links(&directory).await;
-    collection.abandon();
+    collection.abandon("test");
     manager.vod.maintain().await;
     assert!(
         !directory.exists(),
