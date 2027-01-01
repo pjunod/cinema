@@ -379,6 +379,9 @@ pub struct ResourceOwnershipDto {
     pub unreconciled_custody: Option<bool>,
     /// Rows of ended work, which `unreconciled_custody` leaves out.
     pub ended_custody: Option<plurx_core::adaptive_resources::runtime::EndedCustodyDiagnostics>,
+    /// Whether startup found a cgroup root for finite producers, and why not.
+    pub producer_containment:
+        Option<plurx_core::adaptive_resources::runtime::ProducerContainmentDiagnostics>,
     pub accounting: Option<plurx_core::adaptive_resources::LedgerSnapshot>,
     pub history: Option<plurx_core::resource_history::HistoryDiagnostics>,
     pub planning: Option<plurx_core::adaptive_resources::runtime::PlanningOwnershipDiagnostics>,
@@ -396,6 +399,7 @@ impl ResourceOwnershipDto {
                 scope,
                 unreconciled_custody: None,
                 ended_custody: None,
+                producer_containment: None,
                 accounting: None,
                 history: None,
                 planning: None,
@@ -405,6 +409,7 @@ impl ResourceOwnershipDto {
         };
         let unreconciled_custody = Some(runtime.has_unreconciled_custody());
         let ended_custody = Some(runtime.ended_custody());
+        let producer_containment = runtime.producer_containment();
         #[cfg(target_os = "linux")]
         let local_direct_service = state.transcode.local_direct_service(Instant::now());
         #[cfg(not(target_os = "linux"))]
@@ -415,6 +420,7 @@ impl ResourceOwnershipDto {
                 scope,
                 unreconciled_custody,
                 ended_custody,
+                producer_containment,
                 accounting: Some(accounting),
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
@@ -426,6 +432,7 @@ impl ResourceOwnershipDto {
                 scope,
                 unreconciled_custody,
                 ended_custody,
+                producer_containment,
                 accounting: None,
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
@@ -3042,12 +3049,9 @@ async fn settings_dto(
     // *enabled* on all three.
     let offline_enabled =
         plurx_core::store::stored_switch(setting(keys::OFFLINE_ENABLED).as_deref(), true);
-    // Read exactly the way `TranscodeManager::num_setting` reads them, zero
-    // included. A stored zero is a real answer for the hardware cap — "this
-    // GPU is doing something else" — and the admission path already honours
-    // it, so coercing it to the default here would make the page report
-    // capacity a node does not have. Anything the reader would fall back on,
-    // this falls back on too.
+    // The stored numbers, zero included: a stored zero is a real answer for
+    // the hardware cap ("this GPU is doing something else"). Under Automatic
+    // the number is kept only for older releases and admission ignores it.
     let transcode_stored = |value: Option<String>, default: usize| {
         value
             .and_then(|value| value.trim().parse::<i64>().ok())

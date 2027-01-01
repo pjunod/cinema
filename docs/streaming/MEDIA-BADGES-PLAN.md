@@ -416,7 +416,7 @@ The state, the pure function, the chip, the panel row — in that order.
    `hdrChip(PLAYER.source)`. Detail-page `specBadges` stays source-only
    (M5 owns pre-play dimming).
 6. **Info panel row.** In the Output section (~5010), before "Dropped":
-   `Dynamic range · Dolby Vision (rendering)` / `HDR10 — Dolby Vision
+   `Dynamic range · Dolby Vision (delivered)` / `HDR10 — Dolby Vision
    removed for this browser` / `SDR (tone-mapped from HDR10)` — build the
    sentence from the same pure function's parts.
 7. **Tests, per the Rust-gate-is-blind rule.** The gate cannot see this

@@ -3052,8 +3052,7 @@ fn compatibility_finite_budget_contains_native_audio_and_video_peak_and_changes_
 /// M2 (Linux player plan §3.3): a 12-thread worker debited a GPU-decoded FEL
 /// graph as if its renderer ran eight software decoder threads, so the
 /// reconstructed Profile 8.1 (and FEL HDR10-E) was unadmittable there:
-/// "DV processing needs 15 CPU threads (10 renderer, 5 encoder) and this
-/// server's software encoder budget is 11".
+/// it needed 15 CPU threads (10 renderer, 5 encoder) of a budget of 11.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_gpu_decoded_fel_graph_fits_a_twelve_thread_worker() {

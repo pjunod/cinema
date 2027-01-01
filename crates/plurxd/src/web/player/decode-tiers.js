@@ -1716,7 +1716,7 @@ async function checkAudioRoute(p){
   // is whether the output changed, so ask it of the engine the claim names.
   const transport=local?null:p.audioClaimTransport||plannedHlsTransport(hevcCopy);
   const acodec=local?PLAY_CAPS.acodec:browserAudioCodecs(transport);
-  const current=browserAudioSinks(acodec, browserOutputChannelsCached(), transport, p.heightRenderFailedFile!==p.fileId);
+  const current=browserAudioSinks(acodec, browserOutputChannelsCached(), transport, !heightRenderFailed(p,p.fileContext??p.fileId));
   const incumbent=p.capsSnapshot||null, sessionId=p.sessionId||null;
   const pendingOpen=!!(p.pendingOpenAttempt&&PLAY_OPEN_GATE.current(p.pendingOpenAttempt));
   const localAttachment=local&&p.started&&!p.sharedDirect&&!p.pendingMediaChange&&
@@ -1790,8 +1790,8 @@ async function checkAudioRoute(p){
 // the lossless bed. Once per film, so a failure of the bed is handled as ever.
 // Resolves false when this session was not a height render, or did not reopen.
 async function replaceFailedHeightRender(p){
-  if(!p||PLAYER!==p||p.heightRenderFailedFile===p.fileId||!playbackHeightRender(p)) return false;
-  p.heightRenderFailedFile=p.fileId;
+  if(!p||PLAYER!==p||heightRenderFailed(p,p.fileContext??p.fileId)||!playbackHeightRender(p)) return false;
+  p.heightRenderFailedFile=playbackFileContextForPlayer(p).file_base;
   clientLog(Object.assign({level:"warn",event:"height_render_failed",
     message:"the 7.1.4 render failed; reopening with the lossless bed"},playbackContext()));
   return checkAudioRoute(p);

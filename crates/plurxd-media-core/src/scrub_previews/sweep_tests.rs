@@ -482,8 +482,17 @@ async fn stopped_after_a_sheet(fixture: &mut Fixture) -> PathBuf {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         stop.cancel();
+        std::future::pending::<()>().await
     };
-    tokio::join!(fixture.sweep.turn(&stop), sheet_written);
+    let turns = async {
+        while !stop.is_cancelled() {
+            fixture.sweep.turn(&stop).await;
+        }
+    };
+    tokio::select! {
+        () = turns => {}
+        () = sheet_written => {}
+    }
     let build = fixture.sweep.build.as_ref().expect("kept for the next run");
     assert!(build.stored.manifest.ready_tiles > 0);
     build.dir.clone()

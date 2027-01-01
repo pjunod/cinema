@@ -1,0 +1,8 @@
+# The range row was labelled "Rendered as", though no client observes what the screen renders.
+[[fixes]]
+id = "player.range-row-claims-only-delivery"
+commits = ["80fe879bc58742c6e3cbc384357c6247422b5d15"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = 'return "\(long) (delivered)"'
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "testDynamicRangePanelRowExplainsWhyTheGradeChanged"
