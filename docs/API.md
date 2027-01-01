@@ -2731,8 +2731,9 @@ it never holds server text. An older server sends no header.
 | `start_infrastructure` | a file, proof or encoder this start needs was not available |
 | `ingress_authority_lost` / `owner_authority_lost` | the server that took the request, or the one preparing the media, lost its authority to serve |
 | `no_eligible_worker` / `placement_deadline` | no server could take the start, or choosing one took too long |
-| `worker_unreachable` / `worker_contract_invalid` / `worker_activation_failed` | the chosen server did not answer, answered unusably, or did not confirm the session |
-| `adaptive_preparation` / `origin_capacity` | the chosen server could not prepare the media, or its reserved resources were not available |
+| `worker_unreachable` / `worker_refused` | the chosen server did not answer in time, or answered and refused or failed the start |
+| `worker_contract_invalid` / `worker_activation_failed` | the chosen server's answer was unusable, or it did not confirm the session |
+| `adaptive_preparation` / `origin_capacity` | the media could not be prepared on a chosen server in time, or the start's reserved resources were not available |
 | `owner_assignment_lost` / `activation_reconciling` / `replay_not_current` | the session's owner changed, its activation was still being settled, or an earlier answer to this request was no longer current |
 | `shared_cache_changed` / `response_publication` | the cache entry changed, or the finished start could not be published |
 | `unclassified` | the refusing step names no cause yet |

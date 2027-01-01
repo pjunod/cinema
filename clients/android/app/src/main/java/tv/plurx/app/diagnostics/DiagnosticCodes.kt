@@ -600,6 +600,7 @@ internal object DiagnosticCodes {
         "unclassified",
         "worker_activation_failed",
         "worker_contract_invalid",
+        "worker_refused",
         "worker_unreachable",
     )
 }

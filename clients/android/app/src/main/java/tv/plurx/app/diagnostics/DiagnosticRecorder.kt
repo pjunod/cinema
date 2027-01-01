@@ -129,7 +129,7 @@ internal class DiagnosticRecorder(
             if (!history() && reproduction == null || auth != null && auth != generation || sequence == ULong.MAX_VALUE) return false
             val kept = facts.filter { (key, value) ->
                 (key != "terminal_cause" || (domain == "producer" && kind == "terminal")) &&
-                    (key != "start_cause" || "code" in facts) &&
+                    (key != "start_cause" || facts["code"]?.let { DiagnosticFields.allowed("code", it) } == true) &&
                     DiagnosticFields.allowed(key, value)
             }
             val event = DiagnosticEvent(run, (++sequence).toString(), DiagnosticFields.utc(), (monotonic() - started).coerceIn(0,604800000), domain, kind,

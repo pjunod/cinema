@@ -8,8 +8,8 @@ use plurx_core::error::StoreError;
 use serde_json::json;
 
 #[cfg(target_os = "linux")]
-pub static ADAPTIVE_ORIGIN_UNAVAILABLE_JSON: [u8; 68] =
-    *br#"{"error":"adaptive origin error response exceeded its paid storage"}"#;
+pub static ADAPTIVE_ORIGIN_UNAVAILABLE_JSON: [u8; 92] =
+    *br#"{"code":"media_owner_transition","message":"the start answer exceeded its reserved storage"}"#;
 
 /// Why a start was refused before it had a session, for a refusal whose code
 /// covers several causes. Closed words only, never the server's text: the
@@ -19,7 +19,7 @@ pub static ADAPTIVE_ORIGIN_UNAVAILABLE_JSON: [u8; 68] =
 pub enum StartCause {
     /// The activation's outcome was not known yet.
     ActivationReconciling,
-    /// The chosen server could not prepare the media within its reservation.
+    /// The media could not be prepared on a chosen server in time.
     AdaptivePreparation,
     /// The server that took the request lost its authority to serve.
     IngressAuthorityLost,
@@ -49,7 +49,9 @@ pub enum StartCause {
     WorkerActivationFailed,
     /// The chosen server's answer was unusable.
     WorkerContractInvalid,
-    /// The chosen server could not be reached.
+    /// The chosen server answered, but refused or failed the start.
+    WorkerRefused,
+    /// The chosen server could not be reached or did not answer in time.
     WorkerUnreachable,
 }
 
@@ -72,6 +74,7 @@ impl StartCause {
             Self::Unclassified => "unclassified",
             Self::WorkerActivationFailed => "worker_activation_failed",
             Self::WorkerContractInvalid => "worker_contract_invalid",
+            Self::WorkerRefused => "worker_refused",
             Self::WorkerUnreachable => "worker_unreachable",
         }
     }
@@ -200,6 +203,8 @@ impl ApiError {
             | ApiError::TypedRetry { code, .. }
             | ApiError::TypedDetail { code, .. } => Some(code),
             ApiError::StartRefused { .. } => Some(START_REFUSED_CODE),
+            #[cfg(target_os = "linux")]
+            ApiError::AdaptiveOriginUnavailable => Some(START_REFUSED_CODE),
             ApiError::FiniteMaterialization(failure) => Some(failure.code()),
             #[cfg(target_os = "linux")]
             ApiError::AdaptiveOrigin { code, .. } => *code,
@@ -406,7 +411,10 @@ impl ApiError {
             // constructing another Json body would create unprotected heap.
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/json"),
+                    (axum::http::header::RETRY_AFTER, "1"),
+                ],
                 bytes::Bytes::from_static(&ADAPTIVE_ORIGIN_UNAVAILABLE_JSON),
             )
                 .into_response();
@@ -555,7 +563,7 @@ impl From<StoreError> for ApiError {
 mod start_refusal_tests {
     use super::*;
 
-    const ALL: [StartCause; 17] = [
+    const ALL: [StartCause; 18] = [
         StartCause::ActivationReconciling,
         StartCause::AdaptivePreparation,
         StartCause::IngressAuthorityLost,
@@ -572,6 +580,7 @@ mod start_refusal_tests {
         StartCause::Unclassified,
         StartCause::WorkerActivationFailed,
         StartCause::WorkerContractInvalid,
+        StartCause::WorkerRefused,
         StartCause::WorkerUnreachable,
     ];
 

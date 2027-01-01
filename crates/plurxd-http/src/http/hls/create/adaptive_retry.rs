@@ -284,6 +284,10 @@ impl AdaptiveOriginContext {
 fn held(message: &str) -> ApiError {
     ApiError::ServiceUnavailable(message.to_owned())
 }
+/// The Store never said whether it did this. Nothing else is at fault.
+fn store_silent(message: &str) -> ApiError {
+    super::start_refused(StartCause::StoreUnavailable, message)
+}
 
 async fn current_status(
     state: &AppState,
@@ -297,7 +301,7 @@ async fn current_status(
             .adaptive_request_status(&binding.key, &binding.principal),
     )
     .await
-    .map_err(|_| held("adaptive status exceeded the original deadline"))?
+    .map_err(|_| store_silent("adaptive status exceeded the original deadline"))?
     .map_err(|error| session_store_error("reading original adaptive request", error))?;
     if let Some(status) = &status {
         status
@@ -396,7 +400,7 @@ pub(super) async fn claim_original(
     let mut unknown_answers = 0;
     loop {
         if tokio::time::Instant::now() >= deadline {
-            return Err(held("adaptive Claim remains unknown at original deadline").into());
+            return Err(store_silent("adaptive Claim remains unknown at original deadline").into());
         }
         let answer = tokio::time::timeout_at(
             deadline,
@@ -460,7 +464,9 @@ pub(super) async fn claim_original(
             Ok(Err(_)) | Err(_) => {
                 unknown_answers += 1;
                 if unknown_answers >= 2 {
-                    return Err(held("adaptive Claim acknowledgement remains unknown").into());
+                    return Err(
+                        store_silent("adaptive Claim acknowledgement remains unknown").into(),
+                    );
                 }
                 // Replay the identical operation, payload, clock and identities.
             }
@@ -677,7 +683,9 @@ pub(super) async fn fence_original(
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline || !applications.take() {
-            return Err(held("adaptive Fence acknowledgement remains unknown"));
+            return Err(store_silent(
+                "adaptive Fence acknowledgement remains unknown",
+            ));
         }
         let fence = original.fence.as_ref().expect("same retained Fence");
         let answer =

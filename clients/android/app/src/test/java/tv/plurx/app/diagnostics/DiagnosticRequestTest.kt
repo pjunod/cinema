@@ -86,6 +86,13 @@ class DiagnosticRequestTest {
         }
     }
 
+    @Test fun aCauseNeverOutlivesACodeTheRecorderDropped() {
+        recorder.record("network", "request", mapOf("route" to JsonPrimitive("playback"), "status" to JsonPrimitive(503),
+            "code" to JsonPrimitive("CANARY_CODE"), "start_cause" to JsonPrimitive("store_unavailable")))
+        val event = recorder.freeze().events.single()
+        assertTrue(event.valid()); assertNull(event.facts["code"]); assertNull(event.facts["start_cause"])
+    }
+
     @Test fun refusedLiveTvStartNamesItsRouteAndTypedCode() = runBlocking {
         val api = LiveTvApi(origin, "fixture-viewer")
         answer = { 503 to """{"code":"drm_unsupported","message":"CANARY_CHANNEL is encrypted"}""" }

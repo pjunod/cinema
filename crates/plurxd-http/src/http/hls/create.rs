@@ -126,7 +126,7 @@ fn clone_origin_activation(
     {
         return Err(start_refused(
             StartCause::OriginCapacity,
-            "adaptive origin activation actual copy capacities exceed the paid partition".into(),
+            "adaptive origin activation actual copy capacities exceed the paid partition",
         ));
     }
     #[cfg(not(target_os = "linux"))]
@@ -671,11 +671,12 @@ fn clone_adaptive_origin_recipe(
         .and_then(|n| n.checked_add(std::mem::size_of::<RemoteStartRequest>()))
         .is_none_or(|n| n > plurx_core::adaptive_resources::runtime::attempt_root::ENVELOPE_BYTES)
     {
-        return Err(ApiError::ServiceUnavailable(
-            "adaptive origin recipe actual capacities exceed its paid partition".into(),
+        return Err(start_refused(
+            StartCause::OriginCapacity,
+            "adaptive origin recipe actual capacities exceed its paid partition",
         ));
     }
-    let funding = reserve().map_err(ApiError::ServiceUnavailable)?;
+    let funding = reserve().map_err(|error| start_refused(StartCause::OriginCapacity, error))?;
     Ok(FundedOriginRecipe {
         recipe: recipe.clone(),
         funding,
@@ -776,9 +777,17 @@ pub(super) async fn prepare_adaptive_origin(
                     ),
                 )
                 .await
-                .map_err(|_| ApiError::ServiceUnavailable("adaptive source scope deadline".into()))?
+                .map_err(|_| {
+                    start_refused(
+                        StartCause::StoreUnavailable,
+                        "adaptive source scope deadline",
+                    )
+                })?
                 .map_err(|error| {
-                    ApiError::ServiceUnavailable(format!("reading adaptive source scope: {error}"))
+                    start_refused(
+                        StartCause::StoreUnavailable,
+                        format!("reading adaptive source scope: {error}"),
+                    )
                 })?
                 .ok_or_else(|| {
                     ApiError::ServiceUnavailable("adaptive source scope is unavailable".into())
@@ -893,8 +902,9 @@ pub(super) async fn prepare_adaptive_origin(
                 adaptive_retry::record_worker_failure(
                     owner_node_id,
                     match error.code() {
-                        Some(code) => code,
-                        None => "Prepare did not complete on the worker",
+                        // A named cause is this start's, not a worker's answer.
+                        Some(code) if error.start_cause().is_none() => code,
+                        _ => "Prepare did not complete on the worker",
                     },
                 );
             }
@@ -6463,7 +6473,7 @@ async fn create_with_purpose_attempt(
                 .await
                 .map_err(|_| {
                     start_refused(
-                        StartCause::ReplayNotCurrent,
+                        StartCause::StoreUnavailable,
                         "resolved media-session replay freshness check timed out".to_owned(),
                     )
                 })?
@@ -6576,7 +6586,7 @@ async fn create_with_purpose_attempt(
                     .await
                     .map_err(|_| {
                         start_refused(
-                            StartCause::ReplayNotCurrent,
+                            StartCause::StoreUnavailable,
                             "media-session replay publication exceeded its fixed deadline"
                                 .to_owned(),
                         )
@@ -7114,7 +7124,7 @@ async fn create_with_purpose_attempt(
         if owner_candidates.is_empty() {
             return Err(start_refused(
                 StartCause::NoEligibleWorker,
-                "no eligible worker advertises exact FEL preparation".into(),
+                "no eligible worker advertises exact FEL preparation",
             ));
         }
     }
@@ -7279,7 +7289,7 @@ async fn create_with_purpose_attempt(
                     .map_err(|_| {
                         start_refused(
                             StartCause::PlacementDeadline,
-                            "adaptive worker quote exceeded the original placement deadline".into(),
+                            "adaptive worker quote exceeded the original placement deadline",
                         )
                     })?
                 }
@@ -7402,14 +7412,14 @@ async fn create_with_purpose_attempt(
                     .ok_or_else(|| {
                         start_refused(
                             StartCause::OriginCapacity,
-                            "adaptive origin response funding is absent".into(),
+                            "adaptive origin response funding is absent",
                         )
                     })?
                     .fork_origin()
                     .map_err(|_| {
                         start_refused(
                             StartCause::OriginCapacity,
-                            "adaptive origin response handoff refused".into(),
+                            "adaptive origin response handoff refused",
                         )
                     })?,
             );
@@ -7423,7 +7433,7 @@ async fn create_with_purpose_attempt(
         if adaptive_context.is_some() {
             last_error = Some(start_refused(
                 StartCause::NoEligibleWorker,
-                "adaptive request has no further eligible quoted worker".into(),
+                "adaptive request has no further eligible quoted worker",
             ));
             continue;
         }
@@ -7556,7 +7566,7 @@ async fn create_with_purpose_attempt(
                     if let Err(error) =
                         super::start_plan::confirm_unbound_remote(&state.applied, plan).await
                     {
-                        last_error = Some(error);
+                        last_error = Some(refused_at(StartCause::StoreUnavailable, error));
                         break;
                     }
                 }
@@ -7700,8 +7710,17 @@ async fn create_with_purpose_attempt(
                     Err(create_still_starting(HARDWARE_CUTOFF_EXPIRED))
                 }
                 Err(crate::media_sessions::RemoteStartFailure::Transport(error)) => {
+                    use crate::http::peer_transport::PeerTransportError as Peer;
+                    let cause = match error {
+                        Peer::Unreachable | Peer::TimedOut | Peer::LocalUnavailable => {
+                            StartCause::WorkerUnreachable
+                        }
+                        Peer::AuthenticationRefused(_)
+                        | Peer::UnauthenticatedStatus(_)
+                        | Peer::InvalidResponse => StartCause::WorkerRefused,
+                    };
                     Err(start_refused(
-                        StartCause::WorkerUnreachable,
+                        cause,
                         format!("media worker {candidate} could not start the session: {error:?}"),
                     ))
                 }
@@ -7848,7 +7867,7 @@ async fn create_with_purpose_attempt(
         {
             return Err(start_refused(
                 StartCause::OriginCapacity,
-                "adaptive origin decoded recipe exceeds its actual capacity partition".into(),
+                "adaptive origin decoded recipe exceeds its actual capacity partition",
             ));
         }
         if parsed.request.is_exact_adaptive_fel() {
@@ -7979,7 +7998,7 @@ async fn create_with_purpose_attempt(
             }
             Err(_) => {
                 return Err(start_refused(
-                    StartCause::OwnerAssignmentLost,
+                    StartCause::StoreUnavailable,
                     "session ownership assignment timed out".to_owned(),
                 ));
             }
@@ -8258,7 +8277,7 @@ async fn create_with_purpose_attempt(
     {
         return Err(start_refused(
             StartCause::OriginCapacity,
-            "adaptive origin activation actual capacities exceed its paid copy partition".into(),
+            "adaptive origin activation actual capacities exceed its paid copy partition",
         ));
     }
     // Actual adapter holders are: original activation, publication copy,
@@ -8309,7 +8328,7 @@ async fn create_with_purpose_attempt(
         }) {
             return Err(start_refused(
                 StartCause::OriginCapacity,
-                "adaptive origin activation frame exceeds its paid partition".into(),
+                "adaptive origin activation frame exceeds its paid partition",
             ));
         }
         let activation_state = state.clone();
@@ -8327,7 +8346,7 @@ async fn create_with_purpose_attempt(
         {
             return Err(start_refused(
                 StartCause::OriginCapacity,
-                "adaptive origin activation frame exceeds its paid partition".into(),
+                "adaptive origin activation frame exceeds its paid partition",
             ));
         }
         Some(tokio::spawn(FundedActivation {
