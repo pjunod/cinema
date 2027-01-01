@@ -103,10 +103,14 @@ than the target therefore fills the budget with nothing to play, loading
 stops, and Media3 fails the player as stuck (`ERROR_CODE_FAILED_RUNTIME_CHECK`).
 Seen on a 256 MB class tablet: a remux of a 4K title stopped at a 42 MB
 group against the 32 MiB target, at the same media time on every retry.
-`StarvedLoadControl` keeps a player loading while its buffer holds under
-500 ms (`PLAYBACK_STARVED_BUFFER_US`, Media3's own empty threshold), up to
-twice the target (`playbackStarvedCeilingBytes`). With media to play the
-target holds as before.
+`StarvedLoadControl` keeps a player that was told to play loading while it
+holds under five seconds (two for Live TV; `playbackRunwayFloorUs`), up to
+twice the target (`playbackStarvedCeilingBytes`). The floor is seconds, not
+Media3's half-second empty threshold, so the rest of a group arrives before
+the playhead does and each large group is not a rebuffer. With that runway
+the target holds as before, and a paused player stays at it, so an incumbent
+and a paused successor hold at most three targets. A group above twice the
+target (64 MiB on a 256 MB class device) still ends playback.
 
 Every player uses it: `Controller.kt:4030` (`buildPipeline`, incumbent and
 successor), `LiveTvPlayer.kt:166` (`live = true`),

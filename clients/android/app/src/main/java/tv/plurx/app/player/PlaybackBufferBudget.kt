@@ -29,16 +29,20 @@ internal fun playbackBufferTargetBytes(
 }
 
 /**
- * Under this much buffered media Media3 calls the buffer empty: the player
- * cannot advance, and it fails playback as stuck if loading has stopped too.
+ * The runway the byte budget leaves a playing player. Media3 fails a player
+ * as stuck once it holds under half a second and is not loading, so the
+ * exception has to open well before that: the rest of a keyframe group has
+ * to arrive before the playhead does. A group at the ceiling leaves one
+ * target's worth to load, and five seconds at that group's own bitrate
+ * covers it. Live keeps under its four-second minimum buffer.
  */
-internal const val PLAYBACK_STARVED_BUFFER_US = 500_000L
+internal fun playbackRunwayFloorUs(live: Boolean): Long = if (live) 2_000_000L else 5_000_000L
 
 /**
- * How far a starved player may load past its target. A buffer's duration is
- * the shorter of its audio and video, and a fragmented MP4 writes a keyframe
- * group's pictures ahead of its sound, so a group larger than the target
- * fills the budget with nothing to play. Twice the target holds a ten-second
- * group at 100 Mbit/s on a 256 MiB heap and is still a quarter of that heap.
+ * How far a player short of its runway may load past its target: twice it.
+ * On a 256 MiB heap that is 64 MiB, a ten-second keyframe group at about
+ * 53 Mbit/s; a larger group still ends playback. Only a player told to play
+ * takes it, so with a paused successor at its own target the two hold at
+ * most three targets, three eighths of the heap.
  */
 internal fun playbackStarvedCeilingBytes(targetBytes: Int): Long = 2L * targetBytes

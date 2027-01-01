@@ -47,17 +47,21 @@ internal fun playbackLoadControl(
             if (live) setBufferDurationsMsForStreaming(4_000, 12_000, 1_000, 2_000)
         }
         .build()
-    return StarvedLoadControl(budgeted, playbackStarvedCeilingBytes(target))
+    return StarvedLoadControl(budgeted, playbackRunwayFloorUs(live), playbackStarvedCeilingBytes(target))
 }
 
 /**
- * The byte budget with one exception: a player whose buffer is empty keeps
- * loading, up to [ceilingBytes]. Stopping at the target with nothing to play
- * cannot free any of it, because only playback releases buffered media, so
- * the budget would end playback instead of bounding it.
+ * The byte budget with one exception: a player that was told to play and
+ * holds less than [floorUs] keeps loading, up to [ceilingBytes]. A buffer's
+ * duration is the shorter of its audio and video, and a fragmented MP4 writes
+ * a keyframe group's pictures ahead of its sound, so the target can fill with
+ * nothing to play. Only playback releases buffered media, so stopping there
+ * ends playback instead of bounding it. A paused player is not waiting for
+ * media and stays at its target.
  */
 internal class StarvedLoadControl(
     private val delegate: LoadControl,
+    private val floorUs: Long,
     private val ceilingBytes: Long,
 ) : LoadControl {
     // Kotlin delegation does not forward Java interface default methods. Media3's
@@ -83,6 +87,6 @@ internal class StarvedLoadControl(
 
     override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean =
         delegate.shouldContinueLoading(parameters) ||
-            (parameters.bufferedDurationUs < PLAYBACK_STARVED_BUFFER_US &&
+            (parameters.playWhenReady && parameters.bufferedDurationUs < floorUs &&
                 delegate.getAllocator(parameters.playerId).totalBytesAllocated < ceilingBytes)
 }

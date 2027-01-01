@@ -48,7 +48,7 @@ class PlaybackLoadControlTest {
     }
 
     @Test
-    fun byteBudgetStopsLoadingBeforeTimeTargetForNetworkAndLocalMedia() {
+    fun byteBudgetStopsLoadingBeforeTimeTargetOnceThePlayerHasItsRunway() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val heapMb = (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).memoryClass
         for (uri in listOf("https://example.invalid/movie.mp4", "file:///movie.mp4")) {
@@ -71,8 +71,18 @@ class PlaybackLoadControlTest {
                     assertTrue(control.shouldContinueLoading(params))
                     assertFalse(control.shouldStartPlayback(params))
                     while (allocator.totalBytesAllocated < target) allocations += allocator.allocate()
-                    assertFalse("Byte budget must win over time: $uri live=$live", control.shouldContinueLoading(params))
                     assertTrue("A full buffer must not wait forever for its time target", control.shouldStartPlayback(params))
+                    fun at(bufferedUs: Long, play: Boolean) = LoadControl.Parameters(
+                        id, timeline, MediaSource.MediaPeriodId(timeline.getUidOfPeriod(0)),
+                        0L, bufferedUs, 1f, play, false, C.TIME_UNSET, C.TIME_UNSET,
+                    )
+                    val floor = playbackRunwayFloorUs(live)
+                    assertTrue("A playing player short of its runway loads past the target",
+                        control.shouldContinueLoading(at(floor - 1, true)))
+                    assertFalse("Byte budget must win over time: $uri live=$live", control.shouldContinueLoading(at(floor, true)))
+                    assertFalse("A paused player stays at its target", control.shouldContinueLoading(at(0, false)))
+                    while (allocator.totalBytesAllocated < playbackStarvedCeilingBytes(target)) allocations += allocator.allocate()
+                    assertFalse("The ceiling holds", control.shouldContinueLoading(at(0, true)))
                 } finally {
                     allocations.forEach(allocator::release)
                     control.onReleased(id)
