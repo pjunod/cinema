@@ -102,6 +102,11 @@ it even after that node's FFmpeg changed. The single Retry, **Retry all** and
 `analysis/reopen` read the worker inventory themselves for this, and fall
 back to the last read inside its 90 seconds when the peers do not answer.
 
+A retry of an index build names the video identity whose build failed. A
+request that names none, as a prediction does, refuses that retry with `409`
+only until it finishes, because the retry would cancel its build. That includes
+the time its build waits to run again. Once finished it refuses nothing.
+
 When the target reports another engine and no reporting node runs the one the
 failed request names, nothing can run that request again. The single Retry
 then queues nothing and answers `409`, and the request is settled: it stays
@@ -237,6 +242,13 @@ content is broken, so no complete index of that file can be built. A read or
 demux error in the same pass makes it `index_process_failed` instead. The
 file has to be replaced; a replaced file is a new revision and is analysed
 again.
+
+An `index_process_failed` of an HEVC source whose log shows that the storage
+failed a read (`Input/output error`) runs again by itself, whatever FFmpeg's
+exit status: the bytes may be fine. A sector that never reads costs each
+identity up to the job's attempts before it ends `attempt_limit`. A Matroska
+file that stops early gives the same text after `File ended prematurely`; that
+one waits for a retry, as does any other damaged read.
 
 A `media_probe` ends `probe_refused` only when FFprobe ran, exited with its
 own refusal, and the reads behind it settled soundly. A probe killed by a
