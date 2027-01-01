@@ -1,8 +1,8 @@
 # Vendored Hiqlite 0.14.0
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries forty-seven patches for clustered deployments. An
-upstream release can retire the fifteen generic bugs and the one dependency-only
+Apache-2.0. Plurx carries forty-eight patches for clustered deployments. An
+upstream release can retire the sixteen generic bugs and the one dependency-only
 constraint. Thirty-one patches encode Plurx policies.
 
 **Owner:** Paul Junod (repository owner). `pending M6` means the generic fix
@@ -58,6 +58,7 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 45 | Read cut pinned at one log entry | plurx policy | — | Never; Plurx compares the contents of its replicas at one applied index. Retire it once upstream can hand out a read-only view of the database at a named entry. |
 | 46 | A sharing membership outcome is judged on metrics that show it applied | plurx policy | — | Never; the outcome check belongs to Plurx's sharing membership intents. Retire it with them. |
 | 47 | A retried promotion finishes one that stopped between its two entries | generic bug | pending M6 | Upstream release completes an applied joint configuration when `become_member` is asked again for a node that already votes in it. |
+| 48 | A promotion proposes only the node it adds | generic bug | pending M6 | Upstream release adds a voter as a delta, or refuses while another node's removal is half done. |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -879,9 +880,22 @@ patch description remains the historical/local contract; row 19 stays
   `a_retry_finishes_a_promotion_that_stopped_between_its_two_entries` test
   covers it.
   Files: `src/helpers.rs`, `src/network/management.rs`.
+- `become_member` proposed an absolute voter set, `voter_ids()` and the new
+  node. `voter_ids()` is the union over a joint configuration, so when the
+  removal of node 2 had stopped at `[{1,2},{1}]`, promoting node 3 ended at
+  `{1,2,3}`. Node 2 voted again and no admission was redeemed for it. Plurx's
+  removal fence and promotion row each name one node, so neither held this off.
+  `add_voter` now proposes `AddVoterIds` for the one node, which OpenRaft
+  applies to the last voter set it holds, and redeems one admission for one
+  submission. It passes `retain = false`, so the half-removed node leaves the
+  membership as its removal asked. Kept as a learner it would replicate for
+  good, because Plurx reads its tombstone as a finished removal. The
+  `a_promotion_does_not_return_the_vote_an_interrupted_removal_took` test
+  covers it.
+  Files: `src/helpers.rs`, `src/network/management.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
-upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34, 36, 41, 43 and 47: the
+upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34, 36, 41, 43, 47 and 48: the
 `generic bug` and `dependency-only` kinds) have met their drop conditions in
 releases Plurx has upgraded to. Second, none of the `plurx policy` rows
 (rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39, 40, 42, 44, 45 and 46)

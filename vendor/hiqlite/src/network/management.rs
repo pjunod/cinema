@@ -539,15 +539,7 @@ pub(crate) async fn become_member(
         return fmt_ok(headers, ());
     }
 
-    let mut nodes_set = metrics
-        .membership_config
-        .voter_ids()
-        .collect::<BTreeSet<u64>>();
-    nodes_set.insert(payload.node_id);
-
-    match helpers::change_membership(&state, &raft_type, nodes_set, true, admission.as_deref())
-        .await
-    {
+    match helpers::add_voter(&state, &raft_type, payload.node_id, admission.as_deref()).await {
         Ok(_) => {
             metrics = helpers::get_raft_metrics(&state, &raft_type).await;
             let mut is_voter = metrics
@@ -1120,6 +1112,16 @@ mod interrupted_promotion_tests {
             .clone()
     }
 
+    fn members(client: &Client) -> BTreeSet<u64> {
+        let state = client.inner.state.as_ref().expect("local node");
+        let metrics = state.raft_db.raft.metrics().borrow().clone();
+        metrics
+            .membership_config
+            .nodes()
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     async fn applied_voter_sets(client: &Client, expected: &[BTreeSet<u64>]) {
         let state = client.inner.state.as_ref().expect("local node");
         state
@@ -1166,17 +1168,27 @@ mod interrupted_promotion_tests {
         applied_voter_sets(client, joint).await;
     }
 
-    async fn request_vote(client: &Client, node: &Node) -> Result<Response, Error> {
+    /// What a restarted member sends: finish my membership, never add it.
+    async fn reconcile_vote(client: &Client, node: &Node) -> Result<Response, Error> {
+        request_vote(client, node, true).await
+    }
+
+    async fn request_vote(
+        client: &Client,
+        node: &Node,
+        reconcile: bool,
+    ) -> Result<Response, Error> {
         let mut headers = HeaderMap::new();
         headers.insert(
             crate::network::HEADER_NAME_SECRET,
             HeaderValue::from_static(SECRET),
         );
-        // What a restarted member sends: finish my membership, never add it.
-        headers.insert(
-            HEADER_NAME_RECONCILE_MEMBERSHIP,
-            HeaderValue::from_static("1"),
-        );
+        if reconcile {
+            headers.insert(
+                HEADER_NAME_RECONCILE_MEMBERSHIP,
+                HeaderValue::from_static("1"),
+            );
+        }
         let body = crate::network::serialize_network(&LearnerReq {
             node_id: node.id,
             addr_api: node.addr_api.clone(),
@@ -1196,20 +1208,37 @@ mod interrupted_promotion_tests {
         .expect("the vote request answers")
     }
 
-    #[tokio::test]
-    async fn a_retry_finishes_a_promotion_that_stopped_between_its_two_entries() {
+    /// Node 1 leads as the only voter; every other node joins as a learner.
+    struct Cluster {
+        root: std::path::PathBuf,
+        nodes: Vec<Node>,
+        admission: Arc<CountedAdmission>,
+        clients: Vec<Client>,
+    }
+
+    impl Drop for Cluster {
+        fn drop(&mut self) {
+            self.clients.clear();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    async fn one_voter_and_learners(learners: usize) -> Cluster {
         let root = std::env::temp_dir().join(format!("hiqlite-joint-{}", uuid::Uuid::now_v7()));
-        let sockets = [(); 2].map(|()| {
-            let bind = || {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback port");
-                listener.set_nonblocking(true).expect("nonblocking");
-                listener
-            };
-            NodeListeners {
-                raft: bind(),
-                api: bind(),
-            }
-        });
+        let sockets = (0..=learners)
+            .map(|_| {
+                let bind = || {
+                    let listener =
+                        std::net::TcpListener::bind("127.0.0.1:0").expect("loopback port");
+                    listener.set_nonblocking(true).expect("nonblocking");
+                    listener
+                };
+                NodeListeners {
+                    raft: bind(),
+                    api: bind(),
+                }
+            })
+            .collect::<Vec<_>>();
         let nodes = sockets
             .iter()
             .zip(1..)
@@ -1219,10 +1248,11 @@ mod interrupted_promotion_tests {
                 addr_api: sockets.api.local_addr().unwrap().to_string(),
             })
             .collect::<Vec<_>>();
-        let joining = nodes[1].clone();
         let admission = Arc::new(CountedAdmission::default());
-        let [leader, learner] = {
-            let mut starts = sockets.into_iter().zip(1..).map(|(listeners, node_id)| {
+        let starts = sockets
+            .into_iter()
+            .zip(1..)
+            .map(|(listeners, node_id)| {
                 let config = NodeConfig {
                     node_id,
                     nodes: nodes.clone(),
@@ -1232,7 +1262,7 @@ mod interrupted_promotion_tests {
                     secret_raft: SECRET.into(),
                     secret_api: SECRET.into(),
                     listeners: Some(listeners),
-                    learner_only: node_id == 2,
+                    learner_only: node_id != 1,
                     ..Default::default()
                 };
                 let policy: Arc<dyn MembershipAdmission> = admission.clone();
@@ -1241,59 +1271,105 @@ mod interrupted_promotion_tests {
                     Some(policy),
                     StartupPhase::Normal,
                 ))
-            });
-            [starts.next().unwrap(), starts.next().unwrap()]
-        };
-        let leader = leader.await.unwrap().expect("leader starts");
-        let learner = learner.await.unwrap().expect("learner starts");
-        leader.wait_until_healthy_db().await;
-        learner.wait_until_healthy_db().await;
+            })
+            .collect::<Vec<_>>();
+        let mut clients = Vec::new();
+        for start in starts {
+            clients.push(start.await.unwrap().expect("node starts"));
+        }
+        for client in &clients {
+            client.wait_until_healthy_db().await;
+        }
+        applied_voter_sets(&clients[0], &[BTreeSet::from([1])]).await;
+        install_sharing_schema(&clients[0], &nodes).await;
+        Cluster {
+            root,
+            nodes,
+            admission,
+            clients,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_finishes_a_promotion_that_stopped_between_its_two_entries() {
+        let cluster = one_voter_and_learners(1).await;
+        let (leader, nodes) = (&cluster.clients[0], &cluster.nodes);
+        let (joining, admission) = (&nodes[1], &cluster.admission);
         let (old, new) = (BTreeSet::from([1]), BTreeSet::from([1, 2]));
-        applied_voter_sets(&leader, std::slice::from_ref(&old)).await;
-        install_sharing_schema(&leader, &nodes).await;
 
         commit_joint_only(
-            &leader,
+            leader,
             ChangeMembers::AddVoterIds(BTreeSet::from([2])),
             &[old.clone(), new.clone()],
         )
         .await;
         // Neither the leader nor anything else finishes it by itself.
         time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(voter_sets(&leader), [old.clone(), new.clone()]);
+        assert_eq!(voter_sets(leader), [old.clone(), new.clone()]);
 
         let redeemed = admission.0.load(Ordering::SeqCst);
-        request_vote(&leader, &joining)
+        reconcile_vote(leader, joining)
             .await
             .expect("the retry finishes the interrupted promotion");
-        applied_voter_sets(&leader, std::slice::from_ref(&new)).await;
+        applied_voter_sets(leader, std::slice::from_ref(&new)).await;
         assert_eq!(
             admission.0.load(Ordering::SeqCst),
             redeemed,
             "finishing grants no new vote, so it spends no admission"
         );
-        assert_eq!(intents(&leader).await, 0, "the outcome released its intent");
+        assert_eq!(intents(leader).await, 0, "the outcome released its intent");
 
         // The same half-way state on the way out is not a vote to finish.
         commit_joint_only(
-            &leader,
+            leader,
             ChangeMembers::RemoveVoters(BTreeSet::from([2])),
             &[new.clone(), old.clone()],
         )
         .await;
-        request_vote(&leader, &joining)
+        reconcile_vote(leader, joining)
             .await
             .expect_err("a removal in progress is not turned back into a vote");
-        assert_eq!(intents(&leader).await, 0, "a refusal freezes no rows");
+        assert_eq!(intents(leader).await, 0, "a refusal freezes no rows");
         // Nor does a voter that stays finish the removal of another one.
-        request_vote(&leader, &nodes[0])
+        reconcile_vote(leader, &nodes[0])
             .await
             .expect_err("the removal is not this voter's change");
-        assert_eq!(voter_sets(&leader), [new, old]);
+        assert_eq!(voter_sets(leader), [new, old]);
         assert_eq!(admission.0.load(Ordering::SeqCst), redeemed);
+    }
 
-        drop((leader, learner));
-        let _ = std::fs::remove_dir_all(root);
+    /// Plurx's removal fence and promotion row each name their own node, so a
+    /// removal that stopped half way does not hold off another node's vote.
+    #[tokio::test]
+    async fn a_promotion_does_not_return_the_vote_an_interrupted_removal_took() {
+        let cluster = one_voter_and_learners(2).await;
+        let (leader, nodes) = (&cluster.clients[0], &cluster.nodes);
+        let voters = |ids: &[u64]| ids.iter().copied().collect::<BTreeSet<_>>();
+        request_vote(leader, &nodes[1], false)
+            .await
+            .expect("node 2 becomes a voter");
+        applied_voter_sets(leader, &[voters(&[1, 2])]).await;
+        commit_joint_only(
+            leader,
+            ChangeMembers::RemoveVoters(voters(&[2])),
+            &[voters(&[1, 2]), voters(&[1])],
+        )
+        .await;
+
+        let redeemed = cluster.admission.0.load(Ordering::SeqCst);
+        request_vote(leader, &nodes[2], false)
+            .await
+            .expect("node 3 becomes a voter");
+        assert_eq!(voter_sets(leader), [voters(&[1, 3])]);
+        // A learner left behind would look removed to Plurx, whose tombstone
+        // stands, and would keep replicating for good.
+        assert_eq!(members(leader), voters(&[1, 3]));
+        assert_eq!(
+            cluster.admission.0.load(Ordering::SeqCst),
+            redeemed + 1,
+            "one vote is granted, so one admission is spent"
+        );
+        assert_eq!(intents(leader).await, 0, "the outcome released its intent");
     }
 }
 
