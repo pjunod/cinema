@@ -2992,6 +2992,8 @@ pub(super) enum PreparationStageRefusal {
     PrimeFailed,
     PrimeNotReady,
     FelRunwayUnavailable,
+    /// The viewer played up to the switch before its runway was rendered.
+    FelRunwayLate,
     /// The runway was missed because the viewer paused or sought.
     FelViewerMoved,
     ActivationRefused,
@@ -4021,6 +4023,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                 fel_minimum_runway, fel_offer_interval, viewer_sought_forward,
                 SUCCESSOR_MAX_HEAD_START_MS, VIEWER_MOVED,
             };
+            const VIEWER_PASSED_SWITCH: &str = "viewer_passed_switch";
 
             let runway = tokio::select! {
                 biased;
@@ -4057,7 +4060,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                             return Err(if sought {
                                 VIEWER_MOVED
                             } else {
-                                "viewer_passed_switch"
+                                VIEWER_PASSED_SWITCH
                             });
                         }
                     }
@@ -4099,10 +4102,10 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     "FEL successor runway not ready");
                 return PreparationStageOutcome::refused(
                     session_id,
-                    if cause == VIEWER_MOVED {
-                        PreparationStageRefusal::FelViewerMoved
-                    } else {
-                        PreparationStageRefusal::FelRunwayUnavailable
+                    match cause {
+                        VIEWER_MOVED => PreparationStageRefusal::FelViewerMoved,
+                        VIEWER_PASSED_SWITCH => PreparationStageRefusal::FelRunwayLate,
+                        _ => PreparationStageRefusal::FelRunwayUnavailable,
                     },
                 );
             }

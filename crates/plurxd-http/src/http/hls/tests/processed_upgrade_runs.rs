@@ -467,6 +467,7 @@ async fn a_client_named_after_the_trial_starts_its_runway_only_while_playing_tow
                 &intent,
                 &route,
                 floor_ms,
+                12_000,
             ),
         )
         .await
