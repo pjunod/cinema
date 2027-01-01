@@ -148,6 +148,7 @@ pub struct PageQuery<'a> {
     pub cursor: Option<&'a str>,
     pub limit: usize,
     pub browse: Option<plurx_core::sharing_catalogue::CatalogueSort>,
+    pub browse_v3: bool,
 }
 // Older catalogue receivers expect closed JSON shapes. The request header opts in.
 pub const ARTWORK_REVISION_HEADER: &str = "cinemashare-artwork-revision";
@@ -164,6 +165,8 @@ pub fn valid_poster_revision(value: &str) -> bool {
 /// optional `sort`) with a `total` and per-item `resolution`. A receiver
 /// sends that form only to a Source that advertises it.
 pub const CATALOGUE_BROWSE_FEATURE: &str = "catalogue_browse_v2";
+/// T11: browse=3 affirms that the Receiver accepts dynamic_range.
+pub const CATALOGUE_BROWSE_V3: &str = "catalogue_browse_v3";
 /// A receiver sends this when it accepts an address list of any length. Without
 /// it a Source answers with the first `OLDER_CINEMA_ENDPOINTS`.
 pub const ENDPOINTS_HEADER: &str = "cinemashare-endpoints";
@@ -183,6 +186,7 @@ pub const SOURCE_FEATURES: &[&str] = &[
     START_BUDGET_FEATURE,
     GRANT_END_FEATURE,
     CATALOGUE_BROWSE_FEATURE,
+    CATALOGUE_BROWSE_V3,
 ];
 
 /// A retryable shared Start answer as B gives it to its viewer: the codes and
@@ -998,6 +1002,7 @@ impl PeerConnection {
             cursor,
             limit,
             browse,
+            browse_v3,
         } = page;
         if q.len() > 512
             || q.chars().any(char::is_control)
@@ -1013,7 +1018,7 @@ impl PeerConnection {
         path.push_str(&format!("?limit={limit}&q={}", query_component(q)));
         // The v2 form only to a Source that advertised it (the caller checks).
         if let Some(sort) = browse {
-            path.push_str("&browse=2");
+            path.push_str(if browse_v3 { "&browse=3" } else { "&browse=2" });
             if sort != plurx_core::sharing_catalogue::CatalogueSort::Title {
                 path.push_str("&sort=");
                 path.push_str(sort.label());
@@ -1035,7 +1040,12 @@ impl PeerConnection {
         response
             .validate()
             .map_err(|_| PeerError::InvalidResponse)?;
-        if response.items.len() > limit
+        if (!browse_v3
+            && response
+                .items
+                .iter()
+                .any(|item| item.dynamic_range.is_some()))
+            || response.items.len() > limit
             || response
                 .items
                 .iter()
@@ -1567,6 +1577,7 @@ mod tests {
                     cursor: Some("x+=/"),
                     limit: 60,
                     browse: None,
+                    browse_v3: false,
                 },
             )
             .await
@@ -1580,17 +1591,28 @@ mod tests {
             // Browse v2 only when the caller chose it; title adds no sort key,
             // so title cursors keep their v1 digest.
             let v2 = serde_json::json!({"items":[catalogue_item("1")],"next_cursor":null,"catalogue_revision":1,"scope_generation":1,"catalogue_generation":1,"total":412});
-            for (sort, expected) in [
+            for (sort, browse_v3, expected) in [
+                (
+                    plurx_core::sharing_catalogue::CatalogueSort::Title,
+                    true,
+                    "/sharing/v1/libraries/12/items?limit=60&q=&browse=3",
+                ),
                 (
                     plurx_core::sharing_catalogue::CatalogueSort::Year,
+                    false,
                     "/sharing/v1/libraries/12/items?limit=60&q=&browse=2&sort=year",
                 ),
                 (
                     plurx_core::sharing_catalogue::CatalogueSort::Title,
+                    false,
                     "/sharing/v1/libraries/12/items?limit=60&q=&browse=2",
                 ),
             ] {
-                let (mut peer, requests, server) = fixture(StatusCode::OK, v2.clone()).await;
+                let mut payload = v2.clone();
+                if browse_v3 {
+                    payload["items"][0]["dynamic_range"] = serde_json::json!("dv");
+                }
+                let (mut peer, requests, server) = fixture(StatusCode::OK, payload).await;
                 let page = peer
                     .catalogue_page(
                         &credential,
@@ -1601,11 +1623,13 @@ mod tests {
                             cursor: None,
                             limit: 60,
                             browse: Some(sort),
+                            browse_v3,
                         },
                     )
                     .await
                     .expect("browse v2 page");
                 assert_eq!(page.total, Some(412));
+                assert_eq!(page.items[0].dynamic_range.is_some(), browse_v3);
                 assert_eq!(requests.lock().expect("requests")[0].0, expected);
                 server.abort();
                 let _ = server.await;

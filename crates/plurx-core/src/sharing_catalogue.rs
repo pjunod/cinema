@@ -311,6 +311,18 @@ pub struct SourceCatalogueItem {
     /// receiver that asked for browse v2, which accepts the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<i32>,
+    /// Best file's range, only on an affirmed v3 browse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_range: Option<CatalogueDynamicRange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CatalogueDynamicRange {
+    Sdr,
+    Hdr10,
+    Hlg,
+    Dv,
 }
 /// Root-list orders a browse v2 receiver may ask for. Title is the v1 order
 /// and the default; the others put the newest, latest or sharpest first.
@@ -411,6 +423,8 @@ pub struct SourceCatalogueRecord {
     /// Best standard file height; presented only to browse v2 receivers.
     #[serde(default)]
     pub resolution: Option<i32>,
+    #[serde(default)]
+    pub dynamic_range: Option<CatalogueDynamicRange>,
 }
 #[derive(Debug)]
 pub struct SourceCataloguePage {

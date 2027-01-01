@@ -218,7 +218,7 @@ fn query(raw: Option<&str>) -> Result<BrowseQuery, ApiError> {
             .as_ref()
             .is_some_and(|s| s.len() > MAX_CURSOR_BYTES)
         || q.limit.is_some_and(|n| !(1..=MAX_PAGE_SIZE).contains(&n))
-        || q.browse.is_some_and(|v| v != 2)
+        || q.browse.is_some_and(|v| !matches!(v, 2 | 3))
         || q.sort
             .as_deref()
             .is_some_and(|s| plurx_core::sharing_catalogue::CatalogueSort::parse(s).is_none())
@@ -318,7 +318,8 @@ async fn browse(
         .sharing_identity(clock_ms())
         .await
         .map_err(unavailable)?;
-    let browse_v2 = query.browse == Some(2);
+    let browse_v2 = query.browse.is_some();
+    let browse_v3 = query.browse == Some(3);
     let sort = query
         .sort
         .as_deref()
@@ -401,6 +402,7 @@ async fn browse(
     for record in &mut records {
         // A v1 receiver rejects unknown item fields: present only on opt-in.
         record.item.resolution = record.resolution.filter(|_| browse_v2);
+        record.item.dynamic_range = record.dynamic_range.filter(|_| browse_v3);
     }
     let artwork_items = super::shared_artwork::source_records(
         state,
@@ -1596,6 +1598,9 @@ fn shared_item(
         .find(|a| a["kind"] == "backdrop" && a["variant"] == "w780")
         .map(|a| a["url"].clone());
     let mut value = json!({"source":"shared","reference":reference,"parent":parent,"title":item.title,"sort_title":item.sort_title,"kind":item.kind,"year":item.year,"overview":item.overview,"genres":item.genres,"season_number":item.season_number,"episode_number":item.episode_number});
+    if let Some(range) = item.dynamic_range {
+        value["dynamic_range"] = json!(range);
+    }
     if let Some(height) = item.resolution {
         value["resolution"] = json!(height);
     }

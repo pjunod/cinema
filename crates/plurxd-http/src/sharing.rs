@@ -2961,10 +2961,15 @@ impl SharingManager {
                             q: &q,
                             cursor: cursor.as_deref(),
                             limit,
-                            browse: (parent.is_none()
-                                && identity
-                                    .supports(crate::sharing_client::CATALOGUE_BROWSE_FEATURE))
+                            browse: (identity
+                                .supports(plurxd_app::sharing_client::CATALOGUE_BROWSE_V3)
+                                || (parent.is_none()
+                                    && identity.supports(
+                                        crate::sharing_client::CATALOGUE_BROWSE_FEATURE,
+                                    )))
                             .then_some(sort),
+                            browse_v3: identity
+                                .supports(plurxd_app::sharing_client::CATALOGUE_BROWSE_V3),
                         },
                     )
                     .await?,

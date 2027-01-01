@@ -192,6 +192,15 @@ impl<T: Backend> SharingSourceCatalogueStore for T {
             standard_height_sql!("f."),
             ") FROM files f WHERE f.item_id=i.id AND f.height BETWEEN 1 AND 65535)"
         );
+        // Use the same standard-height ranking as resolution. Never pair
+        // a high-resolution SDR edition with a lower edition's HDR label.
+        const RANGE: &str = concat!(
+            "(SELECT CASE WHEN f.hdr='dolby_vision' THEN 'dv' WHEN f.hdr='hlg' THEN 'hlg' ",
+            "WHEN f.hdr IN ('hdr10','hdr10plus') THEN 'hdr10' ELSE 'sdr' END ",
+            "FROM files f WHERE f.item_id=i.id AND f.height BETWEEN 1 AND 65535 ORDER BY ",
+            standard_height_sql!("f."),
+            " DESC,f.id LIMIT 1)"
+        );
         let sort_key = if r.parent_id.is_none() {
             match r.sort {
                 CatalogueSort::Title => "i.sort_title",
@@ -221,7 +230,7 @@ impl<T: Backend> SharingSourceCatalogueStore for T {
         } else {
             format!("({sort_key} COLLATE BINARY,i.id) > (json_extract($5,'$.sort_key') COLLATE BINARY,cast(json_extract($5,'$.item_id') AS INTEGER))")
         };
-        let sql=format!("WITH allowed AS (SELECT e.scope_generation,e.catalogue_generation,c.order_revision FROM sharing_exports e JOIN sharing_export_libraries x ON x.grant_id=e.id JOIN libraries l ON l.id=x.library_id JOIN sharing_catalogue_revisions c ON c.library_id=l.id WHERE e.token_hash=$1 AND e.id=$2 AND e.state='active' AND EXISTS(SELECT 1 FROM item_identity_watermark WHERE singleton=1 AND importing=0) AND l.id=$3 AND l.kind IN ('movies','shows') AND (json_type($6,'$')='null' OR EXISTS(SELECT 1 FROM items p WHERE p.id=cast(json_extract($6,'$') AS INTEGER) AND p.library_id=l.id AND p.kind IN ('show','season')))), page AS (SELECT json_set({RECORD},'$.boundary_sort_key',{sort_key},'$.resolution',CASE WHEN i.kind IN ('movie','episode') THEN {HEIGHT} ELSE NULL END) AS record FROM items i INDEXED BY {index} WHERE i.library_id=$3 AND EXISTS(SELECT 1 FROM allowed) AND i.kind IN ('movie','show','season','episode') AND {parent} AND i.title LIKE '%'||$4||'%' ESCAPE '\\' AND {seek} ORDER BY {sort_key} COLLATE BINARY,i.id LIMIT $7) SELECT json_object('scope_generation',a.scope_generation,'catalogue_generation',a.catalogue_generation,'library_revision',a.order_revision,'records',json(coalesce((SELECT json_group_array(json(record)) FROM page),'[]')),'total',CASE WHEN $8 THEN (SELECT count(*) FROM items i INDEXED BY {index} WHERE i.library_id=$3 AND i.kind IN ('movie','show','season','episode') AND {parent} AND i.title LIKE '%'||$4||'%' ESCAPE '\\') ELSE NULL END) AS payload FROM allowed a");
+        let sql=format!("WITH allowed AS (SELECT e.scope_generation,e.catalogue_generation,c.order_revision FROM sharing_exports e JOIN sharing_export_libraries x ON x.grant_id=e.id JOIN libraries l ON l.id=x.library_id JOIN sharing_catalogue_revisions c ON c.library_id=l.id WHERE e.token_hash=$1 AND e.id=$2 AND e.state='active' AND EXISTS(SELECT 1 FROM item_identity_watermark WHERE singleton=1 AND importing=0) AND l.id=$3 AND l.kind IN ('movies','shows') AND (json_type($6,'$')='null' OR EXISTS(SELECT 1 FROM items p WHERE p.id=cast(json_extract($6,'$') AS INTEGER) AND p.library_id=l.id AND p.kind IN ('show','season')))), page AS (SELECT json_set({RECORD},'$.boundary_sort_key',{sort_key},'$.resolution',CASE WHEN i.kind IN ('movie','episode') THEN {HEIGHT} ELSE NULL END,'$.dynamic_range',CASE WHEN i.kind IN ('movie','episode') THEN {RANGE} ELSE NULL END) AS record FROM items i INDEXED BY {index} WHERE i.library_id=$3 AND EXISTS(SELECT 1 FROM allowed) AND i.kind IN ('movie','show','season','episode') AND {parent} AND i.title LIKE '%'||$4||'%' ESCAPE '\\' AND {seek} ORDER BY {sort_key} COLLATE BINARY,i.id LIMIT $7) SELECT json_object('scope_generation',a.scope_generation,'catalogue_generation',a.catalogue_generation,'library_revision',a.order_revision,'records',json(coalesce((SELECT json_group_array(json(record)) FROM page),'[]')),'total',CASE WHEN $8 THEN (SELECT count(*) FROM items i INDEXED BY {index} WHERE i.library_id=$3 AND i.kind IN ('movie','show','season','episode') AND {parent} AND i.title LIKE '%'||$4||'%' ESCAPE '\\') ELSE NULL END) AS payload FROM allowed a");
         let rows = self
             .sharing_read(
                 &sql,
@@ -779,6 +788,7 @@ mod tests {
                     vec![id.into(), format!("/m/{n}.mkv").into(), (*height as i64).into(), format!("/m/{n}-low.mkv").into(), (*width as i64).into()]));
             }
         }
+        statements.push(("UPDATE files SET hdr=CASE WHEN height=480 THEN 'dolby_vision' WHEN item_id=101 THEN 'hdr10' WHEN item_id=102 THEN 'hlg' END".into(), vec![]));
         s.sharing_txn(statements).await.expect("finite fixture");
         let titles = |page: &SourceCataloguePage| {
             page.records
@@ -825,6 +835,14 @@ mod tests {
         assert_eq!(
             res.records.iter().map(|r| r.resolution).collect::<Vec<_>>(),
             [Some(2160), Some(1080), Some(720), None]
+        );
+        use CatalogueDynamicRange::*;
+        assert_eq!(
+            res.records
+                .iter()
+                .map(|r| r.dynamic_range)
+                .collect::<Vec<_>>(),
+            [Some(Hdr10), Some(Hlg), Some(Sdr), None]
         );
         // Keyset paging is exact on the alternate order.
         let mut first = page_for(CatalogueSort::Year, true);

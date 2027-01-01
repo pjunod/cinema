@@ -3841,7 +3841,7 @@ fn sharing_catalogue_http_rejects_unknown_duplicate_and_oversized_queries() {
     // Browse v2 and the receiver's own watch filter are closed vocabularies.
     for raw in [
         "browse=1",
-        "browse=3",
+        "browse=4",
         "sort=rating",
         "show=recent",
         "sort=year&sort=title",
@@ -3851,6 +3851,7 @@ fn sharing_catalogue_http_rejects_unknown_duplicate_and_oversized_queries() {
     }
     for raw in [
         "browse=2&sort=year",
+        "browse=3",
         "sort=added",
         "show=unwatched",
         "show=inprogress&q=a",
