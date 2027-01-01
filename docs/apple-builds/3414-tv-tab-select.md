@@ -1,5 +1,7 @@
 # Apple TV: Select on a tab is no longer dropped
 
+Issue: #3414
+
 Pressing Select on a tab just as its page was being put up could do nothing:
 the page held nothing to focus yet, and the remote stayed on the tab. The app
 now has the system look again until the page takes focus, for at most two
