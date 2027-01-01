@@ -27,6 +27,7 @@ class LiveTvTouchGuideTest {
     private val rig = EncoreTvRig(compose)
 
     private fun guide() {
+        LiveTvSeed.awaitClock()
         rig.viewModel(ViewerLayout.Standard) { name, _ -> error(name) }
         rig.host(encore = false, touch = true) { LiveTvScreen("http://127.0.0.1:9", onBack = {}) }
         LiveTvSeed.apply()

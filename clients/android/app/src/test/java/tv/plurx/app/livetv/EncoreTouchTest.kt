@@ -70,6 +70,7 @@ class EncoreTouchTest {
     private var view by mutableStateOf<LiveTvView?>(LiveTvView.OnNow)
 
     private fun open(watching: Int? = 0, recordings: Boolean = true, largeText: Float = 1f, change: (LiveTvPlayerState) -> LiveTvPlayerState = { it }) {
+        LiveTvSeed.awaitClock()
         rig.viewModel { name, _ -> error(name) }
         rig.host(touch = true) {
             val switcher = if (recordings) null else tv.plurx.app.ui.LiveTvSwitcher(listOf(LiveTvView.OnNow, LiveTvView.Guide)) {}
