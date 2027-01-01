@@ -19,6 +19,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import tv.plurx.app.data.Net
 import tv.plurx.app.data.Session
+import tv.plurx.app.data.parseRefusal
 import tv.plurx.app.diagnostics.DiagnosticRequest
 
 /** Captured-profile JSON transport for bootstrap, family and schedule work.
@@ -62,7 +63,8 @@ internal class ContinuousProfileHttp(val origin: String, token: String) : AutoCl
                         observed.answered(response).use {
                             if (!it.isSuccessful) {
                                 val seconds = it.header("Retry-After")?.toLongOrNull()?.coerceIn(0, 1) ?: 1L
-                                throw ContinuousQualityHttpFailure(it.code, seconds * 1000)
+                                val words = runCatching { it.peekBody(MAX_REFUSAL_BYTES).string() }.getOrNull()
+                                throw ContinuousQualityHttpFailure(it.code, seconds * 1000, parseRefusal(it.code, words))
                             }
                             val payload = it.body ?: throw IOException("Continuous quality response body missing")
                             if (payload.contentLength() > limit) throw IOException("Continuous quality response bound")
@@ -99,3 +101,5 @@ internal class ContinuousProfileHttp(val origin: String, token: String) : AutoCl
 
     companion object { private const val MAX_BYTES = 270_336 }
 }
+
+private const val MAX_REFUSAL_BYTES = 16_384L

@@ -2,7 +2,7 @@
 [[fixes]]
 id = "android.decoder-row-needs-a-decoder"
 commits = ["eb00905f24be9cd2847d12aabb2fdbd9cea7b1f0"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
-source_anchor = "internal fun decoderReading(name: String?, codec: String?): String? ="
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackOutputReadings.kt"
+source_anchor = "internal fun decoderReading(name: String?, hardwareAccelerated: Boolean?, codec: String?): String? ="
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
 test_anchor = "aCodecAloneIsNotADecoder"
