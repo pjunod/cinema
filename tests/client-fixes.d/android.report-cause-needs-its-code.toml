@@ -1,0 +1,8 @@
+# A report whose refused start kept a cause after its unlisted code was dropped.
+[[fixes]]
+id = "android.report-cause-needs-its-code"
+commits = ["1864ed94c20414e450574ec21a1d428d70f2a8ab"]
+source = "clients/android/app/src/main/java/tv/plurx/app/diagnostics/DiagnosticRecorder.kt"
+source_anchor = '(key != "start_cause" || facts["code"]?.let { DiagnosticFields.allowed("code", it) } == true) &&'
+test = "clients/android/app/src/test/java/tv/plurx/app/diagnostics/DiagnosticRequestTest.kt"
+test_anchor = "aCauseNeverOutlivesACodeTheRecorderDropped"
