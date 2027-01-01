@@ -39,10 +39,6 @@ merged-pull-request rule it held in `STATUS.md`.
 
 - **2026-11-30 · Shared library posters:** Codex added verified thumbnail reuse on web, Apple and Android.
 
-## 2026-11-11 · Scan removed paths
-
-- **2026-11-11 · Scan removed paths:** Owner Claude (Opus 5.5 build, Sonnet 5.5 review fixes). Cinema side of the contract amendment `removed_paths` on branch `claude/scan-removed-paths`: probe-only `POST /api/v1/scan` reports each removed path `gone`/`unknown`/`present`/`retained`, deletes an item whose last file went, never `path_unreadable` for absence, and the connection test advertises `features`. [Wire](../INTEGRATION.md). plurx-core focused tests pass. plurxd (including its HTTP tests) could not be compiled on the 4 GB host (rustc is killed in type-check), so its changes still need a build and test run on a larger host. Not pushed; no PR yet.
-
 ## 2026-12-25 · One method for shared video copies
 
 - **2026-12-25 · One method for shared video copies:** Claude, E-45279CB676. The bounded copy builds for Windows and the whole-film copy is deleted. Next: a first real Windows playback run ([Windows port status](WINDOWS-PORT-STATUS.md)).
