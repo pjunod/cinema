@@ -90,7 +90,7 @@ const SHARE_KEY_AGE: Duration = Duration::from_secs(60);
 const SHARE_KEYS: usize = 4;
 /// Which Tailscale device is each node's own, by node ID: cluster state that
 /// only the current holder changes, so the next holder can act on it too.
-const DEVICE_PREFIX: &str = "sharing.network.device.";
+const DEVICE_PREFIX: &str = plurx_core::sharing::NETWORK_DEVICE_PREFIX;
 /// Where releases before the replicated records kept them, on the holder.
 const LEGACY_DEVICES: &str = "member-devices.json";
 const AUTHORITY: &str = "sharing_authority_unavailable";
