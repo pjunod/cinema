@@ -5,3 +5,11 @@ source = "clients/apple/Sources/SharedPlayerController.swift"
 source_anchor = "source = try SharedControlSource("
 test = "clients/apple/Tests/SharedPlaybackControlTests.swift"
 test_anchor = "func testSharedPlayAppliesLocallyAndReportsWithoutFurtherInput()"
+
+[[fixes]]
+id = "apple.shared-reopen-transient"
+commits = ["f697e89ad375acd24a8291ffcc6869cb96a50537"]
+source = "clients/apple/Sources/SharedPlayerController.swift"
+source_anchor = "delivery.resolvedSharedReopen(at: position, attached: attached)"
+test = "clients/apple/Tests/EncorePlayerLiveTests.swift"
+test_anchor = "func testSharedStallAndFailedFragmentRetryAfterTransientStart()"
