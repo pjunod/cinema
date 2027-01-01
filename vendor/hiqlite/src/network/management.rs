@@ -33,7 +33,8 @@ macro_rules! membership_params {
 
 /// Asks only that a membership already in place be proved and its intent
 /// released. The repeat of a lost request carries it, so that a member removed
-/// in the meantime is not proposed again. Checked under `raft_lock`.
+/// in the meantime is not proposed again. A vote whose change stopped at its
+/// joint entry is in place, and is finished first. Checked under `raft_lock`.
 pub const HEADER_NAME_RECONCILE_MEMBERSHIP: &str = "X-RECONCILE-MEMBERSHIP";
 
 async fn refuse_reconciling_absent_member(
@@ -438,6 +439,26 @@ pub(crate) async fn add_learner(
     }
 }
 
+/// What an unfinished joint configuration does to one node's vote. For a node
+/// in both voter sets, or in neither, the change is about another node.
+#[derive(Debug, PartialEq)]
+enum JointChange {
+    Adds,
+    Removes,
+}
+
+fn joint_change(metrics: &openraft::RaftMetrics<u64, Node>, node_id: u64) -> Option<JointChange> {
+    let voter_sets = metrics.membership_config.membership().get_joint_config();
+    let [old, .., new] = voter_sets.as_slice() else {
+        return None;
+    };
+    match (old.contains(&node_id), new.contains(&node_id)) {
+        (false, true) => Some(JointChange::Adds),
+        (true, false) => Some(JointChange::Removes),
+        _ => None,
+    }
+}
+
 /// Changes specified learners to members, or remove members.
 #[tracing::instrument(skip_all)]
 pub(crate) async fn become_member(
@@ -475,6 +496,12 @@ pub(crate) async fn become_member(
 
     let mut metrics = helpers::get_raft_metrics(&state, &raft_type).await;
     debug!("{:?} Members before add: {:?}", raft_type, metrics);
+    // Before the claim, which would freeze the rows of a node being removed.
+    if joint_change(&metrics, payload.node_id) == Some(JointChange::Removes) {
+        return Err(Error::LeaderChange(
+            "this voter is being removed; its removal must finish first".into(),
+        ));
+    }
 
     #[cfg(feature = "sqlite")]
     let sharing_intent = sharing_membership_claim(&state, &raft_type, &node, "voter").await?;
@@ -484,7 +511,7 @@ pub(crate) async fn become_member(
         .any(|id| id == payload.node_id);
     if is_voter {
         // An effective vote may be an already submitted, ambiguous proposal.
-        // Reconcile its application; do not acquire or submit another vote.
+        // Reconcile its application; do not acquire another vote.
         while !helpers::membership_is_applied(&metrics) {
             time::sleep(Duration::from_millis(500)).await;
             metrics = helpers::get_raft_metrics(&state, &raft_type).await;
@@ -497,6 +524,11 @@ pub(crate) async fn become_member(
                     "pending voter membership changed during reconciliation".into(),
                 ));
             }
+        }
+        // Plurx patch 47: the change that added this vote can have stopped
+        // after its joint entry. No leader proposes the uniform one by itself.
+        if joint_change(&metrics, payload.node_id) == Some(JointChange::Adds) {
+            helpers::finish_promotion(&state, &raft_type, payload.node_id).await?;
         }
         #[cfg(feature = "sqlite")]
         sharing_membership_finish(&state, &node, true, sharing_intent).await?;
@@ -961,6 +993,307 @@ mod applied_metrics_tests {
         let outcome = tokio::spawn(metrics_applied_to(metrics, Some(182)));
         drop(publish);
         assert!(outcome.await.expect("outcome task").is_err());
+    }
+}
+
+/// OpenRaft commits a joint configuration and then a uniform one from the same
+/// caller's future. Dropping that caller in between leaves the cluster joint.
+#[cfg(all(test, feature = "sqlite"))]
+mod interrupted_promotion_tests {
+    use super::*;
+    use crate::membership_admission::{
+        MembershipAcquisition, MembershipAdmission, PreparedMembershipAdmission,
+    };
+    use crate::start::{StartupPhase, start_node_inner};
+    use crate::{Client, NodeConfig, NodeListeners};
+    use openraft::ChangeMembers;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SECRET: &str = "interrupted-promotion-secret";
+
+    /// Counts what the leader spends, which is one redemption per proposal
+    /// that grants a node something new.
+    #[derive(Default)]
+    struct CountedAdmission(AtomicUsize);
+
+    struct Prepared<'a>(&'a AtomicUsize);
+
+    impl PreparedMembershipAdmission for Prepared<'_> {
+        fn redeem(&self) -> Result<(), Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl MembershipAdmission for CountedAdmission {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn prepare(&self, _: MembershipAcquisition) -> Box<dyn PreparedMembershipAdmission + '_> {
+            Box::new(Prepared(&self.0))
+        }
+        fn bind_membership(&self, _: crate::LocalDbRaftMetrics) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    /// The least schema `sharing_membership_claim` accepts as installed.
+    async fn install_sharing_schema(client: &Client, nodes: &[Node]) {
+        let mut schema = vec![
+            "CREATE TABLE cluster_nodes(node_id TEXT PRIMARY KEY, raft_id INTEGER, removed_at INTEGER, api_address TEXT, raft_address TEXT)".to_owned(),
+            "CREATE TABLE cluster_node_capabilities(node_id TEXT)".to_owned(),
+            "CREATE TABLE cluster_join_tokens(node_id TEXT)".to_owned(),
+            "CREATE TABLE cluster_sharing_membership_intents(raft_id INTEGER PRIMARY KEY, node_id TEXT NOT NULL, attempt_id TEXT NOT NULL, operation TEXT NOT NULL, api_address TEXT NOT NULL, raft_address TEXT NOT NULL, claimed_at INTEGER NOT NULL) STRICT".to_owned(),
+            "CREATE TABLE cluster_sharing_join_declarations(token_hash TEXT NOT NULL, capability TEXT NOT NULL, node_id TEXT NOT NULL, api_address TEXT NOT NULL, raft_address TEXT NOT NULL, raft_id INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, PRIMARY KEY(token_hash, capability)) STRICT".to_owned(),
+        ];
+        let intents = "cluster_sharing_membership_intents";
+        let mut guards = vec![
+            (
+                "cluster_sharing_principal_membership_claim_guard".to_owned(),
+                "INSERT",
+                intents,
+            ),
+            (
+                "cluster_sharing_catalogue_membership_claim_guard".to_owned(),
+                "INSERT",
+                intents,
+            ),
+            (
+                "cluster_sharing_membership_intent_update_guard".to_owned(),
+                "UPDATE",
+                intents,
+            ),
+        ];
+        for table in [
+            "cluster_nodes",
+            "cluster_node_capabilities",
+            "cluster_sharing_join_declarations",
+            "cluster_join_tokens",
+        ] {
+            for event in ["INSERT", "UPDATE", "DELETE"] {
+                let name = format!(
+                    "cluster_sharing_freeze_{table}_{}",
+                    event.to_ascii_lowercase()
+                );
+                guards.push((name, event, table));
+            }
+        }
+        schema.extend(guards.iter().map(|(name, event, table)| {
+            format!("CREATE TRIGGER {name} BEFORE {event} ON {table} WHEN 0 BEGIN SELECT 1; END")
+        }));
+        for sql in schema {
+            client.execute(sql, vec![]).await.expect("sharing schema");
+        }
+        for node in nodes {
+            client
+                .execute(
+                    "INSERT INTO cluster_nodes VALUES ('node-' || $1, $1, NULL, $2, $3)",
+                    membership_params!(
+                        node.id as i64,
+                        node.addr_api.clone(),
+                        node.addr_raft.clone()
+                    ),
+                )
+                .await
+                .expect("node row");
+        }
+    }
+
+    async fn intents(client: &Client) -> i64 {
+        client
+            .query_raw_one(
+                "SELECT COUNT(*) AS intents FROM cluster_sharing_membership_intents",
+                vec![],
+            )
+            .await
+            .expect("sharing membership intents")
+            .get("intents")
+    }
+
+    fn voter_sets(client: &Client) -> Vec<BTreeSet<u64>> {
+        let state = client.inner.state.as_ref().expect("local node");
+        let metrics = state.raft_db.raft.metrics().borrow().clone();
+        metrics
+            .membership_config
+            .membership()
+            .get_joint_config()
+            .clone()
+    }
+
+    async fn applied_voter_sets(client: &Client, expected: &[BTreeSet<u64>]) {
+        let state = client.inner.state.as_ref().expect("local node");
+        state
+            .raft_db
+            .raft
+            .wait(Some(Duration::from_secs(20)))
+            .metrics(
+                |metrics| {
+                    metrics
+                        .membership_config
+                        .membership()
+                        .get_joint_config()
+                        .as_slice()
+                        == expected
+                        && helpers::membership_is_applied(metrics)
+                },
+                "expected voter sets are applied",
+            )
+            .await
+            .expect("expected voter sets are applied");
+    }
+
+    /// Run a membership change exactly as far as its joint entry, then drop
+    /// it. The caller proposes the uniform entry only when it is polled again.
+    /// The test runtime has one thread, so the core cannot answer within the
+    /// first poll and nothing here depends on timing.
+    async fn commit_joint_only(
+        client: &Client,
+        change: ChangeMembers<u64, Node>,
+        joint: &[BTreeSet<u64>],
+    ) {
+        let state = client.inner.state.as_ref().expect("local node");
+        let permit = state
+            .raft_db
+            .proposals
+            .try_membership_permit()
+            .expect("membership permit");
+        let mut interrupted = Box::pin(state.raft_db.change_membership(change, true, permit));
+        let pending = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(interrupted.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(pending, "the joint entry needs a quorum");
+        applied_voter_sets(client, joint).await;
+    }
+
+    async fn request_vote(client: &Client, node: &Node) -> Result<Response, Error> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::network::HEADER_NAME_SECRET,
+            HeaderValue::from_static(SECRET),
+        );
+        // What a restarted member sends: finish my membership, never add it.
+        headers.insert(
+            HEADER_NAME_RECONCILE_MEMBERSHIP,
+            HeaderValue::from_static("1"),
+        );
+        let body = crate::network::serialize_network(&LearnerReq {
+            node_id: node.id,
+            addr_api: node.addr_api.clone(),
+            addr_raft: node.addr_raft.clone(),
+        });
+        let state = client.inner.state.clone().expect("local node");
+        time::timeout(
+            Duration::from_secs(30),
+            become_member(
+                axum::extract::State(state),
+                headers,
+                Path(RaftType::Sqlite),
+                body.into(),
+            ),
+        )
+        .await
+        .expect("the vote request answers")
+    }
+
+    #[tokio::test]
+    async fn a_retry_finishes_a_promotion_that_stopped_between_its_two_entries() {
+        let root = std::env::temp_dir().join(format!("hiqlite-joint-{}", uuid::Uuid::now_v7()));
+        let sockets = [(); 2].map(|()| {
+            let bind = || {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback port");
+                listener.set_nonblocking(true).expect("nonblocking");
+                listener
+            };
+            NodeListeners {
+                raft: bind(),
+                api: bind(),
+            }
+        });
+        let nodes = sockets
+            .iter()
+            .zip(1..)
+            .map(|(sockets, id)| Node {
+                id,
+                addr_raft: sockets.raft.local_addr().unwrap().to_string(),
+                addr_api: sockets.api.local_addr().unwrap().to_string(),
+            })
+            .collect::<Vec<_>>();
+        let joining = nodes[1].clone();
+        let admission = Arc::new(CountedAdmission::default());
+        let [leader, learner] = {
+            let mut starts = sockets.into_iter().zip(1..).map(|(listeners, node_id)| {
+                let config = NodeConfig {
+                    node_id,
+                    nodes: nodes.clone(),
+                    data_dir: root.join(node_id.to_string()).display().to_string().into(),
+                    listen_addr_api: "127.0.0.1".into(),
+                    listen_addr_raft: "127.0.0.1".into(),
+                    secret_raft: SECRET.into(),
+                    secret_api: SECRET.into(),
+                    listeners: Some(listeners),
+                    learner_only: node_id == 2,
+                    ..Default::default()
+                };
+                let policy: Arc<dyn MembershipAdmission> = admission.clone();
+                tokio::spawn(start_node_inner::<crate::empty::Empty>(
+                    Box::new(config),
+                    Some(policy),
+                    StartupPhase::Normal,
+                ))
+            });
+            [starts.next().unwrap(), starts.next().unwrap()]
+        };
+        let leader = leader.await.unwrap().expect("leader starts");
+        let learner = learner.await.unwrap().expect("learner starts");
+        leader.wait_until_healthy_db().await;
+        learner.wait_until_healthy_db().await;
+        let (old, new) = (BTreeSet::from([1]), BTreeSet::from([1, 2]));
+        applied_voter_sets(&leader, std::slice::from_ref(&old)).await;
+        install_sharing_schema(&leader, &nodes).await;
+
+        commit_joint_only(
+            &leader,
+            ChangeMembers::AddVoterIds(BTreeSet::from([2])),
+            &[old.clone(), new.clone()],
+        )
+        .await;
+        // Neither the leader nor anything else finishes it by itself.
+        time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(voter_sets(&leader), [old.clone(), new.clone()]);
+
+        let redeemed = admission.0.load(Ordering::SeqCst);
+        request_vote(&leader, &joining)
+            .await
+            .expect("the retry finishes the interrupted promotion");
+        applied_voter_sets(&leader, std::slice::from_ref(&new)).await;
+        assert_eq!(
+            admission.0.load(Ordering::SeqCst),
+            redeemed,
+            "finishing grants no new vote, so it spends no admission"
+        );
+        assert_eq!(intents(&leader).await, 0, "the outcome released its intent");
+
+        // The same half-way state on the way out is not a vote to finish.
+        commit_joint_only(
+            &leader,
+            ChangeMembers::RemoveVoters(BTreeSet::from([2])),
+            &[new.clone(), old.clone()],
+        )
+        .await;
+        request_vote(&leader, &joining)
+            .await
+            .expect_err("a removal in progress is not turned back into a vote");
+        assert_eq!(intents(&leader).await, 0, "a refusal freezes no rows");
+        // Nor does a voter that stays finish the removal of another one.
+        request_vote(&leader, &nodes[0])
+            .await
+            .expect_err("the removal is not this voter's change");
+        assert_eq!(voter_sets(&leader), [new, old]);
+        assert_eq!(admission.0.load(Ordering::SeqCst), redeemed);
+
+        drop((leader, learner));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 
