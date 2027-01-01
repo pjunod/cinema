@@ -49690,6 +49690,153 @@ async fn one_node_at_a_time_reads_a_film_for_analysis_on_every_backend() {
     .await;
 }
 
+/// Between two turns at a film, the node holding the place it was read to is
+/// the one that reads on: others leave it alone, it comes before that node's
+/// older work, and the wait ends at its bound, for a viewer, and for the node
+/// that got further.
+#[tokio::test]
+async fn a_part_read_film_waits_for_the_node_that_read_it_on_every_backend() {
+    use plurx_core::store::ANALYSIS_PART_READ_HOLD_MS as HOLD;
+    for_each_backend(|store, backend| async move {
+        // Two libraries, so the storage readers never decide these claims.
+        let (_, film) = seed_file(&store, "part-film").await;
+        let (_, older) = seed_file(&store, "part-older").await;
+        let request = |node: &str, file_id: i64, at: i64| NewAnalysisRequest {
+            request_id: format!("part-{node}-{file_id}"),
+            file_id,
+            source_size: 10_000,
+            source_mtime: 1,
+            component: "fragment_index".into(),
+            pipeline_version: "b".repeat(64),
+            video_identity: String::new(),
+            requested_generation: format!("part-{node}-{file_id}"),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: node.into(),
+            not_before_ms: at,
+            created_at_ms: at,
+        };
+        for (name, file_id) in [("part-film", film), ("part-older", older)] {
+            let item = store
+                .get_file(file_id)
+                .await
+                .expect(backend)
+                .expect("file")
+                .item_id;
+            store
+                .upsert_file(
+                    item,
+                    &format!("/{name}/movie.mkv"),
+                    10_000,
+                    1,
+                    &ProbeResult {
+                        duration_ms: Some(7_200_000),
+                        container: Some("mkv".into()),
+                        video_codec: Some("hevc".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect(backend);
+        }
+        for (node, at) in [("node-a", 10), ("node-b", 11), ("node-c", 12)] {
+            store
+                .enqueue_analysis_request(&request(node, film, at))
+                .await
+                .expect(backend);
+        }
+        // One turn: claim the film, save the place reached, hand it back.
+        let turn = |node: &'static str, offset: i64, now: i64| {
+            let store = &store;
+            async move {
+                let claimed = store
+                    .claim_analysis_request(node, now, now + 30_000)
+                    .await
+                    .expect(backend)
+                    .unwrap_or_else(|| panic!("{backend}: {node} reads on at {now}"));
+                assert_eq!(claimed.file_id, film, "{backend}: {node}");
+                assert!(store
+                    .checkpoint_analysis_source(
+                        claimed.clone(),
+                        serde_json::json!({"source_attestation": {
+                            "version": 1, "node_id": node,
+                            "artifact": format!("{}.json", "a".repeat(64)),
+                            "offset": offset, "payload_sha256": "c".repeat(64),
+                        }}),
+                        now + 1,
+                    )
+                    .await
+                    .expect(backend));
+                assert!(store
+                    .retry_analysis_request(
+                        &claimed,
+                        "foreground_preempted",
+                        now + 2,
+                        now + 3,
+                        false
+                    )
+                    .await
+                    .expect(backend));
+            }
+        };
+        let refused = |node: &'static str, now: i64| {
+            let store = &store;
+            async move {
+                assert!(
+                    store
+                        .claim_analysis_request(node, now, now + 30_000)
+                        .await
+                        .expect(backend)
+                        .is_none(),
+                    "{backend}: {node} leaves the film at {now}"
+                );
+            }
+        };
+        turn("node-a", 600, 1_000_000).await;
+        // Past every slot the returned reading could still hold.
+        refused("node-b", 2_000_000).await;
+        // node-a resumes it before older work of its own.
+        store
+            .enqueue_analysis_request(&request("node-a", older, 1))
+            .await
+            .expect(backend);
+        turn("node-a", 700, 3_000_000).await;
+        refused("node-b", 4_000_000).await;
+
+        // The holder never came back: the film is anyone's.
+        let late = 3_000_002 + HOLD;
+        refused("node-b", late - 1).await;
+        turn("node-b", 900, late + 1_000_000).await;
+        // Both have a place now, and only the further one reads on.
+        refused("node-c", late + 2_000_000).await;
+        turn("node-b", 950, late + 3_000_000).await;
+        let waiting = request("node-c", film, 12);
+        assert!(store
+            .join_analysis_viewer(AnalysisViewerInterest {
+                analysis_request_id: waiting.request_id.clone(),
+                requested_generation: waiting.requested_generation.clone(),
+                pipeline_version: waiting.pipeline_version.clone(),
+                video_identity: waiting.video_identity.clone(),
+                target_node_id: waiting.target_node_id.clone(),
+                principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                    user_id: 1,
+                },
+                playback_id: "part-viewer".into(),
+                now_ms: late + 4_000_000,
+            })
+            .await
+            .expect(backend));
+        let viewed = store
+            .claim_analysis_request("node-c", late + 4_000_001, late + 4_030_001)
+            .await
+            .expect(backend)
+            .expect("a viewer does not wait for the node that read part of it");
+        assert_eq!(viewed.request_id, waiting.request_id, "{backend}");
+    })
+    .await;
+}
+
 /// Peers' whole-file digests: other nodes only, this file only, the full
 /// regime only, newest first. The replicated answer is a local read, so the
 /// expected rows are waited for.

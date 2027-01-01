@@ -220,21 +220,74 @@ pub(crate) fn analysis_film_being_read_sql(now: &str) -> String {
            WHERE reading.state = 'running' AND +reading.component = 'fragment_index'
              AND reading.lease_expires_ms > {now}
              AND reading.pipeline_version NOT LIKE 'coordination-contract:%')
-        AND EXISTS (SELECT 1 FROM files film WHERE film.id = analysis_requests.file_id
+        AND {unread})",
+        unread = analysis_film_digest_unknown_sql(),
+    )
+}
+
+/// The film's digest is a whole-file read that no node has recorded yet.
+fn analysis_film_digest_unknown_sql() -> &'static str {
+    "EXISTS (SELECT 1 FROM files film WHERE film.id = analysis_requests.file_id
           AND film.video_codec IN ('hevc', 'h265'))
         AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_sources known
           WHERE known.file_id = analysis_requests.file_id
             AND known.source_size = analysis_requests.source_size
             AND known.source_mtime = analysis_requests.source_mtime
-            AND known.object_version LIKE 'hevc-full-v1:%'))"
+            AND known.object_version LIKE 'hevc-full-v1:%')"
+}
+
+/// How long a part-read film waits for the node that read it. A re-read
+/// costs every byte again on a disk with one background reader, so this spans
+/// an evening of playback; it is finite because that node may be down, full
+/// or running another engine.
+pub const ANALYSIS_PART_READ_HOLD_MS: i64 = 6 * 60 * 60 * 1_000;
+
+/// Whether a queued request leaves its film to a node that has read part of
+/// it, when `node` would claim it.
+///
+/// A whole-file digest is read in turns, and the place it stopped at is a file
+/// on the node that read it (`analysis_source_checkpoints` names that node).
+/// Between turns nobody is reading, so without this any node could take the
+/// next turn and start from its own earlier place, or from byte 0. Only the
+/// node that got furthest reads on, so two part reads never wait for each
+/// other. The wait ends with [`ANALYSIS_PART_READ_HOLD_MS`], with the holder's
+/// removal, and for the reasons [`analysis_film_being_read_sql`] ends its own.
+fn analysis_film_part_read_elsewhere_sql(now: &str, node: &str) -> String {
+    let viewer = analysis_live_viewer_clause(now);
+    format!(
+        "(analysis_requests.component = 'fragment_index' AND NOT {viewer}
+        AND (analysis_requests.file_id, analysis_requests.source_size, analysis_requests.source_mtime) IN (
+          SELECT part.file_id, part.source_size, part.source_mtime FROM analysis_source_checkpoints place
+            JOIN analysis_requests part ON part.request_id = place.request_id
+           WHERE part.state = 'queued' AND part.cancel_requested = 0
+             AND part.component = 'fragment_index'
+             AND part.pipeline_version NOT LIKE 'coordination-contract:%'
+             AND part.updated_at_ms > {now} - {ANALYSIS_PART_READ_HOLD_MS}
+             AND place.owner_node_id <> {node}
+             AND NOT EXISTS (SELECT 1 FROM settings
+               WHERE key = 'internal.cluster_job_owner_removed.' || place.owner_node_id)
+             AND NOT EXISTS (SELECT 1 FROM analysis_source_checkpoints own
+               JOIN analysis_requests mine ON mine.request_id = own.request_id
+               WHERE own.owner_node_id = {node} AND mine.file_id = part.file_id
+                 AND mine.state = 'queued' AND mine.source_size = part.source_size
+                 AND mine.source_mtime = part.source_mtime
+                 AND json_extract(own.artifact_json, '$.source_attestation.offset')
+                   >= json_extract(place.artifact_json, '$.source_attestation.offset')))
+        AND {unread})",
+        unread = analysis_film_digest_unknown_sql(),
     )
 }
 
-/// The claim's half of [`analysis_film_being_read_sql`]. Both Store backends
-/// place it in candidate selection and in the fenced claim mutation, where it
-/// settles two nodes claiming one film at once.
-pub(crate) fn analysis_file_turn_clause(now: &str) -> String {
-    format!("NOT {}", analysis_film_being_read_sql(now))
+/// The claim's half of [`analysis_film_being_read_sql`], and its rule for a
+/// film another node has read part of. Both Store backends place it in
+/// candidate selection and in the fenced claim mutation, where it settles two
+/// nodes claiming one film at once.
+pub(crate) fn analysis_file_turn_clause(now: &str, node: &str) -> String {
+    format!(
+        "(NOT {} AND NOT {})",
+        analysis_film_being_read_sql(now),
+        analysis_film_part_read_elsewhere_sql(now, node)
+    )
 }
 
 /// The cross-node arm of the analysis claim (`cross_node`): a fragment-index
@@ -269,7 +322,8 @@ pub(crate) fn analysis_executor_exclusion_clause(node: &str, excluded: &str) -> 
 
 /// The claim's order: work a viewer is waiting on first, wherever it is
 /// targeted (a foreign row with a live playback waiter outranks this node's
-/// own background rows), then this node's own and untargeted rows, then age
+/// own background rows), then a film this node has read part of, whose place
+/// only it can resume, then this node's own and untargeted rows, then age
 /// (forced work boosted). `node`, `now` and `boost` are the claim's
 /// placeholders.
 pub(crate) fn analysis_claim_order(node: &str, now: &str, boost: &str) -> String {
@@ -280,6 +334,10 @@ pub(crate) fn analysis_claim_order(node: &str, now: &str, boost: &str) -> String
                 WHERE waiter.request_scope = 'playback-analysis'
                   AND waiter.job_id = analysis_requests.request_id
                   AND waiter.state = 'pending' AND waiter.deadline_ms > {now}))
+            THEN 0 ELSE 1 END,
+         CASE WHEN EXISTS (SELECT 1 FROM analysis_source_checkpoints place
+                WHERE place.request_id = analysis_requests.request_id
+                  AND place.owner_node_id = {node})
             THEN 0 ELSE 1 END,
          CASE WHEN target_node_id IN ({node}, '') THEN 0 ELSE 1 END,
          created_at_ms - CASE WHEN priority = 'forced' THEN {boost} ELSE 0 END,
