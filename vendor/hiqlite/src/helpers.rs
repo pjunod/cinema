@@ -118,8 +118,9 @@ pub async fn add_new_learner(
 /// back the vote of a node whose removal had stopped at its joint entry.
 ///
 /// Adding a voter removes nobody itself. `retain` is false for the node such a
-/// removal was taking out: it leaves the membership here, as its removal asked,
-/// instead of staying behind as a learner.
+/// removal was taking out: it leaves the membership here instead of staying
+/// behind as a learner. Every removal Plurx sends asks for that; a joint
+/// configuration does not record whether its removal wanted to keep a learner.
 pub(crate) async fn add_voter(
     state: &Arc<AppState>,
     raft_type: &RaftType,

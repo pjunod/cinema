@@ -1342,28 +1342,30 @@ mod interrupted_promotion_tests {
     /// removal that stopped half way does not hold off another node's vote.
     #[tokio::test]
     async fn a_promotion_does_not_return_the_vote_an_interrupted_removal_took() {
-        let cluster = one_voter_and_learners(2).await;
+        let cluster = one_voter_and_learners(3).await;
         let (leader, nodes) = (&cluster.clients[0], &cluster.nodes);
         let voters = |ids: &[u64]| ids.iter().copied().collect::<BTreeSet<_>>();
-        request_vote(leader, &nodes[1], false)
-            .await
-            .expect("node 2 becomes a voter");
-        applied_voter_sets(leader, &[voters(&[1, 2])]).await;
+        for node in &nodes[1..3] {
+            request_vote(leader, node, false)
+                .await
+                .expect("nodes 2 and 3 become voters");
+        }
+        applied_voter_sets(leader, &[voters(&[1, 2, 3])]).await;
         commit_joint_only(
             leader,
             ChangeMembers::RemoveVoters(voters(&[2])),
-            &[voters(&[1, 2]), voters(&[1])],
+            &[voters(&[1, 2, 3]), voters(&[1, 3])],
         )
         .await;
 
         let redeemed = cluster.admission.0.load(Ordering::SeqCst);
-        request_vote(leader, &nodes[2], false)
+        request_vote(leader, &nodes[3], false)
             .await
-            .expect("node 3 becomes a voter");
-        assert_eq!(voter_sets(leader), [voters(&[1, 3])]);
+            .expect("node 4 becomes a voter");
+        assert_eq!(voter_sets(leader), [voters(&[1, 3, 4])]);
         // A learner left behind would look removed to Plurx, whose tombstone
         // stands, and would keep replicating for good.
-        assert_eq!(members(leader), voters(&[1, 3]));
+        assert_eq!(members(leader), voters(&[1, 3, 4]));
         assert_eq!(
             cluster.admission.0.load(Ordering::SeqCst),
             redeemed + 1,

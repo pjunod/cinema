@@ -882,14 +882,15 @@ patch description remains the historical/local contract; row 19 stays
   Files: `src/helpers.rs`, `src/network/management.rs`.
 - `become_member` proposed an absolute voter set, `voter_ids()` and the new
   node. `voter_ids()` is the union over a joint configuration, so when the
-  removal of node 2 had stopped at `[{1,2},{1}]`, promoting node 3 ended at
-  `{1,2,3}`. Node 2 voted again and no admission was redeemed for it. Plurx's
+  removal of node 2 had stopped at `[{1,2,3},{1,3}]`, promoting node 4 ended at
+  `{1,2,3,4}`. Node 2 voted again and no admission was redeemed for it. Plurx's
   removal fence and promotion row each name one node, so neither held this off.
   `add_voter` now proposes `AddVoterIds` for the one node, which OpenRaft
   applies to the last voter set it holds, and redeems one admission for one
   submission. It passes `retain = false`, so the half-removed node leaves the
-  membership as its removal asked. Kept as a learner it would replicate for
-  good, because Plurx reads its tombstone as a finished removal. The
+  membership, which is what every removal Plurx sends asks for. Kept as a
+  learner it would replicate for good, because Plurx reads its tombstone as a
+  finished removal. The
   `a_promotion_does_not_return_the_vote_an_interrupted_removal_took` test
   covers it.
   Files: `src/helpers.rs`, `src/network/management.rs`.
