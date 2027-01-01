@@ -4519,7 +4519,7 @@ async function main() {
         // blank element in front of the viewer.
         shippedSource("alignPreparedReplacement"), shippedSource("holdPreparedNativeSuccessor"), shippedSource("preparedAlignSeek"),
         shippedSource("preparedAlignedBuffered"), shippedSource("preparedFrameCadence"),
-        shippedSource("preparedFramesShareDisplayClock"),
+        shippedSource("preparedFramesShareDisplayClock"), shippedSource("preparedFrameDueMs"),
         shippedSource("preparedFrameOffsetSeconds"), shippedSource("preparedFramesMeet"),
         shippedSource("exposePreparedReplacementAtFrame"),
         shippedSource("preparedDecodedFrameCount"), shippedSource("exposePreparedReplacementAfterDecodedFrames"),
@@ -8234,7 +8234,7 @@ test("Shared visible commit refusal reopens once and ends both old sessions even
 
 test("prepared frame boundary uses decoded cadence and playback-rate display projection",()=>{
   const scope=new Function([shippedConst("PREPARED_DISPLAY_CLOCK_MS"),shippedSource("preparedFrameCadence"),
-    shippedSource("preparedFramesShareDisplayClock"),shippedSource("preparedFrameOffsetSeconds"),
+    shippedSource("preparedFramesShareDisplayClock"), shippedSource("preparedFrameDueMs"),shippedSource("preparedFrameOffsetSeconds"),
     shippedSource("preparedFramesMeet"),
     "return {cadence:preparedFrameCadence,meet:preparedFramesMeet};"].join("\n"));
   const {cadence,meet}=scope();

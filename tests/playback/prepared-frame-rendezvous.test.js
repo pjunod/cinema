@@ -172,6 +172,53 @@ test("different display clocks do not hide a real misalignment",()=>{
     assert.ok(Math.abs(reported-offset)<=42,`reports the real offset, not the clocks': ${reported}`);
   }
 });
+// The same players on a 60 Hz page: a callback runs at the first refresh after
+// its frame was due, and the element's clock has moved on by then. `lagMs` is a
+// picture behind its own clock. Returns the real offset when the switch showed.
+function playOnRefreshes(h,offsetMs,{phase=0,rate=1,lagMs=0,fps=24}={}){
+  const step=1000/fps,start=17.75,refresh=1000/60,zero=100;
+  const side=(name,element,media,at,lag)=>({name,element,media,at,lag,count:100});
+  const incumbent=side("incumbent",h.incumbent,start,phase,0);
+  const target=side("target",h.target,start+offsetMs/1000,phase,lagMs);
+  const clock=(s,now)=>s.media+(now-s.at)*s.element.playbackRate/1000;
+  const due=s=>Math.ceil((s.at+s.lag)/refresh)*refresh;
+  let now=0;
+  while(now<800&&!h.exposed.length&&!h.failed.length){
+    const next=due(incumbent)<=due(target)?incumbent:target;
+    h.advance(due(next)-now);now=due(next);
+    for(const s of [incumbent,target]) s.element.currentTime=clock(s,now);
+    const entry=next.element.callbacks.entries().next().value;
+    if(entry){
+      next.element.callbacks.delete(entry[0]);
+      entry[1](now,{mediaTime:next.media,expectedDisplayTime:webkitStamps["both players"](next.name,next.at)-zero,presentedFrames:next.count});
+    }
+    next.media+=step/1000;next.count++;next.at+=step/next.element.playbackRate;
+  }
+  const real=(clock(target,now)-clock(incumbent,now))*1000-lagMs*rate;
+  if(!h.exposed.length&&!h.failed.length) h.deadline();
+  return real;
+}
+test("late frame callbacks never let a picture more than one frame out take over",()=>{
+  for(const fps of [24,30,60]) for(const rate of [1,2]){
+    let switched=0,starts=0;
+    for(let offset=-240;offset<=240;offset+=8) for(let phase=0;phase<16;phase+=4){
+      const h=harness({origin:0,rate});h.state.hls={};h.start();starts++;
+      const real=playOnRefreshes(h,offset,{phase,rate,fps});
+      if(!h.exposed.length) continue;
+      switched++;
+      assert.ok(Math.abs(real)<=1000/fps+1,
+        `${fps} fps, ${offset} ms, phase ${phase}, rate ${rate}: ${real} ms out when shown`);
+    }
+    assert.ok(switched>=starts*(rate===1?0.95:0.6),`${fps} fps, rate ${rate}: ${switched} of ${starts} still switch`);
+  }
+});
+test("a picture lagging its own clock cannot take over on the clock's word",()=>{
+  for(let phase=0;phase<16;phase+=4){
+    const h=harness({origin:0});h.state.hls={};h.start();
+    playOnRefreshes(h,0,{phase,lagMs:120});
+    assert.equal(h.exposed.length,0);assert.equal(h.failed.length,1);
+  }
+});
 test("a refused frame rendezvous reports which side was ahead",()=>{
   for(const [offset,shown] of [[400,"offset_ms=400"],[-400,"offset_ms=-400"]]){
     const h=harness({origin:0});h.state.hls={};h.start();
