@@ -2163,6 +2163,44 @@ async fn companion_steps_answer_pending_while_viewers_fill_the_node_and_run_afte
     assert_eq!(admissions.software_in_use(), 0);
 }
 
+/// Background work that fills the CPU budget makes room for the lines a viewer
+/// needs now. Asked for as spare capacity only, they were refused and read
+/// again for as long as that work lasted.
+#[tokio::test]
+async fn background_work_makes_room_for_the_lines_a_viewer_needs_now() {
+    crate::transcode::require_ffmpeg();
+    let dir = crate::test_tempdir().expect("dir");
+    let subs = dir.path().join("subs");
+    let file = cue_indexed_file(dir.path(), 9_113, Default::default());
+    let (admissions, port) = flight_admission(1).await;
+    let maintenance = admissions
+        .try_admit_software(1, 1, crate::admission::Priority::Background)
+        .expect("maintenance holds the whole budget");
+    let read = |soon| {
+        let port = Some(port.clone());
+        crate::subtitle_text_translation::head::read_window(&subs, port, &file, 0, 0, 60, soon)
+    };
+    let make_room = async {
+        until("the read registers viewer pressure", || {
+            admissions.live_is_waiting()
+        })
+        .await;
+        drop(maintenance);
+    };
+    let (lines, ()) = tokio::join!(read(true), make_room);
+    assert!(!lines.expect("the lines are read").is_empty());
+
+    // Lines further ahead only take what is spare.
+    let viewer = admissions
+        .try_admit_software(1, 1, crate::admission::Priority::Live)
+        .expect("a viewer holds the budget");
+    let refused = read(false).await.expect_err("nothing is spare");
+    assert!(is_sidecar_pending_error(&refused), "{refused}");
+    assert!(refused.contains("1 threads in use"), "{refused}");
+    drop(viewer);
+    assert_eq!(admissions.software_in_use(), 0);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_timed_out_step_returns_its_thread_only_after_the_child_is_reaped() {
