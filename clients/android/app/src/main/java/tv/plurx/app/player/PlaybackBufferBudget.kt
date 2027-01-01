@@ -27,3 +27,22 @@ internal fun playbackBufferTargetBytes(
     }
     return minOf(existingCeiling.toLong(), (grantedHeapBytes / 8).coerceAtLeast(1)).toInt()
 }
+
+/**
+ * The runway the byte budget leaves a playing player. Media3 fails a player
+ * as stuck once it holds under half a second and is not loading, so the
+ * exception has to open well before that: the rest of a keyframe group has
+ * to arrive before the playhead does. A group at the ceiling leaves one
+ * target's worth to load, and five seconds at that group's own bitrate
+ * covers it. Live keeps under its four-second minimum buffer.
+ */
+internal fun playbackRunwayFloorUs(live: Boolean): Long = if (live) 2_000_000L else 5_000_000L
+
+/**
+ * How far a player short of its runway may load past its target: twice it.
+ * On a 256 MiB heap that is 64 MiB, a ten-second keyframe group at about
+ * 53 Mbit/s; a larger group still ends playback. Only a player told to play
+ * takes it, so with a paused successor at its own target the two hold at
+ * most three targets, three eighths of the heap.
+ */
+internal fun playbackStarvedCeilingBytes(targetBytes: Int): Long = 2L * targetBytes
