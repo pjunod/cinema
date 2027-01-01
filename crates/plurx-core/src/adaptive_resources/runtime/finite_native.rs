@@ -133,6 +133,7 @@ impl NodeResourceRuntime {
             String::from_utf8(bytes).ok()
         }
         self.native_root = None;
+        self.native_root_refusal = None;
         if leaf_limits.is_some() && override_path.is_none() {
             return Err(std::io::Error::other(
                 "native leaf limits require an explicit delegated parent",
@@ -177,11 +178,14 @@ impl NodeResourceRuntime {
         match inspected {
             Ok(root) => self.native_root = Some(root),
             Err(error) if leaf_limits.is_some() => return Err(error),
-            Err(error) => tracing::info!(
-                path = ?candidate_path,
-                %error,
-                "no delegated native root; finite producers run uncontained"
-            ),
+            Err(error) => {
+                tracing::info!(
+                    path = ?candidate_path,
+                    %error,
+                    "no delegated native root; finite producers run uncontained"
+                );
+                self.native_root_refusal = Some(error.to_string());
+            }
         }
         Ok(())
     }

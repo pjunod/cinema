@@ -110,49 +110,40 @@ pub async fn add_new_learner(
     }
 }
 
-pub async fn change_membership(
+/// Plurx patch 48: give one node a vote. Call it under `raft_lock`.
+///
+/// It proposes only the added node. OpenRaft applies that to the last voter set
+/// of the membership it holds when it takes the proposal. An absolute set built
+/// from `voter_ids()` is the union over a joint configuration, so it also gave
+/// back the vote of a node whose removal had stopped at its joint entry.
+///
+/// Adding a voter removes nobody itself. `retain` is false for the node such a
+/// removal was taking out: it leaves the membership here instead of staying
+/// behind as a learner. Every removal Plurx sends asks for that; a joint
+/// configuration does not record whether its removal wanted to keep a learner.
+pub(crate) async fn add_voter(
     state: &Arc<AppState>,
     raft_type: &RaftType,
-    members: BTreeSet<u64>,
-    retain: bool,
+    node_id: u64,
     admission: Option<&dyn crate::membership_admission::PreparedMembershipAdmission>,
 ) -> Result<(), Error> {
-    info!("Changing {:?} Raft membership to: {:?}", raft_type, members);
+    info!("Adding Node {node_id} to the {raft_type:?} Raft voters");
+    let add = ChangeMembers::AddVoterIds(BTreeSet::from([node_id]));
     match raft_type {
         #[cfg(feature = "sqlite")]
         RaftType::Sqlite => {
             let membership = state.raft_db.proposals.try_membership_permit()?;
-            let metrics = state.raft_db.raft.metrics().borrow().clone();
-            if members.iter().any(|id| {
-                !metrics
-                    .membership_config
-                    .voter_ids()
-                    .any(|voter| voter == *id)
-            }) {
-                redeem_membership_acquisition(state, admission)?;
-            }
+            redeem_membership_acquisition(state, admission)?;
             state
                 .raft_db
-                .change_membership(members, retain, membership)
+                .change_membership(add, false, membership)
                 .await?;
             Ok(())
         }
         #[cfg(feature = "cache")]
         RaftType::Cache => {
-            let metrics = state.raft_cache.raft.metrics().borrow().clone();
-            if members.iter().any(|id| {
-                !metrics
-                    .membership_config
-                    .voter_ids()
-                    .any(|voter| voter == *id)
-            }) {
-                redeem_membership_acquisition(state, admission)?;
-            }
-            state
-                .raft_cache
-                .raft
-                .change_membership(members, retain)
-                .await?;
+            redeem_membership_acquisition(state, admission)?;
+            state.raft_cache.raft.change_membership(add, false).await?;
             Ok(())
         }
         RaftType::Unknown => panic!("neither `sqlite` nor `cache` feature enabled"),
