@@ -5827,6 +5827,10 @@ fn refused_at(cause: StartCause, error: ApiError) -> ApiError {
 #[test]
 fn a_worker_that_answered_is_not_reported_unreachable() {
     use crate::http::peer_transport::PeerTransportError as Peer;
+    assert_eq!(
+        remote_transport_cause(&Peer::LocalUnavailable),
+        StartCause::StartInfrastructure
+    );
     for silent in [Peer::Unreachable, Peer::TimedOut] {
         assert_eq!(
             remote_transport_cause(&silent),
@@ -9999,9 +10003,9 @@ fn classified_start_error(error: String) -> ApiError {
 fn remote_transport_cause(error: &crate::http::peer_transport::PeerTransportError) -> StartCause {
     use crate::http::peer_transport::PeerTransportError as Peer;
     match error {
-        Peer::Unreachable | Peer::TimedOut | Peer::LocalUnavailable => {
-            StartCause::WorkerUnreachable
-        }
+        // This node could not sign the request; the worker was never asked.
+        Peer::LocalUnavailable => StartCause::StartInfrastructure,
+        Peer::Unreachable | Peer::TimedOut => StartCause::WorkerUnreachable,
         Peer::AuthenticationRefused(_) | Peer::UnauthenticatedStatus(_) | Peer::InvalidResponse => {
             StartCause::WorkerRefused
         }

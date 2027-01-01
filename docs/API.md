@@ -2728,7 +2728,7 @@ it never holds server text. An older server sends no header.
 | Cause | What failed |
 |---|---|
 | `store_unavailable` | the database refused or did not answer a read or write |
-| `start_infrastructure` | a file, proof or encoder this start needs was not available |
+| `start_infrastructure` | something this server needs for the start, such as a file, proof or encoder, was not available |
 | `ingress_authority_lost` / `owner_authority_lost` | the server that took the request, or the one preparing the media, lost its authority to serve |
 | `no_eligible_worker` / `placement_deadline` | no server could take the start, or choosing one took too long |
 | `worker_unreachable` / `worker_refused` | the chosen server did not answer in time, or answered and refused or failed the start |

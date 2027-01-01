@@ -284,7 +284,8 @@ impl AdaptiveOriginContext {
 fn held(message: &str) -> ApiError {
     ApiError::ServiceUnavailable(message.to_owned())
 }
-/// The Store never said whether it did this. Nothing else is at fault.
+/// The Store was asked in time and never said whether it did this. A deadline
+/// something else used up is `held`: the Store is not at fault for that.
 fn store_silent(message: &str) -> ApiError {
     super::start_refused(StartCause::StoreUnavailable, message)
 }
@@ -294,6 +295,9 @@ async fn current_status(
     binding: &RequestBinding,
     deadline: tokio::time::Instant,
 ) -> Result<Option<RequestStatus>, ApiError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(held("adaptive status asked after the original deadline"));
+    }
     let status = tokio::time::timeout_at(
         deadline,
         state
@@ -400,7 +404,13 @@ pub(super) async fn claim_original(
     let mut unknown_answers = 0;
     loop {
         if tokio::time::Instant::now() >= deadline {
-            return Err(store_silent("adaptive Claim remains unknown at original deadline").into());
+            let unknown = "adaptive Claim remains unknown at original deadline";
+            return Err(if unknown_answers > 0 {
+                store_silent(unknown)
+            } else {
+                held(unknown)
+            }
+            .into());
         }
         let answer = tokio::time::timeout_at(
             deadline,
@@ -682,7 +692,10 @@ pub(super) async fn fence_original(
         if fenced(&status, claim) {
             return Ok(());
         }
-        if tokio::time::Instant::now() >= deadline || !applications.take() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(held("adaptive Fence unconfirmed at the original deadline"));
+        }
+        if !applications.take() {
             return Err(store_silent(
                 "adaptive Fence acknowledgement remains unknown",
             ));

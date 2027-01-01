@@ -28,6 +28,11 @@ fn retry_delay(
             std::time::Duration::from_secs(crate::api_error::START_REFUSED_RETRY_AFTER_SECS)
                 .max(backoff)
         }
+        #[cfg(target_os = "linux")]
+        ApiError::AdaptiveOriginUnavailable => {
+            std::time::Duration::from_secs(crate::api_error::START_REFUSED_RETRY_AFTER_SECS)
+                .max(backoff)
+        }
         _ => backoff,
     })
 }

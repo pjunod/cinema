@@ -39,7 +39,7 @@ pub enum StartCause {
     ResponsePublication,
     /// The shared cache entry changed before the session began.
     SharedCacheChanged,
-    /// A file, proof or encoder this start needs was not available.
+    /// Something this node needs for the start was not available.
     StartInfrastructure,
     /// The database refused or did not answer.
     StoreUnavailable,

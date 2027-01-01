@@ -125,8 +125,8 @@ support-kind separation. RPC cases preserve the original grant when reply
 admission refuses and permit already-owned cancellation during fresh sealing.
 
 Dynamic reply backing stays core-owned through transport aliases. Failed
-publication has an exact static 68-byte JSON body, preserving status and wire
-format while allowing actual root release while static body bytes remain live. Its strict
+publication has an exact static 92-byte JSON body with the start-refusal code and
+`Retry-After`, preserving status while allowing actual root release while static body bytes remain live. Its strict
 pointer regression uses one real static array; the earlier const-literal
 pointer failure remains a failed run, not evidence of a heap copy. The first
 native fixture refusal remains recorded too; adding actual ordinary startup
