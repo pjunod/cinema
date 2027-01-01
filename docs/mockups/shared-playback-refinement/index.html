@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shared playback refinement</title>
+<meta name="claude:search" content="Proposal and UI mockups for making Cinema shared-library playback reliable and adding playback limits. Lists audit findings, nine proposals, a limit resolver you can try, mockups of the Sharing settings, share rows, shared title page, player and phone and TV screens, and the task list for implementation. Dark and light app-style design review page.">
+<style>
+/* Layout idea: a review document in the Cinema app's own skin. Prose column on the left rail of
+   a wide page; mockups sit in framed "screens" built from the app's real tokens and class shapes. */
+:root{
+  --bg:#f6f7f9;--panel:#ffffff;--panel2:#eef1f6;--line:#dde2ea;--text:#1a1d24;--muted:#5b6472;
+  --accent:#2f6fe0;--accent2:#6d5bd0;--good:#147d47;--bad:#c23e48;--warn:#b45309;--btn-ink:#ffffff;
+  --enhance:#0f8f85;--hdr:#0e9c91;--dv:#a87a12;--radius:12px;
+  --font:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --shot:#e9ecf2;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0e0f13;--panel:#171922;--panel2:#1e2230;--line:#2a2f3e;--text:#e8eaf0;--muted:#9aa2b4;
+  --accent:#6ea8fe;--accent2:#8b7cf6;--good:#4ade80;--bad:#f87171;--warn:#fbbf24;--btn-ink:#07101f;
+  --enhance:#14a89c;--hdr:#12b3a6;--dv:#c99a2b;--shot:#08090c;color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0e0f13;--panel:#171922;--panel2:#1e2230;--line:#2a2f3e;--text:#e8eaf0;--muted:#9aa2b4;
+  --accent:#6ea8fe;--accent2:#8b7cf6;--good:#4ade80;--bad:#f87171;--warn:#fbbf24;--btn-ink:#07101f;
+  --enhance:#14a89c;--hdr:#12b3a6;--dv:#c99a2b;--shot:#08090c;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--text);font:15px/1.5 var(--font)}
+main{max-width:1120px;margin:0 auto;padding:32px 20px 80px;display:flex;flex-direction:column;gap:40px}
+h1{font-size:30px;line-height:1.15;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h2{font-size:21px;margin:0 0 4px;text-wrap:balance}
+h3{font-size:15px;margin:0;font-weight:650}
+p{margin:0;max-width:70ch}
+.lede{color:var(--muted);font-size:16px;max-width:68ch}
+.sec{display:flex;flex-direction:column;gap:16px}
+.eyebrow{font:600 12px/1 var(--font);letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+nav.toc{display:flex;flex-wrap:wrap;gap:8px}
+nav.toc a{color:var(--text);text-decoration:none;border:1px solid var(--line);background:var(--panel);padding:5px 11px;border-radius:999px;font-size:13px}
+nav.toc a:hover,nav.toc a:focus-visible{border-color:var(--accent);outline:none}
+.muted{color:var(--muted)}
+code{font:12.5px var(--mono);background:var(--panel2);padding:1px 5px;border-radius:5px}
+/* summary tiles */
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px;display:flex;flex-direction:column;gap:6px}
+.tile b{font-size:15px}
+.tile .n{font:700 26px/1 var(--font);font-variant-numeric:tabular-nums}
+/* tables */
+.tw{overflow-x:auto;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel)}
+table{border-collapse:collapse;width:100%;min-width:640px;font-size:14px}
+th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}
+th{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600;background:var(--panel2)}
+tr:last-child td{border-bottom:0}
+td.id{font:600 13px var(--mono);white-space:nowrap;color:var(--muted)}
+.sev{display:inline-block;font:700 10px/1 var(--font);letter-spacing:.06em;text-transform:uppercase;padding:4px 7px;border-radius:999px;border:1px solid currentColor;white-space:nowrap}
+.sev.k{color:var(--bad)}.sev.h{color:var(--warn)}.sev.m{color:var(--muted)}
+.plist{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px}
+.prop{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px;display:flex;flex-direction:column;gap:8px}
+.prop .tag{font:600 12px var(--mono);color:var(--accent)}
+.prop p{font-size:14px;color:var(--muted)}
+.prop .fx{font-size:12px;color:var(--muted)}
+/* ---------- app skin used inside mockups ---------- */
+.shot{background:var(--shot);border:1px solid var(--line);border-radius:14px;padding:18px;display:flex;flex-direction:column;gap:14px;min-width:0}
+.shotcap{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.shotcap b{font-size:13px}
+.shotcap span{font-size:12.5px;color:var(--muted)}
+.new{font:700 10px/1 var(--font);letter-spacing:.06em;text-transform:uppercase;color:#fff;background:#5b49c4;padding:3px 6px;border-radius:5px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:22px;display:flex;flex-direction:column;gap:14px;min-width:0}
+.cardhead{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap}
+.section{font-size:15px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;margin:0}
+.sub{color:var(--muted);font-size:13.5px}
+.btn{font:600 14px var(--font);border:0;border-radius:8px;padding:9px 14px;background:var(--accent);color:var(--btn-ink);cursor:pointer}
+.btn.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+.btn.sm{padding:5px 10px;font-size:13px}
+.btn.play{padding:11px 22px;font-size:15px}
+.btn:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+select,input[type=number]{font:14px var(--font);background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 10px;max-width:100%}
+label.f{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--muted);min-width:0}
+.pill{display:inline-block;font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.pill.ok{color:var(--good);border-color:var(--good)}.pill.warn{color:var(--warn);border-color:var(--warn)}
+.pill.bad{color:var(--bad);border-color:var(--bad)}.pill.acc{color:var(--accent);border-color:var(--accent)}
+.vb{display:inline-block;font:700 10px/1 var(--font);letter-spacing:.05em;text-transform:uppercase;padding:4px 6px;border-radius:5px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.vb.res{color:var(--accent);border-color:var(--accent)}.vb.hdr{color:var(--hdr);border-color:var(--hdr)}
+.vb.dv{color:var(--dv);border-color:var(--dv)}.vb.enh{color:var(--enhance);border-color:var(--enhance)}
+.vb.off{opacity:.55;text-decoration:line-through}
+.row{display:flex;gap:14px;align-items:center;padding:12px 0;border-top:1px solid var(--line);flex-wrap:wrap}
+.row:first-of-type{border-top:0}
+.mark{width:44px;height:44px;border-radius:10px;background:var(--panel2);display:grid;place-items:center;font-weight:700;color:var(--accent);flex:none}
+.rmain{flex:1 1 260px;min-width:0;display:flex;flex-direction:column;gap:3px}
+.rmain h4{margin:0;font-size:15px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.ract{display:flex;gap:6px;flex-wrap:wrap}
+.lim{display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12.5px;color:var(--muted)}
+.panel{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:16px;display:flex;flex-direction:column;gap:14px;flex-basis:100%}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+.sw{display:flex;gap:10px;align-items:flex-start;font-size:14px}
+.sw i{flex:none;width:40px;height:24px;border-radius:999px;background:var(--line);position:relative;margin-top:1px}
+.sw i::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:var(--panel)}
+.sw.on i{background:var(--accent)}.sw.on i::after{left:19px}
+.sw small{display:block;color:var(--muted);font-size:12.5px}
+.radios{display:flex;gap:8px;flex-wrap:wrap}
+.radio{border:1px solid var(--line);border-radius:8px;padding:7px 11px;font-size:13.5px;background:var(--panel)}
+.radio.on{border-color:var(--accent);color:var(--accent);font-weight:600}
+.note{font-size:13px;color:var(--muted);border-left:3px solid var(--line);padding-left:10px}
+.note.warn{border-color:var(--warn)}.note.bad{border-color:var(--bad)}.note.ok{border-color:var(--good)}
+/* title page */
+.hero{display:grid;grid-template-columns:120px 1fr;gap:18px}
+.poster{aspect-ratio:2/3;border-radius:10px;background:linear-gradient(150deg,var(--accent2),var(--accent) 55%,var(--hdr));opacity:.85}
+.poster.b{background:linear-gradient(150deg,#b4532a,#7a2f5e 60%,#2b2f6e)}
+.poster.c{background:linear-gradient(160deg,#1f6f5c,#274b8f)}
+.poster.d{background:linear-gradient(160deg,#6b6f7c,#2b2f3a)}
+.hb{display:flex;flex-direction:column;gap:10px;min-width:0}
+.hb h5{margin:0;font-size:22px;line-height:1.2}
+.chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.chip{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:2px 9px}
+.will{border:1px solid var(--line);border-left:4px solid var(--good);background:var(--panel2);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.will.warn{border-left-color:var(--warn)}.will.bad{border-left-color:var(--bad)}.will.acc{border-left-color:var(--accent)}
+.will .hd{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-weight:650}
+.will .ln{font-size:13.5px;color:var(--muted)}
+.flow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:13px}
+.flow .arr{color:var(--muted)}
+.meter{height:8px;border-radius:999px;background:var(--line);position:relative;overflow:hidden}
+.meter b{position:absolute;inset:0 auto 0 0;background:var(--good);border-radius:999px}
+.meter.warn b{background:var(--warn)}.meter.bad b{background:var(--bad)}
+.meter i{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--text)}
+.mlab{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;gap:8px;flex-wrap:wrap}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:12px}
+.pc{display:flex;flex-direction:column;gap:5px;font-size:13px;min-width:0}
+.pc .poster{position:relative}
+.pc .bd{position:absolute;left:6px;bottom:6px;display:flex;gap:4px;flex-wrap:wrap}
+.pc .bd span{font:700 10px/1 var(--font);background:rgba(0,0,0,.72);color:#fff;padding:4px 5px;border-radius:4px}
+.pc .src{color:var(--accent);font-size:12px}
+/* player */
+.player{position:relative;border-radius:10px;overflow:hidden;background:linear-gradient(180deg,#1b2233,#07080b);min-height:300px;color:#eef0f5;display:flex;flex-direction:column;justify-content:flex-end;padding:14px;gap:10px}
+.banner{align-self:center;background:rgba(10,12,18,.88);border:1px solid rgba(255,255,255,.18);border-radius:10px;padding:10px 14px;font-size:14px;display:flex;gap:10px;align-items:center;margin-bottom:auto;margin-top:8px}
+.spin{width:14px;height:14px;border-radius:50%;border:2px solid rgba(255,255,255,.3);border-top-color:#fff;flex:none}
+.bar{height:5px;border-radius:999px;background:rgba(255,255,255,.2);position:relative}
+.bar b{position:absolute;inset:0 62% 0 0;background:#6ea8fe;border-radius:999px}
+.bar u{position:absolute;inset:0 44% 0 38%;background:rgba(255,255,255,.45);border-radius:999px}
+.menu{position:absolute;right:14px;bottom:44px;width:min(290px,calc(100% - 28px));background:rgba(16,18,26,.96);border:1px solid rgba(255,255,255,.16);border-radius:10px;padding:6px;font-size:13.5px}
+.menu div{padding:7px 9px;border-radius:6px;display:flex;justify-content:space-between;gap:8px}
+.menu .on{background:rgba(110,168,254,.18);color:#9cc3ff;font-weight:600}
+.menu .dis{opacity:.45}
+.menu .ft{border-top:1px solid rgba(255,255,255,.14);margin-top:4px;color:#aab2c4;font-size:12px;display:block}
+.pi{display:grid;grid-template-columns:150px 1fr;gap:6px 12px;font-size:13.5px}
+.pi dt{color:var(--muted)}.pi dd{margin:0}
+/* phone / tv */
+.phone{width:min(300px,100%);border:1px solid var(--line);border-radius:26px;background:var(--panel);padding:16px 14px;display:flex;flex-direction:column;gap:10px;margin:0 auto}
+.tv{border:1px solid var(--line);border-radius:10px;background:linear-gradient(120deg,#141a2a,#090a0e);color:#eef0f5;padding:22px;display:flex;flex-direction:column;gap:12px;min-height:250px}
+.tv .tvb{display:flex;gap:10px;flex-wrap:wrap}
+.tv .tvb span{border:2px solid rgba(255,255,255,.25);border-radius:10px;padding:9px 18px;font-weight:600}
+.tv .tvb span.f{background:#fff;color:#0b0d12;border-color:#fff}
+.tv .w{background:rgba(255,255,255,.08);border-left:4px solid #fbbf24;border-radius:8px;padding:10px 12px;font-size:14px}
+/* resolver */
+.res-out{min-height:150px}
+.who{font:600 11px/1 var(--font);letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+@media (max-width:520px){.hero{grid-template-columns:84px 1fr}.pi{grid-template-columns:1fr}.card{padding:16px}}
+</style>
+</head>
+<body>
+<main>
+<header class="sec">
+  <span class="eyebrow">Cinema · effort E-1E90EAFB6C · audited at main 14d27b955</span>
+  <h1>Shared playback refinement</h1>
+  <p class="lede">An audit of how shared titles travel from the sharer's server to the viewer, what breaks on big, high-bitrate and Dolby Vision files, and a plan for playback limits that both sides can set. Findings come from reading the code; nothing was measured on a device yet.</p>
+  <nav class="toc" aria-label="Sections">
+    <a href="#findings">Findings</a><a href="#proposals">Proposals</a><a href="#limits">How limits work</a>
+    <a href="#mockups">Mockups</a><a href="#tasks">Tasks</a><a href="#decisions">Decisions for you</a>
+  </nav>
+</header>
+
+<section class="sec" aria-label="Summary">
+  <div class="tiles">
+    <div class="tile"><span class="n">7</span><b>faults end a healthy play</b><span class="muted">A slow moment is treated as a dead session. These explain most hard failures.</span></div>
+    <div class="tile"><span class="n">9</span><b>inefficiencies remove the margin</b><span class="muted">Two new connections per segment, deadlines that do not nest, a start window sized for a LAN.</span></div>
+    <div class="tile"><span class="n">5</span><b>capabilities are missing</b><span class="muted">Nothing picks quality by link speed, nothing limits it, and nothing tests a slow link.</span></div>
+  </div>
+  <p>Your timing hypothesis is half of it. Several deadlines are sized for a LAN and the inner hop can take longer than the outer hop waits. The larger half is that shared playback runs on different machinery from local playback: its own relay rules, its own session liveness, its own native players, and no way to fit a title to the link.</p>
+</section>
+
+<section class="sec" id="findings">
+  <h2>Findings</h2>
+  <p class="muted">"Local" is what the same situation does when you play from your own server. Code references for each row are in PLAN.md and the audit reports.</p>
+  <div class="tw"><table>
+    <thead><tr><th>#</th><th>What happens on a shared play</th><th>Local</th><th>Impact</th></tr></thead>
+    <tbody>
+    <tr><td class="id">F1</td><td>A segment that is only "not ready yet" is reported as ended, and the session is closed.</td><td>"Try again in a moment"; the player retries.</td><td><span class="sev k">ends play</span></td></tr>
+    <tr><td class="id">F2</td><td>Any unexpected answer from the sharer's server (a store hiccup, a cut playlist, a full connection table) makes the viewer's server retire the session as revoked.</td><td>No second server.</td><td><span class="sev k">ends play</span></td></tr>
+    <tr><td class="id">F3</td><td>Each segment must be produced and fully transferred within 30 s. A 64 MB segment needs 18 Mb/s for that one transfer; a miss restarts from byte zero.</td><td>300 s, cut only after 30 s of silence, resumable.</td><td><span class="sev k">ends play</span></td></tr>
+    <tr><td class="id">F4</td><td>The viewer's server renews a 30 s lease over the internet every 10 s. Two missed renewals end the film even with a full buffer.</td><td>300 s idle lease.</td><td><span class="sev k">ends play</span></td></tr>
+    <tr><td class="id">F5</td><td>Apple apps: the sharer's server stops producing about 80 s ahead and waits for a position report the Apple shared player never sends unless you touch a control. Needs a device check.</td><td>Position reported on a timer.</td><td><span class="sev k">ends play</span></td></tr>
+    <tr><td class="id">F6</td><td>Apple and Android shared players are separate from the local players and treat one failed fragment as the end.</td><td>Retry, reopen on stall, recovery budget.</td><td><span class="sev k">ends play</span></td></tr>
+    <tr><td class="id">F7</td><td>Direct play crossing a cluster node is cut after 300 s.</td><td>Not forwarded.</td><td><span class="sev h">cluster only</span></td></tr>
+    <tr><td class="id">F8</td><td>Every playlist and segment opens two brand-new encrypted connections to the sharer's server: about 8 round trips before the first byte, every time.</td><td>One kept-alive connection.</td><td><span class="sev h">margin</span></td></tr>
+    <tr><td class="id">F9</td><td>Each of those connections is written to the replicated store and acknowledged: at least four durable writes per segment.</td><td>None.</td><td><span class="sev h">margin</span></td></tr>
+    <tr><td class="id">F10</td><td>Deadlines do not nest: web waits 10 s for a first byte while the sharer may hold 25 s; web allows 120 s per fragment while the relay cuts at 30 s. Abandoned requests keep running on the same link.</td><td>Single hop.</td><td><span class="sev h">margin</span></td></tr>
+    <tr><td class="id">F11</td><td>Start needs 48 s of media produced inside about 35 s. At 80 Mb/s that is 480 MB, so the sharer's disk and remux must exceed 110 Mb/s. Paid again on deep resume, far seek and quality change.</td><td>Indexed copy needs no window.</td><td><span class="sev h">slow or failed start</span></td></tr>
+    <tr><td class="id">F12</td><td>Prepared quality and audio switches time out on the client (6 to 20 s) while the server allows 330 s.</td><td>Same bounds, LAN latency.</td><td><span class="sev h">interruption</span></td></tr>
+    <tr><td class="id">F13</td><td>Play, pause and seek on Apple and Android wait for a round trip through both servers first.</td><td>Act, then report.</td><td><span class="sev m">feel</span></td></tr>
+    <tr><td class="id">F14</td><td>The Dolby Vision processed (FEL) upgrade gets one attempt. A briefly busy sharer means none for the whole film.</td><td>Waits for capacity.</td><td><span class="sev m">quality</span></td></tr>
+    <tr><td class="id">F15</td><td>Direct play writes to the store every 5 s per open range; a failed write cancels reading.</td><td>Same engine, one server.</td><td><span class="sev m">margin</span></td></tr>
+    <tr><td class="id">F16</td><td>Capacity counts sessions, not viewers. Two people changing audio at once can fill a share's four slots.</td><td>No share limit.</td><td><span class="sev m">refusal</span></td></tr>
+    <tr><td class="id">F17</td><td>Nothing chooses quality by link speed. Auto starts an 80 Mb/s original on any link. The link between the two servers is never measured.</td><td>Auto uses measured transfer rate.</td><td><span class="sev k">rebuffering</span></td></tr>
+    <tr><td class="id">F18</td><td>No step-down before the buffer empties. Web acts after three stalls; Apple and Android do not adapt.</td><td>Steps down.</td><td><span class="sev h">rebuffering</span></td></tr>
+    <tr><td class="id">F19</td><td>The quality ladder jumps from original to 20 Mb/s at 4K, then 8 Mb/s at 1080p.</td><td>Same ladder.</td><td><span class="sev m">quality</span></td></tr>
+    <tr><td class="id">F20</td><td>No limits exist on either side. A share is a name and a list of libraries. "Original" skips every check.</td><td>n/a</td><td><span class="sev h">missing</span></td></tr>
+    <tr><td class="id">F21</td><td>No test runs shared playback over a slow or lossy link.</td><td>n/a</td><td><span class="sev h">missing</span></td></tr>
+    </tbody></table></div>
+</section>
+
+<section class="sec" id="proposals">
+  <h2>Proposals</h2>
+  <p class="muted">Each one fixes a cause in the existing design. None adds a watchdog, a longer timeout as a patch, or a feature switch.</p>
+  <div class="plist">
+    <div class="prop"><span class="tag">P1</span><h3>One rule for "temporary" and "over"</h3><p>Every answer from the sharer's server says whether it is temporary or final. The viewer's server ends a session only on a final answer or its own authority. Clients are told "reconnecting" instead of getting a bare error.</p><span class="fx">Fixes F1, F2</span></div>
+    <div class="prop"><span class="tag">P2</span><h3>Liveness from delivery</h3><p>Whether you may still watch stays a strict local check. Whether the sharer is reachable is proved by any authenticated reply, including media arriving. An outage becomes a reconnecting state as long as the sharer's own lease.</p><span class="fx">Fixes F4</span></div>
+    <div class="prop"><span class="tag">P3</span><h3>One delivery contract between the servers</h3><p>Persistent verified connections, with control separate from media. One body rule for all media: cut on silence, never on total time, and resume from the last byte. Remaining time travels with each request so every hop answers before the one outside it gives up.</p><span class="fx">Fixes F3, F7, F8, F9, F10, F12</span></div>
+    <div class="prop"><span class="tag">P4</span><h3>Demand that cannot be starved</h3><p>Serving a segment counts as demand, so a quiet player cannot freeze its own producer. The start window and production lead are sized from bitrate, production rate and link rate instead of fixed seconds.</p><span class="fx">Fixes F5, F11, F14, F15, F16</span></div>
+    <div class="prop"><span class="tag">P5</span><h3>Native shared players behind the local controller</h3><p>On Apple and Android a shared title becomes a source for the existing player, as it already is on web. Shared plays inherit recovery, buffering and instant pause and seek.</p><span class="fx">Fixes F5, F6, F13</span></div>
+    <div class="prop"><span class="tag">P6</span><h3>Link-aware quality</h3><p>The viewer's server measures the rate from each sharer using real media transfers. Auto plays the original only when it fits with headroom; otherwise it converts, using new bitrate steps, and steps down before the buffer empties.</p><span class="fx">Fixes F17, F18, F19</span></div>
+    <div class="prop"><span class="tag">P7</span><h3>Shared playback limits</h3><p>Both sides can cap resolution and bitrate and allow or deny HDR, Dolby Vision and Dolby Vision processing, as a default and per share. The strictest value wins, and the result records who set it. The sharer's limits are enforced on the sharer's server.</p><span class="fx">Fixes F20</span></div>
+    <div class="prop"><span class="tag">P8</span><h3>"How this will play"</h3><p>A shared title's page asks the sharer's server for its plan without starting playback, and shows the delivered quality, what was reduced and by whom, and whether it fits the measured link.</p><span class="fx">New</span></div>
+    <div class="prop"><span class="tag">P9</span><h3>A slow-link test rig</h3><p>A shaped link (rate, delay, loss, outage) between the two servers in tests and in the lab. Every task's acceptance is stated against it.</p><span class="fx">Fixes F21</span></div>
+  </div>
+</section>
+
+<section class="sec" id="limits">
+  <h2>How limits work</h2>
+  <p>Five places can hold limits. Every field is optional and the default everywhere is no limit. Numbers take the lowest value, switches must all allow, and the answer keeps track of who decided each part.</p>
+  <div class="tw"><table>
+    <thead><tr><th>Level</th><th>Who sets it</th><th>Where</th><th>Enforced by</th></tr></thead>
+    <tbody>
+      <tr><td>Sharer default</td><td>The person sharing</td><td>Settings → Sharing</td><td rowspan="2">The sharer's server, at decision and at Start. The viewer's server is not trusted to honour it.</td></tr>
+      <tr><td>Sharer, per share</td><td>The person sharing</td><td>The share's row, "Limits"</td></tr>
+      <tr><td>Viewer's server default</td><td>The viewer's server admin</td><td>Settings → Sharing</td><td rowspan="2">The viewer's server, by narrowing what it asks for. Works with sharers on older versions.</td></tr>
+      <tr><td>Viewer's server, per share</td><td>The viewer's server admin</td><td>The share's row, "Limits"</td></tr>
+      <tr><td>This device</td><td>Each viewer</td><td>The existing Quality setting</td><td>The client, as today.</td></tr>
+    </tbody></table></div>
+  <div class="tw"><table>
+    <thead><tr><th>Limit</th><th>Choices</th><th>When a title is over it</th></tr></thead>
+    <tbody>
+      <tr><td>Maximum resolution</td><td>No limit, 4K, 1440p, 1080p, 720p, 480p</td><td>Converted down</td></tr>
+      <tr><td>Maximum bitrate</td><td>No limit, or 2 to 80 Mb/s</td><td>Converted to the highest step that fits</td></tr>
+      <tr><td>Dolby Vision</td><td>Allow, don't allow</td><td>Plays the HDR10 layer when the file has one; otherwise converted</td></tr>
+      <tr><td>HDR</td><td>Allow, don't allow</td><td>Tone-mapped to SDR</td></tr>
+      <tr><td>Dolby Vision processing</td><td>Allow, don't allow</td><td>No FEL or display-targeted upgrade after start; the plain stream still plays</td></tr>
+      <tr><td>Sharer only: over-limit titles</td><td>Convert, don't offer</td><td>"Don't offer" protects a sharer's CPU: the title is marked unavailable to that share</td></tr>
+      <tr><td>Sharer only: streams at once</td><td>1 to 4 per share</td><td>The next viewer is told the share is busy</td></tr>
+    </tbody></table></div>
+  <p class="muted">A changed limit applies from the next start or quality change. Deleting a share still stops playback at once.</p>
+
+  <div class="card">
+    <div class="cardhead"><div><h3>Try the resolver</h3><div class="sub">A model of the proposed rule, so you can check it does what you expect. Figures are illustrative.</div></div></div>
+    <div class="grid">
+      <label class="f" for="r-title">Title<select id="r-title"><option value="dv">4K Dolby Vision remux · 78 Mb/s</option><option value="hdr">4K HDR10 · 52 Mb/s</option><option value="web">4K Dolby Vision streaming copy · 18 Mb/s</option><option value="sdr">1080p SDR · 9 Mb/s</option></select></label>
+      <label class="f" for="r-link">Measured link from sharer<select id="r-link"><option value="0">Not measured yet</option><option value="15">15 Mb/s</option><option value="40" selected>40 Mb/s</option><option value="100">100 Mb/s</option><option value="400">400 Mb/s</option></select></label>
+      <label class="f" for="r-sres">Sharer: maximum resolution<select id="r-sres"><option value="0">No limit</option><option value="2160">4K</option><option value="1080">1080p</option><option value="720">720p</option></select></label>
+      <label class="f" for="r-sbr">Sharer: maximum bitrate<select id="r-sbr"><option value="0">No limit</option><option value="40">40 Mb/s</option><option value="20">20 Mb/s</option><option value="12">12 Mb/s</option><option value="8">8 Mb/s</option></select></label>
+      <label class="f" for="r-sdv">Sharer: dynamic range<select id="r-sdv"><option value="dv">Allow Dolby Vision and HDR</option><option value="hdr">HDR only, no Dolby Vision</option><option value="sdr">SDR only</option></select></label>
+      <label class="f" for="r-vres">Viewer's server: maximum resolution<select id="r-vres"><option value="0">No limit</option><option value="2160">4K</option><option value="1080">1080p</option><option value="720">720p</option></select></label>
+      <label class="f" for="r-vbr">Viewer's server: maximum bitrate<select id="r-vbr"><option value="0">No limit</option><option value="40">40 Mb/s</option><option value="20">20 Mb/s</option><option value="12">12 Mb/s</option><option value="8">8 Mb/s</option></select></label>
+      <label class="f" for="r-q">This device: Quality<select id="r-q"><option value="auto">Auto</option><option value="original">Original</option><option value="1080">1080p</option></select></label>
+    </div>
+    <div id="r-out" class="res-out" aria-live="polite"></div>
+  </div>
+</section>
+
+<section class="sec" id="mockups">
+  <h2>Mockups</h2>
+  <p class="muted">Drawn with the web app's tokens and component shapes (cards, share rows, inline panels, pills, badges). Names and titles are invented. Native apps follow the same content in their own layouts; two examples are at the end.</p>
+
+  <div class="shot">
+    <div class="shotcap"><b>1 · Settings → Sharing</b><span class="new">new card</span><span>Sits between "Tailscale connection" and "Invitations". Defaults for both directions.</span></div>
+    <div class="card">
+      <div class="cardhead"><div><h3 class="section">Playback limits</h3><div class="sub">Optional. Shared titles travel over the internet, so a limit can keep playback smooth. Each share can have its own.</div></div></div>
+      <div class="two">
+        <div class="panel">
+          <h3>When others watch your libraries</h3>
+          <div class="grid">
+            <label class="f" for="m1a">Maximum resolution<select id="m1a"><option>No limit</option><option selected>1080p</option></select></label>
+            <label class="f" for="m1b">Maximum bitrate<select id="m1b"><option>No limit</option><option selected>20 Mb/s</option></select></label>
+            <label class="f" for="m1c">Streams at once, per share<select id="m1c"><option>2</option><option selected>4</option></select></label>
+          </div>
+          <div class="sw on"><i></i><span>Allow HDR<small>Off sends SDR, tone-mapped on this server.</small></span></div>
+          <div class="sw on"><i></i><span>Allow Dolby Vision<small>Off sends the HDR10 layer when a file has one.</small></span></div>
+          <div class="sw"><i></i><span>Allow Dolby Vision processing<small>FEL and display-targeted upgrades. Uses this server's GPU for each viewer.</small></span></div>
+          <div><div class="sub" style="margin-bottom:6px">When a title is over these limits</div>
+            <div class="radios"><span class="radio on">Convert it on this server</span><span class="radio">Don't offer it</span></div></div>
+          <div class="note warn">Converting 4K HDR needs a hardware encoder. This server has none, so converted 4K HDR titles will play as 1080p.</div>
+        </div>
+        <div class="panel">
+          <h3>When this server watches shared libraries</h3>
+          <div class="grid">
+            <label class="f" for="m1d">Maximum resolution<select id="m1d"><option selected>No limit</option></select></label>
+            <label class="f" for="m1e">Maximum bitrate<select id="m1e"><option>No limit</option><option selected>40 Mb/s</option></select></label>
+          </div>
+          <div class="sw on"><i></i><span>Allow HDR</span></div>
+          <div class="sw on"><i></i><span>Allow Dolby Vision</span></div>
+          <div class="sw on"><i></i><span>Allow Dolby Vision processing<small>Only when the sharer also allows it.</small></span></div>
+          <div class="note">Applies to everyone on this server. Each person can still pick a lower Quality on their own device. The other Cinema's limits apply as well; the stricter one wins.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="shot">
+    <div class="shotcap"><b>2 · Libraries you are sharing</b><span class="new">limits line + "Limits" action</span><span>The row shows the limits in force; the panel opens under the row like the existing Libraries editor.</span></div>
+    <div class="card">
+      <div class="cardhead"><div><h3 class="section">Libraries you are sharing</h3><div class="sub">With other Cinemas. Each one sees only the libraries you choose.</div></div></div>
+      <div class="row">
+        <div class="mark">DK</div>
+        <div class="rmain"><h4>Dana's Cinema <span class="pill ok">Sharing</span></h4><div class="sub">2 libraries · Movies, TV</div>
+          <div class="lim"><span class="vb res">Up to 1080p</span><span class="vb">20 Mb/s</span><span class="vb hdr">HDR</span><span class="vb dv">DV</span><span>Your default</span></div></div>
+        <div class="ract"><button class="btn ghost sm" type="button">Libraries</button><button class="btn ghost sm" type="button">Limits</button><button class="btn ghost sm" type="button">Rename</button><button class="btn ghost sm" type="button">Delete</button></div>
+      </div>
+      <div class="row">
+        <div class="mark">RP</div>
+        <div class="rmain"><h4>Rob's Cinema <span class="pill ok">Sharing</span> <span class="pill acc">1 watching</span></h4><div class="sub">1 library · Movies</div>
+          <div class="lim"><span class="vb res">Up to 4K</span><span class="vb">60 Mb/s</span><span class="vb hdr">HDR</span><span class="vb dv">DV</span><span class="vb enh">DV processing</span><span>Set for this share</span></div></div>
+        <div class="ract"><button class="btn ghost sm" type="button">Libraries</button><button class="btn sm" type="button">Limits</button><button class="btn ghost sm" type="button">Rename</button><button class="btn ghost sm" type="button">Delete</button></div>
+        <div class="panel">
+          <h3>Limits for Rob's Cinema</h3>
+          <div class="radios"><span class="radio">Use my default</span><span class="radio on">Set for this share</span></div>
+          <div class="grid">
+            <label class="f" for="m2a">Maximum resolution<select id="m2a"><option>Use my default (1080p)</option><option selected>4K</option></select></label>
+            <label class="f" for="m2b">Maximum bitrate<select id="m2b"><option>Use my default (20 Mb/s)</option><option selected>60 Mb/s</option></select></label>
+            <label class="f" for="m2c">Streams at once<select id="m2c"><option selected>Use my default (4)</option></select></label>
+            <label class="f" for="m2d">Over-limit titles<select id="m2d"><option selected>Use my default (convert)</option><option>Don't offer</option></select></label>
+          </div>
+          <div class="sw on"><i></i><span>Allow HDR</span></div>
+          <div class="sw on"><i></i><span>Allow Dolby Vision</span></div>
+          <div class="sw on"><i></i><span>Allow Dolby Vision processing</span></div>
+          <div class="note">Recent link to Rob's Cinema: 84 Mb/s, measured while he was watching 12 minutes ago. Applies from the next title he starts.</div>
+          <div class="ract"><button class="btn sm" type="button">Save limits</button><button class="btn ghost sm" type="button">Cancel</button></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="shot">
+    <div class="shotcap"><b>3 · Libraries shared with you</b><span class="new">sharer's limits, link, your limits</span><span>Shows what the other Cinema allows and how fast the link has been, before anyone presses Play.</span></div>
+    <div class="card">
+      <div class="cardhead"><div><h3 class="section">Libraries shared with you</h3><div class="sub">From other Cinemas. Choose who on this server can watch each one.</div></div></div>
+      <div class="row">
+        <div class="mark">MJ</div>
+        <div class="rmain"><h4>Maya's Cinema <span class="pill ok">Reachable</span></h4><div class="sub">2 libraries · Movies, TV · 3 viewers</div>
+          <div class="lim"><span class="who">They allow</span><span class="vb res">Up to 1080p</span><span class="vb">20 Mb/s</span><span class="vb hdr">HDR</span><span class="vb dv off">DV</span></div>
+          <div class="lim"><span class="who">Link</span><span>38 Mb/s, measured 2 minutes ago</span></div>
+          <div class="lim"><span class="who">Your limits</span><span>Your default (40 Mb/s)</span></div></div>
+        <div class="ract"><button class="btn ghost sm" type="button">Viewers</button><button class="btn ghost sm" type="button">Limits</button><button class="btn ghost sm" type="button">Rename</button><button class="btn ghost sm" type="button">Delete</button></div>
+      </div>
+      <div class="row">
+        <div class="mark">TC</div>
+        <div class="rmain"><h4>Tom's Cinema <span class="pill ok">Reachable</span></h4><div class="sub">1 library · Movies · 1 viewer</div>
+          <div class="lim"><span class="who">They allow</span><span>No limits</span></div>
+          <div class="lim"><span class="who">Link</span><span>Not measured yet. It is measured the first time something plays.</span></div>
+          <div class="lim"><span class="who">Your limits</span><span class="vb res">Up to 1080p</span><span class="vb">12 Mb/s</span><span>Set for this share</span></div></div>
+        <div class="ract"><button class="btn ghost sm" type="button">Viewers</button><button class="btn ghost sm" type="button">Limits</button><button class="btn ghost sm" type="button">Rename</button><button class="btn ghost sm" type="button">Delete</button></div>
+      </div>
+      <div class="row">
+        <div class="mark">AL</div>
+        <div class="rmain"><h4>Alex's Cinema <span class="pill ok">Reachable</span></h4><div class="sub">1 library · Movies · 2 viewers</div>
+          <div class="lim"><span class="who">They allow</span><span>Not shown. Alex's Cinema is on an older version, so its limits still apply but cannot be listed here.</span></div></div>
+        <div class="ract"><button class="btn ghost sm" type="button">Viewers</button><button class="btn ghost sm" type="button">Limits</button><button class="btn ghost sm" type="button">Rename</button><button class="btn ghost sm" type="button">Delete</button></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="shot">
+    <div class="shotcap"><b>4 · Shared title page: "How this will play"</b><span class="new">new block under Play</span><span>Loads after the page. Four states.</span></div>
+    <div class="two">
+      <div class="card">
+        <div class="hero"><div class="poster"></div><div class="hb">
+          <h5>The Salt Road</h5>
+          <div class="chips"><span class="chip">2024</span><span class="chip">2h 11m</span><span class="pill acc">Shared by Rob</span></div>
+          <div class="chips"><span class="vb res">4K</span><span class="vb">HEVC</span><span class="vb dv">Dolby Vision</span><span class="vb">Atmos</span></div>
+          <div><button class="btn play" type="button">▶ Play</button></div>
+        </div></div>
+        <div class="will"><div class="hd">Plays as the original <span class="pill ok">Fits your link</span></div>
+          <div class="flow"><span class="vb res">4K</span><span class="vb dv">Dolby Vision</span><span class="vb">52 Mb/s</span><span class="arr">Direct Stream</span></div>
+          <div class="meter"><b style="width:62%"></b><i style="left:62%"></i></div>
+          <div class="mlab"><span>Needs 52 Mb/s</span><span>Link to Rob's Cinema: 84 Mb/s</span></div></div>
+        <div class="sub">A · Original fits.</div>
+      </div>
+      <div class="card">
+        <div class="hero"><div class="poster b"></div><div class="hb">
+          <h5>Harbour Lights</h5>
+          <div class="chips"><span class="chip">2023</span><span class="chip">1h 58m</span><span class="pill acc">Shared by Maya</span></div>
+          <div class="chips"><span class="vb res">4K</span><span class="vb">HEVC</span><span class="vb dv">Dolby Vision</span><span class="vb">TrueHD 7.1</span></div>
+          <div><button class="btn play" type="button">▶ Play</button></div>
+        </div></div>
+        <div class="will acc"><div class="hd">Plays in 1080p HDR10 <span class="pill acc">Limited by Maya's Cinema</span></div>
+          <div class="flow"><span class="vb res off">4K</span><span class="vb dv off">DV</span><span class="vb off">78 Mb/s</span><span class="arr">→</span><span class="vb res">1080p</span><span class="vb hdr">HDR10</span><span class="vb">12 Mb/s</span><span class="arr">Transcode</span></div>
+          <div class="ln">Maya's Cinema allows up to 1080p and 20 Mb/s, without Dolby Vision. It converts this title as you watch.</div>
+          <div class="meter"><b style="width:32%"></b><i style="left:32%"></i></div>
+          <div class="mlab"><span>Needs 12 Mb/s</span><span>Link: 38 Mb/s</span></div></div>
+        <div class="sub">B · Reduced by the sharer, with the reason.</div>
+      </div>
+      <div class="card">
+        <div class="hero"><div class="poster c"></div><div class="hb">
+          <h5>Northern Line</h5>
+          <div class="chips"><span class="chip">2025</span><span class="chip">2h 34m</span><span class="pill acc">Shared by Tom</span></div>
+          <div class="chips"><span class="vb res">4K</span><span class="vb">HEVC</span><span class="vb hdr">HDR10</span><span class="vb">DTS-HD</span></div>
+          <div><button class="btn play" type="button">▶ Play</button></div>
+        </div></div>
+        <div class="will warn"><div class="hd">Plays in 4K HDR10 at 25 Mb/s <span class="pill warn">Fitted to your link</span></div>
+          <div class="flow"><span class="vb off">66 Mb/s original</span><span class="arr">→</span><span class="vb res">4K</span><span class="vb hdr">HDR10</span><span class="vb">25 Mb/s</span><span class="arr">Transcode</span></div>
+          <div class="ln">The original needs 66 Mb/s and the link to Tom's Cinema has been 38 Mb/s. Auto picked a version that fits.</div>
+          <div class="meter warn"><b style="width:66%"></b><i style="left:38%"></i></div>
+          <div class="mlab"><span>Original 66 Mb/s</span><span>Link 38 Mb/s</span></div>
+          <div class="ract"><button class="btn ghost sm" type="button">Play the original anyway</button></div></div>
+        <div class="sub">C · Original is too big for the link. The viewer can still force it and is told it may buffer.</div>
+      </div>
+      <div class="card">
+        <div class="hero"><div class="poster d"></div><div class="hb">
+          <h5>Glass Orchard</h5>
+          <div class="chips"><span class="chip">2022</span><span class="chip">1h 47m</span><span class="pill acc">Shared by Dana</span></div>
+          <div class="chips"><span class="vb res">4K</span><span class="vb">HEVC</span><span class="vb dv">Dolby Vision P5</span></div>
+          <div><button class="btn play" type="button" disabled style="opacity:.5;cursor:not-allowed">▶ Play</button></div>
+        </div></div>
+        <div class="will bad"><div class="hd">Can't play on this share <span class="pill bad">Over Dana's limits</span></div>
+          <div class="ln">Dana's Cinema allows up to 1080p and does not convert titles that are over its limits. Ask Dana to allow 4K or conversion for your share.</div></div>
+        <div class="will"><div class="hd" style="font-weight:500;color:var(--muted)">Checking how this will play…</div></div>
+        <div class="sub">D · Not offered, with who decided and what would change it. Below it, the loading state; if the sharer is busy the block says "Couldn't check right now" and Play still works.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="shot">
+    <div class="shotcap"><b>5 · Shared library grid</b><span class="new">delivered badge</span><span>From catalogue facts and limits only. No per-title request.</span></div>
+    <div class="card">
+      <div class="cardhead"><div><h3 class="section">Movies <span class="pill acc">Maya's Cinema</span></h3><div class="sub">Up to 1080p · 20 Mb/s on this share</div></div></div>
+      <div class="cards">
+        <div class="pc"><div class="poster b"><div class="bd"><span>4K → 1080p</span></div></div><b>Harbour Lights</b><span class="src">Maya's Cinema</span></div>
+        <div class="pc"><div class="poster"><div class="bd"><span>1080p</span></div></div><b>Paper Kites</b><span class="src">Maya's Cinema</span></div>
+        <div class="pc"><div class="poster c"><div class="bd"><span>4K → 1080p</span></div></div><b>Low Tide</b><span class="src">Maya's Cinema</span></div>
+        <div class="pc"><div class="poster d"><div class="bd"><span>720p</span></div></div><b>The Long Field</b><span class="src">Maya's Cinema</span></div>
+        <div class="pc"><div class="poster b"><div class="bd"><span>1080p</span></div></div><b>Ember Street</b><span class="src">Maya's Cinema</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="shot">
+    <div class="shotcap"><b>6 · Player</b><span class="new">reconnecting state, limits in the Quality menu, Playback info rows</span></div>
+    <div class="two">
+      <div class="card">
+        <div class="player">
+          <div class="banner"><span class="spin"></span>Reconnecting to Maya's Cinema. Playing from your buffer.</div>
+          <div class="bar"><b></b><u></u></div>
+          <div style="display:flex;justify-content:space-between;font-size:12.5px;font-variant-numeric:tabular-nums"><span>48:12</span><span>1:58:04</span></div>
+        </div>
+        <div class="sub">Today a short outage ends the film. Proposed: the picture keeps playing from the buffer while the servers reconnect, for as long as the sharer keeps the session. If it cannot reconnect: "Maya's Cinema stopped responding. Try again" resumes from the same place.</div>
+      </div>
+      <div class="card">
+        <div class="player">
+          <div class="menu" role="menu" aria-label="Quality">
+            <div class="on"><span>Auto</span><span>1080p · 12 Mb/s</span></div>
+            <div class="dis"><span>Original · 4K Dolby Vision</span><span>78 Mb/s</span></div>
+            <div><span>1080p</span><span>12 Mb/s</span></div>
+            <div><span>720p</span><span>4 Mb/s</span></div>
+            <div><span>480p</span><span>2 Mb/s</span></div>
+            <div class="ft">Maya's Cinema allows up to 1080p, 20 Mb/s.</div>
+          </div>
+          <div class="bar"><b></b><u></u></div>
+        </div>
+        <dl class="pi">
+          <dt>Method</dt><dd>Transcode</dd>
+          <dt>Reason</dt><dd>Sharer's limit: 1080p, no Dolby Vision</dd>
+          <dt>Limited by</dt><dd>Maya's Cinema (resolution, Dolby Vision) · This server (none)</dd>
+          <dt>Served by</dt><dd>Maya's Cinema, through this server</dd>
+          <dt>Link from sharer</dt><dd>38 Mb/s measured · stream needs 12 Mb/s</dd>
+        </dl>
+        <div class="sub">Choices over a limit are shown but greyed, with the reason underneath. Playback info gains three rows.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="shot">
+    <div class="shotcap"><b>7 · Phone and TV</b><span>Same content in the native layouts (Apple, Android, Apple TV, Android TV).</span></div>
+    <div class="two">
+      <div class="phone">
+        <div class="poster b" style="aspect-ratio:16/9"></div>
+        <h3 style="font-size:19px">Harbour Lights</h3>
+        <div class="chips"><span class="vb res">4K</span><span class="vb dv">Dolby Vision</span><span class="pill acc">Shared by Maya</span></div>
+        <button class="btn play" type="button">▶ Play</button>
+        <div class="will acc"><div class="hd" style="font-size:14px">Plays in 1080p HDR10</div>
+          <div class="ln">Limited by Maya's Cinema. Needs 12 Mb/s; your link has been 38 Mb/s.</div></div>
+        <div class="sub">Version · Audio · Subtitles</div>
+      </div>
+      <div class="tv">
+        <div style="font-size:24px;font-weight:700">Northern Line</div>
+        <div class="chips"><span class="vb res" style="color:#9cc3ff;border-color:#9cc3ff">4K</span><span class="vb" style="color:#5fd6cc;border-color:#5fd6cc">HDR10</span><span style="font-size:13px;color:#aab2c4">Shared by Tom</span></div>
+        <div class="w">Plays in 4K HDR10 at 25 Mb/s. The original needs 66 Mb/s and the link to Tom's Cinema has been 38 Mb/s.</div>
+        <div class="tvb"><span class="f">▶ Play</span><span>Play original</span><span>Audio and subtitles</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="tasks">
+  <h2>Tasks</h2>
+  <p class="muted">Each task is its own effort for a Codex agent and ends in one reviewed pull request (T5 and T8 have one per platform). I review each before it merges.</p>
+  <div class="tw"><table>
+    <thead><tr><th>Task</th><th>What it delivers</th><th>Fixes</th><th>Starts after</th></tr></thead>
+    <tbody>
+      <tr><td class="id">T1</td><td>Shared sessions survive temporary faults at the sharer's server, with a reconnecting state</td><td>F1, F2, F4</td><td>Now</td></tr>
+      <tr><td class="id">T2</td><td>One body rule for relayed media: cut on silence, resume from the last byte</td><td>F3, F7</td><td>T1</td></tr>
+      <tr><td class="id">T3</td><td>Persistent connections between the servers and deadlines that nest</td><td>F8, F9, F10, F12</td><td>T2</td></tr>
+      <tr><td class="id">T4</td><td>Production follows delivery; start window sized from rates; FEL upgrade waits for capacity</td><td>F5, F11, F14, F15, F16</td><td>Now</td></tr>
+      <tr><td class="id">T5</td><td>Apple and Android shared playback through the local player controller</td><td>F5, F6, F13</td><td>Now</td></tr>
+      <tr><td class="id">T6</td><td>Link measurement per share and link-aware Auto with new bitrate steps</td><td>F17, F18, F19</td><td>T3</td></tr>
+      <tr><td class="id">T7</td><td>Limits: model, storage, API, enforcement on the sharer's server, and the pre-play decision</td><td>F20</td><td>T6</td></tr>
+      <tr><td class="id">T8</td><td>Limits and "How this will play" in web, Apple and Android</td><td>Mockups above</td><td>T7 and your approval</td></tr>
+      <tr><td class="id">T9</td><td>Slow-link test rig and acceptance matrix</td><td>F21</td><td>Now</td></tr>
+    </tbody></table></div>
+</section>
+
+<section class="sec" id="decisions">
+  <h2>Decisions for you</h2>
+  <div class="plist">
+    <div class="prop"><h3>1 · The mockups</h3><p>Approve them or mark what to change. T8 waits for this; everything else can start.</p></div>
+    <div class="prop"><h3>2 · Over-limit titles</h3><p>Proposed default is to convert them on the sharer's server. "Don't offer" is the alternative for a sharer who does not want the encoding load.</p></div>
+    <div class="prop"><h3>3 · Who the viewer-side limits cover</h3><p>Proposed: everyone on the viewer's server, with each person's own Quality setting underneath. The alternative is letting an admin exempt users.</p></div>
+  </div>
+</section>
+</main>
+
+<script>
+(function(){
+  var T={dv:{n:"4K Dolby Vision remux",h:2160,b:78,dr:"dv",base:true},hdr:{n:"4K HDR10",h:2160,b:52,dr:"hdr"},
+         web:{n:"4K Dolby Vision streaming copy",h:2160,b:18,dr:"dv",base:true},sdr:{n:"1080p SDR",h:1080,b:9,dr:"sdr"}};
+  var RUNGS={2160:[40,25,16],1440:[16,10],1080:[12,8,5],720:[4,2.5],480:[2]};
+  var HS=[2160,1440,1080,720,480];
+  function v(id){return document.getElementById(id).value}
+  function lab(h){return h>=2160?"4K":h+"p"}
+  function drl(d){return d==="dv"?"Dolby Vision":d==="hdr"?"HDR10":"SDR"}
+  function esc(s){return String(s).replace(/[&<>]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;"}[c]})}
+  function run(){
+    var t=T[v("r-title")],link=+v("r-link"),sres=+v("r-sres"),sbr=+v("r-sbr"),sdv=v("r-sdv"),vres=+v("r-vres"),vbr=+v("r-vbr"),q=v("r-q");
+    var why=[],maxH=t.h,capB=Infinity;
+    function lim(val,who,what,num){ if(!val)return; if(num==="h"){ if(val<maxH){maxH=val;why.h=who} } else { if(val<capB){capB=val;why.b=who} } }
+    lim(sres,"the sharer","",'h'); lim(vres,"this server","",'h'); if(q==="1080"&&1080<maxH){maxH=1080;why.h="this device"}
+    lim(sbr,"the sharer","",'b'); lim(vbr,"this server","",'b');
+    var dr=t.dr; if(sdv==="hdr"&&dr==="dv"){dr="hdr";why.dr="the sharer"} if(sdv==="sdr"&&dr!=="sdr"){dr="sdr";why.dr="the sharer"}
+    var fit=link?link*0.8:Infinity, forced=q==="original";
+    var origOk=t.h<=maxH&&t.b<=capB&&(dr===t.dr||(t.dr==="dv"&&dr==="hdr"&&t.base));
+    var out={};
+    if(origOk&&(t.b<=fit||forced)){
+      out={h:t.h,b:t.b,dr:dr,method:dr===t.dr?"Direct Stream (original)":"Direct Stream (HDR10 layer of the original)",tone:(t.b<=fit)?"ok":"warn",
+           head:"Plays as the original",pill:link?(t.b<=fit?"Fits your link":"May buffer"):"Link not measured yet"};
+      if(t.b>fit)out.note="You chose Original. It needs "+t.b+" Mb/s and the link has been "+link+" Mb/s, so expect buffering.";
+    }else{
+      var budget=Math.min(capB,fit),pick=null;
+      for(var i=0;i<HS.length&&!pick;i++){var h=HS[i]; if(h>maxH||h>t.h)continue; var rs=RUNGS[h]; for(var j=0;j<rs.length;j++){ if(rs[j]<=budget&&rs[j]<t.b){pick={h:h,b:rs[j]};break} } }
+      if(!pick)pick={h:480,b:2};
+      var odr=dr; if(odr==="dv")odr="hdr"; if(odr==="hdr"&&pick.h<1080){odr="sdr"}
+      var by=[]; if(why.h&&pick.h<=maxH&&t.h>maxH)by.push(why.h+" (resolution)"); if(why.b&&t.b>capB)by.push(why.b+" (bitrate)"); if(why.dr)by.push(why.dr+" (dynamic range)");
+      var linkBound=link&&t.b>fit&&(capB>fit||!isFinite(capB));
+      out={h:pick.h,b:pick.b,dr:odr,method:"Transcode on the sharer's server",tone:by.length?"acc":"warn",
+           head:"Plays in "+lab(pick.h)+" "+drl(odr)+" at "+pick.b+" Mb/s",pill:by.length?"Limited by "+by.join(", "):"Fitted to your link"};
+      if(linkBound)out.note="The original needs "+t.b+" Mb/s and the link has been "+link+" Mb/s, so a version that fits was chosen."+(by.length?" Limits also apply.":"");
+      if(forced&&!origOk)out.note=(out.note?out.note+" ":"")+"You chose Original, but it is over a limit, so it is treated as Auto.";
+      if(odr==="sdr"&&t.dr!=="sdr"&&!why.dr)out.note=(out.note?out.note+" ":"")+"Below 1080p the stream is SDR.";
+    }
+    var pct=link?Math.min(100,Math.round(out.b/link*100)):0;
+    document.getElementById("r-out").innerHTML='<div class="will '+(out.tone==="ok"?"":out.tone)+'"><div class="hd">'+esc(out.head)+' <span class="pill '+(out.tone==="ok"?"ok":out.tone)+'">'+esc(out.pill)+'</span></div>'+
+      '<div class="flow"><span class="vb res">'+lab(out.h)+'</span><span class="vb '+(out.dr==="dv"?"dv":out.dr==="hdr"?"hdr":"")+'">'+drl(out.dr)+'</span><span class="vb">'+out.b+' Mb/s</span><span class="arr">'+esc(out.method)+'</span></div>'+
+      (out.note?'<div class="ln">'+esc(out.note)+'</div>':'')+
+      (link?'<div class="meter '+(pct>80?"warn":"")+'"><b style="width:'+pct+'%"></b></div><div class="mlab"><span>Needs '+out.b+' Mb/s</span><span>Link '+link+' Mb/s</span></div>':'<div class="ln">No transfer from this sharer has been timed yet, so Auto starts from the limits alone.</div>')+'</div>';
+  }
+  ["r-title","r-link","r-sres","r-sbr","r-sdv","r-vres","r-vbr","r-q"].forEach(function(id){document.getElementById(id).addEventListener("change",run)});
+  window.__resolve=run; run();
+})();
+</script>
+<script type="module">const h=self.claude?.hot,$=i=>document.getElementById(i),v=e=>/checkbox|radio/.test(e.type)?e.checked:e.value,was={},t={},L=new Promise(r=>addEventListener('DOMContentLoaded',r)).then(()=>document.querySelectorAll('input,textarea,select').forEach(e=>{if(/^[cr]|-o/.test(e.type)||!/[^a-z](file|select-m.*|pass(wd|words?|code|phrase|port)?|pwd|[a-z]*(secret|token)|(api|private)[\W_]*keys?|cc(n.*)?|(credit|debit)?card(n.*)?|cv[vc]|security[\W_]*(code|num.*)|ssn|iban|pin(code)?|t?otp|(account|routing)[\W_]*n(um(ber)?|o)|one-time)[^a-z]/i.test(['',e.type,e.id,e.name,e.autocomplete,e.ariaLabel,e.placeholder,e.labels?.[0]?.textContent,''].join().replace(/[A-Z]+/g,c=>' '+c)))was[e.id]=v(e)}));let n=0;for(const x of['keydown','pointerdown'])addEventListener(x,e=>e.isTrusted&&(n=0),true);addEventListener('input',e=>{t[e.target.id]=1;h?.snapshot(()=>({_:Object.keys(t).filter(i=>i in was&&$(i)).map(i=>[i,was[i],v($(i))]),n:n+1}))},true);h?.ready(async d=>{await L;if((n=d.n|0)<9)d._?.forEach(([i,a,b])=>{const e=$(i),c=e&&v(e);if(e&&was[i]===a&&c!==b)if(b===!!b)e.click();else if(e.value=b,e.value!==b)e.value=c;else for(const x of['input','change'])e.dispatchEvent(new Event(x,{bubbles:true}))})})</script>
+</body>
+</html>
