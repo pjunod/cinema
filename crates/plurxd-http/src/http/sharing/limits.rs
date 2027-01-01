@@ -10,6 +10,14 @@ pub(super) fn affirmed(headers: &HeaderMap) -> bool {
     values.next().is_some_and(|v| v == "v1") && values.next().is_none()
 }
 
+// The device and peer wire carries u32. Only the administrative controls
+// have the narrower 2–80 Mb/s range shown in Settings.
+fn valid_bitrate(limits: SharedPlaybackLimits) -> bool {
+    limits
+        .max_bitrate_kbps
+        .is_none_or(|rate| (2_000..=80_000).contains(&rate))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Save {
@@ -42,7 +50,10 @@ pub(super) async fn save_defaults(
     raw: Body,
 ) -> Result<Json<LimitsDefaults>, ApiError> {
     let update: LimitsDefaults = body(raw).await?;
-    if !update.receiver_default.receiver_valid() {
+    if !valid_bitrate(update.source_default)
+        || !valid_bitrate(update.receiver_default)
+        || !update.receiver_default.receiver_valid()
+    {
         return Err(invalid());
     }
     state
@@ -78,6 +89,9 @@ pub(super) async fn save_export(
 ) -> Result<Json<Value>, ApiError> {
     let grant = id(&key)?;
     let update: Save = body(raw).await?;
+    if update.limits.is_some_and(|v| !valid_bitrate(v)) {
+        return Err(invalid());
+    }
     let _ = mutation(
         state
             .store
@@ -118,7 +132,10 @@ pub(super) async fn save_import(
 ) -> Result<Json<Value>, ApiError> {
     let import = id(&key)?;
     let update: Save = body(raw).await?;
-    if update.limits.is_some_and(|v| !v.receiver_valid()) {
+    if update
+        .limits
+        .is_some_and(|v| !v.receiver_valid() || !valid_bitrate(v))
+    {
         return Err(invalid());
     }
     let _ = mutation(
@@ -297,6 +314,15 @@ mod tests {
         .expect("base HDR");
         assert_eq!(session["caps"]["display"]["hdr"], true);
         assert_eq!(session["caps"]["display"]["dolby_vision"], false);
+    }
+    #[test]
+    fn shared_limits_admin_bitrate_range_is_distinct_from_device_capabilities() {
+        assert!(valid_bitrate(SharedPlaybackLimits::default()));
+        for rate in [0, 1, 1999, 2000, 80000, 80001, u32::MAX] {
+            let value: SharedPlaybackLimits =
+                serde_json::from_value(json!({"max_bitrate_kbps":rate})).expect("peer limit");
+            assert_eq!(valid_bitrate(value), matches!(rate, 2000 | 80000));
+        }
     }
     #[test]
     fn shared_limits_clear_requires_explicit_null_and_generation() {

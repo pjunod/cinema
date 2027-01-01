@@ -15903,6 +15903,12 @@ async fn shared_limits_http_defaults_cas_and_grant_negotiation() {
         call(&app, put(defaults, Some(&admin), bad)).await.0,
         StatusCode::BAD_REQUEST
     );
+    let mut zero = policy.clone();
+    zero["source_default"]["max_bitrate_kbps"] = json!(0);
+    assert_eq!(
+        call(&app, put(defaults, Some(&admin), zero)).await.0,
+        StatusCode::BAD_REQUEST
+    );
     let local = call(&app, get(&imports, Some(&admin))).await.1;
     assert_eq!(local["source_limits"], "unknown");
     assert_eq!(local["effective"], policy["receiver_default"]);
