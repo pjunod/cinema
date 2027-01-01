@@ -1126,6 +1126,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setPlayerCompanion(shown: Boolean) = updatePreferences { copy(playerCompanion = shown) }
     fun setPlayerTouchpad(on: Boolean) = updatePreferences { copy(playerTouchpad = on) }
     fun setCloseBehaviour(behaviour: tv.plurx.app.data.CloseBehaviour) = updatePreferences { copy(closeBehaviour = behaviour) }
+    fun setTabletNavigation(navigation: tv.plurx.app.data.TabletNavigation) = updatePreferences { copy(tabletNavigation = navigation) }
     fun setBedsideOnTent(remember: Boolean) = updatePreferences { copy(bedsideOnTent = remember) }
 
     /**

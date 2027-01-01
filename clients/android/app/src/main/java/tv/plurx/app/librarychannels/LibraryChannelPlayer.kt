@@ -67,7 +67,15 @@ data class LibraryChannelPlayerState(
     val busy: Boolean = false,
     val paused: Boolean = false,
     val problem: ChannelProblem? = null,
+    /** The channel a start under way is for. [watching] plays on until it does. */
+    val joining: LibraryChannel? = null,
+    /** Kept from one programme and channel to the next, until the channel stops. */
+    val muted: Boolean = false,
+    val stopped: LibraryChannelStopped? = null,
 )
+
+/** The channel that was stopped, which the list has as it is now, and when (Unix seconds) if it was the viewer who did. */
+data class LibraryChannelStopped(val channelId: String, val at: Long?)
 
 /**
  * Application-lifetime following controller. Library channels borrow the
@@ -119,8 +127,9 @@ class LibraryChannelPlayer private constructor(context: Context) {
 
             override fun onPlayerError(error: PlaybackException) {
                 playbackControl.playerChanged()
+                // The picture that failed is the one a join under way replaces, and that join has its own end.
+                if (mutableState.value.busy) return
                 mutableState.value = mutableState.value.copy(
-                    busy = false,
                     message = "This scheduled programme could not continue. Rejoin the channel to try again.",
                     problem = null,
                 )
@@ -199,7 +208,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
         val client = api ?: return
         tuneSequence += 1
         val expected = tuneSequence
-        mutableState.value = mutableState.value.copy(busy = true, message = "Joining ${channel.name}…", problem = null)
+        mutableState.value = mutableState.value.copy(busy = true, joining = channel, stopped = null, message = "Joining ${channel.name}…", problem = null)
         scope.launch {
             try {
                 val resolveStarted = SystemClock.elapsedRealtime()
@@ -239,8 +248,11 @@ class LibraryChannelPlayer private constructor(context: Context) {
                     runCatching { client.endHlsSession(started.playback.session_id) }
                     return@launch
                 }
-                sessionId?.let { old -> runCatching { client.endHlsSession(old) } }
+                val before = sessionId
                 sessionId = started.playback.session_id
+                before?.let { runCatching { client.endHlsSession(it) } }
+                // Stopped or tuned again meanwhile, and that has the new session to end.
+                if (expected != tuneSequence) return@launch
                 val title = mutableState.value.programmes.firstOrNull {
                     it.channel_id == channel.id && it.generation_id == resolved.generation_id &&
                         it.cycle == resolved.occurrence.cycle && it.ordinal == resolved.occurrence.ordinal
@@ -250,7 +262,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
                     watching = mutableState.value.channels.firstOrNull { it.id == channel.id } ?: channel,
                     resolved = resolved,
                     title = title,
-                    busy = false,
+                    busy = false, joining = null,
                     paused = false,
                     message = "Following live · seeking and watch history are off",
                     problem = null,
@@ -282,7 +294,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
             } catch (error: Exception) {
                 if (expected == tuneSequence) {
                     mutableState.value = mutableState.value.copy(
-                        busy = false,
+                        busy = false, joining = null,
                         message = error.message ?: "The scheduled programme could not start.",
                         problem = ChannelProblem(ChannelProblem.Kind.JoinFailed, channel),
                     )
@@ -315,6 +327,13 @@ class LibraryChannelPlayer private constructor(context: Context) {
         playbackControl.playerChanged()
     }
 
+    fun toggleMute() {
+        val current = mutableState.value
+        if (current.watching == null) return
+        player.volume = if (current.muted) 1f else 0f
+        mutableState.value = current.copy(muted = !current.muted)
+    }
+
     fun setFavourite(channel: LibraryChannel) {
         val client = api ?: return
         scope.launch {
@@ -333,7 +352,13 @@ class LibraryChannelPlayer private constructor(context: Context) {
         }
     }
 
-    fun stop(clearProfile: Boolean = false) {
+    /**
+     * [byViewer] when it was asked for, and not a consequence of leaving the page or of something else that plays.
+     * [chosenId] is the channel the viewer had already been shown a change to, where its join was not asked for yet.
+     */
+    fun stop(clearProfile: Boolean = false, byViewer: Boolean = false, chosenId: String? = null) {
+        val was = mutableState.value
+        val stopped = (chosenId ?: (was.joining ?: was.watching)?.id)?.let { LibraryChannelStopped(it, (System.currentTimeMillis() / 1000).takeIf { byViewer }) } ?: was.stopped
         tuneSequence += 1
         boundary?.cancel()
         boundary = null
@@ -342,12 +367,14 @@ class LibraryChannelPlayer private constructor(context: Context) {
         player.stop()
         playbackControl.end()
         player.clearMediaItems()
+        player.volume = 1f
         val retiring = sessionId
         sessionId = null
         api?.let { client -> retiring?.let { id -> scope.launch { runCatching { client.endHlsSession(id) } } } }
         mutableState.value = LibraryChannelPlayerState(
-            channels = if (clearProfile) emptyList() else mutableState.value.channels,
-            programmes = if (clearProfile) emptyList() else mutableState.value.programmes,
+            channels = if (clearProfile) emptyList() else was.channels,
+            programmes = if (clearProfile) emptyList() else was.programmes,
+            stopped = stopped.takeUnless { clearProfile },
         )
         if (clearProfile) {
             api = null

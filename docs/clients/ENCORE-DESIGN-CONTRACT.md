@@ -67,7 +67,7 @@ white and never amber. Each screen has one primary action.
 | Google TV, Apple TV | Top tab pill, centred, floating over artwork; Settings as a round control at the trailing edge | Home · Movies · Shows · Live TV · Search |
 | Android phone | Floating bottom pill, fixed | Home · Libraries · Live TV · Search · More |
 | iPhone | Floating bottom pill, fixed; a profile button on tab roots opens Recordings, Downloads and Settings | Home · Libraries · Live TV · Search |
-| Android tablet | Navigation rail with a distinct icon per destination | Home · Libraries · Live TV · Recordings · Channels · Search · Downloads · Settings |
+| Android tablet | Navigation rail with a distinct icon per destination. Settings → Appearance → Navigation can instead keep the rail off the page until its edge handle is swiped or tapped, or trade it for a floating top bar that tucks away as the page scrolls | Home · Libraries · Live TV · Recordings · Channels · Search · Downloads · Settings |
 | iPad | Top tab pill that converts to a sidebar listing destinations, each library by name, Recordings and Downloads, with Settings pinned at the bottom | Home · Libraries · Live TV |
 
 TV tab rule: `Movies` and `Shows` are the server's one movie library and one
@@ -84,6 +84,11 @@ tab. Only a server that has them and no Live TV gives them a `Channels` tab.
 The phone tab bar never changes its tabs and stays visible on pushed pages
 (IOS-09, IOS-13). It floats over content, which scrolls behind it (AND-08, IOS-14). A phone in landscape keeps the
 bar; it does not swap to a rail (AND-17).
+
+A player takes the whole window from its first frame on every container. Each
+page is placed beside the navigation by its own route, so the page a player
+opens from stays where it is while the player fades in over it, and a
+tablet's navigation fades with that page.
 
 ### 4.2 Back
 
@@ -257,8 +262,8 @@ button tunes directly. Compact windows can use a sheet.
 |---|---|---|
 | Television, On now | `atv-channels-now` · `gtv-channels-now-a` · `gtv-channels-states` | The picture with its programme, what is next, and `Watch` or `Full screen`, `Watch from start`, `Favorite`, beside a list of channels. `View` switches between On now and the Guide |
 | Guide and a later programme | `gtv-channels-guide` · `gtv-channels-later` | Live TV's guide with your channels in it. A later programme opens a panel: `Play now`, `Watch <channel>`, `Open <title>` |
-| Full screen | `atv-channel-full` | On a television: `Pause` (`Resume live` when paused), `Watch from start`, `Guide`, `Channels`, `More`, with Up and Down changing channel while the controls are hidden; Google TV follows Live TV's full screen. On Android touch: `Pause`, `From start`, `Channels`, `More` |
-| Phone and tablet | `and-channels` · `and-channel-playing` · `and-tab-channels` · `and-states` | The same, with `New channel` and, where the viewer may, `Edit`. A tablet has one amber `Full screen` while a channel plays |
+| Full screen | `atv-channel-full` | On a television: `Pause` (`Resume live` when paused), `Watch from start`, `Guide`, `Channels`, `More`, with Up and Down changing channel while the controls are hidden; Google TV follows Live TV's full screen. Under a finger: §5.3.1, with `ON NOW` for `LIVE` and no Record |
+| Phone and tablet | §5.3.1 (it replaces `and-channels` · `and-channel-playing` · `and-tab-channels`) · `and-states` | Live TV's page, with `New channel` and, where the viewer may, `Edit`. `From start` is a button on a tablet and under `More` on a phone's page. The choice of an expanded guide is one for Live TV and Channels. After Stop the strip names the channel and offers it again; it says nothing of tuners, for a library channel uses none |
 
 Rules:
 
@@ -271,8 +276,10 @@ Rules:
   cannot be dragged.
 - Channels are made and edited on phones, tablets and the web only; a
   television with none says so.
-- There is no Subtitles or Audio control in full screen on Android, Google TV
-  or Apple TV. iPhone and iPad list the stream's subtitle tracks under `More`.
+- Full screen on a phone or tablet has `Captions` when the stream carries
+  subtitle tracks. A television's has no Subtitles or Audio control.
+- While a channel is being joined, Stop and `More` work, and `Pause` and
+  `From start` wait, dimmed in their places.
 - Wherever Live TV's four views are shown on a phone or tablet, the channel
   guide is under `More`: the `Guide` segment there is the antenna's guide.
   A Channels page of its own has an `On now` and `Guide` switch.

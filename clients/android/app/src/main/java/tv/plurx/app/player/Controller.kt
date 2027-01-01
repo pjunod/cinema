@@ -1713,6 +1713,52 @@ class Controller internal constructor(
 
     internal val deviceCaptionsSelected: Boolean get() = deviceCaptions?.selected == true
 
+    /** The server track on now, unless it is a forced one: those few cues do not caption the film. */
+    private val captioningTrack: SubTrack? get() = trackFor(selectedSubtitle)?.takeUnless(::isForcedSubtitle)
+
+    /**
+     * Captions are on, for a subtitle replay: a server track that is not a
+     * forced one, AI or generated captions, this device's, or the file's own
+     * where the server lists none.
+     */
+    internal val captionsOn: Boolean
+        get() = captioningTrack != null || progressiveCaptions.selected != null || progressiveCaptions.aiSelected ||
+            deviceCaptionsSelected || plan.subtitles.isEmpty() && player.currentTracks.isTypeSelected(C.TRACK_TYPE_TEXT)
+
+    /** The server track on now, forced ones included. */
+    internal val subtitleChoice: SubtitleChoice
+        get() = SubtitleChoice(selectedSubtitle, trackFor(selectedSubtitle)?.downloaded_subtitle_id)
+
+    /** The track a subtitle replay started now would show, or null for none. */
+    internal fun subtitleReplayCandidate(): SubTrack? {
+        val current = trackFor(selectedSubtitle)
+        return trackFor(pickReturningReplayTrack(
+            subtitleReplayTracks(plan.subtitles, deliveredRange) { routeSubtitle(it, subtitleDelivery).delivery },
+            preferred = DeviceCaptionLanguage.normalized(vm.subLang),
+            audio = DeviceCaptionLanguage.normalized(plan.audio.firstOrNull { it.index == selectedAudio }?.language),
+        ) { index ->
+            current == null || !routeSubtitle(current, routeSubtitle(trackFor(index), subtitleDelivery).delivery).reopen
+        })
+    }
+
+    /**
+     * Ends a subtitle replay's own track: back to what was on before it, a
+     * forced track or nothing. A forced track that a rebuilt plan no longer
+     * lists, or can no longer show, gives way to Off: the replay's track never
+     * outlives the replay.
+     */
+    internal fun endSubtitleReplay(before: SubtitleChoice): Boolean =
+        switchSubtitle(
+            before.resolve(plan.subtitles).takeUnless { subtitleBurnWouldDiscardHdr(trackFor(it), deliveredRange) },
+            endsReplay = true,
+        )
+
+    /** Where the cue timings of the captions on now are, or else those of [candidate]; this server's text only. */
+    internal fun subtitleReplayCuePath(candidate: SubTrack? = null): String? =
+        (captioningTrack ?: candidate)
+            ?.takeIf { it.text && fileContext.reference == null }
+            ?.let { subtitleVttPath(fileContext, it) }
+
     internal fun showCaptionNotice(message: String) = raiseDegradedNotice(message)
 
     internal fun reloadTranslatedCaption() {
@@ -3369,8 +3415,11 @@ class Controller internal constructor(
      * The point of the split is that every arm below used to be one arm — a
      * burn — so an SRT on a 4K HDR remux paid for a full re-encode to show a
      * track the server can hand over as a WebVTT rendition for free.
+     *
+     * [endsReplay] is a subtitle replay turning its own track off again. Off
+     * then stays in the stream it is in ([subtitleReplayOffRoute]).
      */
-    fun switchSubtitle(index: Long?, clearProgressive: Boolean = true): Boolean {
+    fun switchSubtitle(index: Long?, clearProgressive: Boolean = true, endsReplay: Boolean = false): Boolean {
         if (!playbackControlBootstrapFence.isActive()) return false
         val track = index?.let(::trackFor)
         // An index the decision never listed cannot be routed, and guessing
@@ -3384,7 +3433,9 @@ class Controller internal constructor(
         // predecessor item still exposes its old clock.
         val position = positionForPlaybackIntent()
         val inheritedSeek = playbackIntent.needsSeekForInPlaceSelection()
-        val route = routeSubtitle(track, subtitleDelivery)
+        val route = routeSubtitle(track, subtitleDelivery).let {
+            if (endsReplay && index == null) subtitleReplayOffRoute(it, subtitleDelivery) else it
+        }
         stallGuard.invalidateForUserAction()
         playbackControl.clearVerdict()
         if (clearProgressive) progressiveCaptions.off()
@@ -3393,6 +3444,9 @@ class Controller internal constructor(
         subtitleDelivery = route.delivery
         refreshAutoCatalogForViewerRecipe()
         val recipe = currentRecipe()
+        // A replay that ran to the end of the title has nothing left to open a
+        // stream for. A seek back opens one, with this selection.
+        if (endsReplay && restsAtEnd && recipeOwnership.needsMediaReplacement(recipe)) return true
         val pending = playbackIntent.beginSeek(position, position)
         sampleTargetPresentationDeadline()
         val publicationEpoch = mediaMutationEpoch
@@ -4546,12 +4600,8 @@ class Controller internal constructor(
     /** All downloaded tracks attach once, so selecting them stays an in-place renderer change. */
     private fun directMediaItem(uri: String): MediaItem = MediaItem.Builder().setUri(uri)
         .setSubtitleConfigurations(plan.subtitles.filter { it.source == "downloaded" && it.text }.map { track ->
-            val id = track.downloaded_subtitle_id
-            val path = if (id != null && fileContext.reference == null)
-                fileContext.path("subs/stored.vtt", mapOf("track_id" to id))
-            else fileContext.path("subs/${track.index}.vtt")
-            MediaItem.SubtitleConfiguration.Builder(Uri.parse(Session.url(path)))
-                .setId(downloadedCaptionId(track.index, id)).setMimeType(androidx.media3.common.MimeTypes.TEXT_VTT)
+            MediaItem.SubtitleConfiguration.Builder(Uri.parse(Session.url(subtitleVttPath(fileContext, track))))
+                .setId(downloadedCaptionId(track.index, track.downloaded_subtitle_id)).setMimeType(androidx.media3.common.MimeTypes.TEXT_VTT)
                 .setLanguage(track.language).setLabel(track.title).build()
         }).build()
 

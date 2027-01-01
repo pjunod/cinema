@@ -531,6 +531,56 @@ async function flushDeep() {
   for (let turn = 0; turn < 8; turn += 1) await Promise.resolve();
 }
 
+function createRetryHarness() {
+  const policy = require("../../crates/plurxd/src/web/playback-policy.js");
+  return new PlaybackContextFunction("PlaybackPolicy", [
+    "let PLAYER={attemptId:'a1',started:false,method:'transcode'};",
+    "let now=0;const timers=new Map();let nextTimer=0;",
+    "const performance={now:()=>now};",
+    "function setTimeout(fn,ms){const id=++nextTimer;timers.set(id,{fn,at:now+ms});return id;}",
+    "function clearTimeout(id){timers.delete(id);}",
+    // Every create this sequence sends, with the identity it sent and when.
+    "const posts=[],released=[],raised=[],stops=[],logs=[];const answers=[];",
+    "function newRequestId(){return 'rq-'+(posts.length+1);}",
+    "function clientLog(entry){logs.push(entry);}function playbackContext(){return {};}",
+    "function releaseSession(id){released.push(id);}",
+    "function stopPlayerForExhaustion(){stops.push(now);}",
+    "function raisePlaybackSurface(source,fault,options){",
+    "  if(options&&options.once&&raised.some(entry=>entry.source===source)) return null;",
+    "  raised.push({source,at:now,player_stopped:!!(fault&&fault.player_stopped),",
+    "    actions:(fault&&fault.actions)||null,context:fault&&fault.context,",
+    "    title:fault&&fault.title,detail:fault&&fault.detail});return null;}",
+    // The server: one scripted answer per attempt. `hold` never settles until
+    // the harness settles it, which is how a slow server is expressed.
+    "function openSession(fileId,opts,signal,requestId){",
+    "  const index=posts.length;posts.push({requestId,at:now});",
+    "  const answer=answers[index]||answers[answers.length-1];",
+    "  if(answer&&answer.hold) return new Promise(resolve=>{answer.settle=resolve;});",
+    "  if(answer&&answer.error) return Promise.reject(answer.error);",
+    "  return Promise.resolve({session_id:'session-'+(index+1)});}",
+    shippedSource("playbackRetryDelay"),
+    shippedSource("playbackCreateRetryContext"),
+    // Ruling 2: the sequence has no absolute bound of its own any more — it
+    // runs inside the SHIPPED preparation owner, whose 20 s is the bound, and
+    // the honest ending is the one that owner's deadline produces. Slicing
+    // the owner in is what makes that a test of the wiring rather than of a
+    // copy of it.
+    shippedSource("beginPlaybackPreparation"),
+    shippedSource("openSessionRetryingNotYet"),
+    "const preparations=[];",
+    "return {posts,released,raised,stops,logs,answers,now:()=>now,player:()=>PLAYER,",
+    "  setPlayer(p){PLAYER=p;},context:()=>playbackCreateRetryContext(),",
+    "  bare(options){return openSessionRetryingNotYet(7,{start:0},null,options);},",
+    "  open(options){const preparation=beginPlaybackPreparation(()=>true);",
+    "    preparations.push(preparation);",
+    "    return preparation.run(signal=>openSessionRetryingNotYet(7,{start:0},signal,",
+    "      Object.assign({preparation},options)),late=>releaseSession(late&&late.session_id));},",
+    "  cancel(){preparations[preparations.length-1].cancel();},",
+    "  settle(index,info){const answer=answers[index];if(answer&&answer.settle)answer.settle(info);},",
+    "  advance(ms){now+=ms;for(const [id,timer] of [...timers])if(timer.at<=now){timers.delete(id);timer.fn();}}};",
+  ].join("\n"))(policy);
+}
+
 async function main() {
   const preparedDelivery=preparedDeliveryTests();
   if(process.argv.includes('--prepared-delivery')) return preparedDelivery;
@@ -1363,7 +1413,7 @@ async function main() {
       "const document={getElementById:id=>id==='video'?video:null};",
       "const localStorage={getItem:()=> 'auto',setItem:()=>{}};function playQuality(){return localStorage.getItem('plurx_quality');}",
       "const PlaybackPolicy={subtitleBurnAction:()=> 'burn',hlsTransport:()=> 'mse',copyAudioNeedsTranscode:()=>false,indexPendingFallback:()=> 'progressive_remux',stallReopenSessionOptions:({options})=>options,"+
-        "CREATE_RETRY:{deadline_ms:60000,backoff_ms:[1000,2000,4000]},createRetryStep:()=>({action:'fail'}),classifyStreamFailure:()=>null,streamFailureOverlay:()=>null}; const PLAY_CAPS={acodec:'aac'};",
+        "CREATE_RETRY:{deadline_ms:60000,backoff_ms:[1000,2000,4000]},createRetryStep:()=>({action:'fail'}),createRefusalSource:()=>null,streamFailureOverlay:()=>null}; const PLAY_CAPS={acodec:'aac'};",
       "function newRequestId(){return 'rq';}",
       shippedSource("playbackRetryDelay"),shippedSource("playbackCreateRetryContext"),
       shippedSource("openSessionRetryingNotYet"),
@@ -4510,7 +4560,7 @@ async function main() {
         shippedSource("resumePreparedIncumbentLoad"),
         shippedSource("notePreparedMetadata"), shippedSource("preparedBufferedThroughMs"),
         shippedConst("PREPARED_ALIGN_SEEK_MS"), shippedConst("PREPARED_ALIGN_ATTEMPTS"),
-        shippedConst("PREPARED_CHASE_ATTEMPTS"), shippedConst("PREPARED_CHASE_LEAD_MS"),
+        shippedConst("PREPARED_CHASE_ATTEMPTS"), shippedConst("PREPARED_CHASE_LEAD_MS"), shippedConst("PREPARED_DISPLAY_CLOCK_MS"),
         shippedSource("preparedSuccessorBehind"), shippedSource("preparedChaseTargetSec"),
         shippedSource("preparedChaseIncumbent"),
         shippedSource("notePreparedBuffer"), shippedSource("preparedClockAlignmentSlackMs"), shippedSource("commitPreparedReplacement"),
@@ -4519,6 +4569,7 @@ async function main() {
         // blank element in front of the viewer.
         shippedSource("alignPreparedReplacement"), shippedSource("holdPreparedNativeSuccessor"), shippedSource("preparedAlignSeek"),
         shippedSource("preparedAlignedBuffered"), shippedSource("preparedFrameCadence"),
+        shippedSource("preparedFramesShareDisplayClock"), shippedSource("preparedFrameDueMs"),
         shippedSource("preparedFrameOffsetSeconds"), shippedSource("preparedFramesMeet"),
         shippedSource("exposePreparedReplacementAtFrame"),
         shippedSource("preparedDecodedFrameCount"), shippedSource("exposePreparedReplacementAfterDecodedFrames"),
@@ -6777,56 +6828,6 @@ async function main() {
   // ladder, its absolute deadline and the shared hls.js budget are the page's
   // own code here, so a mutation that deletes one fails these rather than a
   // copy of it.
-  function createRetryHarness() {
-    const policy = require("../../crates/plurxd/src/web/playback-policy.js");
-    return new PlaybackContextFunction("PlaybackPolicy", [
-      "let PLAYER={attemptId:'a1',started:false,method:'transcode'};",
-      "let now=0;const timers=new Map();let nextTimer=0;",
-      "const performance={now:()=>now};",
-      "function setTimeout(fn,ms){const id=++nextTimer;timers.set(id,{fn,at:now+ms});return id;}",
-      "function clearTimeout(id){timers.delete(id);}",
-      // Every create this sequence sends, with the identity it sent and when.
-      "const posts=[],released=[],raised=[],stops=[],logs=[];const answers=[];",
-      "function newRequestId(){return 'rq-'+(posts.length+1);}",
-      "function clientLog(entry){logs.push(entry);}function playbackContext(){return {};}",
-      "function releaseSession(id){released.push(id);}",
-      "function stopPlayerForExhaustion(){stops.push(now);}",
-      "function raisePlaybackSurface(source,fault,options){",
-      "  if(options&&options.once&&raised.some(entry=>entry.source===source)) return null;",
-      "  raised.push({source,at:now,player_stopped:!!(fault&&fault.player_stopped),",
-      "    actions:(fault&&fault.actions)||null,context:fault&&fault.context,",
-      "    title:fault&&fault.title,detail:fault&&fault.detail});return null;}",
-      // The server: one scripted answer per attempt. `hold` never settles until
-      // the harness settles it, which is how a slow server is expressed.
-      "function openSession(fileId,opts,signal,requestId){",
-      "  const index=posts.length;posts.push({requestId,at:now});",
-      "  const answer=answers[index]||answers[answers.length-1];",
-      "  if(answer&&answer.hold) return new Promise(resolve=>{answer.settle=resolve;});",
-      "  if(answer&&answer.error) return Promise.reject(answer.error);",
-      "  return Promise.resolve({session_id:'session-'+(index+1)});}",
-      shippedSource("playbackRetryDelay"),
-      shippedSource("playbackCreateRetryContext"),
-      // Ruling 2: the sequence has no absolute bound of its own any more — it
-      // runs inside the SHIPPED preparation owner, whose 20 s is the bound, and
-      // the honest ending is the one that owner's deadline produces. Slicing
-      // the owner in is what makes that a test of the wiring rather than of a
-      // copy of it.
-      shippedSource("beginPlaybackPreparation"),
-      shippedSource("openSessionRetryingNotYet"),
-      "const preparations=[];",
-      "return {posts,released,raised,stops,logs,answers,now:()=>now,player:()=>PLAYER,",
-      "  setPlayer(p){PLAYER=p;},context:()=>playbackCreateRetryContext(),",
-      "  bare(options){return openSessionRetryingNotYet(7,{start:0},null,options);},",
-      "  open(options){const preparation=beginPlaybackPreparation(()=>true);",
-      "    preparations.push(preparation);",
-      "    return preparation.run(signal=>openSessionRetryingNotYet(7,{start:0},signal,",
-      "      Object.assign({preparation},options)),late=>releaseSession(late&&late.session_id));},",
-      "  cancel(){preparations[preparations.length-1].cancel();},",
-      "  settle(index,info){const answer=answers[index];if(answer&&answer.settle)answer.settle(info);},",
-      "  advance(ms){now+=ms;for(const [id,timer] of [...timers])if(timer.at<=now){timers.delete(id);timer.fn();}}};",
-    ].join("\n"))(policy);
-  }
-
   const refusal503 = (code) => Object.assign(new Error("still building"), {
     status: 503, code,
     streamFailure: { status: 503, code, message: "the transcoder is still starting", position_ms: null },
@@ -8232,20 +8233,21 @@ test("Shared visible commit refusal reopens once and ends both old sessions even
 });
 
 test("prepared frame boundary uses decoded cadence and playback-rate display projection",()=>{
-  const scope=new Function([shippedSource("preparedFrameCadence"),shippedSource("preparedFrameOffsetSeconds"),
+  const scope=new Function([shippedConst("PREPARED_DISPLAY_CLOCK_MS"),shippedSource("preparedFrameCadence"),
+    shippedSource("preparedFramesShareDisplayClock"), shippedSource("preparedFrameDueMs"),shippedSource("preparedFrameOffsetSeconds"),
     shippedSource("preparedFramesMeet"),
     "return {cadence:preparedFrameCadence,meet:preparedFramesMeet};"].join("\n"));
   const {cadence,meet}=scope();
   const interval=cadence({mediaTime:8,presentedFrames:10},{mediaTime:8.125,presentedFrames:13});
   assert.ok(Math.abs(interval-1/24)<1e-9,"dropped callbacks retain one-frame cadence");
-  const current={filmSeconds:10,displayMs:1000};
-  assert.equal(meet(current,{filmSeconds:9.96,displayMs:1000},interval,1),true);
-  assert.equal(meet(current,{filmSeconds:9.9,displayMs:1000},interval,1),false,
+  const current={filmSeconds:10,displayMs:1000,callbackMs:1000};
+  assert.equal(meet(current,{filmSeconds:9.96,displayMs:1000,callbackMs:1000},interval,1),true);
+  assert.equal(meet(current,{filmSeconds:9.9,displayMs:1000,callbackMs:1000},interval,1),false,
     "a picture inside the former 250ms allowance is still stale");
-  assert.equal(meet(current,{filmSeconds:9.8,displayMs:900},interval,2),true);
-  assert.equal(meet(current,{filmSeconds:9.8,displayMs:900},interval,0.5),false);
+  assert.equal(meet(current,{filmSeconds:9.8,displayMs:900,callbackMs:900},interval,2),true);
+  assert.equal(meet(current,{filmSeconds:9.8,displayMs:900,callbackMs:900},interval,0.5),false);
   assert.equal(cadence({mediaTime:8,presentedFrames:10},{mediaTime:7,presentedFrames:11}),null);
-  assert.equal(meet(current,{filmSeconds:10,displayMs:1000},null,1),false);
+  assert.equal(meet(current,{filmSeconds:10,displayMs:1000,callbackMs:1000},null,1),false);
 });
 
 
@@ -8495,6 +8497,76 @@ test("forced continuous restart enrolls only its exact failed predecessor",async
 });
 
 
+test("a start the server has not handed over is asked for again, and released when it gives up",async()=>{
+  // A start the server has made and not handed over, as the wire carries it.
+  const owedSession = "9e42a96e-742d-4e66-9bb1-716477d4b845";
+  const refusalOwing = (id) => Object.assign(new Error("handoff pending"), {
+    status: 503, code: "media_session_handoff_pending",
+    streamFailure: require("../../crates/plurxd/src/web/playback-policy.js").parseStreamFailure({
+      status: 503, body: JSON.stringify({ code: "media_session_handoff_pending",
+        message: "the predecessor handoff remains durably owned", pending_session_id: id }) }),
+  });
+  {
+    // A start the server has not handed over is collected by the same request.
+    const h = createRetryHarness();
+    h.answers.push({ error: refusalOwing(owedSession) }, { hold: true });
+    let settled = null;
+    h.open({ context: "start" }).then((value) => { settled = { value }; }, (error) => { settled = { error }; });
+    await flushDeep();
+    assert.deepEqual(h.raised.map((entry) => [entry.source, entry.title]),
+      [["create_503_not_yet", "Still preparing this stream\u2026"]],
+      "the viewer sees a stream still being prepared, not a failed start");
+    h.advance(1000); await flushDeep();
+    assert.deepEqual(h.posts.map((post) => post.requestId), ["rq-1", "rq-1"]);
+    h.settle(1, { session_id: owedSession }); await flushDeep();
+    assert.equal(settled.value.session_id, owedSession);
+    assert.deepEqual(h.released, [], "the session it was owed is attached, not released");
+  }
+  {
+    // A start never handed over is released when the ladder is spent.
+    const h = createRetryHarness();
+    for (let n = 0; n < 4; n += 1) h.answers.push({ error: refusalOwing(owedSession) });
+    let settled = null;
+    h.open({ context: "start" }).then((value) => { settled = { value }; }, (error) => { settled = { error }; });
+    await flushDeep();
+    for (const delay of [1000, 2000, 4000]) {
+      assert.deepEqual(h.released, [], "a session still being asked for is not released");
+      h.advance(delay); await flushDeep();
+    }
+    assert.equal(h.posts.length, 4);
+    assert.equal(settled.error.createRetryReason, "ladder_spent");
+    assert.deepEqual(h.released, [owedSession]);
+  }
+  {
+    // Nor when the preparation runs out, or the viewer leaves, mid-request.
+    for (const end of [(h) => h.advance(19_000), (h) => h.cancel()]) {
+      const h = createRetryHarness();
+      h.answers.push({ error: refusalOwing(owedSession) }, { hold: true });
+      h.open({ context: "start" }).then(() => {}, () => {});
+      await flushDeep();
+      h.advance(1000); await flushDeep();
+      end(h); h.settle(1, { session_id: owedSession }); await flushDeep();
+      assert.ok(h.released.length >= 1 && h.released.every((id) => id === owedSession),
+        "the owed session is released and nothing else is");
+    }
+  }
+  {
+    // Without a session of its own to collect, or over a picture that is still
+    // playing, the refusal is not asked again.
+    for (const [id, context] of [[null, "start"], ["../../incumbent", "start"], [owedSession, "change"]]) {
+      const h = createRetryHarness();
+      h.answers.push({ error: refusalOwing(id) });
+      let settled = null;
+      h.open({ context }).then((value) => { settled = { value }; }, (error) => { settled = { error }; });
+      await flushDeep(); h.advance(7000); await flushDeep();
+      assert.equal(h.posts.length, 1, `${id} in ${context}`);
+      assert.equal(settled.error.code, "media_session_handoff_pending");
+      assert.deepEqual(h.released, id === owedSession ? [owedSession] : []);
+    }
+  }
+});
+
+
 test("abandoned continuous handoff retries release only their unpublished family",async()=>{
   const policy=require("../../crates/plurxd/src/web/playback-policy.js");
   const pending="9e42a96e-742d-4e66-9bb1-716477d4b845";
@@ -8508,7 +8580,7 @@ test("abandoned continuous handoff retries release only their unpublished family
       waiting=true;if(!holdRetry)return;
       await new Promise((resolve,reject)=>signal.addEventListener("abort",()=>reject(Object.assign(new Error("superseded"),{name:"AbortError"})),{once:true}));
     };
-    const PlaybackPolicy={classifyStreamFailure:()=>({}),createRetryStep:()=>({action,delayMs:1}),streamFailureOverlay:()=>null};
+    const PlaybackPolicy={createRefusalSource:()=>({}),createRetryStep:()=>({action,delayMs:1}),streamFailureOverlay:()=>null};
     const run=new Function("openSession","releaseSession","newRequestId","PlaybackPolicy","playbackRetryDelay",
       "playbackCreateRetryContext","raisePlaybackSurface","clientLog","playbackContext","stopPlayerForExhaustion",
       shippedSource("openSessionRetryingNotYet")+"\n;return openSessionRetryingNotYet;")(

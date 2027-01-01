@@ -305,24 +305,48 @@ final class EncoreChannelsTests: XCTestCase {
         XCTAssertEqual(choices(onNow: nil, playable: false).map(\.id), ["open"], "Nothing is offered that cannot be done")
     }
 
+    #if os(iOS)
+    /// Only the viewer's own Stop is said, and it never mentions a tuner.
+    func testStopRemembersWhatWasStoppedAndWhen() async {
+        let controller = LibraryChannelPlayerController.testingAttached(to: channel()), page = EncoreChannelsState()
+        await page.stop(controller: controller)
+        XCTAssertNil(page.stopped, "A page that lets a channel go has nothing to say")
+        controller.testingWatch(channel(), resolved: LibraryChannelResolved(
+            source: "local", channelId: channel().id, definitionRevision: 1, generationId: "g", occurrence: LibraryChannelOccurrence(cycle: 0, ordinal: 1),
+            serverNowMs: start, startsAtMs: start, endsAtMs: start + 1, itemId: 1, fileId: 1, positionMs: 0,
+            capabilities: LibraryChannelCapabilities(joinSchedule: true, watchFromStart: true, seekWhileFollowing: false, record: false)), title: "Salt Road")
+        await page.stopWatching(controller: controller, at: Int(start / 1_000))
+        XCTAssertNil(controller.watching)
+        XCTAssertEqual(page.stopped?.channelId, channel().id)
+        XCTAssertEqual(page.heldChannelId, channel().id)
+        XCTAssertEqual(page.stopped.map { EncoreLiveLast.stopped("Harbor Nights", at: $0.at) },
+                       "You stopped Harbor Nights at \(liveTvTime(Int(start / 1_000))).")
+        page.joinStarted(true)
+        XCTAssertNil(page.stopped, "Something plays again")
+    }
+    #endif
+
     func testMoreOffersWhatTheChannelAndItsViewerAllow() {
         var chosen: [String] = []
         let actions = EncoreChannelMenu.Actions(watch: { chosen.append("watch") }, favourite: { chosen.append("favorite") },
                                                 edit: { chosen.append("edit") }, stop: { chosen.append("stop") })
         func ids(_ menu: EncoreChannelMenu) -> [String] { menu.choices(actions).map(\.id) }
-        XCTAssertEqual(ids(EncoreChannelMenu(channel: channel(), shown: true, joinable: true, onNow: "Salt Road")),
-                       ["favorite", "open", "refresh", "report"])
+        XCTAssertEqual(ids(EncoreChannelMenu(channel: channel(), joinable: true, onNow: "Salt Road")),
+                       ["watch", "from-start", "favorite", "open", "refresh", "report"])
+        XCTAssertFalse(ids(EncoreChannelMenu(channel: channel(), joinable: true, onNow: "Salt Road", startsOver: false)).contains("from-start"))
         var mine = channel()
         mine.canEdit = true
-        let held = EncoreChannelMenu(channel: mine, joinable: true, onNow: "Salt Road", phone: true)
-        XCTAssertEqual(ids(held), ["watch", "from-start", "favorite", "open", "edit", "favorites-only", "refresh", "report"])
+        let held = EncoreChannelMenu(channel: mine, joinable: true, onNow: "Salt Road", unheaded: true)
+        XCTAssertEqual(ids(held), ["watch", "from-start", "favorite", "open", "edit", "favorites-only", "new", "refresh", "report"])
         held.choices(actions).filter { ["watch", "favorite", "edit"].contains($0.id) }.forEach { $0.choose() }
         XCTAssertEqual(chosen, ["watch", "favorite", "edit"])
-        XCTAssertEqual(ids(EncoreChannelMenu(channel: mine, watching: true, shown: true, joinable: true, onNow: "Salt Road",
+        XCTAssertEqual(ids(EncoreChannelMenu(channel: mine, watching: true, joinable: true, onNow: "Salt Road",
                                              fullscreen: true, pictureInPicture: true)),
-                       ["mute", "pip", "favorite", "open", "stop", "report"], "Full screen edits nothing")
+                       ["mute", "pip", "from-start", "favorite", "open", "edit", "stop", "report"], "Full screen keeps all but the channel list's own")
+        XCTAssertEqual(ids(EncoreChannelMenu(channel: channel(), joining: true, joinable: true, onNow: "Salt Road", startsOver: false)),
+                       ["favorite", "open", "stop", "refresh", "report"], "On its way it can be stopped, not watched")
         func guide(_ open: Bool?) -> String? {
-            EncoreChannelMenu(channel: channel(), shown: true, phone: true, guideOpen: open).choices(actions).first { $0.id == "guide" }?.label
+            EncoreChannelMenu(channel: channel(), unheaded: true, guideOpen: open).choices(actions).first { $0.id == "guide" }?.label
         }
         XCTAssertEqual(guide(false), "Channel guide")
         XCTAssertEqual(guide(true), "On now", "The way back is under More too")

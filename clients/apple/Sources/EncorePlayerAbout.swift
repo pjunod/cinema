@@ -140,6 +140,7 @@ struct EncoreAboutShelf: View {
                         .accessibilityIdentifier("player-about-start-over")
                 }
             }
+            .buttonStyle(PlayerHeldSelectButtonStyle())
             .buttonStyle(EncoreAboutHandleStyle())
             .padding(.leading, -24)
             if open {
