@@ -7992,7 +7992,7 @@ asyncTest("local and shared create retries keep the original transport and audio
       'function plannedHlsTransport(){return bodies.length?"native":"hlsjs";}',
       'function browserOutputChannelsCached(){return bodies.length?2:6;} function qualityForce(){return "auto";}',
       'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
-      'const PlaybackPolicy={classifyStreamFailure:()=>null,createRetryStep:()=>({action:"retry",delayMs:0}),streamFailureOverlay:()=>null};',
+      'const PlaybackPolicy={createRefusalSource:()=>null,createRetryStep:()=>({action:"retry",delayMs:0}),streamFailureOverlay:()=>null};',
       'function raisePlaybackSurface(){} function clientLog(){} function playbackContext(){} function playbackRetryDelay(){}',
       'function post(body){bodies.push(body);if(bodies.length===1)throw {streamFailure:{status:503,code:"pending"}};return {bodies};}',
       'function api(url, {body}){return post(body);} const SHARED_DECISION={start:(ctx,body)=>post(body)};',

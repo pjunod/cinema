@@ -6953,6 +6953,7 @@ async fn create_with_purpose_attempt(
             crate::transcode::split_copy_eligible(&request, offer_source),
         ) {
             Ok(offer_request) => {
+                let offer_request = offer_request.for_session(&request);
                 #[cfg(target_os = "linux")]
                 let offer_request = {
                     let mut offer_request = offer_request;
