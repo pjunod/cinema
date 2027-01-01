@@ -524,6 +524,16 @@ enum PosterSize: String, CaseIterable, Identifiable {
 /// One browse destination. In category mode this merges several shares (and,
 /// once Phase 4 lands, their replicated cluster storage) into one Movies or TV
 /// grid while retaining each item's library provenance.
+/// `GET /api/v1/home/previews`.
+struct HomePreviews: Decodable {
+    struct Preview: Decodable {
+        let library: Library
+        var items: [Item] = []
+        var total = 0
+    }
+    var libraries: [Preview] = []
+}
+
 struct LibraryCollection: Identifiable, Hashable {
     let id: String
     let title: String
@@ -1120,6 +1130,15 @@ struct Decision: Codable {
     /// `deliveredHdr10Plus` because `.convertFromSnakeCase` reads
     /// `delivered_hdr10plus` as that, not `deliveredHdr10plus`.
     var deliveredHdr10Plus: String?
+    /// A subtitle burned into an HDR10 **encode** on this server keeps HDR10.
+    /// Absent (an older server too) means a burn costs HDR.
+    var subtitleBurnKeepsHdr10: Bool?
+    /// Whether that holds for this plan: a copied or original picture is not
+    /// an encode, and a burn would replace it.
+    var burnKeepsHDR10: Bool {
+        subtitleBurnKeepsHdr10 == true && method == "transcode"
+            && deliveredDynamicRange?.lowercased() == "hdr10"
+    }
     /// Direct play only: `packaging: file`, keyed `direct_file` / the file id (§9.7).
     var sentStream: SentStream?
 }

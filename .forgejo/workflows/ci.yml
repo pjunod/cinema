@@ -527,6 +527,7 @@ jobs:
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true')
     # Use the approved fleet image and heavy label class from the main fast
     # lane. Fresh Firecracker workers pull this pinned image from the fleet registry.
+    # CARGO_BUILD_JOBS is derived from the container limits the first step verifies.
     runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:6c84c1b2165eeefc84dd3b69414db6f04a0f3c59ab578943c26dc64364471bbb
@@ -535,8 +536,6 @@ jobs:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "1"
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -581,12 +580,17 @@ jobs:
           rustc --version | grep -F 'rustc 1.97.1 '
           cargo clippy --version
           node --version | grep -Fx 'v22.23.4'
+      - name: Size Cargo parallelism from the container's limits
+        run: python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV"
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:
           lane: rust-compile
       - name: Compile every Rust target without executing tests
         run: make effort-rust-check
+      - name: Report the build's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         # This lane answers one narrow question: does the app compile? Cache
@@ -635,7 +639,7 @@ jobs:
     # Private, smoke-tested CI target; never expose the management credential.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
-      options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      options: --memory 14g --memory-swap 14g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -670,7 +674,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=17179869184 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+          for limit in memory.max=15032385536 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
@@ -919,7 +923,9 @@ jobs:
     runs-on: [ci-nonvoter-store]
     # A cold runner builds the command-profile dependency graph before the
     # three-voter proof. Persistent non-voter caches shorten later runs.
-    timeout-minutes: 40
+    # A warm run takes 26 to 32 minutes and a cold one 35. On a busy host the
+    # Hiqlite spike had not started at 40, with every contract passed (run 23039).
+    timeout-minutes: 60
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -1408,7 +1414,7 @@ jobs:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
       # Activation runs the real Linux daemon, including source recovery admission.
       options: >-
-        --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+        --memory 10g --memory-swap 10g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
         --mount type=bind,src=/etc/machine-id,dst=/run/plurx-host-machine-id,readonly
         --mount type=bind,src=/proc/sys/kernel/random/boot_id,dst=/run/plurx-host-boot-id,readonly
       credentials:
@@ -1440,7 +1446,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=17179869184 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+          for limit in memory.max=10737418240 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
@@ -1606,7 +1612,7 @@ jobs:
     runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
-      options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      options: --memory 10g --memory-swap 10g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -1635,7 +1641,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=17179869184 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+          for limit in memory.max=10737418240 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
@@ -1761,6 +1767,9 @@ jobs:
           if [ "${PLURX_WORKSPACE_MODE:-}" = persistent-bind ] && [ -n "${HOST_WORKSPACE_OWNER:-}" ]; then
             chown -R "$HOST_WORKSPACE_OWNER" "$GITHUB_WORKSPACE"
           fi
+      - name: Report the job's memory use
+        if: always()
+        run: python3 scripts/ci-cargo-jobs --report
 
   vod_web:
     name: film-addressed VOD browser acceptance
@@ -1948,7 +1957,8 @@ jobs:
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.android_jvm == 'true')
     runs-on: [self-hosted, Linux, X64, lab, android-kvm]
-    timeout-minutes: 20
+    # The suite and lint take 16 to 17 minutes.
+    timeout-minutes: 35
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -2027,7 +2037,7 @@ jobs:
     name: Apple iOS + tvOS tests
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && ((needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true') || needs.scope.outputs.desktop_macos == 'true')
-    runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.2]
+    runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.3]
     # Full mobile units precede the same mandatory native suite as the fast lane.
     timeout-minutes: 120
     env:
@@ -2046,8 +2056,8 @@ jobs:
         run: |
           xcode_version="$(xcodebuild -version)"
           printf '%s\n' "$xcode_version"
-          grep -Fxq "Xcode 27.2" <<< "$xcode_version"
-          grep -Fxq "Build version 27B52" <<< "$xcode_version"
+          grep -Fxq "Xcode 27.3" <<< "$xcode_version"
+          grep -Fxq "Build version 27C47" <<< "$xcode_version"
           xcrun --find swift
       # Only the TV journeys and the server tray can stand on an earlier pass
       # (docs/ci/NATIVE-CI-RECEIPTS.md). Without usable evidence this retains
@@ -2086,9 +2096,9 @@ jobs:
       - name: Verify the pinned mobile Apple toolchain
         if: needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
         run: |
-          test "$(xcrun --sdk iphoneos --show-sdk-version)" = "27.2"
-          test "$(xcrun --sdk appletvos --show-sdk-version)" = "27.2"
-          test "$(xcodegen --version)" = "Version: 2.46.0"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = "27.3"
+          test "$(xcrun --sdk appletvos --show-sdk-version)" = "27.3"
+          test "$(xcodegen --version)" = "Version: 2.49.0"
       # Keep DerivedData local to this checkout across build/test steps.
       # Its absolute-path build state is not transferred between job roots.
       - name: Create isolated iPhone, iPad, and Apple TV simulators

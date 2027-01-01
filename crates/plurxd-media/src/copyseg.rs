@@ -29,16 +29,26 @@ pub enum SplitAudioEncode {
     Flac {
         channels: u16,
     },
+    /// The live object render, as packed 24-bit PCM.
+    Pcm {
+        channels: u16,
+    },
 }
 
 /// `None` for sound this writer cannot carry as its own rendition. FLAC keeps
 /// the two speaker maps whose encode is qualified in fragmented MP4; the split
 /// moves those packets unchanged. It is qualified beside the native Dolby
-/// Vision splice alone, so any other split start keeps that sound muxed.
+/// Vision splice alone, so any other split start keeps that sound muxed. The
+/// object render's PCM follows the same rule.
 pub fn selected_split_audio(
     delivery: &plurx_core::playback::audio::AudioDelivery,
     native_splice: bool,
 ) -> Option<SplitAudioEncode> {
+    if native_splice && delivery.is_object_render() {
+        return Some(SplitAudioEncode::Pcm {
+            channels: u16::from(plurx_core::playback::audio::OBJECT_RENDER_CHANNELS),
+        });
+    }
     let plurx_core::playback::audio::AudioAction::Encode {
         codec,
         channels,
@@ -82,6 +92,11 @@ pub fn project_split_tracks(
         SplitAudioEncode::Flac { channels } => (
             CopyTrackProjection::new_with_flac(init, channels)?,
             "fLaC",
+            channels,
+        ),
+        SplitAudioEncode::Pcm { channels } => (
+            CopyTrackProjection::new_with_pcm(init, channels)?,
+            "ipcm",
             channels,
         ),
         SplitAudioEncode::Aac => {

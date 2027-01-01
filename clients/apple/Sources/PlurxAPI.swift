@@ -160,6 +160,7 @@ struct PlurxAPI {
     func getTagsJSON<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T { try await get(path, query: query) }
     func putTagsJSON<B: Encodable, T: Decodable>(_ path: String, body: B) async throws -> T { try await put(path, body: body) }
     func postTagsJSON<B: Encodable, T: Decodable>(_ path: String, body: B) async throws -> T { try await post(path, body: body) }
+    func putBridgeNoContent<B: Encodable>(_ path: String, body: B) async throws { try await putNoContent(path, body: body) }
     // Binge.swift's extension reads and writes through the seams above, and
     // deletes through these two: a decoding one, so a refusal keeps its typed
     // code, and a bodiless one for a 204 answer.
@@ -498,6 +499,8 @@ struct PlurxAPI {
     /// Signed in: the answering node's hostname and the server's label.
     func serverNode() async throws -> ServerNode { try await get("server/node") }
     func hubs() async throws -> Hubs { try await get("hubs") }
+    /// Every library's newest titles and title count, in one read.
+    func homePreviews() async throws -> HomePreviews { try await get("home/previews") }
     /// Scores and list flags, read beside the item page rather than inside it.
     func annotations(itemId: Int) async throws -> ItemAnnotations { try await get("items/\(itemId)/annotations") }
     /// `list` is `watchlist` or `favorite`.
@@ -952,7 +955,7 @@ struct PlurxAPI {
                 tuneSequence: tuneSequence,
                 playback: playback
             ),
-            using: Self.playbackPreparationSession
+            using: preparationSession
         )
     }
 

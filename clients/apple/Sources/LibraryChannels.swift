@@ -6,10 +6,19 @@ extension Notification.Name {
     static let makeLibraryChannelFromItem = Notification.Name("plurx.makeLibraryChannelFromItem")
 }
 
-struct LibraryChannelCreationSeed {
+struct LibraryChannelCreationSeed: Equatable {
     let itemId: Int
     let kind: String
     let title: String
+}
+
+extension LibraryChannelCreationSeed {
+    init?(_ note: Notification) {
+        guard let itemId = note.userInfo?["itemId"] as? Int, itemId > 0,
+              let kind = note.userInfo?["kind"] as? String,
+              let title = note.userInfo?["title"] as? String else { return nil }
+        self.init(itemId: itemId, kind: kind, title: title)
+    }
 }
 
 // MARK: - Wire contract
@@ -350,7 +359,12 @@ final class LibraryChannelPlayerController: ObservableObject {
     @Published private(set) var title: String?
     @Published private(set) var message = "Choose a channel to join its schedule."
     @Published private(set) var busy = false
-    @Published private(set) var paused = false
+    @Published private(set) var paused = false {
+        didSet { pausedSinceTune = paused }
+    }
+    /// Whether a pause came after the join now under way was asked for. That
+    /// one waits for the new picture; an earlier one ends with it.
+    private var pausedSinceTune = false
     @Published private(set) var systemPaused = false
     @Published private(set) var playbackError: String?
 
@@ -418,6 +432,8 @@ final class LibraryChannelPlayerController: ObservableObject {
         guard channel.enabled, let api, let model else { return }
         tuneSequence &+= 1
         let expected = tuneSequence
+        pausedSinceTune = false
+        let heldBefore = systemPaused
         busy = true
         playbackError = nil
         problem = nil
@@ -456,7 +472,7 @@ final class LibraryChannelPlayerController: ObservableObject {
                 $0.channelId == channel.id && $0.generationId == occurrence.generationId
                     && $0.cycle == occurrence.occurrence.cycle && $0.ordinal == occurrence.occurrence.ordinal
             })?.title ?? channel.name
-            paused = false
+            paused = pausedSinceTune
             guard let playlistURL = Session.shared.url(started.playback.playlistUrl) else {
                 throw APIError.badURL
             }
@@ -470,11 +486,13 @@ final class LibraryChannelPlayerController: ObservableObject {
             player.replaceCurrentItem(with: item)
             observeItem(item, channel: channel, sequence: expected)
             observeProgress(item, sequence: expected)
-            player.play()
+            // A call that came during the join has the sound until it ends.
+            let held = systemPaused && !heldBefore
+            if !paused, !held { player.play() }
             displayWake.track(player, hasVideo: true)
             remoteCommands.start(
                 title: title ?? channel.name,
-                playing: true,
+                playing: !paused && !held,
                 play: { [weak self] in
                     guard let self else { return }
                     Task { await self.setPaused(false) }
@@ -502,7 +520,7 @@ final class LibraryChannelPlayerController: ObservableObject {
             } else {
                 playbackControl.end()
             }
-            message = "Following live · seeking and watch history are off"
+            message = held ? "Paused — audio interrupted" : paused ? Self.pausedMessage : "Following live · seeking and watch history are off"
             scheduleBoundary(channel: channel, occurrence: occurrence, sequence: expected)
             scheduleClockRefresh(channel: channel, sequence: expected)
             Task { @MainActor [weak self] in
@@ -552,6 +570,8 @@ final class LibraryChannelPlayerController: ObservableObject {
         )
     }
 
+    private static let pausedMessage = "Paused. Resume rejoins server-now if the programme changes."
+
     func togglePause() async {
         await setPaused(!(paused || systemPaused))
     }
@@ -561,6 +581,7 @@ final class LibraryChannelPlayerController: ObservableObject {
     /// takes the audio session back when it is a Play.
     func setPaused(_ pause: Bool) async {
         guard let channel = watching else { return }
+        pausedSinceTune = pause
         let held = systemPaused
         if held { systemPaused = false }
         guard pause != paused || held else { return }
@@ -581,7 +602,7 @@ final class LibraryChannelPlayerController: ObservableObject {
         } else {
             paused = true
             player.pause()
-            message = "Paused. Resume rejoins server-now if the programme changes."
+            message = Self.pausedMessage
         }
         playbackControl.playerChanged()
         remoteCommands.update(title: title ?? channel.name, playing: !paused && !systemPaused)
@@ -715,6 +736,8 @@ final class LibraryChannelPlayerController: ObservableObject {
                 guard self.tuneSequence == sequence, !self.paused else { continue }
                 let started = self.monotonicMs()
                 guard let fresh = try? await api.resolveLibraryChannel(channel.id) else { continue }
+                // Paused during the read: what is on next waits for Resume.
+                guard self.tuneSequence == sequence, !self.paused else { continue }
                 self.recordServerClock(fresh.serverNowMs, requestStartedMs: started)
                 if self.resolved?.generationId != fresh.generationId || self.resolved?.occurrence != fresh.occurrence {
                     await self.tune(channel)
@@ -1036,13 +1059,8 @@ struct LibraryChannelsView: View {
         .sheet(item: $editing) { channel in
             NavigationStack { LibraryChannelEditor(channel: channel, seed: nil) { Task { await controller.refresh() } } }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .makeLibraryChannelFromItem)) { note in
-            guard let itemId = note.userInfo?["itemId"] as? Int, itemId > 0,
-                  let kind = note.userInfo?["kind"] as? String,
-                  let title = note.userInfo?["title"] as? String else { return }
-            creationSeed = LibraryChannelCreationSeed(itemId: itemId, kind: kind, title: title)
-            creating = true
-        }
+        .onAppear(perform: takeRequestedSeed)
+        .onChange(of: channelNavigation.requestedChannelSeed) { _, _ in takeRequestedSeed() }
         .fullScreenCover(item: $personalPlayback, onDismiss: {
             if let show = seriesAfterPlayback {
                 seriesAfterPlayback = nil
@@ -1150,7 +1168,8 @@ struct LibraryChannelsView: View {
         // Encore leaves the app as Live TV does: a channel stops unless
         // picture in picture is carrying it.
         .onChange(of: scenePhase) { _, phase in
-            guard encoreLayout, phase == .background, mayRelease, controller.watching != nil || controller.busy else { return }
+            // A page left in another tab shares the player, not this decision.
+            guard encoreLayout, onScreen || fullscreen, phase == .background, mayRelease, controller.watching != nil || controller.busy else { return }
             Task { await encore.stop(controller: controller) }
         }
         .onChange(of: channelPictureInPicture.isActive) { _, active in
@@ -1234,9 +1253,18 @@ struct LibraryChannelsView: View {
     private var encoreTouchPage: some View {
         EncoreChannelsTouchPage(state: encore, controller: controller, captions: channelCaptions,
                                 pictureInPicture: channelPictureInPicture, fullscreen: $fullscreen, player: touchPlayer,
-                                switcher: switcher, newChannel: { creating = true }, edit: { editing = $0 })
+                                embedded: embedded, switcher: switcher, newChannel: { creating = true }, edit: { editing = $0 })
     }
     #endif
+
+    /// Only the page on show takes it: another layout's may still be alive.
+    private func takeRequestedSeed() {
+        guard channelNavigation.selectedTab == (embedded ? .liveTv : .libraryChannels),
+              let seed = channelNavigation.requestedChannelSeed else { return }
+        channelNavigation.requestedChannelSeed = nil
+        creationSeed = seed
+        creating = true
+    }
 
     private func openChannelLayout() {
         channelNavigation.openModal(scope: "library-channels:layout", opener: "channel:layout") { showingLayout = false }

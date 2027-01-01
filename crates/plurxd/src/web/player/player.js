@@ -27,7 +27,7 @@
  * @property {WeakMap<object, any>} [sessionAudioClaims] audio negotiated per pending create response
  * @property {WeakMap<object, any>} [sessionAudioTransports] the HLS engine each pending create's audio claim names
  * @property {string|null} [audioClaimTransport] the HLS engine the installed audio claim names
- * @property {any} [heightRenderFailedFile] the file whose 7.1.4 render failed, so its creates claim no heights
+ * @property {string} [heightRenderFailedFile] the file_base of the file whose 7.1.4 render failed, so its creates claim no heights
  * @property {any} [capsSnapshot]          the capability document the decision was asked with
  * @property {{inFlight:boolean,refused:string|null}} [audioRoute] output-route reopen state: one in flight, the last refused (session|claim)
  * @property {boolean} [requiresHls]       the delivery can only be served as HLS
@@ -39,6 +39,7 @@
  * @property {boolean} [transcodeAudio]
  * @property {boolean} [preserveDolbyVision]
  * @property {boolean} [retainOutputOff]  this playback opted out of keeping a reusable copy
+ * @property {boolean} [burnKeepsHdr10]    a subtitle burned into this HDR10 encode keeps HDR10
  * @property {boolean} [requestHdr10]      what `/decision` asked the session to preserve; survives reopens
  * @property {string|null} deliveredRange  the grade on the wire (decision, then each session's report)
  * @property {string|null} [sourceVideoRange] the server's range for the unchanged source video; null after a transcode decision

@@ -443,6 +443,33 @@ fn flac_48khz_sample_entry_channels(init: &Init) -> Result<u16, Fmp4Error> {
     Ok(((format >> 9) & 7) as u16 + 1)
 }
 
+/// The channel count of a packed little-endian 24-bit `ipcm` entry (ISO/IEC
+/// 23003-5) that names each speaker of the object render, 7.1.4 in FFmpeg order.
+fn pcm_s24le_48khz_sample_entry_channels(init: &Init) -> Result<u16, Fmp4Error> {
+    let (kind, sample_rate, config) = audio_sample_entry(init)?;
+    if kind != *b"ipcm" || sample_rate != (48_000 << 16) || init.tracks[0].timescale != 48_000 {
+        return malformed("split PCM needs a 48 kHz sample entry and media clock");
+    }
+    // Version and flags, then format flags (1 = little-endian) and sample size.
+    let format = only_audio_box(&init.bytes, config.clone(), b"pcmC")?;
+    if init.bytes[format] != [0, 0, 0, 0, 1, 24] {
+        return malformed("split PCM is not 24-bit little-endian");
+    }
+    let layout = &init.bytes[only_audio_box(&init.bytes, config.clone(), b"chnl")?];
+    // Version 0, channel structured, no predefined layout.
+    const SPEAKERS_7_1_4: [u8; 12] = [0, 1, 2, 3, 8, 9, 4, 5, 17, 18, 20, 21];
+    if layout.strip_prefix(&[0, 0, 0, 0, 1, 0]) != Some(&SPEAKERS_7_1_4[..]) {
+        return malformed("split PCM does not name the 7.1.4 speakers");
+    }
+    // The entry's channel count sits 12 bytes before its child boxes.
+    let count = config.start - 12;
+    let channels = u16::from_be_bytes([init.bytes[count], init.bytes[count + 1]]);
+    if usize::from(channels) != SPEAKERS_7_1_4.len() {
+        return malformed("split PCM does not carry one channel for each speaker");
+    }
+    Ok(channels)
+}
+
 fn ec3_config_facts(config: &[u8]) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
     // An independent substream can carry a different audio service. Until the
     // rendition can name one explicitly, require a single service.
@@ -1287,11 +1314,13 @@ pub struct FragmentReader {
 
 mod bounded_reader;
 mod child_iter;
+mod empty_sample_table;
 mod init_view;
 mod memory;
 mod metadata_track;
 pub use bounded_reader::{BoundedFragmentReader, FragmentReaderBounds};
 use child_iter::iter_children;
+pub(crate) use empty_sample_table::clear_unused_sample_times;
 pub use init_view::BorrowedInit;
 
 impl FragmentReader {

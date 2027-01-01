@@ -2701,7 +2701,7 @@ impl Session {
             ),
             None => None,
         };
-        let (candidate, child_job, diagnostics) =
+        let (candidate, child_job, diagnostics, object_render) =
             spawn(custody.as_ref().map(|input| input.url()))?.into_parts();
         *slot = Some(AttemptChild::new_with_source_job(
             producer_attempt,
@@ -2710,6 +2710,7 @@ impl Session {
             self.control.clone(),
             Some(diagnostics),
             custody,
+            object_render,
         ));
         drop(slot);
 
@@ -2782,7 +2783,7 @@ impl Session {
             None => None,
         };
         let (observed, stdout) = spawn(custody.as_ref())?;
-        let (candidate, child_job, diagnostics) = observed.into_parts();
+        let (candidate, child_job, diagnostics, object_render) = observed.into_parts();
         *slot = Some(AttemptChild::new_with_source_job(
             producer_attempt,
             candidate,
@@ -2790,6 +2791,7 @@ impl Session {
             self.control.clone(),
             Some(diagnostics),
             custody,
+            object_render,
         ));
         drop(slot);
 

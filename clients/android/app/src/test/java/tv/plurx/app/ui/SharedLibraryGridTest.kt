@@ -249,7 +249,7 @@ class SharedLibraryGridTest {
 
     private fun awaits(text: String) = until(text) { rig.shows(text) }
     private fun until(what: String, condition: () -> Boolean) =
-        try { compose.waitUntil(10_000) { rig.settle(); condition() } } catch (late: Throwable) { throw AssertionError("$what; asked $asked; focused ${rig.focused}", late) }
+        try { compose.waitUntil(UI_WAIT_MS) { rig.settle(); condition() } } catch (late: Throwable) { throw AssertionError("$what; asked $asked; focused ${rig.focused}", late) }
 
     private fun grid() = compose.onNode(hasScrollToIndexAction() and androidx.compose.ui.test.hasAnyDescendant(hasTestTag("poster-artwork")), useUnmergedTree = true)
     private fun scrollTo(index: Int) { grid().performScrollToIndex(index); rig.settle() }
@@ -592,7 +592,8 @@ class SharedLibraryGridTest {
     @Test fun anEncoreLibraryLeftOpenBecomesTheirScreen() {
         library()
         compose.runOnIdle { vm.setLayout(ViewerLayout.Marquee) }
-        until("their screen") { oldScreen() }
+        // Their screen opens at the same library, as Home's shared rows and shortcuts do.
+        until("their screen") { rig.shows("Find a title") }
     }
 
     // ---- the companion remote ----

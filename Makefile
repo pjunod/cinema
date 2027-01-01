@@ -352,6 +352,14 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  network::management::interrupted_promotion_tests::a_retry_finishes_a_promotion_that_stopped_between_its_two_entries \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  network::management::interrupted_promotion_tests::a_promotion_does_not_return_the_vote_an_interrupted_removal_took \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::raft_server::tests::only_the_exact_header_value_advertises_pre_vote \
 	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
@@ -1672,7 +1680,7 @@ cinema-remote-browser-check: # Run Cinema browser contracts with provisioned Pla
 	@export PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}"; \
 		node="$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}"; \
 		if [ "$$(uname -s)" = Linux ]; then set -- xvfb-run -a "$$node"; else set -- "$$node"; fi; \
-		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs tests/web/title-logo.browser.cjs
+		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs tests/web/title-logo.browser.cjs tests/web/item-actions.browser.cjs
 
 .PHONY: library-rows-browser-check
 library-rows-browser-check: # Test grouped library rows and the duplicate-show finder with provisioned Playwright
@@ -1816,6 +1824,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node tests/web/calm-library.test.js
 	@node tests/web/page-read-budget.test.js
 	@node --test tests/web/curation-tags.test.js
+	@node --test tests/web/home-placement.test.js
 	@node --test tests/web/media-preparation.test.js
 	@node --test tests/web/binge-model.test.js tests/web/binge-strip.test.js tests/web/up-next.test.js
 	@node tests/web/theme-family.test.js
@@ -2005,7 +2014,7 @@ container-smoke: docker ## Build, start, probe, restart, re-probe, then back up 
 .PHONY: docker-startup-budget-check
 docker-startup-budget-check: # Prove the resolved Compose startup budget before deployment
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
-	  && trap 'rm -f "$$hardware"' EXIT HUP INT TERM \
+	  && trap 'rm -f "$$hardware"' EXIT && trap 'exit 130' HUP INT TERM \
 	  && compose_files="$$(python3 ../scripts/docker-hardware --output "$$hardware")" \
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
 	  && period="$$(python3 ../scripts/validate-docker-startup-budget --emit-start-period)" \
@@ -2034,13 +2043,18 @@ docker-startup-budget-check: # Prove the resolved Compose startup budget before 
 # checkout is dirty, or an overlay pins its own image (the Pi runtime).
 # `shared-image turn` first makes hosts started together go one after another,
 # so the later ones find that image, and `settle` holds a cluster member's turn
-# until it is healthy. `turn` gets the build's variables because the preferred
-# builder compiles in there while its claim settles; the build below then finds
-# every layer cached. No step can fail the deploy.
+# until it is healthy, then removes this host's old `build-` images. `turn` gets
+# the build's variables because the preferred builder compiles in there while its
+# claim settles; the build below then finds every layer cached. No step can fail
+# the deploy.
+#
+# A signal exits the recipe's shell, not only the command it reached: Ctrl-C
+# during the push, whose own failure is ignored, must not go on to replace the
+# server.
 .PHONY: docker-up
 docker-up: ## Build + (re)start Compose after its startup budget passes
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
-	  && trap 'rm -f "$$hardware"' EXIT HUP INT TERM \
+	  && trap 'rm -f "$$hardware"' EXIT && trap 'exit 130' HUP INT TERM \
 	  && period="$$(python3 ../scripts/validate-docker-startup-budget --emit-start-period)" \
 	  && compose_files="$$(python3 ../scripts/docker-hardware --prepare-pi --output "$$hardware")" \
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
@@ -2061,6 +2075,12 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 	  && python3 ../scripts/shared-image settle
 	@echo "up: $(VERSION) ($(BUILD_REF))"
 
+.PHONY: docker-turn docker-turn-reset
+docker-turn: ## Show which host holds the deploy turn
+	@python3 scripts/shared-image status
+docker-turn-reset: ## Clear the deploy turn, whoever holds it, so the next host goes
+	@python3 scripts/shared-image reset
+
 # Fleet voters consume the already-qualified registry image. Pulling is safe
 # while the old container is running; the replacement still waits for the
 # resolved startup budget proof. That proof reads constants from this checkout,
@@ -2071,7 +2091,7 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 .PHONY: docker-image-up
 docker-image-up: ## Pull + (re)start the prebuilt image after its startup budget passes
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
-	  && trap 'rm -f "$$hardware"' EXIT HUP INT TERM \
+	  && trap 'rm -f "$$hardware"' EXIT && trap 'exit 130' HUP INT TERM \
 	  && compose_files="$$(python3 ../scripts/docker-hardware --output "$$hardware")" \
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
 	  && image_ref="$$(docker compose config --images plurxd)" \

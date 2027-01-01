@@ -355,17 +355,38 @@ pub(super) struct ObservedFfmpeg {
     child: Child,
     child_job: crate::process_control::ChildJob,
     diagnostics: crate::decoder_health::ObservedDiagnostics,
+    object_render: Option<crate::object_render_stage::ObjectRenderStage>,
 }
 
 impl ObservedFfmpeg {
+    /// Attach the render this producer reads its sound from. A render failure
+    /// ends the producer, and the producer's owner ends the render.
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_object_render(
+        mut self,
+        render: Option<crate::object_render_stage::ObjectRenderStage>,
+    ) -> Self {
+        if let (Some(render), Some(pid)) = (&render, self.child.id()) {
+            render.producer().bind(pid);
+        }
+        self.object_render = render;
+        self
+    }
+
     pub(super) fn into_parts(
         self,
     ) -> (
         Child,
         crate::process_control::ChildJob,
         crate::decoder_health::ObservedDiagnostics,
+        Option<crate::object_render_stage::ObjectRenderStage>,
     ) {
-        (self.child, self.child_job, self.diagnostics)
+        (
+            self.child,
+            self.child_job,
+            self.diagnostics,
+            self.object_render,
+        )
     }
 }
 
@@ -385,6 +406,7 @@ impl ObservedFfmpeg {
                 None,
                 None,
             ),
+            object_render: None,
         }
     }
 }
@@ -576,6 +598,7 @@ pub(super) fn spawn_ffmpeg_at_with_env(
             reader,
             progress,
         ),
+        object_render: None,
     })
 }
 
@@ -666,6 +689,7 @@ pub(super) fn spawn_ffmpeg_pipe_at(
                 reader,
                 None,
             ),
+            object_render: None,
         },
         stdout,
     ))

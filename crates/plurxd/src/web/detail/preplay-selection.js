@@ -207,7 +207,8 @@ function prePlayApplication(decision, selection, {skipDefaultSub=false}={}){
     skipDefaultSub?-1:(decision.subtitles||[]).find(s=>s.default)?.index??null;
   const action=prePlayBurnNeeded(decision, sub)
     ? PlaybackPolicy.subtitleBurnAction({requiresBurn:true,
-        deliveredRange:decision.delivered_dynamic_range})
+        deliveredRange:decision.delivered_dynamic_range,
+        burnKeepsHdr10:decision.method==='transcode'&&decision.subtitle_burn_keeps_hdr10===true})
     : "native";
   return {
     subtitle:sub,
@@ -501,7 +502,7 @@ function readingLabel(p,file){
   const pct=Math.max(0,Math.min(100,Math.round((state.progression||0)*100)));
   return state.completed?"Read again · finished":`Resume reading · ${pct}%`;
 }
-function bookActions(p){
+function bookActions(p,tail=()=>""){
   // Television surfaces deliberately have no reader or external-handler
   // action. A D-pad document reader is outside the product contract; phone,
   // tablet and desktop keep both the built-in action and the escape hatch.
@@ -511,7 +512,7 @@ function bookActions(p){
   const read=readable?`<button class="btnplay" onclick="location.hash='#/read/${p.id}/${exactWireId(readable)}'">${esc(readingLabel(p,readable))}</button>`:"";
   return `<div class="actions">${read}
     <a class="ghost" href="${esc(bookContentUrl(original))}" target="_blank" rel="noopener">Open in…</a>
-    <a class="ghost" href="${esc(bookContentUrl(original))}" download="${esc(original.filename||p.item.title)}">Download original</a></div>`;
+    <a class="ghost" href="${esc(bookContentUrl(original))}" download="${esc(original.filename||p.item.title)}">Download original</a>${tail()}</div>`;
 }
 function bookVersions(p){
   return p.files.map(v=>`<div class="version">${bookSpecBlock(v)}${!v.available&&ME.is_admin&&v.missing_path?`<div class="problem">${esc(v.missing_path)}</div>`:''}</div>`).join("");
@@ -781,6 +782,7 @@ async function viewItem(id,isCurrent=()=>true){
   pollDvFileActions(DV_FILE_PAGE_FILES,generation,true);
   paintItemAnnotations(id,generation);
   paintItemTags(id,generation);
+  watchOverviewClamp(main);
   paintBingeStrip(id,generation);
   restoreScroll();
   // One-click play from an episode list lands here and starts immediately.
@@ -805,7 +807,8 @@ function classicItemBody(p){
     .concat(NAV_ORIGIN?[{href:NAV_ORIGIN.href,label:NAV_ORIGIN.label}]:[])
     .concat((d.ancestors||[]).map(a=>({href:`#/item/${exactWireId(a)}`,label:a.title})))
     .concat([{label:it.title}]);
-  const crumbs=pageHead(trail,"",itemManageMenu(p));
+  const crumbs=pageHead(trail);
+  const manage=itemManageSlot(p), mg=()=>manage.take();
 
   const best=p.best, multi=p.multi, runtime=p.runtime;
   // The time line under Play states the runtime; the pill says it only on a
@@ -831,11 +834,11 @@ function classicItemBody(p){
     // A photo is a picture, not a playback session: show it, and let a click
     // open the same full-screen view the grid uses.
     PHOTO_SET=[{id:it.id,title:it.title,recorded_at:it.recorded_at}];
-    body+=`<div class="actions"><button class="btnplay" onclick="openLightbox(${it.id})">View full size</button></div>
+    body+=`<div class="actions"><button class="btnplay" onclick="openLightbox(${it.id})">View full size</button>${mg()}</div>
       <img class="art" style="aspect-ratio:auto;max-height:60vh;width:auto;border-radius:var(--radius);cursor:zoom-in"
            src="${esc(photoUrl(it.id,'thumb'))}" alt="" onclick="openLightbox(${it.id})">`;
   } else if(p.shape==="book"){
-    body+=bookActions(p)+bookVersions(p);
+    body+=bookActions(p,mg)+bookVersions(p);
   } else if(p.shape==="audiobook"){
     const playable=p.playable, resume=p.resume, start=p.playStart;
     const watchBtn=watchControls(it);
@@ -843,10 +846,10 @@ function classicItemBody(p){
       body+=`<div class="actions">
         <button class="btnplay" onclick='${playCall(p,playable,start)}'>▶ ${resume?`Resume · ${fmtDur(resume)}`:'Play audiobook'}</button>
         ${resume?`<button class="ghost" data-remote-start-over onclick='${playCall(p,p.files.find(f=>f.available),0)}'>Start over</button>`:''}
-        ${watchBtn}${channelBtn}</div>`;
+        ${watchBtn}${channelBtn}${mg()}</div>`;
       body+=playInfo;
     } else {
-      body+=`<div class="filemissing">⚠ No audiobook part is currently available on the server.</div><div class="actions">${watchBtn}</div>`;
+      body+=`<div class="filemissing">⚠ No audiobook part is currently available on the server.</div><div class="actions">${watchBtn}${mg()}</div>`;
     }
     body+=d.files.map((v,i)=>{
       const miss=!v.available, part=d.files.length>1?`Part ${i+1}`:'Audiobook';
@@ -862,16 +865,16 @@ function classicItemBody(p){
     const watchBtn=watchControls(it);
     const playable=p.playable;
     if(it.offloaded){
-      body+=offloadActions(it); watchOffload(exactWireId(it));
+      body+=offloadActions(it,mg); watchOffload(exactWireId(it));
     } else if(playable){
       body+=`<div class="actions">
         <button class="btnplay" onclick='${playCall(p,playable,resume)}'>▶ ${resume?`Resume · ${fmtDur(resume)}`:'Play'}</button>
         ${resume?`<button class="ghost" data-remote-start-over onclick='${playCall(p,playable,0)}'>Start over</button>`:''}
-        ${watchBtn}${channelBtn}</div>`;
+        ${watchBtn}${channelBtn}${mg()}</div>`;
       body+=playInfo;
     } else {
       const p=best.missing_path;
-      body+=`<div class="filemissing">⚠ This file is missing on the server, so it can’t be played — its library path may be unmounted, moved, or renamed${ME.is_admin&&p?`:<br><code>${esc(p)}</code>`:'.'}</div><div class="actions">${watchBtn}${channelBtn}</div>`;
+      body+=`<div class="filemissing">⚠ This file is missing on the server, so it can’t be played — its library path may be unmounted, moved, or renamed${ME.is_admin&&p?`:<br><code>${esc(p)}</code>`:'.'}</div><div class="actions">${watchBtn}${channelBtn}${mg()}</div>`;
     }
     body+=d.files.map(v=>{
       const miss=!v.available;
@@ -886,7 +889,7 @@ function classicItemBody(p){
   } else if(p.shape==="episodes"){
     // Season: episodes as a list.
     const acts=watchControls(it);
-    body+=`${bingeStripSlot(it)}${acts?`<div class="actions">${acts}</div>`:''}${offloadContainerActions(it)}
+    body+=`${bingeStripSlot(it)}${(acts||manage.pending)?`<div class="${acts?"actions":manage.alone}">${acts}${mg()}</div>`:''}${offloadContainerActions(it)}
       <h2 class="section" style="margin:18px 0 0">${d.children.length} episode${d.children.length>1?'s':''}</h2>
       <div class="eplist">${d.children.map(episodeRow).join("")}</div>`;
   } else if(p.shape==="children"){
@@ -895,12 +898,12 @@ function classicItemBody(p){
     const label = it.kind==='folder'? 'Contents'
                 : p.childLabel==='Seasons'? 'Seasons' : 'Episodes';
     const acts=watchControls(it);
-    body+=`${bingeStripSlot(it)}${acts?`<div class="actions">${acts}</div>`:''}${offloadContainerActions(it)}
+    body+=`${bingeStripSlot(it)}${(acts||manage.pending)?`<div class="${acts?"actions":manage.alone}">${acts}${mg()}</div>`:''}${offloadContainerActions(it)}
       <h2 class="section" style="margin:18px 0 12px">${label}</h2>${grid(d.children)}`;
   } else if(p.shape==="folder"){
     body+=`<div class="empty">This folder is empty.</div>`;
   }
-  body+=bookEditionSection(p);
+  body=manage.row()+body+bookEditionSection(p);
 
   const bg=it.backdrop?`<div class="herobg" style="background-image:url(${esc(tok(it.backdrop))})"></div>`:'';
   return `<div class="hero">${bg}
@@ -911,7 +914,7 @@ function classicItemBody(p){
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}
         ${heroBadges?`<div class="vbadges" style="margin-top:10px">${heroBadges}</div>`:''}
-        ${it.overview?`<p class="overview">${esc(it.overview)}</p>`:''}
+        ${it.overview?itemOverviewHtml(it):''}
         ${body}</div>
     </div></div>`;
 }

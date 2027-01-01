@@ -660,3 +660,13 @@ file limit and the shader cache were checked on Iris Xe through a harness
   of 33. For such clocks the allowance is now half a frame, 10 ms at most, and
   the sound is placed by sample count. A refusal names its check in the node
   log. Not checked on the cluster.
+- **A soundtrack that changes its sample rate or channels partway**, as recorded
+  television does, made device captions late by up to a window and had the
+  server's window refused. FFmpeg builds its filters anew there and wrote the
+  silence up to the first sound again. Device captions now place each sample by
+  its own position, and the server's clock check runs on across the change; a gap
+  there is still refused. Shown on generated files only.
+- **Whole-title transcription is not on any path a viewer can reach.** Only tests
+  build its jobs, and an upgrade cancels old ones. Its decode still ends when
+  playback needs the disk and still cuts rounded DTS timestamps, so fix both
+  before it is ever offered again.

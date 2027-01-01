@@ -3050,6 +3050,24 @@ test("HDR subtitle burns keep the current delivery instead", () => {
   );
 });
 
+test("a burn into an HDR10 encode proceeds when the server keeps the grade", () => {
+  const action = (deliveredRange) =>
+    policy.subtitleBurnAction({ requiresBurn: true, deliveredRange, burnKeepsHdr10: true });
+  assert.equal(action("hdr10"), "burn");
+  assert.equal(action("dolby_vision"), "keep_hdr");
+  assert.equal(action("hlg"), "keep_hdr");
+
+  const prePlay = new PlaybackContextFunction(
+    "PlaybackPolicy", "prePlayBurnNeeded",
+    [shippedSource("prePlayApplication"), "return prePlayApplication;"].join("\n"),
+  )(policy, () => true);
+  const decision = { method: "transcode", delivered_dynamic_range: "hdr10", subtitle_burn_keeps_hdr10: true };
+  assert.equal(prePlay(decision, { subtitle: 3 }).burnedSub, 3);
+  // The same server, sending the picture as a copy: a burn would replace it.
+  assert.equal(prePlay({ ...decision, method: "remux" }, { subtitle: 3 }).blockedByHdr, true);
+  assert.equal(prePlay({ ...decision, subtitle_burn_keeps_hdr10: undefined }, { subtitle: 3 }).blockedByHdr, true);
+});
+
 // The server-side half of this arc stopped sending a non-forced bitmap track
 // as `default: true`, so the auto-apply below stops firing for one. The client
 // veto stays anyway: an older server can still send one, and the viewer who
@@ -7838,7 +7856,7 @@ asyncTest("a failed height render reopens once with the lossless bed and keeps h
   const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
   const render = { kind: "encode", codec: "pcm_s24le", channels: 12, layout: "7.1.4" };
   const state = { changes: [], logs: [], accept: true };
-  const h = new Function("PlaybackPolicy", "navigator", "state", [
+  const h = new PlaybackContextFunction("PlaybackPolicy", "navigator", "state", [
     'let PLAYER=null; const PLAY_CAPS={acodec:"aac"}, PLAY_OPEN_GATE={current:()=>true};',
     'function plannedHlsTransport(){return "native";} function browserAudioCodecs(){return "aac,flac";}',
     'function browserOutputChannelsCached(){return 8;} function clientLog(row){state.logs.push(row.event);} function playbackContext(){return {};}',
@@ -7869,10 +7887,49 @@ asyncTest("a failed height render reopens once with the lossless bed and keeps h
   assert.equal(await h.replaceFailedHeightRender(film()), false, "a refused reopen leaves the ordinary rescue");
 });
 
+// The film is named by its number on the player and by its file context on a create. Both the output
+// check and the create must read the failure the same way, or each reopen looks like another output.
+asyncTest("a failed height render settles on the bed through the create itself", async () => {
+  const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
+  const state = { creates: [], limit: 5 };
+  const h = new PlaybackContextFunction("PlaybackPolicy", "navigator", "state", [
+    'let PLAYER=null, PENDING_ATTEMPT_REASON=null; const PLAYBACK_ID="play", PLAY_CAPS={acodec:"aac"}, SERVER={};',
+    "const PLAY_OPEN_GATE={current:()=>false};",
+    'const document={getElementById:()=>({})};',
+    'function plannedHlsTransport(){return "native";} function browserAudioCodecs(){return "aac,flac";}',
+    'function qualityForce(){return "auto";} function browserOutputChannelsCached(){return 8;}',
+    'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
+    'function clientLog(){} function playbackContext(){return {};} function notifyPlaybackControl(){} function samplePlaybackPresentationClock(){}',
+    'function cancelPendingSeek(){} function positionForPlaybackIntent(){return 60;} function playbackChangeRecipeKey(){return "key";}',
+    'function streamGeneration(){return {live:()=>true};} function newAttempt(){} function raisePlaybackSurface(){}',
+    'function beginPlaybackPreparation(){return {run:start=>start(null),finish(){}};} function retirePlaybackPredecessor(){}',
+    // Only the attach is faked: it installs the claim the answered create carried, as the player does.
+    'async function startCopyHls(v,pos,live,open,preparation,before,split,route){',
+    '  const info=await openSession(playbackFileContextForPlayer(PLAYER),{copy:true,...route});',
+    '  PLAYER.sessionId=info.session_id; PLAYER.capsSnapshot={...PLAYER.capsSnapshot,...PLAYER.sessionAudioClaims.get(info)}; return true;}',
+    'async function api(url,{body}){state.creates.push(body);if(state.creates.length>state.limit)throw new Error("the reopen never settles");return {session_id:"r"+state.creates.length};}',
+    'async function openContinuousQualitySession(){return null;} function showSessionOpenFailure(){return true;}',
+    ...["browserLosslessLayouts", "browserHeightSinks", "browserAudioSinks", "capsDocumentIsUsable", "selectedAudioIndex",
+      "playbackHeightRender", "openSession", "checkAudioRoute", "replaceFailedHeightRender",
+      "requestPlaybackMediaChange", "executePlaybackMediaChange"].map(shippedSource),
+    'return {set:p=>{PLAYER=p;},player:()=>PLAYER,replaceFailedHeightRender,browserAudioSinks,openSession,localPlaybackFileContext};',
+  ].join("\n"))(policy, navigator, state);
+  const heights = sinks => sinks.some(sink => sink.codec === "pcm_s24le");
+  h.set({ fileId: 7, sessionId: "s1", method: "remux", copyHls: true, source: { video_codec: "hevc" },
+    audio: [{ index: 1 }], curAudio: 0, curSub: -1, burnedSub: null, audioClaimTransport: "native",
+    deliveredAudio: { action: { kind: "encode", codec: "pcm_s24le", channels: 12, layout: "7.1.4" } },
+    deliveredAudioFor: { session: "s1", track: 1 },
+    capsSnapshot: { ...USABLE_CAPS_DOCUMENT, audio_sinks: h.browserAudioSinks("aac,flac", 8, "native") } });
+  assert.equal(await h.replaceFailedHeightRender(h.player()), true);
+  assert.deepEqual(state.creates.map(body => heights(body.caps.audio_sinks)), [false], "one reopen, asking for the bed");
+  await h.openSession(h.localPlaybackFileContext(8), { copy: true });
+  assert.equal(heights(state.creates[1].caps.audio_sinks), true, "another film still asks for its heights");
+});
+
 asyncTest("a prepared switch to the other engine does not look like an output change", async () => {
   const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
   const changes = [];
-  const h = new Function("PlaybackPolicy", "navigator", "changes", [
+  const h = new PlaybackContextFunction("PlaybackPolicy", "navigator", "changes", [
     'let PLAYER=null; const PLAY_CAPS={acodec:"aac"}, PLAY_OPEN_GATE={current:()=>true};',
     'function plannedHlsTransport(hevc){return hevc?"native":"hlsjs";} function browserAudioCodecs(){return "aac,flac";}',
     'function browserOutputChannelsCached(){return 8;}',
@@ -7939,7 +7996,7 @@ asyncTest("local and shared create retries keep the original transport and audio
       'function raisePlaybackSurface(){} function clientLog(){} function playbackContext(){} function playbackRetryDelay(){}',
       'function post(body){bodies.push(body);if(bodies.length===1)throw {streamFailure:{status:503,code:"pending"}};return {bodies};}',
       'function api(url, {body}){return post(body);} const SHARED_DECISION={start:(ctx,body)=>post(body)};',
-      ...["browserAudioCodecs","browserHeightSinks","browserAudioSinks","capsDocumentIsUsable","openSession","openSessionRetryingNotYet"].map(shippedSource),
+      ...["browserAudioCodecs","browserHeightSinks","browserAudioSinks","capsDocumentIsUsable","heightRenderFailed","openSession","openSessionRetryingNotYet"].map(shippedSource),
       'return openSessionRetryingNotYet;',
     ].join("\n"))(player, kind);
     const response = await run(7, { copy: true, split_audio: true }, null, { preparation: {}, context: "open" });
@@ -8115,6 +8172,7 @@ asyncTest("native attachment redecides once without inventing a session or adopt
     "PLAYER.pendingOpenAttempt=ticket;PLAYER.retiringOpenAttempt=ticket;return;}",
     "PLAYER={...PLAYER,openToken:ticket.token,mediaAttachment:{id:7},audioRoute:null,",
     "capsSnapshot:{audio_sinks:browserAudioSinks(PLAY_CAPS.acodec,state.channels)}};}",
+    shippedSource("heightRenderFailed"),
     shippedSource("checkAudioRoute"),
     "return {set:p=>{PLAYER=p;},get:()=>PLAYER,check:checkAudioRoute,sinks:browserAudioSinks};",
   ].join("\n"));
@@ -8165,6 +8223,7 @@ asyncTest("a quiet devicechange reopens the running session once with the new cl
     "  if(state.refuse) return false; p.sessionId='s'+(state.changes.length+1); return true;}",
     "const AUDIO_ROUTE_QUIET_MS=1000; let AUDIO_ROUTE_TIMER=null;",
     shippedSource("scheduleAudioRouteCheck"),
+    shippedSource("heightRenderFailed"),
     shippedSource("checkAudioRoute"),
     "return {setPlayer:p=>{PLAYER=p;},scheduleAudioRouteCheck,checkAudioRoute,timers};",
   ].join("\n"));

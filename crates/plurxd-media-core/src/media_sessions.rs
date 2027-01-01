@@ -123,6 +123,11 @@ const ABORT_DEADLINE: Duration = plurx_core::cluster::timing::media::ABORT_DEADL
 /// gets this one bounded lifetime.
 pub const MAX_ADMITTED_MEDIA_BODY_LIFETIME: Duration =
     plurx_core::cluster::timing::media::MAX_ADMITTED_MEDIA_BODY_LIFETIME;
+/// How long a media response's bytes play for, in milliseconds. The node that
+/// holds the segment knows it; the node the device is connected to needs it to
+/// tell a slow delivery from a prompt one, and takes it off the answer.
+pub const PLAYING_TIME_HEADER: &str = "x-plurx-playing-time-ms";
+
 /// Bytes requested from storage per read while streaming a media body.
 ///
 /// Tokio's file reader performs one blocking-pool hop per read and caps an
@@ -2956,8 +2961,8 @@ fn equivalent_fel_candidates_can_have_distinct_worker_identities() {
     assert!(!same_fel_output_contract(&requested, &actual));
 }
 
-#[cfg(target_os = "linux")]
 pub const ADAPTIVE_PROCESSED_CAPACITY_REFUSED: &str = "processed_worker_capacity";
+pub const ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED: &str = "processed_recipe_unverified";
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
@@ -2976,7 +2981,7 @@ impl AdaptiveProcessedRefusal {
                 "the worker's configured processed FEL admission limit is occupied or too small",
             ),
             Self::RecipeUnverified => (
-                "processed_recipe_unverified",
+                ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED,
                 "the worker could not verify the exact FEL recipe within the original preparation",
             ),
             Self::CleanupPending => (
@@ -2994,7 +2999,7 @@ impl AdaptiveProcessedRefusal {
     pub fn from_code(code: &str) -> Option<Self> {
         match code {
             ADAPTIVE_PROCESSED_CAPACITY_REFUSED => Some(Self::AdmissionLimit),
-            "processed_recipe_unverified" => Some(Self::RecipeUnverified),
+            ADAPTIVE_PROCESSED_RECIPE_UNVERIFIED => Some(Self::RecipeUnverified),
             "processed_cleanup_pending" => Some(Self::CleanupPending),
             _ => None,
         }
@@ -6556,6 +6561,7 @@ fn relay_response_with_limits_observed(
         header::CONTENT_DISPOSITION,
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderName::from_static("x-plurx-producer-paced"),
+        HeaderName::from_static(PLAYING_TIME_HEADER),
         HeaderName::from_static("x-plurx-subtitle-complete"),
     ] {
         if let Some(value) = response.headers().get(name.as_str()) {

@@ -634,6 +634,15 @@ fn only_the_native_splice_splits_flac() {
         );
     }
 
+    // The live object render, whose shape alone names it.
+    for native_splice in [false, true] {
+        assert_eq!(
+            split("pcm_s24le", 12, "7.1.4", native_splice),
+            native_splice.then_some(SplitAudioEncode::Pcm { channels: 12 })
+        );
+        assert_eq!(split("pcm_s24le", 8, "7.1", native_splice), None);
+    }
+
     // Without the splice the author is left with AAC, and refuses this init, so
     // the start keeps its muxed layout.
     let mut reader = FragmentReader::new();

@@ -31,19 +31,25 @@ class NativeReceiptTests(unittest.TestCase):
                     ('native_suite_complete', False),
                     ('runtime', 'com.apple.CoreSimulator.SimRuntime.tvOS-26-5'), ('xcode', 'other'),
                     ('xcode', 'Xcode 27.1\nBuild version 27A9275'),
+                    ('xcode', 'Xcode 27.2\nBuild version 27B52'),
+                    ('runtime', 'com.apple.CoreSimulator.SimRuntime.tvOS-27-2'),
                     ('test_summary', {'passedTests': 1, 'failedTests': 0, 'skippedTests': 1}),
                     ('command', ['xcodebuild', 'test'])]:
                 with self.subTest(key=key), self.assertRaises(ReceiptError):
                     native.verify_tv({**receipt, key: value}, 'a' * 40)
 
-    def test_the_retired_xcode_27_1_pin_is_neither_the_toolchain_nor_the_route(self):
-        # The standby moved to Xcode 27.2 on 2026-10-30. A receipt or a job from
-        # the 27.1 pin must not be adopted, and the receipt and routing pins
-        # must move together.
-        self.assertEqual(native.XCODE, 'Xcode 27.2\nBuild version 27B52')
-        self.assertEqual(native.RUNS_ON[-1], 'xcode-27.2')
-        self.assertNotIn('xcode-27.1', native.RUNS_ON)
-        self.assertEqual(native.RUNS_ON[:-1], ['self-hosted', 'macOS', 'ARM64', 'lab', 'apple'])
+    def test_the_retired_xcode_27_2_pin_is_neither_the_toolchain_nor_the_route(self):
+        # The pin moved from Xcode 27.2 to 27.3 on 2026-12-30. A receipt or a job
+        # from the 27.2 pin must not be adopted, and the receipt, runtime and
+        # routing pins must move together.
+        self.assertEqual(native.XCODE, 'Xcode 27.3\nBuild version 27C47')
+        self.assertEqual(native.RUNTIME, 'com.apple.CoreSimulator.SimRuntime.tvOS-27-3')
+        self.assertEqual(native.RUNS_ON, ['self-hosted', 'macOS', 'ARM64', 'lab', 'apple', 'xcode-27.3'])
+        workflow = (Path(__file__).resolve().parents[2] / '.forgejo/workflows/main-fast-lane.yml').read_text()
+        block = native.native_block(workflow)
+        self.assertIn(f"runs-on: [{', '.join(native.RUNS_ON)}]", block)
+        for line in native.XCODE.splitlines():
+            self.assertIn(f'grep -Fxq "{line}"', block)
 
     def test_archive_crc_duplicates_traversal_and_expansion_rejected(self):
         def archive(names):
@@ -82,11 +88,25 @@ class NativeReceiptTests(unittest.TestCase):
         with self.assertRaises(ReceiptError):
             native.native_block('  other_job:\n    run: make apple-tv-navigation-test\n')
 
+    def test_a_reviewed_earlier_fast_lane_job_is_a_producer(self):
+        def workflow(body):
+            return f'  apple_compile:\n    run: {body}\n'
+        digest = hashlib.sha256(workflow('reviewed').encode()).hexdigest()
+        for reviewed, accepted in (((digest,), True), ((), False)):
+            with self.subTest(accepted=accepted), patch.object(native, 'JOB_SHA256', reviewed), \
+                    patch.object(native, 'read_workflow', side_effect=[workflow('reviewed'), workflow('new')]):
+                if accepted:
+                    native.producer('old', 'now')
+                else:
+                    with self.assertRaisesRegex(ReceiptError, 'Unknown native workflow producer'):
+                        native.producer('old', 'now')
+
     def test_unchanged_input_proof_is_per_family(self):
         with patch.object(native, 'build_specs'), patch.object(native, 'regular_inputs'), \
+                patch.object(native, 'project_sources_exist'), \
                 patch.object(native, 'input_digest', side_effect=['same', 'same']) as digest:
             self.assertTrue(native.unchanged('old', 'new', 'tv_navigation'))
-            self.assertIn('tests/contracts/native-api.json', digest.call_args.args[1]['inputs'])
+            self.assertIn('clients/apple/Sources/**', digest.call_args.args[1]['inputs'])
         with patch.object(native, 'build_specs'), patch.object(native, 'regular_inputs'), \
                 patch.object(native, 'input_digest', side_effect=['old', 'new']):
             self.assertFalse(native.unchanged('old', 'new', 'desktop_macos'))
@@ -160,7 +180,8 @@ class NativeReceiptTests(unittest.TestCase):
             self.assertEqual(native.origin(API(), artifact, {'repository': 1, 'pr': 13},
                                            'current', 20, tv_cases=True)['job'], 8)
             job['status'] = 'success'
-            for key, value in [('status', 'failure'), ('attempt', 2), ('repo_id', 2), ('runs_on', [])]:
+            for key, value in [('status', 'failure'), ('attempt', 2), ('repo_id', 2), ('runs_on', []),
+                               ('runs_on', native.RUNS_ON[:-1] + ['xcode-27.2'])]:
                 saved = job[key]
                 job[key] = value
                 with self.subTest(key=key), self.assertRaises(ReceiptError):
@@ -176,13 +197,14 @@ class NativeReceiptTests(unittest.TestCase):
 
     def test_closure_binds_file_additions_removals_and_modes(self):
         from validation import main_preflight_adoption as preflight
-        original = '100644 blob ' + 'a' * 40 + '\tclients/apple/Test.swift\0'
-        cases = [original + '100644 blob ' + 'b' * 40 + '\tclients/apple/New.swift\0',
+        original = '100644 blob ' + 'a' * 40 + '\tclients/apple/Sources/Test.swift\0'
+        cases = [original + '100644 blob ' + 'b' * 40 + '\tclients/apple/Sources/New.swift\0',
                  '', original.replace('100644', '100755')]
         for index, changed in enumerate(cases):
             old, new = f'old-{index}', f'new-{index}'
             with self.subTest(changed=changed), patch.object(native, 'build_specs'), \
-                    patch.object(native, 'regular_inputs'), patch.object(preflight, '_TREE_CACHE', {}), \
+                    patch.object(native, 'regular_inputs'), patch.object(native, 'project_sources_exist'), \
+                    patch.object(preflight, '_TREE_CACHE', {}), \
                     patch.object(preflight, '_DIGEST_CACHE', {}), \
                     patch.object(preflight, 'git', side_effect=[original, changed]):
                 self.assertFalse(native.unchanged(old, new, 'tv_navigation'))
@@ -225,7 +247,7 @@ class NativeReceiptTests(unittest.TestCase):
                         native.build_specs('origin', family)
 
     def test_equal_symlink_and_gitlink_inputs_cannot_supply_unchanged_proof(self):
-        for family, path in [('tv_navigation', 'tests/contracts/native-api.json'),
+        for family, path in [('tv_navigation', 'clients/apple/Sources/PlurxApp.swift'),
                              ('desktop_macos', 'clients/server-tray/macos/Resources'),
                              ('tv_navigation', 'clients/apple'), ('desktop_macos', 'clients')]:
             for mode, kind in [('120000', 'blob'), ('160000', 'commit')]:
@@ -386,6 +408,8 @@ class NativeCaseReceiptTests(unittest.TestCase):
                 patch.object(native, 'full_source_digest', return_value='digest'):
             self.assertEqual(native.verify_tv_cases(receipt, self.log(), 'a' * 40), {'Suite/testOne'})
             for field, value in [('source_unchanged', False),
+                    ('xcode', 'Xcode 27.2\nBuild version 27B52'),
+                    ('runtime', native.RUNTIME.replace('27-3', '27-2')),
                     ('test_summary', {'passedTests': 2, 'failedTests': 0, 'skippedTests': 0}),
                     ('case_results', {'Suite/testOne': 'passed', 'Suite/testTwo': 'passed'})]:
                 with self.subTest(field=field), self.assertRaises(ReceiptError):
@@ -530,13 +554,13 @@ class NativeCaseReceiptTests(unittest.TestCase):
     def test_fixture_transitions_invalidate_only_their_affected_journeys(self):
         shared = 'clients/apple/UITests/TVSharedPlaybackNavigationTests.swift'
         historical = 'clients/apple/UITests/TVNavigationTestCase.swift'
-        meridian = 'clients/apple/Tests/MeridianTests.swift'
         timeline = 'clients/apple/UITests/TVPlaybackNavigationTests.swift'
+        recording = 'clients/apple/UITests/TVDvrNavigationTests.swift'
         affected = {
             shared: {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'},
             historical: native.HISTORICAL_FIXTURE_INVALIDATIONS,
-            meridian: set(),
             timeline: {'TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease'},
+            recording: {'TVDvrNavigationTests/testRuleOptionsTakeFocusFromAPressMadeWhileTheyOpen'},
         }
         for path, journeys in affected.items():
             self.assertEqual(list(native.FIXTURE_TRANSITIONS[path].values()), [journeys], path)
@@ -549,7 +573,7 @@ class NativeCaseReceiptTests(unittest.TestCase):
                     hashlib.sha256(contents(path, 'new')).hexdigest()): journeys}
             for path, journeys in affected.items()
         }
-        for changed in ({shared}, {meridian}, {timeline}, set(affected)):
+        for changed in ({shared}, {timeline}, {recording}, set(affected)):
             def tree(*args):
                 return ''.join(
                     f"100644 blob {('b' if args[-1] == 'new' and path in changed else 'a') * 40}\t{path}\0"
@@ -740,7 +764,8 @@ class QualificationReceiptTests(unittest.TestCase):
 
     def test_the_log_must_show_the_checkout_of_this_source(self):
         for old, new in ((HEAD, 'e' * 40), ('git log -1 --format=%H', 'git status'),
-                         ('Build version 27B52', 'Build version 27A1'),
+                         ('Xcode 27.3\nBuild version 27C47', 'Xcode 27.2\nBuild version 27B52'),
+                         ('Build version 27C47', 'Build version 27A1'),
                          ('tv-navigation-10-1 has', 'tv-navigation-11-1 has')):
             forge = Forge()
             forge.log = forge.log.replace(old, new)
@@ -878,12 +903,19 @@ class QualificationReceiptTests(unittest.TestCase):
 
     def test_a_changed_input_makes_its_family_not_worth_a_lookup(self):
         for path, families in (('README.md', ['tv_navigation', 'desktop_macos']),
-                               ('clients/apple/App/New.swift', ['desktop_macos']),
+                               ('clients/apple/README.md', ['tv_navigation', 'desktop_macos']),
+                               ('clients/apple/Tests/NewTests.swift', ['tv_navigation', 'desktop_macos']),
+                               ('clients/apple/Sources/New.swift', ['desktop_macos']),
+                               ('clients/apple/project.yml', ['desktop_macos']),
+                               # The journeys never run the iPhone app, but the whole family builds it.
+                               ('clients/apple/iOS.entitlements', ['tv_navigation', 'desktop_macos']),
                                ('clients/server-tray/macos/build', ['tv_navigation']),
                                ('clients/apple/UITests/TVLiveNavigationTests.swift',
                                 ['tv_navigation', 'desktop_macos']),  # may be a reviewed transition
                                ('Makefile', ['tv_navigation'])):
-            with self.subTest(path=path), patch.object(native, 'git', return_value=path + '\0'):
+            refuse = ReceiptError('changed') if path.startswith('clients/apple/Sources/') else None
+            with self.subTest(path=path), patch.object(native, 'git', return_value=path + '\0'), \
+                    patch.object(native, 'case_input_compatibility', side_effect=refuse):
                 self.assertEqual(native.reusable_families('old', NOW), families)
 
     def consume(self, arguments, **patches):

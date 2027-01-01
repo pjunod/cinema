@@ -2363,16 +2363,36 @@ fn fragment_request_unclaimable_sql(row: &str, engine_gone: &str) -> String {
     )
 }
 
+/// One settings row per node: the index engine digest it last ran.
+const LAST_ENGINE_PREFIX: &str = "internal.analysis_engine.";
+
+/// The settings key under which `node_id` records the index engine digest it
+/// runs. Each node writes its own, when it changes, so the record outlives
+/// both the node's silence and the serving node's in-memory inventory.
+#[must_use]
+pub fn last_analysis_engine_key(node_id: &str) -> String {
+    format!("{LAST_ENGINE_PREFIX}{node_id}")
+}
+
 /// The evidence that the engine a request names is retired, over the
-/// `analysis_requests` row aliased `row`: its own target reports, fresh, a
-/// different digest, and no reporting node runs the one it names. `live` is
-/// the JSON object of node id to digest, NULL when the inventory is unknown;
-/// then, and for a target that reports nothing, there is no evidence.
+/// `analysis_requests` row aliased `row`: its own target runs a different
+/// digest, and no reporting node runs the one it names. `live` is the JSON
+/// object of node id to digest, NULL when the inventory is unknown.
+///
+/// A target missing from `live` is judged by what it last recorded
+/// ([`last_analysis_engine_key`]), so a server that is off does not bring back
+/// the failures of engines it had already left. A target that neither reports
+/// nor ever recorded an engine is no evidence. The record speaks for its own
+/// node's failures only: it keeps no engine alive for the others, or a server
+/// that slept through an upgrade would bring theirs back. A node that returns
+/// on an old engine reports it, and the failures that can run there return.
 fn analysis_engine_retired_sql(row: &str, live: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM json_each({live}) reported \
-          WHERE reported.key = {row}.target_node_id \
-            AND reported.value <> {row}.pipeline_version) \
+        "COALESCE(COALESCE((SELECT reported.value FROM json_each({live}) reported \
+            WHERE reported.key = {row}.target_node_id LIMIT 1), \
+          (SELECT recorded.value FROM settings recorded \
+            WHERE recorded.key = '{LAST_ENGINE_PREFIX}' || {row}.target_node_id)) \
+            <> {row}.pipeline_version, 0) \
           AND NOT EXISTS (SELECT 1 FROM json_each({live}) runner \
             WHERE runner.value = {row}.pipeline_version)"
     )
@@ -2390,9 +2410,9 @@ pub(crate) fn analysis_request_unclaimable_sql(row: &str, live: &str) -> String 
 
 /// The engine an administrator's retry of the request aliased `row` names: the
 /// digest the request's own target reports now, as a request that node files
-/// for itself would carry. A target that reports nothing is no evidence of
-/// anything, so the retry of its request names what the request named and
-/// waits for it, as the request did. Only a fragment-index build names an
+/// for itself would carry. For a target that reports nothing the retry names
+/// what the request named, and waits for it, as the request did: another
+/// reporting node may run that engine, and none may run the recorded one. Only a fragment-index build names an
 /// engine digest; every other pipeline version is kept.
 pub(crate) fn analysis_retry_pipeline_sql(row: &str, live: &str) -> String {
     let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
@@ -2408,7 +2428,8 @@ pub(crate) fn analysis_retry_pipeline_sql(row: &str, live: &str) -> String {
 /// The administrator retry's settlement of a failed fragment-index request
 /// whose engine is retired ([`analysis_engine_retired_sql`]): nothing can run
 /// it again, so it ends `pipeline_superseded`, the code every rule already
-/// reads as replaced by newer demand. Binds the clock, the request id and
+/// reads as replaced by newer demand. That is for good, so only a fresh
+/// report of the target settles it, never its record. Binds the clock, the request id and
 /// the live engines by node as `$1`, `$2`, `$3`, as
 /// [`release_terminal_coordinator_sql`] does.
 pub(crate) fn settle_retired_engine_request_sql() -> String {
@@ -2421,6 +2442,8 @@ pub(crate) fn settle_retired_engine_request_sql() -> String {
             AND component = 'fragment_index' \
             AND pipeline_version NOT GLOB '{coordinator}*' \
             AND COALESCE(last_error_code, '') NOT IN ({SUPERSEDED_ANALYSIS_CODES_SQL}) \
+            AND EXISTS (SELECT 1 FROM json_each($3) reported \
+              WHERE reported.key = target_node_id) \
             AND {retired}"
     )
 }
@@ -2479,10 +2502,11 @@ fn analysis_file_verdict_sql(row: &str) -> String {
 /// retry or reopen offers and creates, and what the history calls `expected`.
 ///
 /// Absence of evidence retires nothing: an engine is retired only when the
-/// request's own target reports, fresh, a different digest and no reporting
-/// node runs the one it names. An idle node with that exact digest may claim
-/// another node's row ([`analysis_cross_node_clause`]), so a retry could still
-/// run there. Digests are per host, so nobody else speaks for a silent target. A
+/// request's own target runs a different digest, by its fresh report or else
+/// by the one it last recorded, and no reporting node runs the one it names
+/// ([`analysis_engine_retired_sql`]). An idle node with that exact digest may
+/// claim another node's row ([`analysis_cross_node_clause`]), so a retry could
+/// still run there. Digests are per host, so nobody else speaks for a target. A
 /// request naming no target is never retired this way: the inventory does not
 /// say whether it covers every member. `live` is the placeholder (or
 /// expression) for the JSON object of node id to digest
@@ -3496,6 +3520,15 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
         node_id: &str,
     ) -> Result<bool, StoreError>;
 
+    /// The indexes cache pressure must leave on `node_id`: it holds the only
+    /// copy and another node is still owed it. Read from this node's own
+    /// replica, so a leaderless moment cannot stall the cache sweep.
+    async fn owed_cluster_fragment_index_copies(
+        &self,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, StoreError>;
+
     /// Remove a bounded set of terminal catalog generations that have not
     /// had a verified holder within the retention window. Returns artifact
     /// keys whose node-local bytes may now be removed.
@@ -4292,6 +4325,32 @@ fn class_from_code(code: u8) -> Option<CutClass> {
 /// Unconditional: empty generation keys have the same retention semantics.
 /// Every analysis_requests rebuild must recreate this lookup index.
 pub(crate) const ANALYSIS_RESULT_TARGET_FORCE_SCHEMA: &str = "CREATE INDEX IF NOT EXISTS analysis_requests_result_target_force ON analysis_requests(result_cache_key, target_node_id, force_rebuild);";
+
+/// How long a built index is held for a node that has not collected it, and
+/// how long that node keeps asking before a missing copy costs it attempts.
+/// A node that is off for good cannot hold cache space past this.
+pub const FRAGMENT_DELIVERY_HOLD_MS: i64 = 3 * 24 * 3_600_000;
+
+/// Indexes only `$1` still holds and another live node is owed. `$2` is now,
+/// `$3` the oldest a wait may have begun.
+pub(super) const OWED_FRAGMENT_COPIES: &str = "SELECT held.cache_key AS cache_key
+   FROM cluster_fragment_index_locations held
+  WHERE held.node_id = $1
+    AND held.cache_key IN (SELECT json_extract(waiter.result_ref, '$.artifact_key')
+          FROM background_job_waiters waiter
+         WHERE waiter.state = 'awaiting_hydration'
+           AND waiter.target_node_id != $1
+           AND (waiter.deadline_ms IS NULL OR waiter.deadline_ms > $2)
+           AND waiter.updated_at_ms > $3
+           AND CASE WHEN json_valid(waiter.result_ref)
+                 THEN json_extract(waiter.result_ref, '$.artifact_kind') = 'fragment_index'
+                 ELSE 0 END
+           AND NOT EXISTS (SELECT 1 FROM settings
+             WHERE key = 'internal.cluster_job_owner_removed.' || waiter.target_node_id))
+    AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_locations other
+         WHERE other.cache_key = held.cache_key AND other.node_id != $1
+           AND NOT EXISTS (SELECT 1 FROM settings
+             WHERE key = 'internal.cluster_job_owner_removed.' || other.node_id))";
 
 /// Production retention statement, shared by both backends and plan tests.
 /// A failed job is kept while its file is unchanged, as the verdict on that

@@ -66,9 +66,9 @@ white and never amber. Each screen has one primary action.
 |---|---|---|
 | Google TV, Apple TV | Top tab pill, centred, floating over artwork; Settings as a round control at the trailing edge | Home · Movies · Shows · Live TV · Search |
 | Android phone | Floating bottom pill, fixed | Home · Libraries · Live TV · Search · More |
-| iPhone | Floating bottom pill, fixed; a profile button on tab roots opens Recordings, Downloads and Settings | Home · Libraries · Live TV · Channels · Search |
+| iPhone | Floating bottom pill, fixed; a profile button on tab roots opens Recordings, Downloads and Settings | Home · Libraries · Live TV · Search |
 | Android tablet | Navigation rail with a distinct icon per destination | Home · Libraries · Live TV · Recordings · Channels · Search · Downloads · Settings |
-| iPad | Top tab pill that converts to a sidebar listing destinations, each library by name, Recordings and Downloads, with Settings pinned at the bottom | Home · Libraries · Live TV · Channels |
+| iPad | Top tab pill that converts to a sidebar listing destinations, each library by name, Recordings and Downloads, with Settings pinned at the bottom | Home · Libraries · Live TV |
 
 TV tab rule: `Movies` and `Shows` are the server's one movie library and one
 show library. If the server has any other library, or any shared library,
@@ -77,6 +77,9 @@ the server has Live TV. Recordings and library channels are views inside
 Live TV (`On now · Guide · Recordings · Channels`), not tabs. The pill never
 holds more than five tabs, so it never overflows (GTV-30). The selected tab
 is filled (`raised`) as well as amber, never colour alone.
+
+On iPhone and iPad library channels are also a view inside Live TV, not a
+tab. Only a server that has them and no Live TV gives them a `Channels` tab.
 
 The phone tab bar never changes its tabs and stays visible on pushed pages
 (IOS-09, IOS-13). It floats over content, which scrolls behind it (AND-08, IOS-14). A phone in landscape keeps the
@@ -91,7 +94,9 @@ Home. Focus returns to what was opened. After auto-play runs through several
 episodes, one Back from the player reaches the current episode's page once,
 not one page per episode (AND-03). From full-screen Live TV, Back hides the
 controls, then returns to the Live TV view on the channel that was playing
-(GTV-08).
+(GTV-08). On a phone or tablet one Back leaves full screen for the page with
+the channel still playing; before that it closes the guide over the picture,
+and after it, it makes an expanded guide small again (§5.3.1).
 
 This is a navigation defect in shared code on Android, not a property of a
 layout, so §7 fixes it for every layout.
@@ -118,7 +123,7 @@ not built.
 | Live TV, On now | `gtv-live` · `atv-live` | One toolbar: the views, a channel count, then Favorites, Search, More. Picture with programme details and `Full screen`, `Record` beside a channel list. Arrival focus is the channel being watched, in white | GTV-01, GTV-06, GTV-08, GTV-12, GTV-31, GTV-32, ATV-12–15 |
 | Live TV, Guide | `gtv-guide` | Rows 52 dp, titles 14 sp. Opens on the programme being watched and returns to the cell that was left. Up from the first row reaches `Earlier · Now · Later`, then the toolbar | GTV-09–11 |
 | Live TV, full screen | `atv-live-full` | Shading that fades to the screen edges with no hard box; controls on the safe margins | ATV-02 |
-| Player | `gtv-player` · `atv-player-more` | Title, pills and the playback-method badge top left; scrubber and controls on the safe margins; right-hand controls labelled; no Back control in the heading; nothing drawn that focus cannot reach. `More` is the same right-hand panel as Audio and Subtitles, with ticks. `About` under the controls opens a shelf with the title, its facts and its synopsis when focus moves Down onto it; nothing of it is drawn until then, and a skip from the paired remote still seeks under it ([focus map](ENCORE-TV-FOCUS-MAPS.md)). Apple's shared-title player has no About yet | GTV-21–23, ATV-27 |
+| Player | `gtv-player` · `atv-player-more` | Title, pills and the playback-method badge top left; scrubber and controls on the safe margins; right-hand controls labelled; no Back control in the heading; nothing drawn that focus cannot reach. `More` is the same right-hand panel as Audio and Subtitles, with ticks. `About` under the controls opens a shelf with the title, its facts and its synopsis when focus moves Down onto it; nothing of it is drawn until then, and a skip from the paired remote still seeks under it ([focus map](ENCORE-TV-FOCUS-MAPS.md)). A title from another server has the same shelf, with that server's words | GTV-21–23, ATV-27 |
 | Settings | `gtv-settings` | Category list on the left, one pane on the right, one help line per row, values at the trailing edge; diagnostics on their own page | GTV-24, GTV-25, ATV-21 |
 | Margins | `atv-margins` | §3 one edge, shown for four screens | ATV-03 |
 
@@ -137,9 +142,9 @@ direction from each control, what Back does, and where focus returns.
 | Library | `and-library` · `ios-library` | Large title with count, one row of value chips, three even columns at Medium, an A–Z scrubber | AND-07, AND-24, IOS-03, IOS-10, IOS-11 |
 | Choice sheets | `ios-sheet` | Every choice panel is a bottom sheet with a grabber, dimming, swipe and tap-outside to close, 44 pt rows and a tick | IOS-01 |
 | Search | `and-search-root` | A tab root with no Back control: field, recent searches, results grid | AND-01 |
-| Live TV | `and-live` · `ios-tabs` | Picture, then four labelled controls, segmented views, 64 pt channel rows with progress. On iPhone the companion-remote offer is a dismissible card above the tab bar | AND-21, IOS-13 |
+| Live TV | `and-live` · `ios-tabs` | Picture, then its labelled controls with Stop among them, segmented views, 64 pt channel rows with progress; §5.3.1 for the guide's size and full screen. On iPhone the companion-remote offer is a dismissible card above the tab bar | AND-21, IOS-13 |
 | Settings | `ios-settings` | Six category rows showing their current values, then Help and About | AND-27, IOS-18 |
-| Player, landscape | `ios-player` | Title, pills and playback-method badge at the top; Audio, Subtitles and Info at the bottom trailing edge. An `About` bar under them, inside the system insets, is dragged up or tapped for the title, its facts, its synopsis and `Start over`; the controls stay live above it and do not hide while it is open. Held upright, the picture rises with them into the empty screen above it | IOS-17 |
+| Player, landscape | `ios-player` | Title, pills and playback-method badge at the top; Audio, Subtitles and Info at the bottom trailing edge. An `About` bar under them, inside the system insets, is dragged up or tapped for the title, its facts, its synopsis and `Start over`; the controls stay live above it and do not hide while it is open. Held upright, the picture rises with them into the empty screen above it. A title from another server has the same bar | IOS-17 |
 
 Poster size on phones: Medium is three columns. Small is four, Large and
 Extra large are two; columns always fill the width evenly.
@@ -152,8 +157,25 @@ Extra large are two; columns always fill the width evenly.
 | Home | `and-tab-home` · `ipad-home` | The feature fades at both edges. Its content moves down on tall windows, with a smaller offset in short ones. Shelves share the heading margin and omit the featured title from Continue Watching | AND-18, IPAD-04 |
 | Title page | `and-tab-detail` · `ipad-detail` · `ipad-show` | One scrolling page with wide artwork, actions below it and About beside Playback where space permits. A show opens on its play target with earlier episodes one tap away | AND-11, IPAD-01, IPAD-02, IPAD-10 |
 | Library | `ipad-library` | Columns fill the margins; each chip opens a popover attached to it, with a tick | IPAD-08 |
-| Live TV | `and-tab-live` · `ipad-live` | One toolbar row; picture with its controls and what is next on one side, the channel list on the other | AND-22, IPAD-13 |
+| Live TV | §5.3.1 (it replaces `and-tab-live` · `ipad-live`) | One toolbar row; the picture and what is on at the top, the guide or the channel list under them | AND-22, IPAD-13 |
 | Settings | `and-tab-settings` · `ipad-settings` | Category list beside one pane; poster size shows a live preview | AND-27, IPAD-07 |
+
+#### 5.3.1 Live TV under a finger
+
+One page for On now and Guide, the same on iPad and Android tablets, and on
+phones as far as their width goes. There are no picture sizes.
+
+| State | What is on the page |
+|---|---|
+| Watching | The picture at the top left with its programme, Pause, Stop, Mute and an amber Full screen at its side (under it when the window is upright), and the guide or the list across the page below |
+| Guide expanded | The picture in a strip that keeps Pause, Stop, Mute and Full screen; the guide has the rest. `Expand guide` and `Show picture` are the same button in the same place on the guide's bar, and dragging the bar does the same. The choice is kept on the device |
+| Full screen | `Exit full screen`, in words, at the top left; Pause, Stop, Mute, Captions, Guide, Info and More along the bottom. `Guide` puts the guide over the lower part of the picture, with `Hide guide` on its bar; `Exit full screen` and Stop stay above it |
+| Reading another programme | Its details take the place of what is on; the picture plays on and `What's playing` goes back |
+| Stopped | A strip that says what was stopped and when, with `Watch … again`. It says the tuner is free only once the server has confirmed it, and offers to retry the stop while it has not |
+
+Choosing a channel plays it where the viewer is: on the page, or in full
+screen. Only `Full screen` or a tap on the picture opens full screen. No state
+may be without Stop, or without a named way back to the one before it.
 
 In Apple Rows, pin the letter index above the shelves. On narrow screens
 use a jump menu. Offer the groups in the current result set. A rewatch
@@ -227,7 +249,7 @@ when the viewer's own server is on the version that adds `show_title`.
 
 On Android tablets the rail owns Live TV, Recordings and Channels. Each
 selects its own entry. With no rail, keep the view switcher available on
-every screen. Apple touch devices retain the Channels tab. In Live TV,
+every screen; iPhone and iPad always have it, with Channels in it. In Live TV,
 select a programme to inspect it beside the guide on a tablet. The play
 button tunes directly. Compact windows can use a sheet.
 
@@ -251,9 +273,9 @@ Rules:
   television with none says so.
 - There is no Subtitles or Audio control in full screen on Android, Google TV
   or Apple TV. iPhone and iPad list the stream's subtitle tracks under `More`.
-- On an Android phone, and on any Android screen that shows Live TV's four
-  views, the channel guide is under `More`: the `Guide` segment there is the
-  antenna's guide.
+- Wherever Live TV's four views are shown on a phone or tablet, the channel
+  guide is under `More`: the `Guide` segment there is the antenna's guide.
+  A Channels page of its own has an `On now` and `Guide` switch.
 - A playing channel stops when the app leaves the screen, as Live TV does
   (on iPhone and iPad, not while picture in picture carries it).
 

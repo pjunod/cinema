@@ -129,6 +129,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
         case .sharedItem(let reference, _): return "item:shared:" + [reference.importId, reference.serverId, reference.catalogueEpoch, reference.libraryId, reference.itemId].joined(separator: "|")
         // The same surfaces are restricted when they are a tab's own root.
         case .page: return "restricted"
+        case .customRow(let id, _): return "library:row:\(id)"
         }
     }
     var rootScope: String {
@@ -142,9 +143,11 @@ final class RemoteNavigationCoordinator: ObservableObject {
         default: return "restricted"
         }
     }
-    /// A Live TV view asked for from outside the page (Encore on television
-    /// keeps Recordings and Channels there). The page takes it when it appears.
+    /// A Live TV view asked for from outside the page (Encore keeps Channels
+    /// there, and on television Recordings). The page takes it when it appears.
     @Published var requestedLiveView: LiveTvBrowseView?
+    /// A channel to make from a title. The Channels page takes it when it appears.
+    @Published var requestedChannelSeed: LibraryChannelCreationSeed?
     var hasOwnedModal: Bool { modal != nil }
     /// Where the control that opened the current modal was drawn, for a panel
     /// that attaches itself to it.
@@ -332,6 +335,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
         requestedPlaybackItem = nil
         requestedSharedPlayback = nil
         requestedLiveView = nil
+        requestedChannelSeed = nil
         destinations.removeAll()
         paths.removeAll()
         presentations.removeAll()
