@@ -11619,8 +11619,9 @@ impl MembershipManager {
     /// caller goes away, the change stands and the intent keeps that member's
     /// roster rows frozen: no heartbeat, no activation. Repeating the request
     /// is the retry the intent exists for. The leader finds the membership
-    /// already in place, so it proposes nothing, proves the outcome and
-    /// deletes the intent. Nothing here releases it.
+    /// already in place, so it grants nothing new. It finishes a vote that
+    /// stopped at its joint entry, proves the outcome and deletes the intent.
+    /// Nothing here releases it.
     ///
     /// An intent whose change is not applied is left to the join or promotion
     /// that owns it.
