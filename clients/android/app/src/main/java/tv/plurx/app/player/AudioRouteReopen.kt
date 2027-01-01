@@ -153,6 +153,7 @@ internal fun PlaybackMediaRecipe.forAudioRoute(
     readiness: SubtitleReadiness,
     hasNativeTrack: Boolean,
     deliveredRange: String?,
+    burnKeepsHdr10: Boolean = false,
 ): PlaybackMediaRecipe? {
     val effectiveMode = when {
         compatibilityTranscode -> "transcode"
@@ -160,7 +161,7 @@ internal fun PlaybackMediaRecipe.forAudioRoute(
         else -> mode
     }
     val delivery = subtitleRoute(track, effectiveMode, subtitleDelivery, readiness, hasNativeTrack).delivery
-    if (delivery == SubtitleDelivery.Burn && subtitleBurnWouldDiscardHdr(track, deliveredRange)) return null
+    if (delivery == SubtitleDelivery.Burn && subtitleBurnWouldDiscardHdr(track, deliveredRange, burnKeepsHdr10)) return null
     return copy(mode = effectiveMode, requiresHls = requiresHls, subtitleDelivery = delivery)
 }
 

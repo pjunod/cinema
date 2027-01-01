@@ -14,6 +14,7 @@
 
 pub mod audio_packets;
 mod avc_qualification;
+pub mod burn_color;
 mod decode;
 pub mod decoder_inventory;
 mod dolby;
@@ -1300,10 +1301,20 @@ fn bitmap_overlay_for_size(
 ) -> Option<String> {
     let burn = opts.subtitle_burn.as_ref().filter(|b| b.bitmap)?;
     let (w, h) = output_size?;
-    Some(format!(
-        "[0:s:{idx}]scale={w}:{h}[sburn]",
-        idx = burn.subtitle_index
-    ))
+    let idx = burn.subtitle_index;
+    if opts.pipeline.output_grade() == OutputGrade::Hdr10 {
+        // sRGB to PQ/BT.2020 at the subtitle's own canvas size, before the
+        // resize. The alpha plane goes round the conversion: zscale scales
+        // colour by a translucent alpha, and PQ code values are not light.
+        return Some(format!(
+            "[0:s:{idx}]format=rgba,split[scolor][salpha];[salpha]alphaextract[smask];\
+             [scolor]format=gbrp,zscale=rin=full:min=gbr:tin=iec61966-2-1:pin=bt709:\
+             t=smpte2084:p=bt2020:m=bt2020nc:r=limited:npl={white},format=yuv444p10le[spq];\
+             [spq][smask]alphamerge,scale={w}:{h}:flags=bicubic,format=yuva420p10le[sburn]",
+            white = burn_color::REFERENCE_WHITE_NITS,
+        ));
+    }
+    Some(format!("[0:s:{idx}]scale={w}:{h}[sburn]"))
 }
 
 /// Build the video filter chain: deinterlace (when required) → scale
@@ -1516,6 +1527,16 @@ fn with_subtitles(mut chain: Vec<String>, opts: &TranscodeOptions, source_path: 
         // A bitmap burn is not part of this chain: it is a second stream
         // composited over the chain's output, built by `bitmap_overlay`.
         if !burn.bitmap {
+            if opts.pipeline.output_grade() == OutputGrade::Hdr10 {
+                // The file holds PQ/BT.2020 colours (`burn_color`). libass
+                // turns them into YUV with the frame's own matrix, and a
+                // hardware download leaves that unset.
+                chain.push(
+                    "setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:\
+                     colorspace=bt2020nc"
+                        .to_owned(),
+                );
+            }
             if let Some(path) = &opts.subtitle_file {
                 let escaped = escape_filter_path(&path.to_string_lossy());
                 chain.push(format!("subtitles='{escaped}'{provider}"));

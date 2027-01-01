@@ -567,6 +567,12 @@ impl SegmentDelivery {
         self
     }
 
+    /// How long the whole segment plays for, when its playlist entry says.
+    pub fn segment_duration_ms(&self) -> Option<u64> {
+        self.segment_duration_ms
+            .and_then(|duration| u64::try_from(duration).ok())
+    }
+
     /// Lower the completion expectation to the bytes the caller will actually
     /// ask storage for.
     ///

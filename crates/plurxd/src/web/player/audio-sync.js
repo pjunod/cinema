@@ -295,7 +295,8 @@ async function setSub(index){
   const want=(me.subs||[]).find(x=>x.index===index);
   const burnAction=PlaybackPolicy.subtitleBurnAction({
     requiresBurn:index>=0&&subNeedsBurn(want)
-      &&!(want?.overlay==="pgs-v1"&&pgsOverlayTrack(want,video)), deliveredRange:me.deliveredRange
+      &&!(want?.overlay==="pgs-v1"&&pgsOverlayTrack(want,video)), deliveredRange:me.deliveredRange,
+    burnKeepsHdr10:!!me.burnKeepsHdr10&&me.method==='transcode'&&!me.copyHls
   });
   if(burnAction==="keep_hdr"){
     raisePlaybackSurface("degraded_notice",

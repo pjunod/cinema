@@ -983,6 +983,7 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
             measured_candidate_outputs: None,
             file_id: 42,
             vod_indexed: false,
+            subtitle_burn_keeps_hdr10: false,
             sent_stream: direct_sent_stream(42, &delivery),
             decision,
             play_url,
@@ -2693,8 +2694,10 @@ fn native_is_not_the_same_question_as_text() {
     file.hdr = Some("hdr10".into());
     let mut already_sdr = planned(playback::PlaybackMethod::Transcode);
     already_sdr.delivered_dynamic_range = "sdr";
-    assert!(!plurx_core::playback::burn_would_discard_hdr("sdr", true));
-    apply_selected_subtitle(&mut already_sdr, &file, Some(3), true, "sdr");
+    assert!(!plurx_core::playback::burn_would_discard_hdr(
+        "sdr", true, false
+    ));
+    apply_selected_subtitle(&mut already_sdr, &file, Some(3), true, "sdr", false);
     assert_eq!(already_sdr.method, playback::PlaybackMethod::Transcode);
     assert!(already_sdr
         .reasons
@@ -2703,8 +2706,10 @@ fn native_is_not_the_same_question_as_text() {
 
     let mut still_hdr = planned(playback::PlaybackMethod::Remux);
     still_hdr.delivered_dynamic_range = "hdr10";
-    assert!(plurx_core::playback::burn_would_discard_hdr("hdr10", true));
-    apply_selected_subtitle(&mut still_hdr, &file, Some(3), true, "hdr10");
+    assert!(plurx_core::playback::burn_would_discard_hdr(
+        "hdr10", true, false
+    ));
+    apply_selected_subtitle(&mut still_hdr, &file, Some(3), true, "hdr10", false);
     assert_eq!(still_hdr.method, playback::PlaybackMethod::Remux);
     assert!(
         still_hdr.reasons.is_empty(),
@@ -2718,8 +2723,20 @@ fn native_is_not_the_same_question_as_text() {
     // predicate exempted it purely for being a transcode.
     let mut negotiated_hdr10 = planned(playback::PlaybackMethod::Transcode);
     negotiated_hdr10.delivered_dynamic_range = "hdr10";
-    assert!(plurx_core::playback::burn_would_discard_hdr("hdr10", true));
-    apply_selected_subtitle(&mut negotiated_hdr10, &file, Some(3), true, "hdr10");
+    assert!(plurx_core::playback::burn_would_discard_hdr(
+        "hdr10", true, false
+    ));
+    let mut keeps_hdr10 = negotiated_hdr10.clone();
+    apply_selected_subtitle(&mut keeps_hdr10, &file, Some(3), true, "hdr10", true);
+    assert_eq!(keeps_hdr10.delivered_dynamic_range, "hdr10");
+    assert!(
+        keeps_hdr10
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("requires burn-in")),
+        "a node that draws into HDR10 burns and keeps the grade"
+    );
+    apply_selected_subtitle(&mut negotiated_hdr10, &file, Some(3), true, "hdr10", false);
     assert_eq!(negotiated_hdr10.delivered_dynamic_range, "hdr10");
     assert!(
         negotiated_hdr10.reasons.is_empty(),
@@ -2792,13 +2809,33 @@ fn the_subtitle_route_names_how_the_cues_are_produced() {
         // VobSub is not PGS; the overlay contract does not cover it.
         (4, "burn", "burn"),
     ] {
-        assert_eq!(subtitle_route(&file, Some(index), false), Some(off));
-        assert_eq!(subtitle_route(&file, Some(index), true), Some(on));
+        assert_eq!(subtitle_route(&file, Some(index), false, false), Some(off));
+        assert_eq!(subtitle_route(&file, Some(index), true, false), Some(on));
     }
 
-    assert_eq!(subtitle_route(&file, None, true), None, "nothing selected");
     assert_eq!(
-        subtitle_route(&file, Some(99), true),
+        subtitle_route(&file, None, true, false),
+        None,
+        "nothing selected"
+    );
+    // mpv reads image tracks out of the original file, and out of nothing else.
+    for index in [3, 4] {
+        assert_eq!(
+            subtitle_route(&file, Some(index), false, true),
+            Some("native")
+        );
+    }
+    for (transport, method, draws) in [
+        (Some("mpv"), playback::PlaybackMethod::DirectPlay, true),
+        (Some("mpv"), playback::PlaybackMethod::Remux, false),
+        (Some("mpv"), playback::PlaybackMethod::Transcode, false),
+        (Some("native"), playback::PlaybackMethod::DirectPlay, false),
+        (None, playback::PlaybackMethod::DirectPlay, false),
+    ] {
+        assert_eq!(player_draws_images(transport, method), draws);
+    }
+    assert_eq!(
+        subtitle_route(&file, Some(99), true, false),
         None,
         "a track this file does not have is not a route"
     );
@@ -2806,7 +2843,7 @@ fn the_subtitle_route_names_how_the_cues_are_produced() {
     // And it agrees with the two flags it exists to stop clients from
     // combining by hand.
     for index in 0..5 {
-        let burns = subtitle_route(&file, Some(index), false) == Some("burn");
+        let burns = subtitle_route(&file, Some(index), false, false) == Some("burn");
         assert_eq!(burns, subtitle_requires_burn_in(&file, Some(index), false));
     }
 }
@@ -2827,12 +2864,17 @@ fn one_burn_guard_judges_the_delivery_without_the_burn() {
         ("", false, "an unknown grade is not a claim of HDR"),
     ] {
         assert_eq!(
-            plurx_core::playback::burn_would_discard_hdr(base, true),
+            plurx_core::playback::burn_would_discard_hdr(base, true, false),
             want,
             "{base}: {why}"
         );
+        assert_eq!(
+            plurx_core::playback::burn_would_discard_hdr(base, true, true),
+            want && base != "hdr10",
+            "{base}: only an HDR10 encode can carry the burn"
+        );
         assert!(
-            !plurx_core::playback::burn_would_discard_hdr(base, false),
+            !plurx_core::playback::burn_would_discard_hdr(base, false, false),
             "{base}: a track that needs no burn is never refused"
         );
     }

@@ -556,6 +556,32 @@ impl TranscodeManager {
         }
     }
 
+    /// Whether an HDR10 encode here can carry a burned subtitle. The Mac's
+    /// HDR10 graphs are proved without one.
+    pub async fn hdr10_burn_with_preference(&self, preference: &str) -> bool {
+        self.encoder_for_preference(preference) != Encoder::VideoToolbox
+            && crate::pipeprobe::burn_filters().await.hdr10
+    }
+
+    /// [`Self::hdr10_burn_with_preference`] without waiting for the filter
+    /// probe: false until it has run once in this process.
+    pub fn hdr10_burn_in_snapshot(&self, preference: &str) -> bool {
+        self.encoder_for_preference(preference) != Encoder::VideoToolbox
+            && crate::pipeprobe::burn_filters_if_probed().is_some_and(|filters| filters.hdr10)
+    }
+
+    /// [`Self::hdr10_burn_with_preference`] under the stored preference.
+    pub async fn hdr10_burn(&self) -> bool {
+        let preference = self
+            .store
+            .get_setting(keys::HWACCEL)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        self.hdr10_burn_with_preference(&preference).await
+    }
+
     /// The boot probe's CPU-parity finding for the Metal tone-map. The macOS
     /// compatibility context offers its PQ Metal graphs only when it passed.
     pub fn with_metal_tone_map_parity(self, parity: crate::pipeprobe::CpuParity) -> Self {
@@ -1319,6 +1345,11 @@ impl TranscodeManager {
             }
             None => self.grade_preview(file, hdr10, target_height, None).await,
         };
+        let burn_costs_hdr = base_grade == OutputGrade::Hdr10
+            && !match preference {
+                Some(preference) => self.hdr10_burn_with_preference(preference).await,
+                None => self.hdr10_burn().await,
+            };
         let Tracks {
             audio_index,
             subtitle_burn,
@@ -1328,16 +1359,11 @@ impl TranscodeManager {
                 audio_override,
                 subtitle_override,
                 &Self::lang_prefs_from(&snapshot.settings),
-                base_grade == OutputGrade::Hdr10,
+                burn_costs_hdr,
             ),
             None => {
-                self.select_tracks(
-                    file,
-                    audio_override,
-                    subtitle_override,
-                    base_grade == OutputGrade::Hdr10,
-                )
-                .await
+                self.select_tracks(file, audio_override, subtitle_override, burn_costs_hdr)
+                    .await
             }
         };
         let (encoder, grade) = self

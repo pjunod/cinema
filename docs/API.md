@@ -2158,6 +2158,7 @@ verdict for the same hardware.
 | `ladder[]` | `{height, total_kbps, peak_kbps}`, top rung first, filtered to what the source can feed |
 | `prior_kbps` | Node-local sustained-throughput prior for this client/network tuple; absent while the opt-in feature is off or the tuple is cold |
 | `prefer_segmented` | A hint, not an instruction |
+| `subtitle_burn_keeps_hdr10` | Present and `true` when a subtitle burned into an HDR10 **encode** on this node keeps HDR10. It says nothing about direct play or a copied picture: a burn there is still refused. Absent means a burn costs HDR |
 | `vod_indexed` | This node has a fragment index matching the file and the copy-video identity this decision selected |
 | `audio_offset_ms` | **Always zero.** Retained for older clients |
 

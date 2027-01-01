@@ -501,7 +501,10 @@ async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
         .resolve_vod_movie_plan(&file, &options, Encoder::Software, held)
         .await
         .expect("the display-aware Auto start resolves without a bound probe");
-    assert_eq!(started, catalog, "the start runs the plan the catalog bound");
+    assert_eq!(
+        started, catalog,
+        "the start runs the plan the catalog bound"
+    );
     assert_eq!(started.source_binding(), PlanSourceBinding::CatalogRow);
 
     // A node that has a probe but whose probe falls back (deadline, failed or
@@ -553,7 +556,9 @@ async fn normalized_vod_plan_without_bound_probe_matches_the_catalog_plan() {
     discoverer.complete(Err(
         crate::decode_facts::DecodePlanFallbackReason::ProbeFailed,
     ));
-    let settled = start.await.expect("a settled failure plans from the catalog");
+    let settled = start
+        .await
+        .expect("a settled failure plans from the catalog");
     assert_eq!(settled, catalog);
 }
 
@@ -2554,10 +2559,7 @@ async fn vod_copy_create_reads_settings_once() {
         .expect("enabled");
     let reads = sqlite.take_settings_reads();
     assert_eq!(reads.len(), 1, "one settings statement: {reads:?}");
-    for key in [
-        keys::HEVC_UNVERIFIED_COPY,
-        keys::VOD_LIVE_RECOVERY,
-    ] {
+    for key in [keys::HEVC_UNVERIFIED_COPY, keys::VOD_LIVE_RECOVERY] {
         assert!(
             reads[0].iter().any(|read| read == key),
             "{key} is in the batch: {reads:?}"
@@ -2702,7 +2704,8 @@ async fn activity_telemetry_wait_never_holds_the_session_map() {
 }
 
 fn profile5_file() -> plurx_core::domain::MediaFile {
-    plurx_core::domain::MediaFile { audio_equivalence: Vec::new(),
+    plurx_core::domain::MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 5,
         item_id: 1,
@@ -4090,14 +4093,19 @@ async fn the_hdr10_grade_is_refused_until_every_precondition_is_proved() {
     );
     assert_eq!(plain_opts.pipeline, Pipeline::Hdr10Passthrough);
     assert_eq!(plain_opts.pipeline.output_grade(), OutputGrade::Hdr10);
-    // A burn tone-maps. Subtitle white is a code value, and on a PQ output
-    // it lands at the top of the curve — nominally 10,000 nits.
+    // A burn keeps the grade only where this ffmpeg can convert the
+    // subtitle's colours: its white is a code value, and on a PQ output it
+    // would land at the top of the curve — nominally 10,000 nits.
     assert_eq!(
         plain
             .hdr10_grade_for(&hdr10_source, true, HDR10_HEIGHT, Encoder::Software, true)
             .await
             .expect("burned"),
-        OutputGrade::Sdr
+        if crate::pipeprobe::burn_filters().await.hdr10 {
+            OutputGrade::Hdr10
+        } else {
+            OutputGrade::Sdr
+        }
     );
     // And the Dolby proof alone does not unlock the plain rung's QSV half:
     // `dovi_passthrough_qsv` is gated behind a filter this route never
@@ -4251,7 +4259,7 @@ fn the_grade_is_part_of_a_request_identity() {
 }
 
 #[tokio::test]
-async fn vaapi_plain_hdr10_proof_does_not_admit_dolby_burns_or_four_k() {
+async fn vaapi_plain_hdr10_proof_does_not_admit_dolby_or_four_k() {
     let store: Arc<dyn Store> =
         Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
     let dir = crate::test_tempdir().expect("work");
@@ -4284,9 +4292,16 @@ async fn vaapi_plain_hdr10_proof_does_not_admit_dolby_burns_or_four_k() {
     )
     .with_hdr10_passthrough_vaapi(true);
     assert_eq!(manager.hdr10_ceiling_with_preference("vaapi"), HDR10_HEIGHT);
+    // The burn is drawn in system memory before the upload, so it needs only
+    // the colour filters.
+    let burned = if crate::pipeprobe::burn_filters().await.hdr10 {
+        OutputGrade::Hdr10
+    } else {
+        OutputGrade::Sdr
+    };
     for (source, height, burn, expected) in [
         (file.clone(), HDR10_HEIGHT, false, OutputGrade::Hdr10),
-        (file.clone(), HDR10_HEIGHT, true, OutputGrade::Sdr),
+        (file.clone(), HDR10_HEIGHT, true, burned),
         (file.clone(), HDR10_4K_HEIGHT, false, OutputGrade::Sdr),
         (profile5_file(), HDR10_HEIGHT, false, OutputGrade::Sdr),
     ] {

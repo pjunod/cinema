@@ -434,7 +434,7 @@ class Controller internal constructor(
         }
         val track = plan.subtitles.firstOrNull { it.index == selected }
         selected.takeUnless {
-            subtitleBurnWouldDiscardHdr(track, plan.deliveredDynamicRange)
+            subtitleBurnWouldDiscardHdr(track, plan.deliveredDynamicRange, plan.burnKeepsHdr10Encode)
         }
     }
         private set
@@ -943,6 +943,21 @@ class Controller internal constructor(
                 null -> planMode
             }
         }
+
+    /**
+     * Whether the picture now playing is an HDR10 encode that keeps its grade
+     * when a subtitle is drawn into it. The plan describes the first session;
+     * Original, or a prepared switch, can have put a copy in its place.
+     */
+    private val attachedBurnKeepsHdr10: Boolean
+        get() = burnKeepsHdr10Now(
+            planKeeps = plan.burnKeepsHdr10Encode,
+            deliveryMode = deliveryMode,
+            quality = playbackIntent.desiredQuality,
+            videoAction = sessionId?.let { id ->
+                tv.plurx.app.data.SentStream.fromJson(sessionStatus?.sent_stream)?.forSession("hls", id)
+            }?.video?.action?.value,
+        )
 
     val pgsOverlayIsActive: Boolean
         get() = pgsOverlayStatus != PGSOverlayStatus.Off
@@ -1660,7 +1675,7 @@ class Controller internal constructor(
                 selected = session.selected, hasSource = session.source != null, support = session.support,
                 serverCaptions = progressiveCaptions.selected != null || progressiveCaptions.aiSelected,
                 storedAiTrack = progressiveCaptions.aiOptions?.existing_index != null,
-                tracks = plan.subtitles, deliveredRange = deliveredRange,
+                tracks = plan.subtitles, deliveredRange = deliveredRange, burnKeepsHdr10 = attachedBurnKeepsHdr10,
                 spoken = session.language, preferred = vm.subLang,
             )
         }
@@ -3328,7 +3343,7 @@ class Controller internal constructor(
         // An index the decision never listed cannot be routed, and guessing
         // here means guessing "burn". Ignore it instead.
         if (index != null && track == null) return false
-        if (subtitleBurnWouldDiscardHdr(track, deliveredRange)) {
+        if (subtitleBurnWouldDiscardHdr(track, deliveredRange, attachedBurnKeepsHdr10)) {
             raiseDegradedNotice(HDR_SUBTITLE_NOTICE)
             return false
         }
@@ -3978,7 +3993,9 @@ class Controller internal constructor(
                         deliveredDynamicRange = plan.deliveredDynamicRange,
                         compatibilityTranscode = recipe.recipe.compatibilityTranscode,
                         delivery = recipe.recipe.subtitleDelivery,
+                        burnKeepsHdr10 = plan.burnKeepsHdr10Encode,
                     ),
+                    quality = recipe.recipe.quality,
                 ).let(::applyQualityIntent)
                 val hls = try {
                     sessionCreateCoordinator.reopenAfterStall(
@@ -4213,11 +4230,13 @@ class Controller internal constructor(
                 override val deliveredDynamicRange = d.delivered_dynamic_range
                 override val deliveredDolbyVisionProfile = d.delivered_dolby_vision_profile
                 override val deliveredHdr10Plus = d.delivered_hdr10plus
+                override val burnKeepsHdr10 = d.subtitle_burn_keeps_hdr10
                 override val audioOutputRoute = result.capabilities.audioOutputRoute
                 override val enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(d.enhancement)
             }
             val recipe = incumbent.forAudioRoute(mode, next.requiresHls, forceCompatibilityRemux,
-                trackFor(incumbent.subtitleIndex), subtitleReadiness, hasNativeSubtitleTrack, deliveredRange)
+                trackFor(incumbent.subtitleIndex), subtitleReadiness, hasNativeSubtitleTrack, deliveredRange,
+                next.burnKeepsHdr10Encode)
             if (recipe == null) {
                 settleAudioRouteReopen(false)
                 return@launch
@@ -4446,7 +4465,9 @@ class Controller internal constructor(
             deliveredDynamicRange = requestPlan.deliveredDynamicRange,
             compatibilityTranscode = recipe.compatibilityTranscode,
             delivery = recipe.subtitleDelivery,
+            burnKeepsHdr10 = requestPlan.burnKeepsHdr10Encode,
         ),
+        quality = recipe.quality,
     ).let { playbackIntent.applyRetention(bindQualityIntent(it, requestPlan, requestCaps, recipe.subtitleDelivery)) }
 
     private fun applyQualityIntent(body: CreateSessionReq): CreateSessionReq =
@@ -8190,6 +8211,9 @@ interface PlanLike {
      * Defaults to null so a plan that predates the field needs no change.
      */
     val deliveredHdr10Plus: String? get() = null
+
+    /** `decision.subtitle_burn_keeps_hdr10`: what the server can do, whatever this plan sends. */
+    val burnKeepsHdr10: Boolean get() = false
 }
 
 /**

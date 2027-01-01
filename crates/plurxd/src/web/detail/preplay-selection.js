@@ -204,7 +204,8 @@ function prePlayApplication(decision, selection, {skipDefaultSub=false}={}){
     skipDefaultSub?-1:(decision.subtitles||[]).find(s=>s.default)?.index??null;
   const action=prePlayBurnNeeded(decision, sub)
     ? PlaybackPolicy.subtitleBurnAction({requiresBurn:true,
-        deliveredRange:decision.delivered_dynamic_range})
+        deliveredRange:decision.delivered_dynamic_range,
+        burnKeepsHdr10:decision.method==='transcode'&&decision.subtitle_burn_keeps_hdr10===true})
     : "native";
   return {
     subtitle:sub,

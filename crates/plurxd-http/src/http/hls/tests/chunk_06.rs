@@ -868,8 +868,14 @@ fn d6_unknown_aspect_fallback_lands_below_the_starved_rung_instead_of_refusing()
             .map(|row| (row.target_height, row.grade))
     };
     use plurx_core::transcode::OutputGrade::{Hdr10, Sdr};
-    assert_eq!(kept(reopen(route, false, Some(720)), true), Some((720, Hdr10)));
-    assert_eq!(kept(reopen(route, false, Some(720)), false), Some((720, Sdr)));
+    assert_eq!(
+        kept(reopen(route, false, Some(720)), true),
+        Some((720, Hdr10))
+    );
+    assert_eq!(
+        kept(reopen(route, false, Some(720)), false),
+        Some((720, Sdr))
+    );
     assert_eq!(kept(reopen(route, false, Some(900)), false), None);
     assert_eq!(kept(reopen(route, false, None), false), None);
     // The intent alone names the height, and outranks an older body height.
@@ -2385,32 +2391,40 @@ fn the_create_guard_reads_the_grade_this_session_would_deliver_without_a_burn() 
     let transcode = crate::transcode::SessionKind::Transcode { height: 2160 };
 
     let verdict =
-        |kind: &crate::transcode::SessionKind, file: &MediaFile, base_grade: OutputGrade| {
+        |kind: &crate::transcode::SessionKind, file: &MediaFile, base: OutputGrade, burned| {
             let (method, preserve, _) = session_delivery_shape(kind);
-            let range = delivered_dynamic_range(file, method, preserve, base_grade);
-            (range, burn_would_discard_hdr(range, true))
+            let range = delivered_dynamic_range(file, method, preserve, base);
+            let keeps = create::burn_keeps_session_hdr10(method, base, burned);
+            (range, burn_would_discard_hdr(range, true, keeps))
         };
+    let (sdr, hdr10) = (OutputGrade::Sdr, OutputGrade::Hdr10);
 
     for hdr in ["dolby_vision", "hdr10", "hlg"] {
         file.hdr = Some(hdr.into());
         // Row 1: an HDR copy has no encode to burn into, so keeping the
         // grade and honouring the request are genuinely exclusive.
         assert!(
-            verdict(&copy, &file, OutputGrade::Sdr).1,
+            verdict(&copy, &file, sdr, hdr10).1,
             "{hdr}: an HDR copy must refuse"
         );
         // Row 2: the one the old predicate got wrong. Since the M4 rung a
         // transcode can negotiate HDR10, and a burn into it drops the
         // grade — being a transcode is not an exemption any more.
         assert_eq!(
-            verdict(&transcode, &file, OutputGrade::Hdr10),
+            verdict(&transcode, &file, hdr10, sdr),
             ("hdr10", true),
             "{hdr}: a negotiated HDR10 transcode is an HDR delivery"
+        );
+        // Unless this node draws into the HDR10 encode and keeps it.
+        assert_eq!(
+            verdict(&transcode, &file, hdr10, hdr10),
+            ("hdr10", false),
+            "{hdr}: a burn that keeps HDR10 costs nothing"
         );
         // Row 3: already tone-mapped. The old create guard refused this
         // because the *file* was HDR; nothing is being taken away.
         assert_eq!(
-            verdict(&transcode, &file, OutputGrade::Sdr),
+            verdict(&transcode, &file, sdr, sdr),
             ("sdr", false),
             "{hdr}: an already tone-mapped transcode keeps its burn"
         );
@@ -2418,8 +2432,8 @@ fn the_create_guard_reads_the_grade_this_session_would_deliver_without_a_burn() 
 
     // Row 4: an SDR source, by any method.
     file.hdr = None;
-    assert_eq!(verdict(&copy, &file, OutputGrade::Sdr), ("sdr", false));
-    assert_eq!(verdict(&transcode, &file, OutputGrade::Sdr), ("sdr", false));
+    assert_eq!(verdict(&copy, &file, sdr, sdr), ("sdr", false));
+    assert_eq!(verdict(&transcode, &file, sdr, sdr), ("sdr", false));
 }
 
 /// The session's answer is the one that wins once playback attaches, so
@@ -3436,7 +3450,10 @@ async fn high_tier_hdr_without_native_subtitles_serves_a_complete_master() {
         assert!(master.contains(",FRAME-RATE=24.000"), "{master}");
         assert!(master.contains(",VIDEO-RANGE=PQ"), "{master}");
         let codec = hevc_codec_from_init(&init, "hvc1").expect("init codec");
-        assert!(codec.contains(".H"), "the fixture must be High tier: {codec}");
+        assert!(
+            codec.contains(".H"),
+            "the fixture must be High tier: {codec}"
+        );
         assert!(
             master.contains(&format!("CODECS=\"{codec},mp4a.40.2\"")),
             "{master}"
@@ -7197,12 +7214,8 @@ async fn ordinary_copy_catalog_audio_matches_reconciled_execution() {
             aac,
             ..bare_create()
         };
-        let query = body.selection_catalog_request(
-            &file,
-            &caps,
-            body.reviewed_copy_scope(None),
-            false,
-        );
+        let query =
+            body.selection_catalog_request(&file, &caps, body.reviewed_copy_scope(None), false);
         assert!(query.audio_claim.is_none());
         let mut request = body.into_request(file.id, 2160);
         let before = request.kind;
@@ -7267,12 +7280,8 @@ fn claimless_copy_audio_converts_what_the_caps_or_copy_mp4_cannot_take() {
             audio,
             ..bare_create()
         };
-        let query = body.selection_catalog_request(
-            &file,
-            &caps,
-            body.reviewed_copy_scope(None),
-            false,
-        );
+        let query =
+            body.selection_catalog_request(&file, &caps, body.reviewed_copy_scope(None), false);
         assert!(query.audio_claim.is_none());
         let mut request = body.into_request(file.id, 2160);
         reconcile_request_audio(Some(&file), &mut request);
@@ -7542,18 +7551,26 @@ fn preserved_dolby_vision_keeps_qualified_audio_when_split_is_preferred() {
     let mut source = dolby_vision_p7_file();
     source.audio_streams = vec![
         AudioStream {
-            index: 0, codec: "truehd".into(), channels: Some(8), sample_rate: Some(48_000),
+            index: 0,
+            codec: "truehd".into(),
+            channels: Some(8),
+            sample_rate: Some(48_000),
             ..Default::default()
         },
         AudioStream {
-            index: 1, codec: "ac3".into(), channels: Some(6), sample_rate: Some(48_000),
+            index: 1,
+            codec: "ac3".into(),
+            channels: Some(6),
+            sample_rate: Some(48_000),
             ..Default::default()
         },
     ];
-    let qualified = caps_v2(r#"{"v":2,"audio":["aac","truehd","ac3"],
+    let qualified = caps_v2(
+        r#"{"v":2,"audio":["aac","truehd","ac3"],
         "containers":["mp4"],"transports":["hls","hls-split-av-v1"],"hls_hevc_sample_entries":["hvc1","hev1"],
         "audio_sinks":[{"codec":"aac","max_channels":2,"sample_rates_hz":[48000]}],
-        "hls_audio_sample_entries":["mlpa"]}"#);
+        "hls_audio_sample_entries":["mlpa"]}"#,
+    );
     for (entry, index, offset, preserve, copies) in [
         (true, 0, 0, true, true),
         (false, 0, 0, true, false),
@@ -7571,17 +7588,29 @@ fn preserved_dolby_vision_keeps_qualified_audio_when_split_is_preferred() {
             ..Default::default()
         };
         let body = CreateSession {
-            copy: Some(true), caps: Some(caps.clone()), audio: Some(index),
-            audio_offset_ms: Some(offset), transport: Some("mpv".into()),
-            preserve_dolby_vision: Some(preserve), split_audio: None,
+            copy: Some(true),
+            caps: Some(caps.clone()),
+            audio: Some(index),
+            audio_offset_ms: Some(offset),
+            transport: Some("mpv".into()),
+            preserve_dolby_vision: Some(preserve),
+            split_audio: None,
             ..bare_create()
         };
         let scope = body.reviewed_copy_scope(Some(&review));
         let catalog = body.selection_catalog_request(&source, &caps, scope, true);
         assert!(caps.plays_split_av());
         let preview = muxed_catalog_audio_claim(
-            &source, &caps, Some(index), offset, true, scope, false, true,
-        ).expect("valid caps");
+            &source,
+            &caps,
+            Some(index),
+            offset,
+            true,
+            scope,
+            false,
+            true,
+        )
+        .expect("valid caps");
         assert_eq!(preview, catalog.audio_claim);
         let mut request = body.into_request(source.id, 2160);
         request.audio_claim = catalog.audio_claim;
@@ -7589,7 +7618,10 @@ fn preserved_dolby_vision_keeps_qualified_audio_when_split_is_preferred() {
         reconcile_request_audio(Some(&source), &mut request);
         assert_eq!(request.split_audio, !copies);
         assert_eq!(
-            request.audio_delivery.as_ref().and_then(AudioDelivery::muxed_fmp4_copy_codec),
+            request
+                .audio_delivery
+                .as_ref()
+                .and_then(AudioDelivery::muxed_fmp4_copy_codec),
             copies.then_some("truehd"),
         );
         if copies {
@@ -7616,8 +7648,16 @@ fn split_preference_keeps_muxed_source_audio_a_split_cannot_carry() {
             "containers":["mp4"],"transports":["hls"{}],"hls_hevc_sample_entries":[{}],
             "hls_audio_sample_entries":["mlpa","mp4a.A9"]{}}}"#,
             if split { r#","hls-split-av-v1""# } else { "" },
-            if hvc1 { r#""hvc1","hev1""# } else { r#""hev1""# },
-            if split_truehd { r#","hls_truehd_sample_entry":"mlpa""# } else { "" },
+            if hvc1 {
+                r#""hvc1","hev1""#
+            } else {
+                r#""hev1""#
+            },
+            if split_truehd {
+                r#","hls_truehd_sample_entry":"mlpa""#
+            } else {
+                ""
+            },
         ));
         assert_eq!(caps.plays_split_av(), split);
         caps
@@ -8317,12 +8357,8 @@ async fn ordinary_decision_and_create_catalogs_share_selected_audio_identity() {
             ..bare_create()
         };
         body.audio = TranscodeManager::candidate_audio_from_snapshot(&snapshot, body.audio);
-        let query = body.selection_catalog_request(
-            &file,
-            &caps,
-            body.reviewed_copy_scope(None),
-            false,
-        );
+        let query =
+            body.selection_catalog_request(&file, &caps, body.reviewed_copy_scope(None), false);
         assert_eq!(
             query.copy_contract.expect("Copy contract").0,
             expected,
@@ -8440,9 +8476,8 @@ async fn a_catalog_waiting_for_probe_discovery_is_incomplete_not_a_refusal() {
     use plurxd_media_core::system_info::{DecodeProbeBinding, SystemInfo};
     let (binding, discoverer) = DecodeProbeBinding::discovering();
     let root = crate::test_temp_path(format!("plurx-discovering-{}", uuid::Uuid::new_v4()));
-    let store: std::sync::Arc<dyn plurx_core::store::Store> = std::sync::Arc::new(
-        plurx_core::store::SqliteStore::open_in_memory().expect("store"),
-    );
+    let store: std::sync::Arc<dyn plurx_core::store::Store> =
+        std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
     let state = crate::test_state::new(
         "test".to_owned(),
         std::sync::Arc::clone(&store),
@@ -9787,12 +9822,8 @@ async fn qualified_auto_copy_rebinds_the_incumbent_with_muxed_hls() {
         transport: Some("native".into()),
         ..bare_create()
     };
-    let query = create.selection_catalog_request(
-        &source,
-        &caps,
-        create.reviewed_copy_scope(None),
-        false,
-    );
+    let query =
+        create.selection_catalog_request(&source, &caps, create.reviewed_copy_scope(None), false);
     let catalog = state
         .media_pool
         .quality_catalog(&state, query.clone())

@@ -1006,7 +1006,7 @@ fn the_metrics_layer_is_outside_the_capacity_gate_and_the_id_layer_is_outermost(
         .find("http_store_attribution,")
         .expect("attribution layer");
     let metrics = router
-        .find("from_fn(http_request_metrics)")
+        .find("            http_request_metrics,\n")
         .expect("metrics layer");
     let id = router.find("from_fn(http_request_id)").expect("id layer");
     assert!(gate < attribution, "gate then attribution");
@@ -25424,6 +25424,35 @@ async fn hls_create_refuses_hdr_downgrades_and_preserves_an_existing_sdr_plan() 
         "selection preflight must preserve the established HDR refusal: {preflight}"
     );
     assert_eq!(preflight["reasons"], json!([]), "{preflight}");
+
+    // mpv draws the same track from the original file, so nothing burns. With
+    // another delivery there is no image track left for it to draw.
+    for (force, method, burns) in [
+        ("auto", "direct_play", false),
+        ("transcode", "transcode", true),
+    ] {
+        let (status, mpv) = call(
+            &app,
+            get(
+                &format!(
+                    "/api/v1/files/{file}/decision?vcodec=h264&acodec=aac&container=mp4&hdr=1&subtitle=2&transport=mpv&force={force}"
+                ),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{mpv}");
+        assert_eq!(mpv["method"], method, "{mpv}");
+        assert_eq!(
+            mpv["selection"]["subtitle_requires_burn_in"], burns,
+            "{mpv}"
+        );
+        assert_eq!(
+            mpv["selection"]["subtitle_route"],
+            if burns { "burn" } else { "native" },
+            "{mpv}"
+        );
+    }
 
     // The HDR delivery: a copy of the source, which is what the preflight
     // above says this client is getting. There is no encode to burn into,
