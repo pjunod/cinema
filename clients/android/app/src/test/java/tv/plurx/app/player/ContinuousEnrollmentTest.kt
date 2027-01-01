@@ -3,8 +3,13 @@ package tv.plurx.app.player
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.security.MessageDigest
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
@@ -20,11 +25,13 @@ import tv.plurx.app.data.ClientInfo
 import tv.plurx.app.data.CreateSessionReq
 import tv.plurx.app.data.DeviceCaps
 import tv.plurx.app.data.DisplayCaps
+import tv.plurx.app.data.HlsStart
 import tv.plurx.app.data.MediaIntentEnvelope
 import tv.plurx.app.data.MediaIntentSelection
 import tv.plurx.app.data.Net
 import tv.plurx.app.data.QualityCandidate
 import tv.plurx.app.data.RefusalException
+import tv.plurx.app.data.parseRefusal
 import tv.plurx.app.data.refusalStatusOf
 
 @RunWith(RobolectricTestRunner::class)
@@ -34,6 +41,11 @@ class ContinuousEnrollmentTest {
     private var catalogStatus = 200
     private var createStatus = 200
     private val ordinaryStatus = ArrayDeque<Int>()
+    /** The family the server has started and not handed over; null once it answers with it. */
+    private var pending: String? = null
+    private var handsOverAfter = Int.MAX_VALUE
+    private val familyPosts = mutableListOf<JsonObject>()
+    private val ended = mutableListOf<String>()
     private var code = "transcode_capacity_pending"
     /** Which route first used each request id: the server refuses the other one. */
     private val claims = mutableMapOf<String, String>()
@@ -42,21 +54,38 @@ class ContinuousEnrollmentTest {
             val sent = Net.json.parseToJsonElement(exchange.requestBody.use { it.readBytes() }.decodeToString()).jsonObject
             val route = exchange.requestURI.path.substringAfterLast('/')
             asked += route
+            if (route == "continuous-sessions") familyPosts += sent
             val id = (sent["start"]?.jsonObject ?: sent).getValue("request_id").jsonPrimitive.content
             val status = when {
                 route == "continuous-candidates" -> catalogStatus
                 claims.getOrPut(id) { route } != route -> 409
+                route == "continuous-sessions" && pending != null -> if (familyPosts.size > handsOverAfter) 200 else 503
                 route == "continuous-sessions" -> createStatus
                 else -> ordinaryStatus.removeFirst()
             }
             val body = when {
+                status == 503 && route == "continuous-sessions" && pending != null ->
+                    """{"code":"media_session_handoff_pending","message":"retry this request","pending_session_id":"$pending"}"""
                 status != 200 -> """{"code":"$code","message":"refused"}"""
                 route == "continuous-candidates" -> catalog()
+                route == "continuous-sessions" -> handedOver(requireNotNull(pending))
                 else -> """{"session_id":"ordinary","playlist_url":"/p.m3u8","vod":true}"""
             }.toByteArray()
             exchange.responseHeaders.add("Content-Type", "application/json")
             exchange.sendResponseHeaders(status, body.size.toLong())
             exchange.responseBody.use { it.write(body) }
+        }
+        createContext("/api/v1/hls/") { exchange ->
+            val path = exchange.requestURI.path.removePrefix("/api/v1/hls/")
+            if (exchange.requestMethod == "DELETE") {
+                ended += path
+                exchange.sendResponseHeaders(204, -1)
+            } else {
+                val body = family().toByteArray()
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
+            exchange.close()
         }
         start()
     }
@@ -88,8 +117,73 @@ class ContinuousEnrollmentTest {
         createStatus = 503
         code = "startup_timeout"
         assertEquals("startup_timeout", (runCatching { open() }.exceptionOrNull() as? RefusalException)?.code)
+        // The same code without a session names nothing this request owns.
         code = "media_session_handoff_pending"
         assertEquals(503, (runCatching { open() }.exceptionOrNull() as? ContinuousQualityHttpFailure)?.status)
+    }
+
+    /** The server started the family and could not hand it over yet: the same request collects it. */
+    @Test fun aFamilyNotHandedOverYetIsCollectedByTheSameRequest() = runBlocking {
+        pending = FAMILY
+        handsOverAfter = 1
+        assertEquals(FAMILY, start()?.session_id)
+        assertEquals(2, familyPosts.size)
+        assertEquals("one request, one family", 1, familyPosts.toSet().size)
+        assertEquals("the player owns it now", emptyList<String>(), ended)
+    }
+
+    @Test fun aFamilyNeverHandedOverIsEndedWhenTheStartGivesUp() = runBlocking {
+        pending = FAMILY
+        val exhausted = mutableListOf<String>()
+        // The clock passes the deadline between the first retry and the second.
+        assertNull(start(nowMs = { if (familyPosts.size < 2) 0L else CreateRetry.DEADLINE_MS.toLong() }, onExhausted = { exhausted += it }))
+        assertEquals(listOf("deadline"), exhausted)
+        assertEquals(2, familyPosts.size)
+        assertEquals(listOf(FAMILY), ended)
+    }
+
+    @Test fun aFamilyNeverHandedOverIsEndedWhenTheViewerLeaves() = runBlocking {
+        pending = FAMILY
+        val waiting = CompletableDeferred<Unit>()
+        val start = launch(start = CoroutineStart.UNDISPATCHED) { start(onRetrying = { waiting.complete(Unit) }) }
+        waiting.await()
+        assertEquals("still wanted while it waits", emptyList<String>(), ended)
+        start.cancelAndJoin()
+        assertEquals(1, familyPosts.size)
+        assertEquals(listOf(FAMILY), ended)
+    }
+
+    @Test fun aFamilyNeverHandedOverIsEndedWhenANewerStartReplacesThisOne() = runBlocking {
+        pending = FAMILY
+        assertNull(start(isCurrent = { familyPosts.isEmpty() }))
+        assertEquals(1, familyPosts.size)
+        assertEquals(listOf(FAMILY), ended)
+    }
+
+    @Test fun aFamilyNeverHandedOverIsEndedWhenNothingWillAskAgain() = runBlocking {
+        pending = FAMILY
+        assertTrue(runCatching { start(startContext = false) }.exceptionOrNull() is RefusalException)
+        assertEquals(1, familyPosts.size)
+        assertEquals(listOf(FAMILY), ended)
+    }
+
+    /** The ordinary create comes next, and the server refuses it while the family is unfinished. */
+    @Test fun aFamilyGivenUpIsEndedBeforeTheOrdinaryCreateIsAsked() = runBlocking {
+        pending = FAMILY
+        ContinuousEnrollment(origin, "fixture").use { enrollment ->
+            assertTrue(runCatching { enrollment.open(7, request) }.exceptionOrNull() is RefusalException)
+            catalogStatus = 404
+            assertTrue(runCatching { enrollment.open(7, request) }.exceptionOrNull() is FamilyGivenUp)
+            assertEquals(listOf(FAMILY), ended)
+        }
+    }
+
+    @Test fun onlyAHandoffRefusalWithASessionIdNamesASessionToEnd() {
+        fun named(code: String, id: String) =
+            parseRefusal(503, """{"code":"$code","message":"m","pending_session_id":"$id"}""")?.pendingSessionId
+        assertEquals(FAMILY, named("media_session_handoff_pending", FAMILY))
+        assertNull(named("media_session_handoff_pending", "../$FAMILY"))
+        assertNull(named("startup_timeout", FAMILY))
     }
 
     @Test fun aCatalogThatIsNotReadyIsAskedAgain() = runBlocking {
@@ -131,6 +225,39 @@ class ContinuousEnrollmentTest {
     private suspend fun open() =
         ContinuousEnrollment(origin, "fixture").use { it.open(7, request) }
 
+    /** The start as the player makes it: this ladder over this enrollment, ending sessions on the server. */
+    private suspend fun start(
+        startContext: Boolean = true,
+        isCurrent: () -> Boolean = { true },
+        nowMs: () -> Long = { 0L },
+        onRetrying: (Throwable) -> Unit = {},
+        onExhausted: (String) -> Unit = {},
+    ): HlsStart? = ContinuousEnrollment(origin, "fixture").use { enrollment ->
+        SessionCreateCoordinator(
+            createSession = { requireNotNull(enrollment.open(7, it)).playback },
+            isBadRequest = { false },
+            freshRequestId = { error("the request keeps its id") },
+            releaseSession = { id -> runBlocking { Net.api(origin, OkHttpClient()).endHlsSession(id) } },
+            nowMs = nowMs,
+        ).createRetryingNotYet(request, startContext, isCurrent, isNotYet = ::createIsStillBuilding,
+            onRetrying = onRetrying, onExhausted = onExhausted)
+    }
+
+    private fun handedOver(session: String) =
+        """{"version":1,"playback":{"session_id":"$session","playlist_url":"/api/v1/hls/$session/master.m3u8","vod":true},""" +
+            """"quality":{"generation":"$GENERATION","control_epoch":1,"schedule_url":"/api/v1/hls/$session/quality-schedule",""" +
+            """"family_url":"/api/v1/hls/$session/quality-family"}}"""
+
+    private fun family(): String {
+        val rows = listOf(candidate(1, 720), candidate(2, 360)).mapIndexed { index, row ->
+            val rendition = "$index".repeat(64)
+            """{"candidate_id":"${row.id}","rendition_id":"$rendition","init_id":"${"c".repeat(64)}","codec":"avc1.640032",""" +
+                """"width":${row.width},"height":${row.height},"timescale":24,"frame_ticks":1,"segment_ticks":48,""" +
+                """"peak_bps":1000000,"playlist":"video/$rendition/index.m3u8"}"""
+        }
+        return """{"version":1,"mode":"controlled","family_id":"${"a".repeat(64)}","master":"master.m3u8","video":$rows,"audio":null}"""
+    }
+
     private fun candidate(seed: Int, height: Int): QualityCandidate {
         val digest = List(32) { seed }
         val hash = MessageDigest.getInstance("SHA-256")
@@ -155,4 +282,9 @@ class ContinuousEnrollmentTest {
             audio = emptyList(), containers = emptyList(), transports = emptyList(),
             display = DisplayCaps(hdr = false, dolby_vision = false)),
     )
+
+    private companion object {
+        const val FAMILY = "9e42a96e-742d-4e66-9bb1-716477d4b845"
+        const val GENERATION = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    }
 }

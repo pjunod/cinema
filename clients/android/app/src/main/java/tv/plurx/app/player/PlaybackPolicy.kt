@@ -305,6 +305,19 @@ internal object CreateRetry {
     )
 }
 
+/**
+ * Is this create refusal one the ladder asks again (M5)?
+ *
+ * The server's own code is what says so. A bodiless 503 is not a "still
+ * building" answer — it is a 503 nobody explained — and retrying one would
+ * be guessing. A refusal that names the session this request already owns is
+ * the other case: the same request is how the server hands it over.
+ */
+internal fun createIsStillBuilding(failure: Throwable): Boolean {
+    val refusal = failure as? tv.plurx.app.data.RefusalException ?: return false
+    return refusal.code in CreateRetry.codes || refusal.pendingSessionId != null
+}
+
 internal sealed interface CreateRetryStep {
     /** Not a "not yet" answer: the caller's existing handling stands. */
     data object Fail : CreateRetryStep

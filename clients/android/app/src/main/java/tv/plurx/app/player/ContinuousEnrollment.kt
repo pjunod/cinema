@@ -12,6 +12,7 @@ import tv.plurx.app.data.CreateSessionReq
 import tv.plurx.app.data.HlsStart
 import tv.plurx.app.data.Net
 import tv.plurx.app.data.QualityCandidate
+import tv.plurx.app.data.RefusalException
 
 /** A family was asked for under this request's id and will not be asked for again; see [OrdinaryInstead]. */
 internal class FamilyGivenUp(cause: Exception? = null) : IOException("Continuous family given up", cause)
@@ -43,6 +44,9 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
         val epoch: Long, val schedulePath: String, val primaryRendition: String, val intent: CreateSessionReq)
     private val attempts = LinkedHashMap<String, String>()
 
+    /** The latest request the server answered with a family it still owes, and that family's session. */
+    private var owed: Pair<String?, String>? = null
+
     /** The bounded reason this start keeps the ordinary path, or null when a
      * compatible encoded family may be negotiated. */
     private fun declineReason(fileId: Long, body: CreateSessionReq): String? {
@@ -67,7 +71,8 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
     /**
      * What a refusal means for this start. No route: null, the ordinary create.
      * No room for the family's two encodes: [FamilyGivenUp], because one may
-     * still fit. Any other "not yet" is the server's refusal as the retry
+     * still fit. A family the server names but has not handed over is this same
+     * request's to ask for again. Any other "not yet" is the server's refusal as the retry
      * ladder reads it: the server may still be building this very request, so
      * the same request is asked again.
      */
@@ -75,7 +80,7 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
         val refusal = failure.refusal?.takeIf { it.status == 503 }
         if (failure.status in setOf(404, 405)) return null
         if (created && refusal?.code == "transcode_capacity_pending") throw FamilyGivenUp(refusal)
-        if (refusal != null && refusal.code in CreateRetry.codes) throw refusal
+        if (refusal != null && createIsStillBuilding(refusal)) throw refusal
         // A busy catalog claimed nothing, and the ordinary create does not need it.
         if (!created && failure.status == 503) return null
         throw failure
@@ -83,7 +88,24 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
 
     /** Null leaves this request to the ordinary create; [FamilyGivenUp] leaves it to one with another id. */
     suspend fun open(fileId: Long, body: CreateSessionReq): Start? =
-        negotiate(fileId, body) ?: if (body.request_id in attempts) throw FamilyGivenUp() else null
+        try {
+            negotiate(fileId, body) ?: if (body.request_id in attempts) throw FamilyGivenUp() else null
+        } catch (refusal: RefusalException) {
+            refusal.pendingSessionId?.let { owed = body.request_id to it }
+            throw refusal
+        } catch (givenUp: FamilyGivenUp) {
+            // Ended before the ordinary create is asked: until then the server
+            // refuses that create as the successor of an unfinished one.
+            owed?.takeIf { it.first == body.request_id }?.let { end(it.second) }
+            throw givenUp
+        }
+
+    /** Waits for the answer, within a bound; the server's reaper is the fallback. */
+    private suspend fun end(session: String) = withContext(NonCancellable) {
+        withTimeoutOrNull(2000) {
+            try { Net.api(profile.origin, profile.http).endHlsSession(session) } catch (_: Exception) { /* Reaper remains fallback. */ }
+        }
+    }
 
     private suspend fun negotiate(fileId: Long, body: CreateSessionReq): Start? {
         val declined = declineReason(fileId, body)
@@ -148,9 +170,7 @@ internal class ContinuousEnrollment(origin: String, token: String) : AutoCloseab
             return Start(hls.copy(quality_candidates = continuousQualityBoundCatalog(candidates, family)), family, requireNotNull(quality.text("generation")),
                 requireNotNull(quality.number("control_epoch")), schedule, requireNotNull(primary.text("rendition_id")), start)
         } catch (error: Exception) {
-            if (session != null) withContext(NonCancellable) { withTimeoutOrNull(2000) {
-                try { Net.api(profile.origin, profile.http).endHlsSession(session) } catch (_: Exception) { /* Reaper remains fallback. */ }
-            } }
+            if (session != null) end(session)
             if (error is CancellationException) throw error
             throw error
         }
