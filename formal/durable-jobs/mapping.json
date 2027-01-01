@@ -1539,7 +1539,7 @@
         "anchor": "pub(super) const CLAIM_SQL: &str = concat!(",
         "scope": "item",
         "item": "const CLAIM_SQL",
-        "item_sha256": "47b44905a2d504a56f0a9484d501536c328d20b01b4dfa87efaee363ff4757af"
+        "item_sha256": "b70d148a30029c960e0a402b09d4173a35befab61ba7608060d51ab453da0e1a"
       },
       {
         "table": "same-file dependency of claim_job: background_jobs.rs fn claim_attempt",
@@ -1563,7 +1563,7 @@
         "anchor": "const CLAIM_VERDICT_SQL: &str = concat!(",
         "scope": "item",
         "item": "const CLAIM_VERDICT_SQL",
-        "item_sha256": "3f3c888a159c9c0b6c285fd2131e9be21e6572a6f4f777dbeba6d873f958da3e"
+        "item_sha256": "a5a6aa6cf64c906377545249ba27d58cc3e025ed8e0775b78733d2b3647dc934"
       },
       {
         "table": "same-file dependency of claim_job: background_jobs.rs macro_rules! claim_identity",
