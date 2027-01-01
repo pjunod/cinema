@@ -5825,6 +5825,20 @@ fn refused_at(cause: StartCause, error: ApiError) -> ApiError {
 
 #[cfg(test)]
 #[test]
+fn a_worker_that_answered_is_not_reported_unreachable() {
+    use crate::http::peer_transport::PeerTransportError as Peer;
+    for silent in [Peer::Unreachable, Peer::TimedOut] {
+        assert_eq!(
+            remote_transport_cause(&silent),
+            StartCause::WorkerUnreachable
+        );
+    }
+    for answered in [Peer::UnauthenticatedStatus(503), Peer::InvalidResponse] {
+        assert_eq!(remote_transport_cause(&answered), StartCause::WorkerRefused);
+    }
+}
+
+#[test]
 fn a_start_refusal_names_the_step_that_failed() {
     let cause = |error: ApiError| coded_create_unavailable(error).start_cause();
     assert_eq!(
@@ -7710,17 +7724,8 @@ async fn create_with_purpose_attempt(
                     Err(create_still_starting(HARDWARE_CUTOFF_EXPIRED))
                 }
                 Err(crate::media_sessions::RemoteStartFailure::Transport(error)) => {
-                    use crate::http::peer_transport::PeerTransportError as Peer;
-                    let cause = match error {
-                        Peer::Unreachable | Peer::TimedOut | Peer::LocalUnavailable => {
-                            StartCause::WorkerUnreachable
-                        }
-                        Peer::AuthenticationRefused(_)
-                        | Peer::UnauthenticatedStatus(_)
-                        | Peer::InvalidResponse => StartCause::WorkerRefused,
-                    };
                     Err(start_refused(
-                        cause,
+                        remote_transport_cause(&error),
                         format!("media worker {candidate} could not start the session: {error:?}"),
                     ))
                 }
@@ -9988,6 +9993,19 @@ fn classified_start_error(error: String) -> ApiError {
         return ApiError::typed(StatusCode::NOT_IMPLEMENTED, "unsupported_build", reason);
     }
     ApiError::Internal(error)
+}
+
+/// A worker that answered is not unreachable: its refusal is the thing to read.
+fn remote_transport_cause(error: &crate::http::peer_transport::PeerTransportError) -> StartCause {
+    use crate::http::peer_transport::PeerTransportError as Peer;
+    match error {
+        Peer::Unreachable | Peer::TimedOut | Peer::LocalUnavailable => {
+            StartCause::WorkerUnreachable
+        }
+        Peer::AuthenticationRefused(_) | Peer::UnauthenticatedStatus(_) | Peer::InvalidResponse => {
+            StartCause::WorkerRefused
+        }
+    }
 }
 
 fn session_store_error(operation: &'static str, error: plurx_core::error::StoreError) -> ApiError {
