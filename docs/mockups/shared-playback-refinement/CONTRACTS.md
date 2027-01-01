@@ -1,10 +1,12 @@
 # Shared playback refinement: parallel-work contract
 
-Coordinator: E-1E90EAFB6C (Claude). Read PLAN.md first, then this file. This file is what lets
+Roles. **Umbrella** E-B64211FA47 (an Astra session): launches the task sessions, gates and merges reviewed batches, promotes the two waves, keeps the status page. **Design and review** E-1E90EAFB6C (Claude): owns this contract, the plan and the mockups, and reviews every task PR before it merges. Where this file says "the coordinator" for gating, merging or promoting, that is the umbrella session; for interfaces and review it is Claude.
+
+Read PLAN.md first, then this file. This file is what lets
 fifteen sessions work at once: it fixes the interfaces between tasks, who owns which files, and how
 little CI each session may spend. If you need an interface here to change, do not change it on your
 own: `effort send --to claude-shared-refine-20270101 --about <your effort>` with the proposed change.
-The coordinator edits this file and tells the group.
+Claude edits this file and tells the group.
 
 ## 1. Branching
 
@@ -15,7 +17,7 @@ The coordinator edits this file and tells the group.
   (types, trait, empty module, fixture file) so other sessions can compile against them.
 - Rebase on the effort branch before asking for review. Do not merge `main` into a task branch;
   the coordinator refreshes the effort branch from `main`.
-- The coordinator merges task PRs and promotes the effort branch to `main` in two waves:
+- The umbrella session merges task PRs after Claude's review closes, and promotes the effort branch to `main` in two waves:
   wave A (reliability: T1, T2, T3, T4, T5, T9, T12, T13) and wave B (quality and limits: T6, T7, T8,
   T10, T11, T14, T15).
 
@@ -25,8 +27,8 @@ The coordinator edits this file and tells the group.
 - During development, compile and run only the tests your change touches, locally or with
   `ci-fleet compile submit`. Name the focused regression in the PR description
   (`Regression-Test: <path>::<test name>`, one per line) and paste the command you ran.
-- The coordinator reviews, then dispatches `Effort development gate` **once per batch** of reviewed
-  task heads, and merges the batch on green. A red gate is fixed by the owning session with a
+- Claude reviews; the umbrella session then dispatches `Effort development gate` **once per batch** of
+  reviewed task heads, and merges the batch on green. A red gate is fixed by the owning session with a
   focused local run, then the batch is gated once more.
 - The full suite runs once per wave, at promotion to `main`, on the frozen head.
 - Device and lab time (Apple TV, Android TV, the shaped-link lab host) is booked through the
@@ -48,12 +50,12 @@ another owner's code, keep it to a call site and say so in the PR.
 | T7 Limits model, storage and API | E-EF20446D37 | New `plurx-core/src/sharing_limits.rs` (type, merge, attribution), store tables and migrations in both backends, admin API routes, Receiver-side narrowing of the capabilities it sends, grant reply field, `tests/sharing/limits-fixtures.json` |
 | T8 Web UI | E-BD90AFF0D6 | `crates/plurxd/src/web/pages/sharing-management.js`, `shared-libraries.js`, settings panels, player Quality menu and Playback info rows, CSS |
 | T9 Shaped-link rig | E-F8BE5A28D5 | Test fixtures only: a new shaped-link module beside `shared_receiver_fixture.rs`, lab recipe under `scripts/`, matrix document |
-| T10 Link measurement on the Receiver | see PLAN.md §5 | New `plurxd-http/src/sharing_link.rs` (per-import estimate), its admin read, attaching `link` to the decision and Start the Receiver sends (`sharing_decision_decode.rs`, `sharing_playback_wire.rs` projection) |
-| T11 Limits enforcement and pre-play decision on the Source | see PLAN.md §5 | Policy step in `prepare_source_playback`, `prepare_source_direct`, `source_decision` and the successor Start; post-plan assertion; `limits` block; new refusal codes in `start_decode.rs` and fixtures; `max_streams`; browse projection `dynamic_range` |
-| T12 Android shared player | see PLAN.md §5 | `clients/android/.../player/SharedPlaybackOwner.kt` and shared player classes |
-| T13 Web shared player | see PLAN.md §5 | `crates/plurxd/src/web/player/*` shared handling: typed codes, reconnecting state, step-down staging, prepared bounds, `core/shared-decision.js` |
-| T14 Apple UI | see PLAN.md §5 | `SharedSharingManagementView.swift`, `SharedSharingManagementModels.swift`, `SharedLibrariesView.swift`, `EncoreSharedTitle.swift`, `SharedLibraryPresentation.swift`, settings |
-| T15 Android UI | see PLAN.md §5 | `ui/SharedSharingManagementScreen.kt`, `SharedSharingSettingsScreen.kt`, `SharedDetailScreen.kt`, `SharedLibrariesScreen.kt` |
+| T10 Link measurement on the Receiver | E-BC68BFA217 | New `plurxd-http/src/sharing_link.rs` (per-import estimate), its admin read, attaching `link` to the decision and Start the Receiver sends (`sharing_decision_decode.rs`, `sharing_playback_wire.rs` projection) |
+| T11 Limits enforcement and pre-play decision on the Source | E-272CCC95AD | Policy step in `prepare_source_playback`, `prepare_source_direct`, `source_decision` and the successor Start; post-plan assertion; `limits` block; new refusal codes in `start_decode.rs` and fixtures; `max_streams`; browse projection `dynamic_range` |
+| T12 Android shared player | E-8D1F5A65D1 | `clients/android/.../player/SharedPlaybackOwner.kt` and shared player classes |
+| T13 Web shared player | E-7FFEB592E0 | `crates/plurxd/src/web/player/*` shared handling: typed codes, reconnecting state, step-down staging, prepared bounds, `core/shared-decision.js` |
+| T14 Apple UI | E-F840DA1B95 | `SharedSharingManagementView.swift`, `SharedSharingManagementModels.swift`, `SharedLibrariesView.swift`, `EncoreSharedTitle.swift`, `SharedLibraryPresentation.swift`, settings |
+| T15 Android UI | E-EC51C056F1 | `ui/SharedSharingManagementScreen.kt`, `SharedSharingSettingsScreen.kt`, `SharedDetailScreen.kt`, `SharedLibrariesScreen.kt` |
 
 Hot shared files, append-only, one clearly headed block per task: `tests/sharing/protocol-cases.json`,
 client refusal-code tables, `plurxd-app/src/sharing_client.rs` feature constants. Later PRs rebase over earlier ones.

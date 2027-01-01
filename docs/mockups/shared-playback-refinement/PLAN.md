@@ -182,8 +182,8 @@ Fifteen tasks, one effort and one session each, **all startable now and in paral
 that possible is `CONTRACTS.md` beside this file: it fixes the interfaces between tasks, which files
 each task owns, the branch everything targets (`effort/shared-playback-refine`) and the CI budget.
 Read it before writing code. Nothing waits on another task merging: build against the contract and
-rebase when the other side lands. The coordinator (E-1E90EAFB6C) reviews every PR, gates reviewed
-PRs in batches, and promotes the branch to `main` in two waves.
+rebase when the other side lands. Claude (E-1E90EAFB6C) reviews every PR; the umbrella session (E-B64211FA47) gates reviewed
+PRs in batches and promotes the branch to `main` in two waves.
 
 The visual spec is binding for T5, T8, T12, T13, T14 and T15: `mockups.html` and `screens/*.png`
 beside this file, and the same files in the repo at `docs/mockups/shared-playback-refinement/`.
@@ -223,5 +223,5 @@ no workflow and request no lane (CONTRACTS.md section 2).
 
 ## 5. Registry
 
-Group G-83FCF880. Coordinator E-1E90EAFB6C. Task efforts are in the table in section 3.
+Group G-83FCF880. Umbrella effort E-B64211FA47 (an Astra session: launches the task sessions, gates and merges reviewed batches, promotes the waves). Design, contract and review: E-1E90EAFB6C (Claude). Tasks T1-T15 are slices of the umbrella; their efforts are in the table in section 3.
 Status page: /Volumes/Untitled/agent/claude/STATUS-shared-playback-refine.md
