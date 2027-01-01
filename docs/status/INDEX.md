@@ -1,6 +1,6 @@
 ## Older efforts — where each one now lives
 
-Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-09-26, 2026-09-27, 2026-09-28, 2026-10-04, 2026-10-17, 2026-10-19, 2026-10-26, 2026-11-07, 2026-11-15, 2026-11-18, 2026-11-19, 2026-12-23, 2026-12-24, 2026-12-25, 2026-12-27 and 2026-12-30 into the status history of their subject folder. One row per section, newest first.
+Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-09-26, 2026-09-27, 2026-09-28, 2026-10-04, 2026-10-17, 2026-10-19, 2026-10-26, 2026-11-07, 2026-11-15, 2026-11-18, 2026-11-19, 2026-12-23, 2026-12-24, 2026-12-25, 2026-12-27, 2026-12-30 and 2027-01-01 into the status history of their subject folder. One row per section, newest first.
 
 | First recorded | Effort | Now in |
 |---|---|---|
@@ -120,3 +120,13 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 | 2026-11-13 | Optional Curator household login | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | 2026-11-11 | Scan removed paths | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | 2026-11-15 | Source leases steps 2–4 | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
+| 2026-12-31 | Restart after a half-recorded join | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
+| 2026-12-31 | Shared claims no longer stay held after a crash | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
+| 2026-12-30 | Shared Starts no longer run out | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
+| 2026-12-25 | Upgrades through SQLite v158 and v175 | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
+| 2026-12-24 | Android Libraries tab as cards | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
+| 2026-12-24 | Android Skip Intro above the seek bar | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
+| 2026-12-23 | Shared playback in Activity | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
+| 2026-12-23 | Tagging from the web UI | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
+| 2026-12-03 | Cinema Fix Match save | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
+| 2026-11-30 | Shared library posters | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |

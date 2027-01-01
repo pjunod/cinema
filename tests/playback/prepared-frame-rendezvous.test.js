@@ -29,7 +29,7 @@ function harness({origin=600000,rate=1,voluntary=true}={}){
   ctx.preparedFramesMeet=(...args)=>{const ok=meet(...args);pairs.push({args,ok});return ok;};
   function frame(element,mediaTime,displayMs,presentedFrames){
     const entry=element.callbacks.entries().next().value;assert.ok(entry,"owned frame callback is armed");
-    element.callbacks.delete(entry[0]);element.currentTime=mediaTime;entry[1](now,{mediaTime,expectedDisplayTime:displayMs,presentedFrames});
+    element.callbacks.delete(entry[0]);element.currentTime=mediaTime;entry[1](displayMs,{mediaTime,expectedDisplayTime:displayMs,presentedFrames});
   }
   return {ctx,player,state,incumbent,target,timers,exposed,failed,pairs,logs,
     start(){ctx.exposePreparedReplacementAtFrame(player,state,incumbent,target);},
@@ -108,7 +108,7 @@ test("prepared successor callback rechecks viewer intent before exposing an alig
 
 // Two real clocks: each decoder delivers its next 24 fps frame at its own
 // playback rate, and the successor starts `offsetMs` from the incumbent.
-function playPair(h,offsetMs,{until=800}={}){
+function playPair(h,offsetMs,{until=800,stamp=(side,now)=>now}={}){
   const step=1000/24,start=17.75;
   const side=(element,media)=>({element,media,at:0,count:100});
   const incumbent=side(h.incumbent,start),target=side(h.target,start+offsetMs/1000);
@@ -120,7 +120,7 @@ function playPair(h,offsetMs,{until=800}={}){
     next.element.currentTime=next.media;
     if(entry){
       next.element.callbacks.delete(entry[0]);
-      entry[1](now,{mediaTime:next.media,expectedDisplayTime:now,presentedFrames:next.count});
+      entry[1](now,{mediaTime:next.media,expectedDisplayTime:stamp(next===incumbent?"incumbent":"target",now),presentedFrames:next.count});
     }
     next.media+=step/1000;next.count++;
     next.at+=step/next.element.playbackRate;
@@ -145,6 +145,86 @@ test("a successor that landed behind the incumbent still catches up and switches
     playPair(h,-behind);
     assert.deepEqual(h.failed,[],`${behind} ms behind`);
     assert.equal(h.exposed.length,1);assert.equal(h.target.playbackRate,1);
+  }
+});
+// Measured in WebKit: each MSE element stamps display times on its own clock,
+// days behind the page's and seconds apart between two players.
+const webkitStamps={
+  "both players":(side,now)=>now-(side==="incumbent"?823975600:823980328),
+  "the successor only":(side,now)=>side==="incumbent"?now:now-823980328,
+  "the incumbent only":(side,now)=>side==="incumbent"?now-823975600:now,
+};
+test("players whose display times are on different clocks still meet and switch",()=>{
+  for(const [name,stamp] of Object.entries(webkitStamps)) for(const offset of [-125,-20,0,20,125]){
+    const h=harness({origin:0});h.state.hls={};h.start();
+    playPair(h,offset,{stamp});
+    assert.deepEqual(h.failed,[],`${name}, ${offset} ms`);
+    assert.equal(h.exposed.length,1);assert.equal(h.target.playbackRate,1);
+  }
+});
+test("different display clocks do not hide a real misalignment",()=>{
+  const stamp=webkitStamps["both players"];
+  for(const offset of [-400,400]){
+    const h=harness({origin:0});h.state.hls={};h.start();
+    playPair(h,offset,{stamp});
+    assert.equal(h.exposed.length,0,`${offset} ms`);assert.equal(h.failed.length,1);
+    const reported=Number(/offset_ms=(-?\d+)/.exec(h.failed[0])[1]);
+    assert.ok(Math.abs(reported-offset)<=42,`reports the real offset, not the clocks': ${reported}`);
+  }
+});
+// The same players on a 60 Hz page. At each refresh an element shows the latest
+// frame its clock has reached, so a callback runs up to a refresh late. `lagMs`
+// puts the successor's picture behind its own clock. Returns how far the
+// successor's picture really was from the incumbent's when the switch ended.
+function playOnRefreshes(h,offsetMs,{phase=0,targetPhase=0,rate=1,lagMs=0,fps=24}={}){
+  const refresh=1000/60,step=1/fps,start=17.75;
+  const side=(name,element,position,lag)=>({name,element,position,lag,shown:-1});
+  const incumbent=side("incumbent",h.incumbent,start+phase/1000,0);
+  const target=side("target",h.target,start+(phase+targetPhase+offsetMs)/1000,lagMs/1000);
+  let now=0;
+  while(now<800&&!h.exposed.length&&!h.failed.length){
+    for(const s of [incumbent,target]){
+      if(h.exposed.length||h.failed.length) break;
+      s.element.currentTime=s.position;
+      const frame=Math.floor((s.position-s.lag)/step+1e-6);
+      if(frame<=s.shown) continue;
+      s.shown=frame;
+      const entry=s.element.callbacks.entries().next().value;
+      if(!entry) continue;
+      s.element.callbacks.delete(entry[0]);
+      entry[1](now,{mediaTime:frame*step,expectedDisplayTime:webkitStamps["both players"](s.name,now),presentedFrames:frame});
+    }
+    if(h.exposed.length||h.failed.length) break;
+    for(const s of [incumbent,target]) s.position+=refresh*s.element.playbackRate/1000;
+    h.advance(refresh);now+=refresh;
+  }
+  const real=(target.position-target.lag-incumbent.position)*1000;
+  if(!h.exposed.length&&!h.failed.length) h.deadline();
+  return real;
+}
+// In WebKit both players' clocks were steady to about 1 ms, and no picture
+// lagged its clock beyond the refresh, so here the limit is exactly one frame.
+test("late frame callbacks never let a picture more than one frame out take over",()=>{
+  for(const fps of [24,30,60]) for(const rate of [1,2]){
+    let switched=0,starts=0;
+    for(let offset=-240;offset<=240;offset+=8) for(const [phase,targetPhase] of [[0,0],[5,3],[9,11],[14,6]]){
+      const h=harness({origin:0,rate});h.state.hls={};h.start();starts++;
+      const real=playOnRefreshes(h,offset,{phase,targetPhase,rate,fps});
+      if(!h.exposed.length) continue;
+      switched++;
+      assert.ok(Math.abs(real)<=1000/fps+1,
+        `${fps} fps, ${offset} ms, phases ${phase}/${targetPhase}, rate ${rate}: ${real} ms out when shown`);
+    }
+    assert.ok(switched>=starts*0.95,`${fps} fps, rate ${rate}: ${switched} of ${starts} still switch`);
+  }
+});
+test("a picture far behind its own clock cannot take over on the clock's word",()=>{
+  for(const lagMs of [60,80,120,200]) for(const phase of [0,4,8,12]){
+    const h=harness({origin:0});h.state.hls={};h.start();
+    const real=playOnRefreshes(h,0,{phase,lagMs});
+    // Delivery is known to a refresh, so that is how far past a frame it can be.
+    if(h.exposed.length) assert.ok(Math.abs(real)<=1000/24+1000/60,
+      `${lagMs} ms behind, phase ${phase}: ${real} ms out when shown`);
   }
 });
 test("a refused frame rendezvous reports which side was ahead",()=>{

@@ -1057,6 +1057,8 @@ struct EncoreSharedPlayerScreen: View {
         case .reveal: revealFromRemote()
         case .focusRow, .activate, .menuFocus, .ignore: return false
         case .focusMarkerOrIgnore: break
+        // SUBTITLE-REPLAY: not built for the shared-library player yet (docs/clients/SUBTITLE-REPLAY.md §5)
+        case .replay: return false
         case .focusTransport: focusTransport()
         case .togglePlay: togglePlay()
         case .skip:

@@ -738,6 +738,19 @@ struct PlurxAPI {
         }
     }
 
+    /// One text subtitle track of a file as WebVTT.
+    func subtitleText(context: PlaybackFileContext, trackIndex: Int) async throws -> String {
+        guard let url = makeURL(try context.apiPath("subs/\(trackIndex).vtt")) else { throw APIError.badURL }
+        var request = URLRequest(url: url)
+        Session.shared.authorize(&request)
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await session.data(for: request) }
+        catch { throw Self.transportError(from: error) }
+        try Self.check(response, data: data)
+        return String(decoding: data, as: UTF8.self)
+    }
+
     /// Which scrub preview tiles this server has for a file.
     func scrubManifest(context: PlaybackFileContext) async throws -> ScrubManifest {
         try await get(try context.apiPath("scrub-previews"))

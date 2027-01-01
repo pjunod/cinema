@@ -1,0 +1,34 @@
+# Stop during a join left full screen black, with no controls and no way out.
+[[fixes]]
+id = "apple.channel-full-screen-closes-with-nothing-playing"
+commits = ["ecab6527eaa0011580c00c5999b58bd3c2b800c6"]
+source = "clients/apple/Sources/EncoreChannelsTouch.swift"
+source_anchor = "emptyFullScreen"
+test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
+test_anchor = "func testStoppingAJoinInFullScreenClosesIt()"
+
+# An error of the channel being left ended the join to the next one.
+[[fixes]]
+id = "android.channel-join-outlives-the-old-pictures-error"
+commits = ["99bebacbb0ae83498c0e3f15fc10f5d954c1422b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/LibraryChannelPlayer.kt"
+source_anchor = "override fun onPlayerError"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/LibraryChannelRequestsTest.kt"
+test_anchor = "fun anErrorOfTheOldPictureDoesNotEndTheJoinThatReplacesIt()"
+
+# Stop while a channel change gave back the last session let the new channel start.
+[[fixes]]
+id = "apple.channel-stop-while-the-last-session-ends"
+commits = ["80666c6fcdb5a949af3506a1ab52cc51d4610d36"]
+source = "clients/apple/Sources/LibraryChannels.swift"
+source_anchor = "// Stopped or tuned again meanwhile, and that has the new session to end."
+test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
+test_anchor = "func testAStopWhileTheLastSessionIsGivenBackStartsNothing()"
+
+[[fixes]]
+id = "android.channel-stop-while-the-last-session-ends"
+commits = ["b2a6cdd414576ffbfbbaf73576fa4c79c2ca5184"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/LibraryChannelPlayer.kt"
+source_anchor = "// Stopped or tuned again meanwhile, and that has the new session to end."
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/LibraryChannelRequestsTest.kt"
+test_anchor = "fun aStopWhileTheLastSessionIsGivenBackStartsNothing()"

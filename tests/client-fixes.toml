@@ -418,7 +418,7 @@ test_anchor = "func testAJoinThePlayerMadeByItselfFailsInThePicturesPlace()"
 id = "apple.channel-retry-is-the-main-action"
 commits = ["054762f288f909168d82634715211afe6796e3bc"]
 source = "clients/apple/Sources/EncoreChannelsTouch.swift"
-source_anchor = "control(\"channel-retry\", \"Try again\", \"arrow.clockwise\", primary: true, stacked: false)"
+source_anchor = "{ Task { await state.watch(failure.channel, controller: controller) } }\n                .button(EncoreLiveTouchActionStyle(primary: true))"
 test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
 test_anchor = "func testAProgrammeThatCannotPlay()"
 
@@ -436,7 +436,7 @@ test_anchor = "func testTryAgainHeldFromABusyPageStillAsksOnceThePageIsReady()"
 id = "apple.phone-channel-guide-under-more"
 commits = ["935b6f1b2309d2b4d727cbfd1afc9a18f835abc4"]
 source = "clients/apple/Sources/EncoreChannelsTouch.swift"
-source_anchor = "private var guideInMore: Bool { embedded }"
+source_anchor = "guideOpen: embedded ? guideOpen : nil"
 test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
 test_anchor = "func testChannels()"
 
@@ -4288,7 +4288,7 @@ test_anchor = "testPortraitLiveGuideShowsMultipleChannelsDespiteLegacySchedulePr
 id = "apple.tv-timeline-native-select"
 commits = ["3cf3d19948eccf2efb459adbbdc9f765d6f92db2"]
 source = "clients/apple/Sources/PlayerRemoteAdapter.swift"
-source_anchor = "Button { timelineHold?.cancel(); dispatch(.select) } label: { content }"
+source_anchor = "if enclosingSelectHold?.deliversTap() ?? true { dispatch(.select) }"
 test = "clients/apple/UITests/TVPlaybackNavigationTests.swift"
 test_anchor = "testLocalMovieTimelineSelectCommitsForwardAndBackwardPreview"
 

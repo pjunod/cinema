@@ -47,6 +47,7 @@ const rowFor = (id) => {
   return row;
 };
 const WEB_ELEMENT_FOR_ITEM = {
+  replay: null, // ten-foot only; the web draws no replay button
   skip_back_30: "pbback30",
   skip_back: "pbback",
   play_pause: "pbplay",

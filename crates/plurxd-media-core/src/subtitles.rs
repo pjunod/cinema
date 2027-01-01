@@ -3164,7 +3164,7 @@ const FLIGHT_ADMISSION_WAIT: Duration = Duration::from_secs(5);
 /// The admission a flight's ffmpeg steps take their thread from, scoped by
 /// the flight's own task around its extractor. Task-local because the
 /// extractor closures are the callers' own. Whole-track flights, playhead
-/// windows and [`with_companion_steps`] scope it; elsewhere (tests, tools)
+/// windows, [`with_companion_steps`] and [`with_viewer_steps`] scope it; elsewhere (tests, tools)
 /// there is none and a step runs unadmitted.
 #[derive(Clone)]
 struct FlightThreads {
@@ -3187,12 +3187,31 @@ pub async fn with_companion_steps<T>(
     wait: Duration,
     work: impl Future<Output = T>,
 ) -> T {
+    with_steps(admission, wait, false, work).await
+}
+
+/// [`with_companion_steps`] for work a viewer is waiting for: background work
+/// gives way to it, and another viewer's wait does not shut it out.
+pub(crate) async fn with_viewer_steps<T>(
+    admission: crate::subtitle_source::FlightAdmission,
+    wait: Duration,
+    work: impl Future<Output = T>,
+) -> T {
+    with_steps(admission, wait, true, work).await
+}
+
+async fn with_steps<T>(
+    admission: crate::subtitle_source::FlightAdmission,
+    wait: Duration,
+    foreground: bool,
+    work: impl Future<Output = T>,
+) -> T {
     let threads = FlightThreads {
         claim: FlightClaim {
             admission,
-            foreground: false,
+            foreground,
         },
-        flight: Arc::new(Extraction::new(false)),
+        flight: Arc::new(Extraction::new(foreground)),
         wait,
     };
     FLIGHT_THREADS.scope(threads, work).await

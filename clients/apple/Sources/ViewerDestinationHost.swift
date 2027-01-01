@@ -826,6 +826,7 @@ private final class SwiftUITabChromeState: ObservableObject {
     #endif
 
     #if os(tvOS)
+    private let pageEntry = TabPageEntry()
     /// Tabs whose tab-bar band this object cancelled, so leaving Marquee
     /// restores exactly those and touches nothing else.
     private var cancelledBands: Set<ObjectIdentifier> = []
@@ -895,6 +896,8 @@ private final class SwiftUITabChromeState: ObservableObject {
                     appliedFocusRequest = nil
                     #if os(iOS)
                     appliedTint = nil
+                    #else
+                    pageEntry.watch(tabController)
                     #endif
                 }
                 scheduleUpdate()
@@ -956,6 +959,61 @@ private final class SwiftUITabChromeState: ObservableObject {
         appliedLayout = configuration.layout
     }
 }
+
+#if os(tvOS)
+/// Select on a tab moves focus into its page. While the page is still being
+/// put up it holds nothing to focus. The system keeps the press but does not
+/// look again when the page is ready, and the remote stays on the tab. This
+/// has it look again until the page takes focus.
+@MainActor
+private final class TabPageEntry: NSObject, UIGestureRecognizerDelegate {
+    private weak var tabs: UITabBarController?
+    private weak var watched: UITabBar?
+    private var looking: Task<Void, Never>?
+    private lazy var select: UITapGestureRecognizer = {
+        let recognizer = UITapGestureRecognizer(target: self, action: #selector(selectPressed))
+        recognizer.allowedPressTypes = [NSNumber(value: UIPress.PressType.select.rawValue)]
+        recognizer.cancelsTouchesInView = false
+        recognizer.delegate = self
+        return recognizer
+    }()
+
+    func watch(_ controller: UITabBarController) {
+        looking?.cancel()
+        watched?.removeGestureRecognizer(select)
+        tabs = controller
+        watched = controller.tabBar
+        controller.tabBar.addGestureRecognizer(select)
+    }
+
+    /// The tab bar answers the press itself; this only sees it pass.
+    func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+
+    @objc private func selectPressed() {
+        looking?.cancel()
+        guard let tabs, let tab = focusedTab(in: tabs) else { return }
+        looking = Task { [weak self] in
+            // Two seconds: a page with nothing to focus keeps the tab.
+            let end = Date().addingTimeInterval(2)
+            while true {
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                guard Date() < end else { return }
+                // Focus is in the page, or the viewer went to another tab.
+                guard let self, let tabs = self.tabs, self.focusedTab(in: tabs) === tab else { return }
+                tabs.setNeedsFocusUpdate()
+                tabs.updateFocusIfNeeded()
+                // It is in: a Back right after belongs to the viewer.
+                guard self.focusedTab(in: tabs) === tab else { return }
+            }
+        }
+    }
+
+    private func focusedTab(in tabs: UITabBarController) -> UIFocusItem? {
+        guard let item = UIFocusSystem.focusSystem(for: tabs)?.focusedItem, tabs.tabBar.contains(item) else { return nil }
+        return item
+    }
+}
+#endif
 
 @available(iOS 18.0, tvOS 18.0, *)
 private struct SwiftUITabChromeProbe: UIViewControllerRepresentable {
