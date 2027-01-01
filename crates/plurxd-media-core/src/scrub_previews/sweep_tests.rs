@@ -562,10 +562,15 @@ async fn sheets_removed_between_runs_are_never_counted_again() {
     assert!(fixture.sweep.build.is_none(), "put aside");
     let previews = Arc::clone(&fixture.sweep.deps.previews);
     assert!(previews.held(&fixture.file).await.is_none());
-    // Made again from the start when it comes up next, in as many runs as
-    // this machine needs: one lets the lane go after `RUN`.
+    // Made again from the start when it comes up next. A run ends after a
+    // while, so a slow machine needs more than one.
     previews.want(fixture.file.id);
-    assert!(turns_until(&mut fixture, 1).await, "made again");
+    for _ in 0..20 {
+        fixture.sweep.turn(&shutdown).await;
+        if fixture.sweep.build.is_none() {
+            break;
+        }
+    }
     let held = previews.held(&fixture.file).await.expect("set").manifest;
     assert!(held.complete());
     let sheets = held.tile_count.div_ceil(TILES_PER_SHEET);

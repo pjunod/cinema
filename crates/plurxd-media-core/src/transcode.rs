@@ -882,6 +882,8 @@ pub struct TranscodeManager {
     /// FFprobe build rather than to a mutable pathname.
     decode_facts: Arc<crate::decode_facts::DecodeFactCache>,
     decode_probe_identity: crate::system_info::DecodeProbeBinding,
+    /// Scan checks still running, shared by every start of the same source.
+    source_scans: manager_source_scans::SourceScans,
     candidate_production_proofs: Arc<crate::vodencode::CandidateProductionProofs>,
     /// Whole-track packet censuses this process has already proved.
     #[cfg(unix)]
@@ -1417,6 +1419,8 @@ mod manager_produce;
 mod manager_publication;
 #[path = "transcode/manager/rolling_retained.rs"]
 mod manager_rolling_retained;
+#[path = "transcode/manager/source_scans.rs"]
+mod manager_source_scans;
 #[path = "transcode/manager/start.rs"]
 mod manager_start;
 // split: end manager
