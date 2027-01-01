@@ -564,13 +564,13 @@ Implements the endpoint set the Kodi-family clients actually use: `/identity`,
 `/library`, `/library/sections`, `/library/sections/{id}/all`,
 `/library/metadata/...`, `/photo/:/transcode`, part serving, `/:/timeline`,
 `/:/scrobble`, `/:/unscrobble`, `/search` and `/hubs/search` — and nothing
-else, not even `/:/progress` or `/playlists`. Responses are XML
+else. Responses are XML
 `MediaContainer`; content negotiation is not implemented. `X-Plex-Token`
 values are plurx tokens. The façade never contacts plex.tv (REQ-PLEX-3); plex.tv *emulation* for
-Infuse/official apps is deferred Tier 2 (see [CLIENTS.md](CLIENTS.md) §3).
+Infuse/official apps is deferred Tier 2 ([CLIENTS.md](CLIENTS.md) §3).
 
-[Plex source connector](features/PLEX-SOURCE-CONNECTOR-PLAN.md) (REQ-PLEX-4):
-Shared Libraries from Plex.
+Shared Libraries from Plex: [source connector](features/PLEX-SOURCE-CONNECTOR-PLAN.md)
+(REQ-PLEX-4).
 
 **Jellyfin-compat façade** (Tier 3, off by default) — the same idea for two
 pinned clients, Infuse and Jellyfin for Android TV: a `/jellyfin` route group
