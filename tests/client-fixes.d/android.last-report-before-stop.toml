@@ -1,0 +1,8 @@
+# A replaced session's "the viewer has switched" report was sometimes dropped when its pump ran on another thread.
+[[fixes]]
+id = "android.last-report-before-stop"
+commits = ["a5d8d78c266ae4fc35be494be409e2a8802dd660"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackControlReporter.kt"
+source_anchor = "// The new pump starts in the same critical section, after the value it"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackControlReporterTest.kt"
+test_anchor = "fun `a pump that runs at once still sends what the teardown handed over`() = runTest {"
