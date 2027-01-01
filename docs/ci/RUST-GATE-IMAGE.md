@@ -50,7 +50,7 @@ after another on one thread. Over ten gates on 2026-12-30 they took 308 s and
 302 s at the median, in turn, with two Cargo jobs and mostly one CPU busy.
 `scripts/run-together` runs them at the same time.
 
-- **Same memory rule.** The two share `CARGO_BUILD_JOBS`, so in the 16 GiB
+- **Same memory rule.** The two share `CARGO_BUILD_JOBS`, so in the 14 GiB
   container each gets one job: still two compilers at once. Where the budget is
   one job, or is not a positive number, they run in turn.
 - **Both finish and report.** Each one's output is printed whole when it ends.
