@@ -1292,7 +1292,7 @@ fn a_late_runway_is_prepared_again_with_a_longer_head_start() {
     let longest = run.private_runway_lead_ms();
     assert_eq!(longest, 28_000);
     assert!(
-        u128::try_from(longest).unwrap()
+        u128::try_from(longest).expect("a positive lead")
             < super::super::preparation::PREPARATION_PRIME_BUDGET.as_millis()
     );
     let outcome = run.finish_staging(late);

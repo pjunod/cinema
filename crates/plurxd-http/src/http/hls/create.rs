@@ -196,6 +196,84 @@ pub(super) struct AdaptiveOriginPrepared {
     _reply_permit: Option<plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit>,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl AdaptiveOriginPrepared {
+    /// A worker's verified answer to a request no store holds, so its adoption
+    /// is refused only once the origin has accepted the answer itself.
+    pub(super) fn unclaimed_for_test(
+        preview: RemoteStartResponse,
+        principal: plurx_core::playback_principal::PlaybackPrincipal,
+        worker_node_id: &str,
+    ) -> Self {
+        use plurx_core::store::adaptive_resource_attempts::{
+            AttemptClaim, AttemptKey, MutationContext, RequestBinding, RequestKey, WorkerBinding,
+        };
+        let id = uuid::Uuid::new_v4;
+        let key = RequestKey {
+            request_id: format!("deferred-fel:{}", id()),
+            request_incarnation_id: id(),
+        };
+        let worker_instance_id = id();
+        Self {
+            prepared_window_ms: Some((0, 1)),
+            claim: AttemptClaim {
+                context: MutationContext {
+                    operation_id: id(),
+                    expected_request_sequence: 0,
+                    expected_attempt_sequence: 0,
+                    now_ms: unix_ms(),
+                },
+                binding: RequestBinding {
+                    version: 1,
+                    key: key.clone(),
+                    principal,
+                    request_fingerprint: "a".repeat(64),
+                    playback_id: id().to_string(),
+                    recovery_epoch: id(),
+                    planning_generation: 1,
+                    planning_source_digest: "b".repeat(64),
+                    source_scope: None,
+                    settings_digest: "c".repeat(64),
+                    intent_digest: "d".repeat(64),
+                    original_deadline_ms: unix_ms() + 60_000,
+                    expected_predecessor_incarnation_id: None,
+                    expected_predecessor_owner_epoch: None,
+                    expected_desired_revision: None,
+                },
+                key: AttemptKey {
+                    request: key,
+                    attempt_id: id(),
+                    route_incarnation_id: id(),
+                    session_id: id(),
+                    worker_node_id: worker_node_id.to_owned(),
+                    owner_epoch: 1,
+                    ordinal: 1,
+                },
+                worker_instance_id,
+                serving_generation: 1,
+                domains: vec![worker_node_id.to_owned()],
+            },
+            worker: WorkerBinding {
+                node_id: worker_node_id.to_owned(),
+                worker_instance_id,
+                serving_generation: 1,
+                planning_generation: 1,
+                planning_source_digest: "b".repeat(64),
+                selected_recipe_digest: "e".repeat(64),
+                prepared_handle_digest: "f".repeat(64),
+                held_source_version: None,
+                output_digest: "0".repeat(64),
+                prepared_expires_at_ms: unix_ms() + 60_000,
+            },
+            selected_recipe_json: String::new(),
+            preview_json: String::new(),
+            preview,
+            winner_sequences: None,
+            _reply_permit: None,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn original_adopt_unproven(message: impl Into<String>) -> ApiError {
     ApiError::typed(

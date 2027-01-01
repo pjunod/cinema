@@ -81,15 +81,24 @@ fn peer_request_expiry(claimed: std::time::Instant) -> std::time::Instant {
 const PEER_TRIAL_LATEST_START: std::time::Duration = std::time::Duration::from_secs(2);
 /// Peers asked for one upgrade trial.
 const PEERS_PER_TRIAL: usize = 3;
-/// How long an upgrade whose viewer left its switch waits for them to play on.
+/// How long an upgrade whose viewer left its switch, or reached it before the
+/// picture was rendered, waits for them to play on.
 /// Its first frame was shown long ago. An explicit end of the session removes
 /// it sooner; an abandoned one is dropped at a registration after this.
 const MOVED_VIEWER_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
-fn waiting_window(capacity: &Option<CapacityWait>, viewer_moves: u8) -> std::time::Duration {
+fn waiting_window(
+    capacity: &Option<CapacityWait>,
+    viewer_moves: u8,
+    memory: &SharedCapacityMemory,
+) -> std::time::Duration {
+    let late_runways = memory
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .late_runways;
     if capacity.is_some() {
         CAPACITY_WAIT_RETENTION
-    } else if viewer_moves == 0 {
+    } else if viewer_moves == 0 && late_runways == 0 {
         FIRST_FRAME_WINDOW
     } else {
         MOVED_VIEWER_WINDOW
@@ -755,8 +764,9 @@ fn register_waiting(intent: UpgradeIntent, remote_owner_epoch: Option<i64>) {
             registered,
             capacity,
             viewer_moves,
+            memory,
             ..
-        } => now.duration_since(*registered) < waiting_window(capacity, *viewer_moves),
+        } => now.duration_since(*registered) < waiting_window(capacity, *viewer_moves, memory),
         Entry::AwaitingQualification(_) => true,
         Entry::Skipped { recorded, .. } => {
             now.duration_since(*recorded) < std::time::Duration::from_secs(86_400)
@@ -836,6 +846,7 @@ fn take_waiting(
         remote_owner_epoch,
         capacity,
         viewer_moves,
+        memory,
         ..
     }) = entries.get(session_id)
     else {
@@ -847,7 +858,8 @@ fn take_waiting(
     {
         return None;
     }
-    if capacity.is_none() && registered.elapsed() >= waiting_window(capacity, *viewer_moves) {
+    if capacity.is_none() && registered.elapsed() >= waiting_window(capacity, *viewer_moves, memory)
+    {
         entries.remove(session_id);
         return None;
     }
@@ -2180,7 +2192,9 @@ where
             .unwrap_or(i64::MAX);
     // These clients start their overlap on the offer. Start rendering a
     // future entry early, while it is still ineligible to offer.
-    let prime_lead = if runway_lead && known_fel {
+    // A runway that was already late proves this title renders one, whatever
+    // its scan recorded.
+    let prime_lead = if runway_lead && (known_fel || run.memory().late_runways > 0) {
         run.private_runway_lead_ms().saturating_sub(trial_budget_ms)
     } else {
         0

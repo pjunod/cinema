@@ -316,7 +316,35 @@ async fn the_upgrade_positions_its_trial_and_stage_at_the_viewer_not_the_start()
 /// private runway was rendered and the ordinary picture stayed.
 #[tokio::test]
 async fn an_upgrade_started_before_the_first_exchange_leaves_the_runway_lead() {
-    use plurx_core::scan::dv_title::{DvTitleStats, TitleConstant, TitleElKind};
+    use plurx_core::scan::dv_title::{TitleConstant, TitleElKind};
+    let asked = trial_start_after_late_runways(TitleConstant::Consistent(TitleElKind::Fel), 0).await;
+    assert!(
+        (12.0..20.0).contains(&asked),
+        "the trial's 8 s budget and the 4 s runway lead: {asked} s"
+    );
+}
+
+/// 2027-01-01: a server rendering near playback speed missed its switch. The
+/// next trial must begin further ahead even where no title scan ever recorded
+/// the enhancement layer: the late runway itself proved there is one.
+#[tokio::test]
+async fn a_trial_after_a_late_runway_starts_further_ahead_without_a_title_scan() {
+    use plurx_core::scan::dv_title::TitleConstant;
+    let asked = trial_start_after_late_runways(TitleConstant::Unknown, 1).await;
+    assert!(
+        (20.0..28.0).contains(&asked),
+        "one more trial budget than the first attempt's 12 s: {asked} s"
+    );
+}
+
+/// Where, in seconds ahead of a viewer at the film's start, a trial begins
+/// once `late` earlier ones had their runway rendered too late.
+async fn trial_start_after_late_runways(
+    el_kind: plurx_core::scan::dv_title::TitleConstant<plurx_core::scan::dv_title::TitleElKind>,
+    late: u8,
+) -> f64 {
+    use super::preparation::{PreparationStageOutcome, PreparationStageRefusal};
+    use plurx_core::scan::dv_title::{DvTitleStats, TitleConstant};
     let dir = crate::test_tempdir().expect("state dir");
     let playback = unique_playback_id("upgrade-unnamed-client");
     let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
@@ -337,7 +365,7 @@ async fn an_upgrade_started_before_the_first_exchange_leaves_the_runway_lead() {
         max_l1_pq: Some(2_000),
         mastering_luminance: TitleConstant::Unknown,
         mastering_primaries: TitleConstant::Unknown,
-        el_kind: TitleConstant::Consistent(TitleElKind::Fel),
+        el_kind,
     };
     let mut probe = plurx_core::domain::ProbeResult {
         duration_ms: file.duration_ms,
@@ -381,6 +409,14 @@ async fn an_upgrade_started_before_the_first_exchange_leaves_the_runway_lead() {
         network_prior: None,
         incumbent_receipt: None,
     });
+    for _ in 0..late {
+        let (intent, run) = super::processed_upgrade::take_on_first_frame(user_id, &session_id)
+            .expect("the upgrade runs");
+        let outcome = run.finish_staging(PreparationStageOutcome::Refused(
+            PreparationStageRefusal::FelRunwayLate,
+        ));
+        super::processed_upgrade::finish_upgrade_run(intent, run, outcome);
+    }
     let (intent, run) = super::processed_upgrade::take_on_first_frame(user_id, &session_id)
         .expect("the first frame takes the upgrade");
     let asked = std::sync::Mutex::new(None);
@@ -396,10 +432,7 @@ async fn an_upgrade_started_before_the_first_exchange_leaves_the_runway_lead() {
     .await;
     assert_eq!(outcome, "declined");
     let asked = asked.lock().expect("asked").expect("the trial was reached");
-    assert!(
-        (12.0..20.0).contains(&asked),
-        "the trial's 8 s budget and the 4 s runway lead: {asked} s"
-    );
+    asked
 }
 
 /// The exchange that names the client also decides whether its runway may be
@@ -1762,17 +1795,21 @@ async fn a_claim_closed_mid_trial_drops_the_retried_trial() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
-/// Exercise the actual staging/reservation and announcement boundary. The
-/// optional processing facts are the root owner's input to this boundary;
-/// descriptive candidates and requested destinations are deliberately identical
-/// in the negative case and cannot replace that input.
-async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) {
-    use super::preparation::{
-        AcceptedAsk, PreparationPurpose, PreparationStageOutcome, StagedProcessingDelivery,
-        StagedSuccessorIds,
-    };
+struct ProcessedStage {
+    _dir: tempfile::TempDir,
+    fixture: HlsDeliveryFixture,
+    session: String,
+    route: MediaSessionRoute,
+    source: plurx_core::domain::MediaFile,
+    caps: plurx_core::playback::DeviceCaps,
+    processed: crate::transcode::SessionRequest,
+}
+
+/// A Profile 7 title with E-AC-3 and text subtitles, an ordinary incumbent,
+/// and the processed successor's request: its soundtrack is encoded to AAC.
+async fn processed_stage(profile81: bool) -> ProcessedStage {
     use plurx_core::playback::candidate::{CandidateId, CandidateRoute, QualityCandidate};
-    use plurx_core::transcode::{OutputGrade, dv_processing::DvDestination};
+    use plurx_core::transcode::{dv_processing::DvDestination, OutputGrade};
     let dir = crate::test_tempdir().expect("state dir");
     let playback = unique_playback_id("staged-processing-delivery");
     let (fixture, session, route) = staging_fixture_for_playback(dir.path(), &playback).await;
@@ -1816,6 +1853,15 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
                     language: None,
                     title: None,
                     default: true,
+                }],
+                subtitle_streams: vec![plurx_core::domain::SubtitleStream {
+                    index: 0,
+                    codec: "subrip".into(),
+                    language: Some("eng".into()),
+                    title: None,
+                    default: false,
+                    forced: false,
+                    hearing_impaired: false,
                 }],
                 ..Default::default()
             },
@@ -1900,6 +1946,37 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         candidate_context: Some(Box::new(context)),
         ..staged_candidate_request()
     };
+    ProcessedStage {
+        _dir: dir,
+        source: source.clone(),
+        fixture,
+        session,
+        route,
+        caps,
+        processed,
+    }
+}
+
+/// Exercise the actual staging/reservation and announcement boundary. The
+/// optional processing facts are the root owner's input to this boundary;
+/// descriptive candidates and requested destinations are deliberately identical
+/// in the negative case and cannot replace that input.
+async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) {
+    use super::preparation::{
+        AcceptedAsk, PreparationPurpose, PreparationStageOutcome, StagedProcessingDelivery,
+        StagedSuccessorIds,
+    };
+    use plurx_core::playback::candidate::{CandidateId, CandidateRoute};
+    let ProcessedStage {
+        _dir,
+        fixture,
+        session,
+        route,
+        source,
+        caps,
+        processed,
+    } = processed_stage(profile81).await;
+    let source = &source;
     fixture
         .state
         .transcode
@@ -2154,6 +2231,213 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
             profile81
         );
         assert_eq!(projected["effective_processing"]["fel_contributed"], true);
+    }
+}
+
+const STAGED_FEL: super::preparation::StagedProcessingDelivery =
+    super::preparation::StagedProcessingDelivery {
+        dolby_vision_profile: Some(8),
+        fel: Some(true),
+        may_wait_for_private_runway: false,
+        viewer: None,
+    };
+
+fn staged_ask(
+    platform: Option<crate::playback_control::ClientPlatform>,
+) -> super::preparation::AcceptedAsk {
+    super::preparation::AcceptedAsk {
+        platform,
+        prepared_proof: None,
+        film_time_ms: STAGED_ACCEPTED_FILM_TIME_MS,
+        desired_digest: None,
+        planning_cancellation: None,
+        planning_registration: None,
+        quality_intent: None,
+    }
+}
+
+/// What the worker that verified `stage`'s FEL says it will deliver.
+fn verified_fel_preview(
+    stage: &ProcessedStage,
+    session_id: &str,
+) -> crate::media_sessions::RemoteStartResponse {
+    crate::media_sessions::RemoteStartResponse {
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
+        processed_dv_profile: Some(8),
+        processed_fel: Some(true),
+        hdr10plus_carried: Some(false),
+        hdr10plus_generated: Some(false),
+        retained_output: None,
+        audio_delivery: stage.processed.audio_delivery.clone(),
+        session_id: session_id.to_owned(),
+        playlist_url: format!("/api/v1/hls/{session_id}/index.m3u8"),
+        duration_ms: stage.source.duration_ms,
+        start_seconds: STAGED_ACCEPTED_FILM_TIME_MS as f64 / 1_000.0,
+        media_origin_seconds: 0.0,
+        target_height: 2160,
+        kind: crate::transcode::SessionKind::Transcode { height: 2160 },
+        encoder: "fixture".into(),
+        grade: plurx_core::transcode::OutputGrade::Hdr10,
+        vod: true,
+        control_lease_timeout_ms: crate::playback_control::VOD_LEASE_TIMEOUT_MS,
+        activation_generation: Some(1),
+    }
+}
+
+/// 2027-01-01: the worker compared the staged playlist with its own bare one,
+/// so it would have refused every successor staged for an Apple or an Android
+/// client. Each response here is the one real staging writes.
+#[tokio::test]
+async fn a_peer_accepts_the_fel_response_staged_for_each_kind_of_client() {
+    use super::preparation::{PreparationPurpose, PreparationStageOutcome, StagedSuccessorIds};
+    use crate::playback_control::ClientPlatform;
+    use crate::transcode::session_description::deferred_fel_stage_mismatch;
+    for (platform, native_master, query) in [
+        (ClientPlatform::Web, false, ""),
+        (ClientPlatform::Android, false, "?native=2"),
+        (ClientPlatform::Apple, true, "?native=2&acquisition_start_ms="),
+    ] {
+        let mut stage = processed_stage(true).await;
+        if native_master {
+            let mut response: serde_json::Value =
+                serde_json::from_str(&stage.route.response_json).expect("incumbent response");
+            response[super::PREPARED_PLAYLIST_SHAPE_FIELD] = super::PREPARED_SUBTITLE_SHAPE.into();
+            response[super::PREPARED_SUBTITLE_CATALOG_FIELD] = serde_json::json!(
+                super::PreparedSubtitleCatalog::capture(&stage.source).expect("text subtitles")
+            );
+            stage.route.response_json = response.to_string();
+        }
+        let ids = StagedSuccessorIds::mint();
+        let (incarnation, session) = (ids.incarnation_id.clone(), ids.session_id.clone());
+        let outcome = super::preparation::stage_prepared_successor_with_delivery_as(
+            &stage.fixture.state,
+            &stage.session,
+            &stage.route,
+            &staged_predecessor_recipe(&stage.route),
+            &stage.processed,
+            Some(&stage.source),
+            &stage.fixture.state.node_id,
+            PreparationPurpose::SelectionChange,
+            staged_ask(Some(platform)),
+            false,
+            ids,
+            Some(STAGED_FEL),
+            None,
+        )
+        .await;
+        assert_eq!(outcome, PreparationStageOutcome::Staged, "{platform:?}");
+        let staged = stage
+            .fixture
+            .store
+            .media_session_route_by_incarnation(&incarnation)
+            .await
+            .expect("route read")
+            .expect("staged successor");
+        let recipe: RemoteStartRequest =
+            serde_json::from_str(&staged.recipe_json).expect("staged recipe");
+        let mut response: serde_json::Value =
+            serde_json::from_str(&staged.response_json).expect("staged response");
+        assert!(
+            response["playlist_url"]
+                .as_str()
+                .expect("playlist")
+                .starts_with(&format!("/api/v1/hls/{session}/index.m3u8{query}")),
+            "{platform:?}: {response}"
+        );
+        // The marker only a peer's stage carries.
+        response["deferred_fel_stage"] = true.into();
+        let mismatch = |response: &serde_json::Value| {
+            deferred_fel_stage_mismatch(
+                &response.to_string(),
+                &verified_fel_preview(&stage, &session),
+                recipe.candidate_id,
+                crate::playback_control::ControlBootstrap::new(
+                    &session,
+                    &incarnation,
+                    1,
+                    crate::playback_control::VOD_LEASE_TIMEOUT_MS,
+                ),
+                &stage.source,
+                None,
+            )
+        };
+        assert_eq!(mismatch(&response), None, "{platform:?}: {response}");
+        let mut silent = response.clone();
+        silent["delivered_audio"] = serde_json::Value::Null;
+        assert_eq!(mismatch(&silent), Some("audio"));
+        response["playlist_url"] = format!("/api/v1/hls/{session}/master.m3u8").into();
+        assert_eq!(mismatch(&response), Some("playlist"));
+    }
+}
+
+/// 2027-01-01: a peer's verified FEL was thrown away because its AAC
+/// soundtrack was not the incumbent's E-AC-3. Only an unbuilt successor's
+/// muxed fallback has to match.
+#[tokio::test]
+async fn staging_a_peers_fel_does_not_refuse_its_soundtrack() {
+    use super::preparation::{
+        DeferredFelStage, PreparationPurpose, PreparationStageOutcome, PreparationStageRefusal,
+        StagedSuccessorIds,
+    };
+    use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+    for (peer, refusal) in [
+        (false, PreparationStageRefusal::AudioConfigurationChanged),
+        // No store holds this request, so the worker cannot be reached: the
+        // origin got past its own checks and asked for the adoption.
+        (true, PreparationStageRefusal::ReservationRefused),
+    ] {
+        let mut stage = processed_stage(true).await;
+        stage.processed.split_audio = true;
+        let mut predecessor = staged_predecessor_recipe(&stage.route);
+        predecessor.request.audio_index = Some(2);
+        predecessor.request.audio_delivery = Some(AudioDelivery {
+            source_index: None,
+            action: AudioAction::Copy {
+                codec: "eac3".into(),
+                channels: 6,
+            },
+            downmix: None,
+            reason: "copied".into(),
+        });
+        let ids = StagedSuccessorIds::mint();
+        let deferred = peer.then(|| DeferredFelStage {
+            recipe_json: serde_json::to_string(&predecessor).expect("recipe"),
+            request_fingerprint: "a".repeat(64),
+            cancellation_key: "b".repeat(64),
+            desired_revision: None,
+            duration_ms: stage.source.duration_ms.expect("duration"),
+            owner_epoch: 1,
+            #[cfg(target_os = "linux")]
+            prepared: super::create::AdaptiveOriginPrepared::unclaimed_for_test(
+                verified_fel_preview(&stage, &ids.session_id),
+                stage.route.principal.clone(),
+                "peer",
+            ),
+            #[cfg(target_os = "linux")]
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        });
+        let outcome = super::preparation::stage_prepared_successor_with_delivery_as(
+            &stage.fixture.state,
+            &stage.session,
+            &stage.route,
+            &predecessor,
+            &stage.processed,
+            Some(&stage.source),
+            "peer",
+            PreparationPurpose::SelectionChange,
+            staged_ask(None),
+            peer,
+            ids,
+            Some(STAGED_FEL),
+            deferred.as_ref(),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            PreparationStageOutcome::Refused(refusal),
+            "from a peer: {peer}"
+        );
     }
 }
 
