@@ -9,6 +9,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import tv.plurx.app.data.CreateSessionReq
 import tv.plurx.app.data.HlsStart
+import tv.plurx.app.data.RefusalException
 import tv.plurx.app.data.StartupAllowance
 
 /** Client-owned bound for repeated stall reopens at one resolved rung. */
@@ -173,7 +174,7 @@ internal class SessionCreateCoordinator(
         body: CreateSessionReq,
         isCurrent: () -> Boolean = { true },
     ): HlsStart? = createMutex.withLock {
-        if (isCurrent()) retainIfCurrent(callCreate(body), isCurrent) else null
+        if (isCurrent()) retainIfCurrent(createOnce(body), isCurrent) else null
     }
 
     private fun retainIfCurrent(hls: HlsStart, isCurrent: () -> Boolean): HlsStart? =
@@ -199,6 +200,14 @@ internal class SessionCreateCoordinator(
         }
     }
 
+    /** A create nobody asks again: a session its refusal still owes is ended here. */
+    private suspend fun createOnce(body: CreateSessionReq): HlsStart = try {
+        callCreate(body)
+    } catch (refusal: RefusalException) {
+        refusal.pendingSessionId?.let(releaseSession)
+        throw refusal
+    }
+
     /**
      * M5 addition 1 — the create "not yet" retry
      * (PLAYBACK-SURFACE-CONTRACT.md §3.3 row 6, implementation plan §4.6).
@@ -216,6 +225,10 @@ internal class SessionCreateCoordinator(
      * * a newer intent ends it: [isCurrent] is re-asked before every attempt,
      *   after every failure, and the sleep between attempts is cancelled with
      *   the coroutine that is waiting on it.
+     *
+     * A refusal can name a session the server started for this request and has
+     * not handed over. It belongs to this sequence until a retry returns it;
+     * however else the sequence ends, it is released.
      *
      * `null` means "this sequence produced nothing you should attach", and it
      * is NOT a failure the caller should surface: either a newer intent owns
@@ -275,6 +288,7 @@ internal class SessionCreateCoordinator(
             }
         }
         var outcome: HlsStart? = null
+        val owed = mutableSetOf<String>()
         try {
             var attempt = 0
             attempts@ while (true) {
@@ -294,6 +308,7 @@ internal class SessionCreateCoordinator(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
+                    (failure as? RefusalException)?.pendingSessionId?.let(owed::add)
                     if (!isCurrent() || expired) break@attempts
                     when (val step = createRetryStep(attempt, nowMs() - began, isNotYet(failure))) {
                         is CreateRetryStep.Fail -> throw failure
@@ -312,6 +327,7 @@ internal class SessionCreateCoordinator(
                         }
                     }
                 }
+                started?.session_id?.let(owed::remove)
                 // A session the sequence no longer owns belongs to nobody.
                 if (expired) {
                     started?.session_id?.let(releaseSession)
@@ -328,6 +344,7 @@ internal class SessionCreateCoordinator(
             // over the session it just attached.
             expired = true
             watchdog.cancel()
+            owed.forEach(releaseSession)
         }
         outcome
     }
@@ -339,7 +356,7 @@ internal class SessionCreateCoordinator(
         createMutex.withLock {
             if (!isCurrent()) return@withLock null
             try {
-                retainIfCurrent(callCreate(body), isCurrent)
+                retainIfCurrent(createOnce(body), isCurrent)
             } catch (failure: Throwable) {
                 // Only a bound legacy reopen can fail because its predecessor
                 // disappeared. An ordinary same-recipe repair carries no
@@ -350,7 +367,7 @@ internal class SessionCreateCoordinator(
                 ) throw failure
                 if (!isCurrent()) return@withLock null
                 retainIfCurrent(
-                    callCreate(
+                    createOnce(
                         body.copy(
                             request_id = freshRequestId(),
                             previous_session_id = null,
