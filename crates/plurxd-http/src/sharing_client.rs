@@ -1,12 +1,12 @@
 #[cfg(test)]
 pub(crate) use plurxd_app::sharing_client::test_support::peer_status_refusal;
 pub(crate) use plurxd_app::sharing_client::{
-    valid_poster_revision, CleanupPeerConnection, PageQuery, PeerArtwork, PeerConnection,
+    valid_poster_revision, CleanupPeerConnection, Identity, PageQuery, PeerArtwork, PeerConnection,
     PeerError, PeerFileAsset, SharedVodStatus, SourceEndReceipt, SourcePeerDirect,
     SourcePeerLineage, SourcePeerResource, SourcePeerSession, SourceStatusReceipt, StartRetry,
     StartRetryCode, ARTWORK_REVISION_HEADER, CATALOGUE_BROWSE_FEATURE, ENDPOINTS_HEADER,
-    ENDPOINTS_HEADER_VALUE, GRANT_END_FEATURE, POSTER_REVISION_HEADER, SOURCE_FEATURES,
-    SOURCE_LIVE_RETRY_CODE, START_BUDGET_FEATURE,
+    ENDPOINTS_HEADER_VALUE, GRANT_END_FEATURE, PLAYBACK_LIMITS_FEATURE, PLAYBACK_LIMITS_HEADER,
+    POSTER_REVISION_HEADER, SOURCE_FEATURES, SOURCE_LIVE_RETRY_CODE, START_BUDGET_FEATURE,
 };
 
 #[cfg(test)]

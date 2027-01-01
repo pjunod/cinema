@@ -179,7 +179,11 @@ fn dial_delay(index: usize, count: usize) -> Duration {
         .min(Duration::from_millis(250))
         .saturating_mul(group)
 }
+// T7: C5 grant and decision replies stay closed for unadvertised peers.
+pub const PLAYBACK_LIMITS_FEATURE: &str = "playback_limits_v1";
+pub const PLAYBACK_LIMITS_HEADER: &str = "x-plurx-receiver-limits";
 pub const SOURCE_FEATURES: &[&str] = &[
+    PLAYBACK_LIMITS_FEATURE,
     START_BUDGET_FEATURE,
     GRANT_END_FEATURE,
     CATALOGUE_BROWSE_FEATURE,
@@ -272,6 +276,7 @@ pub struct PeerConnection {
     host: String,
     verified_endpoint: Option<Endpoint>,
     receiver_presentation_affirmed: bool,
+    playback_limits: bool,
 }
 
 // The socket future is dropped before its lifetime guard, including task
@@ -517,6 +522,7 @@ impl PeerConnection {
             host,
             verified_endpoint: None,
             receiver_presentation_affirmed: false,
+            playback_limits: false,
         })
     }
     pub fn receiver_presentation_affirmed(&self) -> bool {
@@ -544,6 +550,7 @@ impl PeerConnection {
         if identity.features.len() > 32 || identity.features.iter().any(|f| f.len() > 64) {
             return Err(PeerError::InvalidResponse);
         }
+        self.playback_limits = identity.supports(PLAYBACK_LIMITS_FEATURE);
         Ok(identity)
     }
     async fn request<T: DeserializeOwned>(
@@ -604,6 +611,11 @@ impl PeerConnection {
             }
             if payload.is_some() {
                 request = request.header(header::CONTENT_TYPE, "application/json");
+            }
+            if self.playback_limits
+                && (path == "/sharing/v1/grant" || matches!(budget, ResponseBudget::Decision))
+            {
+                request = request.header(PLAYBACK_LIMITS_HEADER, "v1");
             }
             if matches!(budget, ResponseBudget::Catalogue) {
                 request = request.header(ARTWORK_REVISION_HEADER, "1");
