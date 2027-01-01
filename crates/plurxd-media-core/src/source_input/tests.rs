@@ -201,6 +201,7 @@ async fn input_with_observer(
         len: bytes.len() as u64,
         mime: "application/octet-stream",
         window_bytes: std::sync::atomic::AtomicUsize::new(window),
+        reader_windows: std::sync::atomic::AtomicBool::new(false),
         read_ceiling: AtomicU64::new(u64::MAX),
         seek_bootstrap: std::sync::OnceLock::new(),
         source_bytes: AtomicU64::new(0),
@@ -314,6 +315,7 @@ async fn companion_read_window_tracks_selected_purpose_at_physical_read() {
         len: bytes.len() as u64,
         mime: "application/octet-stream",
         window_bytes: std::sync::atomic::AtomicUsize::new(SOURCE_WINDOW_MAX),
+        reader_windows: std::sync::atomic::AtomicBool::new(false),
         read_ceiling: AtomicU64::new(u64::MAX),
         seek_bootstrap: std::sync::OnceLock::new(),
         source_bytes: AtomicU64::new(0),
@@ -469,6 +471,138 @@ async fn vod_inputs_sharing_an_avi_source_do_not_spend_the_burst_on_read_ahead()
     );
     input.close_and_wait().await.expect("close source");
     projections.abort();
+}
+
+/// Serve one transport chunk to each reader in turn, as a processed window's
+/// helper and encoder take them, and return the reads issued to storage.
+async fn alternate_readers(
+    input: &SourceInput,
+    bytes: &[u8],
+    starts: &[usize],
+    chunks: usize,
+) -> u64 {
+    let hits = input.observation().cache_hits;
+    for chunk in 0..chunks {
+        for start in starts {
+            let offset = start + chunk * SOURCE_HTTP_CHUNK;
+            let served = read_source(&input.state, offset as u64, (bytes.len() - offset) as u64)
+                .await
+                .expect("alternating read");
+            assert_eq!(served, &bytes[offset..offset + SOURCE_HTTP_CHUNK]);
+            assert!(input.observation().cached_bytes <= SOURCE_WINDOW_MAX);
+        }
+    }
+    (chunks * starts.len()) as u64 - (input.observation().cache_hits - hits)
+}
+
+/// The processed helper and its encoder read one film at different offsets.
+/// Read a transport chunk at a time, each waits a storage round trip per
+/// 256 KiB and misses the window's deadline once the film is uncached.
+#[tokio::test]
+async fn alternating_sequential_readers_each_keep_a_window() {
+    let bytes = (0..12 * 1024 * 1024)
+        .map(|index| (index / 4096 % 251) as u8)
+        .collect::<Vec<_>>();
+    let (input, _file, budget) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
+    let input = input.share_between_sequential_readers();
+    // 256 KiB, 512 KiB, 1 MiB, then 2 MiB at a time.
+    let chunks = 1 + 2 + 4 + 2 * SOURCE_READER_WINDOW / SOURCE_HTTP_CHUNK;
+
+    let reads = alternate_readers(&input, &bytes, &[0, 6 * 1024 * 1024], chunks).await;
+
+    assert_eq!(reads, 2 * 5, "each reader's reads grow to its full window");
+    let served = (2 * chunks * SOURCE_HTTP_CHUNK) as u64;
+    assert_eq!(input.observation().source_bytes, served);
+    assert_eq!(
+        budget.0.load(Ordering::SeqCst),
+        served,
+        "neither reader pays for bytes the other discarded"
+    );
+    input.close_and_wait().await.expect("close source");
+}
+
+/// Opening a container is a run of seeks. Each costs one transport chunk, and
+/// a reader that keeps reading between them keeps its window.
+#[tokio::test]
+async fn a_seeking_reader_costs_one_chunk_and_leaves_the_other_window() {
+    let bytes = vec![5; 12 * 1024 * 1024];
+    let (input, _file, _) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
+    let input = input.share_between_sequential_readers();
+    let chunk = SOURCE_HTTP_CHUNK;
+    let read = async |offset: usize| {
+        read_source(&input.state, offset as u64, (bytes.len() - offset) as u64)
+            .await
+            .expect("reader chunk")
+    };
+    // One reader seeks; the other continues between its seeks.
+    let other = 8 * 1024 * 1024;
+    for step in 0..4 {
+        read(other + step * chunk).await;
+    }
+    let settled = input.observation();
+    for (step, seek) in [0, 4 * 1024 * 1024, 2 * 1024 * 1024]
+        .into_iter()
+        .enumerate()
+    {
+        read(seek).await;
+        read(other + (4 + step) * chunk).await;
+    }
+    let observed = input.observation();
+    assert_eq!(
+        observed.source_bytes - settled.source_bytes,
+        3 * chunk as u64
+    );
+    assert_eq!(observed.cache_hits - settled.cache_hits, 3);
+    input.close_and_wait().await.expect("close source");
+}
+
+/// The processed helper asks for consecutive finite ranges. A range's end is
+/// not a seek: the next one continues the same window.
+#[tokio::test]
+async fn consecutive_ranges_keep_a_readers_window_growth() {
+    const RANGE: usize = 1024 * 1024;
+    let bytes = vec![9; 8 * RANGE];
+    let (input, _file, _) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
+    let input = input.share_between_sequential_readers();
+    let client = reqwest::Client::new();
+    for range in 0..4 {
+        let start = range * RANGE;
+        let response = client
+            .get(input.url())
+            .header("range", format!("bytes={start}-{}", start + RANGE - 1))
+            .send()
+            .await
+            .expect("helper range");
+        assert_eq!(response.bytes().await.expect("range body").len(), RANGE);
+    }
+    let observed = input.observation();
+    assert_eq!(observed.source_bytes, 4 * RANGE as u64);
+    let frames = (4 * RANGE / SOURCE_HTTP_CHUNK) as u64;
+    assert_eq!(
+        frames - observed.cache_hits,
+        3 + 3,
+        "three reads while the window grows, then one per range"
+    );
+    input.close_and_wait().await.expect("close source");
+}
+
+/// More readers than windows still get the right bytes within the same
+/// buffer, a transport chunk at a time.
+#[tokio::test]
+async fn a_third_reader_stays_within_the_input_buffer() {
+    let bytes = (0..12 * 1024 * 1024)
+        .map(|index| (index / 4096 % 251) as u8)
+        .collect::<Vec<_>>();
+    let (input, _file, budget) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
+    let input = input.share_between_sequential_readers();
+    let starts = [0, 4 * 1024 * 1024, 8 * 1024 * 1024];
+    let reads = alternate_readers(&input, &bytes, &starts, 8).await;
+    assert_eq!(reads, 24);
+    assert_eq!(
+        budget.0.load(Ordering::SeqCst),
+        (24 * SOURCE_HTTP_CHUNK) as u64
+    );
+    input.close_and_wait().await.expect("close source");
 }
 
 #[tokio::test]

@@ -12,7 +12,7 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
         let app = openSignIn(origin: try server.start(), layout: .encore, defaults: ["plurx.theme": "marquee"])
         defer { server.stop(); app.terminate() }
         signInToFixture(in: app)
-        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 45), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Home", waiting: 45).exists, app.debugDescription)
         let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "The Crossing")).firstMatch
         reachForSetup(card, in: app, limit: 12)
         remote.press(.select)
@@ -59,7 +59,7 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
         let app = openSignIn(origin: try server.start(), layout: .encore, defaults: ["plurx.theme": "marquee"])
         defer { server.stop(); app.terminate() }
         signInToFixture(in: app)
-        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 45), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Home", waiting: 45).exists, app.debugDescription)
         let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "The Crossing")).firstMatch
         reachForSetup(card, in: app, limit: 12)
         remote.press(.select)
@@ -196,8 +196,8 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
     }
 
     private func openSharedTitle(in app: XCUIApplication) -> XCUIElement {
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 45), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 45)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         let inBar = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'viewer-tab-' AND hasFocus == true"))
         for _ in 0..<4 where inBar.count == 0 { remote.press(.up) }
         reachForSetup(libraries, in: app, limit: 8)

@@ -410,6 +410,35 @@ impl UnreconcilableCustody {
 }
 
 #[cfg(unix)]
+#[test]
+fn producer_containment_says_why_startup_found_no_root() {
+    let root = tempfile::tempdir().expect("runtime root");
+    #[allow(unused_mut)]
+    let mut runtime = NodeResourceRuntime::open(options(
+        root.path(),
+        daemon_owner("fixture-node".into(), "fixture-cluster".into()),
+        InstallationContext::FirstInstallation,
+    ))
+    .expect("first runtime");
+    assert_eq!(
+        runtime.producer_containment(),
+        None,
+        "a runtime that never probed claims nothing"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        // An ordinary directory is no cgroup, whatever else this host supports.
+        runtime
+            .configure_finite_native_root(Some(root.path().to_owned()), None)
+            .expect("a missing root is no startup failure");
+        assert!(!runtime.has_finite_native_root());
+        let containment = runtime.producer_containment().expect("probed");
+        assert!(!containment.available);
+        assert!(containment.reason.is_some_and(|reason| !reason.is_empty()));
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn actual_journal_reopen_retains_prepared_trial_cost_paths_and_owner_data() {
     let fixture = UnreconcilableCustody::prepare().await;

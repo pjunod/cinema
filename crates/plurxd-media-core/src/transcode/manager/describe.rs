@@ -1,5 +1,52 @@
 use super::*;
 
+/// The two limits admission uses, resolved the way every path must: a saved
+/// number counts unless the operator chose Automatic, which leaves that number
+/// in the store only for older releases to fall back on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapacityLimits {
+    pub(crate) hardware: usize,
+    pub(crate) software: usize,
+    /// The limit is a number somebody saved, not this node's own default.
+    pub(crate) hardware_saved: bool,
+    pub(crate) software_saved: bool,
+}
+
+impl CapacityLimits {
+    pub(crate) async fn read(store: &dyn plurx_core::store::Store) -> Self {
+        let (hardware, software) = plurx_core::resource_settings::admission_pair(store)
+            .await
+            .unwrap_or_default();
+        Self::resolve(hardware.as_deref(), software.as_deref())
+    }
+
+    /// The same limits from a snapshot a plan was accepted from. Its settings
+    /// still hold the raw numbers; only its verified modes say which of them
+    /// count.
+    pub(crate) fn of_snapshot(
+        capacity: &plurx_core::store::PlanningCapacity,
+        settings: &std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        Self::resolve(
+            capacity.admission_value(settings, keys::MAX_HW_SESSIONS),
+            capacity.admission_value(settings, keys::SW_POOL_THREADS),
+        )
+    }
+
+    fn resolve(hardware: Option<&str>, software: Option<&str>) -> Self {
+        let saved = |value: Option<&str>| -> Option<usize> {
+            value.and_then(|value| value.trim().parse().ok())
+        };
+        let (hardware, software) = (saved(hardware), saved(software));
+        Self {
+            hardware: hardware.unwrap_or(DEFAULT_MAX_HW_SESSIONS),
+            software: software.unwrap_or_else(crate::admission::software_budget),
+            hardware_saved: hardware.is_some(),
+            software_saved: software.is_some(),
+        }
+    }
+}
+
 impl TranscodeManager {
     /// Speaker-sidecar facts for one session this node serves: a muxed VOD
     /// session, else a live muxed rolling one. A split rendition, a failed
@@ -300,8 +347,12 @@ impl TranscodeManager {
     pub async fn max_hw_sessions(&self) -> usize {
         // A configured zero means "no hardware transcoding", which is a
         // legitimate thing to want on a box whose GPU is doing something else.
-        self.num_setting(keys::MAX_HW_SESSIONS, DEFAULT_MAX_HW_SESSIONS)
-            .await
+        self.capacity_limits().await.hardware
+    }
+
+    /// Both admission limits from one read, and which of them were saved.
+    pub(crate) async fn capacity_limits(&self) -> CapacityLimits {
+        CapacityLimits::read(&*self.store).await
     }
 
     /// Threads the software-encoder pool may hand out at once: every core
@@ -316,12 +367,7 @@ impl TranscodeManager {
     /// without the manager: a subtitle extraction flight admits its helper
     /// thread against this same budget.
     pub(crate) async fn software_budget_of(store: &dyn plurx_core::store::Store) -> usize {
-        match store.get_setting(keys::SW_POOL_THREADS).await {
-            Ok(value) => {
-                Self::parse_num_setting(value.as_deref(), crate::admission::software_budget())
-            }
-            Err(_) => crate::admission::software_budget(),
-        }
+        CapacityLimits::read(store).await.software
     }
 
     /// [`Self::software_budget`] from the create's plan (D3b), which carries
@@ -331,11 +377,10 @@ impl TranscodeManager {
         plan: Option<&crate::transcode::start_plan::StartPlan>,
     ) -> usize {
         match plan {
-            Some(plan) => Self::num_from(
-                &plan.snapshot.settings,
-                keys::SW_POOL_THREADS,
-                crate::admission::software_budget(),
-            ),
+            Some(plan) => {
+                CapacityLimits::of_snapshot(&plan.snapshot.capacity, &plan.snapshot.settings)
+                    .software
+            }
             None => self.software_budget().await,
         }
     }

@@ -402,6 +402,7 @@ struct SupersededRow {
     initial_credential_hash: String,
     grant_token_hash: Option<String>,
     owner_identity: String,
+    route_response: Option<String>,
 }
 /// The session and control epoch the dead process published for this
 /// incarnation, read from its durable Start response.
@@ -414,6 +415,118 @@ pub(super) fn published_lineage(response: Option<&str>) -> Option<(Uuid, i64)> {
     }?
     .as_i64()?;
     (epoch > 0).then_some((session, epoch))
+}
+/// Whether `owner` may settle what its superseded boots left: this process is
+/// the current boot of that node, over an installed Source layout.
+async fn superseding_owner<T: Backend>(
+    backend: &T,
+    owner: &str,
+    current_boot: Uuid,
+    members: &SourceAuthority,
+) -> Result<bool, StoreError> {
+    Ok(!owner.is_empty()
+        && owner.len() <= 256
+        && !current_boot.is_nil()
+        && current_boot.get_version_num() == 4
+        && authority_matches(backend, members)
+        && members
+            .local()
+            .is_none_or(|local| local.node_id == owner && local.boot_id == current_boot)
+        && present(backend).await?)
+}
+/// The process that claimed `b` is gone: its ledger `c` routes to node `$1`
+/// under a registry boot other than `$2`, and `$2` is the boot that node
+/// publishes now. One data directory admits one process, so the routed boot
+/// can write nothing more.
+fn superseded_boot_guard(members: &SourceAuthority) -> String {
+    let current = if let Some(local) = members.local() {
+        // A restored image retains its historical custody, which cannot be
+        // settled by the fresh sharing identity provisioned at the next boot.
+        format!("({}) AND EXISTS(SELECT 1 FROM sharing_identity s WHERE s.singleton=1 AND s.server_id=b.source_server_id AND s.catalogue_epoch=b.catalogue_epoch)", local.literal_predicate())
+    } else {
+        "EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities k ON k.node_id=n.node_id AND k.last_seen_at=n.last_seen_at WHERE n.node_id=$1 AND n.removed_at IS NULL AND k.capability='sharing_ingress_boot_v1:'||$2)
+         AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities k WHERE k.node_id=$1
+           AND k.capability='sharing_ingress_boot_v1:'||json_extract(c.custody_json,'$.source_routing.registry_boot_id'))".to_owned()
+    };
+    format!("json_extract(c.custody_json,'$.source_routing.owner_node_id')=$1 AND json_extract(c.custody_json,'$.source_routing.registry_boot_id')<>$2 AND ({current})")
+}
+/// Held claims whose process died before it assigned them an owner. Nothing
+/// was dispatched, so nothing physical can remain; only the reservation does.
+/// The request row is not needed: an older build's maintenance deleted it.
+///
+/// A member that was removed never comes back to settle its own, and the
+/// assignment refuses a removed owner in its own write, so any member may
+/// release those. Held claims are at most the Source's slots, so no paging.
+async fn superseded_unassigned_claims<T: Backend>(
+    backend: &T,
+    owner: &str,
+    current_boot: Uuid,
+    members: &SourceAuthority,
+) -> Result<Vec<SourceBindingHandle>, StoreError> {
+    if !superseding_owner(backend, owner, current_boot, members).await? {
+        return Ok(Vec::new());
+    }
+    let removed = if members.local().is_some() {
+        "0"
+    } else {
+        "EXISTS(SELECT 1 FROM cluster_nodes n WHERE n.node_id=json_extract(c.custody_json,'$.source_routing.owner_node_id') AND n.removed_at IS NOT NULL)"
+    };
+    let rows = backend
+        .sharing_read(
+            &format!(
+                "SELECT {BINDING_JSON} AS payload FROM sharing_source_session_bindings b
+         JOIN sharing_ingress_custody c ON c.principal_kind='source' AND c.incarnation_id=b.incarnation_id
+         LEFT JOIN media_session_requests r ON r.owner_key=b.owner_key
+           AND r.request_id=b.request_id AND r.incarnation_id=b.incarnation_id
+         WHERE b.reservation_state='held' AND b.dispatch_generation=0
+           AND (({}) OR ({removed}))
+         ORDER BY b.incarnation_id",
+                superseded_boot_guard(members)
+            ),
+            vec![owner.to_owned().into(), current_boot.to_string().into()],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            serde_json::from_str::<BindingRow>(row)
+                .map_err(|_| invalid())?
+                .handle()
+        })
+        .collect()
+}
+/// Put back the request row that an older build's maintenance deleted under a
+/// held, dispatched binding of a superseded boot. Every guarded settlement
+/// write reads that row, so without it the binding could never be released.
+/// The binding and its ledger carry the whole identity; what the Start
+/// answered is lost, so the row comes back failed and grants nothing.
+async fn restore_superseded_requests<T: Backend>(
+    backend: &T,
+    owner: &str,
+    current_boot: Uuid,
+    members: &SourceAuthority,
+) -> Result<(), StoreError> {
+    if !superseding_owner(backend, owner, current_boot, members).await? {
+        return Ok(());
+    }
+    let restore = format!("INSERT INTO media_session_requests(owner_key,principal_kind,user_id,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,state,claim_expires_at_ms,incarnation_id,owner_node_id,response_json,updated_at_ms)
+ SELECT b.owner_key,'sharing',NULL,b.share_grant_id,b.share_viewer_key,b.request_id,b.request_fingerprint,b.playback_id,'failed',b.created_at_ms,b.incarnation_id,$1,NULL,$3
+ FROM sharing_source_session_bindings b
+ JOIN sharing_ingress_custody c ON c.principal_kind='source' AND c.incarnation_id=b.incarnation_id
+ WHERE b.reservation_state='held' AND b.dispatch_generation=1 AND ({}) AND ({})
+ AND NOT EXISTS(SELECT 1 FROM media_session_requests r WHERE r.incarnation_id=b.incarnation_id OR (r.owner_key=b.owner_key AND r.request_id=b.request_id))",
+        superseded_boot_guard(members),
+        store_scope(backend));
+    backend
+        .sharing_txn(vec![(
+            restore,
+            vec![
+                owner.to_owned().into(),
+                current_boot.to_string().into(),
+                now_ms()?.into(),
+            ],
+        )])
+        .await?;
+    Ok(())
 }
 /// Dispatched Source incarnations whose custody routes to `owner` under a
 /// registry boot other than `current_boot`, read only while the native
@@ -430,16 +543,8 @@ async fn superseded_incarnations<T: Backend>(
     members: &SourceAuthority,
     limit: usize,
 ) -> Result<Vec<SupersededSourceIncarnation>, StoreError> {
-    if owner.is_empty()
-        || owner.len() > 256
-        || current_boot.is_nil()
-        || current_boot.get_version_num() != 4
-        || !(1..=64).contains(&limit)
-        || !authority_matches(backend, members)
-        || members
-            .local()
-            .is_some_and(|local| local.node_id != owner || local.boot_id != current_boot)
-        || !present(backend).await?
+    if !(1..=64).contains(&limit)
+        || !superseding_owner(backend, owner, current_boot, members).await?
     {
         return Ok(Vec::new());
     }
@@ -450,19 +555,11 @@ async fn superseded_incarnations<T: Backend>(
             None => "b.reservation_state='held'".to_owned(),
         },
     };
-    let boot_guard = if let Some(local) = members.local() {
-        // A restored image retains its historical custody, which cannot be
-        // settled by the fresh sharing identity provisioned at the next boot.
-        format!("({}) AND EXISTS(SELECT 1 FROM sharing_identity s WHERE s.singleton=1 AND s.server_id=b.source_server_id AND s.catalogue_epoch=b.catalogue_epoch)", local.literal_predicate())
-    } else {
-        "EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities k ON k.node_id=n.node_id AND k.last_seen_at=n.last_seen_at WHERE n.node_id=$1 AND n.removed_at IS NULL AND k.capability='sharing_ingress_boot_v1:'||$2)
-         AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities k WHERE k.node_id=$1
-           AND k.capability='sharing_ingress_boot_v1:'||json_extract(c.custody_json,'$.source_routing.registry_boot_id'))".to_owned()
-    };
+    let boot_guard = superseded_boot_guard(members);
     let rows = backend
         .sharing_read(
             &format!(
-                "SELECT json_object('binding',json({BINDING_JSON}),'routing_boot',json_extract(c.custody_json,'$.source_routing.registry_boot_id'),'initial_credential_hash',json_extract(c.custody_json,'$.source_routing.initial_credential_hash'),'grant_token_hash',(SELECT e.token_hash FROM sharing_exports e WHERE e.id=b.share_grant_id),'owner_identity',c.owner_identity) AS payload
+                "SELECT json_object('binding',json({BINDING_JSON}),'routing_boot',json_extract(c.custody_json,'$.source_routing.registry_boot_id'),'initial_credential_hash',json_extract(c.custody_json,'$.source_routing.initial_credential_hash'),'grant_token_hash',(SELECT e.token_hash FROM sharing_exports e WHERE e.id=b.share_grant_id),'owner_identity',c.owner_identity,'route_response',(SELECT s.response_json FROM media_sessions s WHERE s.incarnation_id=b.incarnation_id AND b.start_resolved_at_ms IS NOT NULL AND length(CAST(s.response_json AS BLOB))<=131072)) AS payload
          FROM sharing_source_session_bindings b
          JOIN media_session_requests r ON r.owner_key=b.owner_key
            AND r.request_id=b.request_id AND r.incarnation_id=b.incarnation_id
@@ -471,8 +568,6 @@ async fn superseded_incarnations<T: Backend>(
            AND r.share_grant_id=b.share_grant_id AND r.share_viewer_key=b.share_viewer_key
          JOIN sharing_ingress_custody c ON c.principal_kind='source' AND c.incarnation_id=b.incarnation_id
          WHERE {only} AND b.dispatch_generation=1 AND r.owner_node_id=$1
-           AND json_extract(c.custody_json,'$.source_routing.owner_node_id')=$1
-           AND json_extract(c.custody_json,'$.source_routing.registry_boot_id')<>$2
            AND ({boot_guard})
          ORDER BY b.incarnation_id LIMIT {limit}"
             ),
@@ -497,13 +592,17 @@ async fn superseded_incarnations<T: Backend>(
         if assignment.custody_identity() != row.owner_identity {
             continue;
         }
-        let lineage = published_lineage(row.binding.response.as_deref());
+        // The route keeps the same answer when the request row was lost.
+        let lineage = published_lineage(row.binding.response.as_deref())
+            .or_else(|| published_lineage(row.route_response.as_deref()));
+        let lineage_lost = row.binding.start_resolved.is_some() && lineage.is_none();
         found.push(SupersededSourceIncarnation {
             assignment,
             dead_boot,
             initial_credential_hash: row.initial_credential_hash,
             grant_token_hash: row.grant_token_hash.filter(|hash| is_hash(hash)),
             published: lineage,
+            lineage_lost,
         });
     }
     Ok(found)
@@ -1492,9 +1591,14 @@ async fn complete_publication<T: Backend + super::MediaSessionStore>(
 /// Atomic accounting permission only. A private daemon owner must already
 /// prove that this assigned worker never spawned a producer. Route absence
 /// is a defensive fence, not physical evidence.
+///
+/// `superseded` is the other proof: the owner process is gone with everything
+/// it ran, and no route remains. That covers a Start that had resolved, whose
+/// ended route an older build's maintenance deleted while it was still held.
 async fn settle_assigned_without_activation<T: Backend>(
     backend: &T,
     assignment: &SourceDispatchAssignment,
+    superseded: bool,
 ) -> Result<SourceReleaseOutcome, StoreError> {
     if !present(backend).await? || assignment.dispatch_generation != 1 {
         return Ok(SourceReleaseOutcome::Refused);
@@ -1511,7 +1615,12 @@ async fn settle_assigned_without_activation<T: Backend>(
         "{:x}",
         Sha256::digest(
             format!(
-                "sharing-source-assigned-no-spawn-v1:{}:{}:{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}:{}:{}",
+                if superseded {
+                    "sharing-source-superseded-no-route-v1"
+                } else {
+                    "sharing-source-assigned-no-spawn-v1"
+                },
                 binding.incarnation_id,
                 binding.principal.owner_key(),
                 binding.request_id,
@@ -1562,27 +1671,36 @@ async fn settle_assigned_without_activation<T: Backend>(
             .collect::<Vec<_>>()
             .join(",")
     );
+    let (unresolved, open, settled) = if superseded {
+        ("1", "'starting','failed','resolved'", "'failed','resolved'")
+    } else {
+        (
+            "start_resolved_at_ms IS NULL",
+            "'starting','failed'",
+            "'failed'",
+        )
+    };
     let exact = "incarnation_id=$1 AND owner_key=$2 AND share_grant_id=$3 AND share_viewer_key=$4 AND request_id=$5 AND request_fingerprint=$6 AND playback_id=$7 AND source_server_id=$8 AND catalogue_epoch=$9 AND library_id=$10 AND item_id=$11 AND file_id=$12 AND file_revision=$13 AND dispatch_generation=$15";
     let request = "owner_key=$2 AND principal_kind='sharing' AND user_id IS NULL AND share_grant_id=$3 AND share_viewer_key=$4 AND request_id=$5 AND request_fingerprint=$6 AND playback_id=$7 AND incarnation_id=$1 AND owner_node_id=$14";
     let custody = format!("EXISTS(SELECT 1 FROM sharing_ingress_custody c WHERE c.principal_kind='source' AND c.incarnation_id=$1 AND c.owner_identity='{}' AND json_extract(c.custody_json,'$.sealed')=1 AND NOT EXISTS(SELECT 1 FROM json_each(c.custody_json,'$.slots') slot WHERE json_extract(slot.value,'$.closed_confirmation') IS NULL))", assignment.custody_identity());
-    let condition = format!("({}) AND {custody} AND EXISTS(SELECT 1 FROM sharing_source_session_bindings WHERE {exact} AND reservation_state='held' AND start_resolved_at_ms IS NULL)
-        AND EXISTS(SELECT 1 FROM media_session_requests WHERE {request} AND state IN('starting','failed') AND updated_at_ms=$18)
-        AND NOT EXISTS(SELECT 1 FROM media_session_requests WHERE (incarnation_id=$1 OR(owner_key=$2 AND request_id=$5)) AND NOT({request} AND state IN('starting','failed')))
+    let condition = format!("({}) AND {custody} AND EXISTS(SELECT 1 FROM sharing_source_session_bindings WHERE {exact} AND reservation_state='held' AND {unresolved})
+        AND EXISTS(SELECT 1 FROM media_session_requests WHERE {request} AND state IN({open}) AND updated_at_ms=$18)
+        AND NOT EXISTS(SELECT 1 FROM media_session_requests WHERE (incarnation_id=$1 OR(owner_key=$2 AND request_id=$5)) AND NOT({request} AND state IN({open})))
         AND NOT EXISTS(SELECT 1 FROM media_sessions WHERE incarnation_id=$1)
         AND NOT EXISTS(SELECT 1 FROM job_leases WHERE resource='session:'||$1)
         AND NOT EXISTS(SELECT 1 FROM cache_consumer_pins WHERE consumer_kind='media_session' AND consumer_id=$1)
         AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=$1)
         AND NOT EXISTS(SELECT 1 FROM library_channel_session_recipes WHERE incarnation_id=$1)
         AND NOT EXISTS(SELECT 1 FROM media_playback_pointers WHERE current_incarnation_id=$1)", assignment_scope(assignment));
-    let replay = format!("{input}SELECT json_quote(count(*)) AS payload FROM sharing_source_session_bindings WHERE {exact} AND reservation_state='released' AND release_fingerprint=$17 AND $16>0 AND EXISTS(SELECT 1 FROM media_session_requests WHERE {request} AND state='failed')");
+    let replay = format!("{input}SELECT json_quote(count(*)) AS payload FROM sharing_source_session_bindings WHERE {exact} AND reservation_state='released' AND release_fingerprint=$17 AND $16>0 AND EXISTS(SELECT 1 FROM media_session_requests WHERE {request} AND state IN({settled}))");
     let replayed = backend.sharing_read(&replay, values.clone()).await?;
     if replayed.first().map(String::as_str) == Some("1") {
         return Ok(SourceReleaseOutcome::ExactReplay);
     }
     let assertion = format!("{input}INSERT INTO sharing_source_session_bindings(incarnation_id) SELECT NULL WHERE NOT({condition})");
-    let release = format!("{input}UPDATE sharing_source_session_bindings SET reservation_state='released',start_resolved_at_ms=$16,released_at_ms=$16,release_fingerprint=$17 WHERE {exact} AND reservation_state='held' AND start_resolved_at_ms IS NULL");
-    let settle = format!("{input}UPDATE media_session_requests SET state='failed',updated_at_ms=$16 WHERE {request} AND state IN('starting','failed') AND updated_at_ms=$18");
-    let post = format!("{input}INSERT INTO sharing_source_session_bindings(incarnation_id) SELECT NULL WHERE NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings WHERE {exact} AND reservation_state='released' AND release_fingerprint=$17 AND released_at_ms=$16 AND EXISTS(SELECT 1 FROM media_session_requests WHERE {request} AND state='failed' AND updated_at_ms=$16))");
+    let release = format!("{input}UPDATE sharing_source_session_bindings SET reservation_state='released',start_resolved_at_ms=COALESCE(start_resolved_at_ms,$16),released_at_ms=$16,release_fingerprint=$17 WHERE {exact} AND reservation_state='held' AND {unresolved}");
+    let settle = format!("{input}UPDATE media_session_requests SET state=CASE WHEN state='starting' THEN 'failed' ELSE state END,updated_at_ms=$16 WHERE {request} AND state IN({open}) AND updated_at_ms=$18");
+    let post = format!("{input}INSERT INTO sharing_source_session_bindings(incarnation_id) SELECT NULL WHERE NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings WHERE {exact} AND reservation_state='released' AND release_fingerprint=$17 AND released_at_ms=$16 AND EXISTS(SELECT 1 FROM media_session_requests WHERE {request} AND state IN({settled}) AND updated_at_ms=$16))");
     match backend
         .sharing_txn(vec![
             (assertion, values.clone()),
@@ -1945,6 +2063,30 @@ pub trait SharingSourceSessionStore: Send + Sync {
         members: &SourceAuthority,
         limit: usize,
     ) -> Result<Vec<SupersededSourceIncarnation>, StoreError>;
+    /// Held claims that a superseded boot of `owner`, or a removed member,
+    /// never assigned an owner. `release_source_never_dispatched` settles
+    /// them; an assignment that commits first wins and is then found by
+    /// `superseded_source_incarnations`.
+    async fn superseded_unassigned_source_claims(
+        &self,
+        owner: &str,
+        current_boot: Uuid,
+        members: &SourceAuthority,
+    ) -> Result<Vec<SourceBindingHandle>, StoreError>;
+    /// Restore the request rows missing under the held incarnations that
+    /// `superseded_source_incarnations` looks up, which needs them.
+    async fn restore_superseded_source_requests(
+        &self,
+        owner: &str,
+        current_boot: Uuid,
+        members: &SourceAuthority,
+    ) -> Result<(), StoreError>;
+    /// Release a superseded incarnation that has no media route left. The
+    /// caller has sealed and settled its ledger.
+    async fn settle_source_superseded_without_route(
+        &self,
+        found: &SupersededSourceIncarnation,
+    ) -> Result<SourceReleaseOutcome, StoreError>;
     /// Settle an End for a request this Source never admitted, by making that
     /// permanent. Absence alone proves nothing: the Start may still be on its
     /// way to a claim. This records the request as already released in the row
@@ -1996,7 +2138,29 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         &self,
         assignment: &SourceDispatchAssignment,
     ) -> Result<SourceReleaseOutcome, StoreError> {
-        settle_assigned_without_activation(self, assignment).await
+        settle_assigned_without_activation(self, assignment, false).await
+    }
+    async fn settle_source_superseded_without_route(
+        &self,
+        found: &SupersededSourceIncarnation,
+    ) -> Result<SourceReleaseOutcome, StoreError> {
+        settle_assigned_without_activation(self, found.assignment(), true).await
+    }
+    async fn superseded_unassigned_source_claims(
+        &self,
+        owner: &str,
+        current_boot: Uuid,
+        members: &SourceAuthority,
+    ) -> Result<Vec<SourceBindingHandle>, StoreError> {
+        superseded_unassigned_claims(self, owner, current_boot, members).await
+    }
+    async fn restore_superseded_source_requests(
+        &self,
+        owner: &str,
+        current_boot: Uuid,
+        members: &SourceAuthority,
+    ) -> Result<(), StoreError> {
+        restore_superseded_requests(self, owner, current_boot, members).await
     }
     async fn prepare_source_publication_authority(
         &self,
