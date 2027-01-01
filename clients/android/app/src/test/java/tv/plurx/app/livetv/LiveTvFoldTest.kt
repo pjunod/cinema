@@ -39,6 +39,7 @@ class LiveTvFoldTest {
     private var fold by mutableStateOf<WindowFold?>(null)
 
     private fun foldFromFullScreen(encore: Boolean) {
+        LiveTvSeed.renew()
         rig.viewModel { name, _ -> error(name) }
         rig.host(encore = encore, touch = true) {
             CompositionLocalProvider(LocalWindowFold provides fold) {
