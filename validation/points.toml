@@ -2460,6 +2460,7 @@ paths = [
   "crates/plurxd-http/src/sharing_connection_custody/daemon_tests.rs",
   "crates/plurxd-http/src/http/sharing_ingress_close.rs",
   "crates/plurxd-app/src/sharing_playback_client.rs",
+  "crates/plurxd-app/src/sharing_body.rs",
   "crates/plurxd-app/src/sharing_asset_client.rs",
   "crates/plurxd-media-core/src/transcode/source_actor.rs",
   "crates/plurxd-media-core/src/transcode/source_control.rs",

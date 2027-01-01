@@ -19,6 +19,10 @@ use serde::{de::DeserializeOwned, Deserialize};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use uuid::Uuid;
 
+#[path = "sharing_body.rs"]
+mod body_relay;
+pub use body_relay::{relay_body, BodyBounds, BodyReceipt};
+
 #[path = "sharing_playback_client.rs"]
 mod playback;
 pub use playback::{

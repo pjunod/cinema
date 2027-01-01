@@ -46,7 +46,8 @@ impl PeerConnection {
         if body.len() > 128 * 1024 {
             return Err(PeerError::InvalidResponse);
         }
-        let response = tokio::time::timeout(DIRECT_HEAD_DEADLINE, async {
+        let head_deadline = tokio::time::Instant::now() + DIRECT_HEAD_DEADLINE;
+        let response = tokio::time::timeout_at(head_deadline, async {
             let mut auth = HeaderValue::from_str(&format!("CinemaShare {}", credential.expose()))
                 .map_err(|_| PeerError::InvalidResponse)?;
             auth.set_sensitive(true);
@@ -129,11 +130,18 @@ impl PeerConnection {
             let _ = (&mut self.connection).await;
             Body::empty()
         } else {
-            bounded_direct_body(
-                self,
-                Body::new(response.into_body()),
-                head.body_length,
-                DIRECT_BODY_IDLE,
+            relay_body(
+                bounded_direct_body(
+                    self,
+                    Body::new(response.into_body()),
+                    head.body_length,
+                    DIRECT_BODY_IDLE,
+                ),
+                BodyBounds {
+                    head_deadline,
+                    idle: DIRECT_BODY_IDLE,
+                },
+                |_| {},
             )
         };
         Ok(SourcePeerDirect { head, body })
