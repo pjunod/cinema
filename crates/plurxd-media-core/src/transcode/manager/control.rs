@@ -107,6 +107,22 @@ impl TranscodeManager {
             .unwrap_or(false)
     }
 
+    /// Whether this node could plan the offered copy from an index now. An
+    /// unreadable catalogue or source answers no.
+    pub(crate) async fn copy_index_usable(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        copy: &crate::media_pool::CopyOffer,
+    ) -> bool {
+        match self.vod.copy_index_usable(file, copy).await {
+            Ok(usable) => usable,
+            Err(reason) => {
+                tracing::debug!(file_id = file.id, %reason, "copy index question unanswered");
+                false
+            }
+        }
+    }
+
     /// [`Self::cluster_index_available`] for a batch whose source object
     /// versions the caller already observed (item detail). An unreadable
     /// catalog answers "not present", as the single lookup does.
