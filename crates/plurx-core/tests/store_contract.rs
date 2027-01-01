@@ -14192,7 +14192,8 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
             source_generation: format!("source:{file_id}"),
             source_size: 100,
             source_mtime: 1,
-            source_sha256: "d".repeat(64),
+            // Each job reads its own film: builds of one film wait for each other.
+            source_sha256: format!("{index:064x}"),
             cache_key: format!("{index:064}"),
             pipeline_digest: "a".repeat(64),
         },
