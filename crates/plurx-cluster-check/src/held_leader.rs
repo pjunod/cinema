@@ -194,6 +194,11 @@ async fn moves_and_catches_up(voters: u64, bound: Duration) -> Result<()> {
         bail!("the first write took {wrote:?}, over the {bound:?} bound");
     }
 
+    // The old leader can pass that write on, so the voter that sent it may not
+    // have heard from the new one yet. Its view counts from when it has.
+    let until = Instant::now() + Duration::from_secs(5);
+    await_leader(&mut cluster, writer, &[successor], until).await?;
+
     // It stays off the held node, and the others keep writing.
     let quiet = Instant::now();
     while quiet.elapsed() < Duration::from_secs(10) {
