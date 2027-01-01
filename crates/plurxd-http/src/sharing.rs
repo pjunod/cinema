@@ -322,6 +322,12 @@ impl SharingManager {
             connection_lifetime,
         )
         .await?;
+        peer.set_processed_upgrade_allowed(
+            intent
+                .recipe
+                .receiver_limits
+                .is_none_or(|limits| limits.allow_dv_processing != Some(false)),
+        );
         // The viewer's clock crosses only to a Source that reads it (H2): an
         // older Source gets exactly today's Start.
         let clock =

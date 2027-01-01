@@ -162,6 +162,17 @@ pub(crate) fn narrow_receiver(
     {
         *force = None;
     }
+    if let Some(height) = limits.max_height.map(i64::from) {
+        caps.max_height = Some(caps.max_height.map_or(height, |old| old.min(height)));
+    }
+    // DeviceProfile::from_caps_v2 falls back to H.264 when no codec was
+    // named. Make that implicit decoder explicit so it carries the ceiling.
+    if limits.max_bitrate_kbps.is_some() && caps.video.iter().all(|v| v.codec.trim().is_empty()) {
+        caps.video = vec![plurx_core::playback::VideoCaps {
+            codec: "h264".into(),
+            ..Default::default()
+        }];
+    }
     for video in &mut caps.video {
         if let Some(height) = limits.max_height.map(i64::from) {
             video.max_height = Some(video.max_height.map_or(height, |old| old.min(height)));
@@ -292,6 +303,24 @@ mod tests {
         let mut repeated = session.clone();
         narrow_session(&mut repeated, limits).expect("retry");
         assert_eq!(session, repeated);
+    }
+    #[test]
+    fn shared_limits_legacy_decoder_fallback_has_a_ceiling() {
+        let mut caps: plurx_core::playback::DeviceCaps =
+            serde_json::from_value(json!({"v":2,"audio":["aac"],"max_height":720}))
+                .expect("legacy caps");
+        narrow_receiver(
+            &mut caps,
+            SharedPlaybackLimits {
+                max_height: Some(1080),
+                max_bitrate_kbps: Some(8_000),
+                ..Default::default()
+            },
+            &mut None,
+        );
+        let profile = plurx_core::playback::DeviceProfile::from_caps_v2(&caps);
+        assert_eq!(profile.max_bitrate, Some(8_000_000));
+        assert_eq!(profile.max_height, Some(720));
     }
     #[test]
     fn shared_limits_dv_switches_are_independent() {

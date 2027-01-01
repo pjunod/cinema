@@ -277,6 +277,7 @@ pub struct PeerConnection {
     verified_endpoint: Option<Endpoint>,
     receiver_presentation_affirmed: bool,
     playback_limits: bool,
+    processed_upgrade_allowed: bool,
 }
 
 // The socket future is dropped before its lifetime guard, including task
@@ -523,7 +524,13 @@ impl PeerConnection {
             verified_endpoint: None,
             receiver_presentation_affirmed: false,
             playback_limits: false,
+            processed_upgrade_allowed: true,
         })
+    }
+    /// Apply the Receiver policy on this Start connection before the first
+    /// dispatch. A typed rejoin retains the same presentation affirmations.
+    pub fn set_processed_upgrade_allowed(&mut self, allowed: bool) {
+        self.processed_upgrade_allowed = allowed;
     }
     pub fn receiver_presentation_affirmed(&self) -> bool {
         self.receiver_presentation_affirmed
@@ -860,15 +867,17 @@ impl PeerConnection {
                     crate::sharing::receiver_presentation::SPLIT_RECEIVER_HEADER,
                     crate::sharing::receiver_presentation::SPLIT_RECEIVER_HEADER_VALUE,
                 )
-                .header(
-                    crate::sharing::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER,
-                    crate::sharing::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER_VALUE,
-                )
                 // This receiver's refusal decoder reads an optional `stage`.
                 .header(
                     crate::sharing::receiver_presentation::START_REFUSAL_RECEIVER_HEADER,
                     crate::sharing::receiver_presentation::START_REFUSAL_RECEIVER_HEADER_VALUE,
                 );
+            if self.processed_upgrade_allowed {
+                request = request.header(
+                    crate::sharing::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER,
+                    crate::sharing::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER_VALUE,
+                );
+            }
             // Outside the canonical body: the Source's Start identity is the
             // digest of those bytes, so a re-post with less time left is
             // still the same Start.
