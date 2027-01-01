@@ -1195,25 +1195,19 @@ const INDEX_MEASURED_BUDGET_CEILING_SECS: u64 = crate::fragindex::INDEX_PASS_LON
 /// asked whether it is still indexing. One that is keeps going, up to
 /// [`crate::fragindex::INDEX_PASS_LONGEST`]; one that has stopped is ended.
 ///
-/// Three bounds, the largest wins: the film's length read at eight times real
-/// time (capped at 30 minutes, as before); the file's size read at the slowest
-/// rate a network mount is expected to sustain, or this node's measured rate
-/// when that is slower (`planned_index_read_rate`); and, after an attempt that ran
-/// out of budget, what that attempt measured. The last two are capped
-/// separately and higher, because they are derived from this file and this
-/// node rather than guessed.
-fn index_file_budget(
-    duration_ms: Option<i64>,
-    size_bytes: i64,
-    previous: Option<&plurx_core::segplan::FragmentIndexOutcome>,
-) -> Duration {
-    index_file_budget_at(duration_ms, size_bytes, previous, planned_index_read_rate())
+/// Two bounds, the larger wins: the film's length read at eight times real
+/// time (capped at 30 minutes), and the file's size read at the slowest rate a
+/// network mount is expected to sustain, or this node's measured rate when that
+/// is slower (`planned_index_read_rate`). A failed attempt does not lengthen
+/// the next one's budget: a slow read is extended while it runs, so the one
+/// that ran out had stalled, and a retry should find that out as soon.
+fn index_file_budget(duration_ms: Option<i64>, size_bytes: i64) -> Duration {
+    index_file_budget_at(duration_ms, size_bytes, planned_index_read_rate())
 }
 
 fn index_file_budget_at(
     duration_ms: Option<i64>,
     size_bytes: i64,
-    previous: Option<&plurx_core::segplan::FragmentIndexOutcome>,
     read_bytes_per_sec: u64,
 ) -> Duration {
     let film_secs = duration_ms
@@ -1228,42 +1222,7 @@ fn index_file_budget_at(
         .div_ceil(read_bytes_per_sec.max(1))
         .saturating_add(INDEX_FILE_HEADROOM_SECS)
         .min(INDEX_MEASURED_BUDGET_CEILING_SECS);
-    let measured = previous
-        .filter(|outcome| {
-            outcome.typed_code
-                == Some(plurx_core::content_analysis::IndexFailureCode::IndexBudgetExceeded)
-        })
-        .and_then(|outcome| outcome.diagnostic.as_ref())
-        .and_then(|diagnostic| measured_index_budget_secs(duration_ms, diagnostic))
-        .unwrap_or(0);
-    Duration::from_secs(estimated.max(by_size).max(measured))
-}
-
-/// What an attempt that ran out of budget measured: the time it would have
-/// needed for the whole film at the rate it actually read, plus a quarter.
-///
-/// Budget failures report their elapsed time and the coverage they reached.
-fn measured_index_budget_secs(
-    duration_ms: Option<i64>,
-    diagnostic: &plurx_core::content_analysis::IndexDiagnostic,
-) -> Option<u64> {
-    let elapsed = u128::from(diagnostic.elapsed_ms.filter(|value| *value > 0)?);
-    let covered = u128::try_from(diagnostic.covered_ms.filter(|value| *value > 0)?).ok()?;
-    let expected = diagnostic
-        .expected_ms
-        .or(duration_ms)
-        .filter(|value| *value > 0)
-        .and_then(|value| u128::try_from(value).ok())?;
-    let needed_ms = elapsed
-        .saturating_mul(expected.max(covered))
-        .checked_div(covered)?
-        .saturating_mul(5)
-        / 4;
-    let secs = u64::try_from(needed_ms.div_ceil(1_000)).unwrap_or(u64::MAX);
-    Some(
-        secs.saturating_add(INDEX_FILE_HEADROOM_SECS)
-            .min(INDEX_MEASURED_BUDGET_CEILING_SECS),
-    )
+    Duration::from_secs(estimated.max(by_size))
 }
 
 /// One file's discovery: what [`JobManager::discover_file_index_work`] did.
@@ -12734,19 +12693,6 @@ impl JobManager {
         )
         .await;
         let cancel = lost.child_token();
-        // The lead's last attempt on this node, if it ran out of budget, says
-        // how long this node needs for this file (`index_file_budget`).
-        let previous = match self
-            .store
-            .fragment_index_outcome(file.id, &crate::fragindex::identity_for(&file, video))
-            .await
-        {
-            Ok(previous) => previous,
-            Err(error) => {
-                tracing::debug!(file_id = file.id, %error, "reading the last index outcome");
-                None
-            }
-        };
         let build = crate::source_probe::run_source_admitted_probe(
             transcode.as_ref(),
             admission,
@@ -12770,7 +12716,7 @@ impl JobManager {
                         &attested.observation.object_version,
                         &pass_videos,
                         transcode.runtime_cache_dir(),
-                        index_file_budget(file.duration_ms, file.size, previous.as_ref()),
+                        index_file_budget(file.duration_ms, file.size),
                         report_progress,
                         ride_along.as_ref(),
                         &cancel,

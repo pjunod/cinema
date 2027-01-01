@@ -3490,7 +3490,9 @@ async fn build_attested_pass(
         #[cfg(target_os = "linux")]
         let dv_title = match DvTitleRide::for_file(file, probed.expectation.stream_index).await {
             Some(ride) => ride
-                .spawn(source, runtime_cache, budget, cancel)
+                // As long as the pass it rides with may take: `finish` ends
+                // it with the pass.
+                .spawn(source, runtime_cache, INDEX_PASS_LONGEST, cancel)
                 .map(|task| (ride, task)),
             None => None,
         };
@@ -3928,6 +3930,15 @@ async fn build_with_args_shared(
     });
     let observed = Arc::new(std::sync::Mutex::new((0_u64, 0_i64, 0_usize)));
     let observed_for_progress = Arc::clone(&observed);
+    // How far into the film the furthest output is. The lead alone cannot say
+    // whether the pass still moves: refused early, it stops reporting while
+    // its siblings go on.
+    let furthest = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let furthest_sibling = Arc::clone(&furthest);
+    let sibling_progress = move |_: u64, media_ms: i64, _: usize| {
+        furthest_sibling.fetch_max(media_ms, std::sync::atomic::Ordering::Relaxed);
+    };
+    let furthest_lead = Arc::clone(&furthest);
     let caller_progress = progress.clone();
     // What the ride-along adds to each report: its track count, and the
     // bytes in its stage, re-measured at most once a second — a stage is a
@@ -3937,6 +3948,7 @@ async fn build_with_args_shared(
         .map(|plan| (plan.tracks().len(), plan.stage().to_owned()));
     let measured = std::sync::Mutex::new((None::<Instant>, 0_u64));
     let record_progress = move |bytes: u64, media_ms: i64, rows: usize| {
+        furthest_lead.fetch_max(media_ms, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut current) = observed_for_progress.lock() {
             *current = (bytes, media_ms, rows);
         }
@@ -4007,7 +4019,7 @@ async fn build_with_args_shared(
             output.refit,
             output.refit_origin.or(refit_origin),
             output.hdr10plus,
-            None,
+            Some(&sibling_progress),
             shared,
         )));
     }
@@ -4017,7 +4029,7 @@ async fn build_with_args_shared(
     let active_budget = budget.saturating_sub(started.elapsed().saturating_sub(paused));
     let allowance = std::sync::Mutex::new(PassAllowance::new(budget, longest));
     let more = || {
-        let covered = observed.lock().map(|value| value.1).unwrap_or_default();
+        let covered = furthest.load(std::sync::atomic::Ordering::Relaxed);
         allowance
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4064,18 +4076,19 @@ async fn build_with_args_shared(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .allowed;
     let mut early = vec![false; identities.len()];
-    if result.is_some()
+    if matches!(result, Some(Ok(_)))
         && source_pause
             .as_ref()
             .map(|control| control.observation().revision)
             == pause_revision_at_start
     {
-        // A finished or budget-ended pass that ran unpaused measured this
-        // node's read rate; a cancelled or held one (playback, lost claim,
-        // source pressure) says nothing about storage.
+        // A finished pass that ran unpaused measured this node's read rate; a
+        // cancelled or held one (playback, lost claim, source pressure) says
+        // nothing about storage, and one ended by its budget had stalled.
         // Source bytes, estimated from the share of the film covered: the
         // counted bytes are the index output, which omits every other track.
-        let (output_bytes, media_ms, _) = observed.lock().map(|value| *value).unwrap_or_default();
+        let output_bytes = observed.lock().map(|value| value.0).unwrap_or_default();
+        let media_ms = furthest.load(std::sync::atomic::Ordering::Relaxed);
         let bytes = match (file.duration_ms, u64::try_from(file.size)) {
             (Some(duration), Ok(size)) if duration > 0 && media_ms > 0 => {
                 (u128::from(size) * u128::from(media_ms.min(duration) as u64)
@@ -4231,10 +4244,10 @@ async fn build_with_args_shared(
     finish_header_scans(&mut outcomes, hevc, source_faults, tap_scan, &expectation);
     for outcome in &mut outcomes {
         if let IndexOutcome::Failed(failure) = outcome {
-            // The lead's progress stands for the pass: every output is cut
-            // from the same packets, in lockstep.
-            let (output_bytes, covered_ms, rows) =
-                observed.lock().map(|value| *value).unwrap_or_default();
+            // The lead's bytes and rows stand for the pass: every output is
+            // cut from the same packets, in lockstep.
+            let (output_bytes, _, rows) = observed.lock().map(|value| *value).unwrap_or_default();
+            let covered_ms = furthest.load(std::sync::atomic::Ordering::Relaxed);
             failure.rows = failure.rows.max(rows);
             failure.diagnostic.fragment_count =
                 Some(u32::try_from(failure.rows).unwrap_or(u32::MAX));
