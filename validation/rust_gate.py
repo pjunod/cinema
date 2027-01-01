@@ -50,6 +50,8 @@ GATE_INPUTS = (
     "scripts/check-standalone-graph",
     # The job's macOS type-check, whose packages and features live in the script.
     "scripts/check-macos-cross",
+    # Runs that check beside the standalone Clippy pass and gives their verdict.
+    "scripts/run-together",
     # The job refuses an image that was built from another recipe.
     "docker/Dockerfile.rust-gate",
     # spike-lock-check resolves these separate workspaces' lockfiles.

@@ -29,6 +29,7 @@ def gate_repo(directory):
         "Makefile": "fast-rust-gate:\n",
         "scripts/check-standalone-graph": "#!/bin/sh\n",
         "scripts/check-macos-cross": "#!/bin/sh\n",
+        "scripts/run-together": "#!/usr/bin/env python3\n",
         "docker/Dockerfile.rust-gate": "FROM scratch\n",
         "tests/workspaces/spike/Cargo.lock": "# lock\n",
         "tests/support/inventory.rs": "mod nested;\n",
@@ -66,7 +67,7 @@ class KeyTests(Case):
                      "Cargo.toml", "Cargo.lock", "clippy.toml", "rust-toolchain.toml", ".cargo/config.toml",
                      "vendor/fork/src/lib.rs", "vendor/fork/src/lib.md", "tests/data/leaf.json",
                      "Makefile", "scripts/check-standalone-graph", "scripts/check-macos-cross",
-                     "docker/Dockerfile.rust-gate",
+                     "scripts/run-together", "docker/Dockerfile.rust-gate",
                      "tests/workspaces/spike/Cargo.lock", "tests/support/inventory.rs", "validation/rust_gate.py",
                      "validation/rust-unit-inputs.toml"):
             with self.subTest(path=path):
