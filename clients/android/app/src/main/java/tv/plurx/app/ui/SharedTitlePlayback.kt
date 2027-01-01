@@ -83,7 +83,7 @@ internal class SharedTitlePlayback(
     fun retire() { live = false; preparation++; remotePreparation.retire(); autoplay.retire() }
 
     private suspend fun prepare(request: SharedStartRequest, permitted: () -> Boolean): SharedPlaybackPlan =
-        vm.prepareSharedPlayback(request.reference, request.fileId, request.fromStart, request.audio, request.subtitle, permitted, request.quality)
+        vm.prepareSharedPlayback(request.reference, request.fileId, request.fromStart, request.audio, request.subtitle, request.quality, permitted)
 
     /** The companion's Select on a control that plays [request]: it prepares, and the viewer confirms. */
     fun fileEffect(request: SharedStartRequest): RemoteDeferredEffect {

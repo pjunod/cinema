@@ -1870,8 +1870,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * launchable file of those details (the next episode); either way the
      * context, decision and playback id are new, never inherited. */
     internal suspend fun prepareSharedPlayback(reference: SharedPlaybackReference, fileId: String?,
-        fromStart: Boolean = false, audio: Int? = null, subtitle: Int? = null, permitted: () -> Boolean = { true },
-        quality: tv.plurx.app.data.PlaybackQuality? = null): SharedPlaybackPlan {
+        fromStart: Boolean = false, audio: Int? = null, subtitle: Int? = null,
+        quality: tv.plurx.app.data.PlaybackQuality? = null,
+        permitted: () -> Boolean = { true }): SharedPlaybackPlan {
         check(permitted())
         val catalogue = SharedLibraryClient.create()
         val detail = catalogue.detail(reference); catalogue.requireCurrent(); check(permitted())
