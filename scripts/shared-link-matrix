@@ -122,7 +122,13 @@ INSTALL = """() => {
 }"""
 SNAPSHOT = """() => {
     const v = document.getElementById("video");
-    return { frames: linkProbe.frames, decoded: linkProbe.decoded, gap: linkProbe.gap, age: performance.now()-linkProbe.last,
+    let buffered = 0;
+    for (let i = 0; i < v.buffered.length; i++) {
+        if (v.buffered.start(i) <= v.currentTime && v.currentTime < v.buffered.end(i)) {
+            buffered = v.buffered.end(i) - v.currentTime;
+        }
+    }
+    return { buffered, frames: linkProbe.frames, decoded: linkProbe.decoded, gap: linkProbe.gap, age: performance.now()-linkProbe.last,
              position: pbPosSec(), duration: pbTotalSec(),
              height: v.videoHeight, fatal: !!v.error || v.ended || !PLAYER,
              method: PLAYER?.method || null };
@@ -159,6 +165,15 @@ def media_evidence(row, stage, source_bytes, decoded_bytes, seconds):
     if seconds > 0:
         row[stage + "_video_kbps"] = round(decoded_bytes * 8 / seconds / 1000)
     return decoded_bytes > 0 and source_bytes >= minimum
+
+
+def still_buffered(restored, final):
+    """Only a healthy picture with a live media reserve can mask restoration."""
+    return (
+        not final["fatal"] and final["age"] <= 1000 and final["buffered"] >= 2
+        and final["frames"] > restored["frames"]
+        and 18 <= final["position"] - restored["position"] <= 22
+    )
 
 
 def exercise(page, title, ends, rate, row):
@@ -238,14 +253,21 @@ def exercise(page, title, ends, rate, row):
             sample["decoded"] - restored["decoded"], progress,
         )
 
+    identity = """() => !!linkProbe.owner &&
+        linkProbe.owner === (PLAYER.sessionId || PLAYER.sharedDirect?.session_id)"""
     try:
         resumed, row["recovery_s"] = observe(page, 20, recovered)
     except TimeoutError:
-        if "recovery_min_bytes" in row:
-            row.update(result="invalid", reason="insufficient Source traffic after restoration")
+        final = page.evaluate(SNAPSHOT)
+        row["recovery_s"] = 20
+        row["restore_buffer_s"] = round(final["buffered"], 3)
+        if "recovery_min_bytes" in row and page.evaluate(identity) and still_buffered(restored, final):
+            row.update(result="invalid", reason="uninterrupted buffered playback hid restoration")
             return
+        # Decoder progress early in the window can be the last buffered bytes
+        # of a terminated session. Preserve that failure for diagnosis.
         raise
-    if not page.evaluate("() => !!linkProbe.owner && linkProbe.owner === (PLAYER.sessionId || PLAYER.sharedDirect?.session_id)"):
+    if not page.evaluate(identity):
         raise ValueError("session changed during outage")
     row["advance_s"] = round(resumed["position"] - switched["position"], 3)
     if not 2 <= row["advance_s"] <= row["outage_s"] + row["recovery_s"] + 2:

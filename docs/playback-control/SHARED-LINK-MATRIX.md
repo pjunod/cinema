@@ -8,8 +8,11 @@ It gives no device, Dolby Vision display, NAT traversal or relay qualification.
 ## In-process check
 
 ```sh
-cargo test --locked -p plurxd-http --lib shaped_link
+cargo test --locked -p plurxd-http --features cluster --lib shaped_link
 ```
+
+The HTTP test library imports the cluster store and membership fixtures.
+Enable `cluster` for the library test target even when exercising a single hop.
 
 The test-only hop listens on a fresh port on the fixture's IP. Put
 `shaped_link::Link::between(&source_listener, profile).await?` before pairing,
@@ -28,7 +31,7 @@ test, use its disposable Linux CGNAT namespace with the approved fixture IP
 and FFmpeg already provisioned. Leave the End replacement controls unshaped.
 
 ```sh
-PLURX_SHARING_LINK_MBPS=20 cargo test --locked -p plurxd-http --lib \
+PLURX_SHARING_LINK_MBPS=20 cargo test --locked -p plurxd-http --features cluster --lib \
   http::shared_receiver_fixture::sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_confirmed_end \
   -- --ignored --exact --nocapture
 ```
@@ -74,6 +77,11 @@ The margin allows for bytes already buffered when the measurement begins.
 Control traffic alone, a missing decoder meter or a recovery playing only
 cached pictures disqualifies the cell. If the outage hits a fully buffered
 interval, retain the invalid receipt and schedule a repeat on a fresh pair.
+An inconclusive recovery needs the original session still advancing within
+2 s of real time for the full 20 s, a picture in the last second, at least
+2 s still buffered and no fatal error. A ten-second coast followed by a freeze,
+an empty buffer or a changed session counts as a failure even when frames
+advanced at first.
 Use the reported cold gap for launch triage. The play-stage maximum starts
 from zero at the steady measurement boundary.
 

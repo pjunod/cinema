@@ -102,6 +102,16 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(row["max_gap_ms"], 42)
         page.evaluate.assert_called_with(matrix.BEGIN_PLAY)
 
+    def test_buffer_exhaustion_after_ten_seconds_is_a_recovery_failure(self):
+        restored = dict(position=900, frames=10)
+        stalled = dict(position=910, frames=250, age=10000, buffered=0, fatal=False)
+        self.assertFalse(matrix.still_buffered(restored, stalled))
+        playing = dict(position=920, frames=490, age=25, buffered=8, fatal=False)
+        self.assertTrue(matrix.still_buffered(restored, playing))
+        for key, value in [("fatal", True), ("buffered", 0), ("age", 2000), ("position", 901)]:
+            with self.subTest(key=key):
+                self.assertFalse(matrix.still_buffered(restored, {**playing, key: value}))
+
     def test_media_actions_and_recovery_require_a_real_session(self):
         page = Mock()
         row = {}
