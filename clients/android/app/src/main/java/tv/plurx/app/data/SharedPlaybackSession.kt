@@ -285,7 +285,8 @@ internal class SharedControlChannel(
             when (reply.status) {
                 200 -> return accepted(reply.text, sent)
                 409, 422 -> return SharedControlOutcome.Refused(reply.status, code)
-                410 -> return SharedControlOutcome.Ended(code)
+                410 -> return if (answer.persistence == null) SharedControlOutcome.Ended(code)
+                    else SharedControlOutcome.Unavailable(reply.status, code)
                 425, 429, 503 -> {
                     if (++deferred > 2) return SharedControlOutcome.Unavailable(reply.status, code)
                     val after = answer.retryAfterMs ?: 500L

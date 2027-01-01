@@ -37,7 +37,7 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
             .header("Authorization", "Bearer ${auth.token}").build()
         val reply = readResponse(request, auth, transport, statuses = setOf(200, 401, 403, 404, 410, 429, 503),
             maxBytes = 65_536) { playlistUrl(playback) }
-        if (reply.status != 200) throw SharedStatusFailure(SharedDeliveryAnswer.decode(reply.status, reply.bytes))
+        if (reply.status != 200) throw SharedDeliveryFailure(SharedDeliveryAnswer.decode(reply.status, reply.bytes))
         requireCurrent()
         return SharedPlaybackStatus.decode(reply.bytes, playback)
     }
@@ -242,6 +242,8 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
             val source = body.source(); source.request(REFUSAL_BYTES.toLong() + 1)
             if (source.buffer.size > REFUSAL_BYTES) return bare
             val text = runCatching { strictUtf8(source.buffer.readByteArray()) }.getOrNull() ?: return bare
+            val answer = SharedDeliveryAnswer.decode(status, text.toByteArray())
+            if (answer.terminal) return SharedDeliveryFailure(answer)
             val refusal = parseRefusal(status, text) ?: return bare
             val code = refusal.code ?: return bare
             return RefusalException(status, code.take(80), refusal.message.take(512), refusal.positionMs)
@@ -277,6 +279,8 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
                         if (typedRefusals && response.code in 400..599 && response.code != 401 && response.code != 403) {
                             throw typedRefusal(response.code, response.body)
                         }
+                        if (typedRefusals && (response.code == 401 || response.code == 403))
+                            throw SharedDeliveryFailure(SharedDeliveryAnswer(response.code, null))
                         throw IllegalStateException("Server returned ${response.code}")
                     }
                     if (response.code == 401 || response.code == 403) {

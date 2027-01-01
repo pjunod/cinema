@@ -19,7 +19,7 @@ internal fun Throwable.deliveryAnswer(): SharedDeliveryAnswer? {
 internal class SharedMediaPolicy : DefaultLoadErrorHandlingPolicy() {
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
         val answer = loadErrorInfo.exception.deliveryAnswer()
-        if (answer?.terminal == true) return C.TIME_UNSET
+        if (answer != null && (answer.terminal || answer.retired)) return C.TIME_UNSET
         if (answer?.reconnecting == true) return answer.retryAfterMs ?: 500L
         return super.getRetryDelayMsFor(loadErrorInfo)
     }

@@ -482,6 +482,30 @@ class EncoreSharedPlayerTest {
         assertTrue(stopped)
     }
 
+    @Test fun tvShowsExhaustedAndEndedCovers() = stoppedCovers(Appearance.Dark)
+
+    @Test @Config(qualifiers = "w800dp-h412dp-land-xhdpi")
+    fun phoneShowsExhaustedAndEndedCovers() = stoppedCovers(Appearance.Light, touch = true)
+
+    private fun stoppedCovers(appearance: Appearance, touch: Boolean = false) {
+        open(touch = touch, appearance = appearance)
+        val owner = controller.owner
+        compose.runOnIdle {
+            owner.exhausted.value = true
+            owner.failure.value = "Shared playback stopped responding."
+        }
+        until("exhausted cover") { rig.shows("Juniper stopped responding.") && rig.shows("Try again") }
+        assertFalse(rig.shows("Shared playback stopped responding."))
+        keep("exhausted-${appearance.name.lowercase()}")
+        compose.runOnIdle {
+            owner.exhausted.value = false
+            owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(403, null))
+        }
+        until("revoked cover") { rig.shows("This shared playback has ended.") && rig.shows("Try again") }
+        assertFalse(requested)
+        keep("ended-${appearance.name.lowercase()}")
+    }
+
     @Test fun aDropOutKeepsThePlaceAndTryAgainStartsThere() {
         open()
         compose.runOnIdle { controller.owner.failure.value = "Response code: 503" }

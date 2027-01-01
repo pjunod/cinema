@@ -25,6 +25,15 @@ class SharedMediaPolicyTest {
         return LoadErrorHandlingPolicy.LoadErrorInfo(LoadEventInfo(1L, spec, 0L), MediaLoadData(C.DATA_TYPE_MEDIA), error, 2)
     }
 
+    @Test fun onlyConfirmedTerminalAnswersCanRevokeTheBinding() {
+        fun answer(status: Int, body: String) = requireNotNull(load(status, body).exception.deliveryAnswer())
+        assertEquals(false, answer(410, """{"code":"session_ended"}""").terminal)
+        assertEquals(false, answer(410, """{"code":"session_ended","persistence":"transient"}""").terminal)
+        assertEquals(true, answer(410, """{"code":"sharing_revoked","persistence":"terminal"}""").terminal)
+        assertEquals(true, answer(404, """{"code":"title_removed","persistence":"terminal"}""").terminal)
+        assertEquals(false, answer(404, """{"code":"unrecognized","persistence":"terminal"}""").terminal)
+    }
+
     @Test fun fragmentUsesLocalRetryExceptForReceiverPersistence() {
         val policy = SharedMediaPolicy()
         val failed = load(502, "")

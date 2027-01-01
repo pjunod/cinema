@@ -224,7 +224,7 @@ class SharedPlaybackOwnerTest {
         val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
         try {
             owner.start(f.plan(f.context()))
-            f.control = { _, _ -> 410 to """{"code":"session_ended"}""" }
+            f.control = { _, _ -> 404 to """{"code":"title_removed","persistence":"terminal"}""" }
             owner.tickNow(false)
             assertFalse(renderer.active)
             assertTrue(owner.revoked.value)
@@ -234,6 +234,43 @@ class SharedPlaybackOwnerTest {
             assertFalse(renderer.active)
             assertEquals(1, f.starts)
         } finally { owner.stop() }
+    }
+
+    @Test fun retiredMediaWaitsForViewerAuthorization(): Unit = runBlocking {
+        val f = SharedFixture("220"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+        try {
+            owner.start(f.plan(f.context()))
+            owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(410, "session_ended"))
+            assertFalse(renderer.active)
+            assertFalse(owner.revoked.value)
+            assertNull(owner.rendererFailed(410, "late error"))
+            owner.tickNow(true)
+            assertEquals(1, f.starts)
+            owner.setPlaying(true)
+            assertEquals(2, f.starts)
+            assertTrue(renderer.active)
+        } finally { owner.stop() }
+    }
+
+    @Test fun deniedRecoveryStartStopsImmediatelyWithoutSpendingAnotherAttempt(): Unit = runBlocking {
+        for (status in listOf(401, 403, 404)) {
+            val f = SharedFixture("219"); f.login()
+            val renderer = Renderer(f.log)
+            val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer)
+            try {
+                owner.start(f.plan(f.context()))
+                f.startStatus = { status }
+                f.startReply = { _, _ -> """{"code":"title_removed","persistence":"terminal"}""" }
+                owner.rendererFailed(502, "fragment")!!.join()
+                assertTrue(owner.revoked.value)
+                assertFalse(renderer.active)
+                assertFalse(owner.reconnecting.value)
+                assertNull(owner.rendererFailed(502, "late failure"))
+                assertEquals(2, f.starts)
+            } finally { owner.stop() }
+        }
     }
 
     @Test fun repeatedFragmentFailureExhaustsTheLocalBudget(): Unit = runBlocking {
@@ -313,13 +350,13 @@ class SharedPlaybackOwnerTest {
         assertEquals(listOf(1L, 2L, 3L, 4L), f.bodies.filter { it.first == control }.map { Json.parseToJsonElement(it.second).jsonObject.getValue("sequence").jsonPrimitive.long })
         assertEquals(1, f.bodies.filter { it.first == control }.map { Json.parseToJsonElement(it.second).jsonObject.getValue("client_instance_id") }.toSet().size)
 
-        // Only an explicit retry may create a new authorized session after a terminal answer.
+        // An idle session can retire during a pause. Play needs a fresh authorized Start.
         f.control = { _, body -> 200 to f.accepted(body) }
         owner.setPlaying(false)
         f.control = { _, _ -> 410 to "{\"code\":\"session_ended\"}" }
         owner.tickNow(progress = false)
         val before = f.log.size
-        owner.retry()
+        owner.setPlaying(true)
         assertEquals(listOf("start", "attach hls https://b.test/api/v1/hls/${f.session(2)}/master.m3u8 @30000", "delete ${f.session(1)}"), f.log.drop(before))
         assertEquals(30.0, f.body("start", 1).getValue("start").jsonPrimitive.double, 0.0)
         owner.stop()

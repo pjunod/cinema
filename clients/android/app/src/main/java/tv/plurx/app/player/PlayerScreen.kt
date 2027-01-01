@@ -3863,6 +3863,7 @@ internal fun PlayerScreen(vm: AppViewModel, plan: tv.plurx.app.data.SharedPlayba
         androidx.compose.runtime.key(controller) { EncoreSharedPlayer(controller, plan) { controller.beginStop(); onExit() } }
         return
     }
+    val serverName = sharedPlayerItem(plan.subject.context.reference)?.shared?.serverName ?: tv.plurx.app.data.sharedServerName("")
     Column(Modifier.fillMaxSize()) {
         Text(plan.subject.title, style = MaterialTheme.typography.headlineSmall)
         // A prepared handoff moves the surface to the successor (and a rollback
@@ -3875,10 +3876,7 @@ internal fun PlayerScreen(vm: AppViewModel, plan: tv.plurx.app.data.SharedPlayba
             AndroidView(factory = { androidx.media3.ui.PlayerView(it).apply { useController = false; player = surface } },
                 update = { view -> if (view.player !== surface) view.player = surface; if (retired != null) controller.collectRetired(view.player) },
                 modifier = Modifier.fillMaxSize())
-            if (reconnecting) SharedReconnectBanner(
-                sharedPlayerItem(plan.subject.context.reference)?.shared?.serverName ?: tv.plurx.app.data.sharedServerName(""),
-                Modifier.align(Alignment.TopCenter),
-            )
+            if (reconnecting) SharedReconnectBanner(serverName, Modifier.align(Alignment.TopCenter))
             if (controller.sharedCaptions.text.isNotEmpty()) Text(controller.sharedCaptions.text,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(24.dp).background(Color.Black.copy(alpha = 0.75f)).padding(8.dp),
                 color = Color.White, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -3886,10 +3884,10 @@ internal fun PlayerScreen(vm: AppViewModel, plan: tv.plurx.app.data.SharedPlayba
         }
         if (starting) Text("Starting Shared playback")
         statusSummary?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-        failure?.let { Text(it) }
         if (exhausted || revoked) {
+            Text(sharedStoppedMessage(serverName, revoked))
             androidx.compose.material3.TextButton(onClick = { controller.owner.launch { retry() } }) { Text("Try again") }
-        }
+        } else failure?.let { Text(it) }
         if (controller.sharedCaptions.selected != null) Text(controller.sharedCaptions.status, style = MaterialTheme.typography.bodySmall)
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             androidx.compose.material3.TextButton(onClick = { remoteClient?.physicalInput(); controller.seekBy(-10_000) }, enabled = !starting) { Text("−10 s") }

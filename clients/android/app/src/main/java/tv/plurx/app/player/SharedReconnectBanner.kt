@@ -38,3 +38,7 @@ internal fun SharedReconnectBanner(serverName: String, modifier: Modifier = Modi
             fontSize = 14.sp, letterSpacing = 0.32.sp, lineHeight = 21.sp)
     }
 }
+
+/** Keep the recovery cover and the fallback player's inline error in sync. */
+internal fun sharedStoppedMessage(serverName: String, revoked: Boolean) =
+    if (revoked) "This shared playback has ended." else "$serverName stopped responding."

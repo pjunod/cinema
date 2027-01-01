@@ -828,8 +828,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
                 PlaybackQuality.Q2160 -> "4K"
                 else -> version.label
             }
-            val words = if (dropped && revoked) "This shared playback has ended." to ""
-                else if (dropped && exhausted) "$serverName stopped responding." to ""
+            val words = if (dropped && (revoked || exhausted)) sharedStoppedMessage(serverName, revoked) to ""
                 else if (dropped) sharedStopWords(serverName, fault?.errorCode, shown, clock.positionMs, stillFailing = retried)
                 else "Starting on $serverName" to sharedStartWords(serverName, named, attached = !retrying && !starting && owner.currentSession != null, direct = plan.direct)
             SharedPlayerCover(

@@ -140,6 +140,29 @@ class SharedPreparedHandoffTest {
         } finally { owner.stop() }
     }
 
+    @Test fun retiredPredecessorDuringCommitReplaysWithoutDeletingTheSuccessor(): Unit = runBlocking {
+        val f = SharedFixture("411"); f.login()
+        val renderer = Renderer(f.log)
+        val owner = owner(this, f, renderer)
+        try {
+            owner.start(f.plan(f.context()))
+            f.decisionWire = { f.decision("transcode") }
+            var attempts = 0
+            f.control = { _, body -> when {
+                ack(body)?.get("state")?.jsonPrimitive?.content == "committed" ->
+                    if (++attempts == 1) 410 to """{"code":"session_ended"}""" else 200 to f.accepted(body)
+                else -> 200 to offer(f, body)
+            } }
+            owner.change(manual720)
+            until("commit replay settles on the successor") { owner.currentSession?.sessionId == f.session(9) }
+            assertEquals(2, attempts)
+            assertFalse(owner.revoked.value)
+            assertTrue(renderer.active)
+            assertFalse(f.log.contains("delete ${f.session(9)}"))
+            assertEquals(1, f.starts)
+        } finally { owner.stop() }
+    }
+
     @Test fun offeredSuccessorPrimesCommitsOnThePredecessorAndMovesControlAndProgress(): Unit = runBlocking {
         val f = SharedFixture("401"); f.login()
         val renderer = Renderer(f.log)
