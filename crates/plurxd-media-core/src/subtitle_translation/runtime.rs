@@ -3994,7 +3994,8 @@ mod tests {
                 "matroska",
             ])
             .arg(&source_path);
-        child_output(&mut generate, Duration::from_secs(20), 8192, false)
+        // Two seconds on an idle machine, more than twenty beside a full test run.
+        child_output(&mut generate, Duration::from_secs(120), 8192, false)
             .await
             .expect("actual surround fixture encoder");
         let source = plurx_core::fs_secure::open_read_nofollow(&source_path)
