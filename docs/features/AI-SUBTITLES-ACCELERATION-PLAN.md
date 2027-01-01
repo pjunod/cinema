@@ -678,7 +678,10 @@ file limit and the shader cache were checked on Iris Xe through a harness
   samples (4.8 ms) from the sample count without drifting, against an allowance
   of 33. For such clocks the allowance is now half a frame, 10 ms at most, and
   the sound is placed by sample count. A refusal names its check in the node
-  log. Not checked on the cluster.
+  log.
+- **A hole in the sound refused the whole title.** One film's TrueHD misses 67 ms
+  at the start. Holes are now silence, as on devices; sound that runs back over
+  itself is still refused.
 - **A soundtrack that changes its sample rate or channels partway**, as recorded
   television does, made device captions late by up to a window and had the
   server's window refused. FFmpeg builds its filters anew there and wrote the
