@@ -172,8 +172,8 @@ final class TVEncoreBrowseNavigationTests: TVNavigationTestCase {
         defer { server.stop() }
         let app = try openHome(server)
         defer { app.terminate() }
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 20)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         assertFocus(app.buttons["theater-play"], in: app, context: "Home before Libraries", captureOnSuccess: false)
         remote.press(.up)
         remote.press(.right)

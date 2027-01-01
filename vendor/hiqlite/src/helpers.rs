@@ -159,6 +159,49 @@ pub async fn change_membership(
     }
 }
 
+/// Plurx patch 47: propose the uniform half of a promotion whose joint half is
+/// already applied. Call it under `raft_lock`.
+///
+/// It redeems no admission. The joint entry spent the one this vote needed, and
+/// removing nobody makes OpenRaft keep its own last voter set, so this cannot
+/// add a voter even if another leader changed the membership in the meantime.
+pub(crate) async fn finish_promotion(
+    state: &Arc<AppState>,
+    raft_type: &RaftType,
+    node_id: u64,
+) -> Result<(), Error> {
+    info!("Finishing the interrupted {raft_type:?} promotion of Node {node_id}");
+    let keep_last_voters = ChangeMembers::RemoveVoters(BTreeSet::new());
+    let membership = match raft_type {
+        #[cfg(feature = "sqlite")]
+        RaftType::Sqlite => {
+            let permit = state.raft_db.proposals.try_membership_permit()?;
+            state
+                .raft_db
+                .change_membership(keep_last_voters, true, permit)
+                .await?
+                .membership
+        }
+        #[cfg(feature = "cache")]
+        RaftType::Cache => {
+            state
+                .raft_cache
+                .raft
+                .change_membership(keep_last_voters, true)
+                .await?
+                .membership
+        }
+        RaftType::Unknown => panic!("neither `sqlite` nor `cache` feature enabled"),
+    };
+    if membership.is_some_and(|membership| membership.voter_ids().any(|id| id == node_id)) {
+        Ok(())
+    } else {
+        Err(Error::LeaderChange(
+            "the interrupted promotion was undone by another leader".into(),
+        ))
+    }
+}
+
 pub(crate) fn membership_is_applied(metrics: &RaftMetrics<u64, Node>) -> bool {
     metrics.running_state.is_ok()
         && metrics

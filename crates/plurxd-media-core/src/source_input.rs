@@ -33,6 +33,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 const SOURCE_WINDOW_MAX: usize = 4 * 1024 * 1024;
 const SOURCE_WINDOW_CONTROL: usize = 256 * 1024;
+/// Children that read one input at the same time at different offsets: a
+/// processed window's helper and its encoder.
+const SOURCE_SEQUENTIAL_READERS: usize = 2;
+/// Each such reader's window. Together they stay within one
+/// [`SOURCE_WINDOW_MAX`], the most any input buffers.
+const SOURCE_READER_WINDOW: usize = SOURCE_WINDOW_MAX / SOURCE_SEQUENTIAL_READERS;
 const SOURCE_HTTP_CHUNK: usize = 256 * 1024;
 // One physical input can be shared by both split demuxer arms. Keep a
 // separate limit for connection tasks since idle sockets hold no body slots.
@@ -405,6 +411,9 @@ struct InputState {
     len: u64,
     mime: &'static str,
     window_bytes: std::sync::atomic::AtomicUsize,
+    /// Each sequential reader keeps its own window. See
+    /// [`SourceInput::share_between_sequential_readers`].
+    reader_windows: std::sync::atomic::AtomicBool,
     /// Immutable issued-read ceiling for a dedicated bounded census input.
     read_ceiling: std::sync::atomic::AtomicU64,
     seek_bootstrap: std::sync::OnceLock<Arc<SourceSeekBootstrapState>>,
@@ -456,13 +465,24 @@ struct ByteBudget {
     used: u64,
     /// Bytes issued from the observer's startup burst; never refunded.
     startup_used: u64,
-    window: ReadWindow,
+    /// Only the first is used unless the input keeps reader windows.
+    windows: [ReadWindow; SOURCE_SEQUENTIAL_READERS],
+    /// Orders window use, so a seek replaces the one idle longest.
+    window_uses: u64,
+}
+impl ByteBudget {
+    fn buffered(&self) -> usize {
+        self.windows.iter().map(|window| window.bytes.len()).sum()
+    }
 }
 #[derive(Default)]
 struct ReadWindow {
     next: u64,
     bytes: Vec<u8>,
     cursor: usize,
+    last_use: u64,
+    /// What the read was allowed, before its range or a grant clipped it.
+    allowed: usize,
 }
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -566,6 +586,7 @@ impl SourceInput {
             len,
             mime,
             window_bytes: std::sync::atomic::AtomicUsize::new(SOURCE_WINDOW_MAX),
+            reader_windows: std::sync::atomic::AtomicBool::new(false),
             read_ceiling: std::sync::atomic::AtomicU64::new(u64::MAX),
             seek_bootstrap: std::sync::OnceLock::new(),
             source_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -635,6 +656,7 @@ impl SourceInput {
             len,
             mime,
             window_bytes: std::sync::atomic::AtomicUsize::new(SOURCE_WINDOW_MAX),
+            reader_windows: std::sync::atomic::AtomicBool::new(false),
             read_ceiling: std::sync::atomic::AtomicU64::new(u64::MAX),
             seek_bootstrap: std::sync::OnceLock::new(),
             source_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -692,6 +714,7 @@ impl SourceInput {
             len,
             mime,
             window_bytes: std::sync::atomic::AtomicUsize::new(SOURCE_WINDOW_MAX),
+            reader_windows: std::sync::atomic::AtomicBool::new(false),
             read_ceiling: std::sync::atomic::AtomicU64::new(u64::MAX),
             seek_bootstrap: std::sync::OnceLock::new(),
             source_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -775,7 +798,7 @@ impl SourceInput {
     }
     /// Finite renderer ranges must not acquire a sequential window beyond
     /// one transport chunk; their exact HTTP Range length remains the bound.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn without_prefetch(self) -> Self {
         self.limit_to_transport_chunk();
         self
@@ -786,6 +809,28 @@ impl SourceInput {
     /// past one transport chunk.
     pub(crate) fn share_with_object_render(&self) {
         self.limit_to_transport_chunk();
+    }
+
+    /// Two children stream this source at once from different offsets, as a
+    /// processed window's helper and encoder do. Each keeps its own window, so
+    /// alternating reads do not discard each other's bytes. A new position
+    /// reads one transport chunk, and each read that continues from it doubles,
+    /// up to [`SOURCE_READER_WINDOW`]: a response body is filled ahead of its
+    /// child, so a large second read would be lost at every seek.
+    ///
+    /// One transport chunk per read is too little here. On busy network
+    /// storage a read waits about as long for 256 KiB as for 4 MiB, so once
+    /// the film is no longer in the page cache such a reader gets a fraction
+    /// of its neighbours' throughput and the window misses its deadline.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn share_between_sequential_readers(self) -> Self {
+        self.state
+            .window_bytes
+            .store(SOURCE_READER_WINDOW, std::sync::atomic::Ordering::SeqCst);
+        self.state
+            .reader_windows
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self
     }
 
     fn limit_to_transport_chunk(&self) {
@@ -1167,7 +1212,24 @@ async fn read_source(
     };
     let budget_locked_at = std::time::Instant::now();
     state.check_output_authority()?;
-    if budget.window.next == offset && budget.window.cursor < budget.window.bytes.len() {
+    let reader_windows = state
+        .reader_windows
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let window_count = if reader_windows {
+        SOURCE_SEQUENTIAL_READERS
+    } else {
+        1
+    };
+    // A window belongs to whoever continues from its end, read or not.
+    let continued = budget.windows[..window_count]
+        .iter()
+        .position(|window| window.last_use > 0 && window.next == offset);
+    budget.window_uses += 1;
+    let this_use = budget.window_uses;
+    if let Some(index) = continued.filter(|&index| {
+        let window = &budget.windows[index];
+        window.cursor < window.bytes.len()
+    }) {
         let source = Arc::clone(state);
         let permit = tokio::select! {
             biased;
@@ -1190,23 +1252,39 @@ async fn read_source(
         }
         state.check_output_authority()?;
         let count = (remaining.min(SOURCE_HTTP_CHUNK as u64) as usize)
-            .min(budget.window.bytes.len() - budget.window.cursor);
-        let bytes =
-            budget.window.bytes[budget.window.cursor..budget.window.cursor + count].to_vec();
-        budget.window.cursor += count;
-        budget.window.next += count as u64;
+            .min(budget.windows[index].bytes.len() - budget.windows[index].cursor);
+        let window = &mut budget.windows[index];
+        let bytes = window.bytes[window.cursor..window.cursor + count].to_vec();
+        window.cursor += count;
+        window.next += count as u64;
+        window.last_use = this_use;
         state
             .cache_hits
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return Ok(bytes);
     }
-    // A seek invalidates the old window. Reuse its allocation for the next
-    // actual read, so two four-MiB source buffers never coexist.
-    let mut window = std::mem::take(&mut budget.window.bytes);
+    // A seek invalidates the window idle longest. Reuse its allocation for the
+    // next actual read, so an input never buffers more than four MiB.
+    let index = continued.unwrap_or_else(|| {
+        (0..window_count)
+            .min_by_key(|&index| budget.windows[index].last_use)
+            .unwrap_or(0)
+    });
+    let ReadWindow {
+        bytes: mut window,
+        allowed,
+        ..
+    } = std::mem::take(&mut budget.windows[index]);
     window.clear();
     state
         .cached_bytes
-        .store(0, std::sync::atomic::Ordering::SeqCst);
+        .store(budget.buffered(), std::sync::atomic::Ordering::SeqCst);
+    let window_bytes = state.window_bytes.load(std::sync::atomic::Ordering::SeqCst);
+    let window_bytes = match (reader_windows, continued) {
+        (false, _) => window_bytes,
+        (true, None) => SOURCE_HTTP_CHUNK,
+        (true, Some(_)) => (2 * allowed).min(window_bytes),
+    };
     let seek_bootstrap = state
         .seek_bootstrap
         .get()
@@ -1214,7 +1292,7 @@ async fn read_source(
     let seek_ceiling = seek_bootstrap.map_or(u64::MAX, |bootstrap| bootstrap.bytes);
     let wanted = remaining
         .min(state.len.saturating_sub(offset))
-        .min(state.window_bytes.load(std::sync::atomic::Ordering::SeqCst) as u64)
+        .min(window_bytes as u64)
         .min(
             state
                 .read_ceiling
@@ -1422,6 +1500,8 @@ async fn read_source(
         if !source.unchanged_in_place() {
             return Err(std::io::Error::other("source input changed"));
         }
+        // Exactly this much: growth by doubling would exceed the input's bound.
+        window.reserve_exact(size);
         window.resize(size, 0);
         let read_started_at = std::time::Instant::now();
         let mut count = 0;
@@ -1504,16 +1584,18 @@ async fn read_source(
         }
     }
     state.check_output_authority()?;
-    state
-        .cached_bytes
-        .store(bytes.len(), std::sync::atomic::Ordering::SeqCst);
     let count = (remaining.min(SOURCE_HTTP_CHUNK as u64) as usize).min(bytes.len());
     let output = bytes[..count].to_vec();
-    budget.window = ReadWindow {
+    budget.windows[index] = ReadWindow {
         next: offset + count as u64,
         bytes,
         cursor: count,
+        last_use: this_use,
+        allowed: window_bytes,
     };
+    state
+        .cached_bytes
+        .store(budget.buffered(), std::sync::atomic::Ordering::SeqCst);
     Ok(output)
 }
 

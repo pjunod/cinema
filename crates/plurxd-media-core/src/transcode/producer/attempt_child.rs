@@ -629,6 +629,7 @@ impl AttemptChild {
             control,
             diagnostics,
             None,
+            None,
         )
     }
 
@@ -666,6 +667,7 @@ impl AttemptChild {
             diagnostics,
             Arc::clone(&pauses) as Arc<dyn AttemptChildHooks>,
             None,
+            None,
         );
         (child, pauses)
     }
@@ -686,6 +688,7 @@ impl AttemptChild {
             diagnostics,
             Arc::new(NoopAttemptChildHooks),
             None,
+            None,
         )
     }
 
@@ -696,6 +699,7 @@ impl AttemptChild {
         control: crate::playback_control::RollingControlHandle,
         diagnostics: Option<crate::decoder_health::ObservedDiagnostics>,
         custody: Option<crate::source_input::SourceInput>,
+        object_render: Option<crate::object_render_stage::ObjectRenderStage>,
     ) -> Self {
         Self::new_with_hooks(
             producer_attempt,
@@ -705,9 +709,11 @@ impl AttemptChild {
             diagnostics,
             Arc::new(NoopAttemptChildHooks),
             custody,
+            object_render,
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // everything one attempt owns
     fn new_with_hooks(
         producer_attempt: u64,
         mut child: Child,
@@ -716,6 +722,7 @@ impl AttemptChild {
         diagnostics: Option<crate::decoder_health::ObservedDiagnostics>,
         hooks: Arc<dyn AttemptChildHooks>,
         custody: Option<crate::source_input::SourceInput>,
+        object_render: Option<crate::object_render_stage::ObjectRenderStage>,
     ) -> Self {
         let pid = child.id();
         // Owned by the supervisor alone. Nothing else may take it: two owners
@@ -730,6 +737,8 @@ impl AttemptChild {
         let supervisor_hooks = Arc::clone(&hooks);
         let supervisor = tokio::spawn(async move {
             let _child_job = child_job;
+            // The render feeds this child alone and stops with it.
+            let object_render = object_render;
             let mut source_custody = custody;
             let mut command_open = true;
             let mut terminate_replies = Vec::new();
@@ -844,6 +853,9 @@ impl AttemptChild {
                     }
                 }
             };
+            // Before anything else settles: a render still running would read its
+            // closed pipe as a failure and signal a process already reaped.
+            drop(object_render);
             if matches!(terminal, AttemptChildTerminal::WaitFailed(_, _)) {
                 if let Some(custody) = source_custody.take() {
                     custody.cleanup_pending();

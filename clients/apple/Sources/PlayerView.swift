@@ -1255,14 +1255,15 @@ struct PlayerView: View {
             // they route through the same table: a skip while a scrub is
             // pending is `ignore`, and play/pause commits it first.
             #if os(iOS)
-            controller.remoteInput = { input in
+            controller.remoteInput = { input, skipSeconds in
                 applyPlayerInputOutcome(
                     PlayerInputRouting.route(
                         surface: .touch,
                         state: inputState(aboutIsMenu: false),
                         input: input
                     ),
-                    input: input
+                    input: input,
+                    skipSeconds: skipSeconds
                 )
             }
             #endif
@@ -2113,6 +2114,17 @@ struct PlayerView: View {
         _ outcome: PlayerInputOutcome,
         input: PlayerContractInput
     ) -> Bool {
+        applyPlayerInputOutcome(outcome, input: input, skipSeconds: nil)
+    }
+
+    /// `skipSeconds` is the distance a system skip command asked for; the
+    /// player's own controls leave it nil and move the button's distance.
+    @discardableResult
+    private func applyPlayerInputOutcome(
+        _ outcome: PlayerInputOutcome,
+        input: PlayerContractInput,
+        skipSeconds: Double?
+    ) -> Bool {
         #if os(tvOS)
         if input != .left && input != .right {
             timelineHold.cancel()
@@ -2160,8 +2172,9 @@ struct PlayerView: View {
             revealControls()
             return true
         case .skip:
-            if input == .skipBack { controller.skip(seconds: -10) }
-            if input == .skipForward { controller.skip(seconds: 10) }
+            let seconds = skipSeconds ?? RemoteSkipInterval.buttonSeconds
+            if input == .skipBack { controller.skip(seconds: -seconds) }
+            if input == .skipForward { controller.skip(seconds: seconds) }
             revealControls()
             return true
         case .preview:
@@ -2887,7 +2900,7 @@ struct PlayerView: View {
     }
 
     /// The same three-layer truth in one sentence, for the playback-info
-    /// panel's "Rendered as" row (the dynamic_range field) — the web player's equivalent row worded the
+    /// panel's "Dynamic range" row (the dynamic_range field) — the web player's equivalent row worded the
     /// same way. Nil when there is nothing to report: an SDR source with no
     /// session on it.
     static func dynamicRangeSummary(
@@ -2917,7 +2930,7 @@ struct PlayerView: View {
            DynamicRange.sourceIsHDR10Plus(hdr: source?.hdr, hdrFormat: source?.hdrFormat) {
             return "HDR10 — HDR10+ metadata not carried"
         }
-        guard rendered != grade else { return "\(long) (rendering)" }
+        guard rendered != grade else { return "\(long) (delivered)" }
         let displayLoss = delivered != DynamicRange.sdr && !displayHDR
         let note: String
         if displayLoss {

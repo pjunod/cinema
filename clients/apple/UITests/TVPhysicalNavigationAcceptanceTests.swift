@@ -10,8 +10,8 @@ final class TVPhysicalNavigationAcceptanceTests: TVNavigationTestCase {
         let app = XCUIApplication()
         app.launch()
         defer { app.terminate() }
-        let tab = app.viewerTab("Live TV")
-        XCTAssertTrue(tab.waitForExistence(timeout: 30),
+        let tab = app.viewerTab("Live TV", waiting: 30)
+        XCTAssertTrue(tab.exists,
                       "Physical acceptance requires the device's existing saved sign-in")
         reachForSetup(tab, in: app, limit: 8)
         assertFocus(tab, in: app, context: "Physical Live TV tab")
@@ -71,8 +71,8 @@ final class TVPhysicalNavigationAcceptanceTests: TVNavigationTestCase {
         let app = XCUIApplication()
         app.launch()
         defer { app.terminate() }
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 30),
+        let libraries = app.viewerTab("Libraries", waiting: 30)
+        XCTAssertTrue(libraries.exists,
                       "Physical acceptance requires the device's existing saved sign-in")
         reachForSetup(libraries, in: app, limit: 8)
         assertFocus(libraries, in: app, context: "Physical Libraries tab")

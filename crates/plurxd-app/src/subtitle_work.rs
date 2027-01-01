@@ -208,12 +208,10 @@ impl JobManager {
         if request.priority != "foreground" || self.admit_subtitle_intent(request).await.is_err() {
             return false;
         }
-        let budget = self
-            .store
-            .get_setting(keys::SW_POOL_THREADS)
+        let budget = plurx_core::resource_settings::admission_pair(self.store.as_ref())
             .await
             .ok()
-            .flatten()
+            .and_then(|(_, software)| software)
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or_else(crate::admission::software_budget);
         let admissions = self
