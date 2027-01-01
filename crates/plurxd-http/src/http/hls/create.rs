@@ -4997,7 +4997,18 @@ pub async fn create_continuous(
             "continuous_family_owner_timeout",
         )
     })?
-    .map_err(|error| session_store_error("reading family owner", error))?
+    .map_err(|error| {
+        use crate::media_sessions::ControlRouteError as Refused;
+        let cause = match &error {
+            Refused::ReleasePendingBeforeRead | Refused::ReleasePendingAfterRead => {
+                StartCause::OwnerAssignmentLost
+            }
+            Refused::AdmissionTimeout | Refused::LookupTimeout | Refused::Store(_) => {
+                StartCause::StoreUnavailable
+            }
+        };
+        start_refused(cause, format!("reading family owner: {error}"))
+    })?
     .ok_or_else(|| ApiError::Conflict("continuous_family_owner_missing".into()))?;
     let quality = ContinuousQualityBootstrap::from_route(&route)?;
     Ok(Json(CreateContinuousResponse {
