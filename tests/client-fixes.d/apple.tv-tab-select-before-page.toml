@@ -1,0 +1,9 @@
+# Select on an Apple TV tab was dropped while its page was still being put up. The journey
+# met it about once in ten runs; holding the page unfocusable for 0.7 s met it every time.
+[[fixes]]
+id = "apple.tv-tab-select-before-page"
+commits = ["c0792da421e8532f9d983f31679545655fe0f26a"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = "private final class TabPageEntry: NSObject, UIGestureRecognizerDelegate {"
+test = "clients/apple/UITests/TVFocusNavigationTests.swift"
+test_anchor = 'Live TV starts on the first channel")'
