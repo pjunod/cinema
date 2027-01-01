@@ -1016,7 +1016,7 @@ impl PeerConnection {
             Some(parent) => format!("/sharing/v1/items/{}/children", parent.as_str()),
         };
         path.push_str(&format!("?limit={limit}&q={}", query_component(q)));
-        // The v2 form only to a Source that advertised it (the caller checks).
+        // Send only the browse version the Source advertised (the caller checks).
         if let Some(sort) = browse {
             path.push_str(if browse_v3 { "&browse=3" } else { "&browse=2" });
             if sort != plurx_core::sharing_catalogue::CatalogueSort::Title {
@@ -1040,7 +1040,7 @@ impl PeerConnection {
         response
             .validate()
             .map_err(|_| PeerError::InvalidResponse)?;
-        if (!browse_v3
+        if ((!browse_v3 || browse.is_none())
             && response
                 .items
                 .iter()
@@ -1627,10 +1627,36 @@ mod tests {
                         },
                     )
                     .await
-                    .expect("browse v2 page");
+                    .expect("negotiated browse page");
                 assert_eq!(page.total, Some(412));
-                assert_eq!(page.items[0].dynamic_range.is_some(), browse_v3);
+                assert_eq!(
+                    page.items[0].dynamic_range,
+                    browse_v3.then_some(plurx_core::sharing_catalogue::CatalogueDynamicRange::Dv)
+                );
                 assert_eq!(requests.lock().expect("requests")[0].0, expected);
+                server.abort();
+                let _ = server.await;
+            }
+            for (browse_v3, range) in [(false, "dv"), (true, "invalid")] {
+                let mut payload = v2.clone();
+                payload["items"][0]["dynamic_range"] = serde_json::json!(range);
+                let (mut peer, _, server) = fixture(StatusCode::OK, payload).await;
+                assert!(matches!(
+                    peer.catalogue_page(
+                        &credential,
+                        &SourceId::parse("12").expect("library"),
+                        None,
+                        PageQuery {
+                            q: "",
+                            cursor: None,
+                            limit: 60,
+                            browse: Some(Default::default()),
+                            browse_v3
+                        }
+                    )
+                    .await,
+                    Err(PeerError::InvalidResponse)
+                ));
                 server.abort();
                 let _ = server.await;
             }

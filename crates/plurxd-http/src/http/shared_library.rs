@@ -173,9 +173,8 @@ struct BrowseQuery {
     q: Option<String>,
     cursor: Option<String>,
     limit: Option<usize>,
-    /// Browse v2 opt-in (`browse=2`), sent only by a receiver that saw the
-    /// Source advertise [`crate::sharing_client::CATALOGUE_BROWSE_FEATURE`].
-    /// It may add `sort` and receives `total` and per-item `resolution`.
+    /// Opt into a version advertised by this Source. Both versions support
+    /// sorting, counts and resolution. Only v3 also accepts dynamic_range.
     browse: Option<u8>,
     sort: Option<String>,
     /// Receiver-side watch filter; never sent to a Source.
