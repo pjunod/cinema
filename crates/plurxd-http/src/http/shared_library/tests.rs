@@ -4179,7 +4179,6 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
     );
     assert_eq!(peer_payload["decision"], expected_decision);
     assert!(peer_payload["decision"].get("fit").is_none());
-    shared_link_fit_and_start(&fixture, &headers, &target, decision_input, body).await;
     let mut wrong = decision_input();
     wrong.reference.server_id = uuid::Uuid::new_v4();
     assert!(
@@ -4309,6 +4308,8 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
                 .is_err()
         );
     }
+    // This installs an index. Compare the original Source and Local snapshots first.
+    shared_link_fit_and_start(&fixture, &headers, &target, decision_input, body).await;
     writer
         .execute(
             "UPDATE files SET mtime=2000 WHERE id=?1",
