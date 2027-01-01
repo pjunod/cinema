@@ -2069,6 +2069,7 @@ async fn source_file_body(
     Ok(axum::body::Body::from_stream(stream))
 }
 struct SourceResourceInput {
+    range: Option<plurxd_app::sharing_client::ResourceRange>,
     operation: SourceOperationInput,
     resource: plurx_core::sharing_resources::SharingHlsResource,
 }
@@ -2086,6 +2087,17 @@ fn parse_resource_request(
         .map_err(|_| invalid())?;
     decoder.end().map_err(|_| invalid())?;
     let object = value.as_object_mut().ok_or_else(invalid)?;
+    let range = object
+        .remove("range")
+        .map(|value| {
+            // Require the closed C2 shape, including an explicit null open end.
+            if value.get("end").is_none() {
+                return Err(invalid());
+            }
+            serde_json::from_value::<plurxd_app::sharing_client::ResourceRange>(value)
+                .map_err(|_| invalid())
+        })
+        .transpose()?;
     let resource = object.remove("resource").ok_or_else(invalid)?;
     let resource = plurx_core::sharing_resources::SharingHlsResource::parse(
         resource.as_str().ok_or_else(invalid)?,
@@ -2100,7 +2112,13 @@ fn parse_resource_request(
     if operation.known.is_none() {
         return Err(invalid());
     }
+    if range.is_some_and(|requested| {
+        !requested.valid() || !plurxd_app::sharing_client::ResourceRange::allowed(&resource)
+    }) {
+        return Err(invalid());
+    }
     Ok(SourceResourceInput {
+        range,
         operation,
         resource,
     })
@@ -2178,6 +2196,7 @@ async fn resources(
     let guard = std::sync::Arc::new(guard);
     let mut subtitle_complete = None;
     let mut subtitle_absent = false;
+    let mut content_range = None;
     let (body, len, etag, mime) = match payload {
         crate::transcode::source_actor::SourceResourcePayload::Playlist(bytes) => {
             validate_sharing_playlist(&input.resource, &bytes).map_err(|_| unavailable())?;
@@ -2230,24 +2249,35 @@ async fn resources(
                 _cache: ready.cache_pin,
                 _projection: ready.projection_scratch,
             };
-            (
-                source_file_body(
-                    ready.file,
-                    std::sync::Arc::clone(&guard),
-                    ready.len,
-                    None,
-                    Some(pins),
-                    #[cfg(test)]
-                    read_gate.map(|gate| gate.0),
-                )
-                .await?,
-                ready.len,
-                Some(ready.etag),
-                mime,
-            )
+            use plurxd_app::sharing_client::ResourceContentRange;
+            content_range = input.range.map(|range| range.resolve(ready.len));
+            let len = content_range.map_or(ready.len, ResourceContentRange::length);
+            let body = match content_range {
+                Some(ResourceContentRange::Unsatisfiable { .. }) => axum::body::Body::empty(),
+                _ => {
+                    source_file_body(
+                        ready.file,
+                        std::sync::Arc::clone(&guard),
+                        len,
+                        input.range.map(|range| range.start),
+                        Some(pins),
+                        #[cfg(test)]
+                        read_gate.map(|gate| gate.0),
+                    )
+                    .await?
+                }
+            };
+            (body, len, Some(ready.etag), mime)
         }
     };
     let mut response = axum::response::Response::new(body);
+    if let Some(range) = content_range {
+        *response.status_mut() = range.status();
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_RANGE,
+            range.header().parse().map_err(|_| unavailable())?,
+        );
+    }
     let known = input.operation.known.as_ref().ok_or_else(invalid)?;
     let echoed = [
         (

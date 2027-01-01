@@ -1376,45 +1376,22 @@ fn decode_control(body: &[u8]) -> Result<Response, ApiError> {
 fn stream_response(
     response: reqwest::Response,
     permit: tokio::sync::OwnedSemaphorePermit,
-    began: Instant,
+    deadline: Instant,
 ) -> Result<Response, ApiError> {
+    use plurxd_app::sharing_client::{relay_body, BodyBounds};
+    // This pool limits concurrent opens. The accepted writer and the Source
+    // response guard retain actual custody through the final byte.
+    drop(permit);
     let status = StatusCode::from_u16(response.status().as_u16()).map_err(|_| unavailable())?;
     let headers = end_to_end(response.headers());
-    let deadline = tokio::time::Instant::from_std(
-        began + crate::media_sessions::MAX_ADMITTED_MEDIA_BODY_LIFETIME,
-    );
-    let source = Box::pin(response.bytes_stream());
-    let stream = futures_util::stream::unfold(
-        (source, permit, false),
-        move |(mut source, permit, finished)| async move {
-            if finished {
-                return None;
-            }
-            let next = tokio::time::timeout_at(
-                deadline.min(
-                    tokio::time::Instant::now()
-                        + crate::media_sessions::MEDIA_BODY_NO_PROGRESS_TIMEOUT,
-                ),
-                source.next(),
-            )
-            .await;
-            match next {
-                Ok(Some(Ok(bytes))) => Some((Ok(bytes), (source, permit, false))),
-                Ok(Some(Err(error))) => {
-                    Some((Err(std::io::Error::other(error)), (source, permit, true)))
-                }
-                Err(_) => Some((
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "Source forward body deadline",
-                    )),
-                    (source, permit, true),
-                )),
-                Ok(None) => None,
-            }
+    let mut response = Response::new(relay_body(
+        Body::from_stream(response.bytes_stream()),
+        BodyBounds {
+            head_deadline: deadline.into(),
+            idle: crate::media_sessions::MEDIA_BODY_NO_PROGRESS_TIMEOUT,
         },
-    );
-    let mut response = Response::new(Body::from_stream(stream));
+        |_| {},
+    ));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     Ok(response)
@@ -1757,7 +1734,7 @@ async fn route(
                 )
                 .await
                 .map_err(|_| unavailable())?;
-            return stream_response(response, permit, began);
+            return stream_response(response, permit, deadline);
         } else {
             let response = bounded_for(
                 &state,
@@ -2078,12 +2055,9 @@ async fn receive_at(
     .unwrap_or_else(|never| match never {});
     trace.at("forward.signed_reply");
     if op.media() {
-        let (parts, body) = response.into_parts();
-        let stream = body.into_data_stream().map(move |chunk| {
-            let _held_credit = &permit;
-            chunk
-        });
-        Ok(Response::from_parts(parts, Body::from_stream(stream)))
+        // Admission finished. Keep the actor's guarded response intact.
+        drop(permit);
+        Ok(response)
     } else {
         signed(
             &state,
@@ -2321,6 +2295,29 @@ async fn custody_inner(
 mod tests {
     use super::*;
     use axum::http::header;
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_source_forwarding_releases_open_credit_before_long_body() {
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = pool.clone().try_acquire_owned().expect("credit");
+        let stream = futures_util::stream::unfold(0, |sent| async move {
+            if sent == 17 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            Some((Ok::<_, std::io::Error>("a"), sent + 1))
+        });
+        let upstream = reqwest::Response::from(axum::http::Response::new(
+            reqwest::Body::wrap_stream(stream),
+        ));
+        let response = stream_response(upstream, permit, Instant::now() + Duration::from_secs(25))
+            .expect("head");
+        assert_eq!(pool.available_permits(), 1);
+        let bytes = axum::body::to_bytes(response.into_body(), 32)
+            .await
+            .expect("steady stream");
+        assert_eq!(bytes.len(), 17);
+    }
 
     #[test]
     fn forwarded_start_refusals_restore_only_known_metric_codes() {

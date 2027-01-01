@@ -21,13 +21,14 @@ use uuid::Uuid;
 
 #[path = "sharing_body.rs"]
 mod body_relay;
-pub use body_relay::{relay_body, BodyBounds, BodyReceipt};
+pub use body_relay::{owned_body, relay_body, BodyBounds, BodyReceipt};
 
 #[path = "sharing_playback_client.rs"]
 mod playback;
 pub use playback::{
-    CleanupPeerConnection, SharedVodStatus, SourceEndReceipt, SourcePeerDirect, SourcePeerLineage,
-    SourcePeerResource, SourcePeerSession, SourceStatusReceipt,
+    CleanupPeerConnection, ResourceContentRange, ResourceRange, SharedVodStatus, SourceEndReceipt,
+    SourcePeerDirect, SourcePeerLineage, SourcePeerResource, SourcePeerSession,
+    SourceStatusReceipt,
 };
 
 #[path = "sharing_asset_client.rs"]
@@ -183,7 +184,10 @@ fn dial_delay(index: usize, count: usize) -> Duration {
         .min(Duration::from_millis(250))
         .saturating_mul(group)
 }
+/// C2. Byte ranges on immutable session resources.
+pub const RESOURCE_RANGE_FEATURE: &str = "resource_range_v1";
 pub const SOURCE_FEATURES: &[&str] = &[
+    RESOURCE_RANGE_FEATURE,
     START_BUDGET_FEATURE,
     GRANT_END_FEATURE,
     CATALOGUE_BROWSE_FEATURE,

@@ -931,9 +931,93 @@ mod status_tests {
     }
 }
 
+/// Inclusive offsets on immutable files. The presence of this field is the
+/// Receiver's resource_range_v1 affirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRange {
+    pub start: u64,
+    pub end: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceContentRange {
+    Partial { start: u64, end: u64, total: u64 },
+    Unsatisfiable { total: u64 },
+}
+
+impl ResourceRange {
+    pub fn allowed(resource: &plurx_core::sharing_resources::SharingHlsResource) -> bool {
+        use plurx_core::sharing_resources::SharingHlsResourceKind as Kind;
+        matches!(
+            resource.kind(),
+            Kind::Init | Kind::ChildInit { .. } | Kind::MediaSegment | Kind::ChildSegment { .. }
+        )
+    }
+
+    pub fn valid(self) -> bool {
+        self.end.is_none_or(|end| end >= self.start)
+    }
+
+    pub fn resolve(self, total: u64) -> ResourceContentRange {
+        if !self.valid() || self.start >= total {
+            return ResourceContentRange::Unsatisfiable { total };
+        }
+        ResourceContentRange::Partial {
+            start: self.start,
+            end: self.end.unwrap_or(u64::MAX).min(total - 1),
+            total,
+        }
+    }
+}
+
+impl ResourceContentRange {
+    pub fn header(self) -> String {
+        match self {
+            Self::Partial { start, end, total } => format!("bytes {start}-{end}/{total}"),
+            Self::Unsatisfiable { total } => format!("bytes */{total}"),
+        }
+    }
+    pub fn status(self) -> StatusCode {
+        match self {
+            Self::Partial { .. } => StatusCode::PARTIAL_CONTENT,
+            Self::Unsatisfiable { .. } => StatusCode::RANGE_NOT_SATISFIABLE,
+        }
+    }
+    pub fn length(self) -> u64 {
+        match self {
+            Self::Partial { start, end, .. } => end - start + 1,
+            Self::Unsatisfiable { .. } => 0,
+        }
+    }
+
+    fn verify(
+        headers: &axum::http::HeaderMap,
+        request: ResourceRange,
+        status: StatusCode,
+    ) -> Result<Self, PeerError> {
+        let text = single_header(headers, "content-range")?;
+        let total = text
+            .rsplit_once('/')
+            .and_then(|(_, total)| total.parse::<u64>().ok())
+            .ok_or(PeerError::InvalidResponse)?;
+        let range = request.resolve(total);
+        if total == 0
+            || total > 256 * 1024 * 1024
+            || range.status() != status
+            || range.header() != text
+        {
+            return Err(PeerError::InvalidResponse);
+        }
+        Ok(range)
+    }
+}
+
 /// Validated Source response facts. This value does not authorize a B reader;
 /// that requires the original receiver login and its exact delivery grant.
 pub struct SourcePeerResource {
+    pub content_range: Option<ResourceContentRange>,
+    lineage: SourcePeerLineage,
     pub body: Body,
     pub length: u64,
     pub mime: &'static str,
@@ -941,6 +1025,89 @@ pub struct SourcePeerResource {
     pub subtitle_complete: Option<bool>,
     pub subtitle_absent: bool,
 }
+impl SourcePeerResource {
+    const MAX_REOPENS: u8 = 2;
+
+    /// Keep the client response open across lost upstream connections. Each
+    /// reopen goes through the Receiver actor's normal admission and head
+    /// checks. Never splice an unverified offset or a different representation.
+    pub fn with_resume<F, Fut, E>(mut self, reopen: F) -> Self
+    where
+        F: FnMut(ResourceRange) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Self, E>> + Send + 'static,
+    {
+        let Some(etag) = self.etag.clone() else {
+            return self;
+        };
+        if self.length == 0 || etag.starts_with("W/") {
+            return self;
+        }
+        let (start, end, total) = match self.content_range {
+            Some(ResourceContentRange::Partial { start, end, total }) => (start, end, total),
+            Some(ResourceContentRange::Unsatisfiable { .. }) => return self,
+            None => (0, self.length - 1, self.length),
+        };
+        let lineage = self.lineage.clone();
+        let mime = self.mime;
+        let body = self.body;
+        self.body = Body::from_stream(futures_util::stream::try_unfold(
+            (body, start, Self::MAX_REOPENS, reopen, lineage, etag),
+            move |(mut body, mut offset, mut attempts, mut reopen, lineage, etag)| async move {
+                loop {
+                    let Some(frame) = body.frame().await else {
+                        return Ok(None);
+                    };
+                    match frame {
+                        Ok(frame) => {
+                            let data = frame
+                                .into_data()
+                                .map_err(|_| std::io::Error::other("unexpected trailers"))?;
+                            offset += data.len() as u64;
+                            return Ok(Some((
+                                data,
+                                (body, offset, attempts, reopen, lineage, etag),
+                            )));
+                        }
+                        Err(error) => {
+                            let mut cause: &(dyn std::error::Error + 'static) = &error;
+                            while let Some(next) = cause.source() {
+                                cause = next;
+                            }
+                            if attempts == 0
+                                || offset > end
+                                || !cause.is::<body_relay::Interrupted>()
+                            {
+                                return Err(std::io::Error::other(error));
+                            }
+                        }
+                    }
+                    attempts -= 1;
+                    drop(body);
+                    let range = ResourceRange {
+                        start: offset,
+                        end: Some(end),
+                    };
+                    let next = reopen(range)
+                        .await
+                        .map_err(|_| std::io::Error::other("sharing resume refused"))?;
+                    if next.content_range != Some(range.resolve(total))
+                        || next.length != end - offset + 1
+                        || next.mime != mime
+                        || next.etag.as_ref() != Some(&etag)
+                        || next.lineage != lineage
+                    {
+                        return Err(std::io::Error::other(
+                            "sharing resume representation changed",
+                        ));
+                    }
+                    body = next.body;
+                }
+            },
+        ));
+        self
+    }
+}
+
 struct SourceResourceHead {
     length: u64,
     mime: &'static str,
@@ -958,11 +1125,22 @@ fn single_header<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Result<&
     value.to_str().map_err(|_| PeerError::InvalidResponse)
 }
 impl SourceResourceHead {
+    #[cfg(test)]
     fn parse(
         headers: &axum::http::HeaderMap,
         session: &SourcePeerSession,
         known: &SourcePeerLineage,
         resource: &plurx_core::sharing_resources::SharingHlsResource,
+    ) -> Result<Self, PeerError> {
+        Self::parse_range(headers, session, known, resource, None)
+    }
+
+    fn parse_range(
+        headers: &axum::http::HeaderMap,
+        session: &SourcePeerSession,
+        known: &SourcePeerLineage,
+        resource: &plurx_core::sharing_resources::SharingHlsResource,
+        content_range: Option<ResourceContentRange>,
     ) -> Result<Self, PeerError> {
         use plurx_core::sharing_resources::{
             SharingHlsResourceKind as Kind, MAX_SHARING_PLAYLIST_BYTES,
@@ -1016,7 +1194,16 @@ impl SourceResourceHead {
         } else {
             (None, false)
         };
-        if (!cached && length == 0) || length.to_string() != length_text {
+        if (!cached
+            && length == 0
+            && !matches!(
+                content_range,
+                Some(ResourceContentRange::Unsatisfiable { .. })
+            ))
+            || length.to_string() != length_text
+            || content_range.is_some_and(|range| range.length() != length)
+            || content_range.is_none() && headers.contains_key(header::CONTENT_RANGE)
+        {
             return Err(PeerError::InvalidResponse);
         }
         let (mime, maximum, playlist, file) = match resource.kind() {
@@ -1073,12 +1260,25 @@ impl SourceResourceHead {
 }
 impl PeerConnection {
     pub async fn file_resource(
+        self,
+        credential: &Secret,
+        viewer_hash: &str,
+        session: &SourcePeerSession,
+        known: &SourcePeerLineage,
+        resource: &plurx_core::sharing_resources::SharingHlsResource,
+    ) -> Result<SourcePeerResource, PeerError> {
+        self.file_resource_range(credential, viewer_hash, session, known, resource, None)
+            .await
+    }
+
+    pub async fn file_resource_range(
         mut self,
         credential: &Secret,
         viewer_hash: &str,
         session: &SourcePeerSession,
         known: &SourcePeerLineage,
         resource: &plurx_core::sharing_resources::SharingHlsResource,
+        range: Option<ResourceRange>,
     ) -> Result<SourcePeerResource, PeerError> {
         if self.verified_endpoint.is_none()
             || viewer_hash.len() != 64
@@ -1091,6 +1291,12 @@ impl PeerConnection {
         let mut value: Value = serde_json::from_slice(&session.end_body(Some(known))?)
             .map_err(|_| PeerError::InvalidResponse)?;
         value["resource"] = json!(resource.as_str());
+        if let Some(range) = range {
+            if !range.valid() || !ResourceRange::allowed(resource) {
+                return Err(PeerError::InvalidResponse);
+            }
+            value["range"] = json!(range);
+        }
         let body = serde_json::to_vec(&value).map_err(|_| PeerError::InvalidResponse)?;
         if body.len() > 128 * 1024 {
             return Err(PeerError::InvalidResponse);
@@ -1145,7 +1351,11 @@ impl PeerConnection {
         .await
         .map_err(|_| PeerError::Unavailable)??;
         match response.status() {
-            StatusCode::OK => {}
+            StatusCode::OK if range.is_none() => {}
+            StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE if range.is_some() => {}
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE => {
+                return Err(PeerError::InvalidResponse)
+            }
             StatusCode::TOO_MANY_REQUESTS => {
                 return Err(PeerError::Busy {
                     retry_after_secs: peer_retry_after_secs(
@@ -1162,15 +1372,24 @@ impl PeerConnection {
                 ))
             }
         }
-        let head = SourceResourceHead::parse(response.headers(), session, known, resource)?;
+        let content_range = range
+            .map(|request| {
+                ResourceContentRange::verify(response.headers(), request, response.status())
+            })
+            .transpose()?;
+        let head = SourceResourceHead::parse_range(
+            response.headers(),
+            session,
+            known,
+            resource,
+            content_range,
+        )?;
         let body = if head.playlist {
-            let bytes = tokio::time::timeout_at(
-                deadline,
-                axum::body::to_bytes(Body::new(response.into_body()), head.length as usize),
-            )
-            .await
-            .map_err(|_| PeerError::Unavailable)?
-            .map_err(|_| PeerError::InvalidResponse)?;
+            let body =
+                bounded_resource_body((), Body::new(response.into_body()), head.length, deadline);
+            let bytes = axum::body::to_bytes(body, head.length as usize)
+                .await
+                .map_err(|_| PeerError::Unavailable)?;
             if bytes.len() as u64 != head.length {
                 return Err(PeerError::InvalidResponse);
             }
@@ -1182,16 +1401,11 @@ impl PeerConnection {
             let _ = (&mut self.connection).await;
             Body::from(bytes)
         } else {
-            relay_body(
-                bounded_resource_body(self, Body::new(response.into_body()), head.length, deadline),
-                BodyBounds {
-                    head_deadline: deadline,
-                    idle: direct::DIRECT_BODY_IDLE,
-                },
-                |_| {},
-            )
+            bounded_resource_body(self, Body::new(response.into_body()), head.length, deadline)
         };
         Ok(SourcePeerResource {
+            content_range,
+            lineage: known.clone(),
             body,
             length: head.length,
             mime: head.mime,
@@ -1202,77 +1416,295 @@ impl PeerConnection {
     }
 }
 
-struct ResourceStreamState {
-    _peer: PeerConnection,
+fn bounded_resource_body<O: Send + Unpin + 'static>(
+    peer: O,
     incoming: Body,
-    remaining: u64,
-    pending: axum::body::Bytes,
-    deadline: tokio::time::Instant,
-}
-fn bounded_resource_body(
-    peer: PeerConnection,
-    incoming: Body,
-    remaining: u64,
+    length: u64,
     deadline: tokio::time::Instant,
 ) -> Body {
-    let stream = futures_util::stream::unfold(
-        Some(ResourceStreamState {
-            _peer: peer,
-            incoming,
-            remaining,
-            pending: axum::body::Bytes::new(),
-            deadline,
-        }),
-        |state| async move {
-            let mut state = state?;
-            loop {
-                if tokio::time::Instant::now() >= state.deadline {
-                    return Some((
-                        Err(std::io::Error::other("sharing resource deadline")),
-                        None,
-                    ));
-                }
-                if !state.pending.is_empty() {
-                    // Hyper may coalesce several original 64KiB Source writes.
-                    // Split its frame without copying or buffering the whole file.
-                    let bytes = state.pending.split_to(state.pending.len().min(64 * 1024));
-                    return Some((Ok(bytes), Some(state)));
-                }
-                let frame = tokio::time::timeout_at(state.deadline, state.incoming.frame()).await;
-                match frame {
-                    Ok(Some(Ok(frame))) => {
-                        let Ok(bytes) = frame.into_data() else {
-                            return Some((
-                                Err(std::io::Error::other("sharing resource trailers")),
-                                None,
-                            ));
-                        };
-                        if bytes.len() as u64 > state.remaining {
-                            return Some((
-                                Err(std::io::Error::other("sharing resource length")),
-                                None,
-                            ));
-                        }
-                        state.remaining -= bytes.len() as u64;
-                        state.pending = bytes;
-                    }
-                    Ok(None) if state.remaining == 0 => return None,
-                    _ => {
-                        return Some((
-                            Err(std::io::Error::other("sharing resource incomplete")),
-                            None,
-                        ))
-                    }
-                }
-            }
+    relay_body(
+        owned_body(peer, incoming, Some(length)),
+        BodyBounds {
+            head_deadline: deadline,
+            idle: direct::DIRECT_BODY_IDLE,
         },
-    );
-    Body::from_stream(stream)
+        |_| {},
+    )
 }
 
 #[cfg(test)]
 mod resource_tests {
     use super::*;
+    /// A real Hyper client and a short-writing HTTP/1 Source. Read the
+    /// request off the wire before sending the head, then cut the socket
+    /// without completing the advertised Content-Length.
+    struct Segment {
+        session: SourcePeerSession,
+        lineage: SourcePeerLineage,
+        headers: axum::http::HeaderMap,
+        total: u64,
+    }
+
+    impl Segment {
+        fn new(total: u64) -> Arc<Self> {
+            let (session, lineage, _, mut headers) = fixture();
+            headers.insert(
+                "cinemashare-resource",
+                "seg00001.m4s".parse().expect("path"),
+            );
+            headers.insert(
+                header::CONTENT_TYPE,
+                "video/iso.segment".parse().expect("mime"),
+            );
+            headers.insert(header::ETAG, "\"segment-v1\"".parse().expect("tag"));
+            Arc::new(Self {
+                session,
+                lineage,
+                headers,
+                total,
+            })
+        }
+
+        async fn open(
+            self: Arc<Self>,
+            range: Option<ResourceRange>,
+            cut: u64,
+            shaped: bool,
+        ) -> Result<SourcePeerResource, PeerError> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut peer, mut server) = wire_peer().await;
+            peer.verified_endpoint = Some(Endpoint {
+                ipv4: "100.64.0.1".parse().expect("fixture address"),
+                ipv6: None,
+                ts_fqdn: "source.fixture.ts.net".into(),
+                port: 443,
+                spki_sha256: "a".repeat(64),
+            });
+            let mut headers = self.headers.clone();
+            let total = self.total;
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let input = loop {
+                    let count = server.read_buf(&mut request).await.expect("read request");
+                    assert_ne!(count, 0);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if let Ok(value) = serde_json::from_slice::<Value>(&request[end + 4..]) {
+                            break value;
+                        }
+                    }
+                };
+                assert_eq!(input.get("range").cloned(), range.map(|range| json!(range)));
+                let (start, length, status) = match range {
+                    Some(range) => {
+                        let resolved = range.resolve(total);
+                        headers.insert(
+                            header::CONTENT_RANGE,
+                            resolved.header().parse().expect("range"),
+                        );
+                        (range.start, resolved.length(), resolved.status())
+                    }
+                    None => (0, total, StatusCode::OK),
+                };
+                headers.insert(header::CONTENT_LENGTH, length.into());
+                let mut head = format!("HTTP/1.1 {status}\r\n");
+                for (name, value) in &headers {
+                    head.push_str(&format!("{name}: {}\r\n", value.to_str().expect("header")));
+                }
+                head.push_str("\r\n");
+                server
+                    .write_all(head.as_bytes())
+                    .await
+                    .expect("response head");
+                let start_time = tokio::time::Instant::now();
+                let mut offset = start;
+                let limit = (start + length).min(cut);
+                while offset < limit {
+                    let next = (offset + 62_500).min(limit);
+                    if shaped {
+                        // 10,000,000 bits/s, one 62,500-byte burst per 50 ms.
+                        tokio::time::sleep_until(
+                            start_time + Duration::from_nanos((next - start) * 800),
+                        )
+                        .await;
+                    }
+                    let bytes: Vec<u8> = (offset..next).map(|i| (i % 251) as u8).collect();
+                    if server.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                    offset = next;
+                }
+            });
+            let resource = plurx_core::sharing_resources::SharingHlsResource::parse("seg00001.m4s")
+                .expect("segment");
+            peer.file_resource_range(
+                &Secret::from_cleartext("fixture credential"),
+                &"b".repeat(64),
+                &self.session,
+                &self.lineage,
+                &resource,
+                range,
+            )
+            .await
+        }
+    }
+
+    async fn verify_bytes(mut body: Body, mut offset: u64, end: u64) {
+        while let Some(frame) = body.frame().await {
+            let bytes = frame
+                .expect("continuous client response")
+                .into_data()
+                .expect("data");
+            assert!(bytes.len() <= 64 * 1024);
+            assert!(
+                bytes
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| *b == ((offset + i as u64) % 251) as u8),
+                "gap or overlap at {offset}"
+            );
+            offset += bytes.len() as u64;
+        }
+        assert_eq!(offset, end);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_segment_64_mib_at_ten_mbps_finishes() {
+        let total = 64 * 1024 * 1024;
+        let start = tokio::time::Instant::now();
+        let response = Segment::new(total)
+            .open(None, total, true)
+            .await
+            .expect("head");
+        verify_bytes(response.body, 0, total).await;
+        assert!(start.elapsed() >= Duration::from_nanos(total * 800));
+    }
+
+    #[tokio::test]
+    async fn shared_segment_sixty_mb_resumes_at_ninety_percent() {
+        let total = 60_000_000;
+        let cut = total * 9 / 10;
+        let source = Segment::new(total);
+        let initial = source.clone().open(None, cut, false).await.expect("head");
+        let resumed = initial.with_resume(move |range| {
+            assert_eq!(
+                range,
+                ResourceRange {
+                    start: cut,
+                    end: Some(total - 1)
+                }
+            );
+            source.clone().open(Some(range), total, false)
+        });
+        assert_eq!(resumed.length, total);
+        verify_bytes(resumed.body, 0, total).await;
+    }
+
+    #[tokio::test]
+    async fn shared_segment_partial_resume_requires_exact_validator_and_has_a_limit() {
+        let source = Segment::new(1024);
+        let demand = ResourceRange {
+            start: 100,
+            end: Some(300),
+        };
+        let initial = source
+            .clone()
+            .open(Some(demand), 225, false)
+            .await
+            .expect("partial");
+        assert_eq!(initial.content_range, Some(demand.resolve(1024)));
+        let retry = source.clone();
+        let resumed = initial.with_resume(move |range| {
+            assert_eq!(
+                range,
+                ResourceRange {
+                    start: 225,
+                    end: Some(300)
+                }
+            );
+            retry.clone().open(Some(range), 1024, false)
+        });
+        verify_bytes(resumed.body, 100, 301).await;
+
+        let initial = source.clone().open(None, 17, false).await.expect("head");
+        let retry = source.clone();
+        let resumed = initial.with_resume(move |range| {
+            let next = retry.clone().open(Some(range), 1024, false);
+            async move {
+                let mut reply = next.await?;
+                reply.etag = Some("\"different\"".into());
+                Ok::<_, PeerError>(reply)
+            }
+        });
+        assert!(resumed.body.collect().await.is_err());
+
+        let initial = source.clone().open(None, 17, false).await.expect("head");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts = calls.clone();
+        let resumed = initial.with_resume(move |range| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            source.clone().open(Some(range), range.start + 1, false)
+        });
+        assert!(resumed.body.collect().await.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn shared_segment_unsatisfiable_range_keeps_total_and_has_no_body() {
+        let demand = ResourceRange {
+            start: 1024,
+            end: None,
+        };
+        let response = Segment::new(1024)
+            .open(Some(demand), 1024, false)
+            .await
+            .expect("416");
+        assert_eq!(
+            response.content_range,
+            Some(ResourceContentRange::Unsatisfiable { total: 1024 })
+        );
+        assert_eq!(response.length, 0);
+        assert!(response
+            .body
+            .collect()
+            .await
+            .expect("empty")
+            .to_bytes()
+            .is_empty());
+    }
+
+    #[test]
+    fn shared_range_rejects_ambiguous_or_mismatched_heads() {
+        let range = ResourceRange {
+            start: 10,
+            end: None,
+        };
+        let mut headers = axum::http::HeaderMap::new();
+        for value in [
+            "bytes 0-99/100",
+            "bytes 10-98/100",
+            "bytes 10-99/0100",
+            "bytes 10-99/*",
+            "bytes 10-99/999999999",
+        ] {
+            headers.insert(header::CONTENT_RANGE, value.parse().expect("header"));
+            assert!(
+                ResourceContentRange::verify(&headers, range, StatusCode::PARTIAL_CONTENT).is_err()
+            );
+        }
+        headers.insert(
+            header::CONTENT_RANGE,
+            "bytes 10-99/100".parse().expect("header"),
+        );
+        assert!(ResourceContentRange::verify(&headers, range, StatusCode::OK).is_err());
+        headers.append(
+            header::CONTENT_RANGE,
+            "bytes 10-99/100".parse().expect("header"),
+        );
+        assert!(
+            ResourceContentRange::verify(&headers, range, StatusCode::PARTIAL_CONTENT).is_err()
+        );
+    }
+
     async fn wire_peer() -> (PeerConnection, tokio::io::DuplexStream) {
         let (client, server) = tokio::io::duplex(4096);
         (
@@ -1549,7 +1981,7 @@ mod resource_tests {
         );
         assert!(
             body.collect().await.is_err(),
-            "even immediately ready bytes cannot reset the original deadline"
+            "even immediately ready bytes cannot rescue a late head"
         );
         let (peer, _server) = wire_peer().await;
         let frames =

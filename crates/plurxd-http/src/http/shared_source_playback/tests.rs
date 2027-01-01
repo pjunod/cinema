@@ -4496,12 +4496,32 @@ async fn actual_source_resource_delivery(mode: SourceFixtureMode) {
                 .expect("len")
                 .parse::<usize>()
                 .expect("exact len");
-            assert!(response.headers().contains_key("etag"));
+            let etag = response.headers()["etag"].clone();
             let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
                 .await
                 .expect("actual streamed file bytes");
             assert_eq!(bytes.len(), len);
             assert!(bytes.len() > 8);
+            if matches!(mode, SourceFixtureMode::RangeCopy) && resource == segment {
+                let mut partial = recipe.clone();
+                partial["range"] = json!({"start": 3, "end": 7});
+                let reply = actual_resource_request(
+                    address,
+                    h2,
+                    &url,
+                    fixture.headers.clone(),
+                    serde_json::to_vec(&partial).expect("range request"),
+                )
+                .await;
+                assert_eq!(reply.status(), StatusCode::PARTIAL_CONTENT);
+                assert_eq!(reply.headers()["etag"], etag);
+                assert_eq!(reply.headers()["content-range"], format!("bytes 3-7/{len}"));
+                assert_eq!(reply.headers()["content-length"], "5");
+                let part = axum::body::to_bytes(reply.into_body(), 5)
+                    .await
+                    .expect("range bytes");
+                assert_eq!(part.as_ref(), &bytes[3..8]);
+            }
             if (dolby_vision || base_copy) && resource == "init.mp4" {
                 delivered_init = Some(bytes.to_vec());
             }
@@ -5025,6 +5045,53 @@ fn sharing_source_first_start_refuses_foreign_predecessor_and_control_recipe_bef
         );
     }
 }
+#[test]
+fn shared_source_range_is_closed_and_only_for_immutable_files() {
+    let mut value = fixture();
+    let id = "1";
+    value["reference"]["item_id"] = json!(id);
+    value["reference"]["file_id"] = json!(id);
+    let request = value["session"]["request_id"]
+        .as_str()
+        .expect("request")
+        .to_owned();
+    value["incarnation_id"] = json!(Uuid::new_v4());
+    value["session_id"] = json!(Uuid::new_v4());
+    value["control_epoch"] = json!(1);
+    value["resource"] = json!("seg00001.m4s");
+    let parse = |value: &Value| {
+        parse_resource_request(
+            &serde_json::to_vec(value).expect("fixture"),
+            id,
+            id,
+            &request,
+        )
+    };
+    for (range, expected) in [
+        (json!({"start":10,"end":null}), "bytes 10-99/100"),
+        (json!({"start":23,"end":44}), "bytes 23-44/100"),
+        (json!({"start":96,"end":111}), "bytes 96-99/100"),
+        (json!({"start":100,"end":null}), "bytes */100"),
+    ] {
+        value["range"] = range;
+        let parsed = parse(&value).expect("valid request");
+        assert_eq!(parsed.range.expect("range").resolve(100).header(), expected);
+    }
+    for range in [
+        json!(null),
+        json!({"start":-1,"end":null}),
+        json!({"start":2,"end":1}),
+        json!({"start":1}),
+        json!({"start":1,"end":2,"extra":1}),
+    ] {
+        value["range"] = range;
+        assert!(parse(&value).is_err());
+    }
+    value["range"] = json!({"start":0,"end":null});
+    value["resource"] = json!("index.m3u8");
+    assert!(parse(&value).is_err());
+}
+
 #[test]
 fn sharing_source_operations_close_full_recipe_lineage_resource_and_body_bounds() {
     for id in ["0", "9223372036854775807"] {
