@@ -560,7 +560,7 @@ fan-out.
 
 **Plex-compat façade** (Tier 1, REQ-PLEX-1) — a stateless translation layer over
 the *same* services, plus a GDM responder (UDP 239.0.0.250:32414, LAN-only).
-Implements the endpoint set the Kodi-family clients actually use: `/identity`,
+Implements the endpoint set the Kodi-family clients use: `/identity`,
 `/library`, `/library/sections`, `/library/sections/{id}/all`,
 `/library/metadata/...`, `/photo/:/transcode`, part serving, `/:/timeline`,
 `/:/scrobble`, `/:/unscrobble`, `/search` and `/hubs/search` — and nothing
@@ -569,7 +569,7 @@ else. Responses are XML
 values are plurx tokens. The façade never contacts plex.tv (REQ-PLEX-3); plex.tv *emulation* for
 Infuse/official apps is deferred Tier 2 ([CLIENTS.md](CLIENTS.md) §3).
 
-Shared Libraries from Plex: [source connector](features/PLEX-SOURCE-CONNECTOR-PLAN.md)
+Shared Libraries from Plex: [connector](features/PLEX-SOURCE-CONNECTOR-PLAN.md)
 (REQ-PLEX-4).
 
 **Jellyfin-compat façade** (Tier 3, off by default) — the same idea for two
