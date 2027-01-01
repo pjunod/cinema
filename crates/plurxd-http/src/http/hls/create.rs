@@ -3332,6 +3332,17 @@ fn bound(value: &str) -> Option<String> {
 pub(super) const HDR_SUBTITLE_BURN_REFUSAL: &str =
     "That subtitle requires an SDR burn-in. HDR playback was kept unchanged.";
 
+/// An HDR10 encode the burn is drawn into without losing the grade. A copy is
+/// not an encode, whatever grade an encode of the same file would have.
+pub(super) fn burn_keeps_session_hdr10(
+    method: plurx_core::playback::PlaybackMethod,
+    base: plurx_core::transcode::OutputGrade,
+    burned: plurx_core::transcode::OutputGrade,
+) -> bool {
+    use plurx_core::transcode::OutputGrade::Hdr10;
+    method == plurx_core::playback::PlaybackMethod::Transcode && base == Hdr10 && burned == Hdr10
+}
+
 /// Would building this session with its requested burn cost the viewer the
 /// dynamic range they would otherwise be getting?
 ///
@@ -3374,7 +3385,13 @@ pub(super) async fn burn_would_discard_this_session_hdr(
     let (method, preserve, _) = session_delivery_shape(&request.kind);
     let base_range =
         plurx_core::playback::delivered_dynamic_range(file, method, preserve, base_grade);
-    if !plurx_core::playback::burn_would_discard_hdr(base_range, true) {
+    // Asked of the resolver that will build the session, with the burn.
+    let burned_grade = state
+        .transcode
+        .grade_preview(file, hdr10_requested, height, Some(index))
+        .await;
+    let burn_keeps_hdr10 = burn_keeps_session_hdr10(method, base_grade, burned_grade);
+    if !plurx_core::playback::burn_would_discard_hdr(base_range, true, burn_keeps_hdr10) {
         return false;
     }
     // Asked only on the way to a refusal: a track the store holds as a real
@@ -9611,6 +9628,18 @@ pub(super) fn names_absolute_path(text: &str) -> bool {
         rest = &rest[read..];
     }
     false
+}
+
+/// What a client may read of `text`, a failure told as plain text: nothing of
+/// a media tool's own log, and `withheld` in place of a sentence that names
+/// one of the server's files. The caller logs `text`.
+pub(super) fn public_failure_text<'a>(text: &'a str, withheld: &'a str) -> &'a str {
+    let shown = crate::transcode::without_helper_log(text);
+    if shown.trim().is_empty() || names_absolute_path(shown) {
+        withheld
+    } else {
+        shown
+    }
 }
 
 /// A failed start as the client may read it. The error crosses many layers as

@@ -125,12 +125,35 @@ internal const val PGS_OVERLAY_PIP_NOTICE =
     "PGS overlays stay in the app and are not available in Picture in Picture. HDR playback was kept unchanged."
 
 /**
- * The server's bitmap/styled burn pipeline is H.264 SDR. A selection must not
- * silently replace HDR already on the wire; native text and SDR playback keep
- * their existing routes.
+ * Whether this plan is an HDR10 encode the server can draw a subtitle into
+ * without losing the grade. A copied or original picture is not an encode.
  */
-internal fun subtitleBurnWouldDiscardHdr(track: SubTrack?, deliveredRange: String?): Boolean =
+internal val PlanLike.burnKeepsHdr10Encode: Boolean
+    get() = burnKeepsHdr10 && mode.lowercase(Locale.ROOT) == "transcode" &&
+        deliveredDynamicRange?.lowercase(Locale.ROOT) == "hdr10"
+
+/** [burnKeepsHdr10Encode] for the picture actually attached: a copy is refused. */
+internal fun burnKeepsHdr10Now(
+    planKeeps: Boolean,
+    deliveryMode: String,
+    quality: PlaybackQuality,
+    videoAction: String?,
+): Boolean = planKeeps && deliveryMode == "transcode" &&
+    quality != PlaybackQuality.Original && videoAction != "copy"
+
+/**
+ * A bitmap/styled burn costs HDR unless the picture is an HDR10 encode the
+ * server can draw into ([burnKeepsHdr10]). A selection must not silently
+ * replace HDR already on the wire; native text and SDR playback keep their
+ * existing routes.
+ */
+internal fun subtitleBurnWouldDiscardHdr(
+    track: SubTrack?,
+    deliveredRange: String?,
+    burnKeepsHdr10: Boolean = false,
+): Boolean =
     track != null &&
+        !(burnKeepsHdr10 && deliveredRange?.lowercase(Locale.ROOT) == "hdr10") &&
         !track.isNativeHls &&
         !track.isPgsOverlay &&
         deliveredRange?.lowercase(Locale.ROOT) in setOf("dolby_vision", "hdr10", "hlg")
@@ -444,28 +467,42 @@ internal fun playbackSessionBody(
 )
 
 /** Whether this create repeats an HDR10 transcode selected by `/decision`.
- * Compatibility rescue and burn-in deliberately produce universal SDR bytes;
- * neither may inherit HDR10 merely because the route it replaces was HDR. */
+ * A compatibility rescue deliberately produces universal SDR bytes, and so does
+ * a burn the server cannot draw in HDR10; neither may inherit HDR10 merely
+ * because the route it replaces was HDR. */
 internal fun sessionHDR10Request(
     decisionMode: String,
     deliveredDynamicRange: String?,
     compatibilityTranscode: Boolean,
     delivery: SubtitleDelivery,
+    burnKeepsHdr10: Boolean = false,
 ): Boolean =
     !compatibilityTranscode &&
-        delivery != SubtitleDelivery.Burn &&
+        (delivery != SubtitleDelivery.Burn || burnKeepsHdr10) &&
         decisionMode.lowercase(Locale.ROOT) == "transcode" &&
         deliveredDynamicRange?.lowercase(Locale.ROOT) == "hdr10"
 
-/** Repeat the immutable decision facts and its already-classified HDR10 ask. */
+/**
+ * Repeat the immutable decision facts and its already-classified HDR10 ask.
+ *
+ * A burn into an HDR10 encode keeps the chosen rung. The source's own height,
+ * which [sessionHeight] promises other burns, is one most servers can only
+ * encode as SDR.
+ */
 internal fun bindDecisionPlan(
     body: CreateSessionReq,
     caps: DeviceCaps,
     requestHDR10: Boolean,
-): CreateSessionReq = body.copy(
-    hdr10 = true.takeIf { requestHDR10 && body.copy != true },
-    caps = caps,
-)
+    quality: PlaybackQuality? = null,
+): CreateSessionReq {
+    val hdr10 = requestHDR10 && body.copy != true
+    val rung = quality?.storageValue?.toIntOrNull()
+    return body.copy(
+        height = if (hdr10 && body.subtitle_burn != null && rung != null) rung else body.height,
+        hdr10 = true.takeIf { hdr10 },
+        caps = caps,
+    )
+}
 
 /**
  * Which of the player's own text tracks is the server's track [serverIndex] —

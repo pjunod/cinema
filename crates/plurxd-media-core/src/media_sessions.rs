@@ -123,6 +123,11 @@ const ABORT_DEADLINE: Duration = plurx_core::cluster::timing::media::ABORT_DEADL
 /// gets this one bounded lifetime.
 pub const MAX_ADMITTED_MEDIA_BODY_LIFETIME: Duration =
     plurx_core::cluster::timing::media::MAX_ADMITTED_MEDIA_BODY_LIFETIME;
+/// How long a media response's bytes play for, in milliseconds. The node that
+/// holds the segment knows it; the node the device is connected to needs it to
+/// tell a slow delivery from a prompt one, and takes it off the answer.
+pub const PLAYING_TIME_HEADER: &str = "x-plurx-playing-time-ms";
+
 /// Bytes requested from storage per read while streaming a media body.
 ///
 /// Tokio's file reader performs one blocking-pool hop per read and caps an
@@ -6556,6 +6561,7 @@ fn relay_response_with_limits_observed(
         header::CONTENT_DISPOSITION,
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderName::from_static("x-plurx-producer-paced"),
+        HeaderName::from_static(PLAYING_TIME_HEADER),
         HeaderName::from_static("x-plurx-subtitle-complete"),
     ] {
         if let Some(value) = response.headers().get(name.as_str()) {

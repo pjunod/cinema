@@ -36,7 +36,7 @@ test("episode item labels include their number across all layouts", () => {
     pageHead: () => "", itemManageMenu: () => "", itemPlayInfo: () => "", artHtml: () => "", bookByline: () => "", bookEditionSection: () => "",
   });
   const renderers = ["classicItemBody", "catalogItemBody", "theaterItemBody"];
-  for (const name of ["itemKindLabel", "itemTitleHtml", "itemSpanText", "ratingsSlot", ...renderers]) vm.runInContext(declaration(name), context);
+  for (const name of ["itemKindLabel", "itemTitleHtml", "itemSpanText", "ratingsSlot", "itemManageSlot", ...renderers]) vm.runInContext(declaration(name), context);
   for (const renderer of renderers) {
     for (const [kind, number, expected] of [
       ["episode", 10, "episode 10"], ["episode", 0, "episode 0"],
@@ -61,7 +61,7 @@ test("a season page shows its air dates in every layout", () => {
     pageHead: () => "", itemManageMenu: () => "", itemPlayInfo: () => "", artHtml: () => "", bookByline: () => "", bookEditionSection: () => "",
   });
   const renderers = ["classicItemBody", "catalogItemBody", "theaterItemBody"];
-  for (const name of ["fmtDate", "itemKindLabel", "itemTitleHtml", "itemSpanText", "ratingsSlot", ...renderers]) {
+  for (const name of ["fmtDate", "itemKindLabel", "itemTitleHtml", "itemSpanText", "ratingsSlot", "itemManageSlot", ...renderers]) {
     vm.runInContext(declaration(name), context);
   }
   const season = {
@@ -85,7 +85,7 @@ function itemPageContext(me) {
     esc: value => String(value ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`),
     exactWireId: value => String(value.id),
     fmtDur: ms => `${Math.round(ms / 60000)}m`, endsAt: ms => ms > 0 ? "9:00 PM" : "",
-    pageHead: (_trail, _title, aside = "") => aside,
+    pageHead: () => "",
     artHtml: blank, bookByline: blank, bookEditionSection: blank, watchControls: blank,
     specBadges: blank, specBlock: blank, unprobedNote: blank, dvFileActionMount: blank,
     playCall: blank, playbackMetaFor: () => ({}), offloadActions: blank, watchOffload: () => {},
@@ -93,7 +93,7 @@ function itemPageContext(me) {
     dvFileOfferMount: file => `<div id="dv-offer-${file.id}"></div>`,
   });
   for (const name of ["itemKindLabel", "itemTitleHtml", "itemSpanText", "ratingsSlot", "playInfoHtml",
-    "itemPlayInfo", "itemManageMenu", "classicItemBody", "catalogItemBody", "theaterItemBody"]) {
+    "itemPlayInfo", "itemManageMenu", "itemManageSlot", "classicItemBody", "catalogItemBody", "theaterItemBody"]) {
     vm.runInContext(declaration(name), context);
   }
   return context;
@@ -147,6 +147,20 @@ test("a title's admin tools are one Manage menu, and only for those who have any
     assert.ok(menu.includes('id="dv-offer-7"'), `${renderer}: the conversion offer mounts in the menu`);
     assert.match(menu, /class="manage nav-disclosure px-admin th-admin"/, `${renderer}: hidden on television surfaces`);
     assert.match(menu, /aria-label="Manage A &#60;Film&#62;"/, `${renderer}: the title is escaped in the button's name`);
+    assert.match(markup, /<div class="actions">\s*<button class="btnplay"(?:(?!<\/div>)[\s\S])*<details class="manage /, `${renderer}: the menu is in the play lockup's row`);
+    assert.match(markup.slice(markup.indexOf("</details>")), /^<\/details><\/div>/, `${renderer}: and is that row's last control`);
+    // These pages draw no action row of their own here (the stubs give them no
+    // watch controls), so the menu gets a row to itself — one that leaves a
+    // television surface along with the menu it holds.
+    for (const [label, page] of [
+      ["offloaded film", itemPage("versions", {}, {offloaded: true})],
+      ["empty folder", itemPage("folder", {files: [], best: null, playable: null}, {kind: "folder"})],
+      ["season", itemPage("children", {files: [], best: null, playable: null, childLabel: "Episodes"})],
+    ]) {
+      const page_markup = admin[renderer](page);
+      assert.equal(page_markup.split('<details class="manage ').length - 1, 1, `${renderer}: ${label} keeps its one menu`);
+      assert.match(page_markup, /<div class="actions px-admin th-admin"><details class="manage /, `${renderer}: ${label} holds it in a row of its own`);
+    }
     const sdr = admin[renderer](itemPage("versions", {files: [{id: 7, available: true, probed: true}]}));
     assert.doesNotMatch(sdr, /Re-evaluate M7/, `${renderer}: M7 is for Profile 7 files only`);
     const unread = admin[renderer](itemPage("versions", {files: [{id: 7, available: true, probed: false}]}));

@@ -1,0 +1,8 @@
+# A prepared switch was dropped when its last corrective seek landed a few milliseconds past one frame.
+[[fixes]]
+id = "web.prepared-switch-seek-just-missed"
+commits = ["3b0606db52d60f6702c18bc5cb54c935ba3c1dcb"]
+source = "crates/plurxd/src/web/player/prepared-replacement.js"
+source_anchor = "if(lastFailure===\"alignment_drift\"&&Math.abs(lastDriftMs)<=PREPARED_ALIGN_SLACK_MS&&streamHasVideo(p,spare)"
+test = "tests/playback/prepared-frame-rendezvous.test.js"
+test_anchor = "a last corrective seek just past one frame is finished by the decoded-frame step"

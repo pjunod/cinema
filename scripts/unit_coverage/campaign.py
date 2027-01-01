@@ -904,9 +904,17 @@ class Campaign:
         print(json.dumps({'status': 'passed', 'cov_json': str(self.output / 'cov.json'), **lines}), flush=True)
 
 
+def fixture_ip(value):
+    """The host wrapper picks the subnet; it is always x.y.z.2 in its CGNAT block."""
+    address = ipaddress.ip_address(value)
+    if address not in ipaddress.ip_network('100.127.240.0/20') or address.packed[-1] != 2:
+        raise argparse.ArgumentTypeError('not a coverage fixture address')
+    return str(address)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--fixture-ip', choices=('100.127.250.2', '100.127.251.2'), default='100.127.250.2')
+    parser.add_argument('--fixture-ip', type=fixture_ip, default='100.127.250.2')
     parser.add_argument('--source-archive', type=Path, required=True)
     parser.add_argument('--source-sha256', required=True)
     parser.add_argument('--source-commit', required=True)

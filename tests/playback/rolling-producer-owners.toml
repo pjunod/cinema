@@ -565,6 +565,9 @@ replacement = "every detached task requires ownership-catalog review; published 
 # observe_until, and an observer timeout leaves the task holding the counted
 # guard so Source retirement waits for real child/reader settlement. It decides
 # no recovery and retries nothing. +1 joined test caller in tests/source_actor.rs.
+# transcode/manager/source_scans.rs 0 -> 1: the source check a start began keeps running after that start's
+# catalogue deadline, so a retry joins it instead of beginning again. One task per source revision, bounded by
+# the decode probe budget; a drop guard removes its map entry. It owns no producer or session.
 [symbols.occurrences]
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 4
 "crates/plurxd-media-core/src/transcode/dovi_proofs.rs" = 1
@@ -579,6 +582,7 @@ replacement = "every detached task requires ownership-catalog review; published 
 "crates/plurxd-media-core/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 1
+"crates/plurxd-media-core/src/transcode/manager/source_scans.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/attempt_child.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/attempt_child/settlement_tests.rs" = 2
 "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs" = 5
@@ -1531,9 +1535,10 @@ pattern = "ProducerEnded"
 # PR1341: +6. publication.rs +2 (segment-gap 502 stamped with its attempt via
 # `for_attempt`); chunk_06.rs +4 test assertions.
 [module_symbols.occurrences]
-"crates/plurxd-http/src/http/hls/playlist.rs" = 3
+"crates/plurxd-http/src/http/hls/playlist.rs" = 4
 "crates/plurxd-http/src/http/hls/response.rs" = 2
 "crates/plurxd-http/src/http/hls/tests/chunk_01.rs" = 1
+"crates/plurxd-http/src/http/hls/tests/chunk_04.rs" = 1
 "crates/plurxd-http/src/http/hls/tests/chunk_05.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 9
 "crates/plurxd-media-core/src/transcode/response.rs" = 4
@@ -3245,6 +3250,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # task in the two-server series-name test.
 # Duplicate-show finder (#3291): one awaited spawn_blocking groups catalogue rows
 # already read into memory. It holds no process, source or file, and ends by itself.
+# transcode/manager/source_scans.rs 0 -> 1: the source check reviewed under `all-detached-tokio-tasks` above.
+# HDR10 subtitle burn: four awaited `spawn_blocking` calls, three in
+# `subtitles::hdr10_text_burn` (make the scratch folder, convert the script's colours,
+# open the result) and one in `ensure_text_subtitle` (an empty track). Each is short
+# file work on a private file; none starts a process or outlives its caller's await.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 9
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3411,7 +3421,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 10
 # Unadmitted End tests: two served listeners and one held Start request, each stopped and awaited in its test (+3).
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 49
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 50
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 2
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1
@@ -3425,6 +3435,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/sharing.rs" = 2
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 4
+# The stopped-reader test serves one real listener, stops it and joins it.
+"crates/plurxd-http/src/http/slow_delivery_tests.rs" = 1
 "crates/plurxd-http/src/http/stream.rs" = 6
 "crates/plurxd-http/src/http/stream/tests.rs" = 1
 "crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 1
@@ -3558,7 +3570,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs" = 3
 "crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 2
 "crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 1
-"crates/plurxd-media-core/src/subtitles.rs" = 11
+"crates/plurxd-media-core/src/subtitles.rs" = 14
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 12
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 4
 "crates/plurxd-media-core/src/transcode/content_encoding.rs" = 2
@@ -3571,9 +3583,12 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/transcode/manager/maintenance.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_fel.rs" = 1
+"crates/plurxd-media-core/src/transcode/manager/object_render_opening_tests.rs" = 1
+"crates/plurxd-media-core/src/transcode/manager/plan.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/rolling_retained.rs" = 1
+"crates/plurxd-media-core/src/transcode/manager/source_scans.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/start.rs" = 1
 "crates/plurxd-media-core/src/transcode/media_origin.rs" = 1
 "crates/plurxd-media-core/src/transcode/pretranscode/source.rs" = 2
@@ -5148,6 +5163,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-media-core/src/transcode/adaptive_attempts/ownerless.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/construct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 1
+"crates/plurxd-media-core/src/transcode/manager/object_render_opening_tests.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/attempt_child.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/prepublication.rs" = 1
@@ -5408,6 +5424,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # +14 are test-only bounds and polls in output_preparation_drain_tests.rs and output_preparation_turn.rs.
 # Idle takeover of a finish that waits on a busy peer: subtitle_translation/manager.rs
 # 9 -> 10 (one four-second deadline on the takeover).
+# transcode/manager/source_scans.rs 0 -> 1: one timeout_at bounds a start's wait for the shared source check
+# by its catalogue deadline. Expiry answers a retryable refusal and leaves the check running.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5622,12 +5640,12 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 19
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
 # The slow nonowner Start holds the owner's preparation past the peer liveness window with one sleep (+1).
-"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 16
+"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 18
 # One timeout_at bounds an unadmitted End's fence by the request deadline; it is awaited in the handler (+1).
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 9
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 10
 # The held-Body Start test waits for retirement's response barrier with one bounded timeout and one poll sleep (+2).
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 75
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 78
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 2
@@ -5637,6 +5655,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/sharing.rs" = 1
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 2
+# A late storage read on the paused clock and one stopped reader. Test-only.
+"crates/plurxd-http/src/http/slow_delivery_tests.rs" = 2
 "crates/plurxd-http/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd-http/src/http/stream.rs" = 2
 "crates/plurxd-http/src/http/stream/tests.rs" = 23
@@ -5769,6 +5789,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/subtitle_ranges.rs" = 4
 "crates/plurxd-media-core/src/subtitle_ride_along.rs" = 2
 "crates/plurxd-media-core/src/subtitle_source.rs" = 2
+"crates/plurxd-media-core/src/subtitle_text_translation/head.rs" = 5
 "crates/plurxd-media-core/src/subtitle_text_translation/manager.rs" = 1
 "crates/plurxd-media-core/src/subtitle_text_translation/mod.rs" = 2
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 12
@@ -5804,6 +5825,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 4
 "crates/plurxd-media-core/src/transcode/manager/produce.rs" = 7
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 40
+"crates/plurxd-media-core/src/transcode/manager/source_scans.rs" = 1
 # The probe-graft regression bounds its wait for the refused planning owner to be refunded. Test only.
 "crates/plurxd-media-core/src/transcode/manager/start.rs" = 14
 "crates/plurxd-media-core/src/transcode/media_origin.rs" = 1
@@ -5841,7 +5863,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 15
 "crates/plurxd-media-core/src/transcode/tests/output_preparation_turn.rs" = 4
 "crates/plurxd-media-core/src/transcode/tests/rolling_grid_campaign.rs" = 1
-"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 42
+"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 43
 "crates/plurxd-media-core/src/transcode/tests/source_fixed_native.rs" = 7
 "crates/plurxd-media-core/src/transcoder_optimization.rs" = 2
 "crates/plurxd-media-core/src/transcoder_optimization/comparison.rs" = 2
@@ -7669,6 +7691,8 @@ pattern = "use\\s+tokio::time"
 "crates/plurxd-base/src/progress.rs" = 1
 "crates/plurxd-http/src/http/hls/tests/authority_recovery.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 1
+# Reads the clock to time a response body; owns no timer.
+"crates/plurxd-http/src/http/slow_delivery.rs" = 1
 "crates/plurxd-http/src/http/transcode_copies.rs" = 1
 "crates/plurxd-http/src/sharing_network/accept.rs" = 1
 "crates/plurxd-media-core/src/availability.rs" = 1
@@ -8221,6 +8245,11 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # one mkfifo, and two vodgen.rs test-only ffprobe/ffmpeg checks of the output.
 # AI caption windows late in a film (E-26E588CD7F): test only, +1 ffmpeg command each in subtitle_translation/runtime.rs (10 -> 11) and audio_window.rs (1 -> 2), run and awaited under the bounded runner.
 # Device captions from films with rounded timestamps: test only, +1 ffmpeg command in plurxd-media-core audio_window.rs (2 -> 3), the tone fixture, run and awaited under the bounded runner.
+# HDR10 subtitle burn: one production construction, the FFmpeg run in
+# `subtitles::hdr10_text_burn` that turns a cached burn sidecar into ASS. It is owned
+# by `BoundedDiagnosticChild::spawn_piped_output` under the caller's child class,
+# capped at MAX_BURN_BYTES and awaited before the session's encoder starts. The other
+# two are test fixtures in subtitles/tests.rs, run to completion.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 9
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -8351,15 +8380,17 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # One is the provisional caption pass at the playhead: 30 s limit, awaited and reaped by the bounded runner.
 "crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 11
 "crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 2
-"crates/plurxd-media-core/src/subtitles.rs" = 4
+"crates/plurxd-media-core/src/subtitles.rs" = 5
 "crates/plurxd-media-core/src/subtitles/stored_source_tests.rs" = 7
-"crates/plurxd-media-core/src/subtitles/tests.rs" = 4
+"crates/plurxd-media-core/src/subtitles/tests.rs" = 6
 "crates/plurxd-media-core/src/test_files.rs" = 1
 "crates/plurxd-media-core/src/test_isolation.rs" = 1
 # One bounded FFmpeg preview uses the held source and picture-clock descriptor.
 "crates/plurxd-media-core/src/transcode/content_encoding.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_fel.rs" = 1
+"crates/plurxd-media-core/src/transcode/manager/object_render_opening.rs" = 1
+"crates/plurxd-media-core/src/transcode/manager/object_render_opening_tests.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 4
 # One bounded production probe. Source-clock fixtures synchronously reap the
 # other seven FFmpeg or FFprobe children; three of them encode, cut and read
@@ -8463,6 +8494,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # the thread; it starts no process and owns no producer.
 # Series names of shared episodes: http/shared_library/tests.rs +3, `.status()` reads in tests: two of
 # HTTP responses and one of the fixture's TLS state. No process launch, kill or wait.
+# HDR10 subtitle burn: two test-only FFmpeg fixtures in subtitles/tests.rs (author a
+# track, read one back), each run to completion before its test goes on.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 2
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -8529,7 +8562,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/hls/response.rs" = 2
 "crates/plurxd-http/src/http/hls/retain_output.rs" = 2
 # The writer-attested FEL master regression reads the Axum response status.
-"crates/plurxd-http/src/http/hls/segment.rs" = 3
+"crates/plurxd-http/src/http/hls/segment.rs" = 4
 "crates/plurxd-http/src/http/hls/session_guard.rs" = 3
 "crates/plurxd-http/src/http/hls/status.rs" = 1
 "crates/plurxd-http/src/http/hls/subtitle_playlist.rs" = 1
@@ -8539,7 +8572,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/hls/tests/chunk_02.rs" = 18
 "crates/plurxd-http/src/http/hls/tests/chunk_03.rs" = 17
 "crates/plurxd-http/src/http/hls/tests/chunk_04.rs" = 1
-"crates/plurxd-http/src/http/hls/tests/chunk_05.rs" = 22
+"crates/plurxd-http/src/http/hls/tests/chunk_05.rs" = 23
 "crates/plurxd-http/src/http/hls/tests/chunk_06.rs" = 14
 "crates/plurxd-http/src/http/hls/tests/relayed_read_hold.rs" = 2
 "crates/plurxd-http/src/http/hls/tests/route_view.rs" = 1
@@ -8605,7 +8638,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_assets.rs" = 29
 # The held-range test spawns its one request; no process (+1).
 # +1: matches `.status()` by shape on an HTTP response; no process is launched.
-"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 19
+"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 21
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 16
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 14
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
@@ -8620,6 +8653,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/sharing_ingress_close.rs" = 1
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 8
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 4
+# Reads an HTTP response status(); launches no process.
+"crates/plurxd-http/src/http/slow_delivery.rs" = 1
 "crates/plurxd-http/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd-http/src/http/stream.rs" = 5
 "crates/plurxd-http/src/http/stream/tests.rs" = 9
@@ -8714,7 +8749,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # This runtime spawn settles the source. It launches no operating-system process.
 "crates/plurxd-media-core/src/subtitles.rs" = 3
 "crates/plurxd-media-core/src/subtitles/stored_source_tests.rs" = 1
-"crates/plurxd-media-core/src/subtitles/tests.rs" = 3
+"crates/plurxd-media-core/src/subtitles/tests.rs" = 5
 "crates/plurxd-media-core/src/test_files.rs" = 1
 "crates/plurxd-media-core/src/test_isolation.rs" = 1
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 2
@@ -8722,6 +8757,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/transcode/adaptive_attempts/ownerless.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/construct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 1
+"crates/plurxd-media-core/src/transcode/manager/object_render_opening_tests.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 5
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/retained_recovery_tests.rs" = 1
@@ -9636,7 +9672,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_direct.rs" = 1
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 2
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
-"crates/plurxd-http/src/http/shared_source_playback.rs" = 6
+"crates/plurxd-http/src/http/shared_source_playback.rs" = 7
 # An unadmitted End test waits, bounded, for the registry entry's End receipt; no process is involved (+1).
 "crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 27
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 1
@@ -9948,7 +9984,9 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-media-core/src/dv_runtime.rs" = 15
 "crates/plurxd-media-core/src/dv_runtime/window_run.rs" = 4
 "crates/plurxd-media-core/src/dv_segment.rs" = 4
-"crates/plurxd-media-core/src/dv_segment/window_run.rs" = 8
+# 8 -> 9: the pre-started encoder graph test kills its own run and checks that
+# its encoder left the process list. No production kill was added.
+"crates/plurxd-media-core/src/dv_segment/window_run.rs" = 9
 "crates/plurxd-media-core/src/ffmpeg.rs" = 14
 "crates/plurxd-media-core/src/fontenv_tests.rs" = 1
 "crates/plurxd-media-core/src/fragindex.rs" = 8
@@ -10389,6 +10427,7 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurxd-media-core/src/subtitle_ride_along.rs" = 1
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 1
 "crates/plurxd-media-core/src/subtitles.rs" = 2
+"crates/plurxd-media-core/src/transcode/manager/object_render_opening.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 4
 "crates/plurxd-media-core/src/transcode/media_origin.rs" = 1
 "crates/plurxd-media-core/src/transcode/source_preparation.rs" = 1

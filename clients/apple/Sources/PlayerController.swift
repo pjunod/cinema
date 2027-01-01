@@ -3256,7 +3256,8 @@ final class PlayerController: ObservableObject {
         if owner == .viewer, Self.subtitleBurnWouldDiscardHDR(
             index,
             tracks: subtitles,
-            deliveredRange: deliveredRange
+            deliveredRange: deliveredRange,
+            burnKeepsHDR10: attachedBurnKeepsHDR10
         ) {
             showPlaybackNotice(Self.hdrSubtitleNotice)
             return
@@ -4319,7 +4320,8 @@ final class PlayerController: ObservableObject {
         guard fresh.caps.display.hdr, Self.isHDRDelivery(fresh.decision.deliveredDynamicRange),
               !Self.subtitleBurnWouldDiscardHDR(
                   selectedSubtitle, tracks: fresh.decision.subtitles ?? [],
-                  deliveredRange: fresh.decision.deliveredDynamicRange
+                  deliveredRange: fresh.decision.deliveredDynamicRange,
+                  burnKeepsHDR10: fresh.decision.burnKeepsHDR10
               ) else {
             displayHDRUpgrade.answered = .init(
                 request: asked,
@@ -4714,7 +4716,8 @@ final class PlayerController: ObservableObject {
         )
         let blocked = startingSubtitleBlockedByHDR(
             prePlaySubtitle: selection.subtitleIndex, wanted: wanted,
-            serverSelection: decision.selection, tracks: tracks, deliveredRange: decision.deliveredDynamicRange
+            serverSelection: decision.selection, tracks: tracks, deliveredRange: decision.deliveredDynamicRange,
+            burnKeepsHDR10: decision.burnKeepsHDR10
         )
         let index = blocked ? nil : wanted
         let wantsRenditions = selection.subtitleIndex != nil
@@ -4776,7 +4779,8 @@ final class PlayerController: ObservableObject {
             aac: route.copy ? needsAAC(audioIndex: chosenAudio, decision: decision) : nil,
             preserveDolbyVision: route.copy ? preserveDolbyVision : nil,
             hdr10: sessionHDR10Request(copy: route.copy, deliveredRange: decision.deliveredDynamicRange,
-                                       forcesSDR: forceCompatibilityTranscode || route.burn != nil),
+                                       forcesSDR: forceCompatibilityTranscode
+                                           || (route.burn != nil && !decision.burnKeepsHDR10)),
             caps: caps
         )
     }
@@ -5769,7 +5773,8 @@ final class PlayerController: ObservableObject {
         guard deviceCaptions.source != nil, !progressiveCaptions.selected,
               progressiveCaptions.aiOptions?.existingIndex == nil else { return false }
         let usable = subtitles.filter {
-            !Self.subtitleBurnWouldDiscardHDR($0.index, tracks: subtitles, deliveredRange: deliveredRange)
+            !Self.subtitleBurnWouldDiscardHDR($0.index, tracks: subtitles, deliveredRange: deliveredRange,
+                                              burnKeepsHDR10: attachedBurnKeepsHDR10)
         }
         return !DeviceCaptionLanguage.storedTrackFits(usable, spoken: deviceCaptions.language,
                                                       preferred: model?.subLang)
@@ -7093,9 +7098,10 @@ final class PlayerController: ObservableObject {
     /// The document says whether HDR10 output is allowed; this echo says the
     /// session create actually requests an HDR10 transcode. Manual quality
     /// selection can turn a direct/remux decision into a non-copy create
-    /// without re-running `/decision`, while a compatibility rescue and a
-    /// subtitle burn are explicitly SDR even when the decision they replace
-    /// described HDR10 source bytes.
+    /// without re-running `/decision`, while a compatibility rescue is
+    /// explicitly SDR even when the decision it replaces described HDR10
+    /// source bytes. So is a subtitle burn, unless it draws into an HDR10
+    /// encode the server keeps HDR10 (`Decision.burnKeepsHDR10`).
     nonisolated static func sessionHDR10Request(
         copy: Bool,
         deliveredRange: String?,
@@ -9622,15 +9628,31 @@ final class PlayerController: ObservableObject {
         return ["dolby_vision", "hdr10", "hlg"].contains(range)
     }
 
-    /// Burn-only bitmap and styled subtitles can only be drawn by the server's
-    /// H.264 SDR pipeline. A recognized PGS application overlay is not a burn;
-    /// refuse only the selections that would actually replace HDR video.
+    /// Whether the picture now playing is an HDR10 encode that keeps its grade
+    /// when a subtitle is drawn into it. The decision describes the first
+    /// session; Original, or a prepared switch, can have put a copy in its place.
+    private var attachedBurnKeepsHDR10: Bool {
+        let sent = sessionStatus.flatMap { $0.id == sessionId ? $0.sentStream : nil }
+        return Self.burnKeepsHDR10(planKeeps: decision?.burnKeepsHDR10 == true,
+                                   original: selectedQualityIsOriginal, videoAction: sent?.video?.action?.value)
+    }
+
+    nonisolated static func burnKeepsHDR10(planKeeps: Bool, original: Bool, videoAction: String?) -> Bool {
+        planKeeps && !original && videoAction != "copy"
+    }
+
+    /// Burn-only bitmap and styled subtitles are drawn by the server. That
+    /// costs HDR unless the picture is an HDR10 encode the server can draw
+    /// into (`burnKeepsHDR10`). A recognized PGS application overlay is not a
+    /// burn; refuse only the selections that would actually replace HDR video.
     static func subtitleBurnWouldDiscardHDR(
         _ index: Int?,
         tracks: [SubtitleTrack],
-        deliveredRange: String?
+        deliveredRange: String?,
+        burnKeepsHDR10: Bool = false
     ) -> Bool {
         guard let index, isHDRDelivery(deliveredRange) else { return false }
+        if burnKeepsHDR10, deliveredRange?.lowercased() == "hdr10" { return false }
         return subtitleRequiresBurn(index, in: tracks)
     }
 
@@ -9658,12 +9680,14 @@ final class PlayerController: ObservableObject {
         wanted: Int?,
         serverSelection: DecisionSelection?,
         tracks: [SubtitleTrack],
-        deliveredRange: String?
+        deliveredRange: String?,
+        burnKeepsHDR10: Bool = false
     ) -> Bool {
         let serverRefused = prePlaySubtitle != nil
             && serverSelection?.subtitleBurnInBlockedByHdr == true
         return serverRefused
-            || subtitleBurnWouldDiscardHDR(wanted, tracks: tracks, deliveredRange: deliveredRange)
+            || subtitleBurnWouldDiscardHDR(wanted, tracks: tracks, deliveredRange: deliveredRange,
+                                           burnKeepsHDR10: burnKeepsHDR10)
     }
 
     static func shouldPreserveEstablishedHDRDelivery(
@@ -10871,14 +10895,20 @@ final class PlayerController: ObservableObject {
     /// control centre are inputs like any other: without this they were a
     /// second answer to "what does skip do", and they answered it during a
     /// pending scrub, where the touch table says `ignore`.
+    /// The second argument is the distance a skip command asked for, in
+    /// seconds: the table decides whether a skip happens, the command how far.
     #if os(iOS)
-    var remoteInput: (@MainActor (PlayerContractInput) -> Bool)?
+    var remoteInput: (@MainActor (PlayerContractInput, Double?) -> Bool)?
     #endif
 
-    private func routeRemote(_ input: PlayerContractInput, otherwise fallback: () -> Void) {
+    private func routeRemote(
+        _ input: PlayerContractInput,
+        skipSeconds: Double? = nil,
+        otherwise fallback: () -> Void
+    ) {
         #if os(iOS)
         if let remoteInput {
-            _ = remoteInput(input)
+            _ = remoteInput(input, skipSeconds)
         } else {
             fallback()
         }
@@ -10900,8 +10930,8 @@ final class PlayerController: ObservableObject {
         commands.skipBackwardCommand.isEnabled = true
         commands.skipForwardCommand.isEnabled = true
         commands.changePlaybackPositionCommand.isEnabled = true
-        commands.skipBackwardCommand.preferredIntervals = [10]
-        commands.skipForwardCommand.preferredIntervals = [10]
+        commands.skipBackwardCommand.preferredIntervals = [NSNumber(value: RemoteSkipInterval.buttonSeconds)]
+        commands.skipForwardCommand.preferredIntervals = [NSNumber(value: RemoteSkipInterval.buttonSeconds)]
 
         remoteTargets.append((commands.playCommand, commands.playCommand.addTarget { [weak self] _ in
             guard let self, RemoteCommandOwner.shared.isCurrent(self.remoteOwnerToken) else {
@@ -10932,22 +10962,26 @@ final class PlayerController: ObservableObject {
             return .success
         }))
         remoteTargets.append((commands.skipBackwardCommand,
-                              commands.skipBackwardCommand.addTarget { [weak self] _ in
+                              commands.skipBackwardCommand.addTarget { [weak self] event in
             guard let self, RemoteCommandOwner.shared.isCurrent(self.remoteOwnerToken) else {
                 return .commandFailed
             }
+            // "Rewind 30 seconds" arrives as this command with its own
+            // interval; the preferred interval is only what a button sends.
+            let seconds = RemoteSkipInterval.seconds(requested: (event as? MPSkipIntervalCommandEvent)?.interval)
             Task { @MainActor in
-                self.routeRemote(.skipBack) { self.skip(seconds: -10) }
+                self.routeRemote(.skipBack, skipSeconds: seconds) { self.skip(seconds: -seconds) }
             }
             return .success
         }))
         remoteTargets.append((commands.skipForwardCommand,
-                              commands.skipForwardCommand.addTarget { [weak self] _ in
+                              commands.skipForwardCommand.addTarget { [weak self] event in
             guard let self, RemoteCommandOwner.shared.isCurrent(self.remoteOwnerToken) else {
                 return .commandFailed
             }
+            let seconds = RemoteSkipInterval.seconds(requested: (event as? MPSkipIntervalCommandEvent)?.interval)
             Task { @MainActor in
-                self.routeRemote(.skipForward) { self.skip(seconds: 10) }
+                self.routeRemote(.skipForward, skipSeconds: seconds) { self.skip(seconds: seconds) }
             }
             return .success
         }))

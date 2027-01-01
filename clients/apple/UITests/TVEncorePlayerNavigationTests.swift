@@ -12,7 +12,7 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
         let app = openSignIn(origin: try server.start(), layout: .encore, defaults: ["plurx.theme": "marquee"])
         defer { server.stop(); app.terminate() }
         signInToFixture(in: app)
-        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 45), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Home", waiting: 45).exists, app.debugDescription)
         let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "The Crossing")).firstMatch
         reachForSetup(card, in: app, limit: 12)
         remote.press(.select)
@@ -59,7 +59,7 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
         let app = openSignIn(origin: try server.start(), layout: .encore, defaults: ["plurx.theme": "marquee"])
         defer { server.stop(); app.terminate() }
         signInToFixture(in: app)
-        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 45), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Home", waiting: 45).exists, app.debugDescription)
         let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "The Crossing")).firstMatch
         reachForSetup(card, in: app, limit: 12)
         remote.press(.select)
@@ -185,6 +185,21 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
             assertFocus(opener, in: app, context: "Shared \(name) Back restores its control", timeout: 10)
         }
 
+        // About is under these controls too, with the other server's words.
+        let about = app.buttons["player-about"], words = app.descendants(matching: .any)["player-about-text"]
+        XCTAssertFalse(words.exists, "Nothing about the title shows until it is asked for")
+        remote.press(.down)
+        assertFocus(about, in: app, context: "Down from shared More opens About", timeout: 10)
+        XCTAssertTrue(words.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(words.label.contains("Shared synopsis part 1"), words.label)
+        remote.press(.up)
+        assertFocus(app.buttons["player-more"], in: app, context: "Up from shared About returns to More", timeout: 10)
+        remote.press(.down)
+        assertFocus(about, in: app, context: "Down opens shared About again", timeout: 10)
+        remote.press(.menu)
+        assertFocus(app.buttons["player-more"], in: app, context: "Back from shared About returns to More", timeout: 10)
+        waitUntil("About closes when focus leaves it", app: app, timeout: 5) { !words.exists }
+
         remote.press(.menu)
         waitUntil("Back hides the controls", app: app, timeout: 5) { !pause.exists }
         remote.press(.right)
@@ -196,8 +211,8 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
     }
 
     private func openSharedTitle(in app: XCUIApplication) -> XCUIElement {
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 45), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 45)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         let inBar = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'viewer-tab-' AND hasFocus == true"))
         for _ in 0..<4 where inBar.count == 0 { remote.press(.up) }
         reachForSetup(libraries, in: app, limit: 8)

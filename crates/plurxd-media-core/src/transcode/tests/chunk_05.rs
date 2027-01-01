@@ -2808,7 +2808,7 @@ async fn rolling_attested_initial_spawn_does_not_reresolve_changed_executable_sy
         DiagnosticObservation::copy("executable-provenance-test"),
     )
     .expect("captured executable launch");
-    let (mut child, job, diagnostics) = spawned.into_parts();
+    let (mut child, job, diagnostics, _) = spawned.into_parts();
     let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
         Ok(status) => status.expect("wait"),
         Err(_) => {
@@ -2830,6 +2830,11 @@ async fn rolling_attested_initial_spawn_does_not_reresolve_changed_executable_sy
 #[tokio::test]
 async fn rolling_retained_transcode_resolves_before_full_software_and_scratch_admission() {
     super::require_ffmpeg();
+    // How the producer's exit was classified, if its output is not retained.
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("plurxd::transcode=info,plurxd::vodserve=info")
+        .try_init();
     use plurx_core::store::SqliteStore;
     let media = crate::test_tempdir().expect("media");
     let source = media.path().join("pre-admission.mp4");
@@ -2877,11 +2882,16 @@ async fn rolling_retained_transcode_resolves_before_full_software_and_scratch_ad
         .cloned()
         .expect("first");
     let production = incumbent.rolling_provenance.as_ref().expect("held source");
+    let collection = incumbent.rolling_collection.as_ref().expect("collecting");
     let _artifact = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(artifact) = manager.vod.acquire_rolling_output(production) {
                 break artifact;
             }
+            assert!(
+                !collection.abandoned(),
+                "the first output was abandoned and can no longer be retained"
+            );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })

@@ -287,11 +287,12 @@ class RustGateTests(unittest.TestCase):
             (str(20 * gib), f"MemTotal: {24 * 1024**2 - 500000} kB\n", 1),  # a slice shared with the runner
             (str(20 * gib), f"MemTotal: {31 * 1024**2} kB\n", 1),           # a shared carrier
             (str(20 * gib), "unreadable\n", 1),
-            # The fast gate's VM of 18 GiB. A 22 GiB guest reports 21.52, so this one about 17.6.
+            # The fast gate's VM of 16 GiB. An 18 GiB guest reports 17.6, so this one about 15.6.
+            (str(14 * gib), f"MemTotal: {16 * 1024**2 - 420000} kB\n", 2),
             (str(16 * gib), f"MemTotal: {18 * 1024**2 - 420000} kB\n", 2),
             (str(16 * gib), f"MemTotal: {24 * 1024**2 - 500000} kB\n", 1),  # the static runners' shared slice
             (str(16 * gib), f"MemTotal: {31 * 1024**2} kB\n", 1),
-            (str(16 * gib - 1), f"MemTotal: {17 * 1024**2} kB\n", 1),       # below the pair's bound
+            (str(14 * gib - 1), f"MemTotal: {15 * 1024**2} kB\n", 1),       # below the pair's bound
             (str(20 * gib - 1), f"MemTotal: {21 * 1024**2} kB\n", 2),       # below the four-job point
         ]
         for memory, meminfo, expected in check_cases:
@@ -351,7 +352,7 @@ class RustGateTests(unittest.TestCase):
                          'python3 scripts/ci-cargo-jobs --profile archive >> "$GITHUB_ENV"')
         self.assertIn('python3 scripts/ci-cargo-jobs --report "$(( $(date +%s) - started ))"',
                       archive["Build the due crates' tests into one nextest archive"])
-        for path in (LANE, EFFORT):
+        for path in (LANE, EFFORT, CI):
             with self.subTest(workflow=path.name):
                 self.assertNotIn("CARGO_BUILD_JOBS", header(path, "rust_compile").split("    runs-on:", 1)[1])
                 sized = steps(path, "rust_compile")["Size Cargo parallelism from the container's limits"]

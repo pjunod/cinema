@@ -1457,6 +1457,30 @@ struct AnalysisRetryPolicy {
     max_attempts: u32,
 }
 
+/// What a shared read's pass has still to publish for the lead's siblings.
+struct SiblingPublication<'a> {
+    lead: &'a plurx_core::store::ClusterFragmentIndexJob,
+    worker: &'a ClusterFragmentIndexWorker,
+    admission: &'a crate::fragment_admission::FragmentAdmission,
+    file: &'a MediaFile,
+    attested: &'a crate::fragment_index_cluster::AttestedSource,
+    node_id: &'a str,
+    excluded: Vec<String>,
+    built: std::collections::VecDeque<(
+        String,
+        plurx_core::transcode::CopyVideoOptions,
+        crate::fragindex::IndexOutcome,
+    )>,
+}
+
+/// A sibling claimed under a fence of its own, and the index built for it.
+struct ClaimedSibling {
+    job: plurx_core::store::ClusterFragmentIndexJob,
+    active: crate::background_jobs::ActiveBackgroundJob,
+    video: plurx_core::transcode::CopyVideoOptions,
+    outcome: crate::fragindex::IndexOutcome,
+}
+
 #[derive(Clone)]
 struct ClusterFragmentIndexWorker {
     engine_sha256: String,
@@ -12679,10 +12703,9 @@ impl JobManager {
         // Shared read (§5.5, co-claim): the file's other identities whose
         // builds are queued for this same attested source are built by this
         // pass, from this one read, under the lead's claim and its single
-        // source reservation. Each is claimed and published under a fence of
-        // its own only once the lead has settled — a sibling claim beside a
-        // running lead would need a second source reservation, which the
-        // store keeps for live demand.
+        // source reservation. While the lead runs, the store lets no other
+        // process claim them. Each is claimed and published under a fence of
+        // its own once the read is over.
         let siblings = self
             .queued_sibling_builds(&job, &file, &videos, &worker, &node_id)
             .await;
@@ -12853,6 +12876,26 @@ impl JobManager {
                     .await;
             }
         }
+        // The first sibling is claimed before the lead settles, and each next
+        // one before the one before it does: a build of this file is always
+        // running until the last is published, so no other node is let in to
+        // read the file again for an index already built here.
+        let mut siblings = SiblingPublication {
+            lead: &job,
+            worker: &worker,
+            admission,
+            file: &file,
+            attested: &attested,
+            node_id: &node_id,
+            excluded: self.excluded_fragment_keys().await,
+            built: built_siblings
+                .into_iter()
+                .filter(|(_, _, outcome)| !failed_as_a_pass(outcome))
+                .collect(),
+        };
+        let first = self
+            .claim_next_sibling(transcode.as_ref(), &mut siblings, &fence)
+            .await;
         let completed = self
             .settle_cluster_fragment_index_outcome(
                 transcode.as_ref(),
@@ -12868,17 +12911,8 @@ impl JobManager {
                 lead.outcome,
             )
             .await;
-        self.publish_sibling_builds(
-            transcode.as_ref(),
-            &job,
-            &worker,
-            admission,
-            &file,
-            &attested,
-            &node_id,
-            built_siblings,
-        )
-        .await;
+        self.publish_sibling_builds(transcode.as_ref(), siblings, first)
+            .await;
         completed
     }
 
@@ -12938,65 +12972,89 @@ impl JobManager {
         }
     }
 
-    /// Publish the indexes a lead's pass built for its siblings: each sibling
-    /// job is claimed now — the lead has settled and released its source
-    /// reservation — under a fence of its own, and settled with what the pass
-    /// built for it, exactly as a pass of its own would have settled it. A
-    /// sibling another worker has taken meanwhile is left to it; one whose
-    /// pass failed for reasons of the pass (a process failure or anything
-    /// transient) is left queued and uncharged, to build on its own turn.
-    #[allow(clippy::too_many_arguments)]
-    async fn publish_sibling_builds(
+    /// Claim the next sibling the pass built an index for, under a fence of
+    /// its own. One that is no longer queued is left to whoever settled it.
+    ///
+    /// `running` is the build this pass still has to settle. Its read is over,
+    /// so once the next one is claimed it gives its source reader back: the
+    /// two never keep the reader a viewer's work is owed while they publish.
+    async fn claim_next_sibling(
         &self,
         transcode: &TranscodeManager,
-        lead: &plurx_core::store::ClusterFragmentIndexJob,
-        worker: &ClusterFragmentIndexWorker,
-        admission: &crate::fragment_admission::FragmentAdmission,
-        file: &MediaFile,
-        attested: &crate::fragment_index_cluster::AttestedSource,
-        node_id: &str,
-        built: Vec<(
-            String,
-            plurx_core::transcode::CopyVideoOptions,
-            crate::fragindex::IndexOutcome,
-        )>,
-    ) {
-        // A foreground viewer arrived: the siblings keep their own turn.
-        if !transcode.fragment_worker_idle(admission) {
-            return;
-        }
-        let built = built
-            .into_iter()
-            .filter(|(_, _, outcome)| !failed_as_a_pass(outcome))
-            .collect::<Vec<_>>();
-        let excluded = self.excluded_fragment_keys().await;
-        let mut published = 0_usize;
-        // One at a time: each claim takes the background source slot and its
-        // settlement gives it back, so a second claim beside an unsettled
-        // first would be refused and its prebuilt index wasted.
-        for (pipeline, video, outcome) in built {
-            let claimed = match crate::background_jobs::fragment_siblings(
+        siblings: &mut SiblingPublication<'_>,
+        running: &crate::background_jobs::JobFence,
+    ) -> Option<ClaimedSibling> {
+        while let Some((pipeline, video, outcome)) = siblings.built.pop_front() {
+            // A foreground viewer arrived: the rest keep their own turn.
+            if !transcode.fragment_worker_idle(siblings.admission) {
+                siblings.built.clear();
+                return None;
+            }
+            match crate::background_jobs::fragment_siblings(
                 Arc::clone(&self.store),
                 Arc::clone(&self.job_authority),
-                node_id,
-                lead,
+                siblings.node_id,
+                siblings.lead,
                 std::slice::from_ref(&pipeline),
-                &excluded,
-                &worker.pipeline(),
+                &siblings.excluded,
+                &siblings.worker.pipeline(),
                 true,
             )
             .await
             {
-                Ok(claimed) => claimed,
+                Ok(claimed) => {
+                    if let Some((job, Some(active))) = claimed.into_iter().next() {
+                        // Unacknowledged, the reader goes back when `running`
+                        // settles.
+                        if let Err(error) = running.pause_source().await {
+                            tracing::debug!(%error, "giving back a finished read's source reader");
+                        }
+                        return Some(ClaimedSibling {
+                            job,
+                            active,
+                            video,
+                            outcome,
+                        });
+                    }
+                }
                 Err(error) => {
                     tracing::debug!(%error, "claiming a sibling fragment build for publication");
-                    continue;
                 }
-            };
-            let Some((job, Some(active))) = claimed.into_iter().next() else {
-                continue;
-            };
+            }
+        }
+        None
+    }
+
+    /// Publish the indexes a lead's pass built for its siblings, settling each
+    /// exactly as a pass of its own would have. One whose pass failed for
+    /// reasons of the pass (a process failure or anything transient) was never
+    /// claimed: it stays queued and uncharged, to build on its own turn.
+    async fn publish_sibling_builds(
+        &self,
+        transcode: &TranscodeManager,
+        mut siblings: SiblingPublication<'_>,
+        first: Option<ClaimedSibling>,
+    ) {
+        let mut published = 0_usize;
+        let mut next = first;
+        while let Some(ClaimedSibling {
+            job,
+            active,
+            video,
+            outcome,
+        }) = next
+        {
             let fence = active.fence();
+            next = self
+                .claim_next_sibling(transcode, &mut siblings, &fence)
+                .await;
+            let SiblingPublication {
+                worker,
+                admission,
+                file,
+                attested,
+                ..
+            } = siblings;
             let retry_ms = worker.retry_policy.backoff_ms(
                 &format!("{}:{}", job.cache_key, job.target_node_id),
                 job.attempts.max(1),
@@ -13043,7 +13101,7 @@ impl JobManager {
         }
         if published > 0 {
             tracing::info!(
-                file_id = file.id,
+                file_id = siblings.file.id,
                 identities = published,
                 "published sibling fragment indexes built from the lead's read"
             );

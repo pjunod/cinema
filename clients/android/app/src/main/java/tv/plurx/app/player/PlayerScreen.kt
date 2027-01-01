@@ -219,6 +219,7 @@ private class Plan(
     override val deliveredDynamicRange: String?,
     override val deliveredDolbyVisionProfile: Int?,
     override val deliveredHdr10Plus: String? = null,
+    override val burnKeepsHdr10: Boolean = false,
     override val enhancement: tv.plurx.app.data.PlaybackEnhancement?,
     /** Both protocol spellings from the route probe that produced the plan. */
     val legacyCaps: Map<String, String>,
@@ -328,6 +329,7 @@ private suspend fun loadPlan(
             deliveredDynamicRange = decision.delivered_dynamic_range,
             deliveredDolbyVisionProfile = decision.delivered_dolby_vision_profile,
             deliveredHdr10Plus = decision.delivered_hdr10plus,
+            burnKeepsHdr10 = decision.subtitle_burn_keeps_hdr10,
             enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(decision.enhancement),
             legacyCaps = playbackDecision.capabilities.legacyQuery,
             decisionCaps = playbackDecision.capabilities.document,
@@ -3539,8 +3541,7 @@ private fun playerPlaybackInfo(
             controller.deliveredRange,
         ),
         hdr10plusRow = tv.plurx.app.ui.components.hdr10plusInfoRow(controller.hdr10plus),
-        decoder = listOfNotNull(controller.selectedVideoDecoderName, videoFormat?.codecs ?: videoFormat?.sampleMimeType)
-            .joinToString(" · ").ifEmpty { null },
+        decoder = decoderReading(controller.selectedVideoDecoderName, videoFormat?.codecs ?: videoFormat?.sampleMimeType),
         stalls = controller.playbackStallCount,
         finding = if (controller.framesKeepDropping) {
             FrameDropReading(lowerQualityOffered(qualityOptions(plan.ladder, controller.originalRefused), player.videoSize.height))

@@ -12,12 +12,14 @@
 use std::path::Path;
 use std::time::Duration;
 
+/// One sample as [`with_positions`] writes it: the sound, then its position.
+const PLACED_BYTES: usize = 8;
+
 /// Longest window one request may ask for.
 pub const MAX_WINDOW_MS: i64 = 60_000;
 /// The window served when the request names no length.
 pub const DEFAULT_WINDOW_MS: i64 = 30_000;
 const SAMPLE_RATE: i64 = 16_000;
-const BYTES_PER_MS: i64 = SAMPLE_RATE * 2 / 1_000;
 /// Decoded ahead of the window and trimmed away, so a codec with a long
 /// frame or a late keyframe still yields sample-exact audio at `from_ms`.
 const PREROLL_MS: i64 = 2_000;
@@ -51,8 +53,12 @@ fn seconds(ms: i64) -> String {
 /// third of the asked position and fills the rest with silence. That was
 /// gigabytes per window, and with eight channels no TrueHD window past 17.5
 /// minutes ever came out. Zero is zero at any rate.
-pub(crate) fn resample_from(begin: i64) -> String {
-    resample("PTS", begin)
+///
+/// `silence_first` writes the silence before the first sample. Leave it out
+/// where the input starts before `begin`: FFmpeg would write it again at a
+/// change of sample rate or channels (see [`with_positions`]).
+pub(crate) fn resample_from(begin: i64, silence_first: bool) -> String {
+    resample("PTS", begin, first_pts(silence_first))
 }
 
 /// [`resample_from`] for an input stamped in coarse container ticks: every
@@ -60,8 +66,16 @@ pub(crate) fn resample_from(begin: i64) -> String {
 /// timestamps instead cuts a few milliseconds of speech at each early one and
 /// inserts silence at each correction. Only for a caller that bounds how far the
 /// timestamps leave the count, because a real gap closes up here.
-pub(crate) fn resample_counted_from(begin: i64) -> String {
-    resample("STARTPTS+round(N/SR/TB)", begin)
+pub(crate) fn resample_counted_from(begin: i64, silence_first: bool) -> String {
+    resample("STARTPTS+round(N/SR/TB)", begin, first_pts(silence_first))
+}
+
+fn first_pts(silence_first: bool) -> &'static str {
+    if silence_first {
+        "first_pts=0:"
+    } else {
+        ""
+    }
 }
 
 /// [`resample_from`] for a caller that does not check the timestamps first.
@@ -76,33 +90,95 @@ pub(crate) fn resample_counted_from(begin: i64) -> String {
 ///
 /// Variable 0 is the timestamp the count starts from, 1 the samples before it
 /// and 2 where the count puts this frame.
-fn resample_held_from(begin: i64) -> String {
+fn resample_held_from(begin: i64, silence_first: bool) -> String {
     resample(
         "(st(2,ld(0)+round((N-ld(1))/SR/TB));if(gt(N,0)*lte(abs(PTS-ld(2)),max(33,min(S/SR/2,0.01)/TB)),ld(2),st(1,N);st(0,PTS)))",
         begin,
+        first_pts(silence_first),
     )
 }
 
-fn resample(input_pts: &str, begin: i64) -> String {
+fn resample(input_pts: &str, begin: i64, first: &str) -> String {
     format!(
-        "asetpts='{input_pts}-({begin})',aresample=16000:async=1:first_pts=0:min_comp=0:min_hard_comp=0:max_soft_comp=0,asetpts=PTS+({begin})"
+        "asetpts='{input_pts}-({begin})',aresample=16000:async=1:{first}min_comp=0:min_hard_comp=0:max_soft_comp=0,asetpts=PTS+({begin})"
     )
 }
 
-fn filter(window: AudioWindow) -> String {
+fn samples(window: AudioWindow) -> (i64, i64) {
     let begin = window.from_ms * (SAMPLE_RATE / 1_000);
-    let end = begin + window.duration_ms * (SAMPLE_RATE / 1_000);
+    (begin, begin + window.duration_ms * (SAMPLE_RATE / 1_000))
+}
+
+/// `filter`, its output as [`placed`] reads it (32-bit, `s32le`): in the first
+/// channel the sound, in the second each sample's position from time zero.
+///
+/// FFmpeg builds the filters anew where a soundtrack changes its sample rate or
+/// channels, as recorded television does. The new ones know nothing of what the
+/// old ones wrote, so only a position that travels with the sample says where it
+/// belongs. Silence up to the first sound (`first_pts`) would be written again
+/// there and make everything after the change late by the time already heard.
+fn with_positions(filter: &str) -> String {
     format!(
-        "asettb=1/16000,{},atrim=start_pts={begin}:end_pts={end},asetpts=PTS-STARTPTS",
-        resample_held_from(begin)
+        "{filter},aformat=sample_fmts=s16:channel_layouts=mono,\
+         aeval=exprs=val(0)|round(t*16000)/2147483648:c=stereo"
     )
+}
+
+fn placed_filter(window: AudioWindow) -> String {
+    let (begin, end) = samples(window);
+    with_positions(&format!(
+        "asettb=1/16000,{},atrim=start_pts={begin}:end_pts={end},asetpts=PTS-({begin})",
+        resample_held_from(begin, false)
+    ))
+}
+
+/// The window with silence written up to its first sound, however late that is.
+/// Only for a window [`placed_filter`] finds empty, which has either no sound
+/// yet (all silence) or none any more (still empty).
+fn silent_filter(window: AudioWindow) -> String {
+    let (begin, end) = samples(window);
+    with_positions(&format!(
+        "asettb=1/16000,{},atrim=start_pts={begin}:end_pts={end},asetpts=PTS-STARTPTS",
+        resample_held_from(begin, true)
+    ))
+}
+
+/// The 16-bit sound of `raw`, each sample at its own position: silence where
+/// none was decoded, and the first where two claim one place. One past the end of
+/// the window is an error.
+fn placed(raw: &[u8], window: AudioWindow) -> std::io::Result<Vec<u8>> {
+    let (begin, end) = samples(window);
+    let limit = usize::try_from(end - begin).unwrap_or(0);
+    let mut pcm = Vec::with_capacity(raw.len() / PLACED_BYTES * 2);
+    for sample in raw.chunks_exact(PLACED_BYTES) {
+        let position = i32::from_le_bytes([sample[4], sample[5], sample[6], sample[7]]);
+        let Ok(position) = usize::try_from(position) else {
+            continue;
+        };
+        if position >= limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "sound past the end of the window",
+            ));
+        }
+        if position * 2 < pcm.len() {
+            continue;
+        }
+        pcm.resize(position * 2, 0);
+        // The upper half of the 32-bit sample is the 16-bit one.
+        pcm.extend_from_slice(&sample[2..4]);
+    }
+    Ok(pcm)
 }
 
 /// Everything before `-i` and after it; the input is named by the caller
 /// (a held descriptor on Unix, a re-verified path on Windows).
-fn arguments(window: AudioWindow, input: &std::ffi::OsStr) -> Vec<std::ffi::OsString> {
+fn arguments(
+    window: AudioWindow,
+    filter: &str,
+    input: &std::ffi::OsStr,
+) -> Vec<std::ffi::OsString> {
     let preroll = seconds((window.from_ms - PREROLL_MS).max(0));
-    let filter = filter(window);
     let length = seconds(window.duration_ms);
     let map = format!("0:a:{}", window.audio_index);
     let mut args: Vec<std::ffi::OsString> = [
@@ -134,19 +210,15 @@ fn arguments(window: AudioWindow, input: &std::ffi::OsStr) -> Vec<std::ffi::OsSt
             "-sn",
             "-dn",
             "-af",
-            filter.as_str(),
+            filter,
             "-threads",
             "1",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
             "-c:a",
-            "pcm_s16le",
+            "pcm_s32le",
             "-t",
             length.as_str(),
             "-f",
-            "s16le",
+            "s32le",
             "pipe:1",
         ]
         .iter()
@@ -188,20 +260,47 @@ pub async fn decode(
     source_path: &Path,
     window: AudioWindow,
 ) -> Result<Vec<u8>, String> {
+    let filter = placed_filter(window);
+    let mut pcm = decode_with(decoder, source, source_path, window, &filter).await?;
+    if pcm.is_empty() {
+        #[cfg(unix)]
+        {
+            use std::io::Seek as _;
+            // The descriptor may share its position with the first decode.
+            let mut source = source;
+            source
+                .rewind()
+                .map_err(|error| format!("audio window source: {error}"))?;
+        }
+        let filter = silent_filter(window);
+        pcm = decode_with(decoder, source, source_path, window, &filter).await?;
+    }
+    Ok(wav(&pcm))
+}
+
+async fn decode_with(
+    decoder: &str,
+    source: &std::fs::File,
+    source_path: &Path,
+    window: AudioWindow,
+    filter: &str,
+) -> Result<Vec<u8>, String> {
     let mut command = tokio::process::Command::new(decoder);
     #[cfg(unix)]
     {
         let _ = source_path;
-        command.args(arguments(window, std::ffi::OsStr::new("/dev/fd/3")));
+        command.args(arguments(window, filter, std::ffi::OsStr::new("/dev/fd/3")));
         crate::ffmpeg::inherit_file_descriptors(&mut command, &[(source, 3)]);
     }
     #[cfg(windows)]
     {
         crate::ffmpeg::verify_windows_source_path(source, source_path)?;
-        command.args(arguments(window, source_path.as_os_str()));
+        command.args(arguments(window, filter, source_path.as_os_str()));
     }
-    let limit = usize::try_from(window.duration_ms * BYTES_PER_MS + 4096)
-        .map_err(|_| "audio window length is out of range".to_owned())?;
+    // Sound may overlap where the soundtrack changes; a second of it is ample.
+    let limit = usize::try_from((window.duration_ms + 1_000) * SAMPLE_RATE / 1_000)
+        .map_err(|_| "audio window length is out of range".to_owned())?
+        * PLACED_BYTES;
     let output = plurx_core::process::bounded::output_command(
         &mut command,
         wall(window),
@@ -218,9 +317,7 @@ pub async fn decode(
             detail.trim().chars().take(400).collect::<String>()
         ));
     }
-    let mut pcm = output.stdout;
-    pcm.truncate(pcm.len() & !1);
-    Ok(wav(&pcm))
+    placed(&output.stdout, window).map_err(|error| format!("audio window sound: {error}"))
 }
 
 /// Eight channels in 40-sample frames, as Dolby TrueHD decodes, from 1,073 s of
@@ -266,7 +363,7 @@ pub(crate) fn tone_breaks(sound: &[f64]) -> Vec<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// [`tone_window`] in 512-sample frames whose timestamps step 10 ms and are
@@ -285,38 +382,8 @@ mod tests {
         let path = root.path().join("grouped.mkv");
         let tone = format!("aevalsrc=0.5*sin(880*PI*t):s=48000:d=10,asetnsamples={frame}");
         let stamps = format!("setts=ts='round(({stamps})/1000/TB)'");
-        let mut command = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin());
-        command
-            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
-            .arg(&tone)
-            .args(["-c:a", "pcm_s16le", "-bsf:a", &stamps])
-            .arg(&path);
-        let made = plurx_core::process::bounded::output_command(
-            &mut command,
-            Duration::from_secs(60),
-            4096,
-            plurx_core::process::ChildWork::background("grouped timestamp fixture"),
-        )
-        .await
-        .expect("the fixture is written");
-        assert!(
-            made.status.success(),
-            "{}",
-            String::from_utf8_lossy(&made.stderr)
-        );
-        let source = std::fs::File::open(&path).expect("source");
-        let window = AudioWindow {
-            audio_index: 0,
-            from_ms: 2_000,
-            duration_ms: 6_000,
-        };
-        let document = decode(&crate::ffmpeg::ffmpeg_bin(), &source, &path, window)
-            .await
-            .expect("window");
-        let sound: Vec<f64> = document[WAV_HEADER_BYTES..]
-            .chunks_exact(2)
-            .map(|sample| f64::from(i16::from_le_bytes([sample[0], sample[1]])))
-            .collect();
+        make(&[&tone, "-c:a", "pcm_s16le", "-bsf:a", &stamps], &path).await;
+        let sound = window_of(&path, 2_000, 6_000).await;
         assert_eq!(sound.len(), 96_000);
         assert!(sound.iter().any(|sample| *sample > 8_000.0), "it is heard");
         sound
@@ -384,6 +451,151 @@ mod tests {
         assert!(clicks < 12, "the tone is cut {clicks} times");
     }
 
+    /// Run FFmpeg on `args` to write a fixture.
+    async fn make(args: &[&str], path: &Path) {
+        let mut command = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin());
+        command
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+            .args(args)
+            .arg(path);
+        let made = plurx_core::process::bounded::output_command(
+            &mut command,
+            Duration::from_secs(60),
+            4096,
+            plurx_core::process::ChildWork::background("audio window fixture"),
+        )
+        .await
+        .expect("the fixture is written");
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+    }
+
+    async fn window_of(path: &Path, from_ms: i64, duration_ms: i64) -> Vec<f64> {
+        let source = std::fs::File::open(path).expect("source");
+        let window = AudioWindow {
+            audio_index: 0,
+            from_ms,
+            duration_ms,
+        };
+        decode(&crate::ffmpeg::ffmpeg_bin(), &source, path, window)
+            .await
+            .expect("window")[WAV_HEADER_BYTES..]
+            .chunks_exact(2)
+            .map(|sample| f64::from(i16::from_le_bytes([sample[0], sample[1]])))
+            .collect()
+    }
+
+    /// Eight seconds at `path`: a stereo tone, and from 5 s on surround at another
+    /// sample rate, silent for its first second so that late sound is seen. The
+    /// first part is whole AC-3 frames and the second starts where it ends.
+    pub(crate) async fn write_changing_soundtrack(scratch: &Path, path: &Path) {
+        let (stereo, surround) = (scratch.join("a.ts"), scratch.join("b.ts"));
+        let tone =
+            "aevalsrc=0.5*sin(880*PI*t)|0.5*sin(880*PI*t):s=48000:d=5.1,atrim=end_sample=240896";
+        make(&[tone, "-c:a", "ac3", "-f", "mpegts"], &stereo).await;
+        let tone = "aevalsrc=0.5*sin(880*PI*t)*gte(t\\,1):s=44100:d=3,aformat=channel_layouts=5.1";
+        let late = [
+            "-c:a",
+            "ac3",
+            "-output_ts_offset",
+            "5.024472",
+            "-f",
+            "mpegts",
+        ];
+        make(&[&[tone][..], &late[..]].concat(), &surround).await;
+        let mut both = std::fs::read(&stereo).expect("stereo part");
+        both.extend(std::fs::read(&surround).expect("surround part"));
+        std::fs::write(path, both).expect("joined");
+    }
+
+    /// `#` for each tenth of a second with sound, `.` for each without.
+    pub(crate) fn heard(sound: &[f64]) -> String {
+        sound
+            .chunks(1_600)
+            .map(|tenth| {
+                if tenth.iter().any(|s| s.abs() > 1_000.0) {
+                    '#'
+                } else {
+                    '.'
+                }
+            })
+            .collect()
+    }
+
+    /// Recorded television goes from stereo to surround partway. What follows
+    /// used to come late by the whole window before the change.
+    #[tokio::test]
+    async fn a_window_stays_on_time_where_the_sound_format_changes() {
+        let root = tempfile::tempdir().expect("fixture directory");
+        let path = root.path().join("both.ts");
+        write_changing_soundtrack(root.path(), &path).await;
+        let sound = window_of(&path, 1_000, 6_000).await;
+        assert_eq!(sound.len(), 96_000);
+        let heard = heard(&sound);
+        // Stereo to 4 s, silence to 5 s, then surround; the encoder's own delay
+        // and the join may spill into a neighbouring tenth.
+        assert!(heard.starts_with(&"#".repeat(40)), "{heard}");
+        assert_eq!(&heard[42..49], ".......", "{heard}");
+        assert_eq!(&heard[51..], "#".repeat(9), "{heard}");
+    }
+
+    /// A soundtrack that starts after the window is silence there; a window past
+    /// its end is empty, which is how a client knows that nothing follows.
+    #[tokio::test]
+    async fn a_window_before_the_sound_is_silent_and_one_after_it_is_empty() {
+        let root = tempfile::tempdir().expect("fixture directory");
+        let path = root.path().join("late.mkv");
+        // The picture starts the film's clock; the sound joins at 5 s.
+        let args = [
+            "color=s=16x16:r=10:d=10",
+            "-f",
+            "lavfi",
+            "-itsoffset",
+            "5",
+            "-i",
+            "sine=r=48000:d=5",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "pcm_s16le",
+        ];
+        make(&args, &path).await;
+        let before = window_of(&path, 1_000, 2_000).await;
+        assert_eq!(before, vec![0.0; 32_000]);
+        let across = window_of(&path, 4_000, 2_000).await;
+        assert_eq!(across.len(), 32_000);
+        assert!(across[..15_800].iter().all(|sample| *sample == 0.0));
+        assert!(across[16_200..].iter().any(|sample| *sample > 1_000.0));
+        assert_eq!(window_of(&path, 11_000, 2_000).await, Vec::<f64>::new());
+    }
+
+    #[test]
+    fn samples_are_placed_by_their_own_position() {
+        let window = AudioWindow {
+            audio_index: 0,
+            from_ms: 0,
+            duration_ms: 1,
+        };
+        let raw: Vec<u8> = [(7_i32, 1_i32), (8, 2), (9, 2), (5, 0), (3, 4), (4, -1)]
+            .iter()
+            .flat_map(|(sound, at)| [(sound << 16).to_le_bytes(), at.to_le_bytes()].concat())
+            .collect();
+        let pcm: Vec<i16> = placed(&raw, window)
+            .expect("sound")
+            .chunks_exact(2)
+            .map(|two| i16::from_le_bytes([two[0], two[1]]))
+            .collect();
+        assert_eq!(pcm, [0, 7, 8, 0, 3]);
+        let past: Vec<u8> = [4_i32 << 16, 16]
+            .iter()
+            .flat_map(|n| n.to_le_bytes())
+            .collect();
+        assert!(placed(&past, window).is_err(), "sound past the window");
+    }
+
     #[tokio::test]
     async fn a_late_eight_channel_window_is_heard_where_it_was_asked_for() {
         let window = AudioWindow {
@@ -395,18 +607,18 @@ mod tests {
         command
             .args(["-nostdin", "-v", "error", "-copyts", "-threads", "1"])
             .args(["-filter_threads", "1", "-f", "lavfi", "-i", LATE_SURROUND])
-            .args(["-af", &filter(window), "-ac", "1", "-ar", "16000"])
-            .args(["-c:a", "pcm_s16le", "-t", "30", "-f", "s16le", "pipe:1"]);
+            .args(["-af", &placed_filter(window), "-c:a", "pcm_s32le"])
+            .args(["-t", "30", "-f", "s32le", "pipe:1"]);
         let output = plurx_core::process::bounded::output_command(
             &mut command,
             Duration::from_secs(60),
-            1_000_000,
+            4_000_000,
             plurx_core::process::ChildWork::background("late window fixture"),
         )
         .await
         .expect("the window ends");
         assert!(output.status.success());
-        assert_late_surround(&output.stdout, 30);
+        assert_late_surround(&placed(&output.stdout, window).expect("sound"), 30);
     }
 
     const WINDOW: AudioWindow = AudioWindow {
@@ -417,7 +629,11 @@ mod tests {
 
     #[test]
     fn the_window_trims_on_the_film_clock_after_a_preroll() {
-        let args = arguments(WINDOW, std::ffi::OsStr::new("/dev/fd/3"));
+        let args = arguments(
+            WINDOW,
+            &placed_filter(WINDOW),
+            std::ffi::OsStr::new("/dev/fd/3"),
+        );
         let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
         let after = |flag: &str| {
             let at = args.iter().position(|arg| arg == flag).expect(flag);
@@ -426,13 +642,14 @@ mod tests {
         assert_eq!(after("-ss"), "88.500");
         assert_eq!(after("-map"), "0:a:1");
         assert_eq!(after("-t"), "30.000");
-        assert!(after("-af").contains("-(1448000)',aresample=16000:async=1:first_pts=0:"));
+        assert!(after("-af").contains("-(1448000)',aresample=16000:async=1:min_comp=0:"));
         assert!(after("-af").contains("atrim=start_pts=1448000:end_pts=1928000,"));
         let start = arguments(
             AudioWindow {
                 from_ms: 500,
                 ..WINDOW
             },
+            "anull",
             std::ffi::OsStr::new("x"),
         );
         let at = start.iter().position(|arg| arg == "-ss").expect("-ss");

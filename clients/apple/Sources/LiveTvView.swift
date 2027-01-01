@@ -190,6 +190,10 @@ final class LiveTvPlayerController: ObservableObject {
         } catch {
             guard serial == expected else { return }
             message = error.localizedDescription
+            // The start is over, as in `stopChecked`: the release below can take
+            // a while, and a new press on this channel must start it again meanwhile.
+            busy = false; retuning = false; tuning = nil
+            release = .pending
             // A URL/attachment failure after acquiring a capability must also
             // release it. The lease retains ownership if cleanup cannot finish.
             do {
@@ -755,7 +759,7 @@ enum LiveTvBrowseView: String, CaseIterable, Identifiable {
     case list
     case guide
     case recordings
-    /// The library channels. Encore on Apple TV keeps them inside Live TV;
+    /// The library channels. Encore keeps them inside Live TV;
     /// every other layout has a tab for them and never shows this view.
     case channels
 
@@ -766,6 +770,18 @@ enum LiveTvBrowseView: String, CaseIterable, Identifiable {
         case .guide: return "Guide"
         case .recordings: return "Recordings"
         case .channels: return "Channels"
+        }
+    }
+
+    /// Encore's views on iPhone and iPad, whatever the width: no other page
+    /// leads to Channels.
+    static func offered(_ features: ServerFeatures) -> [Self] {
+        allCases.filter { view in
+            switch view {
+            case .list, .guide: true
+            case .recordings: features.recordings
+            case .channels: features.libraryChannels
+            }
         }
     }
 
@@ -2218,7 +2234,6 @@ struct LiveTvView: View {
     @State private var encoreSelection: EncoreLiveSelection?
     /// Whether the guide has the room the picture had. Kept on this device.
     @AppStorage("plurx.liveTvGuideExpanded") private var guideExpanded = false
-    /// The channel being tuned, named before the server has answered.
     /// The swipe under way, and whether it began where it may leave full screen.
     @State private var encoreExitDrag: (start: CGPoint, allowed: Bool)?
     @State private var encoreLast: EncoreLiveLast?
@@ -2740,11 +2755,11 @@ struct LiveTvView: View {
         .remoteRestricted(showingSearch || showingInfo || showingMore || showingLayout || detail != nil || showingDvrActivity)
         .remoteChoicePresentation(isPresented: Binding(get: { remoteMenu != nil && !coverOwnsMenu }, set: { if !$0 { remoteMenu = nil } }), scope: "live-tv:" + (remoteMenu ?? "menu"), onDismiss: runAfterRemoteMenu) { liveRemoteMenu }
         .onAppear { attachLiveRemote(); updateLiveRemoteOrder() }
-        #if os(tvOS)
         .onAppear(perform: takeRequestedView)
+        .onChange(of: remoteNavigation.requestedLiveView) { _, _ in takeRequestedView() }
+        #if os(tvOS)
         .task(id: arriving) { await settleArrival() }
         .onChange(of: remoteNavigation.selectedTab, initial: true) { _, tab in if tab == .liveTv { arriveInEncore() } }
-        .onChange(of: remoteNavigation.requestedLiveView) { _, _ in takeRequestedView() }
         .task(id: remoteNavigation.focusRequestRevision) {
             guard remoteNavigation.activeScope == "live-tv" else { return }
             let target: FocusTarget
@@ -2766,7 +2781,7 @@ struct LiveTvView: View {
             else { focusedControl = target }
         }
         #endif
-        .onChange(of: encoreLayout) { _, encore in if !encore && browse == .channels { browse = .list } }
+        .onChange(of: encoreLayout && model.features.libraryChannels) { _, offered in if !offered && browse == .channels { browse = .list } }
         .onChange(of: browse) { _, _ in remoteNavigation.contextChanged(); updateLiveRemoteOrder() }
         .onChange(of: visibleChannels.map(\.id)) { _, _ in updateLiveRemoteOrder() }
         .onChange(of: live.watching?.id) { _, _ in remoteNavigation.contextChanged(); attachLiveRemote() }
@@ -3818,8 +3833,6 @@ struct LiveTvView: View {
         #endif
     }
 
-    #if os(tvOS)
-
     /// Recordings or Channels asked for from outside this page.
     private func takeRequestedView() {
         guard encoreLayout, let requested = remoteNavigation.requestedLiveView else { return }
@@ -3830,7 +3843,6 @@ struct LiveTvView: View {
         case .list, .guide: browse = requested
         }
     }
-    #endif
 
     /// Recordings and Channels lie over the view they were opened from.
     private func rememberViewBeforePage() {
@@ -4128,14 +4140,13 @@ struct LiveTvView: View {
 
     private var encoreTouchSwitcher: some View {
         EncoreLiveTouchSwitcher(selected: browse) {
-            encoreTouchSegment(.list, "On now", id: "live-view-on-now") { setTouchBrowse(.list) }
-            encoreTouchSegment(.guide, "Guide", id: "live-view-guide") { setTouchBrowse(.guide) }
-            if model.features.recordings {
-                encoreTouchSegment(.recordings, recordingsLabel, id: "live-view-recordings", action: showRecordings)
-            }
-            // An iPad has Channels in its top bar.
-            if model.features.libraryChannels, horizontalSizeClass != .regular || browse == .channels {
-                encoreTouchSegment(.channels, "Channels", id: "live-view-channels", action: showLibraryChannels)
+            ForEach(LiveTvBrowseView.offered(model.features)) { view in
+                switch view {
+                case .list: encoreTouchSegment(.list, "On now", id: "live-view-on-now") { setTouchBrowse(.list) }
+                case .guide: encoreTouchSegment(.guide, "Guide", id: "live-view-guide") { setTouchBrowse(.guide) }
+                case .recordings: encoreTouchSegment(.recordings, recordingsLabel, id: "live-view-recordings", action: showRecordings)
+                case .channels: encoreTouchSegment(.channels, "Channels", id: "live-view-channels", action: showLibraryChannels)
+                }
             }
         }
     }
@@ -4886,6 +4897,7 @@ struct LiveTvView: View {
                 // Asked as the swipe begins: one that closes the guide ends with it closed.
                 if encoreExitDrag?.start != drag.startLocation { encoreExitDrag = (drag.startLocation, encoreMayExitByGesture) }
             }.onEnded { drag in
+                defer { encoreExitDrag = nil }
                 guard encoreExitDrag?.allowed == true, drag.translation.height > 120, drag.translation.height > 2 * abs(drag.translation.width) else { return }
                 leaveFullScreen()
             },

@@ -839,6 +839,43 @@ async fn a_vod_body_counts_its_delivered_bytes_where_they_leave() {
     );
 }
 
+/// A slow link is judged against how long the bytes play, so the VOD answer
+/// has to carry its plan's duration out with it.
+#[tokio::test]
+async fn a_vod_range_carries_its_share_of_the_playing_time() {
+    let dir = crate::test_tempdir().expect("VOD HTTP directory");
+    let fixture = HlsDeliveryFixture::publish(dir.path(), "rolling-unused").await;
+    let session_id = "vod-playing-time";
+    let owner = install_vod_http_session(&fixture, dir.path(), session_id).await;
+    let path = dir.path().join("timed.m4s");
+    tokio::fs::write(&path, vec![7_u8; 8 * 1024])
+        .await
+        .expect("VOD object");
+    let mut ready = vod_ready(&path, 8 * 1024).await;
+    ready.observed_media_duration_ms = Some(6_000);
+    let headers = RelayHeaders {
+        range: Some("bytes=0-4095".to_owned()),
+        ..RelayHeaders::default()
+    };
+    let response = vod_segment_response(
+        &fixture.state,
+        session_id,
+        "seg00004.m4s",
+        &headers,
+        ready,
+        owner,
+    )
+    .await
+    .expect("VOD response");
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let response =
+        super::super::slow_delivery::mark(response, session_id, "seg00004.m4s");
+    assert_eq!(
+        super::super::slow_delivery::marked(&response),
+        Some(("seg00004.m4s".to_owned(), Some(Duration::from_secs(3))))
+    );
+}
+
 /// An abandoned body credits exactly what the client actually took.
 ///
 /// A viewer who walks away mid-segment must not leave behind a rate built
@@ -1117,6 +1154,41 @@ async fn vod_fetched_segment(fixture: &HlsDeliveryFixture, session_id: &str) -> 
         panic!("fixture was not VOD");
     };
     status.fetched_segment
+}
+
+/// The status a viewer polls carries the recorded failure too.
+#[tokio::test]
+async fn a_failed_streams_status_keeps_the_tool_log_and_server_paths_private() {
+    let dir = crate::test_tempdir().expect("VOD HTTP directory");
+    let fixture = HlsDeliveryFixture::publish(dir.path(), "rolling-unused").await;
+    let session_id = "vod-failed-status";
+    let _owner = install_vod_http_session(&fixture, dir.path(), session_id).await;
+    let status = fixture
+        .state
+        .transcode
+        .hls_session_status(session_id)
+        .await
+        .expect("VOD fixture status");
+    let shown = |cause: &str| {
+        let mut status = status.clone();
+        let crate::transcode::HlsSessionInfo::Vod(vod) = &mut status else {
+            panic!("fixture was not VOD");
+        };
+        vod.producer_failed = Some(cause.to_owned());
+        let body = serde_json::to_value(super::status::viewer_status(status)).expect("status");
+        body["producer_failed"].as_str().expect("a cause").to_owned()
+    };
+
+    assert_eq!(shown("source changed"), "source changed");
+    assert_eq!(
+        shown(&crate::transcode::with_helper_log(
+            "DV encoder failed: exit status: 1",
+            Some("[hevc_nvenc @ 0x55d0a1] Cannot load libcuda.so.1"),
+        )),
+        "DV encoder failed: exit status: 1"
+    );
+    let withheld = shown("sink refused: writing /var/cache/plurx/seg00004.m4s: disk full");
+    assert!(!withheld.is_empty() && !withheld.contains('/'), "{withheld}");
 }
 
 #[tokio::test]
@@ -1598,6 +1670,13 @@ async fn an_abandoned_segment_body_is_recorded_as_response_dropped() {
     )
     .await
     .expect("segment response");
+    let (object, playing_time) =
+        super::super::slow_delivery::marked(&response).expect("a watched video piece");
+    assert_eq!(object, "seg00002.m4s");
+    assert!(
+        playing_time.is_some_and(|time| !time.is_zero()),
+        "a rolling segment knows how long it plays: {playing_time:?}"
+    );
     let mut stream = response.into_body().into_data_stream();
     let first = stream
         .next()

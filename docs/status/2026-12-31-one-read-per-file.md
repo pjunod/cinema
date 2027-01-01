@@ -1,0 +1,1 @@
+- **2026-12-31 · One read per file for index builds:** Claude (E-1088872BA9). A Dolby Vision film has up to four index builds, and up to four servers each read the whole file for one of them. While one server builds, the file's other builds now wait for it to build them from the same read, unless a viewer waits for one. Next: review, lane, land.
