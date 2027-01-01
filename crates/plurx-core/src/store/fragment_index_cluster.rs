@@ -2363,16 +2363,36 @@ fn fragment_request_unclaimable_sql(row: &str, engine_gone: &str) -> String {
     )
 }
 
+/// One settings row per node: the index engine digest it last ran.
+const LAST_ENGINE_PREFIX: &str = "internal.analysis_engine.";
+
+/// The settings key under which `node_id` records the index engine digest it
+/// runs. Each node writes its own, when it changes, so the record outlives
+/// both the node's silence and the serving node's in-memory inventory.
+#[must_use]
+pub fn last_analysis_engine_key(node_id: &str) -> String {
+    format!("{LAST_ENGINE_PREFIX}{node_id}")
+}
+
 /// The evidence that the engine a request names is retired, over the
-/// `analysis_requests` row aliased `row`: its own target reports, fresh, a
-/// different digest, and no reporting node runs the one it names. `live` is
-/// the JSON object of node id to digest, NULL when the inventory is unknown;
-/// then, and for a target that reports nothing, there is no evidence.
+/// `analysis_requests` row aliased `row`: its own target runs a different
+/// digest, and no reporting node runs the one it names. `live` is the JSON
+/// object of node id to digest, NULL when the inventory is unknown.
+///
+/// A target missing from `live` is judged by what it last recorded
+/// ([`last_analysis_engine_key`]), so a server that is off does not bring back
+/// the failures of engines it had already left. A target that neither reports
+/// nor ever recorded an engine is no evidence. The record speaks for its own
+/// node's failures only: it keeps no engine alive for the others, or a server
+/// that slept through an upgrade would bring theirs back. A node that returns
+/// on an old engine reports it, and the failures that can run there return.
 fn analysis_engine_retired_sql(row: &str, live: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM json_each({live}) reported \
-          WHERE reported.key = {row}.target_node_id \
-            AND reported.value <> {row}.pipeline_version) \
+        "COALESCE(COALESCE((SELECT reported.value FROM json_each({live}) reported \
+            WHERE reported.key = {row}.target_node_id LIMIT 1), \
+          (SELECT recorded.value FROM settings recorded \
+            WHERE recorded.key = '{LAST_ENGINE_PREFIX}' || {row}.target_node_id)) \
+            <> {row}.pipeline_version, 0) \
           AND NOT EXISTS (SELECT 1 FROM json_each({live}) runner \
             WHERE runner.value = {row}.pipeline_version)"
     )
@@ -2390,9 +2410,9 @@ pub(crate) fn analysis_request_unclaimable_sql(row: &str, live: &str) -> String 
 
 /// The engine an administrator's retry of the request aliased `row` names: the
 /// digest the request's own target reports now, as a request that node files
-/// for itself would carry. A target that reports nothing is no evidence of
-/// anything, so the retry of its request names what the request named and
-/// waits for it, as the request did. Only a fragment-index build names an
+/// for itself would carry. For a target that reports nothing the retry names
+/// what the request named, and waits for it, as the request did: another
+/// reporting node may run that engine, and none may run the recorded one. Only a fragment-index build names an
 /// engine digest; every other pipeline version is kept.
 pub(crate) fn analysis_retry_pipeline_sql(row: &str, live: &str) -> String {
     let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
@@ -2408,7 +2428,8 @@ pub(crate) fn analysis_retry_pipeline_sql(row: &str, live: &str) -> String {
 /// The administrator retry's settlement of a failed fragment-index request
 /// whose engine is retired ([`analysis_engine_retired_sql`]): nothing can run
 /// it again, so it ends `pipeline_superseded`, the code every rule already
-/// reads as replaced by newer demand. Binds the clock, the request id and
+/// reads as replaced by newer demand. That is for good, so only a fresh
+/// report of the target settles it, never its record. Binds the clock, the request id and
 /// the live engines by node as `$1`, `$2`, `$3`, as
 /// [`release_terminal_coordinator_sql`] does.
 pub(crate) fn settle_retired_engine_request_sql() -> String {
@@ -2421,6 +2442,8 @@ pub(crate) fn settle_retired_engine_request_sql() -> String {
             AND component = 'fragment_index' \
             AND pipeline_version NOT GLOB '{coordinator}*' \
             AND COALESCE(last_error_code, '') NOT IN ({SUPERSEDED_ANALYSIS_CODES_SQL}) \
+            AND EXISTS (SELECT 1 FROM json_each($3) reported \
+              WHERE reported.key = target_node_id) \
             AND {retired}"
     )
 }
@@ -2479,10 +2502,11 @@ fn analysis_file_verdict_sql(row: &str) -> String {
 /// retry or reopen offers and creates, and what the history calls `expected`.
 ///
 /// Absence of evidence retires nothing: an engine is retired only when the
-/// request's own target reports, fresh, a different digest and no reporting
-/// node runs the one it names. An idle node with that exact digest may claim
-/// another node's row ([`analysis_cross_node_clause`]), so a retry could still
-/// run there. Digests are per host, so nobody else speaks for a silent target. A
+/// request's own target runs a different digest, by its fresh report or else
+/// by the one it last recorded, and no reporting node runs the one it names
+/// ([`analysis_engine_retired_sql`]). An idle node with that exact digest may
+/// claim another node's row ([`analysis_cross_node_clause`]), so a retry could
+/// still run there. Digests are per host, so nobody else speaks for a target. A
 /// request naming no target is never retired this way: the inventory does not
 /// say whether it covers every member. `live` is the placeholder (or
 /// expression) for the JSON object of node id to digest
