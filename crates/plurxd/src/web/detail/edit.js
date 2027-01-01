@@ -367,6 +367,9 @@ let ANNOTATION_READS=0;
 function paintAnnotationSlots(id,a){
   for(const el of document.querySelectorAll(`[data-annotation-ratings="${id}"]`)) el.innerHTML=ratingsHtml(a.ratings);
   for(const el of document.querySelectorAll(`[data-annotation-lists="${id}"]`)) el.innerHTML=listTogglesHtml(id,a);
+  // The list buttons sit before the Manage button and push it along the row,
+  // so a menu opened before they arrived needs its place worked out again.
+  for(const menu of document.querySelectorAll("details.manage[open]")) placeManageMenu(menu);
 }
 async function paintItemAnnotations(id,generation=PAGE_RENDER_GENERATION){
   const route=location.hash, read=++ANNOTATION_READS;
