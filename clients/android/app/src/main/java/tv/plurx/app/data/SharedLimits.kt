@@ -54,7 +54,7 @@ internal data class ShareLimitsReply(
     val combined get() = source?.restrict(effective) ?: effective
 
     fun update(value: SharedLimits?) = buildJsonObject {
-        put("generation", JsonPrimitive(generation))
+        put("generation", Json.parseToJsonElement(generation.toString()))
         put("limits", Json.encodeToJsonElement(value))
     }
 }

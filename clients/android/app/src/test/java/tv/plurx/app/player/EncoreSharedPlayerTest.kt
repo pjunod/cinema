@@ -446,12 +446,15 @@ class EncoreSharedPlayerTest {
         assertEquals(emptyList<String>(), exits)
     }
 
-    @Test fun moreShowsTheOneLineStatus() {
+    @Test fun moreShowsPlaybackInfoWithCurrentStatus() {
         open()
         compose.runOnIdle { controller.owner.statusSummary.value = "Shared HLS · 2160p · copy · ready" }
         rig.focus("More"); rig.press(Key.DirectionCenter)
         assertTrue(rig.shows("2160p · copy · ready"))
-        assertFalse(rig.shows("Playback info"))
+        assertTrue(rig.shows("Playback info"))
+        assertTrue(rig.shows("Limited by"))
+        assertTrue(rig.shows("Served by"))
+        assertTrue(rig.shows("Link from sharer"))
     }
 
     @Test fun captionsTheOtherServerMadeAreOfferedAndNoneCanBeAskedFor() {

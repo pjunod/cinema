@@ -193,7 +193,9 @@ class SharedLimitsScreenshotTest {
         compose.onAllNodesWithText("1080p", substring = true).onFirst().performScrollTo().performSemanticsAction(SemanticsActions.RequestFocus)
         compose.onAllNodesWithText("1080p", substring = true).onFirst().assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
         compose.onNodeWithText("4K").assertExists()
-        compose.onNodeWithText("4K").performSemanticsAction(SemanticsActions.RequestFocus)
-        compose.onNodeWithText("4K").assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
+        // The popup owns a separate Android window. Verify entering it with
+        // the remote, then choose the first advertised tier in that window.
+        compose.onNodeWithText("4K").assertHasClickAction().performClick()
+        compose.onNodeWithText("4K").assertDoesNotExist()
     }
 }

@@ -292,7 +292,7 @@ class SharedTitlePageTest {
 
     // ---- Google TV ----
 
-    @Test fun anEpisodeOpensOnTheNormalTitlePageAndNothingIsDecidedBeforePlay() {
+    @Test fun anEpisodePreviewsOnceAndPlayRechecksEvenWhenPreviewFails() {
         app()
         open("124", tab = true)
         awaits("The Crossing")
@@ -300,17 +300,22 @@ class SharedTitlePageTest {
         listOf("Harbor Lights", "Resume", "Start over", "Mark watched", "More", "24 min left", "English · 5.1", "Off", "4K DVP8.1", "From Juniper", "Season 2").forEach { assertTrue("$it in ${words()}", rig.shows(it)) }
         listOf("Default", "Atmos", "Favorite", "can't").forEach { assertFalse(it, rig.shows(it)) }
         assertEquals("Resume", rig.focused)
-        assertEquals("no decision and no session before Play", emptyList<String>(), asked.filter { it.startsWith("POST") })
+        awaits("Couldn't check right now")
+        assertEquals("preview has no Start", listOf("POST decision"), asked.filter { it.startsWith("POST") })
+        assertTrue(sessions.isEmpty())
         keep("gtv-shared-title")
         rig.press(Key.Enter)
-        until("Play asks once") { decisions.isNotEmpty() && rig.shows("Juniper can't play this right now") }
-        assertEquals(listOf("POST decision"), decisions)
+        until("Play asks for a fresh decision") { decisions.size == 2 && rig.shows("Juniper can't play this right now") }
+        assertEquals(listOf("POST decision", "POST decision"), decisions)
+        assertTrue("a failed decision cannot start", sessions.isEmpty())
         assertEquals("Try again", rig.focused)
         // Another try reads the page again; it does not start by itself.
         asked.clear()
         rig.press(Key.Enter)
         until("the page is whole again") { rig.shows("Resume") }
-        assertEquals(emptyList<String>(), decisions)
+        awaits("Couldn't check right now")
+        assertEquals(listOf("POST decision"), decisions)
+        assertTrue(sessions.isEmpty())
     }
 
     @Test fun anEpisodeWhoseSeasonCannotBeReadIsStillHeadedByItsSeries() {
@@ -335,16 +340,19 @@ class SharedTitlePageTest {
         rig.tap("German")
         rig.pressBack()
         awaits("German · Stereo")
-        assertEquals(emptyList<String>(), decisions)
+        until("selected audio is reflected in the preview") { decisions.lastOrNull() == "POST decision?audio=2" }
+        assertTrue("a change of tracks does not start playback", sessions.isEmpty())
+        val beforePlay = decisions.toList()
         rig.focus("Play"); rig.press(Key.Enter)
-        until("the choice is asked for") { decisions.isNotEmpty() }
-        assertEquals("audio=2", decisions.single().substringAfter('?'))
+        until("the choice is asked for") { decisions.size > beforePlay.size }
+        assertEquals(beforePlay + "POST decision?audio=2", decisions)
     }
 
     @Test fun markWatchedGoesToTheOtherServersRouteAndThePageAndTheSignalFollow() {
         app()
         open("1")
         awaits("Mark watched")
+        awaits("Couldn't check right now")
         val before = vm.sharedWatchChanges.value
         asked.clear()
         rig.focus("Mark watched"); rig.press(Key.Enter)
@@ -603,10 +611,12 @@ class SharedTitlePageTest {
         open("124", tab = true)
         awaits("Low Water")
         listOf("Harbor Lights", "Resume S2 · E4 · 24 min left", "Start over", "Mark watched", "English 5.1 · Subtitles off · 4K DVP8.1", "From Juniper", "Season 2").forEach { assertTrue("$it in ${words()}", rig.shows(it)) }
-        assertEquals(emptyList<String>(), decisions)
+        awaits("Couldn't check right now")
+        assertEquals(listOf("POST decision"), decisions)
+        assertTrue(sessions.isEmpty())
         keep("and-shared-title")
         rig.tap("Start over")
-        until("Start over asks once") { decisions.isNotEmpty() }
+        until("Start over asks once more") { decisions.size == 2 }
     }
 
     @Test @Config(qualifiers = TABLET) fun onATablet() {
@@ -617,7 +627,9 @@ class SharedTitlePageTest {
         compose.onNode(hasTestTag("encore-detail")).performScrollToNode(hasText("Season 2", substring = true))
         assertTrue(rig.shows("Season 1"))
         compose.onNode(hasTestTag("encore-detail")).performScrollToNode(hasText("Slack Tide", substring = true))
-        assertEquals(emptyList<String>(), decisions)
+        awaits("Couldn't check right now")
+        assertEquals(listOf("POST decision"), decisions)
+        assertTrue(sessions.isEmpty())
         keep("and-tab-shared-title")
     }
 
