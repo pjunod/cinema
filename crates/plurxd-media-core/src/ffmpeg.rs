@@ -3706,6 +3706,8 @@ async fn hash_engine_object(path: &std::path::Path) -> Result<(Vec<u8>, String),
     #[cfg(windows)]
     let version = windows_engine_object_version(&source)?;
     let settled_before_read = engine_metadata_has_settled(&metadata);
+    #[cfg(unix)]
+    let hash_started = std::time::SystemTime::now();
     if let Some(digest) = cached_engine_digest(path, &version) {
         return Ok((digest, version));
     }
@@ -3746,7 +3748,13 @@ async fn hash_engine_object(path: &std::path::Path) -> Result<(Vec<u8>, String),
             path.display()
         ));
     }
-    let digest = object.finalize().to_vec();
+    let digest = object.finalize();
+    // Core's admitted planning binds these same files on every start. Startup
+    // has read them already, so the first start need not read them again.
+    #[cfg(unix)]
+    plurx_core::source_identity::SourceIdentity::from_metadata(&after)
+        .remember_digest(digest.into(), hash_started);
+    let digest = digest.to_vec();
     remember_engine_digest(path, &version, &digest, settled_before_read);
     Ok((digest, version))
 }

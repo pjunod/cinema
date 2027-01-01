@@ -25,6 +25,7 @@ use crate::process::{spawn_job_custodied, ChildJob, ChildWork};
 use crate::resource_custody::codec_v2::{
     FixedPlanningEngineTaskV1, FIXED_PLANNING_ENGINE_MAX_OBJECTS,
 };
+use crate::source_identity::SourceIdentity;
 
 const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_OBJECT_BYTES: u64 = 512 * 1024 * 1024;
@@ -736,11 +737,35 @@ fn hash_bound_file(
     buffer: &mut BoundHashBuffer,
     deadline: Instant,
 ) -> Result<FixedEngineFileClosed, EngineFileFailure> {
-    let fingerprint = match fingerprint_file(&mut owner.file, buffer, deadline, None) {
-        Ok(value) => value,
-        Err(error) => return Err(EngineFileFailure::held(error, owner)),
-    };
-    owner.checked_close(fingerprint.version, fingerprint.sha256)
+    match remembered_or_read(&mut owner.file, buffer, deadline) {
+        Ok(value) => owner.checked_close(value.version, value.sha256),
+        Err(error) => Err(EngineFileFailure::held(error, owner)),
+    }
+}
+
+/// The digest of a held engine object, read only when this process has not
+/// already read the same unchanged file. The sealed package path keeps reading:
+/// it checks the bytes against an audited image before they run.
+fn remembered_or_read(
+    file: &mut std::fs::File,
+    buffer: &mut BoundHashBuffer,
+    deadline: Instant,
+) -> io::Result<EngineFingerprint> {
+    check_original_engine_entry(deadline, None)?;
+    let held = file.metadata()?;
+    let identity = SourceIdentity::from_metadata(&held);
+    if let Some(sha256) = identity.remembered_digest() {
+        return Ok(EngineFingerprint {
+            version: engine_object_version(&held),
+            sha256,
+        });
+    }
+    let hash_started = std::time::SystemTime::now();
+    let read = fingerprint_file(file, buffer, deadline, None)?;
+    if read.version == engine_object_version(&held) {
+        identity.remember_digest(read.sha256, hash_started);
+    }
+    Ok(read)
 }
 
 struct EngineFingerprint {
@@ -1815,6 +1840,38 @@ pub(crate) async fn collect_fixed_engine_with_continuous(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_engine_object_this_process_already_read_is_not_read_again() {
+        let mut path = tempfile::NamedTempFile::new().expect("engine object");
+        std::io::Write::write_all(&mut path, b"installed").expect("write object");
+        let mut buffer = BoundHashBuffer {
+            bytes: vec![0; 16],
+            owner_id: Uuid::new_v4(),
+            close_operation_id: Uuid::new_v4(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut digest = |path: &Path| {
+            let mut file = std::fs::File::open(path).expect("open object");
+            remembered_or_read(&mut file, &mut buffer, deadline)
+                .expect("object digest")
+                .sha256
+        };
+        let real = |bytes: &[u8]| -> [u8; 32] { Sha256::digest(bytes).into() };
+        assert_eq!(digest(path.path()), real(b"installed"));
+
+        // A marker no read could produce shows where the digest came from.
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        SourceIdentity::from_metadata(&path.as_file().metadata().expect("metadata"))
+            .remember_digest([5; 32], later);
+        assert_eq!(digest(path.path()), [5; 32]);
+
+        // An upgrade replaces the file.
+        let next = path.path().with_extension("next");
+        std::fs::write(&next, b"upgraded!").expect("write upgrade");
+        std::fs::rename(&next, path.path()).expect("replace object");
+        assert_eq!(digest(path.path()), real(b"upgraded!"));
+    }
 
     #[tokio::test]
     async fn package_drift_retains_the_original_files_and_refuses_before_entry() {

@@ -374,6 +374,16 @@ async fn engine_object_digest_is_reused_per_version_and_rehashed_on_change() {
         Some(first.clone()),
         "a settled captured version is served without reading the object again"
     );
+    #[cfg(unix)]
+    assert_eq!(
+        plurx_core::source_identity::SourceIdentity::from_metadata(
+            &std::fs::metadata(&path).expect("object metadata")
+        )
+        .remembered_digest()
+        .map(|digest| digest.to_vec()),
+        Some(first.clone()),
+        "core's admitted planning reuses what startup already read"
+    );
     // A replacement changes the cheap object version (size, ctime, inode).
     std::fs::write(&path, b"replaced engine object bytes").expect("replacement");
     let (replaced, replaced_version) = super::hash_engine_object(&path).await.expect("rehash");

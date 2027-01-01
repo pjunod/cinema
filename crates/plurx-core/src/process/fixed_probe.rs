@@ -1035,6 +1035,19 @@ impl ProbeFileIdentity {
             other.inode,
         )
     }
+
+    #[cfg(unix)]
+    fn source_identity(&self) -> crate::source_identity::SourceIdentity {
+        crate::source_identity::SourceIdentity::from_fields(
+            self.device,
+            self.inode,
+            self.bytes,
+            self.modified_seconds,
+            self.modified_nanoseconds,
+            self.changed_seconds,
+            self.changed_nanoseconds,
+        )
+    }
 }
 
 /// Startup-bound parser identity. Linux executes an operator-trusted,
@@ -2442,8 +2455,11 @@ impl DecodeProbeIdentity {
                 .configured_image = Some(Arc::clone(&executable_file));
         }
         let budget = admitted_probe_budget(admitted_custody.as_ref(), IDENTITY_DEADLINE)?;
-        let before =
-            held_probe_file_identity_within(Arc::clone(&executable_file), budget, None).await?;
+        let installed = Arc::clone(&executable_file);
+        let before = run_bounded_identity_task(budget, None, move || {
+            installed_probe_file_identity(&installed)
+        })
+        .await?;
         let snapshot_source = Arc::clone(&executable_file);
         let snapshot_custody = admitted_custody.clone();
         let budget = admitted_probe_budget(admitted_custody.as_ref(), IDENTITY_DEADLINE)?;
@@ -2472,7 +2488,11 @@ impl DecodeProbeIdentity {
             None,
         )
         .await?;
+        // The sealed copy is always read in full, so a remembered digest never
+        // vouches for the bytes that run.
         if snapshot_file.content_digest != before.content_digest {
+            #[cfg(unix)]
+            before.source_identity().forget_digest();
             return Err(DecodeFactError::ProbeChanged);
         }
         if launch_mode.is_production() {
@@ -2521,7 +2541,12 @@ impl DecodeProbeIdentity {
         .await?;
         let after_path = executable.clone();
         let budget = admitted_probe_budget(admitted_custody.as_ref(), IDENTITY_DEADLINE)?;
-        let after = path_probe_file_identity_within(after_path, budget, None).await?;
+        let after = run_bounded_identity_task(budget, None, move || {
+            let file = std::fs::File::open(&after_path)
+                .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?;
+            installed_probe_file_identity(&file)
+        })
+        .await?;
         admitted_probe_budget(admitted_custody.as_ref(), Duration::MAX)?;
         if before != after {
             return Err(DecodeFactError::ProbeChanged);
@@ -5672,6 +5697,39 @@ fn probe_file_tuple_from_file(file: &std::fs::File) -> Result<ProbeFileIdentity,
         inode: metadata.ino(),
         content_digest: String::new(),
     })
+}
+
+/// The identity of the installed executable. Its bytes are read only when this
+/// process has not already read the same unchanged file: every admitted start
+/// binds FFprobe again, and it changes only on upgrade.
+#[cfg(unix)]
+fn installed_probe_file_identity(
+    file: &std::fs::File,
+) -> Result<ProbeFileIdentity, DecodeFactError> {
+    let held = probe_file_tuple_from_file(file)?;
+    if let Some(digest) = held.source_identity().remembered_digest() {
+        return Ok(ProbeFileIdentity {
+            content_digest: hex::encode(digest),
+            ..held
+        });
+    }
+    let hash_started = std::time::SystemTime::now();
+    let read = probe_file_identity_from_file(file)?;
+    let mut digest = [0_u8; 32];
+    if read.same_tuple(&held)
+        && read.same_tuple(&probe_file_tuple_from_file(file)?)
+        && hex::decode_to_slice(&read.content_digest, &mut digest).is_ok()
+    {
+        held.source_identity().remember_digest(digest, hash_started);
+    }
+    Ok(read)
+}
+
+#[cfg(windows)]
+fn installed_probe_file_identity(
+    file: &std::fs::File,
+) -> Result<ProbeFileIdentity, DecodeFactError> {
+    probe_file_identity_from_file(file)
 }
 
 #[cfg(unix)]

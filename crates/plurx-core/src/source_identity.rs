@@ -1,8 +1,29 @@
 //! Shared source object identity and scanner metadata checks.
 
+use std::collections::VecDeque;
 use std::fs::Metadata;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// How long before hashing began a file's last change must lie before its
+/// digest may be remembered. The kernel stamps mtime/ctime from a coarse
+/// clock, so a same-size rewrite within one tick leaves the whole identity
+/// unchanged; only a file that was already settled when hashing began can be
+/// trusted to keep the bytes that were hashed under that identity.
+const SETTLED_MARGIN: Duration = Duration::from_secs(1);
+
+/// Enough for two engines at the largest dependency set a plan accepts.
+const REMEMBERED_DIGESTS: usize = 512;
+
+/// SHA-256 of installed programs and their libraries, by file identity.
+///
+/// Every admitted start on Linux binds FFmpeg's whole dependency set. Reading
+/// those ~150 MB again costs over a second, and they change only on upgrade.
+/// An upgrade replaces the file (new inode) and a write in place moves ctime,
+/// so neither can match an entry. Process-lifetime, never persisted.
+static DIGESTS: Mutex<VecDeque<(SourceIdentity, [u8; 32])>> = Mutex::new(VecDeque::new());
 
 /// Stat-backed identity used by the existing `s1` source attestation namespace.
 /// This is metadata, not evidence that a particular descriptor was retained.
@@ -49,6 +70,57 @@ impl SourceIdentity {
             metadata.ctime(),
             metadata.ctime_nsec(),
         )
+    }
+
+    /// Whether the file had settled before `hash_started`, by at least
+    /// [`SETTLED_MARGIN`]. An unrepresentable ctime is never settled.
+    pub fn settled_before(self, hash_started: SystemTime) -> bool {
+        let (Ok(seconds), Ok(nanos)) = (u64::try_from(self.ctime), u32::try_from(self.ctime_nsec))
+        else {
+            return false;
+        };
+        if nanos >= 1_000_000_000 {
+            return false;
+        }
+        let Some(changed) = UNIX_EPOCH.checked_add(Duration::new(seconds, nanos)) else {
+            return false;
+        };
+        hash_started
+            .checked_sub(SETTLED_MARGIN)
+            .is_some_and(|cutoff| changed <= cutoff)
+    }
+
+    /// The digest this process already took of the file with this identity.
+    /// The caller reads the identity from the file it holds.
+    pub fn remembered_digest(self) -> Option<[u8; 32]> {
+        DIGESTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(identity, _)| *identity == self)
+            .map(|(_, digest)| *digest)
+    }
+
+    /// Remember a digest the caller read from a file that had this identity
+    /// both before and after the read, unless it changed too recently.
+    pub fn remember_digest(self, digest: [u8; 32], hash_started: SystemTime) {
+        if !self.settled_before(hash_started) {
+            return;
+        }
+        let mut digests = DIGESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        digests.retain(|(identity, _)| *identity != self);
+        if digests.len() == REMEMBERED_DIGESTS {
+            digests.pop_front();
+        }
+        digests.push_back((self, digest));
+    }
+
+    /// Drop a remembered digest that the file's bytes no longer match.
+    pub fn forget_digest(self) {
+        DIGESTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(identity, _)| *identity != self);
     }
 
     /// Preserve the existing source-attestation field order and `s1` prefix.
@@ -103,6 +175,38 @@ impl SourceIdentity {
 #[cfg(test)]
 mod tests {
     use super::SourceIdentity;
+
+    #[test]
+    fn a_digest_is_remembered_for_one_settled_identity_only() {
+        let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let at = |ino, ctime| SourceIdentity::from_fields(u64::MAX, ino, 9, 1, 0, ctime, 0);
+        let settled = at(1, 1_700_000_000);
+        settled.remember_digest([7; 32], started);
+        assert_eq!(settled.remembered_digest(), Some([7; 32]));
+        assert_eq!(
+            at(2, 1_700_000_000).remembered_digest(),
+            None,
+            "a replacement"
+        );
+        assert_eq!(
+            at(1, 1_700_000_001).remembered_digest(),
+            None,
+            "a write in place"
+        );
+
+        let fresh = at(3, 1_800_000_000);
+        fresh.remember_digest([8; 32], started);
+        assert_eq!(
+            fresh.remembered_digest(),
+            None,
+            "changed within the clock tick"
+        );
+
+        settled.remember_digest([9; 32], started);
+        assert_eq!(settled.remembered_digest(), Some([9; 32]));
+        settled.forget_digest();
+        assert_eq!(settled.remembered_digest(), None);
+    }
 
     #[test]
     fn parse_s1_is_the_exact_inverse_of_render_s1() {

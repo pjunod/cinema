@@ -4371,6 +4371,7 @@ impl TranscodeManager {
                 .finish_retirement(deadline)
                 .await
                 .map_err(|error| format!("settling selected copy planning metadata: {error}"))?;
+            tracing::debug!("selected copy planning retired");
             // P/native/journal and quota waits consume the earlier capacity
             // observation. Reobserve before R; keep the finalized resource
             // demand and allocation epoch unchanged: changed policy, lower
@@ -4397,6 +4398,7 @@ impl TranscodeManager {
                     ));
                 }
             };
+            tracing::debug!("selected copy admitted");
             if owner.directory_path() != quota_path {
                 return Err("selected copy output differs from its original quota path".into());
             }

@@ -1110,6 +1110,7 @@ impl NodeResourceRuntime {
                 });
                 task.probe_report = Some(report);
                 task.probe_closed = Some(closure);
+                tracing::debug!("original planning probe closed");
                 #[cfg(test)]
                 tests::stages::probe_joined(task.engine_plan.member_id.uuid());
             }
@@ -1187,6 +1188,7 @@ impl NodeResourceRuntime {
                 });
                 task.engine_report = Some(report);
                 task.engine_closed = Some(closure);
+                tracing::debug!("original planning engine closed");
             }
         }
         // An uncertain sibling cannot justify discarding or replacing the

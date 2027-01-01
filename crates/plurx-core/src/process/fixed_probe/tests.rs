@@ -4061,3 +4061,39 @@ fn strict_parser_reads_are_capped_to_one_service_quantum() {
         1_048_576
     )));
 }
+
+/// A start reuses the digest this process already took of the installed
+/// FFprobe, but the sealed copy that runs is still read in full against it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_remembered_probe_digest_never_vouches_for_the_copy_that_runs() {
+    let root = crate::test_tempdir().expect("tempdir");
+    let probe = root.path().join("ffprobe-test");
+    executable(&probe, "#!/bin/sh\nprintf '%s\\n' 'ffprobe version one'\n");
+    let locator = probe.to_str().expect("probe path");
+    let identity = crate::source_identity::SourceIdentity::from_metadata(
+        &std::fs::metadata(&probe).expect("probe metadata"),
+    );
+    let later = std::time::SystemTime::now() + Duration::from_secs(60);
+
+    identity.remember_digest([5; 32], later);
+    assert!(matches!(
+        DecodeProbeIdentity::discover_fixture(locator).await,
+        Err(DecodeFactError::ProbeChanged)
+    ));
+    assert_eq!(
+        identity.remembered_digest(),
+        None,
+        "a wrong digest is dropped"
+    );
+
+    let first = DecodeProbeIdentity::discover_fixture(locator)
+        .await
+        .expect("the next start reads the file again");
+    let digest = Sha256::digest(std::fs::read(&probe).expect("probe bytes"));
+    identity.remember_digest(digest.into(), later);
+    let second = DecodeProbeIdentity::discover_fixture(locator)
+        .await
+        .expect("a remembered digest");
+    assert_eq!(first.build_digest(), second.build_digest());
+}

@@ -268,20 +268,14 @@ fn a_file_changed_within_the_settled_margin_is_never_cacheable() {
         SourceIdentity::from_fields(1, 2, 32, seconds, nanos, seconds, nanos)
     };
     // Same coarse tick as the hash start: a same-size rewrite could keep it.
-    assert!(!settled_for_cache(identity(1_800_000_000, 0), started));
-    assert!(!settled_for_cache(
-        identity(1_799_999_999, 500_000_000),
-        started
-    ));
-    assert!(settled_for_cache(identity(1_799_999_999, 0), started));
-    assert!(settled_for_cache(identity(1_700_000_000, 0), started));
+    assert!(!identity(1_800_000_000, 0).settled_before(started));
+    assert!(!identity(1_799_999_999, 500_000_000).settled_before(started));
+    assert!(identity(1_799_999_999, 0).settled_before(started));
+    assert!(identity(1_700_000_000, 0).settled_before(started));
     // Changed after hashing began, or not representable: never settled.
-    assert!(!settled_for_cache(identity(1_800_000_001, 0), started));
-    assert!(!settled_for_cache(identity(-1, 0), started));
-    assert!(!settled_for_cache(
-        identity(1_700_000_000, 1_000_000_000),
-        started
-    ));
+    assert!(!identity(1_800_000_001, 0).settled_before(started));
+    assert!(!identity(-1, 0).settled_before(started));
+    assert!(!identity(1_700_000_000, 1_000_000_000).settled_before(started));
 }
 
 #[cfg(target_os = "linux")]
