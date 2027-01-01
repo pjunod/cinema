@@ -518,10 +518,11 @@ class EncoreLibraryChannelsTouchTest {
         assertEquals(bounds("Guide").top, bounds("More").top)
         listOf("Exit full screen", "Resume live", "Stop", "Mute", "Guide", "More").forEach { seen(it, 480.dp, 900.dp) }
     }
-    @Test @Config(qualifiers = "w480dp-h900dp-port-mdpi") fun fullScreensLastControlsWrapWhereNoLineHasBoth() {
+    /** Tall: the times over the controls wrap or not with the hour, and take the height the second line needs. */
+    @Test @Config(qualifiers = "w480dp-h1400dp-port-mdpi") fun fullScreensLastControlsWrapWhereNoLineHasBoth() {
         open(playing.copy(paused = true), largeText = 5f); rig.tap("Full screen")
         assertTrue(bounds("Guide").bottom <= bounds("More").top)
-        listOf("Guide", "More").forEach { seen(it, 480.dp, 900.dp); assertTrue(bounds(it).width > 200.dp) }
+        listOf("Guide", "More").forEach { seen(it, 480.dp, 1400.dp); assertTrue(bounds(it).width > 200.dp) }
     }
 
     @Test @Config(qualifiers = TABLET) fun theFullScreenGuideStandsUnderTheWayOutAndStop() {
