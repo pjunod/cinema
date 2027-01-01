@@ -2082,6 +2082,9 @@ pub(crate) fn safe_reason(message: &str) -> &'static str {
         return "model_verification_failed";
     }
 
+    if message.ends_with(super::KILLED) {
+        return "inference_failed";
+    }
     [
         "source_changed",
         "source_clock_unsupported",

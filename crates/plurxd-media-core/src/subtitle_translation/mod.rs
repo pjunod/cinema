@@ -47,6 +47,7 @@ pub struct Runtime {
     /// model. The retried job runs on the CPU engine until the model is
     /// verified again, or until the CPU engine reproduces the failure.
     failed_accelerators: std::sync::Mutex<FailedAccelerators>,
+    killed_accelerators: std::sync::Mutex<KilledAccelerators>,
     /// Wakes the viewer lane, which also schedules.
     pub wake: Notify,
     /// Wakes the background lane: a finish range or a text model operation
@@ -73,6 +74,34 @@ const ACCELERATOR_PREFIX: &str = "accelerator_";
 /// Unlike the codes [`recognizer_stage_error`] marks, no other stage has them.
 const ENGINE_FILE_CODES: [&str; 2] = ["packaged_engine_changed", "engine_staging_failed"];
 
+/// A GPU child something else ended by SIGKILL: the system, most likely for
+/// memory, or an operator from Activity. Its own runner's kills are reported as
+/// a timeout or an interruption.
+pub(crate) const KILLED: &str = "inference_killed";
+/// How long a killed engine is left alone, and how many kills since boot end
+/// its use: by then the engine may be what the node has no room for.
+const KILLED_PAUSE: std::time::Duration = std::time::Duration::from_secs(600);
+const KILLED_LIMIT: u32 = 3;
+type KilledAccelerators = std::collections::BTreeMap<(String, String), (u32, tokio::time::Instant)>;
+
+/// Log how a recognizer child that did not succeed ended, and name its code.
+pub(crate) fn recognizer_exit(
+    device: artifacts::RecognizerDevice,
+    status: std::process::ExitStatus,
+    stderr: &[u8],
+) -> &'static str {
+    let text = String::from_utf8_lossy(stderr);
+    let last = text.lines().rev().find(|line| !line.trim().is_empty());
+    let last: String = last.unwrap_or_default().trim().chars().take(200).collect();
+    tracing::warn!(device = device.name(), %status, last, "speech engine did not finish");
+    if device != artifacts::RecognizerDevice::Cpu
+        && plurxd_media::ffmpeg_process::killed_externally(status)
+    {
+        return KILLED;
+    }
+    "inference_failed"
+}
+
 /// For each demoted GPU engine and model: the job and failure code that would
 /// clear it if the CPU engine reproduced them, when the failure could have
 /// been the content's or the node's.
@@ -92,6 +121,7 @@ pub(crate) fn recognizer_stage_error(
                 && matches!(
                     reason.as_str(),
                     "inference_failed"
+                        | KILLED
                         | "inference_timeout"
                         | "output_invalid"
                         | "output_too_large"
@@ -120,6 +150,7 @@ impl Runtime {
             adopted: std::sync::Mutex::new(VecDeque::new()),
             reads: read_attestation::ReadAttestations::new(),
             failed_accelerators: std::sync::Mutex::default(),
+            killed_accelerators: std::sync::Mutex::default(),
             operation_cursor: RwLock::new(None),
             candidate_cursor: RwLock::new(None),
             finish_cursor: RwLock::new(None),
@@ -133,22 +164,53 @@ impl Runtime {
             cue_leases: cue_lease::CueLeases::default(),
         }
     }
+    fn killed_accelerators(&self) -> std::sync::MutexGuard<'_, KilledAccelerators> {
+        self.killed_accelerators
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
     fn failed_accelerators(&self) -> std::sync::MutexGuard<'_, FailedAccelerators> {
         self.failed_accelerators
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     pub(crate) fn accelerator_failed(&self, engine_sha256: &str, model_id: &str) -> bool {
-        self.failed_accelerators()
-            .contains_key(&(engine_sha256.to_owned(), model_id.to_owned()))
+        let key = (engine_sha256.to_owned(), model_id.to_owned());
+        self.failed_accelerators().contains_key(&key)
+            || self
+                .killed_accelerators()
+                .get(&key)
+                .is_some_and(|(_, until)| tokio::time::Instant::now() < *until)
+    }
+    /// Record that something else killed the engine: it is out of use for the
+    /// returned pause, or until the model is verified again after too many.
+    pub(crate) fn record_accelerator_killed(
+        &self,
+        engine_sha256: &str,
+        model_id: &str,
+    ) -> Option<std::time::Duration> {
+        let key = (engine_sha256.to_owned(), model_id.to_owned());
+        let until = tokio::time::Instant::now() + KILLED_PAUSE;
+        let kills = {
+            let mut killed = self.killed_accelerators();
+            let entry = killed.entry(key).or_insert((0, until));
+            *entry = (entry.0 + 1, until);
+            entry.0
+        };
+        if kills < KILLED_LIMIT {
+            return Some(KILLED_PAUSE);
+        }
+        self.record_accelerator_failure(engine_sha256, model_id);
+        None
     }
     pub(crate) fn record_accelerator_failure(&self, engine_sha256: &str, model_id: &str) {
         self.failed_accelerators()
             .insert((engine_sha256.to_owned(), model_id.to_owned()), None);
     }
     pub(crate) fn clear_accelerator_failure(&self, engine_sha256: &str, model_id: &str) {
-        self.failed_accelerators()
-            .remove(&(engine_sha256.to_owned(), model_id.to_owned()));
+        let key = (engine_sha256.to_owned(), model_id.to_owned());
+        self.failed_accelerators().remove(&key);
+        self.killed_accelerators().remove(&key);
     }
     /// The error of job `job_id`'s attempt on `engine`. A failure a GPU
     /// engine's recognizer stage marked ([`recognizer_stage_error`]), or a GPU
@@ -214,6 +276,10 @@ impl Runtime {
             reason = %reason,
             "GPU speech engine failed; retrying on the CPU engine"
         );
+        if code == KILLED {
+            self.record_accelerator_killed(engine_sha256, model_id);
+            return error;
+        }
         let key = (engine_sha256.to_owned(), model_id.to_owned());
         // A copy of the engine that could not be staged may be a full disk.
         if matches!(
@@ -1149,6 +1215,31 @@ mod accelerator_tests {
         assert!(!runtime.accelerator_failed("gpu", "small.en"));
         runtime.clear_accelerator_failure("gpu", "base.en");
         assert!(!runtime.accelerator_failed("gpu", "base.en"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_killed_gpu_engine_is_used_again_after_a_pause_until_it_keeps_happening() {
+        let runtime = Runtime::new();
+        let kill = || {
+            let error = StoreError::Task(KILLED.into());
+            let error = recognizer_stage_error(artifacts::RecognizerDevice::Metal, error);
+            runtime.gpu_attempt_error("gpu", "metal", "base.en", "job", error)
+        };
+        let failed = || runtime.accelerator_failed("gpu", "base.en");
+        for _ in 1..KILLED_LIMIT {
+            assert!(
+                kill().to_string().contains("accelerator_"),
+                "the job goes on"
+            );
+            assert!(failed(), "its retry runs on the CPU");
+            tokio::time::advance(KILLED_PAUSE).await;
+            assert!(!failed(), "the engine was not at fault");
+        }
+        kill();
+        tokio::time::advance(KILLED_PAUSE * 9).await;
+        assert!(failed(), "the node has no room for it");
+        runtime.clear_accelerator_failure("gpu", "base.en");
+        assert!(!failed());
     }
 
     #[test]

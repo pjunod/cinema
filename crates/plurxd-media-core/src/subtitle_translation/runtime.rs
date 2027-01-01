@@ -599,7 +599,7 @@ async fn child_output_on(
         Ok(output)
     } else {
         Err(failure(if inference {
-            "inference_failed"
+            super::recognizer_exit(device, output.status, &output.stderr)
         } else {
             "decode_failed"
         }))
@@ -1789,7 +1789,7 @@ fn head_window(audio_start_ms: i64, duration_ms: i64, playhead_ms: i64) -> Optio
 #[cfg(unix)]
 fn head_failure_is_the_accelerators(device: RecognizerDevice, error: &StoreError) -> bool {
     device != RecognizerDevice::Cpu
-        && matches!(error, StoreError::Task(reason) if reason == "inference_failed")
+        && matches!(error, StoreError::Task(reason) if reason == "inference_failed" || reason == super::KILLED)
 }
 
 /// Detect the language of the speech at the playhead and caption it in the
@@ -2813,6 +2813,7 @@ mod tests {
         let condemned = |device, reason| head_failure_is_the_accelerators(device, &failure(reason));
         for device in [RecognizerDevice::Vulkan, RecognizerDevice::Metal] {
             assert!(condemned(device, "inference_failed"));
+            assert!(condemned(device, super::super::KILLED));
             // A slow GPU misses the head's short limit and is still healthy.
             for reason in ["inference_timeout", "output_invalid", "output_too_large"] {
                 assert!(!condemned(device, reason), "{reason}");

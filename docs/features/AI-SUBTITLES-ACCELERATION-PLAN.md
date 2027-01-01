@@ -506,7 +506,9 @@ to remove there.
   second job only while a hardware session could be taken. A refused session
   stops the job and it is scheduled again later; an interrupted one yields and
   is claimed again by the queue. A self-test failure is not retried until the
-  model is verified again. Readiness names the reason:
+  model is verified again, except one ended by SIGKILL, which is
+  tried again 10 minutes later. The third kill of that engine and model, in a
+  proof or a real job, ends that. Readiness names the reason:
   `gpu_verification_pending`, `hardware_session_unavailable`,
   `hardware_sessions_disabled`, `interrupted` or `gpu_self_test_failed`.
 - **Preference, per kind of work.** One process per window (translation

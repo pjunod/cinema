@@ -1209,7 +1209,7 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
         }
         if !output.status.success() {
             return Err(input.failure(
-                "inference_failed",
+                crate::subtitle_translation::recognizer_exit(device, output.status, &output.stderr),
                 "transcription command failed or interrupted",
             ));
         }
