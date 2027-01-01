@@ -99,6 +99,7 @@ class EncoreSharedPlayerTest {
     private var state = Player.STATE_READY
     private var fault: PlaybackException? = null
     private var prepared = 0
+    private var requested = false
     private val listeners = mutableListOf<Player.Listener>()
     private fun screen(real: ExoPlayer) = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ExoPlayer::class.java)) { self, method, arguments ->
         when (method.name) {
@@ -110,6 +111,12 @@ class EncoreSharedPlayerTest {
             "addListener" -> { listeners += arguments[0] as Player.Listener; null }
             "removeListener" -> { listeners -= arguments[0] as Player.Listener; null }
             "getCurrentPosition" -> PLACE
+            "getPlayWhenReady" -> requested
+            "setPlayWhenReady" -> {
+                requested = arguments[0] as Boolean
+                listeners.toList().forEach { it.onPlayWhenReadyChanged(requested, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) }
+                null
+            }
             "prepare" -> { prepared++; null }
             else -> try { method.invoke(real, *arguments.orEmpty()) } catch (e: java.lang.reflect.InvocationTargetException) { throw e.targetException }
         }
@@ -208,7 +215,7 @@ class EncoreSharedPlayerTest {
     }
 
     /** Opens the player. [playing]: the picture is up, whatever the server then does. */
-    private fun open(playing: Boolean = true, touch: Boolean = false, known: Boolean = true) {
+    private fun open(playing: Boolean = true, touch: Boolean = false, known: Boolean = true, appearance: Appearance = Appearance.Dark) {
         serve()
         @Suppress("DEPRECATION")
         org.robolectric.Shadows.shadowOf(compose.activity.windowManager.defaultDisplay).setDisplayHdrCapabilities(0, 1000f, 400f, 0f, android.view.Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION, android.view.Display.HdrCapabilities.HDR_TYPE_HDR10)
@@ -218,12 +225,17 @@ class EncoreSharedPlayerTest {
         }
         if (known) meet()
         val plan: SharedPlaybackPlan = runBlocking { f.plan(f.context(), resumeMs = PLACE, wire = decision()) }
-        controller = SharedPlayerController(compose.activity, vm)
-        if (playing) controller.surfacePlayer.value = screen(controller.player)
-        rig.host(touch = touch) { PlurxTheme(ThemeId.Marquee, Appearance.Dark) { PlayerScreen(vm, plan, incumbent = controller) { exits += "left" } } }
-        if (playing) until("the session is bound") { controller.owner.currentSession != null }
-        // The real player behind the stand-in has no media to read here.
-        if (playing) { until("the stand-in's own failure") { controller.owner.failure.value != null }; compose.runOnIdle { controller.owner.failure.value = null }; rig.settle(); reveal(touch) }
+        // The stand-in owns both playback and the surface. Letting the real
+        // decoder request nonexistent fragments would trigger real recovery.
+        val built = buildPlayer(compose.activity, vm)
+        val pipeline = if (playing) BuiltPlayer(screen(built.player), built.progressiveMediaOrigin, built.autoTransfers) else built
+        controller = SharedPlayerController(compose.activity, vm, pipeline)
+        rig.host(touch = touch) { PlurxTheme(ThemeId.Marquee, appearance) { PlayerScreen(vm, plan, incumbent = controller) { exits += "left" } } }
+        if (playing) {
+            until("the session is bound") { controller.owner.currentSession != null }
+            rig.settle()
+            reveal(touch)
+        }
     }
 
     /** Waiting has let the controls hide themselves; this brings them back. */
@@ -258,6 +270,24 @@ class EncoreSharedPlayerTest {
     private fun pill(text: String) = compose.onNode(androidx.compose.ui.test.hasText(text), useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
 
     // ---- playing ----
+
+    @Test fun tvKeepsPlayingWhileReconnecting() = reconnecting(Appearance.Dark)
+
+    @Test @Config(qualifiers = "w800dp-h412dp-land-xhdpi")
+    fun phoneKeepsPlayingWhileReconnecting() = reconnecting(Appearance.Light, touch = true)
+
+    private fun reconnecting(appearance: Appearance, touch: Boolean = false) {
+        open(touch = touch, appearance = appearance)
+        val text = "Reconnecting to Juniper. Playing from your buffer."
+        compose.runOnIdle { controller.owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(503, "sharing_source_reconnecting", 500)) }
+        until("reconnecting banner") { rig.shows(text) }
+        assertTrue(requested)
+        assertFalse(rig.shows("Try again"))
+        keep("reconnecting-${appearance.name.lowercase()}", still = true)
+        compose.runOnIdle { controller.owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(200, null)) }
+        until("banner clears") { !rig.shows(text) }
+        assertTrue(requested)
+    }
 
     @Test fun itIsTheNormalPlayerAndSaysWhereTheTitleIsFrom() {
         open()

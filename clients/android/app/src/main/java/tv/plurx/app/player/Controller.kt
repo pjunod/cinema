@@ -9284,10 +9284,14 @@ internal fun statusPollIntervalMs(visible: Boolean): Long = if (visible) 2_000L 
 /** Fixed Shared player owner; numeric Local PlanLike/history/recovery are unreachable.
  * The ExoPlayer half of [SharedPlaybackOwner]: it renders what the owner attaches
  * and reports what the player does, and decides nothing itself. */
-internal class SharedPlayerController(private val context: android.content.Context, private val vm: AppViewModel) {
+internal class SharedPlayerController(
+    private val context: android.content.Context,
+    private val vm: AppViewModel,
+    incumbent: BuiltPlayer = buildPlayer(context, vm),
+) {
     /** The pipeline on the surface. A committed handoff makes the successor this. */
     private val transfers = java.util.WeakHashMap<ExoPlayer, AutoTransferEvidence>()
-    private var active: ExoPlayer = buildPlayer(context, vm).let { built ->
+    private var active: ExoPlayer = incumbent.let { built ->
         transfers[built.player] = built.autoTransfers
         built.player
     }
