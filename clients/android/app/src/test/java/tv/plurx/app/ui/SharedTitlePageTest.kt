@@ -624,12 +624,15 @@ class SharedTitlePageTest {
         open("124", tab = true)
         awaits("Resume S2 · E4")
         listOf("Harbor Lights", "24 min left", "Start over", "Mark watched", "From Juniper").forEach { assertTrue("$it in ${words()}", rig.shows(it)) }
-        compose.onNode(hasTestTag("encore-detail")).performScrollToNode(hasText("Season 2", substring = true))
-        assertTrue(rig.shows("Season 1"))
-        compose.onNode(hasTestTag("encore-detail")).performScrollToNode(hasText("Slack Tide", substring = true))
         awaits("Couldn't check right now")
         assertEquals(listOf("POST decision"), decisions)
         assertTrue(sessions.isEmpty())
+        // The episode preview and the two independent catalogue reads can
+        // finish in either order. Wait for the season strip before scrolling it.
+        until("both seasons are listed") { rig.shows("Season 1") && rig.shows("Season 2") }
+        compose.onNode(hasTestTag("encore-detail")).performScrollToNode(hasText("Season 2", substring = true))
+        assertTrue(rig.shows("Season 1"))
+        compose.onNode(hasTestTag("encore-detail")).performScrollToNode(hasText("Slack Tide", substring = true))
         keep("and-tab-shared-title")
     }
 
