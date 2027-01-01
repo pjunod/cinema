@@ -128,7 +128,8 @@ class SetupCheckScreenTest {
         finish()
         rig.press(Key.DirectionLeft)
         rig.press(Key.DirectionCenter)
-        rig.await("Your answer")
+        // The first answer stands until the second is saved, so "Your answer" is already there.
+        rig.await(SetupCheck.Stereo.expected)
         assertFalse(rig.shows(SetupCheck.Stereo.advice))
         assertEquals(SetupAnswer.Expected, kept()[SetupCheck.Stereo]!!.answer)
     }
