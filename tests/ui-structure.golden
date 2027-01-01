@@ -1398,7 +1398,7 @@ catalog|item@1280x860|dom|dd > span.live.mode-chip[text]|1
 catalog|item@1280x860|dom|dd > span.mode-detail[text]|1
 catalog|item@1280x860|dom|dd#picture-<id> > div.pic|1
 catalog|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
-catalog|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
+catalog|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary.ghost[aria-label=*]|1
 catalog|item@1280x860|dom|details.prep-group > div.prep-group-items|5
 catalog|item@1280x860|dom|details.prep-group > summary|5
 catalog|item@1280x860|dom|div > div.prep-eyebrow[text]|1
@@ -1424,6 +1424,7 @@ catalog|item@1280x860|dom|div#pxshell.px-shell > nav.px-tabs[aria-label=*]|1
 catalog|item@1280x860|dom|div.actions > button.btnplay[text]|1
 catalog|item@1280x860|dom|div.actions > button.ghost.sm[text]|1
 catalog|item@1280x860|dom|div.actions > button.ghost[text]|1
+catalog|item@1280x860|dom|div.actions > details.manage.nav-disclosure.px-admin.th-admin|1
 catalog|item@1280x860|dom|div.actions > span.listtoggles|1
 catalog|item@1280x860|dom|div.analysis-actions > a.ghost.sm[text]|1
 catalog|item@1280x860|dom|div.analysis-actions > button.ghost.sm[text]|1
@@ -1456,7 +1457,6 @@ catalog|item@1280x860|dom|div.media-preparation-layout > aside.media-preparation
 catalog|item@1280x860|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 catalog|item@1280x860|dom|div.pagehead > div.phnav|1
 catalog|item@1280x860|dom|div.phnav > a.pgback[aria-label=* text]|1
-catalog|item@1280x860|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 catalog|item@1280x860|dom|div.phnav > div.crumbs|1
 catalog|item@1280x860|dom|div.pic > span.pic-now[text]|1
 catalog|item@1280x860|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
@@ -1522,7 +1522,7 @@ catalog|item@1280x860|dom|span.on.trk[text] > span.tdef[text]|1
 catalog|item@1280x860|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 catalog|item@1280x860|dom|summary > span.prep-count[aria-label=* text]|5
 catalog|item@1280x860|dom|summary > span[text]|5
-catalog|item@1280x860|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
+catalog|item@1280x860|dom|summary.ghost[aria-label=*] > span[aria-hidden=true text]|1
 catalog|item@1280x860|dom|svg.material-icon[aria-hidden=true] > path|2
 catalog|item@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|3
 catalog|item@1280x860|dom|svg.px-ico[aria-hidden=true] > path|15
@@ -1545,13 +1545,13 @@ catalog|item@1280x860|focus|013|button.ghost.sm.lookbtn "Appearance"
 catalog|item@1280x860|focus|014|button.ghost.sm.profile "Account"
 catalog|item@1280x860|focus|015|a.pgback "Back to Home"
 catalog|item@1280x860|focus|016|a "Home"
-catalog|item@1280x860|focus|017|summary "Manage Heat"
-catalog|item@1280x860|focus|018|button.ghost.sm.tag-add "+ Add tag"
-catalog|item@1280x860|focus|019|button.btnplay "▶ Resume · 7s"
-catalog|item@1280x860|focus|020|button.ghost "Start over"
-catalog|item@1280x860|focus|021|button.ghost.sm "Mark watched"
-catalog|item@1280x860|focus|022|button.ghost.sm.listtoggle "Watchlist"
-catalog|item@1280x860|focus|023|button.ghost.sm.listtoggle.fav "Add to favorites"
+catalog|item@1280x860|focus|017|button.ghost.sm.tag-add "+ Add tag"
+catalog|item@1280x860|focus|018|button.btnplay "▶ Resume · 7s"
+catalog|item@1280x860|focus|019|button.ghost "Start over"
+catalog|item@1280x860|focus|020|button.ghost.sm "Mark watched"
+catalog|item@1280x860|focus|021|button.ghost.sm.listtoggle "Watchlist"
+catalog|item@1280x860|focus|022|button.ghost.sm.listtoggle.fav "Add to favorites"
+catalog|item@1280x860|focus|023|summary.ghost "Manage Heat"
 catalog|item@1280x860|focus|024|button.ghost.sm "Refresh status"
 catalog|item@1280x860|focus|025|summary "Pending 3"
 catalog|item@1280x860|focus|026|summary "On demand 1"
@@ -1608,7 +1608,7 @@ catalog|item@390x780|dom|dd > span.live.mode-chip[text]|1
 catalog|item@390x780|dom|dd > span.mode-detail[text]|1
 catalog|item@390x780|dom|dd#picture-<id> > div.pic|1
 catalog|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
-catalog|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
+catalog|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary.ghost[aria-label=*]|1
 catalog|item@390x780|dom|details.prep-group > div.prep-group-items|5
 catalog|item@390x780|dom|details.prep-group > summary|5
 catalog|item@390x780|dom|div > div.prep-eyebrow[text]|1
@@ -1634,6 +1634,7 @@ catalog|item@390x780|dom|div#pxshell.px-shell > nav.px-tabs[aria-label=*]|1
 catalog|item@390x780|dom|div.actions > button.btnplay[text]|1
 catalog|item@390x780|dom|div.actions > button.ghost.sm[text]|1
 catalog|item@390x780|dom|div.actions > button.ghost[text]|1
+catalog|item@390x780|dom|div.actions > details.manage.nav-disclosure.px-admin.th-admin|1
 catalog|item@390x780|dom|div.actions > span.listtoggles|1
 catalog|item@390x780|dom|div.analysis-actions > a.ghost.sm[text]|1
 catalog|item@390x780|dom|div.analysis-actions > button.ghost.sm[text]|1
@@ -1666,7 +1667,6 @@ catalog|item@390x780|dom|div.media-preparation-layout > aside.media-preparation-
 catalog|item@390x780|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 catalog|item@390x780|dom|div.pagehead > div.phnav|1
 catalog|item@390x780|dom|div.phnav > a.pgback[aria-label=* text]|1
-catalog|item@390x780|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 catalog|item@390x780|dom|div.phnav > div.crumbs|1
 catalog|item@390x780|dom|div.pic > span.pic-now[text]|1
 catalog|item@390x780|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
@@ -1732,7 +1732,7 @@ catalog|item@390x780|dom|span.on.trk[text] > span.tdef[text]|1
 catalog|item@390x780|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 catalog|item@390x780|dom|summary > span.prep-count[aria-label=* text]|5
 catalog|item@390x780|dom|summary > span[text]|5
-catalog|item@390x780|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
+catalog|item@390x780|dom|summary.ghost[aria-label=*] > span[aria-hidden=true text]|1
 catalog|item@390x780|dom|svg.material-icon[aria-hidden=true] > path|2
 catalog|item@390x780|dom|svg.px-ico[aria-hidden=true] > circle|3
 catalog|item@390x780|dom|svg.px-ico[aria-hidden=true] > path|15
@@ -1745,13 +1745,13 @@ catalog|item@390x780|focus|003|button.ghost.sm.lookbtn "Appearance"
 catalog|item@390x780|focus|004|button.ghost.sm.profile "Account"
 catalog|item@390x780|focus|005|a.pgback "Back to Home"
 catalog|item@390x780|focus|006|a "Home"
-catalog|item@390x780|focus|007|summary "Manage Heat"
-catalog|item@390x780|focus|008|button.ghost.sm.tag-add "+ Add tag"
-catalog|item@390x780|focus|009|button.btnplay "▶ Resume · 7s"
-catalog|item@390x780|focus|010|button.ghost "Start over"
-catalog|item@390x780|focus|011|button.ghost.sm "Mark watched"
-catalog|item@390x780|focus|012|button.ghost.sm.listtoggle "Watchlist"
-catalog|item@390x780|focus|013|button.ghost.sm.listtoggle.fav "Add to favorites"
+catalog|item@390x780|focus|007|button.ghost.sm.tag-add "+ Add tag"
+catalog|item@390x780|focus|008|button.btnplay "▶ Resume · 7s"
+catalog|item@390x780|focus|009|button.ghost "Start over"
+catalog|item@390x780|focus|010|button.ghost.sm "Mark watched"
+catalog|item@390x780|focus|011|button.ghost.sm.listtoggle "Watchlist"
+catalog|item@390x780|focus|012|button.ghost.sm.listtoggle.fav "Add to favorites"
+catalog|item@390x780|focus|013|summary.ghost "Manage Heat"
 catalog|item@390x780|focus|014|button.ghost.sm "Refresh status"
 catalog|item@390x780|focus|015|summary "Pending 3"
 catalog|item@390x780|focus|016|summary "On demand 1"
@@ -5060,7 +5060,7 @@ classic|item@1280x860|dom|dd > span.live.mode-chip[text]|1
 classic|item@1280x860|dom|dd > span.mode-detail[text]|1
 classic|item@1280x860|dom|dd#picture-<id> > div.pic|1
 classic|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
-classic|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
+classic|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary.ghost[aria-label=*]|1
 classic|item@1280x860|dom|details.prep-group > div.prep-group-items|5
 classic|item@1280x860|dom|details.prep-group > summary|5
 classic|item@1280x860|dom|div > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
@@ -5081,6 +5081,7 @@ classic|item@1280x860|dom|div#prep-file-<id>.prep-status > p.prep-checked[text]|
 classic|item@1280x860|dom|div.actions > button.btnplay[text]|1
 classic|item@1280x860|dom|div.actions > button.ghost.sm[text]|1
 classic|item@1280x860|dom|div.actions > button.ghost[text]|2
+classic|item@1280x860|dom|div.actions > details.manage.nav-disclosure.px-admin.th-admin|1
 classic|item@1280x860|dom|div.actions > span.listtoggles|1
 classic|item@1280x860|dom|div.analysis-actions > a.ghost.sm[text]|1
 classic|item@1280x860|dom|div.analysis-actions > button.ghost.sm[text]|1
@@ -5114,7 +5115,6 @@ classic|item@1280x860|dom|div.media-preparation-layout > aside.media-preparation
 classic|item@1280x860|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 classic|item@1280x860|dom|div.pagehead > div.phnav|1
 classic|item@1280x860|dom|div.phnav > a.pgback[aria-label=* text]|1
-classic|item@1280x860|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 classic|item@1280x860|dom|div.phnav > div.crumbs|1
 classic|item@1280x860|dom|div.pic > span.pic-now[text]|1
 classic|item@1280x860|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
@@ -5171,7 +5171,7 @@ classic|item@1280x860|dom|span.on.trk[text] > span.tdef[text]|1
 classic|item@1280x860|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 classic|item@1280x860|dom|summary > span.prep-count[aria-label=* text]|5
 classic|item@1280x860|dom|summary > span[text]|5
-classic|item@1280x860|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
+classic|item@1280x860|dom|summary.ghost[aria-label=*] > span[aria-hidden=true text]|1
 classic|item@1280x860|dom|svg.material-icon[aria-hidden=true] > path|2
 classic|item@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|1
 classic|item@1280x860|dom|svg.px-ico[aria-hidden=true] > path|1
@@ -5190,14 +5190,14 @@ classic|item@1280x860|focus|010|button.ghost.sm.lookbtn "Appearance"
 classic|item@1280x860|focus|011|button.ghost.sm.profile "Account"
 classic|item@1280x860|focus|012|a.pgback "Back to Home"
 classic|item@1280x860|focus|013|a "Home"
-classic|item@1280x860|focus|014|summary "Manage Heat"
-classic|item@1280x860|focus|015|button.ghost.sm.tag-add "+ Add tag"
-classic|item@1280x860|focus|016|button.btnplay "▶ Resume · 7s"
-classic|item@1280x860|focus|017|button.ghost "Start over"
-classic|item@1280x860|focus|018|button.ghost.sm "Mark watched"
-classic|item@1280x860|focus|019|button.ghost.sm.listtoggle "Watchlist"
-classic|item@1280x860|focus|020|button.ghost.sm.listtoggle.fav "Add to favorites"
-classic|item@1280x860|focus|021|button.ghost "Make a channel"
+classic|item@1280x860|focus|014|button.ghost.sm.tag-add "+ Add tag"
+classic|item@1280x860|focus|015|button.btnplay "▶ Resume · 7s"
+classic|item@1280x860|focus|016|button.ghost "Start over"
+classic|item@1280x860|focus|017|button.ghost.sm "Mark watched"
+classic|item@1280x860|focus|018|button.ghost.sm.listtoggle "Watchlist"
+classic|item@1280x860|focus|019|button.ghost.sm.listtoggle.fav "Add to favorites"
+classic|item@1280x860|focus|020|button.ghost "Make a channel"
+classic|item@1280x860|focus|021|summary.ghost "Manage Heat"
 classic|item@1280x860|focus|022|button.ghost.sm "Refresh status"
 classic|item@1280x860|focus|023|summary "Pending 3"
 classic|item@1280x860|focus|024|summary "On demand 1"
@@ -5243,7 +5243,7 @@ classic|item@390x780|dom|dd > span.live.mode-chip[text]|1
 classic|item@390x780|dom|dd > span.mode-detail[text]|1
 classic|item@390x780|dom|dd#picture-<id> > div.pic|1
 classic|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
-classic|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
+classic|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary.ghost[aria-label=*]|1
 classic|item@390x780|dom|details.prep-group > div.prep-group-items|5
 classic|item@390x780|dom|details.prep-group > summary|5
 classic|item@390x780|dom|div > button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*]|1
@@ -5264,6 +5264,7 @@ classic|item@390x780|dom|div#prep-file-<id>.prep-status > p.prep-checked[text]|1
 classic|item@390x780|dom|div.actions > button.btnplay[text]|1
 classic|item@390x780|dom|div.actions > button.ghost.sm[text]|1
 classic|item@390x780|dom|div.actions > button.ghost[text]|2
+classic|item@390x780|dom|div.actions > details.manage.nav-disclosure.px-admin.th-admin|1
 classic|item@390x780|dom|div.actions > span.listtoggles|1
 classic|item@390x780|dom|div.analysis-actions > a.ghost.sm[text]|1
 classic|item@390x780|dom|div.analysis-actions > button.ghost.sm[text]|1
@@ -5297,7 +5298,6 @@ classic|item@390x780|dom|div.media-preparation-layout > aside.media-preparation-
 classic|item@390x780|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 classic|item@390x780|dom|div.pagehead > div.phnav|1
 classic|item@390x780|dom|div.phnav > a.pgback[aria-label=* text]|1
-classic|item@390x780|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 classic|item@390x780|dom|div.phnav > div.crumbs|1
 classic|item@390x780|dom|div.pic > span.pic-now[text]|1
 classic|item@390x780|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
@@ -5354,7 +5354,7 @@ classic|item@390x780|dom|span.on.trk[text] > span.tdef[text]|1
 classic|item@390x780|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 classic|item@390x780|dom|summary > span.prep-count[aria-label=* text]|5
 classic|item@390x780|dom|summary > span[text]|5
-classic|item@390x780|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
+classic|item@390x780|dom|summary.ghost[aria-label=*] > span[aria-hidden=true text]|1
 classic|item@390x780|dom|svg.material-icon[aria-hidden=true] > path|2
 classic|item@390x780|dom|svg.px-ico[aria-hidden=true] > circle|1
 classic|item@390x780|dom|svg.px-ico[aria-hidden=true] > path|1
@@ -5372,14 +5372,14 @@ classic|item@390x780|focus|009|button.ghost.sm.lookbtn "Appearance"
 classic|item@390x780|focus|010|button.ghost.sm.profile "Account"
 classic|item@390x780|focus|011|a.pgback "Back to Home"
 classic|item@390x780|focus|012|a "Home"
-classic|item@390x780|focus|013|summary "Manage Heat"
-classic|item@390x780|focus|014|button.ghost.sm.tag-add "+ Add tag"
-classic|item@390x780|focus|015|button.btnplay "▶ Resume · 7s"
-classic|item@390x780|focus|016|button.ghost "Start over"
-classic|item@390x780|focus|017|button.ghost.sm "Mark watched"
-classic|item@390x780|focus|018|button.ghost.sm.listtoggle "Watchlist"
-classic|item@390x780|focus|019|button.ghost.sm.listtoggle.fav "Add to favorites"
-classic|item@390x780|focus|020|button.ghost "Make a channel"
+classic|item@390x780|focus|013|button.ghost.sm.tag-add "+ Add tag"
+classic|item@390x780|focus|014|button.btnplay "▶ Resume · 7s"
+classic|item@390x780|focus|015|button.ghost "Start over"
+classic|item@390x780|focus|016|button.ghost.sm "Mark watched"
+classic|item@390x780|focus|017|button.ghost.sm.listtoggle "Watchlist"
+classic|item@390x780|focus|018|button.ghost.sm.listtoggle.fav "Add to favorites"
+classic|item@390x780|focus|019|button.ghost "Make a channel"
+classic|item@390x780|focus|020|summary.ghost "Manage Heat"
 classic|item@390x780|focus|021|button.ghost.sm "Refresh status"
 classic|item@390x780|focus|022|summary "Pending 3"
 classic|item@390x780|focus|023|summary "On demand 1"
@@ -8718,7 +8718,7 @@ marquee|item@1280x860|dom|dd > span.live.mode-chip[text]|1
 marquee|item@1280x860|dom|dd > span.mode-detail[text]|1
 marquee|item@1280x860|dom|dd#picture-<id> > div.pic|1
 marquee|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
-marquee|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
+marquee|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary.ghost[aria-label=*]|1
 marquee|item@1280x860|dom|details.mq-tech > div.version|1
 marquee|item@1280x860|dom|details.mq-tech > summary[text]|1
 marquee|item@1280x860|dom|details.prep-group > div.prep-group-items|5
@@ -8739,6 +8739,7 @@ marquee|item@1280x860|dom|div#prep-file-<id>.prep-status > p.prep-checked[text]|
 marquee|item@1280x860|dom|div.actions > button.btnplay[text]|1
 marquee|item@1280x860|dom|div.actions > button.ghost.sm[text]|1
 marquee|item@1280x860|dom|div.actions > button.ghost[text]|2
+marquee|item@1280x860|dom|div.actions > details.manage.nav-disclosure.px-admin.th-admin|1
 marquee|item@1280x860|dom|div.actions > span.listtoggles|1
 marquee|item@1280x860|dom|div.analysis-actions > a.ghost.sm[text]|1
 marquee|item@1280x860|dom|div.analysis-actions > button.ghost.sm[text]|1
@@ -8792,7 +8793,6 @@ marquee|item@1280x860|dom|div.mq-status > span#activity.activity.on|1
 marquee|item@1280x860|dom|div.mq-top-lead > a.mq-brand.mq-top-brand|1
 marquee|item@1280x860|dom|div.pagehead > div.phnav|1
 marquee|item@1280x860|dom|div.phnav > a.pgback[aria-label=* text]|1
-marquee|item@1280x860|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 marquee|item@1280x860|dom|div.phnav > div.crumbs|1
 marquee|item@1280x860|dom|div.pic > span.pic-now[text]|1
 marquee|item@1280x860|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
@@ -8855,7 +8855,7 @@ marquee|item@1280x860|dom|span.on.trk[text] > span.tdef[text]|1
 marquee|item@1280x860|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 marquee|item@1280x860|dom|summary > span.prep-count[aria-label=* text]|5
 marquee|item@1280x860|dom|summary > span[text]|5
-marquee|item@1280x860|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
+marquee|item@1280x860|dom|summary.ghost[aria-label=*] > span[aria-hidden=true text]|1
 marquee|item@1280x860|dom|svg.material-icon[aria-hidden=true] > path|3
 marquee|item@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|6
 marquee|item@1280x860|dom|svg.px-ico[aria-hidden=true] > path|23
@@ -8879,14 +8879,14 @@ marquee|item@1280x860|focus|014|button.ghost.sm.lookbtn "Appearance"
 marquee|item@1280x860|focus|015|button.ghost.sm.profile "Account"
 marquee|item@1280x860|focus|016|a.pgback "Back to Home"
 marquee|item@1280x860|focus|017|a "Home"
-marquee|item@1280x860|focus|018|summary "Manage Heat"
-marquee|item@1280x860|focus|019|button.ghost.sm.tag-add "+ Add tag"
-marquee|item@1280x860|focus|020|button.btnplay "▶ Resume · 7s"
-marquee|item@1280x860|focus|021|button.ghost "Start over"
-marquee|item@1280x860|focus|022|button.ghost.sm "Mark watched"
-marquee|item@1280x860|focus|023|button.ghost.sm.listtoggle "Watchlist"
-marquee|item@1280x860|focus|024|button.ghost.sm.listtoggle.fav "Add to favorites"
-marquee|item@1280x860|focus|025|button.ghost "Make a channel"
+marquee|item@1280x860|focus|018|button.ghost.sm.tag-add "+ Add tag"
+marquee|item@1280x860|focus|019|button.btnplay "▶ Resume · 7s"
+marquee|item@1280x860|focus|020|button.ghost "Start over"
+marquee|item@1280x860|focus|021|button.ghost.sm "Mark watched"
+marquee|item@1280x860|focus|022|button.ghost.sm.listtoggle "Watchlist"
+marquee|item@1280x860|focus|023|button.ghost.sm.listtoggle.fav "Add to favorites"
+marquee|item@1280x860|focus|024|button.ghost "Make a channel"
+marquee|item@1280x860|focus|025|summary.ghost "Manage Heat"
 marquee|item@1280x860|focus|026|button.mq-selection "Audio, subtitles and version — change"
 marquee|item@1280x860|focus|027|summary "Technical details"
 marquee|item@1280x860|focus|028|<wrap>
@@ -8955,7 +8955,7 @@ marquee|item@390x780|dom|dd > span.live.mode-chip[text]|1
 marquee|item@390x780|dom|dd > span.mode-detail[text]|1
 marquee|item@390x780|dom|dd#picture-<id> > div.pic|1
 marquee|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
-marquee|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
+marquee|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary.ghost[aria-label=*]|1
 marquee|item@390x780|dom|details.mq-tech > div.version|1
 marquee|item@390x780|dom|details.mq-tech > summary[text]|1
 marquee|item@390x780|dom|details.prep-group > div.prep-group-items|5
@@ -8976,6 +8976,7 @@ marquee|item@390x780|dom|div#prep-file-<id>.prep-status > p.prep-checked[text]|1
 marquee|item@390x780|dom|div.actions > button.btnplay[text]|1
 marquee|item@390x780|dom|div.actions > button.ghost.sm[text]|1
 marquee|item@390x780|dom|div.actions > button.ghost[text]|2
+marquee|item@390x780|dom|div.actions > details.manage.nav-disclosure.px-admin.th-admin|1
 marquee|item@390x780|dom|div.actions > span.listtoggles|1
 marquee|item@390x780|dom|div.analysis-actions > a.ghost.sm[text]|1
 marquee|item@390x780|dom|div.analysis-actions > button.ghost.sm[text]|1
@@ -9029,7 +9030,6 @@ marquee|item@390x780|dom|div.mq-status > span#activity.activity.on|1
 marquee|item@390x780|dom|div.mq-top-lead > a.mq-brand.mq-top-brand|1
 marquee|item@390x780|dom|div.pagehead > div.phnav|1
 marquee|item@390x780|dom|div.phnav > a.pgback[aria-label=* text]|1
-marquee|item@390x780|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 marquee|item@390x780|dom|div.phnav > div.crumbs|1
 marquee|item@390x780|dom|div.pic > span.pic-now[text]|1
 marquee|item@390x780|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
@@ -9092,7 +9092,7 @@ marquee|item@390x780|dom|span.on.trk[text] > span.tdef[text]|1
 marquee|item@390x780|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 marquee|item@390x780|dom|summary > span.prep-count[aria-label=* text]|5
 marquee|item@390x780|dom|summary > span[text]|5
-marquee|item@390x780|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
+marquee|item@390x780|dom|summary.ghost[aria-label=*] > span[aria-hidden=true text]|1
 marquee|item@390x780|dom|svg.material-icon[aria-hidden=true] > path|3
 marquee|item@390x780|dom|svg.px-ico[aria-hidden=true] > circle|6
 marquee|item@390x780|dom|svg.px-ico[aria-hidden=true] > path|23
@@ -9103,14 +9103,14 @@ marquee|item@390x780|focus|001|button.ghost.sm.lookbtn "Appearance"
 marquee|item@390x780|focus|002|button.ghost.sm.profile "Account"
 marquee|item@390x780|focus|003|a.pgback "Back to Home"
 marquee|item@390x780|focus|004|a "Home"
-marquee|item@390x780|focus|005|summary "Manage Heat"
-marquee|item@390x780|focus|006|button.ghost.sm.tag-add "+ Add tag"
-marquee|item@390x780|focus|007|button.btnplay "▶ Resume · 7s"
-marquee|item@390x780|focus|008|button.ghost "Start over"
-marquee|item@390x780|focus|009|button.ghost.sm "Mark watched"
-marquee|item@390x780|focus|010|button.ghost.sm.listtoggle "Watchlist"
-marquee|item@390x780|focus|011|button.ghost.sm.listtoggle.fav "Add to favorites"
-marquee|item@390x780|focus|012|button.ghost "Make a channel"
+marquee|item@390x780|focus|005|button.ghost.sm.tag-add "+ Add tag"
+marquee|item@390x780|focus|006|button.btnplay "▶ Resume · 7s"
+marquee|item@390x780|focus|007|button.ghost "Start over"
+marquee|item@390x780|focus|008|button.ghost.sm "Mark watched"
+marquee|item@390x780|focus|009|button.ghost.sm.listtoggle "Watchlist"
+marquee|item@390x780|focus|010|button.ghost.sm.listtoggle.fav "Add to favorites"
+marquee|item@390x780|focus|011|button.ghost "Make a channel"
+marquee|item@390x780|focus|012|summary.ghost "Manage Heat"
 marquee|item@390x780|focus|013|button.mq-selection "Audio, subtitles and version — change"
 marquee|item@390x780|focus|014|summary "Technical details"
 marquee|item@390x780|focus|015|a.mq-link.mq-bar-item "Home"
@@ -12834,7 +12834,7 @@ meridian|item@1280x860|dom|dd > span.live.mode-chip[text]|1
 meridian|item@1280x860|dom|dd > span.mode-detail[text]|1
 meridian|item@1280x860|dom|dd#picture-<id> > div.pic|1
 meridian|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
-meridian|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
+meridian|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary.ghost[aria-label=*]|1
 meridian|item@1280x860|dom|details.prep-group > div.prep-group-items|5
 meridian|item@1280x860|dom|details.prep-group > summary|5
 meridian|item@1280x860|dom|div > div.prep-eyebrow[text]|1
@@ -12851,6 +12851,7 @@ meridian|item@1280x860|dom|div#prep-file-<id>.prep-status > p.prep-checked[text]
 meridian|item@1280x860|dom|div.actions > button.btnplay[text]|1
 meridian|item@1280x860|dom|div.actions > button.ghost.sm[text]|1
 meridian|item@1280x860|dom|div.actions > button.ghost[text]|2
+meridian|item@1280x860|dom|div.actions > details.manage.nav-disclosure.px-admin.th-admin|1
 meridian|item@1280x860|dom|div.actions > span.listtoggles|1
 meridian|item@1280x860|dom|div.analysis-actions > a.ghost.sm[text]|1
 meridian|item@1280x860|dom|div.analysis-actions > button.ghost.sm[text]|1
@@ -12891,7 +12892,6 @@ meridian|item@1280x860|dom|div.media-preparation-layout > aside.media-preparatio
 meridian|item@1280x860|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 meridian|item@1280x860|dom|div.pagehead > div.phnav|1
 meridian|item@1280x860|dom|div.phnav > a.pgback[aria-label=* text]|1
-meridian|item@1280x860|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 meridian|item@1280x860|dom|div.phnav > div.crumbs|1
 meridian|item@1280x860|dom|div.pic > span.pic-now[text]|1
 meridian|item@1280x860|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
@@ -12951,7 +12951,7 @@ meridian|item@1280x860|dom|span.on.trk[text] > span.tdef[text]|1
 meridian|item@1280x860|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 meridian|item@1280x860|dom|summary > span.prep-count[aria-label=* text]|5
 meridian|item@1280x860|dom|summary > span[text]|5
-meridian|item@1280x860|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
+meridian|item@1280x860|dom|summary.ghost[aria-label=*] > span[aria-hidden=true text]|1
 meridian|item@1280x860|dom|svg.material-icon[aria-hidden=true] > path|2
 meridian|item@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|3
 meridian|item@1280x860|dom|svg.px-ico[aria-hidden=true] > path|12
@@ -12975,14 +12975,14 @@ meridian|item@1280x860|focus|014|button.ghost.sm.lookbtn "Appearance"
 meridian|item@1280x860|focus|015|button.ghost.profile "Account"
 meridian|item@1280x860|focus|016|a.pgback "Back to Home"
 meridian|item@1280x860|focus|017|a "Home"
-meridian|item@1280x860|focus|018|summary "Manage Heat"
-meridian|item@1280x860|focus|019|button.ghost.sm.tag-add "+ Add tag"
-meridian|item@1280x860|focus|020|button.btnplay "▶ Resume · 7s"
-meridian|item@1280x860|focus|021|button.ghost "Start over"
-meridian|item@1280x860|focus|022|button.ghost.sm "Mark watched"
-meridian|item@1280x860|focus|023|button.ghost.sm.listtoggle "Watchlist"
-meridian|item@1280x860|focus|024|button.ghost.sm.listtoggle.fav "Add to favorites"
-meridian|item@1280x860|focus|025|button.ghost "Make a channel"
+meridian|item@1280x860|focus|018|button.ghost.sm.tag-add "+ Add tag"
+meridian|item@1280x860|focus|019|button.btnplay "▶ Resume · 7s"
+meridian|item@1280x860|focus|020|button.ghost "Start over"
+meridian|item@1280x860|focus|021|button.ghost.sm "Mark watched"
+meridian|item@1280x860|focus|022|button.ghost.sm.listtoggle "Watchlist"
+meridian|item@1280x860|focus|023|button.ghost.sm.listtoggle.fav "Add to favorites"
+meridian|item@1280x860|focus|024|button.ghost "Make a channel"
+meridian|item@1280x860|focus|025|summary.ghost "Manage Heat"
 meridian|item@1280x860|focus|026|button.ghost.sm "Refresh status"
 meridian|item@1280x860|focus|027|summary "Pending 3"
 meridian|item@1280x860|focus|028|summary "On demand 1"
@@ -13040,7 +13040,7 @@ meridian|item@390x780|dom|dd > span.live.mode-chip[text]|1
 meridian|item@390x780|dom|dd > span.mode-detail[text]|1
 meridian|item@390x780|dom|dd#picture-<id> > div.pic|1
 meridian|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
-meridian|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
+meridian|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary.ghost[aria-label=*]|1
 meridian|item@390x780|dom|details.prep-group > div.prep-group-items|5
 meridian|item@390x780|dom|details.prep-group > summary|5
 meridian|item@390x780|dom|div > div.prep-eyebrow[text]|1
@@ -13057,6 +13057,7 @@ meridian|item@390x780|dom|div#prep-file-<id>.prep-status > p.prep-checked[text]|
 meridian|item@390x780|dom|div.actions > button.btnplay[text]|1
 meridian|item@390x780|dom|div.actions > button.ghost.sm[text]|1
 meridian|item@390x780|dom|div.actions > button.ghost[text]|2
+meridian|item@390x780|dom|div.actions > details.manage.nav-disclosure.px-admin.th-admin|1
 meridian|item@390x780|dom|div.actions > span.listtoggles|1
 meridian|item@390x780|dom|div.analysis-actions > a.ghost.sm[text]|1
 meridian|item@390x780|dom|div.analysis-actions > button.ghost.sm[text]|1
@@ -13097,7 +13098,6 @@ meridian|item@390x780|dom|div.media-preparation-layout > aside.media-preparation
 meridian|item@390x780|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 meridian|item@390x780|dom|div.pagehead > div.phnav|1
 meridian|item@390x780|dom|div.phnav > a.pgback[aria-label=* text]|1
-meridian|item@390x780|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 meridian|item@390x780|dom|div.phnav > div.crumbs|1
 meridian|item@390x780|dom|div.pic > span.pic-now[text]|1
 meridian|item@390x780|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
@@ -13157,7 +13157,7 @@ meridian|item@390x780|dom|span.on.trk[text] > span.tdef[text]|1
 meridian|item@390x780|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 meridian|item@390x780|dom|summary > span.prep-count[aria-label=* text]|5
 meridian|item@390x780|dom|summary > span[text]|5
-meridian|item@390x780|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
+meridian|item@390x780|dom|summary.ghost[aria-label=*] > span[aria-hidden=true text]|1
 meridian|item@390x780|dom|svg.material-icon[aria-hidden=true] > path|2
 meridian|item@390x780|dom|svg.px-ico[aria-hidden=true] > circle|3
 meridian|item@390x780|dom|svg.px-ico[aria-hidden=true] > path|12
@@ -13168,14 +13168,14 @@ meridian|item@390x780|focus|001|button.ghost.sm.lookbtn "Appearance"
 meridian|item@390x780|focus|002|button.ghost.profile "Account"
 meridian|item@390x780|focus|003|a.pgback "Back to Home"
 meridian|item@390x780|focus|004|a "Home"
-meridian|item@390x780|focus|005|summary "Manage Heat"
-meridian|item@390x780|focus|006|button.ghost.sm.tag-add "+ Add tag"
-meridian|item@390x780|focus|007|button.btnplay "▶ Resume · 7s"
-meridian|item@390x780|focus|008|button.ghost "Start over"
-meridian|item@390x780|focus|009|button.ghost.sm "Mark watched"
-meridian|item@390x780|focus|010|button.ghost.sm.listtoggle "Watchlist"
-meridian|item@390x780|focus|011|button.ghost.sm.listtoggle.fav "Add to favorites"
-meridian|item@390x780|focus|012|button.ghost "Make a channel"
+meridian|item@390x780|focus|005|button.ghost.sm.tag-add "+ Add tag"
+meridian|item@390x780|focus|006|button.btnplay "▶ Resume · 7s"
+meridian|item@390x780|focus|007|button.ghost "Start over"
+meridian|item@390x780|focus|008|button.ghost.sm "Mark watched"
+meridian|item@390x780|focus|009|button.ghost.sm.listtoggle "Watchlist"
+meridian|item@390x780|focus|010|button.ghost.sm.listtoggle.fav "Add to favorites"
+meridian|item@390x780|focus|011|button.ghost "Make a channel"
+meridian|item@390x780|focus|012|summary.ghost "Manage Heat"
 meridian|item@390x780|focus|013|button.ghost.sm "Refresh status"
 meridian|item@390x780|focus|014|summary "Pending 3"
 meridian|item@390x780|focus|015|summary "On demand 1"
@@ -16425,7 +16425,7 @@ theater|item@1280x860|dom|dd > span.live.mode-chip[text]|1
 theater|item@1280x860|dom|dd > span.mode-detail[text]|1
 theater|item@1280x860|dom|dd#picture-<id> > div.pic|1
 theater|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
-theater|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
+theater|item@1280x860|dom|details.manage.nav-disclosure.px-admin.th-admin > summary.ghost[aria-label=*]|1
 theater|item@1280x860|dom|details.prep-group > div.prep-group-items|5
 theater|item@1280x860|dom|details.prep-group > summary|5
 theater|item@1280x860|dom|div > div.prep-eyebrow[text]|1
@@ -16442,6 +16442,7 @@ theater|item@1280x860|dom|div#prep-file-<id>.prep-status > p.prep-checked[text]|
 theater|item@1280x860|dom|div.actions > button.btnplay[text]|1
 theater|item@1280x860|dom|div.actions > button.ghost.sm[text]|1
 theater|item@1280x860|dom|div.actions > button.ghost[text]|1
+theater|item@1280x860|dom|div.actions > details.manage.nav-disclosure.px-admin.th-admin|1
 theater|item@1280x860|dom|div.actions > span.listtoggles|1
 theater|item@1280x860|dom|div.analysis-actions > a.ghost.sm[text]|1
 theater|item@1280x860|dom|div.analysis-actions > button.ghost.sm[text]|1
@@ -16463,7 +16464,6 @@ theater|item@1280x860|dom|div.media-preparation-layout > aside.media-preparation
 theater|item@1280x860|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 theater|item@1280x860|dom|div.pagehead > div.phnav|1
 theater|item@1280x860|dom|div.phnav > a.pgback[aria-label=* text]|1
-theater|item@1280x860|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 theater|item@1280x860|dom|div.phnav > div.crumbs|1
 theater|item@1280x860|dom|div.pic > span.pic-now[text]|1
 theater|item@1280x860|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
@@ -16537,7 +16537,7 @@ theater|item@1280x860|dom|span.on.trk[text] > span.tdef[text]|1
 theater|item@1280x860|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 theater|item@1280x860|dom|summary > span.prep-count[aria-label=* text]|5
 theater|item@1280x860|dom|summary > span[text]|5
-theater|item@1280x860|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
+theater|item@1280x860|dom|summary.ghost[aria-label=*] > span[aria-hidden=true text]|1
 theater|item@1280x860|dom|svg.material-icon[aria-hidden=true] > path|2
 theater|item@1280x860|dom|svg.px-ico[aria-hidden=true] > circle|1
 theater|item@1280x860|dom|svg.px-ico[aria-hidden=true] > path|1
@@ -16556,13 +16556,13 @@ theater|item@1280x860|focus|010|button.ghost.sm.lookbtn "Appearance"
 theater|item@1280x860|focus|011|button.ghost.sm.profile "Account"
 theater|item@1280x860|focus|012|a.pgback "Back to Home"
 theater|item@1280x860|focus|013|a "Home"
-theater|item@1280x860|focus|014|summary "Manage Heat"
-theater|item@1280x860|focus|015|button.ghost.sm.tag-add "+ Add tag"
-theater|item@1280x860|focus|016|button.btnplay "▶ Resume · 7s"
-theater|item@1280x860|focus|017|button.ghost "Start over"
-theater|item@1280x860|focus|018|button.ghost.sm "Mark watched"
-theater|item@1280x860|focus|019|button.ghost.sm.listtoggle "Watchlist"
-theater|item@1280x860|focus|020|button.ghost.sm.listtoggle.fav "Add to favorites"
+theater|item@1280x860|focus|014|button.ghost.sm.tag-add "+ Add tag"
+theater|item@1280x860|focus|015|button.btnplay "▶ Resume · 7s"
+theater|item@1280x860|focus|016|button.ghost "Start over"
+theater|item@1280x860|focus|017|button.ghost.sm "Mark watched"
+theater|item@1280x860|focus|018|button.ghost.sm.listtoggle "Watchlist"
+theater|item@1280x860|focus|019|button.ghost.sm.listtoggle.fav "Add to favorites"
+theater|item@1280x860|focus|020|summary.ghost "Manage Heat"
 theater|item@1280x860|focus|021|button.ghost.sm "Refresh status"
 theater|item@1280x860|focus|022|summary "Pending 3"
 theater|item@1280x860|focus|023|summary "On demand 1"
@@ -16608,7 +16608,7 @@ theater|item@390x780|dom|dd > span.live.mode-chip[text]|1
 theater|item@390x780|dom|dd > span.mode-detail[text]|1
 theater|item@390x780|dom|dd#picture-<id> > div.pic|1
 theater|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > div.manage-menu|1
-theater|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary[aria-label=* text]|1
+theater|item@390x780|dom|details.manage.nav-disclosure.px-admin.th-admin > summary.ghost[aria-label=*]|1
 theater|item@390x780|dom|details.prep-group > div.prep-group-items|5
 theater|item@390x780|dom|details.prep-group > summary|5
 theater|item@390x780|dom|div > div.prep-eyebrow[text]|1
@@ -16625,6 +16625,7 @@ theater|item@390x780|dom|div#prep-file-<id>.prep-status > p.prep-checked[text]|1
 theater|item@390x780|dom|div.actions > button.btnplay[text]|1
 theater|item@390x780|dom|div.actions > button.ghost.sm[text]|1
 theater|item@390x780|dom|div.actions > button.ghost[text]|1
+theater|item@390x780|dom|div.actions > details.manage.nav-disclosure.px-admin.th-admin|1
 theater|item@390x780|dom|div.actions > span.listtoggles|1
 theater|item@390x780|dom|div.analysis-actions > a.ghost.sm[text]|1
 theater|item@390x780|dom|div.analysis-actions > button.ghost.sm[text]|1
@@ -16646,7 +16647,6 @@ theater|item@390x780|dom|div.media-preparation-layout > aside.media-preparation-
 theater|item@390x780|dom|div.media-preparation-layout > section.media-preparation-main[aria-label=*]|1
 theater|item@390x780|dom|div.pagehead > div.phnav|1
 theater|item@390x780|dom|div.phnav > a.pgback[aria-label=* text]|1
-theater|item@390x780|dom|div.phnav > details.manage.nav-disclosure.px-admin.th-admin|1
 theater|item@390x780|dom|div.phnav > div.crumbs|1
 theater|item@390x780|dom|div.pic > span.pic-now[text]|1
 theater|item@390x780|dom|div.playbar[role=progressbar aria-valuemin=0 aria-valuemax=100 aria-label=* aria-valuenow=*] > i|1
@@ -16720,7 +16720,7 @@ theater|item@390x780|dom|span.on.trk[text] > span.tdef[text]|1
 theater|item@390x780|dom|span.res.vbadge[text] > svg.material-icon[aria-hidden=true]|1
 theater|item@390x780|dom|summary > span.prep-count[aria-label=* text]|5
 theater|item@390x780|dom|summary > span[text]|5
-theater|item@390x780|dom|summary[aria-label=* text] > span[aria-hidden=true text]|1
+theater|item@390x780|dom|summary.ghost[aria-label=*] > span[aria-hidden=true text]|1
 theater|item@390x780|dom|svg.material-icon[aria-hidden=true] > path|2
 theater|item@390x780|dom|svg.px-ico[aria-hidden=true] > circle|1
 theater|item@390x780|dom|svg.px-ico[aria-hidden=true] > path|1
@@ -16732,13 +16732,13 @@ theater|item@390x780|focus|003|button.ghost.sm.lookbtn "Appearance"
 theater|item@390x780|focus|004|button.ghost.sm.profile "Account"
 theater|item@390x780|focus|005|a.pgback "Back to Home"
 theater|item@390x780|focus|006|a "Home"
-theater|item@390x780|focus|007|summary "Manage Heat"
-theater|item@390x780|focus|008|button.ghost.sm.tag-add "+ Add tag"
-theater|item@390x780|focus|009|button.btnplay "▶ Resume · 7s"
-theater|item@390x780|focus|010|button.ghost "Start over"
-theater|item@390x780|focus|011|button.ghost.sm "Mark watched"
-theater|item@390x780|focus|012|button.ghost.sm.listtoggle "Watchlist"
-theater|item@390x780|focus|013|button.ghost.sm.listtoggle.fav "Add to favorites"
+theater|item@390x780|focus|007|button.ghost.sm.tag-add "+ Add tag"
+theater|item@390x780|focus|008|button.btnplay "▶ Resume · 7s"
+theater|item@390x780|focus|009|button.ghost "Start over"
+theater|item@390x780|focus|010|button.ghost.sm "Mark watched"
+theater|item@390x780|focus|011|button.ghost.sm.listtoggle "Watchlist"
+theater|item@390x780|focus|012|button.ghost.sm.listtoggle.fav "Add to favorites"
+theater|item@390x780|focus|013|summary.ghost "Manage Heat"
 theater|item@390x780|focus|014|button.ghost.sm "Refresh status"
 theater|item@390x780|focus|015|summary "Pending 3"
 theater|item@390x780|focus|016|summary "On demand 1"
