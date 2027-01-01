@@ -726,6 +726,24 @@ class Campaign:
                     verdicts[match[2]].add(match[1])
         return verdicts['FAILED'] - verdicts['ok'] or verdicts['FAILED']
 
+    def failure_detail(self, tag, selected=None):
+        """Name each failed case and where it panicked, never what it printed.
+
+        Only campaign.log leaves the runner on failure, so this line is all a
+        reader has to tell one failing case from another.
+        """
+        failed = self.failed_cases(tag)
+        if selected is not None:
+            failed &= set(selected)
+        places = {case: [] for case in failed}
+        with (self.output / 'logs' / (tag + '.log')).open(errors='replace') as log:
+            for line in log:
+                match = re.fullmatch(r"thread '([\w:]+)'(?: \(\d+\))? panicked at ([\w./-]+:\d+):\d+:", line.strip())
+                if match and match[2] not in places.get(match[1], [match[2]]):
+                    places[match[1]].append(match[2])
+        return ', '.join(case + (' (' + ' '.join(places[case]) + ')' if places[case] else '')
+                         for case in sorted(failed)) or 'no failed case reported'
+
     def sharing(self, metadata, receipt):
         if os.environ.get('PLURX_SHARING_FIXTURE_IP') != self.env['PLURX_SHARING_FIXTURE_IP']:
             raise ValueError('host wrapper must provide the declared CGNAT fixture endpoint')
@@ -747,11 +765,7 @@ class Campaign:
                                     '--test-threads=1'], cwd=directories[package],
                               bound=3600, check=False)
             if status:
-                # Only campaign.log leaves the runner on failure. Include the
-                # selected libtest names, never fixture output or panic bodies.
-                failed = {case for case in self.failed_cases(tag) if case in names}
-                detail = ', '.join(sorted(failed)) or 'no failed case reported'
-                failures.append(f'{tag} exited {status}: {detail}')
+                failures.append(f'{tag} exited {status}: {self.failure_detail(tag, names)}')
         self.verify_normal_bins(receipt)
         if failures:
             raise RuntimeError('one or more ignored sharing harnesses failed: ' + '; '.join(failures))
@@ -772,7 +786,7 @@ class Campaign:
         if not any(address in ipaddress.ip_network(block) for block in
                    ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')):
             raise ValueError('replicated fixtures require the ordinary RFC1918 Docker route')
-        failed = False
+        failures = []
         for package, target, kind, threads in AUGMENTED:
             if self.qualification and target in QUALIFIED_ELSEWHERE:
                 continue
@@ -787,9 +801,11 @@ class Campaign:
                 # ignored handling without an unbounded argv of exact names.
             else:
                 self.names('augmented-' + target, binary, directories[package])
-            failed |= bool(self.run('augmented-' + target, command, cwd=directories[package], check=False))
-        if failed:
-            raise RuntimeError('one or more augmented harnesses failed')
+            status = self.run('augmented-' + target, command, cwd=directories[package], check=False)
+            if status:
+                failures.append(f"{target} exited {status}: {self.failure_detail('augmented-' + target)}")
+        if failures:
+            raise RuntimeError('one or more augmented harnesses failed: ' + '; '.join(failures))
         return expanded, replay['scope']
 
     def native(self, metadata, receipt):
@@ -836,7 +852,7 @@ class Campaign:
         status = self.run('default-tests-' + self.part, self.default_command(), check=False,
                           env={**self.env, default_partition.official.workspace.RUNNER_VARIABLE: runner})
         if status:
-            detail = ', '.join(sorted(self.failed_cases('default-tests-' + self.part))) or 'no failed case reported'
+            detail = self.failure_detail('default-tests-' + self.part)
             raise RuntimeError(f'default part {self.part} exited {status}: {detail}')
         default_partition.use(directory)
         return default_partition.receipt(self.part, targets)
