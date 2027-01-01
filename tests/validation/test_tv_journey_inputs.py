@@ -317,5 +317,15 @@ class CompatibilityTests(unittest.TestCase):
             self.due({**self.old, journeys.RUNNER: runner.replace(b'"240"', b'"480"')})
 
 
+class FixtureFilmTests(unittest.TestCase):
+    def test_every_picture_of_the_fixture_film_can_be_shown_on_its_own(self):
+        """A paused AVPlayer never finishes an exact seek into one long run of
+        1 fps pictures, and the shared player gives up after 30 s of waiting.
+        An MP4 track with no sync sample table has only sync samples."""
+        film = (APPLE / 'UITests/Fixtures/navigation.mp4').read_bytes()
+        self.assertIn(b'stsz', film)
+        self.assertNotIn(b'stss', film)
+
+
 if __name__ == '__main__':
     unittest.main()
