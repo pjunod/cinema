@@ -171,26 +171,7 @@ impl VodServe {
             .wait_retained_shutdown(deadline)
             .await
             .map_err(|error| error.to_string())?;
-        loop {
-            let next = self.shared.renditions.lock().await.keys().next().cloned();
-            let Some(key) = next else {
-                break;
-            };
-            // The purge waits for the rendition's producer to retire, in a
-            // task of its own that this deadline does not cancel.
-            tokio::time::timeout_at(
-                deadline.into(),
-                self.shared.purge_if_dormant(&key, Duration::ZERO),
-            )
-            .await
-            .map_err(|_| "ordinary rendition shutdown deadline elapsed")?;
-            if self.shared.renditions.lock().await.contains_key(&key) {
-                return Err("a rendition still needs its original shutdown gate".into());
-            }
-            if Instant::now() >= deadline {
-                return Err("ordinary rendition shutdown deadline elapsed".into());
-            }
-        }
+        self.shared.purge_ordinary_renditions(deadline).await?;
         loop {
             let next = self
                 .shared

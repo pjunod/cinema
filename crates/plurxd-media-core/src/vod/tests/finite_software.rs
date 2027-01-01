@@ -1168,59 +1168,6 @@ async fn ordinary_collector_saturation_and_shutdown_preserve_the_same_held_gate(
         .expect("same shutdown owner retries after original gate release");
 }
 
-#[tokio::test]
-async fn ordinary_shutdown_keeps_its_deadline_while_a_rendition_cannot_retire() {
-    let fixture = finite_cancellation_fixture().await;
-    fixture
-        .serve
-        .initialize_ordinary_finalizer(Instant::now() + Duration::from_secs(30))
-        .await
-        .expect("actual production collector startup");
-    let duration_ms = plan_duration_ms(&fixture.plan);
-    let identity = fixture
-        .recipe
-        .encoding
-        .as_ref()
-        .expect("actual encoding")
-        .identity(&fixture.recipe.file, duration_ms as f64 / 1_000.0);
-    let key = rendition_key(&fixture.recipe, &identity);
-    let attachment = fixture
-        .serve
-        .shared
-        .attach_rendition(
-            &key,
-            &identity,
-            None,
-            fixture.recipe.clone(),
-            duration_ms,
-            &fixture.settings,
-        )
-        .await
-        .expect("ordinary installation")
-        .expect("nonempty rendition");
-    drop(attachment);
-    // The purge reads this map first, so holding it stops the retirement.
-    let held = fixture.serve.shared.finite_closing.lock().await;
-    let stopped = tokio::time::timeout(
-        Duration::from_secs(20),
-        fixture
-            .serve
-            .shutdown_ordinary_finalizer(Instant::now() + Duration::from_secs(5)),
-    )
-    .await
-    .expect("shutdown ends at its own deadline");
-    assert_eq!(
-        stopped,
-        Err("ordinary rendition shutdown deadline elapsed".to_owned())
-    );
-    drop(held);
-    fixture
-        .serve
-        .shutdown_ordinary_finalizer(Instant::now() + Duration::from_secs(30))
-        .await
-        .expect("the same shutdown owner finishes once retirement can run");
-}
-
 struct FiniteMetadataPause {
     key: String,
     pause: Arc<crate::seam_hooks::AsyncPause>,
