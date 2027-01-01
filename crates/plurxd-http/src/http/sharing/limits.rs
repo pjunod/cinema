@@ -113,6 +113,7 @@ async fn import_reply(state: &AppState, import: Uuid) -> Result<Json<Value>, Api
     reply["source_limits"] = limits
         .source_limits
         .map_or_else(|| json!("unknown"), |v| json!(v));
+    // T10 link_rate_v1: replace the unmeasured estimate with state.sharing.links.estimate(import).
     reply["link"] = json!({"down_kbps":null,"age_ms":null,"samples":0});
     Ok(Json(reply))
 }
