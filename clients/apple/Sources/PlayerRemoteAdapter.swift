@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(tvOS)
+import UIKit.UIGestureRecognizerSubclass
+#endif
 
 #if os(tvOS)
 /// The sole tvOS event adapter for the player. Move commands are installed only
@@ -52,7 +55,11 @@ struct PlayerRemoteAdapter: ViewModifier {
                                     && PlayerSelectHoldTiming.isTimed(in: state())
                             },
                             began: selectHoldBegan,
-                            held: { dispatch(.selectHold) }
+                            held: { dispatch(.selectHold) },
+                            // Hidden chrome has one answer to Select. It does
+                            // not depend on the reveal target having fired.
+                            hidden: { state() == .hidden },
+                            unclaimed: { if state() == .hidden { _ = dispatch(.select) } }
                         )
                     }
                 }
@@ -128,6 +135,11 @@ struct PlayerRemoteAdapter: ViewModifier {
 /// control had the press gets that one activation, even while it fades out
 /// with the chrome. Swallowing it finishes the press; if no control was left
 /// to activate, `released()` finishes it once the release has been handled.
+///
+/// A tap can also go unclaimed. A control that took focus while Select was
+/// down (the reveal target, when a hold hid the chrome under the press) may
+/// never fire for the press after it. `released()` says so, and the player
+/// answers that tap itself.
 struct PlayerSelectHoldTiming: Equatable {
     private enum Phase: Equatable {
         case idle
@@ -136,6 +148,8 @@ struct PlayerSelectHoldTiming: Equatable {
     }
 
     private var phase = Phase.idle
+    /// A tap no control has acted on yet.
+    private var unclaimed = false
 
     /// The states where a held Select is `select_hold` rather than a slow tap.
     /// A scrub has nothing to replay, so a slow Select commits it like any
@@ -150,6 +164,7 @@ struct PlayerSelectHoldTiming: Equatable {
     /// A press went down. One that is not timed is an ordinary tap.
     mutating func began(at now: TimeInterval, timed: Bool) {
         phase = timed ? .pressed(since: now) : .idle
+        unclaimed = timed
     }
 
     /// The hold duration passed. True once per press; `refuse()` undoes it.
@@ -157,19 +172,20 @@ struct PlayerSelectHoldTiming: Equatable {
         guard case .pressed(let since) = phase,
               Int(((now - since) * 1_000).rounded()) >= SubtitleReplayRules.holdMs else { return false }
         phase = .held
+        unclaimed = false
         return true
     }
 
     /// There was nothing to replay. The press is a slow tap after all.
     mutating func refuse() {
-        if phase == .held { phase = .idle }
+        if phase == .held { phase = .idle; unclaimed = true }
     }
 
     /// The focused control was activated. True when it is a tap to act on; a
     /// control activated without a press (accessibility) always is. A hold
     /// swallows one activation, its own release.
     mutating func deliversTap() -> Bool {
-        defer { phase = .idle }
+        defer { phase = .idle; unclaimed = false }
         return phase != .held
     }
 
@@ -179,20 +195,25 @@ struct PlayerSelectHoldTiming: Equatable {
         if phase != .held { phase = .idle }
     }
 
-    /// The release has reached every control it was going to.
-    mutating func released() {
+    /// The release has reached every control it was going to. True when it
+    /// was a tap and none of them acted on it.
+    @discardableResult
+    mutating func released() -> Bool {
+        defer { unclaimed = false }
         if phase == .held { phase = .idle }
+        return unclaimed
     }
 
-    mutating func reset() { phase = .idle }
+    mutating func reset() { phase = .idle; unclaimed = false }
 }
 
 /// The player's one owner of a held Select.
 @MainActor
 final class PlayerSelectHold: ObservableObject {
     private var timing = PlayerSelectHoldTiming()
+    private var press = 0
 
-    func began(at now: TimeInterval, timed: Bool) { timing.began(at: now, timed: timed) }
+    func began(at now: TimeInterval, timed: Bool) { press &+= 1; timing.began(at: now, timed: timed) }
     /// `take` says whether the hold did anything. The press counts as held
     /// while it runs, because what it does may change the player's state.
     func hold(at now: TimeInterval, take: () -> Bool) {
@@ -202,10 +223,15 @@ final class PlayerSelectHold: ObservableObject {
     func retire() { timing.retire() }
     /// The recognizer saw the press end. UIKit hands one release to the
     /// recognizer and to the control in the same event, so the next turn of
-    /// the main queue is after both.
-    func ended() {
+    /// the main queue is after both. `unclaimed` runs if the press was a tap
+    /// that no control acted on.
+    func ended(unclaimed: @escaping () -> Void = {}) {
+        let press = press
         timing.retire()
-        DispatchQueue.main.async { [weak self] in self?.timing.released() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.press == press else { return }
+            if self.timing.released() { unclaimed() }
+        }
     }
     func reset() { timing.reset() }
 }
@@ -245,13 +271,32 @@ private struct PlayerSelectHoldCapture: UIViewRepresentable {
     let admits: () -> Bool
     let began: () -> Void
     let held: () -> Bool
+    let hidden: () -> Bool
+    let unclaimed: () -> Void
+
+    /// Reports every release: a long-press recognizer's action says nothing
+    /// about a press too short to be one.
+    final class Recognizer: UILongPressGestureRecognizer {
+        var released: (_ cancelled: Bool) -> Void = { _ in }
+        override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent) {
+            super.pressesEnded(presses, with: event)
+            if presses.contains(where: { $0.type == .select }) { released(false) }
+        }
+        override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent) {
+            super.pressesCancelled(presses, with: event)
+            if presses.contains(where: { $0.type == .select }) { released(true) }
+        }
+    }
 
     @MainActor
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var owner: PlayerSelectHoldCapture
         private weak var view: UIView?
         private weak var window: UIWindow?
-        private var recognizer: UILongPressGestureRecognizer?
+        private var recognizer: Recognizer?
+        /// The chrome was hidden when the press went down, so no control of
+        /// it can be what the press was for.
+        private var pressedHidden = false
         init(_ owner: PlayerSelectHoldCapture) { self.owner = owner }
 
         func install(from view: UIView, on window: UIWindow?) {
@@ -259,7 +304,11 @@ private struct PlayerSelectHoldCapture: UIViewRepresentable {
             guard self.window !== window else { return }
             stop()
             guard let window else { return }
-            let recognizer = UILongPressGestureRecognizer(target: self, action: #selector(changed(_:)))
+            let recognizer = Recognizer(target: self, action: #selector(changed(_:)))
+            recognizer.released = { [weak self] cancelled in
+                guard let self else { return }
+                if cancelled || !self.pressedHidden { self.owner.hold.ended() } else { self.owner.hold.ended(unclaimed: self.owner.unclaimed) }
+            }
             recognizer.allowedPressTypes = [NSNumber(value: UIPress.PressType.select.rawValue)]
             recognizer.allowedTouchTypes = []
             recognizer.minimumPressDuration = Double(SubtitleReplayRules.holdMs) / 1_000
@@ -284,6 +333,7 @@ private struct PlayerSelectHoldCapture: UIViewRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
             let timed = !isCovered && owner.admits()
             owner.hold.began(at: press.timestamp, timed: timed)
+            pressedHidden = timed && owner.hidden()
             if timed { owner.began() }
             return timed
         }
@@ -296,12 +346,9 @@ private struct PlayerSelectHoldCapture: UIViewRepresentable {
         }
 
         @objc private func changed(_ recognizer: UILongPressGestureRecognizer) {
-            switch recognizer.state {
-            case .began:
+            // The release is the recognizer's own report: see `Recognizer`.
+            if recognizer.state == .began {
                 owner.hold.hold(at: ProcessInfo.processInfo.systemUptime, take: owner.held)
-            case .ended, .cancelled, .failed:
-                owner.hold.ended()
-            default: break
             }
         }
 

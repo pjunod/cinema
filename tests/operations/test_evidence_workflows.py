@@ -539,7 +539,9 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("sample.bodyBytes != load.bytesLoaded", composite)
         self.assertIn("dataSource.setTransferListener(transferListener)", android_builder)
         self.assertIn(".playerInputAdapter(", android_screen)
-        self.assertIn("PlayerInputPolicy.route(surface, state(input), input)", android_adapter)
+        # One local function routes every key, a held Select included (#3378).
+        self.assertIn("PlayerInputPolicy.route(surface, state(routed), routed)", android_adapter)
+        self.assertEqual(android_adapter.count("PlayerInputPolicy.route("), 1)
         self.assertIn("PlayerInputState.Hidden ->", android_policy)
         self.assertNotIn("HiddenSeekAccumulator", android_screen)
         self.assertIn("nextBaseMs = Self.sessionMediaOriginMs(hls, requestedStartMs: startMs)", apple)

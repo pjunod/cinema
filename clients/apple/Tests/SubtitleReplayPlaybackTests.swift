@@ -555,6 +555,50 @@ final class PlayerSelectHoldTimingTests: XCTestCase {
         XCTAssertTrue(hold.deliversTap())
     }
 
+    func testATapNoControlActedOnIsReportedOnce() {
+        var timing = PlayerSelectHoldTiming()
+        // The reveal target took focus under a held press and did not fire.
+        timing.began(at: 10, timed: true)
+        timing.retire()
+        XCTAssertTrue(timing.released())
+        XCTAssertFalse(timing.released())
+
+        // A control acted on it.
+        timing.began(at: 20, timed: true)
+        XCTAssertTrue(timing.deliversTap())
+        XCTAssertFalse(timing.released())
+
+        // A hold is not a tap, unless there was nothing to replay.
+        timing.began(at: 30, timed: true)
+        XCTAssertTrue(timing.hold(at: 31))
+        XCTAssertFalse(timing.released())
+        timing.began(at: 40, timed: true)
+        XCTAssertTrue(timing.hold(at: 41))
+        timing.refuse()
+        XCTAssertTrue(timing.released())
+
+        // A press the player does not time is the platform's.
+        timing.began(at: 50, timed: false)
+        XCTAssertFalse(timing.released())
+    }
+
+    @MainActor
+    func testAnUnclaimedTapIsAnsweredAfterTheReleaseAndNeverForAnEarlierPress() async {
+        let hold = PlayerSelectHold()
+        var answered = 0
+        hold.began(at: 10, timed: true)
+        hold.ended { answered += 1 }
+        XCTAssertEqual(answered, 0, "the control's own activation may still be coming")
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertEqual(answered, 1)
+
+        hold.began(at: 20, timed: true)
+        hold.ended { answered += 1 }
+        hold.began(at: 21, timed: true)
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertEqual(answered, 1)
+    }
+
     func testAPressThatLosesItsPlaceNeverFires() {
         var timing = PlayerSelectHoldTiming()
         timing.began(at: 10, timed: true)
