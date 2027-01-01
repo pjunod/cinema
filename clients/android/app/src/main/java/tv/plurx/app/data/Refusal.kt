@@ -20,6 +20,7 @@ internal data class RefusalBody(
     val error: String? = null,
     val film_position_ms: Long? = null,
     val operation_id: String? = null,
+    val pending_session_id: String? = null,
 )
 
 /**
@@ -36,7 +37,14 @@ internal class RefusalException(
     override val message: String,
     val positionMs: Long?,
     val operationId: String? = null,
+    /**
+     * The continuous session this request already owns on the server and has not
+     * been given yet. Whoever asked must get it by asking again, or end it.
+     */
+    val pendingSessionId: String? = null,
 ) : Exception(message)
+
+private val SESSION_ID = Regex("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 /** Bodies larger than this are not refusals; they are something else entirely. */
 private const val REFUSAL_BODY_LIMIT = 16_384
@@ -65,6 +73,10 @@ internal fun parseRefusal(status: Int, body: String?): RefusalException? {
         message = message,
         positionMs = parsed.film_position_ms,
         operationId = parsed.operation_id?.takeIf { status == 409 && parsed.code == "operation_stopped" },
+        // Only this answer names a session the caller may end, as on the web.
+        pendingSessionId = parsed.pending_session_id?.takeIf {
+            parsed.code == "media_session_handoff_pending" && SESSION_ID.matches(it)
+        },
     )
 }
 

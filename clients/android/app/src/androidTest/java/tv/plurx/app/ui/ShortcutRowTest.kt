@@ -101,6 +101,8 @@ class ShortcutRowTest {
 
     @After
     fun restore() {
+        // Touch mode is the whole device's, and it outlives the test that set it: nothing after this could take focus.
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
         Session.origin = savedOrigin
         pictures.deleteRecursively()
     }

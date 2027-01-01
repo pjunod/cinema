@@ -2447,11 +2447,11 @@ target-local digest, the recovered SQLite content digest, and baseline plus
 post-quiescence OS-thread, socket, and Hiqlite-owned async-task counts for
 persistent voters 1–3 and restarted node 4. Before taking the fixed baseline,
 the target must apply and hash the seeded image exactly, then complete one
-unmeasured recovery warmup cycle so lazy transport and database resources are
-present. Baseline and post-cycle counts each need two identical idle
-samples three seconds apart, or five that differ only in threads, recorded at
-each node's lowest; active snapshot work resets this. Every post-cycle sample must return to the
-fixed warmed baseline within one absolute 60-second cleanup horizon.
+unmeasured recovery warmup cycle so lazy transport and database resources
+exist. Baseline and post-cycle counts need two identical idle samples three
+seconds apart, or five that differ only in threads, recorded at each node's
+recent lowest; active snapshot work resets that proof. Every post-cycle sample must
+return to the fixed warmed baseline within one 60-second cleanup horizon.
 The summary records the worst recovery, transfer, and install duration for each
 role. Do not accept an artifact if its build SHA differs from the candidate,
 either role has fewer than 20 cycles, recovery exceeds 1,500 seconds, the

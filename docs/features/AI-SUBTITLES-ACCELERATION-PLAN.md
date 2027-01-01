@@ -208,7 +208,7 @@ deferred.
 | A | media1, lab6, lab4 | CPU (avx2) vs Vulkan, `small` and `large-v3-q5_0`, cold vs warm, 40 s dialogue windows from the existing bench set | **blocked** on the listed nodes: fleet refused a 6 GiB/4-CPU claim on media1 2026-12-22 (no room after CI promises). Partial run on another Intel host, §7.2 |
 | B | media1, lab4 | OpenVINO encoder on GPU; on media1 also NPU | blocked with A; low priority, see §2 |
 | I | each node | Vulkan speech beside one VA-API transcode: transcode fps and speech time | blocked with A |
-| Q | Intel UHD 630 | Caption quality of each variant against CPU on the bench set (WER/chrF as in the plan's §6) | **done 2026-12-27** for `small`, §7.6 |
+| Q | Intel UHD 630 | Caption quality of each variant against CPU on the bench set (WER/chrF as in the plan's §6) | **done** for Intel, NVIDIA and Metal, §7.6 |
 | M | M5 Max (agent Mac) | CPU vs Metal, cold vs warm, synthetic 40 s window | **done 2026-12-22**, §7.1; CPU rows to rerun on an idle machine |
 | T | any | Text model: one-cue-at-a-time vs batched, 2 vs more threads; candle Metal on the Mac | the CPU is fast enough (§7.7); the rest not needed |
 
@@ -378,11 +378,23 @@ implementation of WER and chrF:
 Neither engine is better overall. The French clip differs most because the CPU
 engine fell into repeating one line in one window.
 
-**First caption.** One title on node 1, no playback, a free disk reader: 18.5 s,
-of which 6.2 s waiting for the preparation to start, 7.0 s preparation, 2.1 s
-decode and 3.0 s inference. On 2026-12-21, on the CPU and with no title being
-finished, one title took 13.2 s (0.6, 3.6, 0.8 and 8.0 s). These are single
-runs. §10 has the cause of the wait.
+On 2027-01-01 `large-v3-q5_0` ran on the same clips, 30 windows, and `small` on
+Metal and NVIDIA. CPU, then each GPU:
+
+| Clip | Large: CPU, Intel Arc, NVIDIA, Metal | Small: CPU, NVIDIA, Metal |
+|---|---:|---:|
+| English 1 (WER) | 0.395, 0.388, 0.395, 0.395 | 0.406, 0.406, 0.406 |
+| English 2 (WER) | 0.264, 0.267, 0.267, 0.267 | 0.308, 0.302, 0.308 |
+| German (chrF) | 40.1, 40.1, 40.1, 40.1 | 37.8, 36.7, 37.2 |
+| French (chrF) | 60.2, 60.0, 60.6, 60.8 | 50.2, 53.7, 53.2 |
+| Spanish (chrF) | 51.4, 51.9, 51.0, 51.0 | 49.2, 49.0, 49.2 |
+
+No GPU is more than about a point worse than the CPU. Some cues with equal
+words start or end 2 to 3 s apart. Median per 40 s window, large: CPU 42 s and
+Arc 15 s, beside builds on the host; NVIDIA (RTX 4080 laptop) 2.3 s. NVIDIA
+used the released Vulkan engine outside the container, because the image has
+only Intel's driver. Twice in 66 runs it crashed inside NVIDIA's driver while
+exiting, with the captions already written. AMD's quality is not measured.
 
 ### 7.7 First captions after the fixes of §10 (measured 2026-12-31)
 
@@ -399,7 +411,11 @@ Loading the model is 0.15 s of a 1.3 s slice on a Mac. The wait was the
 source track: 29 s and 50 s to read two of them, in 554 and 665 small reads
 of about 50 ms, and a third failed after 148 s in the disk's queue. The lines
 around the playhead are now read and translated first, and a queued track is
-asked for again instead of failing. Not yet measured on the cluster.
+asked for again instead of failing. Not yet
+measured near dialogue.
+
+**The other two nodes** (2027-01-01, one run per title, nobody watching): 8.8
+and 12.8 s on one, 4.7 and 7.8 s on the other, where someone was speaking.
 
 ## 8. Order of work
 
@@ -678,7 +694,10 @@ file limit and the shader cache were checked on Iris Xe through a harness
   samples (4.8 ms) from the sample count without drifting, against an allowance
   of 33. For such clocks the allowance is now half a frame, 10 ms at most, and
   the sound is placed by sample count. A refusal names its check in the node
-  log. Not checked on the cluster.
+  log.
+- **A hole in the sound refused the whole title.** One film's TrueHD misses 67 ms
+  at the start. Holes are now silence, as on devices; sound that runs back over
+  itself is still refused.
 - **A soundtrack that changes its sample rate or channels partway**, as recorded
   television does, made device captions late by up to a window and had the
   server's window refused. FFmpeg builds its filters anew there and wrote the

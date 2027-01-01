@@ -2714,7 +2714,7 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
 | 503 | `transcode_height_unavailable` | this worker cannot encode the requested height now; ask for a smaller one rather than re-posting (no shipped client re-asks yet: each ends the start on the `create_capacity_terminal` surface row) |
 | 503 | `transcode_scratch_exhausted` | this start's scratch grant is larger than the configured ceiling; no retry can succeed |
 | 503 | `replacement_expired` | the replacement start spent its own deadline before provisional work finished |
-| 503 | `media_session_handoff_pending` | the predecessor owner has not finished handoff |
+| 503 | `media_session_handoff_pending` | the predecessor owner has not finished handoff; on a continuous start, `pending_session_id` names the session this request already owns: repeat the same request to receive it, or `DELETE /api/v1/hls/{session}` when giving up |
 | 503 | `media_session_superseded` / `playback_target_superseded` | the client has since settled on a later destination |
 | 503 | `media_session_overloaded` + `Retry-After` | too many session starts already active for this user; the caps free as this user's other starts activate or end |
 | 503 | `media_owner_transition` + `Retry-After` | the ingress or the chosen worker lost serving authority, a worker did not answer, or the session's durable owner could not be committed in time; re-post the same body. Every create 503 carries a code; one with no more specific cause carries this one |

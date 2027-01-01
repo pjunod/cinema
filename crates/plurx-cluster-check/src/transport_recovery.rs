@@ -73,6 +73,10 @@ const RESOURCE_STABLE_SAMPLES: usize = 2;
 /// Consecutive samples, alike in all but threads, that also settle a cycle.
 /// See [`SettlingResources`].
 const RESOURCE_THREAD_FLOOR_SAMPLES: usize = 5;
+/// How many of the latest samples give that lowest count. Fewer than settle a
+/// cycle, so threads that block while it settles are counted, not hidden behind
+/// the samples taken before they did.
+const RESOURCE_THREAD_FLOOR_WINDOW: usize = 3;
 // Transport event ages are sampled independently in the source and target
 // processes and rounded to whole milliseconds before the parent compares
 // them. Preserve causal ordering while allowing only that quantization edge.
@@ -2869,14 +2873,15 @@ async fn wait_for_stable_idle_resources(
 /// for a loaded host: [`BLOCKING_THREAD_KEEP_ALIVE`] makes the thread count the
 /// blocking work in flight at that instant, which need not read the same twice
 /// on every node at once (CI run 23364: 20 samples in 60 s, the last ten alike
-/// in all but threads). Each node is recorded at its lowest thread count in the
-/// run of alike samples: a thread a recovery leaves blocked is in all of them.
+/// in all but threads). Each node is then recorded at its lowest thread count
+/// in the latest [`RESOURCE_THREAD_FLOOR_WINDOW`] samples: a thread a recovery
+/// leaves blocked is in all of those, unless it blocked within the last two.
 #[derive(Default)]
 struct SettlingResources {
-    /// The samples so far, all idle, under one leader and alike in all but
-    /// threads: the leader and each node's counts, threads at their lowest.
-    run: Option<(u64, Vec<(u64, ProcessResourceCount)>)>,
-    last: Vec<(u64, ProcessResourceCount)>,
+    /// The leader all samples so far were read under, while idle.
+    led_by: Option<u64>,
+    /// The latest samples, oldest first, alike in all but threads.
+    latest: Vec<Vec<(u64, ProcessResourceCount)>>,
     alike: usize,
     /// How many of the latest samples were identical, threads included.
     repeated: usize,
@@ -2890,35 +2895,39 @@ impl SettlingResources {
         leader: Option<u64>,
         current: &[(u64, ProcessResourceCount)],
     ) -> Option<(Vec<(u64, ProcessResourceCount)>, u64)> {
-        let Some(leader) = leader else {
+        let continues = leader == self.led_by
+            && self
+                .latest
+                .last()
+                .is_some_and(|last| same_but_for_threads(last, current));
+        if !continues {
             *self = Self::default();
-            return None;
+        }
+        let leader = leader?;
+        self.led_by = Some(leader);
+        self.alike += 1;
+        self.repeated = if self.latest.last().is_some_and(|last| last == current) {
+            self.repeated + 1
+        } else {
+            1
         };
-        let continues = self.run.as_ref().is_some_and(|(led_by, lowest)| {
-            *led_by == leader && same_but_for_threads(lowest, current)
-        });
-        if let (true, Some((_, lowest))) = (continues, self.run.as_mut()) {
-            for ((_, kept), (_, count)) in lowest.iter_mut().zip(current) {
+        if self.latest.len() == RESOURCE_THREAD_FLOOR_WINDOW {
+            self.latest.remove(0);
+        }
+        self.latest.push(current.to_vec());
+        if self.repeated >= RESOURCE_STABLE_SAMPLES {
+            return Some((current.to_vec(), leader));
+        }
+        if self.alike < RESOURCE_THREAD_FLOOR_SAMPLES {
+            return None;
+        }
+        let mut settled = current.to_vec();
+        for sample in &self.latest {
+            for ((_, kept), (_, count)) in settled.iter_mut().zip(sample) {
                 kept.threads = kept.threads.min(count.threads);
             }
-            self.alike += 1;
-            self.repeated = if self.last == current {
-                self.repeated + 1
-            } else {
-                1
-            };
-        } else {
-            self.run = Some((leader, current.to_vec()));
-            self.alike = 1;
-            self.repeated = 1;
         }
-        self.last = current.to_vec();
-        let settled =
-            self.repeated >= RESOURCE_STABLE_SAMPLES || self.alike >= RESOURCE_THREAD_FLOOR_SAMPLES;
-        self.run
-            .as_ref()
-            .filter(|_| settled)
-            .map(|(leader, lowest)| (lowest.clone(), *leader))
+        Some((settled, leader))
     }
 }
 
