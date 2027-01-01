@@ -202,7 +202,12 @@ final class EncoreChannelsState: ObservableObject {
         case onNow = "on_now", guide
         var label: String { self == .onNow ? "On now" : "Guide" }
     }
-    enum Panel: Equatable { case view, more, later(LibraryChannelProgramme) }
+    enum Panel: Equatable {
+        case view, more, later(LibraryChannelProgramme)
+        #if os(iOS)
+        case captions
+        #endif
+    }
     /// The page in the order it is judged: nothing is empty until it has loaded.
     enum Phase: Equatable { case loading, unavailable, empty, ready }
     struct Failure: Equatable {
@@ -225,6 +230,15 @@ final class EncoreChannelsState: ObservableObject {
     @Published private(set) var failure: Failure?
     /// The channel the list was last on.
     @Published var heldChannelId: String?
+    /// The channel a viewer asked for, until its picture is up or it failed.
+    @Published private(set) var joining: LibraryChannel?
+    #if os(iOS)
+    /// What the viewer last stopped, until something plays again.
+    @Published private(set) var stopped: (channelId: String, at: Int)?
+    /// A programme the viewer opened that is not on now. The page decides
+    /// where it is read.
+    @Published var reading: LibraryChannelProgramme?
+    #endif
     let titles = EncoreChannelTitles()
     let schedule = EncoreChannelsSchedule()
     #if os(tvOS)
@@ -232,7 +246,6 @@ final class EncoreChannelsState: ObservableObject {
     #endif
     private var titleChanges: AnyCancellable?
     private var attempt = 0
-    private var joining = false
     static let panelScope = "library-channels:panel"
 
     init() {
@@ -270,9 +283,12 @@ final class EncoreChannelsState: ObservableObject {
         failure = nil
         let before = controller.player.currentItem
         let programme = Self.onNow(channel, in: controller.programmes, nowMs: Self.nowMs())
-        joining = true
+        joining = channel
+        #if os(iOS)
+        stopped = nil
+        #endif
         await controller.tune(channel)
-        if mine == attempt { joining = false }
+        if mine == attempt { joining = nil }
         guard mine == attempt, !controller.busy else { return }
         if controller.watching?.id == channel.id, let item = controller.player.currentItem, item !== before { return }
         var reason: String?
@@ -287,14 +303,20 @@ final class EncoreChannelsState: ObservableObject {
     /// can hold two of these pages on one player, so each takes the problem it
     /// was handed, before either stops it.
     func adoptFailedJoin(_ problem: LibraryChannelProblem?, controller: LibraryChannelPlayerController) {
-        guard !joining, failure == nil, case .joinFailed(let channel, let reason) = problem else { return }
+        guard joining == nil, failure == nil, case .joinFailed(let channel, let reason) = problem else { return }
         let programme = Self.onNow(channel, in: controller.programmes, nowMs: Self.nowMs())
         failure = Failure(channel: channel, itemId: programme?.itemId, title: programme.map(name) ?? channel.name, reason: reason)
         Task { await controller.stop() }
     }
 
     /// Another join is under way, so the last failure is over.
-    func joinStarted(_ busy: Bool) { if busy && !joining { failure = nil } }
+    func joinStarted(_ busy: Bool) {
+        guard busy, joining == nil else { return }
+        failure = nil
+        #if os(iOS)
+        stopped = nil
+        #endif
+    }
 
     /// `EncoreChannelText.note` for the channel being watched.
     func note(controller: LibraryChannelPlayerController, nowMs: Int64) -> String? {
@@ -304,9 +326,20 @@ final class EncoreChannelsState: ObservableObject {
                                       channel: channel?.name ?? "", next: next.map { (title: name($0), atMs: $0.startsAtMs) })
     }
 
+    #if os(iOS)
+    /// The viewer's Stop. The page then says what was stopped and when.
+    func stopWatching(controller: LibraryChannelPlayerController, at now: Int = Int(Date().timeIntervalSince1970)) async {
+        if let channel = joining ?? controller.watching {
+            heldChannelId = channel.id
+            stopped = (channel.id, now)
+        }
+        await stop(controller: controller)
+    }
+    #endif
+
     func stop(controller: LibraryChannelPlayerController) async {
         attempt &+= 1
-        joining = false
+        joining = nil
         failure = nil
         await controller.stop()
     }
