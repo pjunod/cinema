@@ -38,7 +38,6 @@ import tv.plurx.app.data.Caps
 import tv.plurx.app.data.CapabilitySnapshot
 import tv.plurx.app.data.DecisionCapsReq
 import tv.plurx.app.data.Appearance
-import tv.plurx.app.data.HomeGrouping
 import tv.plurx.app.data.PlaybackQuality
 import tv.plurx.app.data.OfflineNetwork
 import tv.plurx.app.data.OfflineQuality
@@ -96,7 +95,11 @@ import tv.plurx.app.player.PlaybackClientLog
 import tv.plurx.app.player.postPlaybackClientLog
 import tv.plurx.app.player.normalizedPlaybackMethod
 import tv.plurx.app.data.ProgressReq
+import tv.plurx.app.data.HomeEditor
+import tv.plurx.app.data.HomeLayoutBody
 import tv.plurx.app.data.HomeRows
+import tv.plurx.app.data.sharedRowKeys
+import tv.plurx.app.data.sharedTileKeys
 import tv.plurx.app.data.Tag
 import tv.plurx.app.data.TagCatalog
 import tv.plurx.app.data.TagIdsBody
@@ -137,8 +140,12 @@ data class HomeState(
     val libraryItems: Map<Long, List<Item>> = emptyMap(),
     /** Each library's whole size, from the same response as its preview. */
     val libraryTotals: Map<Long, Int> = emptyMap(),
-    /** The reader's custom-tags Home layout; null until it lands or when the server has none. */
+    /** What Home draws, from the reader's layout; null until it lands or when the server has none. */
     val homeRows: HomeRows? = null,
+    /** The layout request failed: with no [homeRows] to hold, Home is the standard one. */
+    val homeRowsFailed: Boolean = false,
+    /** The shared libraries [homeRows] draws, as rows or as shortcuts. */
+    val homeShared: HomeShared = HomeShared(),
     /** The Binging rail; null when the person has no plan or invitation, or binge is off or failed. */
     val binging: BingeHome? = null,
     val loading: Boolean = true,
@@ -347,6 +354,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var featuresJob: Job? = null
     private var sharedContinueJob: Job? = null
     private var sharedShelvesJob: Job? = null
+    private var homeSharedJob: Job? = null
 
     /** The signed-in way to other servers' titles; a test answers in its place. */
     internal var sharedClient: () -> SharedLibraryClient = { SharedLibraryClient.create() }
@@ -793,7 +801,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // leaves Home exactly as it was without custom tags.
                     launch {
                         val rows = catchingUnlessCancelled { api().homeRows() }.getOrNull()
-                        if (rows != null) _home.value = _home.value.copy(homeRows = rows)
+                        if (rows != null) {
+                            _home.value = _home.value.copy(homeRows = rows, homeRowsFailed = false)
+                            loadHomeShared()
+                        } else {
+                            _home.value = _home.value.copy(homeRowsFailed = true)
+                        }
                     }
                     // The Binging rail, the same way: a failure is no rail.
                     launch { refreshBinging() }
@@ -804,15 +817,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val libraries = async { api().libraries() }
                     val libs = libraries.await()
                     _home.value = _home.value.copy(libraries = libs, loading = false)
-                    // Every preview at once. One library that times out costs
-                    // its own shelf, not the dashboard.
-                    val previews = libs.map { lib ->
-                        lib.id to async {
-                            catchingUnlessCancelled {
-                                api().libraryItems(lib.id, limit = LIBRARY_PREVIEW_LIMIT, sort = "added")
-                            }.getOrNull()
-                        }
-                    }
+                    // A failure costs the library rows, not the dashboard.
+                    val previews = async { catchingUnlessCancelled { api().homePreviews().libraries }.getOrNull() }
                     // Every answer first: a row that lands while these are awaited must not be written over.
                     val landed = hubs.await()
                     val watching = watchlist.await()
@@ -822,14 +828,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         watchlist = watching ?: _home.value.watchlist,
                         favorites = liked ?: _home.value.favorites,
                     )
-                    previews.forEach { (id, preview) ->
-                        val page = preview.await()
+                    // A failed refresh keeps what Home already shows.
+                    previews.await()?.let { pages ->
                         _home.value = _home.value.copy(
-                            // A failed refresh keeps what the card already shows.
-                            libraryItems = _home.value.libraryItems + (id to (page?.items ?: _home.value.libraryItems[id].orEmpty())),
-                            // A response without a total decodes as 0: not a size to show over its own items.
-                            libraryTotals = if (page == null || page.total < page.items.size) _home.value.libraryTotals else _home.value.libraryTotals + (id to page.total),
-                            loading = false,
+                            libraryItems = pages.associate { it.library.id to it.items },
+                            libraryTotals = pages.associate { it.library.id to it.total },
                         )
                     }
                 }
@@ -840,7 +843,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (expired != null) {
                     endExpiredSession(expired.message)
                 } else {
-                    _home.value = _home.value.copy(loading = false, error = e.message ?: "Failed to load")
+                    // A load that failed may have cancelled the layout request before it answered.
+                    _home.value = _home.value.copy(loading = false, error = e.message ?: "Failed to load", homeRowsFailed = true)
                 }
             }
         }
@@ -897,6 +901,48 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    /** Other servers' rows and shortcuts, apart from [homeJob] so that Home never waits for them. */
+    private fun loadHomeShared() {
+        homeSharedJob?.cancel()
+        val rows = _home.value.homeRows ?: return
+        val drawn = sharedRowKeys(rows)
+        val wanted = drawn + sharedTileKeys(rows)
+        if (wanted.isEmpty() || !features.value.shared_libraries) {
+            _home.value = _home.value.copy(homeShared = HomeShared())
+            return
+        }
+        homeSharedJob = viewModelScope.launch {
+            // A refusal from this server keeps the names last shown, never the titles.
+            catchingUnlessCancelled {
+                readHomeShared(sharedClient(), wanted, drawn, _home.value.homeShared) {
+                    _home.value = _home.value.copy(homeShared = it)
+                }
+            }
+        }
+    }
+
+    // ---- Customize Home ----
+
+    /** The layout to edit. Shared libraries arrive unnamed; see [sharedLibraryNames]. */
+    internal suspend fun homeEditor(): HomeEditor = HomeEditor(api().homeLayout(), features.value)
+
+    /** What each shared library is called, published as each server answers. */
+    internal suspend fun sharedLibraryNames(publish: (HomeShared) -> Unit) {
+        if (!features.value.shared_libraries) return
+        catchingUnlessCancelled {
+            readHomeShared(sharedClient(), null, emptySet(), _home.value.homeShared, publish)
+        }
+    }
+
+    internal suspend fun saveHomeLayout(body: HomeLayoutBody) = changeHomeLayout(api().setHomeLayout(body))
+
+    internal suspend fun resetHomeLayout() = changeHomeLayout(api().resetHomeLayout())
+
+    private fun changeHomeLayout(response: retrofit2.Response<Unit>) {
+        if (!response.isSuccessful) throw HttpException(response)
+        loadHome()
     }
 
     /** Encore's Libraries page asks on each visit, and on Try again. */
@@ -1064,7 +1110,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setPosterSize(size: PosterSize) = updatePreferences { copy(posterSize = size) }
 
-    fun setHomeGrouping(grouping: HomeGrouping) = updatePreferences { copy(homeGrouping = grouping) }
 
     fun setHdrDisplayPeak(peak: tv.plurx.app.data.HdrDisplayPeak) = updatePreferences { copy(hdrDisplayPeak = peak) }
 
@@ -1537,6 +1582,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             sharedWatchChanges.drop(1).collect {
                 loadSharedContinue()
+                loadHomeShared()
                 if (_home.value.sharedShelves.isNotEmpty()) loadSharedShelves()
             }
         }

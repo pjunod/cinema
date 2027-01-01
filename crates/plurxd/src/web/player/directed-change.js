@@ -1025,7 +1025,7 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
     if(!frozen&&body.caps){
       const codecs=browserAudioCodecs(transport);
       body.caps={...body.caps,audio:codecs.split(","),audio_sink_version:2,
-        audio_sinks:browserAudioSinks(codecs,browserOutputChannelsCached(),transport,player?.heightRenderFailedFile!==fileId)};
+        audio_sinks:browserAudioSinks(codecs,browserOutputChannelsCached(),transport,!heightRenderFailed(player,fileId))};
     }
   }
   if(retry&&!frozen) retry.admission={transport,caps:body.caps};

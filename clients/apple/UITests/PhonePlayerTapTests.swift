@@ -62,8 +62,8 @@ final class PhonePlayerTapTests: XCTestCase {
             }
         }
         XCTAssertTrue(app.staticTexts["cinema"].waitForExistence(timeout: 20), app.debugDescription)
-        let live = app.viewerTab("Live TV")
-        XCTAssertTrue(live.waitForExistence(timeout: 20), app.debugDescription)
+        let live = app.viewerTab("Live TV", waiting: 20)
+        XCTAssertTrue(live.exists, app.debugDescription)
         // Live TV reopens on the view it was left on; start from On now.
         let onNow = app.buttons["live-view-on-now"]
         for _ in 0..<3 where !(onNow.exists && onNow.isHittable) {
@@ -309,8 +309,8 @@ final class PhonePlayerTapTests: XCTestCase {
         if notNow.waitForExistence(timeout: 8) { notNow.tap() }
         let phone = UIDevice.current.userInterfaceIdiom == .phone
         if !phone { XCUIDevice.shared.orientation = .landscapeLeft }
-        let live = app.viewerTab("Live TV"), onNow = app.buttons["live-view-on-now"]
-        XCTAssertTrue(live.waitForExistence(timeout: 20), app.debugDescription)
+        let live = app.viewerTab("Live TV", waiting: 20), onNow = app.buttons["live-view-on-now"]
+        XCTAssertTrue(live.exists, app.debugDescription)
         for _ in 0..<3 where !(onNow.exists && onNow.isHittable) {
             live.tap()
             _ = onNow.waitForExistence(timeout: 8)
@@ -324,12 +324,12 @@ final class PhonePlayerTapTests: XCTestCase {
         XCTAssertTrue(watch.waitForExistence(timeout: 10) && watch.isHittable, app.debugDescription)
         XCTAssertFalse(server.requests.contains { $0.contains("POST") && $0.hasSuffix("/sessions") && $0.contains("/live-tv/channels/") },
                        "Reading the listing must not request a tuner")
-        if !phone { XCTAssertTrue(channel.isHittable, "The selected station stays beside its preview") }
         keepScreenshot(app, "encore-live-on-now")
         watch.tap()
-        let firstExit = app.buttons["Exit full screen"]
-        XCTAssertTrue(firstExit.waitForExistence(timeout: 25), app.debugDescription)
-        firstExit.tap()
+        // The channel opens in the page's picture; full screen is asked for.
+        let full = app.buttons["live-full-screen"], exit = app.buttons["Exit full screen"]
+        XCTAssertTrue(full.waitForExistence(timeout: 25), app.debugDescription)
+        XCTAssertFalse(exit.exists, "Choosing a channel never forces full screen")
         XCTAssertTrue(onNow.waitForExistence(timeout: 10) && onNow.isHittable, app.debugDescription)
         if !phone { XCTAssertTrue(channel.isSelected, "Returning from live playback keeps the selected station") }
         let more = app.buttons["live-more"].firstMatch
@@ -344,16 +344,14 @@ final class PhonePlayerTapTests: XCTestCase {
 
         app.buttons["live-view-guide"].tap()
         XCTAssertTrue(app.scrollViews["live-guide-grid"].waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertTrue(app.buttons["Full screen"].firstMatch.exists || app.buttons["live-watch-programme"].firstMatch.exists,
-                      "The tuned programme remains available from the guide")
+        XCTAssertTrue(full.exists, "The tuned programme remains available from the guide")
         Thread.sleep(forTimeInterval: 1)
         keepScreenshot(app, "encore-live-guide")
         app.buttons["live-view-recordings"].tap()
         XCTAssertTrue(app.buttons["live-view-recordings"].isSelected, app.debugDescription)
         Thread.sleep(forTimeInterval: 1)
         keepScreenshot(app, "encore-live-recordings")
-        app.buttons["Full screen"].firstMatch.tap()
-        let exit = app.buttons["Exit full screen"]
+        full.tap()
         XCTAssertTrue(exit.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertFalse(app.buttons["live-view-on-now"].isHittable, "Full screen covers the page and its bar")
         keepScreenshot(app, "encore-live-full")
@@ -372,6 +370,170 @@ final class PhonePlayerTapTests: XCTestCase {
             keepScreenshot(app, "encore-live-channels")
         }
         onNow.tap()
+    }
+
+    /// Every state of Encore's Live TV: the picture over the guide, the guide
+    /// expanded, full screen with the guide over it, and stopped. Each has its
+    /// way out in words, and Stop, whatever the picture's size.
+    func testEncoreLiveTvKeepsItsControlsInEveryLayout() throws {
+        continueAfterFailure = false
+        let server = try TVNavigationServer(liveLineup: true)
+        let origin = try server.start()
+        addTeardownBlock { @MainActor in XCUIDevice.shared.orientation = .portrait }
+        defer { server.stop() }
+        let phone = UIDevice.current.userInterfaceIdiom == .phone
+        XCUIDevice.shared.orientation = .portrait
+        let app = launchEncore()
+        defer { app.terminate() }
+        // Upright: on its side an iPad's keyboard covers Sign in.
+        signIn(app, origin: origin)
+        let notNow = app.buttons["Not Now"]
+        if notNow.waitForExistence(timeout: 8) { notNow.tap() }
+        if !phone { XCUIDevice.shared.orientation = .landscapeLeft }
+        let live = app.viewerTab("Live TV"), guideView = app.buttons["live-view-guide"]
+        XCTAssertTrue(live.waitForExistence(timeout: 20), app.debugDescription)
+        for _ in 0..<3 where !(guideView.exists && guideView.isHittable) {
+            live.tap()
+            _ = guideView.waitForExistence(timeout: 8)
+        }
+        guideView.tap()
+        let grid = app.scrollViews["live-guide-grid"], size = app.buttons["live-guide-size"]
+        let stop = app.buttons["live-stop"].firstMatch, pause = app.buttons["live-play-pause"].firstMatch, full = app.buttons["live-full-screen"]
+        let exit = app.buttons["live-exit-full-screen"], again = app.buttons["live-watch-again"]
+        // Full screen covers the page without removing it, so a control can
+        // exist twice; the one a finger reaches is the one that counts.
+        func touchable(_ element: XCUIElement) -> XCUIElement? {
+            guard element.waitForExistence(timeout: 10) else { return nil }
+            let id = element.identifier.isEmpty ? nil : element.identifier
+            guard let id else { return element.isHittable ? element : nil }
+            return app.descendants(matching: element.elementType).matching(identifier: id).allElementsBoundByIndex.first { $0.isHittable }
+        }
+        func reachable(_ elements: [XCUIElement], _ state: String) {
+            for wanted in elements {
+                guard let element = touchable(wanted) else { return XCTFail("\(state): \(wanted) cannot be touched\n\(app.debugDescription)") }
+                XCTAssertTrue(app.frame.contains(element.frame), "\(state): \(element.frame) is on the screen")
+                XCTAssertGreaterThanOrEqual(element.frame.height, 43.5, "\(state): \(element) is a full target")
+            }
+            Thread.sleep(forTimeInterval: 1)
+            keepScreenshot(app, "live-layout-" + state)
+        }
+        func cell(_ channel: String) -> XCUIElement {
+            grid.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "live-guide-programme:\(channel):")).firstMatch
+        }
+        XCTAssertTrue(cell("news").waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(size.exists, "With no picture there is no size to choose")
+        if !phone {
+            XCTAssertTrue(app.descendants(matching: .any)["live-nothing-playing"].firstMatch.waitForExistence(timeout: 5), app.debugDescription)
+            keepScreenshot(app, "live-layout-nothing")
+        }
+
+        // A programme is read, and its station is watched.
+        cell("news").tap()
+        XCTAssertTrue(app.buttons["live-watch-programme"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(stop.exists, "Reading a programme never starts a channel")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
+        XCTAssertTrue(app.buttons["live-watch-programme"].firstMatch.waitForNonExistence(timeout: 5), app.debugDescription)
+        grid.buttons["4, Harbor One"].tap()
+        reachable([pause, stop, full, size], "watching")
+        XCTAssertFalse(exit.exists, "Choosing a channel never forces full screen")
+        XCTAssertEqual(size.label, "Expand guide")
+        let shortGuide = grid.frame.height
+        if !phone { XCTAssertLessThan(full.frame.maxY, grid.frame.minY, "The guide is under the picture") }
+
+        size.tap()
+        reachable([pause, stop, full, size], "expanded")
+        XCTAssertEqual(size.label, "Show picture")
+        XCTAssertGreaterThan(grid.frame.height, shortGuide + 60, "The guide takes the picture's room")
+
+        full.tap()
+        // The controls leave by themselves while a channel plays, and one tap
+        // brings them all back. Paused, they stay.
+        XCTAssertTrue(exit.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(exit.waitForNonExistence(timeout: 15), "The controls hide while the picture plays")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
+        XCTAssertTrue(exit.waitForExistence(timeout: 5), "A tap brings Exit full screen back")
+        try XCTUnwrap(touchable(pause), app.debugDescription).tap()
+        reachable([exit, pause, stop, app.buttons["live-player-guide"]], "full-screen")
+        try XCTUnwrap(touchable(pause), app.debugDescription).tap()
+        if !exit.exists { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap() }
+        app.buttons["live-player-guide"].tap()
+        let hide = app.buttons["Hide guide"]
+        reachable([hide, exit, stop], "full-screen-guide")
+        // Dragging the bar down closes the guide, and only the guide.
+        let bar = hide.coordinate(withNormalizedOffset: CGVector(dx: -0.6, dy: 0.5))
+        bar.press(forDuration: 0.05, thenDragTo: bar.withOffset(CGVector(dx: 0, dy: 200)))
+        XCTAssertTrue(hide.waitForNonExistence(timeout: 5), "The bar hides the guide")
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertFalse(full.exists && full.isHittable, "Closing the guide does not leave full screen")
+        if !exit.waitForExistence(timeout: 2) { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap() }
+        exit.tap()
+        XCTAssertTrue(size.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(size.label, "Show picture", "Full screen returns to the layout it was opened from")
+
+        // The bar is a handle too: down shows the picture, up expands the guide.
+        func drag(_ distance: CGFloat) {
+            let bar = size.coordinate(withNormalizedOffset: CGVector(dx: -0.6, dy: 0.5))
+            bar.press(forDuration: 0.05, thenDragTo: bar.withOffset(CGVector(dx: 0, dy: distance)))
+        }
+        drag(120)
+        waitForLabel(size, "Expand guide")
+        drag(-120)
+        waitForLabel(size, "Show picture")
+        size.tap()
+        waitForLabel(size, "Expand guide")
+
+        // Swiping down on the picture leaves full screen as well.
+        full.tap()
+        XCTAssertTrue(exit.waitForExistence(timeout: 10), app.debugDescription)
+        let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+        middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: 260)))
+        XCTAssertTrue(exit.waitForNonExistence(timeout: 5), "A swipe down leaves full screen")
+        let started = server.requests.filter { $0.contains("POST") && $0.hasSuffix("/sessions") && $0.contains("/live-tv/channels/") }
+        XCTAssertEqual(started.reduce(0) { $0 + server.requestCount($1) }, 1, "No layout retunes: \(server.requests)")
+
+        if phone {
+            XCUIDevice.shared.orientation = .landscapeLeft
+            Thread.sleep(forTimeInterval: 2)
+            app.buttons["live-view-on-now"].tap()
+            reachable([pause, stop, full, app.buttons["live-tv-channel-4"]], "on-its-side")
+            XCTAssertLessThanOrEqual(stop.frame.maxY, live.frame.minY, "The tab bar covers none of the controls")
+            XCUIDevice.shared.orientation = .portrait
+            Thread.sleep(forTimeInterval: 2)
+            guideView.tap()
+        } else {
+            // Another channel's later programme is read beside the picture.
+            cell("two").tap()
+            reachable([app.buttons["live-show-playing"], app.buttons["live-watch-programme"], pause, stop, full], "reading-another")
+            app.buttons["live-show-playing"].tap()
+            XCTAssertTrue(app.buttons["live-watch-programme"].waitForNonExistence(timeout: 5), app.debugDescription)
+            XCUIDevice.shared.orientation = .portrait
+            Thread.sleep(forTimeInterval: 2)
+            reachable([pause, stop, full, size], "portrait")
+            XCUIDevice.shared.orientation = .landscapeLeft
+            Thread.sleep(forTimeInterval: 2)
+            app.buttons["live-view-on-now"].tap()
+            reachable([pause, stop, full, size, app.buttons["live-tv-channel-4"]], "on-now")
+            app.buttons["live-view-recordings"].tap()
+            reachable([pause, stop, full], "recordings")
+            guideView.tap()
+        }
+
+        stop.tap()
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 10), app.debugDescription)
+        reachable([again], "stopped")
+        XCTAssertFalse(size.exists, "With no picture there is no size to choose")
+        again.tap()
+        reachable([pause, stop, full, size], "watching-again")
+        // Stop from full screen ends the channel and returns to the page.
+        full.tap()
+        XCTAssertTrue(exit.waitForExistence(timeout: 10), app.debugDescription)
+        try XCTUnwrap(touchable(stop), app.debugDescription).tap()
+        XCTAssertTrue(again.waitForExistence(timeout: 10) && !exit.exists, app.debugDescription)
+    }
+
+    private func waitForLabel(_ element: XCUIElement, _ label: String) {
+        let matches = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", label), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [matches], timeout: 5), .completed, "Expected \(label), found \(element.label)")
     }
 
     /// Encore on a phone by touch: Home, a title and its track sheet, then a
@@ -468,8 +630,8 @@ final class PhonePlayerTapTests: XCTestCase {
                 _ = notNow.waitForNonExistence(timeout: 3)
             }
         }
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 20)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         expect("The password sheet leaves", app) { !notNow.exists && libraries.isHittable }
         Thread.sleep(forTimeInterval: 1.5)
         libraries.tap()
@@ -505,6 +667,35 @@ final class PhonePlayerTapTests: XCTestCase {
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
             expect("\(name) closes", app) { !row.exists }
         }
+        // The bar under the controls brings up the other server's words.
+        let about = app.buttons["player-about"], startOver = app.buttons["player-about-start-over"]
+        if !about.exists { app.tap() }
+        XCTAssertTrue(about.waitForExistence(timeout: 5) && about.isHittable, app.debugDescription)
+        XCTAssertFalse(startOver.exists, "Nothing about the title shows until it is asked for")
+        let resting = pause.frame.midY
+        about.tap()
+        XCTAssertTrue(startOver.waitForExistence(timeout: 5) && startOver.isHittable, app.debugDescription)
+        Thread.sleep(forTimeInterval: 1)
+        keepScreenshot(app, "encore-shared-about")
+        XCTAssertLessThan(pause.frame.midY, resting, "The controls rise with the words")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Shared synopsis part 1")).firstMatch.exists, app.debugDescription)
+        XCTAssertTrue(pause.isHittable, "The controls stay live above About")
+        about.tap()
+        expect("About closes", app) { !startOver.exists }
+        // A tap on the picture puts it away too, and a panel takes its place.
+        about.tap()
+        XCTAssertTrue(startOver.waitForExistence(timeout: 5), app.debugDescription)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
+        expect("A tap on the picture closes About", app) { !startOver.exists }
+        if !about.exists { app.tap() }
+        about.tap()
+        XCTAssertTrue(startOver.waitForExistence(timeout: 5), app.debugDescription)
+        app.buttons["player-more"].tap()
+        let moreRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'choice:'")).firstMatch
+        XCTAssertTrue(moreRow.waitForExistence(timeout: 10), app.debugDescription)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+        expect("More closes with About put away", app) { !moreRow.exists && !startOver.exists }
+        if !pause.exists { app.tap() }
         // Turning the phone keeps the player and its place.
         XCUIDevice.shared.orientation = .landscapeLeft
         Thread.sleep(forTimeInterval: 2)
@@ -539,8 +730,8 @@ final class PhonePlayerTapTests: XCTestCase {
     }
 
     private func reachPlayableMovie(_ app: XCUIApplication) -> XCUIElement {
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 20)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         let notNow = app.buttons["Not Now"]
         if notNow.waitForExistence(timeout: 3) { notNow.tap() }
         // Fixture item 1 carries the playable file. A tab tap can land while
@@ -560,11 +751,10 @@ final class PhonePlayerTapTests: XCTestCase {
     private func signIn(_ app: XCUIApplication, origin: String) {
         let manual = app.buttons["Add server manually"]
         let changeServer = app.buttons["Use a different server"]
-        let libraries = app.viewerTab("Libraries")
         // A previous fixture's closed port may hold the app on its saved
         // server; leave it through the ordinary controls, as the library tests do.
         let initial = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            manual.exists || changeServer.exists || libraries.exists
+            manual.exists || changeServer.exists || app.viewerTab("Libraries").exists
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [initial], timeout: 45), .completed, app.debugDescription)
         if !manual.exists {
@@ -611,7 +801,12 @@ final class PhonePlayerTapTests: XCTestCase {
         username.typeText("fixture")
         app.secureTextFields["Password"].tap()
         app.secureTextFields["Password"].typeText("fixture")
-        app.buttons["Sign in"].tap()
+        // The keyboard can still be moving the form when the button is found.
+        let submit = app.buttons["Sign in"]
+        for _ in 0..<3 where submit.exists {
+            submit.tap()
+            if submit.waitForNonExistence(timeout: 4) { break }
+        }
     }
 }
 #endif

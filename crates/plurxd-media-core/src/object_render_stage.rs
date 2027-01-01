@@ -165,7 +165,8 @@ fn demux_args(input: &str, audio_index: i64, seek: f64) -> Vec<String> {
 fn timeline(start_seconds: f64, audio_offset_ms: i64) -> (f64, i64) {
     let offset = audio_offset_ms as f64 / 1000.0;
     let preroll = PREROLL_SECONDS + offset.abs();
-    let seek = (start_seconds - preroll).max(0.0);
+    // The demuxer is told whole milliseconds; count from exactly there.
+    let seek = ((start_seconds - preroll) * 1000.0).floor().max(0.0) / 1000.0;
     let rate = f64::from(plurx_object_render::SAMPLE_RATE);
     // Positive offset = audio later: output instant T plays source T - offset.
     let origin = ((start_seconds - seek - offset) * rate).round() as i64;
@@ -545,6 +546,10 @@ mod tests {
         // Audio later by 250 ms: the session start plays source T - 0.25 s.
         assert_eq!(timeline(600.0, 250), (597.75, 96_000));
         assert_eq!(timeline(600.0, -250), (597.75, 120_000));
+        // A start between milliseconds keeps its own sample.
+        assert_eq!(timeline(600.000_5, 0), (598.0, 96_024));
+        // The first picture of a film can decode before its zero.
+        assert_eq!(timeline(-0.083, 0), (0.0, -3_984));
     }
 
     #[test]

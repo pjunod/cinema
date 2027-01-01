@@ -195,6 +195,35 @@ test("prepared SDR clock alignment retries when the first seek still trails by m
   assert.equal(h.failed.length,0);assert.equal(h.incumbent.muted,false);
 });
 
+// Safari, 2026-12-31: the second corrective seek of two 24 fps switches landed
+// 45 ms behind, 3 ms past one frame. The decoded-frame step closes that.
+async function seeksThatMissBy(missMs,{callbacks=true}={}){
+  const h=harness({origin:0,voluntary:false});h.state.hls={};h.player.hitches={fps:24};
+  h.incumbent.currentTime=17.75;h.target.currentTime=17;h.seeks=0;
+  if(!callbacks) h.target.requestVideoFrameCallback=undefined;
+  h.ctx.detachPreparedOverlapListeners=()=>{};
+  h.ctx.preparedAlignSeek=async(spare)=>{h.seeks++;spare.currentTime=h.incumbent.currentTime-missMs/1000;return true;};
+  h.ctx.commitPreparedReplacement(h.player,h.state);
+  await new Promise(resolve=>setImmediate(resolve));
+  return h;
+}
+test("a last corrective seek just past one frame is finished by the decoded-frame step",async()=>{
+  for(const miss of [45,125,-45]){
+    const h=await seeksThatMissBy(miss);
+    assert.equal(h.seeks,2);assert.deepEqual(h.failed,[],`${miss} ms`);
+    assert.equal(h.exposed.length,0,"a clock this far out is not exposed on its own");
+    playPair(h,-miss);
+    assert.deepEqual(h.failed,[],`${miss} ms`);assert.equal(h.exposed.length,1);
+    assert.equal(h.pairs.at(-1).ok,true,"exposure still needs the one-frame proof");
+    assert.equal(h.target.playbackRate,1);assert.equal(h.incumbent.playbackRate,1);
+  }
+});
+test("a seek too far out, or an engine without frame callbacks, is still refused",async()=>{
+  for(const h of [await seeksThatMissBy(300),await seeksThatMissBy(45,{callbacks:false})]){
+    assert.equal(h.exposed.length,0);assert.match(h.failed[0],/could not align: attempt=2/);
+  }
+});
+
 // D1 seam fix (plan ruling 3): an engine without frame callbacks never
 // exposes on `readyState`. A seek into a buffer hole leaves HAVE_FUTURE_DATA
 // about a range the playhead is not in; the successor takes the picture only

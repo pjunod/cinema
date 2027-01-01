@@ -470,6 +470,9 @@ fn library_page_statements(order: &str, presence: crate::domain::ItemPresence) -
     )
 }
 
+const STANDARD_HEIGHT: &str = crate::mediafacts::standard_height_sql!("");
+const BEST_FILE_ORDER: &str = crate::mediafacts::best_file_order_sql!();
+
 impl SqliteStore {
     async fn read_playback_planning_snapshot(
         &self,
@@ -3152,12 +3155,11 @@ impl MediaStore for SqliteStore {
     async fn files_for_item(&self, item_id: i64) -> Result<Vec<MediaFile>, StoreError> {
         self.with_read(move |conn| {
             // Best version first: an item can have several source files (a 4K
-            // and a 1080p rip of the same movie). Order by resolution, then
-            // bitrate, so clients default to the highest quality; SQLite
-            // sorts NULLs last under DESC.
+            // and a 1080p rip of the same movie). `item_media_facts` picks by
+            // the same order, so a card describes the version this lists first.
             let sql = format!(
                 "SELECT {FILE_COLS} FROM files WHERE item_id = ?1
-                 ORDER BY height DESC, bitrate DESC, path"
+                 ORDER BY {BEST_FILE_ORDER}"
             );
             super::trace_statement("files_for_item", &sql);
             let mut stmt = conn.prepare(&sql)?;
@@ -3221,8 +3223,8 @@ impl MediaStore for SqliteStore {
         let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         self.with_read(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT item_id, MAX(height) FROM files
-                 WHERE height IS NOT NULL AND item_id IN ({list})
+                "SELECT item_id, MAX({STANDARD_HEIGHT}) FROM files
+                 WHERE height > 0 AND item_id IN ({list})
                  GROUP BY item_id"
             ))?;
             let rows = stmt
@@ -3244,11 +3246,8 @@ impl MediaStore for SqliteStore {
             // ONE statement for the whole page. The window functions do both
             // halves of the aggregation rule documented on `MediaFacts`:
             // COUNT/SUM describe every file of the item, ROW_NUMBER picks the
-            // single best file whose columns describe it. Ordering: height
-            // first, so this can never disagree with the `resolution` badge's
-            // MAX(height); then bitrate (a remux beats a re-encode at equal
-            // height); then size and id purely so equal versions resolve the
-            // same way on every render instead of flickering.
+            // single best file whose columns describe it, by the order
+            // `files_for_item` lists them.
             //
             // NULL heights sort last via COALESCE rather than being filtered
             // out — an unprobed file is still a file, and dropping it here
@@ -3260,17 +3259,15 @@ impl MediaStore for SqliteStore {
                             SUM(size) OVER (PARTITION BY item_id) AS total_bytes,
                             ROW_NUMBER() OVER (
                                 PARTITION BY item_id
-                                ORDER BY COALESCE(height, 0) DESC,
-                                         COALESCE(bitrate, 0) DESC,
-                                         size DESC,
-                                         id ASC) AS pick,
-                            container, video_codec, height, hdr, hdr_format,
+                                ORDER BY {BEST_FILE_ORDER}) AS pick,
+                            container, video_codec,
+                            {STANDARD_HEIGHT} AS standard_height, hdr, hdr_format,
                             audio_streams
                      FROM files
                      WHERE item_id IN ({list})
                  )
                  SELECT item_id, n_files, total_bytes, container, video_codec,
-                        height, hdr, hdr_format, audio_streams
+                        standard_height, hdr, hdr_format, audio_streams
                  FROM ranked WHERE pick = 1"
             );
             super::trace_statement("item_media_facts", &sql);

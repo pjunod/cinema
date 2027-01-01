@@ -769,7 +769,7 @@ struct DvrRecordingsPanel: View {
             case .sharedLibraries: SharedLibrariesView()
             case .sharedLibrary(let library, let parent, let title): SharedLibraryItemsView(library: library, parent: parent, title: title)
             case .sharedItem(let reference, let library): SharedLibraryDetailView(reference: reference, library: library)
-            case .page: EmptyView() // Opened by the shell, never from a recording.
+            case .page, .customRow: EmptyView() // Opened from Home and the shell, never from a recording.
             }
         }
         #endif

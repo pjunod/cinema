@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 private final class ArtworkHTTP: URLProtocol {
     static var respond: ((URLRequest) throws -> (String, Data)?)!
-    static var stopped: (() -> Void)?
+    static var stopped: ((URLRequest) -> Void)?
     static var cacheKey: String?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -20,7 +20,7 @@ private final class ArtworkHTTP: URLProtocol {
             client?.urlProtocol(self, didLoad: data); client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
-    override func stopLoading() { Self.stopped?() }
+    override func stopLoading() { Self.stopped?(request) }
 }
 final class SharedArtworkTests: XCTestCase {
     private let source = SharedLibraryIdentity(importId: "11111111-1111-4111-8111-111111111111", serverId: "22222222-2222-4222-8222-222222222222", catalogueEpoch: "33333333-3333-4333-8333-333333333333", libraryId: "9007199254740993")
@@ -199,7 +199,8 @@ final class SharedArtworkTests: XCTestCase {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [ArtworkHTTP.self]
         let item = try await SharedLibraryClient(testTransport: URLSession(configuration: config)).detail(reference).item
         let subject = try XCTUnwrap(item.artworkSubject); let descriptor = try XCTUnwrap(subject.descriptor(backdrop: false))
-        ArtworkHTTP.stopped = { stopped.fulfill() }
+        // The detail request's own stop can arrive after its answer did.
+        ArtworkHTTP.stopped = { if $0.url?.path == self.url { stopped.fulfill() } }
         let before = SharedArtworkBudget.compressed.retainedBytes
         let task = Task { try await subject.read(descriptor) }
         await fulfillment(of: [started], timeout: 5)

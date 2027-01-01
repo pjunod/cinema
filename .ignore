@@ -15,6 +15,7 @@
 docs/**/evidence/
 benchmarks/evidence/
 docs/archive/
+formal/*/reviews/HISTORY.md
 docs/img/
 docs/mockups/
 **/*.tar.gz

@@ -79,9 +79,8 @@ class EncoreTouchPagesTest {
         rig.tap("Details")
         assertEquals(listOf("play 1", "open 1"), did)
         assertTrue(rig.shows("1 h 30 min left"))
-        // The featured title is not also the first card, and grouping is Settings' to change.
+        // The featured title is not also the first card.
         assertEquals(1, compose.onAllNodes(hasText("Harbor", substring = true)).fetchSemanticsNodes().size)
-        assertFalse(rig.shows("Group by"))
     }
 
     @Test fun aPhonesHomeResumesFromItsCard() = homeLeads()
@@ -183,7 +182,9 @@ class EncoreTouchPagesTest {
         }
         rig.tap("Night Ferry")
         rig.await("The title page")
-        compose.waitUntil(10_000) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); saved.isCompleted && !saved.isCancelled }
+        compose.waitUntil(UI_WAIT_MS) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); saved.isCompleted }
+        // A failed read is reported as itself, not as a wait that ran out.
+        kotlinx.coroutines.runBlocking { saved.await() }
         rig.back()
         assertTrue("the results stay", rig.shows("2 results"))
         rig.tap("Clear")
@@ -192,7 +193,7 @@ class EncoreTouchPagesTest {
         rig.await("2 results")
         rig.tap("Clear")
         rig.tap("Forget")
-        compose.waitUntil(10_000) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); !rig.shows("Recent searches") }
+        compose.waitUntil(UI_WAIT_MS) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); !rig.shows("Recent searches") }
         assertTrue(rig.shows("Search your library"))
     }
 

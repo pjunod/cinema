@@ -5138,10 +5138,45 @@ final class AppleClientTests: XCTestCase {
 
     func testTheLockScreenRoutesThroughTheContract() throws {
         let source = try playerControllerSource()
-        for input in ["routeRemote(.playPause)", "routeRemote(.skipBack)", "routeRemote(.skipForward)"] {
+        for input in [
+            "routeRemote(.playPause)",
+            "routeRemote(.skipBack, skipSeconds: seconds)",
+            "routeRemote(.skipForward, skipSeconds: seconds)",
+        ] {
             XCTAssertTrue(source.contains(input), "\(input) must go through the reducer")
         }
-        XCTAssertTrue(try playerViewSource().contains("controller.remoteInput = { input in"))
+        XCTAssertTrue(try playerViewSource().contains("controller.remoteInput = { input, skipSeconds in"))
+    }
+
+    func testASystemSkipMovesByTheIntervalItAskedFor() throws {
+        // "Rewind 30 seconds" is a skip command carrying 30. Both targets used
+        // to ignore the event and move a fixed 10.
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: 30), 30)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: 120), 120)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: nil), 10)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: 0), 10)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: -5), 10)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: .nan), 10)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: .infinity), 10)
+        XCTAssertEqual(RemoteSkipInterval.seconds(requested: 1e18), 86_400, "an absurd distance cannot overflow the film clock")
+
+        let source = try playerControllerSource()
+        for command in ["commands.skipBackwardCommand.addTarget", "commands.skipForwardCommand.addTarget"] {
+            let target = try XCTUnwrap(source.range(of: command), "remote command vanished: \(command)")
+            let targetEnd = try XCTUnwrap(
+                source.range(of: "remoteTargets.append", range: target.upperBound..<source.endIndex)
+            )
+            let slice = String(source[target.upperBound..<targetEnd.lowerBound])
+            XCTAssertTrue(
+                slice.contains("(event as? MPSkipIntervalCommandEvent)?.interval"),
+                "\(command) no longer reads the interval the command carries"
+            )
+            XCTAssertFalse(slice.contains("seconds: 10") || slice.contains("seconds: -10"),
+                           "\(command) moves a fixed distance again")
+        }
+        // The lock screen's route keeps the table's verdict and takes the distance.
+        let view = try playerViewSource()
+        XCTAssertTrue(view.contains("let seconds = skipSeconds ?? RemoteSkipInterval.buttonSeconds"))
     }
 
     func testTheServerStatusRowReadsServerStateRatherThanStalls() throws {
@@ -9616,7 +9651,7 @@ final class AppleClientTests: XCTestCase {
                 source: source, delivered: "dolby_vision",
                 displayHDR: true, reasons: [reason]
             ),
-            "Dolby Vision (rendering)"
+            "Dolby Vision (delivered)"
         )
         XCTAssertEqual(
             PlayerView.dynamicRangeSummary(
@@ -11452,7 +11487,6 @@ final class AppleClientTests: XCTestCase {
             HomeLayoutPolicy.topLevelTabs,
             ["Home", "Libraries", "Search", "Settings"]
         )
-        XCTAssertFalse(HomeLayoutPolicy.showsLibraryShelvesOnHome)
         XCTAssertLessThanOrEqual(LandscapeAccentPanelMetrics.fillOpacity, 0.06)
         XCTAssertLessThanOrEqual(LandscapeAccentPanelMetrics.strokeOpacity, 0.18)
         XCTAssertLessThanOrEqual(LandscapeAccentPanelMetrics.strokeWidth, 0.5)
@@ -11703,6 +11737,8 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(cardShelfMetadata(episode), "S4 E2  44m left")
         XCTAssertEqual(cardShelfMetadata(movie), "2025  115m left")
         XCTAssertEqual(resolutionLabel(movie.resolution), "4K")
+        XCTAssertEqual(resolutionLabel(1_440), "1440p")
+        XCTAssertEqual(resolutionLabel(width: 3_840, height: 1_600), "4K")
         XCTAssertFalse(cardShelfMetadata(movie).contains("4K"))
         XCTAssertFalse(cardShelfMetadata(episode).contains("TV"))
         XCTAssertFalse(cardShelfMetadata(movie).contains("Movies"))

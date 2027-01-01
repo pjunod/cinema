@@ -394,6 +394,10 @@ impl RollingCollection {
         .await;
         let Ok(Ok(_gate)) = drained else {
             // Nothing completes this output later: free its links now.
+            tracing::warn!(
+                target: "plurxd::vodserve",
+                "rolling retention abandoned: its last links did not land in time"
+            );
             self.refuse();
             return None;
         };

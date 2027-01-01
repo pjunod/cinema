@@ -63,6 +63,15 @@ enum EncorePlayerAbout {
         if travel >= 24 { return false }
         return open
     }
+
+    /// Up from the About handle is the focus engine's own move, and it lands
+    /// on whichever control is nearest. The shelf is left for the control the
+    /// viewer came from, as Back leaves it: this is where focus goes instead,
+    /// or nil when the engine's choice stands.
+    static func returning(from old: PlayerControl?, to new: PlayerControl?, opener: PlayerControl) -> PlayerControl? {
+        guard old?.isAboutControl == true, let new, new.isTransportControl, opener.isTransportControl, new != opener else { return nil }
+        return opener
+    }
 }
 
 #if os(tvOS)
@@ -93,6 +102,74 @@ struct EncoreAboutHandleStyle: ButtonStyle {
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isFocused)
                 .remoteNativeFocus(isFocused)
         }
+    }
+}
+
+/// Encore's About shelf (rendering `atv-player-about`). Its handle is the one
+/// thing under the transport, so Down from any control reaches it, and focus
+/// on it is what opens the shelf. Up, Select or Back returns to the control
+/// the viewer came from, which closes it.
+struct EncoreAboutShelf: View {
+    let text: EncorePlayerAbout.Words
+    var focus: FocusState<PlayerControl?>.Binding
+    /// Select on the handle: back to the control the viewer came from.
+    let back: () -> Void
+    /// Absent where the title's length is not known.
+    let startOver: (() -> Void)?
+
+    private var open: Bool { focus.wrappedValue?.isAboutControl == true }
+
+    /// The words take no focus, so the handle speaks them.
+    private var spoken: String {
+        [text.title, text.facts, text.synopsis].compactMap { $0 }.joined(separator: ". ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 8) {
+                Button(action: back) {
+                    Label("About", systemImage: open ? "chevron.compact.up" : "chevron.compact.down")
+                }
+                .focused(focus, equals: .about)
+                .accessibilityValue(open ? spoken : "")
+                .accessibilityIdentifier("player-about")
+                .accessibilityHint(open ? "Hides what this title is about" : "Shows what this title is about")
+                if open, let startOver {
+                    Button("Start over", action: startOver)
+                        .focused(focus, equals: .aboutStartOver)
+                        .accessibilityIdentifier("player-about-start-over")
+                }
+            }
+            .buttonStyle(EncoreAboutHandleStyle())
+            .padding(.leading, -24)
+            if open {
+                EncoreAboutShelfText(text: text)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .focusSection()
+        .padding(.top, 6)
+    }
+}
+
+/// The controls rise to make room for the shelf, over a deeper shade.
+struct EncoreAboutShade: ViewModifier {
+    let open: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .background(alignment: .bottom) {
+                if open {
+                    LinearGradient(colors: [.clear, .black.opacity(0.6), .black.opacity(0.78)], startPoint: .top, endPoint: .bottom)
+                        .padding(.horizontal, -200).padding(.top, -120).padding(.bottom, -200)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: open)
     }
 }
 
