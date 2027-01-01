@@ -26,6 +26,7 @@ import http.client
 import json
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -36,7 +37,7 @@ import urllib.request
 import zipfile
 import zlib
 
-from validation import mirror_guard, recipe_pins
+from validation import mirror_guard, recipe_pins, tv_journey_inputs as journeys
 from validation.apple_simulator_runtime import runtime_identifier
 from validation.main_preflight_adoption import (
     UNADOPTABLE, read_workflow, api_context, bind_event, commit_available, git, input_digest,
@@ -84,25 +85,18 @@ DEADLINE = None
 REPORT = Path('.main-preflight-receipts/native/receipt.json')
 COMMON = ['Makefile', '.gitattributes']
 CASE_TRANSCRIPT = 'validation/native_tv_transcript.py'
-# Reviewed project.yml resources; native fixture servers read bundled assets.
-# Exact build-specification hashes below bind this reviewed resource boundary.
-# Any spec change, including new quoted paths or build scripts, withholds reuse
-# until the boundary is reviewed again; this is not a generic YAML parser.
-APPLE_EXTERNAL_INPUTS = [
+# What the journeys run on: the Apple TV app, its Top Shelf extension and the
+# UI-test bundle, plus what generates, builds and runs them. Unit tests, their
+# fixtures and iPhone-only resources are in none of the three.
+JOURNEY_INPUTS = [*COMMON, journeys.PROJECT, *journeys.SWIFT, *journeys.BUNDLED, *journeys.SIGNED,
+                  journeys.RUNNER, 'scripts/build-number', 'validation/apple_simulator_runtime.py', CASE_TRANSCRIPT]
+# `make apple-build` compiles the iPhone app too, and adopting the whole family
+# stands in for that build as well.
+IPHONE_BUILD_INPUTS = ['clients/apple/iOS.entitlements', 'clients/apple/Resources/Assets.xcassets/**',
     'crates/plurxd/src/web/reader.js', 'crates/plurxd/src/web/offline-reader.js',
-    'crates/plurxd/src/web/offline-reader.html',
-    'crates/plurx-core/tests/fixtures/diagnostics-events-v1.json',
-    'crates/plurx-core/tests/fixtures/diagnostics-v1.json',
-    'crates/plurx-core/tests/fixtures/remote-control-v1.json',
-    'tests/contracts/channel-subject-wire.json', 'tests/contracts/native-api.json',
-    'tests/contracts/library-sort-cases.json',
-    'tests/playback/player-input-contract.json', 'tests/playback/playback-info-fields.json',
-    'tests/playback/playback-surface-contract.json', 'tests/playback/live-tv-guide-cases.json',
-    'tests/playback/live-tv-start-cases.json', 'tests/playback/pgs-overlay-cases.json',
-    'tests/playback/dvr-visibility-cases.json', 'tests/sharing/protocol-cases.json',
-    'tests/contracts/binge/**',
-    'crates/plurxd-media-core/src/subtitle_models/self-test.wav',
-]
+    'crates/plurxd/src/web/offline-reader.html']
+# The reviewed project.yml hash below binds these lists: a new source path, build
+# script or resource changes that file, and reuse stops until it is reviewed.
 BUILD_SPECS = {
     # The Makefile is pinned by recipe in validation/recipe-pins, not here.
     # Reviewed raw project spec with derived build numbers: the placeholder
@@ -124,9 +118,8 @@ BUILD_SPECS = {
     # entitlement on both, and a URL scheme. Every source is in-tree under
     # clients/apple; no package or outside path changes.
     # Binge adds the tests/contracts/binge fixture folder as a resource of the
-    # two Apple test targets (one folder entry each, read by the shared binge
-    # contract tests); it joins APPLE_EXTERNAL_INPUTS. No script, flag or
-    # package changes.
+    # two Apple unit-test targets (one folder entry each, read by the shared
+    # binge contract tests). No script, flag or package changes.
     # The Apple UI redesign gives plurx-iOSUITests the whole in-tree
     # UITests/Fixtures folder as its resource (was navigation.mp4 alone), so
     # the phone Live TV journey can serve the bundled live stream that
@@ -134,7 +127,7 @@ BUILD_SPECS = {
     # path changes.
     # On-device captions bundle one fixed speech clip, the self-test input,
     # from crates/plurxd-media-core into both app targets as a resource; it
-    # joins APPLE_EXTERNAL_INPUTS. No script, flag or package changes.
+    # joins the journey inputs. No script, flag or package changes.
     # Top Shelf declares arm64 in its Info.plist, which App Store Connect
     # requires. No script, flag, package or outside path changes.
     # Encore, a fourth layout: the two Apple TV journey schemes select the
@@ -159,9 +152,7 @@ FAMILY_SPECS = {
     'desktop_macos': ['Makefile', 'clients/server-tray/macos/Package.swift', 'clients/server-tray/macos/build'],
 }
 INPUTS = {
-    'tv_navigation': COMMON + ['clients/apple/**', 'scripts/apple-tv-navigation-test', 'scripts/build-number',
-        'validation/apple_simulator_runtime.py', CASE_TRANSCRIPT,
-        *APPLE_EXTERNAL_INPUTS],
+    'tv_navigation': JOURNEY_INPUTS + IPHONE_BUILD_INPUTS,
     'desktop_macos': COMMON + ['clients/server-tray/macos/**', 'LICENSE', 'VERSION', 'Cargo.toml',
         'docs/brand/export/icon*'],
 }
@@ -227,8 +218,15 @@ def build_specs(commit, family):
                 'Unreviewed native build specification: ' + path)
 
 
+@functools.lru_cache(maxsize=1 << 17)
+def is_input(path, patterns, ancestors=False):
+    """Depends on its arguments only: one plan asks it for every file of every origin."""
+    return any(matches_input(path, pattern) or (ancestors and pattern.startswith(path + '/'))
+               for pattern in patterns)
+
+
 def regular_inputs(commit, family):
-    patterns = INPUTS[family]
+    patterns = tuple(INPUTS[family])
     for row in git('ls-tree', '-r', '-z', commit).split('\0'):
         if not row:
             continue
@@ -236,16 +234,31 @@ def regular_inputs(commit, family):
         mode, kind, _ = header.split()
         # Also reject symlink/gitlink ancestors of a selected subtree: replacing
         # clients/apple itself with a link must not make its inputs disappear.
-        if any(matches_input(path, pattern) or pattern.startswith(path + '/')
-               for pattern in patterns):
+        if is_input(path, patterns, ancestors=True):
             require(mode in ('100644', '100755') and kind == 'blob',
                     'Native input closure contains a symlink/submodule: ' + path)
+
+
+def project_sources_exist(commit):
+    """Every path project.yml names, or `xcodegen generate` and the build fail.
+
+    That includes the unit tests' fixtures, whose contents are no journey input.
+    """
+    files = {row.split('\t', 1)[1] for row in git('ls-tree', '-r', '-z', commit).split('\0') if row}
+    folders = {str(parent) for path in files for parent in PurePosixPath(path).parents}
+    named = re.findall(r'(?m)^ +- path: (\S+)', show(commit, journeys.PROJECT).decode())
+    require(named, 'Native project names no sources')
+    for path in named:
+        path = posixpath.normpath('clients/apple/' + path)
+        require(path in files or path in folders, 'Native project source is missing: ' + path)
 
 
 def unchanged(commit, current, family):
     for source in (commit, current):
         build_specs(source, family)
         regular_inputs(source, family)
+    if family == 'tv_navigation':
+        project_sources_exist(current)
     row = {'inputs': INPUTS[family]}
     return input_digest(commit, row) == input_digest(current, row)
 
@@ -577,11 +590,23 @@ def remember_reads(api):
 def reusable_families(commit, current):
     """What this source might supply, by one diff: saves requests, proves nothing."""
     changed = [path for path in git('diff', '--name-only', '--no-renames', '-z', commit, current).split('\0') if path]
-    # A reviewed transition of these may still keep the journeys' passes.
-    reviewed = {*FIXTURE_TRANSITIONS, 'Makefile', 'scripts/apple-tv-navigation-test', CASE_TRANSCRIPT}
-    return [family for family, patterns in INPUTS.items()
-            if not any(matches_input(path, pattern) for path in changed for pattern in patterns
-                       if family != 'tv_navigation' or path not in reviewed)]
+    families = [family for family, patterns in INPUTS.items()
+                if not any(is_input(path, tuple(patterns)) for path in changed)]
+    if 'tv_navigation' in families:
+        return families
+    # Some journeys' passes may still stand when the whole family's do not.
+    changed = [path for path in changed if is_input(path, tuple(JOURNEY_INPUTS))]
+    reviewed = {*FIXTURE_TRANSITIONS, 'Makefile', journeys.RUNNER, CASE_TRANSCRIPT}
+    if all(path in reviewed or journeys.is_swift(path) for path in changed):
+        try:
+            if any(journeys.is_swift(path) for path in changed):
+                case_input_compatibility(commit, current)
+            families.insert(0, 'tv_navigation')
+        except UNADOPTABLE_NATIVE as error:
+            print(f'Own source {commit[:12]}: no journey kept — {reason(error)}')
+    else:
+        print(f'Own source {commit[:12]}: no journey kept — build inputs changed')
+    return families
 
 
 def own_artifacts(api, scope, current, run_id):
@@ -709,13 +734,6 @@ FIXTURE_TRANSITIONS = {
          '9530e646d9b979b1b9455aca7b324be1993c402ac23e775ee9384394d0cc113e'):
             {'TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession'},
     },
-    # The compact Settings XCTest waits for the iPad push to finish.
-    # The tvOS UI test target does not compile this file.
-    'clients/apple/Tests/MeridianTests.swift': {
-        ('bd404698b37be6c09e00f9cb661ebc2f0079b43b30aed363632b4a1cfb47c3cf',
-         '318345cf4c6b8a5399c7a92bf4e03e8b27fdffe44e18951fc09439ca194cba41'):
-            set(),
-    },
     'clients/apple/UITests/TVPlaybackNavigationTests.swift': {
         ('0e90a830af9e5705b7e2f1ea615ea0e9ff96686e43f03e57059cb842da68cde7',
          '92651eb74d6cf48769e29b92d048747dbbc6e5eb80c3d3f655be071609a369d1'):
@@ -733,21 +751,9 @@ FIXTURE_TRANSITIONS = {
 CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b0cd21d096278f2dbd9'
 # The same suite, selection, and simulator; reconcile named XCTest timeout
 # records alongside ordinary events using the pinned transcript parser.
-# Reviewed required-journey addition: Playback info topics, paging and Back
-# keep native focus. Selection, parsing and simulator are unchanged; the
-# Makefile pin already separates receipts from before this runner.
-# The hold menu, Top Shelf, title logo and Live TV picture size journeys are
-# the same kind of addition, and so are Encore's journeys, the Marquee
-# top-bar and row journeys, the empty-Home journeys and the two Standard
-# journeys its review asked for (41 to 58 required journeys), and the journey
-# that leaves a saved server nothing answers at (59).
-# Encore's shared title page adds two more, its shared player one and its
-# Channels five. Nothing else in the runner moves.
-# Reviewed required-journey additions: the five TVFocusNavigationTests journeys,
-# the one that presses the remote while the recording rule's options open, four
-# Encore Home and Libraries journeys and the Encore player's About journey (78
-# in all); selection, parsing and simulator are unchanged.
-CASE_RUNNER_SHA256 = '467d5bf27f1baae92be5b9152011beab523ea95a6992392b811c69a9db876491'
+# This digest leaves out the runner's REQUIRED list (runner_digest): adding a
+# journey does not change how the others are selected, run or recorded.
+CASE_RUNNER_SHA256 = '92130caecb11fb20f8f2ded07e863b2cd501ddc6818320320524d196381c9b9c'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing
@@ -758,46 +764,91 @@ CASE_MAKEFILE_TRANSITION = (
 )
 
 
+def show(commit, path):
+    return subprocess.check_output(['git', 'show', commit + ':' + path], timeout=10)
+
+
+def runner_digest(data):
+    """The runner's reviewed identity: its bytes without the journey list."""
+    whole = hashlib.sha256(data).hexdigest()
+    if whole in (BUILD_SPECS[journeys.RUNNER], CASE_PRE_TIMEOUT_RUNNER_SHA256):
+        return whole  # earlier versions, reviewed whole
+    try:
+        return hashlib.sha256(journeys.runner_shape(data)).hexdigest()
+    except (ValueError, SyntaxError):
+        return whole
+
+
+def journey_files(commit):
+    regular_inputs(commit, 'tv_navigation')
+    tree = {}
+    for row in git('ls-tree', '-r', '-z', commit).split('\0'):
+        if row:
+            header, path = row.split('\t', 1)
+            if is_input(path, tuple(JOURNEY_INPUTS)):
+                tree[path] = tuple(header.split())
+    return tree
+
+
+def swift_change(path, commit, current, old, now):
+    """The journeys one changed Swift file makes due; refuses when that is unknown."""
+    before, after = (show(source, path) if path in tree else None
+                     for source, tree in ((commit, old), (current, now)))
+    pair = tuple(hashlib.sha256(data or b'').hexdigest() for data in (before, after))
+    if pair in FIXTURE_TRANSITIONS.get(path, {}):
+        return FIXTURE_TRANSITIONS[path][pair]
+    if journeys.same_program(before, after):
+        return set()
+
+    def other_ui_tests():
+        for source, tree in ((commit, old), (current, now)):
+            for other in tree:
+                if other != path and other.startswith('clients/apple/UITests/') and other.endswith('.swift'):
+                    yield show(source, other)
+
+    name = journeys.changed_class(path, before, after, other_ui_tests)
+    require(name, 'Native input changed outside reviewed transitions: ' + path)
+    return {test for test in required_tests(commit) if test.startswith(name + '/')}
+
+
 def case_input_compatibility(commit, current):
-    """Compare every closure entry, allowing only exact reviewed byte pairs."""
-    files = []
-    for source in (commit, current):
-        regular_inputs(source, 'tv_navigation')
-        tree = {}
-        for row in git('ls-tree', '-r', '-z', source).split('\0'):
-            if row:
-                header, path = row.split('\t', 1)
-                if any(matches_input(path, pattern) for pattern in INPUTS['tv_navigation']):
-                    tree[path] = tuple(header.split())
-        files.append(tree)
-    old, now = files
+    """The journeys whose earlier passes a change of inputs makes due.
+
+    Refuses when any difference could reach a journey this cannot name.
+    """
+    old, now = journey_files(commit), journey_files(current)
     # The new runner's parser is checked against its reviewed hash below.
     # Earlier producers had no parser import and omit that path by design.
-    require(old.keys() - {CASE_TRANSCRIPT} == now.keys() - {CASE_TRANSCRIPT}, 'Native input names changed')
-    invalidated = set()
-    runner_path = 'scripts/apple-tv-navigation-test'
-    legacy_runner = BUILD_SPECS[runner_path]
-    allowed = dict(FIXTURE_TRANSITIONS)
-    allowed[runner_path] = {
-        (legacy_runner, CASE_PRE_TIMEOUT_RUNNER_SHA256),
-        (legacy_runner, CASE_RUNNER_SHA256),
+    changed = sorted(path for path in (old.keys() | now.keys()) - {CASE_TRANSCRIPT}
+                     if old.get(path) != now.get(path))
+    require(all(path in old and path in now or journeys.is_swift(path) for path in changed),
+            'Native input names changed')
+    runner = {
+        (BUILD_SPECS[journeys.RUNNER], CASE_PRE_TIMEOUT_RUNNER_SHA256),
+        (BUILD_SPECS[journeys.RUNNER], CASE_RUNNER_SHA256),
         (CASE_PRE_TIMEOUT_RUNNER_SHA256, CASE_RUNNER_SHA256),
+        (CASE_RUNNER_SHA256, CASE_RUNNER_SHA256),
     }
-    allowed['Makefile'] = {CASE_MAKEFILE_TRANSITION}
-    reviewed_makefile_change = False
-    for path in old.keys() - {CASE_TRANSCRIPT}:
-        if old[path] == now[path]:
-            continue
-        require(old[path][:2] == now[path][:2] and path in allowed,
+    invalidated, reviewed_makefile_change = set(), False
+    for path in changed:
+        require(path not in old or path not in now or old[path][:2] == now[path][:2],
                 'Native input changed outside reviewed transitions: ' + path)
-        pair = tuple(hashlib.sha256(subprocess.check_output(
-            ['git', 'show', source + ':' + path], timeout=10)).hexdigest()
-            for source in (commit, current))
-        require(pair in allowed[path], 'Unreviewed native input transition: ' + path)
-        if path == 'Makefile':
-            reviewed_makefile_change = True
-        if path in FIXTURE_TRANSITIONS:
-            invalidated.update(FIXTURE_TRANSITIONS[path][pair])
+        if journeys.is_swift(path):
+            invalidated |= swift_change(path, commit, current, old, now)
+        elif path == journeys.RUNNER:
+            pair = tuple(runner_digest(show(source, path)) for source in (commit, current))
+            require(pair in runner, 'Unreviewed native input transition: ' + path)
+        elif path == 'Makefile':
+            before, after = show(commit, path), show(current, path)
+            if (hashlib.sha256(before).hexdigest(), hashlib.sha256(after).hexdigest()) == CASE_MAKEFILE_TRANSITION:
+                reviewed_makefile_change = True
+            else:
+                # Every protected recipe and every global line, whose reviewed
+                # pins case_build_specs checks for both commits below.
+                require(recipe_pins.makefile_slices(before) == recipe_pins.makefile_slices(after),
+                        'Unreviewed native input transition: ' + path)
+        else:
+            raise ReceiptError('Native input changed outside reviewed transitions: ' + path)
     for source, tree in zip((commit, current), (old, now)):
         uses_transcript = case_build_specs(
             source, allow_previous_makefile=source == commit and reviewed_makefile_change)
@@ -815,7 +866,7 @@ def case_build_specs(commit, *, allow_previous_makefile=False):
                     'Unreviewed previous native Makefile')
             continue
         if path == 'scripts/apple-tv-navigation-test':
-            digest = hashlib.sha256(data).hexdigest()
+            digest = runner_digest(data)
             if digest == CASE_RUNNER_SHA256:
                 parser = subprocess.check_output(['git', 'show', commit + ':' + CASE_TRANSCRIPT], timeout=10)
                 require(hashlib.sha256(parser).hexdigest() in
@@ -885,7 +936,7 @@ def verify_tv_cases(receipt, log, commit):
                 and receipt.get('error') == 'Native named outcomes and result summary disagree'
                 and bool(interruptions), 'Native case inventory differs from original log')
         data = subprocess.check_output(['git', 'show', commit + ':scripts/apple-tv-navigation-test'], timeout=10)
-        runner = hashlib.sha256(data).hexdigest()
+        runner = runner_digest(data)
         termination = None in interruptions.values()
         compatible = runner == CASE_PRE_TIMEOUT_RUNNER_SHA256 and not termination
         if runner == CASE_RUNNER_SHA256 and termination:
