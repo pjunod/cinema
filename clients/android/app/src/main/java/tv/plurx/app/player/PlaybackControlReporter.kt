@@ -1054,8 +1054,8 @@ class PlaybackControlReporter private constructor(
         // loop, and `stop()` can only cancel the one it can see. `launch`
         // does not suspend, so holding the mutex across it is safe.
         var floor: Long? = null
-        val stale = mutex.withLock {
-            if (!admitAfterTerminalLocked(newest)) return@withLock null
+        mutex.withLock {
+            if (!admitAfterTerminalLocked(newest)) return@withLock
             reportingScope = scope
             pending = newest
             // This queued snapshot will be the next new request. A retry may
@@ -1063,12 +1063,10 @@ class PlaybackControlReporter private constructor(
             // floor. Returning it lets a replacement session retain ordering
             // even when disposing this reporter cancels the pump.
             floor = sequence + 1
-            if (inFlight) return@withLock null
-            val running = pump
+            if (inFlight) return@withLock
+            pump?.cancel()
             pump = scope.launch { run() }
-            running
         }
-        stale?.cancel()
         return floor
     }
 
@@ -1102,24 +1100,16 @@ class PlaybackControlReporter private constructor(
         followUp: PlaybackControlCapture? = null,
     ): Boolean {
         if (!value.snapshot.isValid || followUp?.snapshot?.isValid == false) return false
-        val stale = mutex.withLock {
+        mutex.withLock {
             if (stopped) return false
-            pump
-        }
-        stale?.cancel()
-        // Asserted after the cancel, not before it. The cancelled coroutine
-        // no longer writes anything — it re-throws — which also means it never
-        // reached its own `inFlight = false`, so the slot it was holding has to
-        // be reclaimed here or the exchange this method exists to send would
-        // wait behind a coroutine that no longer exists. `retryRequest` and the
-        // pacing floor go with it: a replay of the pre-teardown request would
-        // carry no acknowledgement, which is the one thing that had to go out.
-        //
-        // The new pump starts in the same critical section, after the value it
-        // is to send. Launched any earlier it can run first on another thread,
-        // find nothing waiting, and pace past the caller's whole deadline.
-        val replaced = mutex.withLock {
-            if (stopped) return false
+            // Cancelled here, under the lock: a replaced pump checks for that
+            // in each of its own critical sections, so from this point it can
+            // neither take the value below nor write over it. It never reaches
+            // its own `inFlight = false` either, so the slot it was holding is
+            // reclaimed here. `retryRequest` and the pacing floor go with it: a
+            // replay of the pre-teardown request would carry no
+            // acknowledgement, which is the one thing that had to go out.
+            pump?.cancel()
             inFlight = false
             retryRequest = null
             nextAllowedAt = 0L
@@ -1127,12 +1117,11 @@ class PlaybackControlReporter private constructor(
             settlementCapture = value
             settlementFollowUp = followUp
             settled = true
-            val running = pump
+            // The new pump starts after the value it is to send. Launched any
+            // earlier it can run first on another thread, find nothing
+            // waiting, and pace past the caller's whole deadline.
             pump = scope.launch { run() }
-            running
         }
-        // An urgent report may have woken another pump since the cancel.
-        if (replaced !== stale) replaced?.cancel()
         return true
     }
 
@@ -1170,6 +1159,9 @@ class PlaybackControlReporter private constructor(
             settlementCapture = null
             settlementFollowUp = null
             retryRequest = null
+            // The pump stopped here may be one an urgent report started since,
+            // inside its own exchange. Left set, this holds off the next one.
+            inFlight = false
             val running = pump
             pump = null
             running
@@ -1196,7 +1188,7 @@ class PlaybackControlReporter private constructor(
         while (currentCoroutineContext().isActive) {
             val cadence = bootstrap.nextExchangeMs
             val wait = mutex.withLock {
-                if (stopped) return
+                if (stopped || !currentCoroutineContext().isActive) return
                 if (!settled && pending == null && retryRequest == null) {
                     pending = newestCapture(null)
                 }
@@ -1212,7 +1204,7 @@ class PlaybackControlReporter private constructor(
             // two, [status] shows a reporter with nothing to send, and a
             // teardown polling it stops the exchange it is waiting for.
             val pendingRequest = mutex.withLock {
-                if (stopped) return
+                if (stopped || !currentCoroutineContext().isActive) return
                 nextRequestLocked()?.also {
                     nextAllowedAt = 0
                     lastStartedAt = now()
@@ -1308,10 +1300,10 @@ class PlaybackControlReporter private constructor(
         // `inFlight` is cleared only once whatever follows this answer is
         // queued, for the same reason it is set with the request.
         val response = outcome.getOrElse { failure ->
-            if (mutex.withLock { stopped }) return
+            if (mutex.withLock { stopped || !currentCoroutineContext().isActive }) return
             handle(failure, pendingRequest)
             // A cancelled pump was replaced, and the flag is its successor's.
-            if (currentCoroutineContext().isActive) mutex.withLock { inFlight = false }
+            mutex.withLock { if (currentCoroutineContext().isActive) inFlight = false }
             return
         }
         try {
@@ -1322,7 +1314,7 @@ class PlaybackControlReporter private constructor(
             return
         }
         mutex.withLock {
-            if (stopped) return
+            if (stopped || !currentCoroutineContext().isActive) return
             retryRequest = null
             request.capabilities?.let { acceptedCapabilities = it }
             acceptedSequence = maxOf(acceptedSequence, response.acceptedSequence)
@@ -1429,6 +1421,7 @@ class PlaybackControlReporter private constructor(
         val code = transport?.code
         if (status == 409 && code == "owner_changed") {
             val adopted = mutex.withLock {
+                if (!currentCoroutineContext().isActive) return
                 if (!adoptNewOwnerLocked(transport)) {
                     false
                 } else {
@@ -1459,7 +1452,7 @@ class PlaybackControlReporter private constructor(
         }
         val fallback = if (retryableControl) 500L else bootstrap.nextExchangeMs
         mutex.withLock {
-            if (stopped) return
+            if (stopped || !currentCoroutineContext().isActive) return
             retryRequest = pendingRequest
             nextAllowedAt = now() + retryDelay(transport, fallback)
         }
