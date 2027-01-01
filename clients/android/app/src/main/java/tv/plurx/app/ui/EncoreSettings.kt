@@ -56,6 +56,7 @@ import tv.plurx.app.data.PlaybackQuality
 import tv.plurx.app.data.PosterSize
 import tv.plurx.app.data.SubtitleReadiness
 import tv.plurx.app.data.ThemeId
+import tv.plurx.app.data.TabletNavigation
 import tv.plurx.app.data.ViewerLayout
 import tv.plurx.app.data.ViewerPreferences
 import tv.plurx.app.diagnostics.openDiagnosticReport
@@ -207,6 +208,7 @@ internal fun SettingsPane(state: SettingsState, category: SettingsCategory, pane
         SettingsCategory.Appearance -> {
             SettingsGroup("Look") {
                 Choice(pane, "Layout", "How Cinema is arranged on $device", preferences.layout, ViewerLayout.entries, { it.label }, vm::setLayout)
+                if (tabletNavigationOffered(preferences.layout)) Choice(pane, "Navigation", "Where the menu sits", preferences.tabletNavigation, TabletNavigation.entries, { it.label }, vm::setTabletNavigation)
                 Choice(pane, "Theme", "Colours", preferences.theme, ThemeId.entries, { it.label }, vm::setTheme)
                 if (touch) TouchSegments(pane, "Appearance", "Light or dark", preferences.appearance, listOf(Appearance.Dark, Appearance.Light, Appearance.System), { if (it == Appearance.System) "System" else it.label }, vm::setAppearance)
                 else Choice(pane, "Appearance", "Light or dark", preferences.appearance, Appearance.entries, { it.label }, vm::setAppearance)

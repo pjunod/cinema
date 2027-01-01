@@ -143,7 +143,7 @@ function nativeHoldHarness({origin=0,rate=1,runway=40}={}){
   function frame(element,time,display,count){
     const entry=element.callbacks.entries().next().value;assert.ok(entry,"frame observer remains armed");
     element.callbacks.delete(entry[0]);element.currentTime=time;
-    entry[1](now,{mediaTime:time,expectedDisplayTime:display,presentedFrames:count});
+    entry[1](display,{mediaTime:time,expectedDisplayTime:display,presentedFrames:count});
   }
   return {ctx,player,state,incumbent,spare,timers,logs,failed,exposed,seeks,
     start(){ctx.notePreparedBuffer(player,state);},

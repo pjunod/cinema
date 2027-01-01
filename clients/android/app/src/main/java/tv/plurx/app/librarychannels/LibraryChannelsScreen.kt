@@ -225,13 +225,18 @@ private fun LibraryChannelPlayerPane(
 
 /** The channel's picture, wherever a layout puts it; it claims the window for HDR itself. */
 @Composable
-internal fun LibraryChannelPicture(controller: LibraryChannelPlayer) {
+internal fun LibraryChannelPicture(
+    controller: LibraryChannelPlayer,
+    /** It changes size where it is, as LiveTvPlayerSurface does (androidx/media#1237). */
+    resizes: Boolean = false,
+) {
     HdrPicture(controller.player)
     AndroidView(
         factory = { context ->
             PlayerView(context).apply {
                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                 useController = false
+                if (resizes) setEnableComposeSurfaceSyncWorkaround(true)
                 player = controller.player
             }
         },

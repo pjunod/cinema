@@ -315,12 +315,8 @@ function continuousQualityBoundCatalog(catalog,family){
   }));
   return catalog.map(row=>costs.has(row.id)?{...row,peak_bps:costs.get(row.id)}:row);
 }
-async function openContinuousQualitySession(fileId,body,player,signal,restartSessionId=null){
-  if(!player||(player.sessionId&&!(player.sessionId===restartSessionId&&player.continuousQualityBootstrap))
-    ||player.libraryChannel||body.transport!=='hlsjs'||body.split_audio===false
-    ||body.copy===true||body.hdr10===true||body.subtitle_burn!=null||!body.caps
-    ||!window.Hls||!Hls.isSupported())return null;
-  if(playbackControlSelection(player).quality.mode==='original')return null;
+// The family one start asks for, or null when it keeps the ordinary create.
+async function planContinuousQualityStart(fileId,body,player,signal){
   let catalog;
   try{catalog=await api(`/files/${fileId}/hls/continuous-candidates`,{method:'POST',body:{version:1,start:body},signal});}
   catch(error){if(error.status===404||error.status===405)return null;throw error;}
@@ -337,15 +333,29 @@ async function openContinuousQualitySession(fileId,body,player,signal,restartSes
   selection.quality=selection.quality.mode==='manual'?{mode:'manual',height:candidate.target_height}:
     {mode:'auto',height:candidate.target_height,candidate_id:candidate.id};
   const start={...body,intent:qualityMediaIntent(player,selection,true),quality_auto:selection.quality.mode==='auto'};
-  const attemptKey=body.request_id;
+  return {catalog,candidate,pair,selection,start,generation:continuousQualityNewIdentity()};
+}
+async function openContinuousQualitySession(fileId,body,player,signal,restartSessionId=null){
+  if(!player||(player.sessionId&&!(player.sessionId===restartSessionId&&player.continuousQualityBootstrap))
+    ||player.libraryChannel||body.transport!=='hlsjs'||body.split_audio===false
+    ||body.copy===true||body.hdr10===true||body.subtitle_burn!=null||!body.caps
+    ||!window.Hls||!Hls.isSupported())return null;
+  if(playbackControlSelection(player).quality.mode==='original')return null;
+  // The server ties a request id to its first request. A retry repeats that
+  // request exactly: a catalog read again could name another pair, and the
+  // family already made for this id would be refused instead of handed over.
   const attempts=player.continuousQualityStarts||(player.continuousQualityStarts=new Map());
-  if(!attempts.has(attemptKey)){
+  let attempt=attempts.get(body.request_id);
+  if(!attempt){
+    attempt=await planContinuousQualityStart(fileId,body,player,signal);
+    if(!attempt)return null;
     if(attempts.size>=16)attempts.delete(attempts.keys().next().value);
-    attempts.set(attemptKey,continuousQualityNewIdentity());
+    attempts.set(body.request_id,attempt);
   }
+  const {catalog,candidate,pair,selection,start}=attempt;
   let response;
   try{response=await api(`/files/${fileId}/hls/continuous-sessions`,{method:'POST',signal,
-    body:{version:2,controlled:true,family_generation:attempts.get(attemptKey),...pair,start}});}
+    body:{version:2,controlled:true,family_generation:attempt.generation,...pair,start}});}
   catch(error){if(error.status===404||error.status===405)return null;throw error;}
   const playback=response?.playback,bootstrap=response?.quality;
   try{

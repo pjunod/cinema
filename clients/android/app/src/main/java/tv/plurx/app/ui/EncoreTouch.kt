@@ -162,7 +162,7 @@ internal fun EncoreHeading(text: String, modifier: Modifier = Modifier) = Text(
  * take the row scrolls, so no label is ever cut. [shown] is kept in sight.
  */
 @Composable
-internal fun EncoreFitRow(modifier: Modifier = Modifier, gap: Dp = 0.dp, shown: Int = 0, content: @Composable () -> Unit) = BoxWithConstraints(modifier) {
+private fun EncoreFitRow(modifier: Modifier = Modifier, shown: Int = 0, content: @Composable () -> Unit) = BoxWithConstraints(modifier) {
     val room = constraints.maxWidth
     val scroll = rememberScrollState()
     // Where the middle of the shown one is, from the start of the row.
@@ -171,19 +171,18 @@ internal fun EncoreFitRow(modifier: Modifier = Modifier, gap: Dp = 0.dp, shown: 
         if (scroll.maxValue in 1 until Int.MAX_VALUE) scroll.scrollTo((middle - room / 2).coerceIn(0, scroll.maxValue))
     }
     Layout(content, Modifier.horizontalScroll(scroll)) { parts, limits ->
-        val space = gap.roundToPx()
         val wanted = parts.map { it.maxIntrinsicWidth(limits.maxHeight) }
-        val free = if (room == Constraints.Infinity) (wanted.maxOrNull() ?: 0) * parts.size else room - space * (parts.size - 1).coerceAtLeast(0)
+        val free = if (room == Constraints.Infinity) (wanted.maxOrNull() ?: 0) * parts.size else room
         val spare = ((free - wanted.sum()) / parts.size.coerceAtLeast(1)).coerceAtLeast(0)
         val equal = (wanted.maxOrNull() ?: 0) * parts.size <= free
         val placed = parts.mapIndexed { index, part ->
             val width = if (equal) free / parts.size else wanted[index] + spare
             part.measure(Constraints(width, width, limits.minHeight, limits.maxHeight))
         }
-        middle = placed.getOrNull(shown)?.let { part -> placed.take(shown).sumOf { it.width + space } + part.width / 2 } ?: 0
-        layout(placed.sumOf { it.width } + space * (placed.size - 1).coerceAtLeast(0), placed.maxOfOrNull { it.height } ?: 0) {
+        middle = placed.getOrNull(shown)?.let { part -> placed.take(shown).sumOf { it.width } + part.width / 2 } ?: 0
+        layout(placed.sumOf { it.width }, placed.maxOfOrNull { it.height } ?: 0) {
             var x = 0
-            placed.forEach { it.placeRelative(x, 0); x += it.width + space }
+            placed.forEach { it.placeRelative(x, 0); x += it.width }
         }
     }
 }

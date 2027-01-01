@@ -45,6 +45,28 @@ class FixtureListenerIsolationTests(unittest.TestCase):
             self.assertTrue(all(port > 0 for port in ports))
             self.assertEqual(ports[-1], fixture.jellyfin_port)
 
+    def test_the_kernel_cannot_lend_a_fixture_port_to_an_outgoing_connection(self):
+        harness = runpy.run_path(str(ROOT / "scripts/ui-baseline"), run_name="listener_fixture_test")
+        first_outgoing = 32768  # Linux; macOS starts at 49152
+        default = harness["parse_args"](["--self-host"]).port
+        self.assertNotIn(32514, harness["FIXTURE_PORTS"], "reader-browser's probe port")
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            for preferred in (0, default, occupied.getsockname()[1]):
+                ports = harness["free_ports"](preferred, 4)
+                self.assertEqual(len(set(ports)), 4)
+                self.assertLess(max(ports), first_outgoing)
+
+    def test_a_daemon_that_exits_at_boot_says_why_in_the_failure(self):
+        harness = runpy.run_path(str(ROOT / "scripts/ui-baseline"), run_name="listener_fixture_test")
+        with tempfile.TemporaryDirectory() as output:
+            fixture = harness["SelfHost"](harness["parse_args"](
+                ["--self-host", "--out", output, "--server-bin", "/bin/cat"]))
+            fixture.root.mkdir(parents=True)
+            with self.assertRaises(harness["Fail"]) as failure:
+                fixture.spawn()
+        self.assertRegex(str(failure.exception), r"plurxd exited \d+; the end of .*plurxd\.log:\n.*option")
+
 
 if __name__ == "__main__":
     unittest.main()
