@@ -152,7 +152,19 @@ jobs:
         run: |
           python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV" ||
             python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      # The source is a submitted commit, which can be older than the action. The
+      # image holds the toolchain then too.
+      - name: Select the pinned Rust toolchain
+        shell: bash
+        run: |
+          setup=.github/actions/rust-toolchain/setup.sh
+          if [ -f "$setup" ]; then
+            bash "$setup"
+          else
+            RUSTUP_AUTO_INSTALL=0 rustc +1.97.1 --version ||
+              rustup toolchain install 1.97.1 --profile minimal --no-self-update
+            echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+          fi
       - uses: ./.github/actions/rust-native-deps
         with:
           desktop: "true"

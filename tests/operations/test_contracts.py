@@ -2598,7 +2598,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("needs.scope.outputs.measure_coverage == 'true'", measure)
         self.assertIn("scripts/unit-coverage --qualification", measure)
         # Coverage selects the cache on the host before launching the pinned image.
-        self.assertLess(measure.index("rust-toolchain@"), measure.index("uses: ./.github/actions/cargo-cache"))
+        self.assertLess(measure.index("actions/rust-toolchain\n"), measure.index("uses: ./.github/actions/cargo-cache"))
         self.assertIn('lane: coverage', measure)
         image_digest = re.search(r"plurx-ci@sha256:[0-9a-f]{64}", jobs["check"])[0]
         self.assertIn(image_digest, measure)
@@ -4789,7 +4789,7 @@ assert.equal(context.ACT_TIMER, null);
             self.assertIn(
                 "runs-on: [ci-nonvoter-store]", job
             )
-            self.assertIn("rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5", job)
+            self.assertIn("uses: ./.github/actions/rust-toolchain\n", job)
             self.assertNotIn("persistent-eligible", job)
             self.assertIn("uses: ./.github/actions/cargo-cache-finalize", job)
         self.assertEqual(
@@ -5606,8 +5606,7 @@ assert.equal(context.ACT_TIMER, null);
         )
         for name in ("workspace", "fuzz", "scheduled"):
             self.assertIn(
-                "uses: https://github.com/dtolnay/rust-toolchain@"
-                "4716b85f2fac3e324e64fa2810f6b5c3905760a5",
+                "uses: ./.github/actions/rust-toolchain\n",
                 audit_jobs[name],
                 f"rust-audit:{name} does not provision the pinned Cargo toolchain",
             )
@@ -6309,7 +6308,7 @@ assert.equal(context.ACT_TIMER, null);
                 dependency += '        with:\n          desktop: "true"\n'
             self.assertIn(dependency, block, f"{relative}:{name}")
             self.assertLess(
-                block.index("rust-toolchain@"), block.index(dependency), f"{relative}:{name}"
+                block.index("actions/rust-toolchain"), block.index(dependency), f"{relative}:{name}"
             )
 
     def test_workflows_have_no_hosted_runner_escape(self):
@@ -6690,7 +6689,7 @@ assert.equal(context.ACT_TIMER, null);
                 continue
             # The image is also the environment of the general lane's policy,
             # scope and verdict jobs; those compile nothing.
-            if "rust-toolchain@" not in block:
+            if "actions/rust-toolchain" not in block:
                 continue
             with self.subTest(job=name):
                 dependency = "uses: ./.github/actions/rust-native-deps"
