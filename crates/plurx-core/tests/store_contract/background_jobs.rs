@@ -1098,6 +1098,123 @@ async fn an_index_repair_that_expired_in_the_queue_is_asked_for_again() {
 }
 
 #[tokio::test]
+async fn the_last_fragment_copy_is_kept_while_another_node_is_owed_it() {
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "owed-fragment-copy").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let (source, pipeline) = ("a".repeat(64), "b".repeat(64));
+        let cache_key = plurx_core::store::cluster_fragment_index_key(
+            file_id, file.size, file.mtime, &source, &pipeline,
+        )
+        .expect("key");
+        let id = uuid::Uuid::new_v4().to_string();
+        store
+            .enqueue_job(EnqueueJob {
+                id: id.clone(),
+                payload: JobPayload::FragmentIndexBuild {
+                    file_id,
+                    source_generation: cache_key.clone(),
+                    source_size: file.size,
+                    source_mtime: file.mtime,
+                    source_sha256: source.clone(),
+                    cache_key: cache_key.clone(),
+                    pipeline_digest: pipeline.clone(),
+                },
+                dedupe_key: format!("fragment:{cache_key}"),
+                priority: 2,
+                not_before_ms: 1_000,
+                now_ms: 1_000,
+                request: JobRequest {
+                    scope: "user:1".into(),
+                    request_id: "owed".into(),
+                    request_digest: "c".repeat(64),
+                    consumer_kind: "analysis".into(),
+                    consumer_ref: "owed".into(),
+                    target_node_id: Some("node-b".into()),
+                    deadline_ms: Some(5_000),
+                    retain_identity: false,
+                },
+            })
+            .await
+            .expect("enqueue");
+        let ClaimOutcome::Claimed { job } = store
+            .claim_job(ClaimJob {
+                job_id: id,
+                expected_revision: 0,
+                node_id: "node-a".into(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::FragmentIndexBuild,
+                payload_version: 1,
+                now_ms: 1_001,
+                dispatched_at_ms: 1_001,
+            })
+            .await
+            .expect("claim")
+        else {
+            panic!("{backend}: build not claimed")
+        };
+        let published = store
+            .publish_fragment_job(PublishFragmentJob {
+                token: job.token.expect("token"),
+                artifact: plurx_core::store::ClusterFragmentIndexArtifact {
+                    cache_key: cache_key.clone(),
+                    file_id,
+                    source_size: file.size,
+                    source_mtime: file.mtime,
+                    source_sha256: source,
+                    pipeline_sha256: pipeline,
+                    blob_sha256: "d".repeat(64),
+                    bytes: 100,
+                    built_by_node_id: "node-a".into(),
+                    built_at_ms: 1_002,
+                },
+                now_ms: 1_002,
+            })
+            .await
+            .expect("publish");
+        assert!(matches!(published, JobPublishOutcome::Published { .. }));
+        let owed = |node: &'static str, now_ms: i64| {
+            let store = store.clone();
+            async move {
+                store
+                    .owed_cluster_fragment_index_copies(node, now_ms)
+                    .await
+                    .expect("owed copies")
+            }
+        };
+        let holder = |node: &str| plurx_core::store::ClusterFragmentIndexLocation {
+            cache_key: cache_key.clone(),
+            node_id: node.into(),
+            bytes: 100,
+            verified_at_ms: 1_002,
+            last_seen_at_ms: 1_002,
+        };
+        let kept = [cache_key.clone()];
+        assert_eq!(owed("node-a", 2_000).await, kept, "{backend}: last copy");
+        assert!(owed("node-b", 2_000).await.is_empty(), "{backend}: no copy");
+        assert!(
+            owed("node-a", 5_001).await.is_empty(),
+            "{backend}: nobody waits past the deadline"
+        );
+        store
+            .put_cluster_fragment_index_location(&holder("node-c"))
+            .await
+            .expect("second holder");
+        assert!(
+            owed("node-a", 2_000).await.is_empty(),
+            "{backend}: another node can supply it"
+        );
+        store
+            .forget_cluster_fragment_index_location(&cache_key, "node-a")
+            .await
+            .expect("evicted");
+        assert_eq!(owed("node-c", 2_000).await, kept, "{backend}: now the last");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn background_jobs_fragment_targets_share_claims_and_keep_domain_history() {
     for_each_backend(|store, backend| async move {
         let (_, file_id) = seed_file(&store, "durable-fragment-domain").await;
@@ -3640,7 +3757,8 @@ async fn a_hand_back_waiting_for_a_holder_names_the_holder_it_waits_for() {
 
 /// A title turn's settled hand-back is no refusal: the node stored its
 /// verdict (or had none due) and the job waits for its own work, however
-/// often one node repeats it. A deferral under another code twice in a row
+/// often one node repeats it. Nor is a delivery that its own node could not
+/// store yet. A deferral under another code twice in a row
 /// on one node is still shown as turned down.
 #[tokio::test]
 async fn a_settled_title_hand_back_is_not_shown_as_turned_down() {
@@ -3659,6 +3777,7 @@ async fn a_settled_title_hand_back_is_not_shown_as_turned_down() {
         let mut now_ms = 2_000_i64;
         for (code, blocked) in [
             ("title_qualification_continuation", None),
+            ("artifact_delivery_failed", None),
             // The render slot was taken, which another try finds free.
             ("fel_measurement_busy", None),
             // The turn was stopped for other work, which says as little.

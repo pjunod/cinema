@@ -9,6 +9,9 @@ use super::background_jobs::{EnqueueJob, JobPayload, JobRequest};
 use super::{AnalysisRequest, NewClusterFragmentIndexJob};
 use crate::error::StoreError;
 
+/// One repair build is admitted per artifact in each clock-aligned window.
+pub const FRAGMENT_REPAIR_WINDOW_MS: i64 = 3_600_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnqueueFragmentJob {
     pub job: NewClusterFragmentIndexJob,
@@ -92,7 +95,11 @@ pub(super) fn prepare(input: &EnqueueFragmentJob) -> Result<(EnqueueJob, String)
                 // A successful repair receipt must not suppress a later loss
                 // of the same immutable bytes for the full receipt lifetime.
                 // One automatic repair cycle per target/hour bounds churn.
-                format!("{}:{}", job.cache_key, input.now_ms / 3_600_000)
+                format!(
+                    "{}:{}",
+                    job.cache_key,
+                    input.now_ms / FRAGMENT_REPAIR_WINDOW_MS
+                )
             } else {
                 job.cache_key.clone()
             },
@@ -129,10 +136,10 @@ pub(super) fn prepare(input: &EnqueueFragmentJob) -> Result<(EnqueueJob, String)
             deadline_ms: if retain_identity {
                 None
             } else if input.repair {
-                // Two of the hours its request is named by: a copy that is
-                // still waiting asks under the next hour's name before this
-                // one ends, so the build keeps its place in the queue.
-                Some(input.now_ms.saturating_add(7_200_000))
+                // Two of the windows its request is named by: a copy that is
+                // still waiting asks under the next one's name before this
+                // request ends, so the build keeps its place in the queue.
+                Some(input.now_ms.saturating_add(2 * FRAGMENT_REPAIR_WINDOW_MS))
             } else {
                 Some(input.now_ms.saturating_add(86_400_000))
             },

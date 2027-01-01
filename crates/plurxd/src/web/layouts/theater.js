@@ -13,7 +13,7 @@
 // What this file deliberately does NOT contain, same as the two drops before
 // it: a card renderer, a rail renderer, a grid renderer, an escape function,
 // or a fetch. Every view here is a composition of shipped helpers — card(),
-// rail(), grid(), comingCard(), installBannerHtml(), groupToggleHtml(),
+// rail(), grid(), comingCard(), installBannerHtml(),
 // specBadges(), specBlock(), unprobedNote(), episodeRow(), watchControls(),
 // pageHead(), artHtml(), photoUrl(), progressPct(), watchLine(), fmtDur(),
 // fmtDate(), endsAt(), esc(), tok(). Larger posters and hover captions are CSS
@@ -69,7 +69,7 @@ function theaterNavItems(active){
   // library. Home means the home page.
   const homeOn = active==="home" && (hash==="#/"||hash==="#"||hash==="");
   const items=[{tab:"home", href:"#/", label:"Home", on:homeOn},
-               {tab:"shared", href:"#/shared", label:"Shared libraries", on:active==="shared"},
+               {tab:"libraries", href:"#/libraries", label:"Libraries", on:active==="libraries"},
                {tab:"live-tv", href:"#/live-tv", label:"Live TV", on:active==="live-tv"},
                {tab:"recordings", href:"#/recordings", label:"Recordings", on:active==="recordings"},
                {tab:"library-channels", href:"#/library-channels", label:"Library channels", on:active==="library-channels"},
@@ -230,7 +230,6 @@ function theaterHeroHtml(pick){
 
 // Each Home layout retains its original composition and asynchronous regions.
 function theaterHomeBody(p){
-  const hub=k=>(p.hubs&&p.hubs[k])||[];
   const pick=theaterHeroPick(p);
   // The hero is emitted FIRST and outside .th-rails: styles.css cancels main's
   // gutter and lead padding on it so it runs full-bleed under the fixed bar.
@@ -238,36 +237,13 @@ function theaterHomeBody(p){
   // simply starts with the install banner — the empty-continue-hub and
   // empty-server paths are the same code path, not a special case.
   let hero = pick ? theaterHeroHtml(pick) : "";
-  // Shelves, Coming soon and custom rows come from homeRegions() in the
-  // reader's chosen order (CUSTOM-TAGS-PLAN.md §2.2); previews stay per layout.
-  let previews="";
-  if(p.previewsPending){
-    previews+=`<div class="empty">Loading library previews…</div>`;
-  }else if(p.previewsError){
-    previews+=`<div class="empty">Library previews are unavailable right now.</div>`;
-  }else if(p.libs.length){
-    previews+=groupToggleHtml(p.group);
-    for(const s of p.sections){
-      const count=s.total==null?"preview unavailable":`view all (${esc(String(s.total))})`;
-      const head=`${esc(s.name)} <a class="muted" style="font-size:12px" href="${esc(s.href)}">· ${count}</a>`;
-      // Two cases still take a grid rather than a rail, both inherited from
-      // the catalog drop's reasoning. An EMPTY section, because rail() on an
-      // empty row renders a heading over nothing while grid([]) renders the
-      // "Nothing here yet." card the rest of the app uses; and any section
-      // holding PHOTOS, because grid() is what populates PHOTO_SET and
-      // without it the lightbox opens on one picture and cannot page to the
-      // next.
-      const photos=s.items.some(i=>i.kind==="photo");
-      previews += (!s.items.length||photos)
-        ? `<h2 class="section">${head}</h2>${grid(s.items)}`
-        : rail(head, s.items.map(i=>card(i)).join(""));
-      if(s.unavailable) previews+=`<div class="hint">Some library previews are unavailable right now.</div>`;
-    }
-  } else {
-    previews+=`<div class="empty">No libraries yet.${ME&&ME.is_admin?' Add one in <a href="#/settings/libraries">Settings</a>.':""}</div>`;
-  }
   return `<div data-home-region="hubs" data-home-slot="hero">${hero}</div>`+
-    `<div class="th-rails">${homeRegions(p,previews)}</div>`;
+    `<div class="th-rails">${homeRegions(p,theaterLibraryRow)}</div>`;
+}
+function theaterLibraryRow(s){
+  const head=`${s.title} <a class="muted" style="font-size:12px" href="${esc(s.href)}">· view all${s.total==null?"":` (${esc(String(s.total))})`}</a>`;
+  // Photos take a grid, as in catalog: grid() is what populates PHOTO_SET.
+  return s.photos?`<h2 class="section">${head}</h2>${s.wall()}`:rail(head,s.cards());
 }
 // ---------------------------------------------------------------------------
 // 4. Library — shell only (items and count are inherited from classic)

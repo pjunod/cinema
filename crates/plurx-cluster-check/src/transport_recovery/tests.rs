@@ -1486,6 +1486,12 @@ fn a_thread_rise_that_stops_is_still_a_leak() {
             5..=17 => 14,
             _ => 18,
         }),
+        ("run 23039's learner", &|cycle| match cycle {
+            0..=1 => 12_u64,
+            2 => 10,
+            3..=17 => 13,
+            _ => 14,
+        }),
         ("one thread every third recovery", &|cycle| {
             17 + u64::from(cycle / 3)
         }),

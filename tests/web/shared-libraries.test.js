@@ -13,7 +13,9 @@ function harness(read,absent=[]){
  const context=vm.createContext({TextDecoder,Uint8Array,URLSearchParams,URL,AbortController,AUTH_GENERATION:1,PAGE_RENDER_GENERATION:1,TOKEN:"login-a",API:"/api/v1",location:{hash:"#/shared",href:"https://b.test/#/shared"},
   PLAYBACK_FILE_UUID:/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,HTMLButtonElement:class{},
   esc:v=>String(v).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),fmtDur:String,fmtSize:String,langName:String,
-  api:async(path)=>{requests.push(path);const response=await read(path);Object.defineProperty(response,"url",{value:new URL("/api/v1"+path,"https://b.test").href});return response;},layoutChrome(){},setPagePhase(){},
+  featureVisible:()=>true,
+  // The Libraries page's local section has its own test; here there is none.
+  api:async(path)=>{if(path==="/home/previews")return {libraries:[]};requests.push(path);const response=await read(path);Object.defineProperty(response,"url",{value:new URL("/api/v1"+path,"https://b.test").href});return response;},layoutChrome(){},setPagePhase(){},
   document:{getElementById(id){if(absent.includes(id))return null;if(!elements.has(id))elements.set(id,{innerHTML:"",dataset:{},value:"",textContent:"",hidden:false,more:null,querySelector(){return this.more;},querySelectorAll(){return [];},insertAdjacentHTML(where,html){this.innerHTML+=html;},appendChild(button){this.more=button;button.remove=()=>{this.more=null;};}});return elements.get(id);},createElement(){return {dataset:{}};}}
  });
  vm.runInContext(artworkSource,context);
@@ -308,7 +310,7 @@ test("a library page with sorts and a total shows the Sort select and the item c
  assert.match(bar,/id="shared-search"/);assert.match(bar,/id="shared-query"[^>]*value="x"/);assert.match(bar,/Search this library/);
  assert.equal(fixture.elements.get("libcount").textContent,"412 items");
  const page=fixture.elements.get("shared-catalogue").innerHTML;
- assert.match(page,/phtitle">Movies<span class="pill acc sx-src">Anna/);assert.match(page,/Home/);assert.match(page,/Shared libraries/);
+ assert.match(page,/phtitle">Movies<span class="pill acc sx-src">Anna/);assert.match(page,/Home/);assert.match(page,/href="#\/libraries">Libraries</);
  assert.match(fixture.elements.get("shared-items").innerHTML,/class="t">One/);
 });
 test("a v1 Source that lists only title sorting and gives no total hides the Sort select and counts what it loaded",async()=>{
@@ -345,12 +347,12 @@ test("cards use the local format with resolution badge, watched mark and progres
 });
 test("the item page offers Resume and Start over when partly watched and disables Play when not deliverable",()=>{
  const f=harness(),file={file_id:"7",reference:{item:ref,file_id:"7"},duration_ms:7200000,height:2160,width:3840,video_codec:"hevc"};
- const trail={source:"Anna",crumbs:[{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{href:"#/shared/library/x",label:"Movies"},{label:"Film"}]};
+ const trail={source:"Anna",crumbs:[{href:"#/",label:"Home"},{href:"#/libraries",label:"Libraries"},{href:"#/shared/library/x",label:"Movies"},{label:"Film"}]};
  const make=(watch,status="available",files=[file])=>f.h.detail({item:{source:"shared",reference:ref,title:"Film",kind:"movie"},files,delivery_status:status,watch},ref,null,trail);
  const resume=make({position_ms:600000,watched:false});
  assert.match(resume,/class="btnplay" data-shared-play="0">▶ Resume · 600000</);assert.match(resume,/data-shared-start="1">Start over/);assert.match(resume,/Mark watched/);assert.match(resume,/class="playinfo"/);
  assert.match(resume,/Shared by Anna/);assert.match(resume,/class="hero shared-detail"/);assert.match(resume,/class="dhead"/);assert.match(resume,/class="vbadges"/);
- assert.match(resume,/Home<\/a><span class="sep">\/<\/span><a href="#\/shared">Shared libraries<\/a><span class="sep">\/<\/span><a href="#\/shared\/library\/x">Movies<\/a><span class="sep">\/<\/span><span class="cur">Film/);
+ assert.match(resume,/Home<\/a><span class="sep">\/<\/span><a href="#\/libraries">Libraries<\/a><span class="sep">\/<\/span><a href="#\/shared\/library\/x">Movies<\/a><span class="sep">\/<\/span><span class="cur">Film/);
  assert.ok(!resume.includes("Play this version"),"one file has no per-version button");
  const fresh=make({position_ms:0,watched:false});assert.match(fresh,/▶ Play</);assert.ok(!fresh.includes("Start over")&&!fresh.includes("Resume"));
  const seen=make({position_ms:600000,watched:true});assert.match(seen,/▶ Play</);assert.ok(!seen.includes("Start over"));assert.match(seen,/Mark unwatched/);

@@ -8,6 +8,7 @@ import tv.plurx.app.ui.components.DvInfoRow
 import tv.plurx.app.ui.components.DvInfoRows
 import tv.plurx.app.ui.components.dynamicRangeLabel
 import tv.plurx.app.ui.components.objectAudioMark
+import tv.plurx.app.ui.components.resolutionLabel
 
 /*
  * The playback-info page model (docs/clients/PLAYBACK-INFO-DESIGN.md §2): one
@@ -1004,15 +1005,9 @@ internal fun formatFrameRate(perSecond: Double): String = String.format(Locale.U
 private fun resolution(width: Long?, height: Long?): String? =
     if (width != null && height != null && width > 0 && height > 0) "$width×$height" else null
 
-/** "4K", "1080p": the short size a viewer names a picture by. */
-internal fun shortSize(height: Long?, width: Long?): String? = when {
-    height == null || height <= 0 -> null
-    (width ?: 0) >= 3_800 || height >= 2_100 -> "4K"
-    else -> "${height}p"
-}
-
 private fun shortPicture(height: Long?, width: Long?, range: String?, dvProfile: Int?): String? {
-    val size = shortSize(height, width)
+    // A width alone would be read as the short edge, so a height is needed.
+    val size = height?.let { resolutionLabel(width, it) }
     val rangeText = range?.takeIf { it != "sdr" }?.let { rangeLabel(it, dvProfile) }
     return listOfNotNull(size, rangeText).joinToString(" ").ifEmpty { null }
 }

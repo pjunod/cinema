@@ -156,8 +156,8 @@ impl ItemKind {
         }
     }
 
-    /// Whether an item of this kind carries a `resolution` — the best file
-    /// height, which the grid badges and the `resolution` sort ranks by.
+    /// Whether an item of this kind carries a `resolution` — the best
+    /// standard file height, which the grid badges and the `resolution` sort ranks by.
     ///
     /// Movies and home videos only. A photo is probed and has a real height,
     /// but a pixel count on a still is not the playback resolution the badge

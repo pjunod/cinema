@@ -1540,10 +1540,11 @@ pub use fragment_index_cluster::{
     SubtitleSourceStamp, CONTENT_ANALYSIS_REPAIR_HEADROOM, CONTENT_ANALYSIS_REPAIR_MAX_CANDIDATES,
     CONTENT_ANALYSIS_REPAIR_REVISION, DEFAULT_ANALYSIS_BACKOFF_BASE_SECS,
     DEFAULT_ANALYSIS_BACKOFF_MAX_SECS, DEFAULT_ANALYSIS_LEASE_SECS, DEFAULT_ANALYSIS_MAX_ATTEMPTS,
-    DEFAULT_SUBTITLE_WINDOW_SECS, FRAGMENT_INDEX_CONTRACT, FRAGMENT_PRUNE_CANDIDATES,
-    FRAGMENT_PRUNE_TERMINAL_JOBS, MAX_ACTIVE_ANALYSIS_REQUESTS, MAX_ANALYSIS_BACKOFF_BASE_SECS,
-    MAX_ANALYSIS_BACKOFF_MAX_SECS, MAX_ANALYSIS_CLAIM_EXCLUDED_IDENTITIES, MAX_ANALYSIS_LEASE_SECS,
-    MAX_ANALYSIS_MAX_ATTEMPTS, MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES, MAX_FILE_REQUEST_LOOKUP,
+    DEFAULT_SUBTITLE_WINDOW_SECS, FRAGMENT_DELIVERY_HOLD_MS, FRAGMENT_INDEX_CONTRACT,
+    FRAGMENT_PRUNE_CANDIDATES, FRAGMENT_PRUNE_TERMINAL_JOBS, MAX_ACTIVE_ANALYSIS_REQUESTS,
+    MAX_ANALYSIS_BACKOFF_BASE_SECS, MAX_ANALYSIS_BACKOFF_MAX_SECS,
+    MAX_ANALYSIS_CLAIM_EXCLUDED_IDENTITIES, MAX_ANALYSIS_LEASE_SECS, MAX_ANALYSIS_MAX_ATTEMPTS,
+    MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES, MAX_FILE_REQUEST_LOOKUP,
     MAX_STRANDED_SUBTITLE_RETIREMENTS, MAX_SUBTITLE_WINDOW_SECS, MIN_SUBTITLE_WINDOW_SECS,
     SUBTITLE_SOURCE_MANIFEST_VERSION, SUBTITLE_SOURCE_REPAIR_LIMIT,
     SUBTITLE_SOURCE_REPAIR_WINDOW_MS,
@@ -4229,8 +4230,9 @@ pub trait MediaStore: Send + Sync + 'static {
         &self,
         ids: &[i64],
     ) -> Result<std::collections::HashMap<i64, i64>, StoreError>;
-    /// Best (max) probed file height per item, for the given item ids. Used to
-    /// badge/section the library grid by resolution without loading every file.
+    /// Best standard height per item (`mediafacts::standard_height_sql`: 2160 for
+    /// a 3840x1600 film, not 1600), for the given item ids. Used to badge/section
+    /// the library grid by resolution without loading every file.
     async fn item_max_heights(
         &self,
         ids: &[i64],
@@ -4710,17 +4712,20 @@ pub(crate) fn item_sort_order_by(sort: ItemSort) -> &'static str {
         ItemSort::Title => "sort_title ASC, id ASC",
         ItemSort::Added => "added_at DESC, id DESC",
         ItemSort::Year => "year IS NULL, year DESC, sort_title ASC, id ASC",
-        // Best (max) file height per item, highest first; no-height items
+        // Best standard file height per item, highest first; no-height items
         // last. Only the kinds that carry a `resolution` on the DTO
         // (`ItemKind::carries_resolution`) are ranked by height: a root photo
         // has a real file height but no `resolution`, and ranking it by one
         // would hand a merging client a cursor that is not sorted under the
         // key it was given.
         ItemSort::Resolution => {
-            "CASE WHEN kind IN ('movie','video') \
-             THEN COALESCE((SELECT MAX(f.height) FROM files f WHERE f.item_id = items.id), -1) \
-             ELSE -1 END DESC, \
-             sort_title ASC, id ASC"
+            concat!(
+                "CASE WHEN kind IN ('movie','video') THEN COALESCE((SELECT MAX(",
+                crate::mediafacts::standard_height_sql!("f."),
+                ") FROM files f WHERE f.item_id = items.id), -1) \
+                 ELSE -1 END DESC, \
+                 sort_title ASC, id ASC"
+            )
         }
         ItemSort::Recorded => "(recorded_at IS NULL), recorded_at DESC, sort_title ASC, id ASC",
     }
