@@ -1178,7 +1178,13 @@ fn store_sql_helper_call(expression: &str) -> Option<String> {
                     )
                 }
                 "analysis_file_turn_clause" => {
-                    super::fragment_index_cluster::analysis_file_turn_clause(&captures[2])
+                    super::fragment_index_cluster::analysis_file_turn_clause(
+                        &captures[2],
+                        captures
+                            .get(3)
+                            .expect("file turn clause takes now and node placeholders")
+                            .as_str(),
+                    )
                 }
                 "analysis_live_viewer_clause" => {
                     super::fragment_index_cluster::analysis_live_viewer_clause(&captures[2])
@@ -2846,7 +2852,7 @@ mod scanner {
             let source = format!(
                 r#"fn claim() {{
                 let capacity = super::fragment_index_cluster::analysis_source_capacity_clause("{backend}3", "{backend}1");
-                let file_turn = super::fragment_index_cluster::analysis_file_turn_clause("{backend}3");
+                let file_turn = super::fragment_index_cluster::analysis_file_turn_clause("{backend}3", "{backend}1");
                 let viewer = if viewer_only {{
                     super::fragment_index_cluster::analysis_live_viewer_clause("{backend}3")
                 }} else {{ "1".to_owned() }};

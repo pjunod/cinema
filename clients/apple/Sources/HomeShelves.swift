@@ -23,35 +23,72 @@ struct HomeTile: Identifiable, Equatable {
     var detail: String? = nil
     let symbol: String
     let target: Target
+    /// The pictures on the tile's face; empty draws the icon card.
+    var artwork: [Item] = []
     var id: String { key }
+
+    private static let posterKinds: Set<String> = ["movie", "show", "book", "audiobook"]
+
+    /// What a tile shows of `items`, newest first: up to three posters when
+    /// the first with artwork has one, else that one picture (§2.1).
+    static func artwork(_ items: [Item]) -> [Item] {
+        let drawable = items.filter { picture(of: $0, poster: true) != nil }
+        guard let first = drawable.first else { return [] }
+        guard showsPosters(first) else { return [first] }
+        return Array(drawable.lazy.filter(showsPosters).prefix(3))
+    }
+
+    static func showsPosters(_ item: Item) -> Bool { posterKinds.contains(item.kind) }
+
+    /// The picture a tile draws for a title: its poster, or for a single
+    /// picture its backdrop, and the other where that one is missing.
+    static func picture(of item: Item, poster: Bool) -> String? {
+        let order = poster ? [item.poster, item.backdrop] : [item.backdrop, item.poster]
+        return order.compactMap { $0 }.first { !$0.isEmpty }
+    }
 
     /// The tiles this app can draw, in the server's order. A library or screen
     /// this viewer does not have gets no tile.
     static func tiles(_ shortcuts: [HomeLayoutEntry], collections: [LibraryCollection],
-                      shared: [String: HomeSharedLibrary], features: ServerFeatures) -> [HomeTile] {
+                      shared: [String: HomeSharedLibrary], features: ServerFeatures,
+                      previews: [Int: [Item]] = [:], rows: [String: HomeRowBody] = [:]) -> [HomeTile] {
         shortcuts.compactMap { entry in
             if entry.shared != nil {
                 guard let library = shared[entry.key] else { return nil }
                 let from = SharedLibraryCopy.sourceName(library.row.sourceName)
                 return HomeTile(key: entry.key, title: library.named ? library.row.name : from,
-                                detail: library.named ? "From \(from)" : nil, symbol: "rectangle.stack.badge.person.crop",
-                                target: .route(.sharedLibrary(library.row, parent: nil, title: nil)))
+                                detail: library.named ? "From \(from)" : nil,
+                                symbol: library.named ? librarySymbol(library.row.kind, otherwise: "rectangle.stack.badge.person.crop")
+                                    : "rectangle.stack.badge.person.crop",
+                                target: .route(.sharedLibrary(library.row, parent: nil, title: nil)),
+                                artwork: artwork(library.items))
             }
             if entry.key.hasPrefix("library:") {
                 guard let collection = collections.first(where: { entry.key == "library:\($0.libraries.first?.id ?? 0)" })
                 else { return nil }
                 return HomeTile(key: entry.key, title: collection.title, detail: "On this server",
-                                symbol: "rectangle.stack", target: .route(.collection(collection)))
+                                symbol: librarySymbol(collection.kind, otherwise: "rectangle.stack"),
+                                target: .route(.collection(collection)),
+                                artwork: artwork(collection.libraries.first.flatMap { previews[$0.id] } ?? []))
             }
             if entry.key.hasPrefix("row:") {
                 guard let id = entry.rowId, let title = entry.title else { return nil }
-                return HomeTile(key: entry.key, title: title, symbol: "square.grid.2x2",
-                                target: .route(.customRow(id, title: title)))
+                let row = rows[String(id)]
+                return HomeTile(key: entry.key, title: title,
+                                detail: row.map { "\($0.total.formatted()) \($0.total == 1 ? "title" : "titles")" },
+                                symbol: "square.grid.2x2", target: .route(.customRow(id, title: title)),
+                                artwork: artwork(row?.items ?? []))
             }
             guard let tab = HomeKey.destination(entry.key), tab.isVisible(features) else { return nil }
             return HomeTile(key: entry.key, title: HomeKey.destinationTitles[entry.key] ?? tab.title,
                             symbol: tab.symbol, target: .tab(tab))
         }
+    }
+
+    private static func librarySymbol(_ kind: String, otherwise: String) -> String {
+        if kind == "home" || kind == "homevideos" { return "video" }
+        let symbol = SharedLibraryCopy.librarySymbol(kind)
+        return symbol == SharedLibraryCopy.librarySymbol("") ? otherwise : symbol
     }
 }
 
@@ -91,7 +128,8 @@ extension AppModel {
 
     var homeTiles: [HomeTile] {
         HomeTile.tiles(homeRows?.shortcuts ?? [], collections: homeLibraryCollections,
-                       shared: homeShared, features: features)
+                       shared: homeShared, features: features,
+                       previews: libraryPreviews, rows: homeRows?.rows ?? [:])
     }
 
     /// Home's sections in the server's order, without library rows and a
@@ -111,9 +149,9 @@ extension AppModel {
     /// tile for a library opens.
     var homeLibraryCollections: [LibraryCollection] { libraryCollections(grouping: .share) }
 
-    /// Read the shared libraries `rows` names: what each is called, and the
-    /// newest titles of those Home draws as rows. Servers are read side by
-    /// side; one that is away leaves its rows out.
+    /// Read the shared libraries `rows` names: what each is called, and its
+    /// newest titles, a few for one that is only a shortcut. Servers are read
+    /// side by side; one that is away leaves its rows out and its tiles bare.
     func loadHomeShared(_ rows: HomeRows) async {
         let shown = rows.layout.compactMap(\.shared)
         let wanted = Set(shown + rows.shortcuts.compactMap(\.shared))
@@ -155,7 +193,8 @@ extension AppModel {
             if let assignment = assigned.first(where: { $0.libraryId == ref.libraryId }) {
                 if let row = named?.first(where: { $0.identity == assignment.identity }) {
                     library = HomeSharedLibrary(row: row, named: true)
-                    if shown.contains(ref), let page = try? await Self.newest(row, client: client) {
+                    // A row draws a page; a tile only needs its pictures.
+                    if let page = try? await Self.newest(row, client: client, limit: shown.contains(ref) ? 24 : 6) {
                         library?.items = page.items.compactMap { SharedItems.shared.item($0, in: row) }
                         library?.total = page.total
                     }
@@ -193,13 +232,44 @@ func openHomeTile(_ tile: HomeTile, navigation: RemoteNavigationCoordinator, enc
     }
 }
 
-/// A tile's face: what it is, and whose.
-struct HomeTileLabel: View {
+/// A tile's face, a 16:9 card: pictures of what it opens under its title, or
+/// its icon where there are none. The button around it says where focus is.
+struct HomeTileCard: View {
     let tile: HomeTile
+    let width: CGFloat
+    var cornerRadius: CGFloat = 12
+
+    #if os(tvOS)
+    private let inset: CGFloat = 18
+    private let symbolSize: CGFloat = 56
+    #else
+    private let inset: CGFloat = 12
+    private let symbolSize: CGFloat = 32
+    #endif
+
+    /// The seam between two pictures.
+    private static let gap: CGFloat = 2
+
+    static func height(width: CGFloat) -> CGFloat { (width * 9 / 16).rounded() }
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: tile.symbol).accessibilityHidden(true)
+        let height = Self.height(width: width)
+        let pictured = !tile.artwork.isEmpty
+        ZStack(alignment: .bottomLeading) {
+            if pictured {
+                pictures(height: height)
+                LinearGradient(stops: [.init(color: .clear, location: 0.35),
+                                       .init(color: .black.opacity(0.9), location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+            } else {
+                Palette.surfaceHi
+                Image(systemName: tile.symbol)
+                    .font(.system(size: symbolSize, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+                    .padding(inset)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .accessibilityHidden(true)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(tile.title)
                     #if os(tvOS)
@@ -207,19 +277,42 @@ struct HomeTileLabel: View {
                     #else
                     .font(.subheadline.weight(.semibold))
                     #endif
-                    .lineLimit(1)
+                    .foregroundStyle(pictured ? Color.white : Palette.onBg)
                 if let detail = tile.detail {
                     Text(detail)
                         #if os(tvOS)
-                        .font(.system(size: 20))
+                        .font(.system(size: MarqueeTVMetrics.secondary))
                         #else
                         .font(.caption)
                         #endif
-                        .opacity(0.7)
-                        .lineLimit(1)
+                        .foregroundStyle(pictured ? Color.white.opacity(0.75) : Palette.muted)
                 }
             }
+            .lineLimit(1)
+            .padding(inset)
         }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        // A filled picture is wider or taller than its column.
+        .contentShape(Rectangle())
+    }
+
+    private func pictures(height: CGFloat) -> some View {
+        let count = CGFloat(max(1, tile.artwork.count))
+        let column = (width - Self.gap * (count - 1)) / count
+        let posters = tile.artwork.first.map(HomeTile.showsPosters) ?? false
+        return HStack(spacing: Self.gap) {
+            ForEach(tile.artwork) { item in
+                AuthImage(path: HomeTile.picture(of: item, poster: posters),
+                          // Sized to cover the column, so the crop stays sharp.
+                          targetSize: CGSize(width: column, height: max(height, column * 1.5)))
+                    .frame(width: column, height: height)
+                    .clipped()
+            }
+        }
+        // The seam is a dark line in every appearance.
+        .background(Color.black)
+        .accessibilityHidden(true)
     }
 }
 
@@ -234,7 +327,7 @@ struct HomeShortcutsRow: View {
     #endif
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: headingGap) {
             Text("Shortcuts")
                 #if os(tvOS)
                 .font(.system(size: 30, weight: .semibold))
@@ -243,6 +336,9 @@ struct HomeShortcutsRow: View {
                 #endif
                 .foregroundStyle(Palette.onBg)
                 .accessibilityAddTraits(.isHeader)
+                #if os(iOS)
+                .frame(minHeight: shelfStyle.headingHeight)
+                #endif
                 .pageMargin()
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: spacing) {
@@ -250,22 +346,30 @@ struct HomeShortcutsRow: View {
                 }
                 .pageMargin()
                 #if os(tvOS)
-                .padding(.vertical, 10)
+                // Room for the focus ring, scale and shadow.
+                .padding(.vertical, 28)
                 #endif
             }
+            .encoreRail()
         }
-        .padding(.vertical, 10)
+        .padding(.vertical, rowPadding)
         .tvNavigationFocusSection()
         .id("shelf:shortcuts")
     }
 
-    private var spacing: CGFloat {
-        #if os(tvOS)
-        return 24
-        #else
-        return 10
-        #endif
-    }
+    #if os(tvOS)
+    private let headingGap: CGFloat = 12
+    private let rowPadding: CGFloat = 10
+    private let spacing: CGFloat = 24
+    private var cardWidth: CGFloat { model.posterSize.landscapeWidth }
+    private let cornerRadius: CGFloat = 11
+    #else
+    private var headingGap: CGFloat { shelfStyle.headingGap }
+    private var rowPadding: CGFloat { shelfStyle.rowPadding }
+    private var spacing: CGFloat { shelfStyle.spacing }
+    private var cardWidth: CGFloat { shelfStyle.landscapeWidth(model.posterSize) }
+    private var cornerRadius: CGFloat { shelfStyle.encore ? 12 : 11 }
+    #endif
 
     private func button(_ tile: HomeTile) -> some View {
         let open = {
@@ -276,22 +380,9 @@ struct HomeShortcutsRow: View {
             #endif
         }
         return Button(action: open) {
-            #if os(tvOS)
-            HomeTileLabel(tile: tile).frame(minHeight: 72)
-            #else
-            HomeTileLabel(tile: tile)
-                .foregroundStyle(Palette.onBg)
-                .padding(.horizontal, 14)
-                .frame(minWidth: 140, minHeight: 56, alignment: .leading)
-                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Palette.outline) }
-            #endif
+            HomeTileCard(tile: tile, width: cardWidth, cornerRadius: cornerRadius)
         }
-        #if os(tvOS)
-        .buttonStyle(TVReadableButtonStyle(prominent: false))
-        #else
-        .buttonStyle(.plain)
-        #endif
+        .posterButtonStyle()
         .accessibilityIdentifier("home-shortcut-" + tile.key)
         .remoteControl("shortcut:" + tile.key, label: tile.title, activate: open)
     }

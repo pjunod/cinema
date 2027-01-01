@@ -51,17 +51,22 @@ from validation.python_unit_receipts import (
 JOB = 'Apple compile and native TV navigation'
 WORKFLOW = '.github/workflows/main-fast-lane.yml'
 RUNS_ON = ['self-hosted', 'macOS', 'ARM64', 'lab', 'apple', 'xcode-27.3']
+# ci.yml's job also asks for the Mac it is timed for; before 2027-01-01 it did not.
+CI_RUNS_ON = [*RUNS_ON, 'primary']
 XCODE = 'Xcode 27.3\nBuild version 27C47'
 RUNTIME = runtime_identifier('tvOS', XCODE.split()[1])
 # Reviewed digests of earlier versions of the fast lane's Apple job, whose passes
-# still count beside the candidate's own version. Moving the toolchain pin empties
+# still count beside the candidate's own version. Moving the toolchain pin emptied
 # this and CI_JOB_SHA256: every earlier version checked the retired Xcode.
 JOB_SHA256 = ()
 # The qualification's Apple job: ci.yml, dispatched for one promotion.
 CI_JOB = 'Apple iOS + tvOS tests'
 CI_WORKFLOW = '.github/workflows/ci.yml'
-# The same list for that job.
-CI_JOB_SHA256 = ()
+# The same list for that job: its text before it asked for `primary`, whose steps
+# are the same.
+CI_JOB_SHA256 = (
+    'ebcbb93b0315749a9efa52d4404c28a09841d68aeca4cc628ef278cfe225cdf9',
+)
 # That job prints every unit test twice over: a passing log is 5 MB, more than
 # the API client reads. This bound is for that one log only.
 MAX_CI_LOG = 32 * 1024 * 1024
@@ -138,7 +143,11 @@ BUILD_SPECS = {
     # navigation scheme's selected tests and the physical scheme's skipped
     # ones. No script, flag, package or outside path changes.
     # release: v0.13.0 changes only MARKETING_VERSION "0.12.0" -> "0.13.0".
-    'clients/apple/project.yml': '68841ffa5ba632ac33b12afa2c9362ee9b0c6da18f0d464e83a008f3efa1e850',
+    # The Shortcuts tile journeys add the in-tree class
+    # TVShortcutTilesNavigationTests to the navigation scheme's selected tests
+    # and the physical scheme's skipped ones. No script, flag, package or
+    # outside path changes.
+    'clients/apple/project.yml': '51b0faaed5afa9587c68bc2d84261f2023efdf7b567a7242637ddeeb7fb920e5',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -187,7 +196,7 @@ def ci_producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "ece34384434006474d58518a9e47c0e199cc811c9305ec9e52bd0b2dc430c979"
+APPLE_PROJECT_SHAPE = "ad54070db8867cbd7573a23511844e41404985c230100e3b4c44b69945c354e1"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
@@ -516,7 +525,8 @@ def origin(api, artifact, scope, current, current_run, *, tv_cases=False):
             and job['attempt'] == 1 and (terminal_status(job) == 'success'
                 or (tv_cases and artifact['name'].startswith('tv-navigation-')
                     and terminal_status(job) == 'failure'))
-            and job['runs_on'] == RUNS_ON, 'Original native job did not pass its environment contract')
+            and job['runs_on'] in ((RUNS_ON, CI_RUNS_ON) if qualification else (RUNS_ON,)),
+            'Original native job did not pass its environment contract')
     name = artifact['name']
     require(name in (f'tv-navigation-{rid}-1', f'desktop-macos-check-{rid}-1'), 'Misnamed original artifact')
     log = (qualification_log(api, job['id']) if qualification
@@ -531,7 +541,7 @@ def origin(api, artifact, scope, current, current_run, *, tv_cases=False):
     return {'repository': scope['repository'], 'pr': old_scope['pr'], 'run': rid,
             'workflow': 'ci.yml' if qualification else 'main-fast-lane.yml',
             'job': job['id'], 'attempt': 1, 'commit': commit, 'artifact': artifact['id'],
-            'artifact_name': name, 'environment_contract': {'runs_on': RUNS_ON, 'xcode': XCODE}}
+            'artifact_name': name, 'environment_contract': {'runs_on': job['runs_on'], 'xcode': XCODE}}
 
 
 def native_artifacts(api, current_run):

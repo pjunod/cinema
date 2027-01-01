@@ -256,13 +256,15 @@ Library intent and results use the same queue, with the existing catalogue
 lease bound to the exact attempt. Ready learners may execute immutable
 preparation, indexing and hydration through the artifact-only claim interface;
 scans, provider coordination, discovery and outbox admission remain voter work.
-AI subtitle work (speech recognition, translation and their model operations)
-is voter work as well: the owner ruled on 2026-12-19 that the learner, the
-slowest and most loaded node, runs none of it (`JobKind::permits_learner_execution`).
-A voter's producer reconciliation treats an operation targeted at a learner as
-unowned and retargets it to itself, so work an older learner binary took over
-moves back. Plain embedded-track extraction (`subtitle_extract`) is not AI work
-and stays learner-eligible.
+AI subtitle work (speech recognition, translation, their model operations) is
+voter work too: a learner runs none of it (owner, 2026-12-19;
+`JobKind::permits_learner_execution`), and a voter retargets to itself any
+operation aimed at one. Plain embedded-track extraction (`subtitle_extract`) is
+not AI work and stays learner-eligible.
+A voter recognizes speech on its CPU engine, or a GPU engine (Vulkan or
+Metal) that passed its self-test and measured faster there; a GPU failure
+requeues the job for the CPU
+([how](server/SUBTITLE-GENERATION-OPERATIONS.md#speech-on-the-gpu)).
 Renewal and publication recheck live execution authority. Each configured
 library root admits two maintenance readers cluster-wide by default (plus one
 live-demand slot); a storage domain caps the roots mapped to it only when its
