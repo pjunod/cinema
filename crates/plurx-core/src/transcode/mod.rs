@@ -581,14 +581,14 @@ impl CopyVideoOptions {
         }
     }
 
-    /// Let the reader of the pipe drop the Dolby Vision layers a stripping
-    /// copy removes, instead of FFmpeg's bitstream filters.
+    /// Let the reader of the pipe drop the Dolby Vision layers a stripping or
+    /// converting copy removes, instead of FFmpeg's bitstream filters.
     ///
     /// Any FFmpeg filter that parses HEVC units (`dovi_rpu`, `filter_units`)
     /// has two costs. It rebuilds every packet, which took ten times as long
-    /// as the copy itself on a 50 Mb/s film. And with an `hvc1` tag the MOV
-    /// muxer then deletes the in-band VPS/SPS/PPS, even the ones
-    /// [`Self::with_parameter_set_retention`] asked to keep.
+    /// as the copy itself on a 50 Mb/s film. And with an `hvc1` tag FFmpeg
+    /// 9.1's MOV muxer then deletes the in-band VPS/SPS/PPS, even the ones
+    /// [`Self::with_parameter_set_retention`] asked to keep (8.1.3 keeps them).
     ///
     /// Only for a pipe read by [`crate::copy_segmenter`], which does the drop.
     /// FFmpeg's own HLS writer and the fragment index have no such reader, so
@@ -598,18 +598,24 @@ impl CopyVideoOptions {
         self
     }
 
-    /// Whether the pipe still carries Dolby Vision layers its reader must drop.
+    /// The HEVC unit types of the Dolby Vision layers the pipe still carries
+    /// and its reader must drop: RPUs (62) and enhancement layer (63) for a
+    /// strip, the enhancement layer alone for a conversion, which rewrites the
+    /// RPUs. Empty when there is nothing to drop.
     ///
     /// A promoting copy needs its filter chain anyway, and a copy that does
     /// not retain parameter sets relies on the filter to delete them.
-    pub fn drops_dolby_vision_after_mux(self, source: &MediaFile) -> bool {
-        self.drop_dolby_vision_after_mux
+    pub fn dolby_vision_types_dropped_after_mux(self, source: &MediaFile) -> &'static [u8] {
+        let after_mux = self.drop_dolby_vision_after_mux
             && self.retain_hevc_parameter_sets
             && !self.promote_hevc_parameter_sets
-            && !self.preserve_dolby_vision
-            && !self.dv_convert
             && source.hdr.as_deref() == Some("dolby_vision")
-            && matches!(source.video_codec.as_deref(), Some("hevc" | "h265"))
+            && matches!(source.video_codec.as_deref(), Some("hevc" | "h265"));
+        match (after_mux, self.dv_convert, self.preserve_dolby_vision) {
+            (true, true, _) => &[63],
+            (true, false, false) => &[62, 63],
+            _ => &[],
+        }
     }
 
     /// Where a converting copy finds its RPUs, for a source that keeps them
@@ -796,7 +802,9 @@ impl CopyVideoOptions {
             self.have_dovi_bsf,
             self.preserve_dolby_vision,
             self.dv_convert,
-        ) || self.drops_dolby_vision_after_mux(source)
+        ) || self
+            .dolby_vision_types_dropped_after_mux(source)
+            .contains(&62)
     }
 }
 
@@ -2782,7 +2790,10 @@ pub fn copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<Str
             }
             args.push("-bsf:v".into());
             args.push(filters.join(","));
-        } else if options.drops_dolby_vision_after_mux(source) {
+        } else if !options
+            .dolby_vision_types_dropped_after_mux(source)
+            .is_empty()
+        {
             args.push("-bsf:v".into());
             args.push("null".into());
             args.push(DV_DROP_AFTER_MUX_MARKER.into());

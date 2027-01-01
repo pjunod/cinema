@@ -3391,8 +3391,8 @@ fn a_dvb_subtitle_burn_composites_its_bitmaps_on_an_sdr_delivery() {
     );
 }
 
-/// FFmpeg's parsing filters make its MOV muxer delete in-band parameter sets
-/// under an `hvc1` tag, so a rolling pipe carries none for a Dolby Vision
+/// FFmpeg 9.1's parsing filters make its MOV muxer delete in-band parameter
+/// sets under an `hvc1` tag, so a rolling pipe carries none for a Dolby Vision
 /// strip. The writers with no reader after them still strip in FFmpeg.
 #[test]
 fn a_rolling_pipe_leaves_the_dolby_vision_strip_to_its_reader() {
@@ -3427,15 +3427,61 @@ fn a_rolling_pipe_leaves_the_dolby_vision_strip_to_its_reader() {
     for other in [
         video.with_parameter_set_retention(false),
         video.with_parameter_set_promotion(true),
-        video.with_dolby_vision_conversion(true),
     ] {
-        assert!(!other.drops_dolby_vision_after_mux(&media));
+        assert!(other
+            .dolby_vision_types_dropped_after_mux(&media)
+            .is_empty());
         assert_eq!(
             copy_video_args(&media, other),
             copy_video_args(&media, other.with_dolby_vision_dropped_after_mux(false))
         );
     }
-    assert!(!video.drops_dolby_vision_after_mux(&file(Some("hdr10"))));
+    assert!(video
+        .dolby_vision_types_dropped_after_mux(&file(Some("hdr10")))
+        .is_empty());
+}
+
+/// A conversion keeps its RPUs, so its reader drops the enhancement layer
+/// alone. FFmpeg's own writer and the fragment index keep the filter.
+#[test]
+fn a_rolling_pipe_leaves_a_conversions_enhancement_layer_to_its_reader() {
+    let mut media = file(Some("dolby_vision"));
+    media.dolby_vision.profile = Some(7);
+    media.dolby_vision.bl_compat_id = Some(6);
+    let video = CopyVideoOptions::new(true, true)
+        .with_dolby_vision_conversion(true)
+        .with_parameter_set_retention(true)
+        .with_dolby_vision_dropped_after_mux(true);
+    assert_eq!(video.dolby_vision_types_dropped_after_mux(&media), [63]);
+    assert!(
+        !video.leaves_a_stale_dolby_vision_record(&media),
+        "the conversion writes its own record"
+    );
+    let filter = |args: &[String]| {
+        let at = args.iter().position(|arg| arg == "-bsf:v").expect("filter");
+        args[at + 1].clone()
+    };
+    let pipe = rolling_copy_pipe_args(&media, 0.0, None, false, Pacing::unpaced(), video, None);
+    assert_eq!(filter(&pipe), "null");
+
+    let drop = "filter_units=remove_types=63";
+    let hls =
+        hls_copy_args_with_dolby_vision(&media, 0.0, None, false, Pacing::unpaced(), video, "out");
+    assert_eq!(filter(&hls), drop);
+    assert_eq!(
+        filter(&copy_index_output_args(&media, video, "pipe:1")),
+        drop
+    );
+    assert_eq!(
+        indexed_copy_video_args(&media, video),
+        indexed_copy_video_args(&media, video.with_dolby_vision_dropped_after_mux(false)),
+        "the index keeps its identity"
+    );
+
+    let kept = CopyVideoOptions::new(true, true)
+        .with_parameter_set_retention(true)
+        .with_dolby_vision_dropped_after_mux(true);
+    assert!(kept.dolby_vision_types_dropped_after_mux(&media).is_empty());
 }
 
 /// Run a production HDR10 burn over black PQ pictures: every luma sample of

@@ -424,6 +424,7 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     let mut converter: Option<crate::vod_generation::conversion::Converter> = None;
     // The track table and NAL length size the layer drop reads samples with.
     let mut layer_drop: Option<(Vec<fmp4::Track>, u32, u8)> = None;
+    let dropped_layers = video.dolby_vision_types_dropped_after_mux(source);
     let mut warned_damage = false;
     let mut warned_memory = false;
 
@@ -537,7 +538,7 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                         ));
                     }
                     let video_timescale = init_video.timescale;
-                    if video.drops_dolby_vision_after_mux(source) {
+                    if !dropped_layers.is_empty() {
                         layer_drop = Some((
                             init.tracks.clone(),
                             init_video.id,
@@ -648,14 +649,15 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                     pending_init = Some((init, policy));
                 }
                 Unit::Fragment(mut fragment) => {
-                    // First, so everything after it sees the stream FFmpeg's
-                    // strip filter would have written.
+                    // First, so everything after it, the conversion included,
+                    // sees the stream FFmpeg's filter would have written.
                     if let Some((tracks, track, nal_length_size)) = layer_drop.as_ref() {
                         match fmp4::drop_dolby_vision_layers(
                             &mut fragment,
                             tracks,
                             *track,
                             *nal_length_size,
+                            dropped_layers,
                             segmenter.is_none(),
                         ) {
                             Ok(0) => {}

@@ -2222,12 +2222,12 @@ where
     rewrite_timed_video_samples(fragment, tracks, video_track, |sample, _| rewrite(sample))
 }
 
-/// Drop the Dolby Vision RPU and enhancement-layer units (HEVC types 62 and
-/// 63) from one fragment. Every other unit keeps its bytes and its order, the
-/// in-band parameter sets included.
+/// Drop the Dolby Vision units of the HEVC types in `layers` (62 is an RPU, 63
+/// the enhancement layer) from one fragment. Every other unit keeps its bytes
+/// and its order, the in-band parameter sets included.
 ///
-/// This is `dovi_rpu=strip=1,filter_units=remove_types=62-63` without the
-/// parse FFmpeg does for it.
+/// For both types this is `dovi_rpu=strip=1,filter_units=remove_types=62-63`
+/// without the parse FFmpeg does for it.
 ///
 /// One damaged picture must not end a film: FFmpeg's filter discards it and
 /// carries on. Here a sample whose lengths do not add up keeps the units before
@@ -2243,6 +2243,7 @@ pub fn drop_dolby_vision_layers(
     tracks: &[Track],
     video_track: u32,
     nal_length_size: u8,
+    layers: &[u8],
     opening: bool,
 ) -> Result<usize, Fmp4Error> {
     const DELIMITER: [u8; 3] = [0x46, 0x01, 0x50];
@@ -2267,7 +2268,7 @@ pub fn drop_dolby_vision_layers(
                 whole = false;
                 break;
             };
-            if !matches!(hevc_nal_type(nal), Some(62 | 63)) {
+            if !hevc_nal_type(nal).is_some_and(|kind| layers.contains(&kind)) {
                 kept.extend_from_slice(&rest[..prefix + length]);
             }
             rest = &body[length..];

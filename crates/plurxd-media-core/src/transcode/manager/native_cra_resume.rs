@@ -23,6 +23,8 @@ use crate::source_input::SourceInput;
 // the first was not a short final fragment flushed by the frame limit.
 const PROBE_FRAMES: usize = 128;
 const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+/// One segment, and the enhancement layer the copy drops from it.
+const MAX_OPENING_BYTES: usize = COPY_SEGMENT_MAX_BYTES / 2 * 3;
 const MAX_CLOCK_BYTES: u64 = 128 * 1024;
 const AUDIO_RATE: u32 = 48_000;
 const AAC_LC_INITIAL_PADDING: u32 = 1024;
@@ -103,6 +105,7 @@ impl TranscodeManager {
         video_index: u32,
         requested_us: u64,
         args: &[String],
+        dropped_layers: &[u8],
         render: Option<ResumeObjectRender>,
         deadline: Instant,
     ) -> Result<NativeCraResume, String> {
@@ -175,11 +178,23 @@ impl TranscodeManager {
         let Some(Unit::Init(init)) = reader.next_unit().map_err(|error| error.to_string())? else {
             return Err("native CRA Resume opening has no init".into());
         };
-        let Some(Unit::Fragment(fragment)) =
+        let Some(Unit::Fragment(mut fragment)) =
             reader.next_unit().map_err(|error| error.to_string())?
         else {
             return Err("native CRA Resume opening has no fragment".into());
         };
+        // The copy drops these before it compares its opening with this one.
+        if let Some(video) = init.video().filter(|_| !dropped_layers.is_empty()) {
+            fmp4::drop_dolby_vision_layers(
+                &mut fragment,
+                &init.tracks,
+                video.id,
+                video.nal_length_size,
+                dropped_layers,
+                true,
+            )
+            .map_err(|error| error.to_string())?;
+        }
         if fmp4::classify(&fragment, &init) != fmp4::CutClass::Dirty {
             return Err("native CRA Resume opening does not need an open-GOP proof".into());
         }
@@ -358,8 +373,11 @@ pub(super) fn normalize_cra_decode_prefix(args: &mut [String]) -> Result<(), &'s
     else {
         return Err("native CRA Resume video output filters differ");
     };
-    if args[media] != "filter_units=remove_types=63"
-        || args[witness] != "filter_units=pass_types=0-31"
+    // `null` when the copy's reader drops the enhancement layer.
+    if !matches!(
+        args[media].as_str(),
+        "filter_units=remove_types=63" | "null"
+    ) || args[witness] != "filter_units=pass_types=0-31"
     {
         return Err("native CRA Resume video output filters differ");
     }
@@ -500,7 +518,7 @@ async fn capture_opening(
             let output = source_lifetime::mediated(bounded::output_command_with_descriptors(
                 &mut command,
                 timeout,
-                COPY_SEGMENT_MAX_BYTES + 1,
+                MAX_OPENING_BYTES + 1,
                 ChildWork::realtime("native CRA Resume opening"),
                 manifest,
             ))
@@ -520,7 +538,7 @@ async fn capture_opening(
     if !output.status.success() {
         return Err("native CRA Resume opening child failed".into());
     }
-    if output.stdout.len() > COPY_SEGMENT_MAX_BYTES
+    if output.stdout.len() > MAX_OPENING_BYTES
         || output.stderr.len() > MAX_CLOCK_BYTES as usize
         || picture_clock.len() as u64 > MAX_CLOCK_BYTES
         || audio_clock.len() as u64 > MAX_CLOCK_BYTES
@@ -839,14 +857,21 @@ mod tests {
         normalize_cra_decode_prefix(&mut args).expect("the copy media and picture witness filters");
         let correction = args[1]
             .strip_prefix(&before[1])
-            .expect("intact media filter");
+            .expect("intact media filter")
+            .to_owned();
         assert!(correction.starts_with(",setts=pts=PTS:"));
-        assert_eq!(args[6].strip_prefix(&before[6]), Some(correction));
+        assert_eq!(args[6].strip_prefix(&before[6]), Some(correction.as_str()));
         assert_eq!(&args[2..6], &before[2..6]);
         assert_eq!(args[7], before[7]);
         let normalized = args.clone();
         assert!(normalize_cra_decode_prefix(&mut args).is_err());
         assert_eq!(args, normalized);
+
+        // The copy whose reader drops the enhancement layer filters nothing.
+        let mut args = before;
+        args[1] = "null".to_owned();
+        normalize_cra_decode_prefix(&mut args).expect("an unfiltered copy");
+        assert_eq!(args[1].strip_prefix("null"), Some(correction.as_str()));
     }
 
     #[test]

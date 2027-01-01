@@ -4177,6 +4177,7 @@ impl TranscodeManager {
                             video_index,
                             requested_us,
                             &args,
+                            video_options.dolby_vision_types_dropped_after_mux(&file),
                             render,
                             deadline,
                         )

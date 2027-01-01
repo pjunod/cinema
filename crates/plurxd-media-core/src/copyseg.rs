@@ -4505,7 +4505,7 @@ mod tests {
         let media = hevc_source(Some("dolby_vision"));
         let video =
             plurxd_media::copyseg::rolling_copy_video_options(&media, None, true, false, false);
-        assert!(video.drops_dolby_vision_after_mux(&media));
+        assert_eq!(video.dolby_vision_types_dropped_after_mux(&media), [62, 63]);
         let dir = tempfile::tempdir().expect("scratch");
         let outcome = run(
             &source[..],
@@ -4533,6 +4533,80 @@ mod tests {
                 .collect()
         };
         assert_eq!(rest(after), rest(before));
+    }
+
+    /// A converting rolling copy drops the enhancement layer here too, and
+    /// serves what it served when FFmpeg dropped it.
+    #[tokio::test]
+    async fn a_converting_rolling_copy_drops_the_enhancement_layer_itself() {
+        let kind = |nal: &Vec<u8>| (nal[0] >> 1) & 63;
+        let source = plurx_core::testfixtures::synthetic_dv_vector("p7-fel");
+        let (media, in_ffmpeg) = converting();
+        let video =
+            plurxd_media::copyseg::rolling_copy_video_options(&media, None, true, true, true);
+        assert_eq!(video.dolby_vision_types_dropped_after_mux(&media), [63]);
+
+        // Give every picture an enhancement unit, whatever the fixture holds.
+        let mut reader = FragmentReader::new();
+        reader.push(&source);
+        let (mut with_layer, mut without) = (Vec::new(), Vec::new());
+        let mut track = None;
+        while let Some(unit) = reader.next_unit().expect("fixture parses") {
+            match unit {
+                Unit::Init(init) => {
+                    with_layer.extend_from_slice(&init.bytes);
+                    without.extend_from_slice(&init.bytes);
+                    let video = init.video().expect("video");
+                    track = Some((init.tracks.clone(), video.id, video.nal_length_size));
+                }
+                Unit::Fragment(mut fragment) => {
+                    let (tracks, id, prefix) = track.as_ref().expect("init first");
+                    fmp4::drop_dolby_vision_layers(
+                        &mut fragment,
+                        tracks,
+                        *id,
+                        *prefix,
+                        &[63],
+                        true,
+                    )
+                    .expect("clean fixture");
+                    without.extend_from_slice(&fragment.bytes);
+                    fmp4::rewrite_video_samples(&mut fragment, tracks, *id, |sample| {
+                        let mut sample = sample.to_vec();
+                        sample.extend_from_slice(&[0, 0, 0, 5, 0x7e, 0x01, 1, 2, 3]);
+                        Ok(sample)
+                    })
+                    .expect("add the layer");
+                    with_layer.extend_from_slice(&fragment.bytes);
+                }
+                _ => {}
+            }
+        }
+        assert!(video_nals(&with_layer).iter().any(|nal| kind(nal) == 63));
+
+        let mut served = Vec::new();
+        for (feed, video) in [
+            (&with_layer, video),
+            (&without, in_ffmpeg.with_parameter_set_retention(true)),
+        ] {
+            let dir = tempfile::tempdir().expect("scratch");
+            let outcome = run(
+                &feed[..],
+                dir.path().to_path_buf(),
+                "test",
+                brisk(),
+                &media,
+                video,
+                None,
+            )
+            .await;
+            assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+            served.push(served_stream(dir.path()));
+        }
+        let nals = video_nals(&served[0]);
+        assert!(nals.iter().all(|nal| kind(nal) != 63));
+        assert!(nals.iter().any(|nal| kind(nal) == 62), "the RPUs stay");
+        assert!(served[0] == served[1], "the served copy is unchanged");
     }
 
     /// FFmpeg's strip filter discards a picture it cannot parse and carries on,
