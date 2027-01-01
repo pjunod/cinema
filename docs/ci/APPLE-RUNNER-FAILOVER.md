@@ -10,25 +10,24 @@ This document owns Apple runner preference, outage detection and installation.
 
 | Role | Forgejo runner | Host | Account | Toolchain |
 |---|---|---|---|---|
-| Primary | `gha-maca-apple-01` | M4 MacBook Air, `maca` | `githubrunner` | Xcode 27.2, `27B52`, label `xcode-27.2`, until its upgrade; two runner slots |
-| Backup | `gha-macb-apple-01` | M3 Max MacBook Pro | `pjunod` | Label `xcode-27.2`; its installed version is unverified |
+| Primary | `gha-maca-apple-01` | M4 MacBook Air, `maca` | `githubrunner` | Xcode 27.3, `27C47`, labels `xcode-27.3` and `primary`; two runner slots |
+| Backup | `gha-macb-apple-01` | M3 Max MacBook Pro | `pjunod` | None: this Mac is gone, so nothing stands in for the Air |
 | Backlog helper | `gha-m5-apple-01` | M5 workstation, `m5` | `plurxci`, not an administrator | Xcode 27.3, `27C47`, label `xcode-27.3`; one runner slot |
 
 The toolchain pin moved from Xcode 27.2 (`27B52`) to Xcode 27.3 (`27C47`) on
 2026-12-30, and XcodeGen from 2.46.0 to 2.49.0, because the Apple Macs are being
 upgraded to one version. Apple jobs now ask for `xcode-27.3`, a new label.
 
-The Macs move one at a time, in this order:
+Both remaining Macs are upgraded:
 
-1. **The M5 first.** It carries `xcode-27.3` and takes the new jobs. It is Paul's
-   workstation, so a file on it switches the runner on for a backlog and it is
-   off otherwise. It is outside the Raft cluster and outside the standby
-   controller, so nothing starts it when jobs queue. Until step 2 is done, a new
-   Apple job waits whenever the M5 is off.
-2. **Then the M4 Air**, after this pin is on `main`. Until then it keeps Xcode
-   27.2 and `xcode-27.2` and works through branches that predate the pin.
-3. **Then the M3 Max backup.** Until it is upgraded it cannot stand in for the
-   Air on new jobs, so an Air outage leaves only the M5.
+- **The M4 Air** takes every Apple job, and is the only one that takes the full
+  `ci.yml` suite, because that job also asks for `primary`. While the Air is off,
+  a full run waits for it.
+- **The M5** takes the fast lane's Apple job. It is Paul's workstation, so a file
+  on it switches the runner on for a backlog and it is off otherwise. It is
+  outside the Raft cluster and outside the standby controller, so nothing starts
+  it when jobs queue. Under its CI account the full suite's caption tests miss
+  their time limits (run 23496).
 
 The roster in `validation/runner-fleet.toml` states what each Mac carries today;
 change a Mac's row when that Mac is upgraded. A runner may carry `xcode-27.3`
@@ -44,10 +43,8 @@ only when every line below holds:
 - **An upgraded Mac must drop `xcode-27.2` in the same edit.** A branch without
   this change still asks for `xcode-27.2` and checks for that Xcode, so on an
   upgraded Mac that kept the old label its job would fail.
-- **Old branches wait for an `xcode-27.2` Mac.** The Air serves them until its
-  upgrade, and the backup only during an Air outage. After the last such Mac is
-  upgraded their jobs wait forever: merge `main` into the branch and request a
-  new lane.
+- **Old branches that ask for `xcode-27.2` wait forever.** No Mac carries it any
+  more: merge `main` into the branch and request a new lane.
 - **A 27.2 pass is not evidence for 27.3.** `validation.native_receipts` accepts
   only this pin's label, Xcode and runtime, so each branch runs its journeys
   again once. The compiler, the SDK and the simulator all changed.
@@ -111,10 +108,11 @@ All three carry `self-hosted`, `macOS`, `ARM64`, `lab`, `apple`, and `xcode-27`.
 The primary also carries `primary`, and the backup carries `backup`; the M5
 carries neither.
 Apple workflows additionally require `xcode-27.3`, which a runner gets after
-the checks above. Forgejo matches labels; the role
-labels do not make its scheduler prefer one runner. The
+the checks above. Forgejo matches labels; it does
+not prefer one matching runner over another. The
 [standby controller](../../deploy/apple-runner/plurx-apple-standby) enforces
-preference by starting the backup daemon only during an outage. Apple jobs request the common labels plus the exact toolchain label.
+preference by starting the backup daemon only during an outage. Apple jobs request the common labels plus the exact toolchain label; the full
+`ci.yml` suite also requests `primary`.
 
 The controller probes the primary over existing `pjunod` SSH access, with
 strict host-key verification and no interactive authentication. The

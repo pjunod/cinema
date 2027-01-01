@@ -385,6 +385,7 @@ schemes:
             - TVHomeNavigationTests
             - TVConnectionNavigationTests
             - TVFocusNavigationTests
+            - TVShortcutTilesNavigationTests
 
   plurx-tvOS-physical:
     build:
@@ -412,6 +413,7 @@ schemes:
             - TVHomeNavigationTests
             - TVConnectionNavigationTests
             - TVFocusNavigationTests
+            - TVShortcutTilesNavigationTests
 
   plurx-iOS-library-ui:
     build:

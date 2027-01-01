@@ -139,7 +139,9 @@ internal class ContinuousQualityProtocol(
     }
 }
 
-internal class ContinuousQualityHttpFailure(val status: Int, val retryAfterMs: Long = 1000) :
+internal class ContinuousQualityHttpFailure(val status: Int, val retryAfterMs: Long = 1000,
+    /** The server's own words, when the answer carried them. */
+    val refusal: tv.plurx.app.data.RefusalException? = null) :
     IOException("Continuous quality HTTP $status")
 
 /** The same version-one bounds as the served web client. Unrecognized fields

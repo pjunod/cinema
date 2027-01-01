@@ -547,6 +547,13 @@ class CollectorGuards(unittest.TestCase):
             'test a::ok ... ok\ntest a::bad ... FAILED\ntest b::loud - should panic ... FAILED\n'
             'test secret=value printed ... FAILED\n')
         self.assertEqual(collector.failed_cases('default-tests-core'), {'a::bad', 'b::loud'})
+        # A test that runs itself as a child that must fail also logs its own pass.
+        log = collector.output / 'logs/default-tests-core.log'
+        child = 'test c::refuses_child ... FAILED\ntest c::refuses_child ... ok\n'
+        log.write_text(child + 'test a::bad ... FAILED\n')
+        self.assertEqual(collector.failed_cases('default-tests-core'), {'a::bad'})
+        log.write_text(child)
+        self.assertEqual(collector.failed_cases('default-tests-core'), {'c::refuses_child'})
 
     def test_no_native_threshold_or_driver_corpus(self):
         self.assertEqual(len(campaign.NATIVE), 12)

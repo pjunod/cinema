@@ -174,6 +174,27 @@ setting's value, and the title page's tracks.
   page scrolls with them. The one action, timing on-device captions, comes last.
 - **Return:** Back goes to Help, on Diagnostics.
 
+### Setup check (`setupcheck/SetupCheckScreen.kt`, `SetupClipView.kt`)
+
+- **List:** arrives on the first check. Up / Down walk the sound checks, the
+  picture checks, then the facts under This device, and the page scrolls with
+  them. Up from the first goes to the tab pill (System). Left / Right do
+  nothing. Select opens the check. Back goes to Help, on Setup check.
+- **A check:** arrives on Play. A check this device cannot play has no Play and
+  arrives on `Next check`. Left / Right walk the buttons, and Down goes to the
+  last answer and what the device reported, when there is one. Back goes to the
+  list, on that check.
+- **The clip:** starts on Play only, with nothing over it. An arrow or Select
+  brings up Pause and Stop, on Pause; Left / Right move between them. Over a
+  picture they go after four seconds while it plays. Play/Pause works
+  throughout. The skip keys do nothing, because only a whole clip can be
+  answered. Back hides the buttons, or with none leaves the clip for the check,
+  on Play. Nothing is recorded.
+- **The question:** arrives on `Not sure`, between the two answers, so a press
+  too many claims neither. Left goes to what was expected, Right to what was
+  wrong, then `Play again`. Back goes to the list without an answer.
+- **An answer:** arrives on `Next check`, or `All checks` after the last.
+
 ### Live TV, On now (`EncoreLiveTv.kt`, `LiveTvScreen.kt`)
 
 - **Arrival:** the channel being watched, or the first one, scrolled into view.

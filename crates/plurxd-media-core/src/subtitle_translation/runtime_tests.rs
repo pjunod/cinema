@@ -1009,6 +1009,90 @@ async fn translate_range_uses_real_source_clock_and_decoder_then_removes_private
     f.finish().await;
 }
 
+/// However a GPU engine fails, at the start of a range or part way through it,
+/// the failure is the engine's, and the same range then completes on the CPU.
+#[tokio::test]
+async fn a_range_whose_gpu_engine_fails_completes_on_the_cpu() {
+    let mut f = fixture(true).await;
+    let source = verified(&f).await;
+    let recipe = range(&mut f, &source).await;
+    let admission = f
+        .state
+        .transcode
+        .admit_speech()
+        .await
+        .expect("speech admission");
+    let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nSynthetic recognized speech\n\n";
+    // A real run's diagnostics (M5 Max, 2026-12-22, head ae1cfab1e0).
+    let log = concat!(
+        "/bin/cat '",
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/subtitle-engine/metal-m5max.stderr",
+        "' >&2\n"
+    );
+    let killed = format!("#!/bin/sh\n{log}printf 'WEBVTT\\n\\n00:00:00.000 --> '\nkill -9 $$\n");
+    let healthy = recognizer(vtt).replacen("set -eu\n", &format!("set -eu\n{log}"), 1);
+    for (case, script, replaced, code) in [
+        (
+            "does not start",
+            "#!/bin/sh\nexit 1\n".to_owned(),
+            false,
+            "inference_failed",
+        ),
+        ("killed part way", killed, false, "inference_failed"),
+        ("no backend", recognizer(vtt), false, "inference_failed"),
+        ("file replaced", healthy, true, "packaged_engine_changed"),
+    ] {
+        let execution = f.state.local_worker().execution();
+        let (mut gpu, model) = synthetic_engine(&f, &script);
+        gpu.device = RecognizerDevice::Metal;
+        if replaced {
+            std::fs::write(&gpu.path, "another engine").expect("replaced engine");
+        }
+        let error = translate_range(
+            execution,
+            &f.file,
+            &source,
+            &recipe,
+            &gpu,
+            &model,
+            &f.fence(),
+            &admission,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err(case);
+        let translation = f.state.local_worker().execution().translation;
+        let error = translation.attempt_error(&gpu, "base.en", "job", error);
+        assert!(
+            matches!(&error, StoreError::Task(reason) if *reason == format!("accelerator_{code}")),
+            "{case}: {error}"
+        );
+        assert!(
+            translation.accelerator_failed(&gpu.binary_sha256, "base.en"),
+            "{case}: the next claim must not choose this engine"
+        );
+        let (cpu, model) = synthetic_engine(&f, &recognizer(vtt));
+        let draft = translate_range(
+            f.state.local_worker().execution(),
+            &f.file,
+            &source,
+            &recipe,
+            &cpu,
+            &model,
+            &f.fence(),
+            &admission,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect(case);
+        assert_eq!(draft.cues[0].text, "Synthetic recognized speech", "{case}");
+        assert_no_attempts(&f);
+    }
+    drop(admission);
+    f.finish().await;
+}
+
 #[tokio::test]
 async fn translate_range_errors_do_not_leave_scratch_or_accept_replaced_models() {
     let mut f = fixture(true).await;
