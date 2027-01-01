@@ -12872,7 +12872,9 @@ impl MembershipManager {
         Ok(())
     }
 
-    /// Local advisory signal for Source recovery. A boot-set change only
+    /// Local advisory signal for Source recovery: each live member's boot, and
+    /// each removed member, whose unassigned claims any member may release.
+    /// A change only
     /// schedules work; the existing quorum observations and exact Store
     /// writes still prove the owner boot and every superseded ingress slot.
     pub async fn observed_local_ingress_boots(
@@ -12905,7 +12907,9 @@ impl MembershipManager {
              WHERE n.removed_at IS NULL AND n.last_seen_at>0
                AND n.last_seen_at BETWEEN $1 AND $2
                AND c.capability GLOB 'sharing_ingress_boot_v1:*'
-             ORDER BY n.node_id,c.capability",
+             UNION ALL SELECT node_id,'removed' AS capability
+             FROM cluster_nodes WHERE removed_at IS NOT NULL
+             ORDER BY node_id,capability",
                 params!(cutoff, now),
             )
             .await?;
