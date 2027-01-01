@@ -29,7 +29,7 @@ function harness({origin=600000,rate=1,voluntary=true}={}){
   ctx.preparedFramesMeet=(...args)=>{const ok=meet(...args);pairs.push({args,ok});return ok;};
   function frame(element,mediaTime,displayMs,presentedFrames){
     const entry=element.callbacks.entries().next().value;assert.ok(entry,"owned frame callback is armed");
-    element.callbacks.delete(entry[0]);element.currentTime=mediaTime;entry[1](now,{mediaTime,expectedDisplayTime:displayMs,presentedFrames});
+    element.callbacks.delete(entry[0]);element.currentTime=mediaTime;entry[1](displayMs,{mediaTime,expectedDisplayTime:displayMs,presentedFrames});
   }
   return {ctx,player,state,incumbent,target,timers,exposed,failed,pairs,logs,
     start(){ctx.exposePreparedReplacementAtFrame(player,state,incumbent,target);},
@@ -108,7 +108,7 @@ test("prepared successor callback rechecks viewer intent before exposing an alig
 
 // Two real clocks: each decoder delivers its next 24 fps frame at its own
 // playback rate, and the successor starts `offsetMs` from the incumbent.
-function playPair(h,offsetMs,{until=800}={}){
+function playPair(h,offsetMs,{until=800,stamp=(side,now)=>now}={}){
   const step=1000/24,start=17.75;
   const side=(element,media)=>({element,media,at:0,count:100});
   const incumbent=side(h.incumbent,start),target=side(h.target,start+offsetMs/1000);
@@ -120,7 +120,7 @@ function playPair(h,offsetMs,{until=800}={}){
     next.element.currentTime=next.media;
     if(entry){
       next.element.callbacks.delete(entry[0]);
-      entry[1](now,{mediaTime:next.media,expectedDisplayTime:now,presentedFrames:next.count});
+      entry[1](now,{mediaTime:next.media,expectedDisplayTime:stamp(next===incumbent?"incumbent":"target",now),presentedFrames:next.count});
     }
     next.media+=step/1000;next.count++;
     next.at+=step/next.element.playbackRate;
@@ -145,6 +145,31 @@ test("a successor that landed behind the incumbent still catches up and switches
     playPair(h,-behind);
     assert.deepEqual(h.failed,[],`${behind} ms behind`);
     assert.equal(h.exposed.length,1);assert.equal(h.target.playbackRate,1);
+  }
+});
+// Measured in WebKit: each MSE element stamps display times on its own clock,
+// days behind the page's and seconds apart between two players.
+const webkitStamps={
+  "both players":(side,now)=>now-(side==="incumbent"?823975600:823980328),
+  "the successor only":(side,now)=>side==="incumbent"?now:now-823980328,
+  "the incumbent only":(side,now)=>side==="incumbent"?now-823975600:now,
+};
+test("players whose display times are on different clocks still meet and switch",()=>{
+  for(const [name,stamp] of Object.entries(webkitStamps)) for(const offset of [-125,-20,0,20,125]){
+    const h=harness({origin:0});h.state.hls={};h.start();
+    playPair(h,offset,{stamp});
+    assert.deepEqual(h.failed,[],`${name}, ${offset} ms`);
+    assert.equal(h.exposed.length,1);assert.equal(h.target.playbackRate,1);
+  }
+});
+test("different display clocks do not hide a real misalignment",()=>{
+  const stamp=webkitStamps["both players"];
+  for(const offset of [-400,400]){
+    const h=harness({origin:0});h.state.hls={};h.start();
+    playPair(h,offset,{stamp});
+    assert.equal(h.exposed.length,0,`${offset} ms`);assert.equal(h.failed.length,1);
+    const reported=Number(/offset_ms=(-?\d+)/.exec(h.failed[0])[1]);
+    assert.ok(Math.abs(reported-offset)<=42,`reports the real offset, not the clocks': ${reported}`);
   }
 });
 test("a refused frame rendezvous reports which side was ahead",()=>{
