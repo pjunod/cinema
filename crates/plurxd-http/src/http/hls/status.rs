@@ -8,6 +8,21 @@ pub(super) async fn status_local_before(
     status_local_before_with_relay(state, session, request_deadline, true).await
 }
 
+/// `info` as the session's viewer may read it. The recorded producer failure is
+/// the operator's sentence, logged whole when it was recorded.
+pub(super) fn viewer_status(
+    mut info: crate::transcode::HlsSessionInfo,
+) -> crate::transcode::HlsSessionInfo {
+    if let crate::transcode::HlsSessionInfo::Vod(vod) = &mut info {
+        if let Some(cause) = &mut vod.producer_failed {
+            *cause =
+                super::create::public_failure_text(cause, super::segment::PRODUCER_FAILED_WITHHELD)
+                    .to_owned();
+        }
+    }
+    info
+}
+
 /// Boxed for the same reason as `segment_local_before`: the status answer's
 /// state machine is held on the heap for every caller, as a spawned request is.
 pub(super) async fn status_local_before_with_relay(
@@ -113,7 +128,7 @@ async fn status_local_answer(
                     return publication
                         .result
                         .ok()
-                        .map(|info| Json(info).into_response())
+                        .map(|info| Json(viewer_status(info)).into_response())
                         .ok_or_else(media_owner_transition);
                 }
                 DurableRouteResolution::ActiveRemote(route) if relay_new_owner => route,
