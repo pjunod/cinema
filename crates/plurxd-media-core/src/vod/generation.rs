@@ -999,6 +999,15 @@ async fn spawn_generation_with_input(
         render_producer = object_render
             .as_ref()
             .map(crate::object_render_stage::ObjectRenderStage::producer);
+        // A render that reads the producer's source input is stopped by that
+        // input as it closes; the producer's other resources outlive the close.
+        let object_render = match (source_custody.as_ref(), object_render) {
+            (Some(input), Some(render)) => {
+                input.own_reader(Box::new(render));
+                None
+            }
+            (_, render) => render,
+        };
         output.retain_source(audio_source);
         let writer = VodGenerationOwner {
             shared: Arc::clone(shared),

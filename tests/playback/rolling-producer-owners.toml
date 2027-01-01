@@ -3101,12 +3101,11 @@ pattern = "purge_if_dormant"
 # from a task it awaits within a five-second bound. No production caller was added; the
 # settlement owner is unchanged.
 [module_symbols.occurrences]
-"crates/plurxd-media-core/src/vod/finite_finalizer.rs" = 1
 "crates/plurxd-media-core/src/vod/serve/end.rs" = 1
 # A-C6EECF11 parked companion: an install whose built incarnation cannot attach purges it at once instead of holding its admission for the dormant TTL.
 "crates/plurxd-media-core/src/vod/serve/quality.rs" = 1
 "crates/plurxd-media-core/src/vod/serve/serve.rs" = 3
-"crates/plurxd-media-core/src/vod/shared.rs" = 2
+"crates/plurxd-media-core/src/vod/shared.rs" = 3
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 5
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 3
 "crates/plurxd-media-core/src/vod/tests/finite_software.rs" = 7
@@ -3530,7 +3529,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/pgs_overlay.rs" = 7
 "crates/plurxd-media-core/src/pipeprobe/census.rs" = 6
 "crates/plurxd-media-core/src/prodrun/owned.rs" = 2
-"crates/plurxd-media-core/src/prodrun/owned/tests.rs" = 1
+"crates/plurxd-media-core/src/prodrun/owned/tests.rs" = 2
 "crates/plurxd-media-core/src/prodrun/physical/tests.rs" = 1
 "crates/plurxd-media-core/src/renditiondir/owned_publication.rs" = 4
 "crates/plurxd-media-core/src/renditiondir/owned_writes_tests.rs" = 3
@@ -3664,7 +3663,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/vod/succession.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/chunk_01.rs" = 1
 # The existing bounded picture-clock drain follows the media parser.
-"crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 12
+"crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 13
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 22
 "crates/plurxd-media-core/src/vod/tests/copy_preparation.rs" = 2
 "crates/plurxd-media-core/src/vod/tests/encoded_preparation.rs" = 1
@@ -5195,7 +5194,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 2
 "crates/plurxd-media-core/src/vod/copy_preparation.rs" = 1
-"crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 5
+"crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 6
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 13
 "crates/plurxd-media-core/src/vod/tests/source_store.rs" = 1
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 2
@@ -5836,7 +5835,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/subtitles.rs" = 10
 # The shared-flight test waits, bounded, for the detached flight to publish its sidecar.
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 12
-"crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 28
+"crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 30
 # This is the same bounded return-segment poll counted under all-async-sleeps.
 # The owned Profile 8.1 candidate has one fixed producer budget.
 "crates/plurxd-media-core/src/transcode/adaptive_attempts/processed.rs" = 1
@@ -5906,7 +5905,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/copied_audio.rs" = 2
 "crates/plurxd-media-core/src/vod/copy_preparation.rs" = 1
 "crates/plurxd-media-core/src/vod/driver.rs" = 6
-"crates/plurxd-media-core/src/vod/finite_finalizer.rs" = 4
+"crates/plurxd-media-core/src/vod/finite_finalizer.rs" = 6
 # Indexed AVC routing (#2699): one timeout_at bounds the copy executable and
 # engine capture by the request's own admission deadline; expiry routes the
 # request legacy. Awaited inline by the request, no task or retry.
@@ -5936,12 +5935,12 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # run 9504 A1 fallback test bounds the live wait and the admitted create (+3).
 "crates/plurxd-media-core/src/vod/serve/split.rs" = 1
 # run 9504: ordinary_auto/explicit_vod bound the Live attach after background yields (+1).
-"crates/plurxd-media-core/src/vod/shared.rs" = 6
+"crates/plurxd-media-core/src/vod/shared.rs" = 7
 "crates/plurxd-media-core/src/vod/startup_prediction.rs" = 3
 # The existing reporting deadline follows the production meter.
 "crates/plurxd-media-core/src/vod/tests/chunk_01.rs" = 6
 # The existing opening-observation deadline follows its bounded parser.
-"crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 22
+"crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 25
 # The opening-file space test bounds two waits, for the start to settle and for the
 # viewer's wake (+2). Test-only; each is awaited in place and owns no task.
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 49
@@ -8450,7 +8449,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/vod/copied_audio_tests.rs" = 1
 "crates/plurxd-media-core/src/vod/generation.rs" = 1
 "crates/plurxd-media-core/src/vod/plan.rs" = 1
-"crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 5
+"crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 6
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 17
 "crates/plurxd-media-core/src/vod/tests/copied_audio.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/copy_preparation.rs" = 2
@@ -8830,7 +8829,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/vod/generation.rs" = 2
 "crates/plurxd-media-core/src/vod/serve/control.rs" = 2
 "crates/plurxd-media-core/src/vod/serve/end.rs" = 1
-"crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 23
+"crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 24
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 15
 "crates/plurxd-media-core/src/vod/tests/finite_software.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/finite_software/actor_application.rs" = 3
@@ -10483,7 +10482,7 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 2
 "crates/plurxd-media-core/src/transcoder_optimization/comparison.rs" = 1
 "crates/plurxd-media-core/src/vod/copied_audio.rs" = 1
-"crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 5
+"crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 6
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 13
 "crates/plurxd-media-core/src/vod/tests/finite_software_restart.rs" = 2
 "crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 6

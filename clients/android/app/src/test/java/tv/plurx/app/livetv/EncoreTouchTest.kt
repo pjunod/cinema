@@ -35,6 +35,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import kotlinx.coroutines.flow.first
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -70,6 +71,7 @@ class EncoreTouchTest {
     private var view by mutableStateOf<LiveTvView?>(LiveTvView.OnNow)
 
     private fun open(watching: Int? = 0, recordings: Boolean = true, largeText: Float = 1f, change: (LiveTvPlayerState) -> LiveTvPlayerState = { it }) {
+        LiveTvSeed.renew()
         rig.viewModel { name, _ -> error(name) }
         rig.host(touch = true) {
             val switcher = if (recordings) null else tv.plurx.app.ui.LiveTvSwitcher(listOf(LiveTvView.OnNow, LiveTvView.Guide)) {}
@@ -203,6 +205,18 @@ class EncoreTouchTest {
         heard()
         assertEquals("the picture stays where Back put it", watching, picture())
         assertTrue(rig.shows("Expand guide"))
+    }
+
+    /** A choice is saved, and the saved value comes back. An earlier one that comes back late is not the viewer's. */
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun anEarlierGuideChoiceThatArrivesLateChangesNothing() {
+        val settings = tv.plurx.app.data.SettingsStore(androidx.test.core.app.ApplicationProvider.getApplicationContext())
+        fun saved(expanded: Boolean) = kotlinx.coroutines.runBlocking { settings.liveTvGuideExpanded.first { it == expanded } }
+        open(); rig.tap("Guide"); rig.tap("Expand guide")
+        saved(true)
+        kotlinx.coroutines.runBlocking { settings.saveLiveTvGuideExpanded(false) }
+        saved(false)
+        repeat(20) { Thread.sleep(25); rig.settle() }
+        assertTrue("the guide keeps the page", rig.shows("Show picture"))
     }
 
     @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun backLeavesTheFullScreenGuideThenFullScreenThenTheExpandedGuide() {

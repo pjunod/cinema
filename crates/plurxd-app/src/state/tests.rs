@@ -785,6 +785,11 @@ impl LuminanceFixture {
     async fn dolby_vision_row(&self, name: &str, profile: i64, compat: i64) -> (i64, PathBuf) {
         let path = self.root.join(name);
         std::fs::write(&path, path.to_string_lossy().as_bytes()).expect("media stand-in");
+        self.dolby_vision_file(path, profile, compat).await
+    }
+
+    /// [`Self::dolby_vision_row`] for a file that is already on disk.
+    async fn dolby_vision_file(&self, path: PathBuf, profile: i64, compat: i64) -> (i64, PathBuf) {
         let (size, mtime) = scan::file_stat(&path).await.expect("stat");
         let id = self
             .store
@@ -861,8 +866,6 @@ async fn authored_hdr10plus_walk_records_each_dolby_vision_title_once() {
             async move { answer }
         }
     };
-    // The walk's node-local cursor is process-wide: start this test at the top.
-    crate::job_manager::hdr10plus_authored_cursor().store(0, std::sync::atomic::Ordering::Relaxed);
     fixture
         .jobs
         .observe_hdr10plus_authored_with(&read_frame)
@@ -944,6 +947,39 @@ async fn authored_hdr10plus_walk_records_each_dolby_vision_title_once() {
         .await;
     assert_eq!(*reads.lock().expect("reads"), vec![plain.clone()]);
     assert_eq!(fixture.file(plain_id).await.hdr10plus_authored, Some(false));
+}
+
+/// Two catalogues in one process number their titles alike. What one of them
+/// could not read must not hold back the other's title.
+#[tokio::test]
+async fn authored_hdr10plus_walk_keeps_its_held_titles_to_its_own_catalogue() {
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let mut versions = Vec::new();
+    for _ in 0..2 {
+        let fixture = LuminanceFixture::new().await;
+        let path = fixture.root.join("same.mkv");
+        // The same identity in both: id, size and modification time.
+        std::fs::write(&path, b"same bytes").expect("media stand-in");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(modified))
+            .expect("modification time");
+        let (id, _) = fixture.dolby_vision_file(path, 8, 1).await;
+        let file = fixture.file(id).await;
+        versions.push((file.id, file.size, file.mtime));
+
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        fixture
+            .jobs
+            .observe_hdr10plus_authored_with(|_| {
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async { Err(plurx_core::error::ProbeError::Parse("no frame".to_owned())) }
+            })
+            .await;
+        assert_eq!(reads.into_inner(), 1, "each catalogue reads its own title");
+    }
+    assert_eq!(versions[0], versions[1]);
 }
 
 fn frame_with_transfer(transfer: &str) -> serde_json::Value {

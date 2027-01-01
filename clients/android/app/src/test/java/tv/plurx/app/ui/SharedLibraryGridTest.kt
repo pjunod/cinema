@@ -103,8 +103,6 @@ class SharedLibraryGridTest {
     /** What the server was asked, in order: "GET items?limit=60", "GET items/3". Pictures are left out. */
     private val asked = CopyOnWriteArrayList<String>()
     private val lists get() = asked.filter { it.startsWith("GET list") }
-    /** The lists whose answer, with its next cursor, has been sent. */
-    private val answered = CopyOnWriteArrayList<String>()
     @Volatile private var refusal: Pair<Int, String>? = null
     /** Holds every list back while set. */
     @Volatile private var held: java.util.concurrent.CountDownLatch? = null
@@ -162,8 +160,9 @@ class SharedLibraryGridTest {
         val rest = path.removePrefix("$imports/")
         val query = exchange.requestURI.query.orEmpty().split("&").filter { "=" in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
         val list = rest == "libraries/7/items"
-        val request = "${exchange.requestMethod} " + if (list) "list " + query.filterKeys { it != "limit" }.filterValues { it.isNotEmpty() }.toSortedMap().entries.joinToString("&") { "${it.key}=${it.value.substringBefore('@')}" } else rest
-        asked += request
+        // Read before the request is seen to have been asked: a test that then expires the cursors means the next one.
+        val cursors = cursors
+        asked += "${exchange.requestMethod} " + if (list) "list " + query.filterKeys { it != "limit" }.filterValues { it.isNotEmpty() }.toSortedMap().entries.joinToString("&") { "${it.key}=${it.value.substringBefore('@')}" } else rest
         if (list) held?.await()
         refusal?.let { (status, code) -> return exchange.reply(status, """{"code":"$code","message":"No"}""".toByteArray()) }
         if (list) {
@@ -187,7 +186,7 @@ class SharedLibraryGridTest {
                 }
                 if (from == 0 && show == "all" && !older) put("total", all.size)
                 if (from == 0) put("sorts", buildJsonArray { if (!watching) if (older) add("title") else listOf("title", "added", "year", "resolution").forEach { add(it) } })
-            }.toString().toByteArray()).also { answered += request }
+            }.toString().toByteArray())
         }
         val parts = rest.split("/")
         val wanted = titles.first { "${it.id}" == parts[1] }
@@ -437,8 +436,7 @@ class SharedLibraryGridTest {
     @Test fun aCursorThatExpiredBehindAFilmIsReplacedInPlace() {
         library()
         scrollTo(50)
-        // Asked for is not yet answered: a cursor that expires before its answer is refused too.
-        until("the second page") { "GET list cursor=60" in answered }
+        until("the second page") { "GET list cursor=60" in lists }
         cursors = 1
         asked.clear()
         // Asked for is not yet drawn: the row exists once the second page's titles are in the grid.

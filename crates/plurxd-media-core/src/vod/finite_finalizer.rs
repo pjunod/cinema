@@ -171,19 +171,7 @@ impl VodServe {
             .wait_retained_shutdown(deadline)
             .await
             .map_err(|error| error.to_string())?;
-        loop {
-            let next = self.shared.renditions.lock().await.keys().next().cloned();
-            let Some(key) = next else {
-                break;
-            };
-            self.shared.purge_if_dormant(&key, Duration::ZERO).await;
-            if self.shared.renditions.lock().await.contains_key(&key) {
-                return Err("a rendition still needs its original shutdown gate".into());
-            }
-            if Instant::now() >= deadline {
-                return Err("ordinary rendition shutdown deadline elapsed".into());
-            }
-        }
+        self.shared.purge_ordinary_renditions(deadline).await?;
         loop {
             let next = self
                 .shared
@@ -196,7 +184,12 @@ impl VodServe {
             let Some((key, owner)) = next else {
                 break;
             };
-            self.shared.retry_finite_closing(key, owner).await;
+            tokio::time::timeout_at(
+                deadline.into(),
+                self.shared.retry_finite_closing(key, owner),
+            )
+            .await
+            .map_err(|_| "ordinary close shutdown deadline elapsed")?;
             if Instant::now() >= deadline {
                 return Err("ordinary close shutdown deadline elapsed".into());
             }
@@ -253,9 +246,9 @@ impl Shared {
             return Ok(());
         };
         if let Some(producer) = rendition.dir.finite_producer() {
-            producer
-                .join_installed_driver()
+            tokio::time::timeout_at(deadline.into(), producer.join_installed_driver())
                 .await
+                .map_err(|_| "original retained shutdown driver is still running")?
                 .map_err(|error| error.to_string())?;
         }
         let removed = {

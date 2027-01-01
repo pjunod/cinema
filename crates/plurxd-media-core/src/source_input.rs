@@ -397,6 +397,9 @@ pub struct SourceInput {
     state: Arc<InputState>,
     close: tokio_util::sync::CancellationToken,
     server: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// A second process reading this input beside the producer. See
+    /// [`SourceInput::own_reader`].
+    reader: std::sync::Mutex<Option<Box<dyn Send>>>,
 }
 /// Foreground custody held until this Input's descriptor reads join.
 enum InputCustody {
@@ -754,7 +757,7 @@ impl SourceInput {
     }
     /// A held background Input over `bytes`, for tests in this crate and in
     /// the crates that use its `test-support` feature.
-    #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn qualification_fixture(bytes: &[u8]) -> (Self, std::fs::File) {
         use std::io::Write;
         struct Unlimited;
@@ -881,6 +884,7 @@ impl SourceInput {
             state,
             close,
             server: std::sync::Mutex::new(Some(server)),
+            reader: std::sync::Mutex::new(None),
         })
     }
     /// Finite renderer ranges must not acquire a sequential window beyond
@@ -896,6 +900,14 @@ impl SourceInput {
     /// past one transport chunk.
     pub(crate) fn share_with_object_render(&self) {
         self.limit_to_transport_chunk();
+    }
+
+    /// Keep `reader`, whose drop stops a process that reads this input over
+    /// its own connection, until the input closes. Closing waits for every
+    /// open connection, and a reader blocked on its output never closes its
+    /// own, so the input has to be what stops it.
+    pub(crate) fn own_reader(&self, reader: Box<dyn Send>) {
+        *self.reader.lock().expect("source input reader") = Some(reader);
     }
 
     /// Two children stream this source at once from different offsets, as a
@@ -1173,6 +1185,8 @@ impl SourceInput {
         if let Some(observer) = self.state.observer.as_ref().filter(|_| !lent) {
             observer.mark_cleanup_pending();
         }
+        // Before the server: it waits for this reader's connection.
+        drop(self.reader.lock().expect("source input reader").take());
         let server = { self.server.lock().expect("source input server").take() };
         if let Some(server) = server {
             if let Err(error) = server.await {

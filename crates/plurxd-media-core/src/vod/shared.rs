@@ -2777,6 +2777,31 @@ impl Shared {
         self.purge_dormant_inner(key, ttl, false, None, None).await;
     }
 
+    /// Shutdown's purge of every rendition still in the serving map. The
+    /// purge waits for the rendition's producer to retire, in a task of its
+    /// own that this deadline does not cancel.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) async fn purge_ordinary_renditions(
+        self: &Arc<Shared>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        loop {
+            let next = self.renditions.lock().await.keys().next().cloned();
+            let Some(key) = next else {
+                return Ok(());
+            };
+            tokio::time::timeout_at(deadline.into(), self.purge_if_dormant(&key, Duration::ZERO))
+                .await
+                .map_err(|_| "ordinary rendition shutdown deadline elapsed")?;
+            if self.renditions.lock().await.contains_key(&key) {
+                return Err("a rendition still needs its original shutdown gate".into());
+            }
+            if Instant::now() >= deadline {
+                return Err("ordinary rendition shutdown deadline elapsed".into());
+            }
+        }
+    }
+
     /// An explicit operator Stop may cancel the same unshared partial R
     /// immediately. Use the normal collector and keep cached or resumable S.
     #[cfg(target_os = "linux")]

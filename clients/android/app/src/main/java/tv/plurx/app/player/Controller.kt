@@ -390,6 +390,7 @@ class Controller internal constructor(
     val selectedVideoCodecMime: String? get() = videoDecodersByPlayer[player]?.codecMimeType
     /** The decoder component the current player configured, for Playback info. */
     val selectedVideoDecoderName: String? get() = videoDecodersByPlayer[player]?.name
+    val selectedVideoDecoderHardware: Boolean? get() = videoDecodersByPlayer[player]?.hardwareAccelerated
 
     private val autoTransfersByPlayer = java.util.WeakHashMap<ExoPlayer, AutoTransferEvidence>().apply {
         put(builtPlayer.player, builtPlayer.autoTransfers)
@@ -524,6 +525,7 @@ class Controller internal constructor(
     private var continuousAttempt: ContinuousEnrollment? = null
     private var continuousUsed = false
     private var continuousFailedRequest: String? = null
+    private val ordinaryInstead = OrdinaryInstead()
     private var continuousAttachment: ContinuousAttachment? = null
 
     /** A replaced continuous session's End, held while its commit is outstanding. */
@@ -539,13 +541,22 @@ class Controller internal constructor(
         if (body.request_id != null && body.request_id == continuousFailedRequest) {
             throw java.io.IOException("Controlled parent failed after admission; a new request identity is required")
         }
+        ordinaryInstead.of(body)?.let {
+            return vm.createHlsSession(plan.fileId, it, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(it))
+        }
         if (continuousUsed || player !== continuousPlayer || predecessorAttached() || plan.isAudioOnly) {
             Log.i("PlurxPlayback", "continuous enrollment not offered: used=$continuousUsed ownPlayer=${player === continuousPlayer} " +
                 "predecessor=${predecessorAttached()} audioOnly=${plan.isAudioOnly}")
             return vm.createHlsSession(plan.fileId, body, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(body))
         }
         val enrollment = continuousAttempt ?: ContinuousEnrollment(Session.origin, Session.token.orEmpty()).also { continuousAttempt = it }
-        val started = enrollment.open(plan.fileId, body)
+        val started = try { enrollment.open(plan.fileId, body) } catch (givenUp: FamilyGivenUp) {
+            enrollment.close()
+            continuousAttempt = null
+            Log.i("PlurxPlayback", "continuous enrollment declined: ${givenUp.cause?.message ?: "no longer offered"}")
+            val ordinary = ordinaryInstead.move(body)
+            return vm.createHlsSession(plan.fileId, ordinary, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(ordinary))
+        }
         if (started == null) {
             enrollment.close()
             continuousAttempt = null
@@ -807,11 +818,13 @@ class Controller internal constructor(
         if (transport == PlaybackMediaTransport.Direct || transport == PlaybackMediaTransport.ProgressiveRemux) {
             localAudioRevision = ++localAudioCounter
             sessionAudioClaim = decisionCaps.audio_sinks
-            // A notification during bootstrap may have preceded this attachment.
-            noteAudioRouteChange()
         } else {
             localAudioRevision = null
         }
+        // A notification before this attachment had nothing to compare: a
+        // display mode switched for the start drops HDMI while the session is
+        // still being created. An unchanged route gives an equal claim.
+        noteAudioRouteChange()
         sinkRetryUsed = false
         selectionRecipe = recipe
         textSelectionArmed = true
@@ -1009,6 +1022,13 @@ class Controller internal constructor(
     private val audioTrackOutputs = AudioTrackOutputs<ExoPlayer>()
     private var activeRouteSummary by mutableStateOf(tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context)))
     val currentDeviceAudio: String? get() = audioTrackOutputs.summary(player, activeRouteSummary)
+
+    /**
+     * Whether playback is tunnelled now, from the sound track the player has
+     * open rather than the request or the selector's prediction
+     * ([tunnelingInEffect]). Null while no sound track is open.
+     */
+    val currentTunneling: Boolean? get() = audioTrackOutputs.tunneled(player)
 
     /** What this app decided about that output; the device did not report it. */
     val currentDeviceAudioNote: String?
@@ -1811,6 +1831,11 @@ class Controller internal constructor(
             // Reopening an existing transcode with the same recipe is not a rescue.
             transcodeRescueAlreadyUsed = compatibilityTranscodeUsed || deliveryMode == "transcode",
             untunneledRetryAvailable = blame != SinkBlame.None,
+            // A failed route query names no output to remember a refusal for.
+            bitstreamRefused = {
+                currentRoute != null && tv.plurx.app.data.passthroughCodec(failedSoundFormat(error)?.sampleMimeType)
+                    ?.let { Caps.notePassthroughRefused(context, it) } == true
+            },
         )
         playbackTelemetry.report(
             event = "playback_audio_sink_failure",
@@ -1841,6 +1866,11 @@ class Controller internal constructor(
             AudioSinkRecovery.UntunneledRetry ->
                 if (blame == SinkBlame.Overtaken) reopenAfterOvertakenOpen(refusal)
                 else retryUntunneled(failedKind, TunnelingEvidence.SinkFailure, refusal)
+            AudioSinkRecovery.ConvertSound -> {
+                // The reload reads the claim again, now without this format.
+                replan(realPosition(), "audio-route", playbackIntent.desiredQuality)
+                raiseRecoveryStep(refusal, "Switching to compatible sound.")
+            }
             AudioSinkRecovery.TranscodeRescue -> retryAsCompatibilityTranscode(refusal)
             AudioSinkRecovery.FailDisconnected ->
                 stopAndRaisePlaybackFailure(null, "Audio output disconnected.")
@@ -1852,6 +1882,12 @@ class Controller internal constructor(
 
     /** Whether the failed sound track carried decoded samples or a bitstream, when the failure says. */
     private fun failedAudioPathKind(error: PlaybackException): AudioPathKind? {
+        val format = failedSoundFormat(error) ?: return null
+        return if (format.sampleMimeType == androidx.media3.common.MimeTypes.AUDIO_RAW) AudioPathKind.Decoded
+        else passthroughEncoding(format)?.let(AudioPathKind::passthrough)
+    }
+
+    private fun failedSoundFormat(error: PlaybackException): Format? {
         var cause: Throwable? = error
         repeat(8) {
             val format = when (val current = cause) {
@@ -1861,10 +1897,7 @@ class Controller internal constructor(
                 null -> return null
                 else -> null
             }
-            if (format != null) {
-                return if (format.sampleMimeType == androidx.media3.common.MimeTypes.AUDIO_RAW) AudioPathKind.Decoded
-                else passthroughEncoding(format)?.let(AudioPathKind::passthrough)
-            }
+            if (format != null) return format
             cause = cause?.cause
         }
         return null
