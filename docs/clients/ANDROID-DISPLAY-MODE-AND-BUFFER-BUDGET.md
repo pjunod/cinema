@@ -96,6 +96,18 @@ of heap; each pipeline is budgeted independently so two leave room for
 extractors, artwork and the successor. This is an allocator target, not a
 cap on decoder memory.
 
+**The starved exception (2027-01-01).** The target alone can end playback. A
+buffer's duration is the shorter of its audio and video, and a fragmented
+MP4 writes a keyframe group's pictures ahead of its sound. A group larger
+than the target therefore fills the budget with nothing to play, loading
+stops, and Media3 fails the player as stuck (`ERROR_CODE_FAILED_RUNTIME_CHECK`).
+Seen on a 256 MB class tablet: a remux of a 4K title stopped at a 42 MB
+group against the 32 MiB target, at the same media time on every retry.
+`StarvedLoadControl` keeps a player loading while its buffer holds under
+500 ms (`PLAYBACK_STARVED_BUFFER_US`, Media3's own empty threshold), up to
+twice the target (`playbackStarvedCeilingBytes`). With media to play the
+target holds as before.
+
 Every player uses it: `Controller.kt:4030` (`buildPipeline`, incumbent and
 successor), `LiveTvPlayer.kt:166` (`live = true`),
 `LibraryChannelPlayer.kt:66`, `OfflineDownloads.kt:392`.
