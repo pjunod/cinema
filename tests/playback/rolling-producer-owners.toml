@@ -3431,6 +3431,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/sharing.rs" = 2
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 4
+# The stopped-reader test serves one real listener, stops it and joins it.
+"crates/plurxd-http/src/http/slow_delivery_tests.rs" = 1
 "crates/plurxd-http/src/http/stream.rs" = 6
 "crates/plurxd-http/src/http/stream/tests.rs" = 1
 "crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 1
@@ -5648,6 +5650,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/sharing.rs" = 1
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 2
+# A late storage read on the paused clock and one stopped reader. Test-only.
+"crates/plurxd-http/src/http/slow_delivery_tests.rs" = 2
 "crates/plurxd-http/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd-http/src/http/stream.rs" = 2
 "crates/plurxd-http/src/http/stream/tests.rs" = 23
@@ -7681,6 +7685,8 @@ pattern = "use\\s+tokio::time"
 "crates/plurxd-base/src/progress.rs" = 1
 "crates/plurxd-http/src/http/hls/tests/authority_recovery.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 1
+# Reads the clock to time a response body; owns no timer.
+"crates/plurxd-http/src/http/slow_delivery.rs" = 1
 "crates/plurxd-http/src/http/transcode_copies.rs" = 1
 "crates/plurxd-http/src/sharing_network/accept.rs" = 1
 "crates/plurxd-media-core/src/availability.rs" = 1
@@ -8553,7 +8559,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/hls/tests/chunk_02.rs" = 18
 "crates/plurxd-http/src/http/hls/tests/chunk_03.rs" = 17
 "crates/plurxd-http/src/http/hls/tests/chunk_04.rs" = 1
-"crates/plurxd-http/src/http/hls/tests/chunk_05.rs" = 22
+"crates/plurxd-http/src/http/hls/tests/chunk_05.rs" = 23
 "crates/plurxd-http/src/http/hls/tests/chunk_06.rs" = 14
 "crates/plurxd-http/src/http/hls/tests/relayed_read_hold.rs" = 2
 "crates/plurxd-http/src/http/hls/tests/route_view.rs" = 1
@@ -8634,6 +8640,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/sharing_ingress_close.rs" = 1
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 8
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 4
+# Reads an HTTP response status(); launches no process.
+"crates/plurxd-http/src/http/slow_delivery.rs" = 1
 "crates/plurxd-http/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd-http/src/http/stream.rs" = 5
 "crates/plurxd-http/src/http/stream/tests.rs" = 9

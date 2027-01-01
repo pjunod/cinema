@@ -53,6 +53,10 @@ impl TlsListener {
 impl HttpAcceptor for TlsListener {
     type Stream = TlsStream<tokio::net::TcpStream>;
 
+    fn link(stream: &Self::Stream) -> Option<crate::connection_link::ConnectionLink> {
+        crate::connection_link::ConnectionLink::open(stream.get_ref().0)
+    }
+
     async fn accept(&self) -> std::io::Result<(Self::Stream, SocketAddr)> {
         let mut pending = self.pending.lock().await;
         loop {
