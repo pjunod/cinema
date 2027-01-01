@@ -219,7 +219,7 @@ function sharingManagementPanel(data){
   sharingRows(data.sharingImports,"imports",sharingImport);sharingRows(data.sharingExports,"exports",sharingExport,4096);sharingInvitations(data.sharingInvitations);
   if(!SHARING_MANAGEMENT||!sharingCurrent(SHARING_MANAGEMENT.capture))SHARING_MANAGEMENT={capture:sharingCapture(),alive:true,revision:0,editor:null,invitation:null,imports:data.sharingImports.imports,exports:data.sharingExports.exports,next:data.sharingExports.next??null,ended:sharingEndedNotices(data.sharingImports,data.sharingExports),invitations:data.sharingInvitations.invitations,error:"",busy:false,confirm:null,details:Object.create(null),approveText:Object.create(null)};
   const s=SHARING_MANAGEMENT;
-  s.status=data.sharingStatus;s.enabled=enabled;s.readiness=data.developerReadiness;
+  s.status=data.sharingStatus;s.hardwareEncoder=data.sys?.transcoding_facts?.find(f=>f.id==="hardware_encoding")?.enabled;s.enabled=enabled;s.readiness=data.developerReadiness;
   if(enabled){sharingScheduleSetup();sharingScheduleRefresh();sharingAutoCheck();sharingScheduleBackground(!s.log);}
   return setHead("Sharing","Share your libraries with another Cinema, and watch libraries shared with you.","")+`<div id="sharing-management">${sharingManagementHTML()}</div>`;
 }
@@ -913,7 +913,7 @@ function sharingLimitsCard(s){
     const source=key==="source_default";
     return `<fieldset class="sx-panel" data-default="${key}"><h3>${source?"When others watch your libraries":"When this server watches shared libraries"}</h3>
       ${sharingLimitFields(defaults[key],source)}
-      ${source?'<p class="sx-limit-note warn">Converting 4K HDR needs a hardware encoder.</p>':'<p class="sx-limit-note">Applies to everyone on this server. Each person can still pick a lower Quality on their own device. The other Cinema’s limits apply as well. The stricter one wins.</p>'}</fieldset>`;
+      ${source?'<p class="sx-limit-note warn">Converting 4K HDR needs a hardware encoder.'+(s.hardwareEncoder===false?' This server has none, so converted 4K HDR titles will play as 1080p.':'')+'</p>':'<p class="sx-limit-note">Applies to everyone on this server. Each person can still pick a lower Quality on their own device. The other Cinema’s limits apply as well; the stricter one wins.</p>'}</fieldset>`;
   }).join("");
   return sharingCard(head+`<form onchange="sharingRememberLimits(this)" onsubmit="sharingSaveLimits(event,'defaults')"><div class="sx-limit-pair">${panels}</div><div class="sx-panelfoot"><button class="sm"${s.busy||s.editor?" disabled":""}>Save limits</button></div></form>`,"sharing-limits");
 }
@@ -935,7 +935,8 @@ function sharingLimitBadges(l){
   if(!l.max_height&&!l.max_bitrate_kbps&&l.allow_hdr==null&&l.allow_dolby_vision==null&&l.allow_dv_processing==null)return "No limits";
   return (l.max_height?badge("Up to "+sharingLimitLabel("max_height",l.max_height),"res"):"")+
     (l.max_bitrate_kbps?badge(sharingLimitLabel("max_bitrate_kbps",l.max_bitrate_kbps),"codec"):"")+
-    badge("HDR",l.allow_hdr===false?"off":"hdr")+badge("DV",l.allow_dolby_vision===false?"off":"dv")+
+    (l.allow_hdr==null?"":badge("HDR",l.allow_hdr?"hdr":"off"))+
+    (l.allow_dolby_vision==null?"":badge("DV",l.allow_dolby_vision?"dv":"off"))+
     (l.allow_dv_processing===true?badge("DV processing","enh"):"");
 }
 function sharingLimitsRow(s,key,name){
@@ -944,13 +945,13 @@ function sharingLimitsRow(s,key,name){
   if(!data)return '<div class="sx-limits">Limits unavailable. '+sharingButton("Reload","sharingRetryLimits()",s.busy)+'</div>';
   const source=key.startsWith("exports/");
   const defaults=s.limitRows.get("defaults")[source?"source_default":"receiver_default"];
-  const line=(who,value)=>`<div class="sx-limits">${who?`<b>${who}</b>`:""}${value}</div>`;
+  const line=(who,value)=>`<div class="sx-limits">${who?`<b>${who}</b>`:""}<div class="sx-limit-value">${value}</div></div>`;
   const own=data.limits?"Set for this share":"Your default";
   const summary=source?line("",sharingLimitBadges(data.effective)+" "+own):
-    line("They allow",data.source_limits==="unknown"?`Not shown. ${esc(name)} is on an older version, so its limits still apply but cannot be listed here.`:sharingLimitBadges(data.source_limits))+
+    line("They allow",data.source_limits==="unknown"?`Not shown. ${esc(name)} is on an older version, so its limits still apply but cannot be listed here.`:sharingLimitBadges(data.source_limits))+(data.source_limits==="unknown"?"":
     line("Link",sharingLinkText(data.link))+
-    line("Your limits",data.limits?sharingLimitBadges(data.effective)+" "+own:
-      own+" ("+([defaults.max_height&&sharingLimitLabel("max_height",defaults.max_height),defaults.max_bitrate_kbps&&sharingLimitLabel("max_bitrate_kbps",defaults.max_bitrate_kbps)].filter(Boolean).join(" · ")||"No limit")+")");
+    line("Your limits",data.limits?sharingLimitBadges(data.limits)+" "+own:
+      own+" ("+([defaults.max_height&&sharingLimitLabel("max_height",defaults.max_height),defaults.max_bitrate_kbps&&sharingLimitLabel("max_bitrate_kbps",defaults.max_bitrate_kbps)].filter(Boolean).join(" · ")||"No limit")+")"));
   if(s.editor?.mode!=="limits"||s.editor.key!==key)return summary;
   const e=s.editor;
   return summary+`<form class="sx-panel" data-limits onchange="sharingRememberLimits(this)" onsubmit="sharingSaveLimits(event,'${key}')"><h3>Limits for ${esc(name)}</h3>

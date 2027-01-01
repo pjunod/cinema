@@ -39,7 +39,7 @@ test("sharing management parses and serializes exact wire integers without round
 test("sharing initial settings uses five bounded reads for connection and saved authorization while editors stay lazy",async()=>{
  const {m,requests}=harness(async(path)=>reply(path.endsWith("imports")?{imports:[imported()]}:path.endsWith("exports")?{exports:[exported()],next:null}:{}));
  await Promise.all([m.read("/sharing/status"),m.read("/sharing/imports"),m.read("/sharing/exports")]);assert.deepEqual(requests.map(r=>r.path),["/api/v1/sharing/status","/api/v1/sharing/imports","/api/v1/sharing/exports","/api/v1/sharing/endpoints","/api/v1/sharing/network-authorization"]);
- const settings=fs.readFileSync("crates/plurxd/src/web/pages/settings.js","utf8");assert.match(settings,/sharing:\{required:\["settings","sharingStatus","sharingImports","sharingExports","sharingInvitations"\],secondary:\["developerReadiness"\]/);
+ const settings=fs.readFileSync("crates/plurxd/src/web/pages/settings.js","utf8");assert.match(settings,/sharing:\{required:\["settings","sharingStatus","sharingImports","sharingExports","sharingInvitations"\],secondary:\["developerReadiness","sys"\]/);
 });
 test("pair approval requires an explicitly entered matching code and keeps exact mutation generation with no409 retry",async()=>{
  const {m,requests}=harness(async()=>reply({message:"stale"},409));await m.open("approve",0);m.edit("text","aaaaaaaaaaaaaaaa");await m.save();assert.equal(requests.length,0);
@@ -1324,6 +1324,7 @@ test("limits distinguish an older source from an unrestricted one and escape its
  s.limitRows=new Map([["defaults",{source_default:{},receiver_default:{max_bitrate_kbps:40000n}}],[key,data]]);
  const row=()=>h.c.sharingLimitsRow(s,key,"<script>");
  assert.match(row(),/older version/);
+ assert.doesNotMatch(row(),/Link|Your limits/);
  assert.doesNotMatch(row(),/<script>|No limits/);
  data.source_limits={};
  assert.match(row(),/No limits/);
@@ -1341,4 +1342,15 @@ test("switches inherit an unset value and source-only fields stay out of receive
    [{dataset:{limit:"allow_hdr",inherited:"true"}},{dataset:{limit:"allow_dolby_vision",inherited:"false"},getAttribute:()=>"false"}]:
    [{name:"max_height",value:""},{name:"max_bitrate_kbps",value:"12000"}]};
  assert.equal(c.sharingJSONString(c.sharingLimitValues(panel)),'{"max_bitrate_kbps":12000,"allow_dolby_vision":false}');
+});
+
+test("unspecified HDR flags stay absent and the 1080p conversion note requires encoder evidence",()=>{
+ const h=harness(),s=h.m.state();
+ const tags=h.c.sharingLimitBadges({max_height:1080n,max_bitrate_kbps:12000n});
+ assert.doesNotMatch(tags,/HDR|>DV</);
+ assert.match(h.c.sharingLimitBadges({allow_hdr:true,allow_dolby_vision:false}),/>HDR<.*off.*>DV</);
+ s.limitRows=new Map([["defaults",{source_default:{allow_dolby_vision:true},receiver_default:{}}]]);
+ assert.doesNotMatch(h.c.sharingLimitsCard(s),/This server has none/);
+ s.hardwareEncoder=false;
+ assert.match(h.c.sharingLimitsCard(s),/This server has none/);
 });

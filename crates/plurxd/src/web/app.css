@@ -4268,6 +4268,15 @@ button.sx-danger{background:var(--bad);color:var(--bg)}
   .sx-row:has(form.sx-panel[data-limits]) .sx-row-body>h4,.sx-row:has(form.sx-panel[data-limits]) .sx-row-body>p{max-width:calc(100% - 450px)}
   .sx-row form[data-limits]{margin-top:22px}
 }
+.poster[href^="#/shared/"] .artbox .resbadge{position:absolute;inset:auto auto 8px 8px;max-width:calc(100% - 16px);padding:3px 6px;background:rgb(0 0 0 / .76);color:white;font-size:11px;border-radius:5px;font-weight:650;overflow-wrap:anywhere;letter-spacing:0}
+.sx-limit-value{display:flex;align-items:center;flex-wrap:wrap;gap:6px;flex:1;min-width:min(100%,160px)}
+.sx-limits:has(.sx-limit-value){align-items:baseline}
+.sx-limits:has(.sx-limit-value)>b{font-size:11px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);font-weight:650;min-width:90px}
+.pmenu button.sx-quality.sel::before{content:none}
+.pmenu .sx-quality span:first-child{margin-right:auto;text-align:left}
+.pmenu .sx-quality span+span{white-space:nowrap}
+.pmenu button.sx-quality.sel{background:color-mix(in srgb,var(--accent) 13%,transparent)}
+.pmenu .sx-quality.sel span+span{color:inherit}
 .sx-limit-pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr));gap:14px}
 .sx-limit-pair fieldset{min-width:0;margin:0;display:flex;flex-direction:column;gap:12px}
 .sx-limit-fields{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0}
@@ -4283,18 +4292,16 @@ button.sx-danger{background:var(--bad);color:var(--bg)}
 .sx-panel .sx-radio{position:relative;align-items:center;cursor:pointer;padding:8px 10px}
 .sx-panel .sx-radio input{position:absolute;opacity:0;width:1px;height:1px}
 .sx-panel .sx-radio:focus-within{outline:2px solid var(--accent);outline-offset:2px}
-.sx-panel .sx-radio i{margin:0}
+.sx-panel .sx-radio i{display:none}
 .sx-panel .sx-radio.on{background:color-mix(in srgb,var(--accent) 10%,var(--panel))}
-.sx-limit-note{padding:10px 12px;background:var(--panel);border:1px solid var(--line);border-radius:8px;color:var(--muted)}
-.sx-limit-note.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 42%,var(--line))}
+.sx-panel .sx-limit-note{padding:2px 0 2px 12px;border-left:2px solid var(--line);font-size:13px;color:var(--muted);margin:10px 0 0}
+.sx-panel .sx-limit-note.warn{border-color:var(--warn)}
 .sx-limits,.sx-link{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:13px;color:var(--muted);margin-top:7px;overflow-wrap:anywhere}
 .sx-limits b{font-weight:500;min-width:78px;color:var(--text)}
 .sx-limits .vbadge{text-transform:none;font-size:11px}
 .sx-limits .vbadge.res,.sx-limits .vbadge.dv,.sx-limits .vbadge.hdr{text-transform:uppercase}
 .sx-panel .sx-limit-fields label{min-width:0}
-.sx-panel .sx-radios .sx-radio i{display:none}
 .sx-panel .sx-radios .sx-radio.on{color:var(--accent)}
-.sx-panel .sx-limit-note{font-size:13px}
 .sx-plan .sx-limits{margin:10px 0}
 .sx-plan .vbadge.off{background:transparent}
 .sx-link,.sx-plan .sx-limits{color:var(--muted)}
@@ -4310,6 +4317,8 @@ button.sx-danger{background:var(--bad);color:var(--bg)}
 .sx-plan.warn{--plan-color:var(--warn)}
 .sx-plan.bad{--plan-color:var(--bad)}
 .sx-plan strong{margin-right:6px}
+.sx-plan .pill{display:inline-flex;white-space:nowrap}
+.sx-plan .sx-limits{margin:10px 0}
 .sx-plan p{font-size:14px;margin:9px 0;color:var(--muted)}
 .sx-meter{position:relative;height:6px;border-radius:6px;margin-top:14px;background:var(--line)}
 .sx-meter b{display:block;height:100%;border-radius:6px;background:var(--plan-color)}

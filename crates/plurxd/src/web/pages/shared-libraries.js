@@ -1,14 +1,27 @@
 "use strict";
 // C5 decisions are scoped to one file and one selection. The summary never
 // grants playback. A click still obtains fresh details and an authorized Start.
-function sharedLimitSummary(l){
-  if(!l||l==="unknown")return "";
-  return [l.max_height?"Up to "+sharedHeight(l.max_height):"",sharedRate(l.max_bitrate_kbps),
-    l.allow_hdr===false?"SDR only":l.allow_dolby_vision===false?"No Dolby Vision":"",
-    l.allow_dv_processing===false?"No DV processing":""].filter(Boolean).join(" · ");
+// C5 effective on an import is only the receiver policy. An unknown
+// grant still enforces its own policy. Display only the facts we have.
+function sharedImportCaps(share){
+  const local=share?.effective,source=share?.source_limits;
+  if(!source||source==="unknown")return local;
+  const result={...local};
+  for(const key of ["max_height","max_bitrate_kbps"]){
+    if(source[key]!=null&&(result[key]==null||source[key]<result[key]))result[key]=source[key];
+  }
+  for(const key of ["allow_hdr","allow_dolby_vision","allow_dv_processing"]){
+    if(source[key]===false)result[key]=false;
+  }
+  return result;
+}
+function sharedLimitSummary(share){
+  const limits=sharedImportCaps(share);
+  if(!limits)return "";
+  return [limits.max_height?"Up to "+sharedHeight(limits.max_height):"",sharedRate(limits.max_bitrate_kbps)].filter(Boolean).join(" · ");
 }
 function sharedHeight(height){
-  return height===2160?"4K":height>0?Number(height)+"p":"";
+  return Number(height)===2160?"4K":height>0?Number(height)+"p":"";
 }
 function sharedRate(kbps){
   return Number(kbps)>0?(Math.round(Number(kbps)/100)/10)+" Mb/s":"";
@@ -16,18 +29,23 @@ function sharedRate(kbps){
 function sharedCinema(source){
   return !source?"The other Cinema":/Cinema$/i.test(source)?source:source+(/s$/i.test(source)?"’":"’s")+" Cinema";
 }
+// Binding a ceiling and changing this particular delivery are distinct.
+function sharedChangedFields(limits,party){
+  const fields={resolution:"max_height",bitrate:"max_bitrate_kbps",hdr:"allow_hdr",dolby_vision:"allow_dolby_vision",dv_processing:"allow_dv_processing"};
+  return (limits?.reduced||[]).map(change=>fields[change]).filter(k=>k&&limits?.bound_by?.[k]===party);
+}
 function sharedLimitFieldsByParty(limits,party){
-  const names={max_height:"resolution",max_bitrate_kbps:"bitrate",allow_hdr:"HDR",allow_dolby_vision:"Dolby Vision",allow_dv_processing:"DV processing"};
-  return Object.keys(names).filter(k=>limits?.bound_by?.[k]===party).map(k=>names[k]);
+  const labels={max_height:"resolution",max_bitrate_kbps:"bitrate",allow_hdr:"HDR",allow_dolby_vision:"Dolby Vision",allow_dv_processing:"DV processing"};
+  return sharedChangedFields(limits,party).map(k=>labels[k]);
 }
 function sharedLimitReason(limits,cinema,party){
-  const l=limits?.effective,b=limits?.bound_by;
-  if(!l||!b)return "";
+  const l=limits?.effective,changed=sharedChangedFields(limits,party);
+  if(!l||!changed.length)return "";
   const caps=[],off=[];
-  if(b.max_height===party&&l.max_height)caps.push(sharedHeight(l.max_height));
-  if(b.max_bitrate_kbps===party&&l.max_bitrate_kbps)caps.push(sharedRate(l.max_bitrate_kbps));
+  if(changed.includes("max_height")&&l.max_height)caps.push(sharedHeight(l.max_height));
+  if(changed.includes("max_bitrate_kbps")&&l.max_bitrate_kbps)caps.push(sharedRate(l.max_bitrate_kbps));
   for(const [k,label] of [["allow_hdr","HDR"],["allow_dolby_vision","Dolby Vision"],["allow_dv_processing","DV processing"]]){
-    if(b[k]===party&&l[k]===false)off.push(label);
+    if(changed.includes(k)&&l[k]===false)off.push(label);
   }
   const who=party==="source"?cinema:party==="receiver"?"This server":"This device";
   return caps.length||off.length?who+" allows "+(caps.length?"up to "+caps.join(" and "):"playback")+(off.length?", without "+off.join(" or "):"")+".":"";
@@ -51,11 +69,13 @@ function sharedLimitPlan(decision,source){
   const cinema=sharedCinema(source);
   const blocked=!!limits?.reduced?.length;
   const capped=Number(limits?.effective?.max_height)||0;
-  const height=decision.sent_stream?.height||decision.delivery?.height||decision.target_height||
+  const candidate=decision.quality_candidate_id==null?null:decision.quality_candidates?.find(c=>c.id===decision.quality_candidate_id);
+  const height=decision.shared_rung?.height||candidate?.target_height||decision.target_height||
     (original.height&&capped?Math.min(original.height,capped):original.height);
-  const range=decision.sent_stream?.dynamic_range||original.dynamic_range||original.hdr_format||original.hdr;
-  const hdr=limits?.effective?.allow_hdr===false?"SDR":/dv|dolby/i.test(range)?
-    (limits?.effective?.allow_dolby_vision===false?"HDR10":"Dolby Vision"):/hdr10|hlg/i.test(range)?String(range).toUpperCase():"";
+  const range=decision.delivered_dynamic_range||original.dynamic_range||original.hdr_format||original.hdr;
+  const selected=decision.delivered_dolby_vision_profile!=null||decision.keep_dolby_vision?"dv":range;
+  const hdr=selected==="sdr"||limits?.effective?.allow_hdr===false?"SDR":/dv|dolby/i.test(selected)?
+    (limits?.effective?.allow_dolby_vision===false?"HDR10":"Dolby Vision"):/hdr10|hlg/i.test(selected)?String(selected).toUpperCase():"";
   const reasons=["source","receiver","device"].map(p=>sharedLimitReason(limits,cinema,p)).filter(Boolean);
   return {limits,fit,cinema,original,blocked,height,hdr,reasons,method:decision.method};
 }
@@ -75,8 +95,9 @@ function sharedPlanHtml(plan){
   const after=badge(sharedHeight(height),"res")+badge(hdr,hdr==="Dolby Vision"?"dv":"hdr")+badge(rate);
   const explanation=blocked?reasons.join(" ")+(method==="transcode"?" It converts this title as you watch.":""):
     link&&initial&&measured?`The original needs ${initial} and the link to ${cinema} has been ${speed}. Auto picked a version that fits.`:"";
-  const width=Math.min(100,100*Number(fit?.delivered_kbps)/Number(fit?.link_kbps));
-  const marker=link?Math.min(100,100*Number(fit?.link_kbps)/Number(fit?.original_kbps)):width;
+  const delivered=Number(fit?.delivered_kbps),initialRate=Number(fit?.original_kbps),available=Number(fit?.link_kbps);
+  const width=Math.max(0,Math.min(100,100*delivered/(link?initialRate:available)));
+  const marker=link?Math.min(100,100*available/initialRate):width;
   const meter=measured&&Number.isFinite(width)?`<div class="sx-meter"><b style="width:${width}%"></b><i style="left:${Number.isFinite(marker)?marker:width}%"></i></div>`:"";
   const methodLabel=method==="direct_play"?"Direct play":method==="remux"?"Direct Stream":"Transcode";
   return `<div class="sx-plan${blocked?" acc":link?" warn":""}"><strong>${esc(title)}</strong>
@@ -86,16 +107,21 @@ function sharedPlanHtml(plan){
     <div class="sx-link"><span>${esc(link?"Original "+initial:rate?"Needs "+rate:"")}</span><span>${esc(measured?(link?"Link ":originalQuality?"Link to "+cinema+": ":"Link: ")+speed:"Link not measured yet")}</span></div>
     ${link&&!blocked?`<button class="ghost sm" data-original>Play the original anyway</button> <small>It may buffer.</small>`:""}</div>`;
 }
-function sharedRefusalHtml(code,source){
+function sharedRefusalHtml(code,source,sourceLimits=null,file=null){
   const cinema=sharedCinema(source);
+  const owner=source?.replace(/(?:’s|'s|’) Cinema$/i,"")||"the sharer";
+  const cap=Number(sourceLimits?.max_height),height=Number(file?.height);
+  const resolution=cap>0&&height>cap;
+  const over=resolution?" allows up to "+sharedHeight(cap)+" and does not convert titles over its limits.":" does not convert titles that are over its limits.";
+  const request=resolution?"allow "+sharedHeight(height)+" or conversion":"raise the limits or allow conversion";
   const reasons={
-    sharing_limits_not_offered:cinema+" does not convert titles that are over its limits. Ask "+source+" to raise the limits or allow conversion for your share.",
+    sharing_limits_not_offered:cinema+over+" Ask "+owner+" to "+request+" for your share.",
     sharing_limits_unsatisfiable:"Ask "+source+" or this server’s administrator to raise the limits or allow a compatible format.",
     sharing_share_streams_full:cinema+" has no streams left for this share. Wait for a viewer to stop or ask "+source+" to allow more streams."
   };
   const reason=Object.hasOwn(reasons,code)?reasons[code]:"";
   if(!reason)return "Couldn’t check right now";
-  return `<div class="sx-plan bad"><strong>Can’t play on this share</strong> <span class="pill bad">${code==="sharing_limits_not_offered"?"Over "+esc(source)+"’s limits":"Playback limit"}</span><p>${esc(reason)}</p></div>`;
+  return `<div class="sx-plan bad"><strong>Can’t play on this share</strong> <span class="pill bad">${code==="sharing_limits_not_offered"?"Over "+esc(owner)+"’s limits":"Playback limit"}</span><p>${esc(reason)}</p></div>`;
 }
 async function sharedCheckPlan(mount,ref,capture,trail,first,crumbs){
   const target=mount?.querySelector("#shared-plan");
@@ -120,20 +146,21 @@ async function sharedCheckPlan(mount,ref,capture,trail,first,crumbs){
       finally{if(current())original.disabled=false;}
     };
   }catch(error){
-    if(current())target.innerHTML=sharedRefusalHtml(error?.code,trail.source);
+    if(current())target.innerHTML=sharedRefusalHtml(error?.code,trail.source,capture.shares?.get(ref.import_id)?.source_limits,first);
   }
 }
 function sharedGridBadge(item,height,share){
   const original=resLabel(0,height);
-  const limits=share?.effective||item.effective;
+  const facts=share?.effective||share?.source_limits?share:item;
+  const limits=sharedImportCaps(facts);
   if(!limits)return original;
   const capped=limits.max_height&&height>limits.max_height;
   const range=item.dynamic_range;
   const sdr=range&&range!=="sdr"&&limits.allow_hdr===false;
   const dv=range==="dv"&&limits.allow_dolby_vision===false;
   if(!capped&&!sdr&&!dv)return original;
-  if(share?.source_limits?.when_over_limit==="dont_offer"&&
-     (height>share.source_limits.max_height||sdr&&share.source_limits.allow_hdr===false||dv&&share.source_limits.allow_dolby_vision===false))return original+" · Over limit";
+  if(facts?.source_limits?.when_over_limit==="dont_offer"&&
+     (height>facts.source_limits.max_height||sdr&&facts.source_limits.allow_hdr===false||dv&&facts.source_limits.allow_dolby_vision===false))return original+" · Over limit";
   return original+" → "+[capped?sharedHeight(limits.max_height):"",sdr?"SDR":dv?"No DV":""].filter(Boolean).join(" ");
 }
 
@@ -204,7 +231,7 @@ function sharedCatalogueItemHtml(item,expected,capture=null,sourceName="",histor
   const ep=item.kind==="episode"?`S${item.season_number||0}E${item.episode_number||0}`:"";
   const sub=item.kind==="episode"?ep:item.year?String(item.year):item.kind==="show"?"Series":"";
   const kind=["movie","show","season","episode"].includes(item.kind)?item.kind:"item";
-  return `<a class="poster k-${kind}${!watched&&!prog?" unw":""}" href="${esc(sharedCatalogueHref(ref))}" title="${esc(item.title)}"><div class="artbox"><div class="art">${art||'<span class="shared-art-placeholder" aria-hidden="true">◇</span>'}</div>${watched}</div><div class="meta"><div class="t">${esc(item.title)}</div><div class="s"><span class="stxt">${esc(sub)}</span>${res}</div>${sourceName?`<div class="shared-card-source" title="${esc(sourceName)}">${esc(sourceName)}</div>`:""}</div>${prog}</a>`;
+  return `<a class="poster k-${kind}${!watched&&!prog?" unw":""}" href="${esc(sharedCatalogueHref(ref))}" title="${esc(item.title)}"><div class="artbox"><div class="art">${art||'<span class="shared-art-placeholder" aria-hidden="true">◇</span>'}</div>${watched}${res}</div><div class="meta"><div class="t">${esc(item.title)}</div><div class="s"><span class="stxt">${esc(sub)}</span></div>${sourceName?`<div class="shared-card-source" title="${esc(sourceName)}">${esc(sourceName)}</div>`:""}</div>${prog}</a>`;
 }
 function sharedCatalogueSourcePill(name){return `<span class="pill acc sx-src">${esc(name)}</span>`;}
 function sharedCatalogueUnreachableHtml(name,admin,library=true){
@@ -239,7 +266,7 @@ function sharedCatalogueDetailHtml(detail,ref,capture,trail=null){
   const note=!launch&&playable?'<div class="sx-note" role="status">Playback is not available for this shared item yet.</div>':"";
   const crumbs=trail?pageHead(trail.crumbs):`<p class="crumbs"><a href="${esc(sharedCatalogueHref(ref,"library"))}">Library</a></p>`;
   const badges=first?specBadges(first):"";
-  return `<div class="hero shared-detail">${backdrop?`<div class="shared-backdrop" aria-hidden="true">${backdrop}</div>`:""}<div class="dwrap"><div class="poster shared-detail-poster"><div class="art">${poster||'<span class="shared-art-placeholder" aria-hidden="true">◇</span>'}</div></div><div class="dhead">${crumbs}<h1>${esc(item.title||"")}</h1><div class="chips">${chips.map(v=>`<span>${esc(String(v))}</span>`).join("")}${source?sharedCatalogueSourcePill("Shared by "+source):""}</div>${badges?`<div class="vbadges" style="margin-top:10px">${badges}</div>`:""}${presentation.air_date?`<p class="muted">Released ${esc(presentation.air_date)}</p>`:""}${ratings?`<div class="shared-ratings" aria-label="Ratings">${ratings}</div>`:""}${item.overview?`<p class="overview">${esc(item.overview)}</p>`:""}${acts}${note}${launch&&playable?'<div id="shared-plan" role="status">Checking how this will play…</div>':""}<div id="shared-play-note"></div>${detail.files.map((file,index)=>{
+  return `<div class="hero shared-detail">${backdrop?`<div class="shared-backdrop" aria-hidden="true">${backdrop}</div>`:""}<div class="dwrap"><div class="poster shared-detail-poster"><div class="art">${poster||'<span class="shared-art-placeholder" aria-hidden="true">◇</span>'}</div></div><div class="dhead">${crumbs}<h1>${esc(item.title||"")}</h1><div class="chips">${chips.map(v=>`<span>${esc(String(v))}</span>`).join("")}${source?sharedCatalogueSourcePill("Shared by "+source):""}</div>${badges?`<div class="vbadges" style="margin-top:10px">${badges}</div>`:""}${presentation.air_date?`<p class="muted">Released ${esc(presentation.air_date)}</p>`:""}${ratings?`<div class="shared-ratings" aria-label="Ratings">${ratings}</div>`:""}${item.overview?`<p class="overview">${esc(item.overview)}</p>`:""}${acts}${note}${launch&&playable?'<div id="shared-plan" role="status"><div class="sx-plan">Checking how this will play…</div></div>':""}<div id="shared-play-note"></div>${detail.files.map((file,index)=>{
     sharedCatalogueId(file.file_id);
     const fileRef=sharedCatalogueReference(file.reference?.item);
     if(JSON.stringify(fileRef)!==JSON.stringify(ref)||file.reference.file_id!==file.file_id) throw new Error("Shared file changed");
@@ -280,7 +307,7 @@ async function viewSharedCatalogue(generation=++PAGE_RENDER_GENERATION){
       paint(pageHead([{href:"#/",label:"Home"},{href:"#/libraries",label:"Libraries"},{label:"Library"}],"")+`<h2 class="phtitle">${esc(source)}${sharedCatalogueSourcePill(source)}</h2>`+sharedCatalogueUnreachableHtml(source,admin));
       if(sharedCatalogueCurrent(capture)) setPagePhase(capture.route,generation,"settled");return;
     }
-    const facts=capture.shares.get(ref.import_id),summary=sharedLimitSummary(facts.effective);
+    const facts=capture.shares.get(ref.import_id),summary=sharedLimitSummary(facts);
     const libHref=sharedCatalogueHref(ref,"library"),crumbs=[{href:"#/",label:"Home"},{href:"#/libraries",label:"Libraries"},{href:libHref,label:libraryName}];
     if(parsed.kind==="item") await sharedCatalogueItemPage(parsed,ref,base,capture,paint,{source,crumbs,admin});
     else{
@@ -487,7 +514,7 @@ async function sharedCatalogueItemPage(parsed,ref,base,capture,paint,trail){
     button.onclick=async()=>{if(!launch||!sharedCatalogueCurrent(capture))return;button.disabled=true;
       const note=document.getElementById("shared-play-note");if(note)note.innerHTML="";
       try{await sharedCataloguePlay(ref,file.file_id,capture,fromStart,crumbs,trail.source);}
-      catch(error){if(sharedCatalogueCurrent(capture)&&note&&["sharing_limits_not_offered","sharing_limits_unsatisfiable","sharing_share_streams_full"].includes(error?.code))note.innerHTML=sharedRefusalHtml(error.code,trail.source);
+      catch(error){if(sharedCatalogueCurrent(capture)&&note&&["sharing_limits_not_offered","sharing_limits_unsatisfiable","sharing_share_streams_full"].includes(error?.code))note.innerHTML=sharedRefusalHtml(error.code,trail.source,capture.shares?.get(ref.import_id)?.source_limits,file);
       else if(sharedCatalogueCurrent(capture)&&note)note.innerHTML=`<div class="sx-note bad" role="status"><strong>${esc(trail.source)}${/s$/i.test(trail.source)?"’":"’s"} Cinema isn’t reachable right now.</strong> This can’t play until it reconnects. <button class="ghost sm" onclick="render()">Try again</button><span class="hint">${esc(error.message||"")}</span></div>`;}
       finally{if(sharedCatalogueCurrent(capture))button.disabled=!launch;}
     };

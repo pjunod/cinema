@@ -148,17 +148,23 @@ function toggleMenu(kind,low){
         ${limWhat}${rangeNote}</div>
       <button onclick="forgetDecodeLimitHere()">Forget this measurement</button>`:"";
     const plan=PLAYER?.sharedPlan,cap=plan?.limits?.effective||{};
-    const why=plan?.reasons?.join(" ")||(plan?.blocked?"This share limits the original. Ask the other Cinema or this server’s administrator to raise the limits.":"");
+    const caps=[cap.max_height&&"up to "+sharedHeight(cap.max_height),sharedRate(cap.max_bitrate_kbps)].filter(Boolean);
+    const sourceOnly=plan&&caps.length&&(!cap.max_height||plan.limits.bound_by?.max_height==="source")
+      &&(!cap.max_bitrate_kbps||plan.limits.bound_by?.max_bitrate_kbps==="source");
+    const why=sourceOnly?plan.cinema+" allows "+caps.join(", ")+".":plan?.reasons?.join(" ")||
+      (plan?.blocked?"This share limits the original. Ask the other Cinema or this server’s administrator to raise the limits.":"");
     m.innerHTML=`<div class="amsec">Quality</div>`+qualityOptions().map(([v,l])=>{
       if(plan){
         const original=v==="original"||v==="nomse";
         const rows=PLAYER.qualityCandidates?.filter(c=>c.route==="encode"&&c.decoder_compatible&&String(c.target_height)===v)||[];
         const overHeight=h=>cap.max_height!=null&&h>cap.max_height;
         const overRate=r=>cap.max_bitrate_kbps!=null&&r>cap.max_bitrate_kbps;
+        const candidateRate=c=>c.average_bps?Math.ceil(c.average_bps/1000):c.bitrate_kbps;
         const blocked=original?plan.blocked||overHeight(plan.original.height)||overRate(plan.fit?.original_kbps):
-          v!=="auto"&&(overHeight(Number(v))||rows.length>0&&rows.every(c=>overRate(c.bitrate_kbps)));
-        const rate=original?plan.fit?.original_kbps:v==="auto"?plan.fit?.delivered_kbps:rows[0]?.bitrate_kbps;
-        const label=original?[l,sharedHeight(plan.original.height),plan.original.dynamic_range==="dv"?"Dolby Vision":""].filter(Boolean).join(" · "):l;
+          v!=="auto"&&(overHeight(Number(v))||rows.length>0&&rows.every(c=>overRate(candidateRate(c))));
+        const rate=original?plan.fit?.original_kbps:v==="auto"?plan.fit?.delivered_kbps:rows.length?candidateRate(rows[0]):null;
+        const detail=[sharedHeight(plan.original.height),/dv|dolby/i.test(plan.original.dynamic_range||plan.original.hdr_format)?"Dolby Vision":""].filter(Boolean).join(" ");
+        const label=original&&detail?l+" · "+detail:l;
         const fact=[v==="auto"?sharedHeight(plan.height):"",sharedRate(rate)].filter(Boolean).join(" · ");
         return `<button class="sx-quality ${playQuality()===v?"sel":""}" data-remote-track="${v}" ${blocked?'disabled aria-describedby="shared-quality-note"':`onclick="setQuality('${v}')"`}><span>${esc(label)}</span><span>${esc(fact)}</span></button>`;
       }

@@ -958,10 +958,14 @@ async function play(fileId, title, resumeMs, knownDurMs, meta, reservedOpenAttem
   if(playerHandoffWanted(fileId,meta,reservedOpenAttempt,retryIntent))
     return handOffToPlayer(fileId,title,resumeMs,knownDurMs,meta);
   const fileContext=playbackFileContextForPlay(fileId,meta);
+  // The link override belongs to this click. Quality changes and reopens
+  // reuse the stored player metadata and must see the user's new choice.
+  const sharedOriginal=!!(fileContext?.source_ref?.import_id&&meta?.sharedOriginal);
   meta={...(meta||{}),fileContext};
+  delete meta.sharedOriginal;
   const beginning=beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAttempt,retryIntent);
   const inputs=capturePlayInputs(fileId,meta,retryIntent);
-  const attempt=Object.freeze({...beginning,...inputs,fileContext,fileId,title,resumeMs,knownDurMs,meta});
+  const attempt=Object.freeze({...beginning,...inputs,sharedOriginal,fileContext,fileId,title,resumeMs,knownDurMs,meta});
   const {modal,video,playerWasOpen}=attempt;
   document.getElementById("playTitle").textContent=title;
   modal.classList.add("open");
@@ -1168,7 +1172,7 @@ async function decideForPlay(attempt){
   // play. Asking for the policy default and correcting afterwards is what used
   // to force a remux over a perfectly decodable audio choice.
   let decision;
-  try{ decision=await preparation.run(signal=>askDecision(attempt.fileContext||fileId, attempt.meta?.sharedOriginal&&attempt.fileContext?.source_ref?.import_id?"original":qualityForce(), requestSelection,signal,attempt.peakIncumbent));}
+  try{ decision=await preparation.run(signal=>askDecision(attempt.fileContext||fileId, attempt.sharedOriginal?"original":qualityForce(), requestSelection,signal,attempt.peakIncumbent));}
   catch(e){failPreparation(e,attempt);return null;}
   if(!openIsCurrent()) return null;
   let retestDecodeLimit=false;

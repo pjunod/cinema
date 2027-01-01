@@ -129,7 +129,7 @@ const SETTINGS_MANIFEST={
   users:{required:["settings","users"],secondary:[]},
   system:{required:["sys"],secondary:["https","settings"]},
   cluster:{required:["cluster"],secondary:["clusterOps","clusterFeatures","developerReadiness","settings"]},
-  sharing:{required:["settings","sharingStatus","sharingImports","sharingExports","sharingInvitations"],secondary:["developerReadiness"]},
+  sharing:{required:["settings","sharingStatus","sharingImports","sharingExports","sharingInvitations"],secondary:["developerReadiness","sys"]},
   integrations:{required:["settings","trakt"],secondary:["developerReadiness"]},
   remotes:{required:["settings"],secondary:["developerReadiness"]},
   developer:{required:["settings"],secondary:["developerReadiness"]},

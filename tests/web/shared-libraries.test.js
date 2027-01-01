@@ -453,11 +453,26 @@ test("a Shared play begun on its page takes that page's slot and never the local
 test("shared grid shows the available resolution from import facts without a title request",()=>{
  const {context:c,requests}=harness();
  c.resLabel=(_,h)=>c.sharedHeight(h);
- const share={effective:{max_height:1080,allow_hdr:false},source_limits:{}};
- assert.equal(c.sharedGridBadge({dynamic_range:"sdr"},2160,share),"4K → 1080p");
- assert.equal(c.sharedGridBadge({dynamic_range:"hdr10"},2160,share),"4K → 1080p SDR");
- assert.equal(c.sharedGridBadge({dynamic_range:"sdr"},720,share),"720p");
- assert.equal(c.sharedGridBadge({},2160,{source_limits:"unknown"}),"4K");
+ c.resClass=()=>"r4k";
+ // The local policy in C5's import fixture is not the merged policy.
+ const {maya,tom,alex}={
+  maya:{"effective":{"max_bitrate_kbps":40000},"source_limits":{"max_height":1080,"max_bitrate_kbps":20000,"allow_hdr":true,"allow_dolby_vision":false,"allow_dv_processing":false,"when_over_limit":"convert","max_streams":4}},
+  tom:{"effective":{"max_bitrate_kbps":12000,"max_height":1080},"source_limits":{}},
+  alex:{"effective":{"max_bitrate_kbps":40000},"source_limits":"unknown"}
+ };
+ assert.equal(c.sharedGridBadge({dynamic_range:"sdr"},2160,maya),"4K → 1080p");
+ assert.equal(c.sharedLimitSummary(maya),"Up to 1080p · 20 Mb/s");
+ assert.equal(c.sharedGridBadge({dynamic_range:"sdr"},720,maya),"720p");
+ assert.equal(c.sharedLimitSummary(tom),"Up to 1080p · 12 Mb/s");
+ assert.equal(c.sharedGridBadge({dynamic_range:"hdr10"},2160,tom),"4K → 1080p");
+ assert.equal(c.sharedLimitSummary(alex),"40 Mb/s");
+ assert.equal(c.sharedGridBadge({},2160,alex),"4K");
+ const both={effective:{max_height:720,max_bitrate_kbps:8000,allow_hdr:false},source_limits:maya.source_limits};
+ assert.equal(c.sharedGridBadge({dynamic_range:"hdr10"},2160,both),"4K → 720p SDR");
+ assert.equal(c.sharedLimitSummary(both),"Up to 720p · 8 Mb/s");
+ const card=c.sharedCatalogueItemHtml(movie(ref,"Seaside",{resolution:2160}),{...ref,...maya},null,"Maya’s Cinema");
+ assert.match(card,/resbadge[^>]*>4K → 1080p<.span>.*class="meta"/);
+ assert.doesNotMatch(card.split('class="meta"')[1],/resbadge/);
  assert.equal(requests.length,0);
 });
 
@@ -477,7 +492,15 @@ test("shared decision attributes the conversion and an original override is offe
  const capped=render("limited","<img>");
  assert.match(capped,/Limited by &lt;img>/);
  assert.match(capped,/1080p/);
- assert.doesNotMatch(capped,/data-original|<img>/);
+ assert.doesNotMatch(capped,/data-original|<img>|DV processing/);
+ const info=c.sharedLimitInfo(c.sharedLimitPlan(decisions.limited,"Maya"));
+ assert.match(info,/resolution, bitrate, Dolby Vision/);
+ assert.doesNotMatch(info,/DV processing/);
+ const reduced={...decisions.limited.limits,reduced:["resolution"]};
+ const single=c.sharedPlanHtml(c.sharedLimitPlan({limits:reduced,source:{height:2160,dynamic_range:"sdr"}},"Maya"));
+ assert.doesNotMatch(single,/without Dolby Vision|DV processing|20 Mb/);
+ assert.match(single,/Maya.*1080p/);
+ assert.match(c.sharedRefusalHtml(decisions.not_offered.code,"Dana",{max_height:1080},{height:2160}),/1080p.*Ask Dana to allow 4K or conversion/);
  assert.match(render("link_bound","Tom"),/data-original/);
  assert.match(render("unmeasured","Rob"),/not measured yet/);
  assert.match(c.sharedRefusalHtml(decisions.not_offered.code,"Dana"),/Ask Dana/);
@@ -501,4 +524,43 @@ test("preview uses the selected context without launching and ignores a retired 
  c.askDecision=async()=>{target.isConnected=false;return {method:"direct_play",limits:{effective:{}}};};
  await check();
  assert.equal(target.innerHTML,"next page");
+});
+
+test("assignment rows provide viewer facts across one share without an admin read",async()=>{
+ const fixture=harness(shareSource(async()=>reply({}),[{...ref,effective:{max_bitrate_kbps:40000},
+  source_limits:{max_height:1080,max_bitrate_kbps:20000}}]));
+ const groups=await fixture.context.sharedCatalogueAssigned(fixture.capture());
+ const group=[...groups.values()][0];
+ await fixture.context.sharedCatalogueLimits(group,fixture.capture());
+ assert.equal(fixture.context.sharedLimitSummary(group),"Up to 1080p · 20 Mb/s");
+ assert.deepEqual(fixture.requests,["/shared/libraries"]);
+});
+
+test("the original override is consumed before player metadata can be reused by a quality restart",async()=>{
+ const saved=[],requests=[],stop=new Error("stop before opening video");
+ const context=vm.createContext({
+  playerHandoffWanted:()=>false,
+  playbackFileContextForPlay:(_,meta)=>meta.fileContext,
+  beginPlayAttempt:(_id,_title,_resume,_duration,meta)=>{saved.push(meta);return {};},
+  capturePlayInputs:()=>({}),document:{getElementById(){throw stop;}},
+  qualityForce:()=>"transcode",
+  askDecision:(_,force)=>{requests.push(force);throw stop;}
+ });
+ const playerSource=fs.readFileSync("crates/plurxd/src/web/player/decode-tiers.js","utf8");
+ const extract=signature=>{
+   const start=playerSource.indexOf(signature);
+   assert.ok(start>=0,signature);
+   return playerSource.slice(start,playerSource.indexOf("\n}",start)+2);
+ };
+ vm.runInContext([extract("async function play(fileId,"),extract("async function decideForPlay(")].join("\n"),context);
+ const fileContext={source_ref:{import_id:ref.import_id}};
+ const meta={fileContext,sharedOriginal:true};
+ for(const first of [true,false]){
+   const actual=first?meta:saved[0];
+   await assert.rejects(context.play("9","Film",0,0,actual),e=>e===stop);
+   await context.decideForPlay({fileContext,sharedOriginal:first,meta:saved.at(-1),preparation:{run:fn=>fn(null)},failPreparation:e=>assert.equal(e,stop)});
+   assert.equal(Object.hasOwn(saved.at(-1),"sharedOriginal"),false);
+ }
+ assert.deepEqual(requests,["original","transcode"]);
+ assert.equal(meta.sharedOriginal,true);
 });
