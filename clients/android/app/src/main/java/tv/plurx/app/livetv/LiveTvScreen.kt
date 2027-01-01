@@ -157,6 +157,22 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import kotlinx.coroutines.delay
 
+/**
+ * A choice kept on this device, which loads after the page is drawn. The page
+ * takes the stored value once, and not after the viewer has chosen. Each save
+ * is reported back too, and on a slow device that can follow a newer choice:
+ * taking it would undo the viewer's last tap.
+ */
+private class SavedChoice {
+    private var settled = false
+
+    /** The viewer chose, so nothing stored replaces it. */
+    fun made() { settled = true }
+
+    /** Takes the stored value, if nothing has settled this yet. */
+    fun adopt(take: () -> Unit) { if (!settled) { settled = true; take() } }
+}
+
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun LiveTvScreen(
@@ -196,16 +212,17 @@ fun LiveTvScreen(
     var tvFocusedChannelId by rememberEntryPresentation("live:tvFocusedChannelId", origin) { mutableStateOf<String?>(null) }
     var guideFocusTarget by rememberEntryPresentation("live:guideFocusTarget", origin) { mutableStateOf<LiveTvGuideFocusTarget?>(null) }
     var guideAnchorTime by rememberEntryPresentation("live:guideAnchorTime", origin) { mutableStateOf<Long?>(null) }
-    // The stored choice arrives asynchronously; adopt it once, then let taps
-    // own the value. Re-adopting on every emission would fight the viewer.
-    // A view asked for by name wins over the saved one, which can load after it.
-    val viewAsked = remember { booleanArrayOf(false) }
+    // A view asked for by name wins over the saved one, as a tap does.
+    val viewChoice = remember { SavedChoice() }
+    val layoutChoice = remember { SavedChoice() }
+    val expandedChoice = remember { SavedChoice() }
+    val mobileGuideChoice = remember { SavedChoice() }
     LaunchedEffect(persistedView) {
-        persistedView?.takeUnless { viewAsked[0] }?.let { browse = LiveTvBrowseView.fromStorage(it) }
+        persistedView?.let { viewChoice.adopt { browse = LiveTvBrowseView.fromStorage(it) } }
     }
-    LaunchedEffect(persistedLayout) { persistedLayout?.let { tvLayout = TvLiveLayout.fromStorage(it) } }
-    LaunchedEffect(persistedExpanded) { persistedExpanded?.let { guideExpanded = it } }
-    LaunchedEffect(persistedMobileGuide) { persistedMobileGuide?.let { mobileGuideGrid = it == "grid" } }
+    LaunchedEffect(persistedLayout) { persistedLayout?.let { layoutChoice.adopt { tvLayout = TvLiveLayout.fromStorage(it) } } }
+    LaunchedEffect(persistedExpanded) { persistedExpanded?.let { expandedChoice.adopt { guideExpanded = it } } }
+    LaunchedEffect(persistedMobileGuide) { persistedMobileGuide?.let { mobileGuideChoice.adopt { mobileGuideGrid = it == "grid" } } }
     var favoritesOnly by rememberEntryPresentation("live:favoritesOnly", origin) { mutableStateOf(false) }
     var hideProtected by rememberEntryPresentation("live:hideProtected", origin) { mutableStateOf(false) }
     var inspected by rememberEntryPresentation("live:inspected", origin, browse) { mutableStateOf<LiveTvGuideFocusTarget?>(null) }
@@ -295,7 +312,7 @@ fun LiveTvScreen(
             LiveTvView.Guide -> LiveTvBrowseView.Guide
             else -> null
         }
-        if (view != null) { viewAsked[0] = true; browse = view; settings.saveLiveTvView(view.storage) }
+        if (view != null) { viewChoice.made(); browse = view; settings.saveLiveTvView(view.storage) }
         onRequestedViewShown()
     }
     var stopRecordingFor by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -760,7 +777,7 @@ fun LiveTvScreen(
                 if (!wideBrowser) {
                     TextButton(modifier = Modifier.padding(bottom = covered), onClick = {
                         mobileGuideGrid = false
-                        scope.launch { settings.saveLiveTvMobileGuide("schedule") }
+                        mobileGuideChoice.made(); scope.launch { settings.saveLiveTvMobileGuide("schedule") }
                     }) { Text("Selected channel schedule") }
                 }
             } else {
@@ -778,7 +795,7 @@ fun LiveTvScreen(
                     onFuture = { channel, programme -> detail = channel to programme },
                     onGrid = {
                         mobileGuideGrid = true
-                        scope.launch { settings.saveLiveTvMobileGuide("grid") }
+                        mobileGuideChoice.made(); scope.launch { settings.saveLiveTvMobileGuide("grid") }
                     },
                     covered = covered,
                     modifier = Modifier.weight(1f),
@@ -839,13 +856,13 @@ fun LiveTvScreen(
                             recordingsOpen = view == LiveTvView.Recordings
                             if (!recordingsOpen) {
                                 browse = if (view == LiveTvView.Guide) LiveTvBrowseView.Guide else LiveTvBrowseView.List
-                                scope.launch { settings.saveLiveTvView(browse.storage) }
+                                viewChoice.made(); scope.launch { settings.saveLiveTvView(browse.storage) }
                             }
                         }
                     },
                     onExpanded = { expanded ->
                         guideExpanded = expanded
-                        scope.launch { settings.saveLiveTvGuideExpanded(expanded) }
+                        expandedChoice.made(); scope.launch { settings.saveLiveTvGuideExpanded(expanded) }
                     },
                     onWatch = ::choose,
                     onFullscreen = showFullscreen,
@@ -897,14 +914,14 @@ fun LiveTvScreen(
                 playerSurface = playerSurface,
                 onBrowse = { selected ->
                     browse = selected
-                    scope.launch { settings.saveLiveTvView(selected.storage) }
+                    viewChoice.made(); scope.launch { settings.saveLiveTvView(selected.storage) }
                 },
                 onSearch = { search = it },
                 onToggleFavorites = { favoritesOnly = !favoritesOnly },
                 onToggleProtected = { hideProtected = !hideProtected },
                 onLayout = { selected ->
                     tvLayout = selected
-                    scope.launch { settings.saveLiveTvLayout(selected.storageValue) }
+                    layoutChoice.made(); scope.launch { settings.saveLiveTvLayout(selected.storageValue) }
                 },
                 guideWindowStart = guideWindowStart,
                 paging = paging,
@@ -1100,7 +1117,7 @@ fun LiveTvScreen(
                         layout = tvLayout,
                         onLayout = { selected ->
                             tvLayout = selected
-                            scope.launch { settings.saveLiveTvLayout(selected.storageValue) }
+                            layoutChoice.made(); scope.launch { settings.saveLiveTvLayout(selected.storageValue) }
                             showingMore = false
                             lastInteraction += 1
                         },
@@ -1187,7 +1204,7 @@ fun LiveTvScreen(
                 favoritesOnly = favorites
                 recordingsOpen = false
                 if (changed && !favorites) {
-                    scope.launch { settings.saveLiveTvView(selected.storage) }
+                    viewChoice.made(); scope.launch { settings.saveLiveTvView(selected.storage) }
                 }
             }
             if (!tabletop || state.playing) LiveTvStatusLine(state.message)

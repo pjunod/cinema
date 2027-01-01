@@ -189,6 +189,22 @@ class EncoreTouchTest {
         assertEquals(watching, picture())
     }
 
+    /** Each choice is saved, and the store can report one after the viewer has chosen again. */
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aSaveReportedLateDoesNotUndoTheLastChoice() {
+        open(); rig.tap("Guide")
+        val watching = picture()
+        // The page hears of a save on another thread; two it has not heard of yet can arrive as one.
+        fun heard() = repeat(10) { Thread.sleep(50); rig.settle() }
+        rig.tap("Expand guide"); rig.pressBack(); heard()
+        assertEquals(watching, picture())
+        kotlinx.coroutines.runBlocking {
+            tv.plurx.app.data.SettingsStore(androidx.test.core.app.ApplicationProvider.getApplicationContext()).saveLiveTvGuideExpanded(true)
+        }
+        heard()
+        assertEquals("the picture stays where Back put it", watching, picture())
+        assertTrue(rig.shows("Expand guide"))
+    }
+
     @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun backLeavesTheFullScreenGuideThenFullScreenThenTheExpandedGuide() {
         open(); rig.tap("Guide"); rig.tap("Expand guide"); rig.tap("Full screen")
         rig.tap("Guide")
