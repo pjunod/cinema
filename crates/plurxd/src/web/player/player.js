@@ -39,6 +39,7 @@
  * @property {boolean} [transcodeAudio]
  * @property {boolean} [preserveDolbyVision]
  * @property {boolean} [retainOutputOff]  this playback opted out of keeping a reusable copy
+ * @property {boolean} [burnKeepsHdr10]    a subtitle burned into this HDR10 encode keeps HDR10
  * @property {boolean} [requestHdr10]      what `/decision` asked the session to preserve; survives reopens
  * @property {string|null} deliveredRange  the grade on the wire (decision, then each session's report)
  * @property {string|null} [sourceVideoRange] the server's range for the unchanged source video; null after a transcode decision

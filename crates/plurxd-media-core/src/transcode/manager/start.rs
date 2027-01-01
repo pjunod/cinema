@@ -2093,6 +2093,8 @@ impl TranscodeManager {
         let base_grade = self
             .grade_preview_with_preference(&file, hdr10, target_height, None, &preference)
             .await;
+        let burn_costs_hdr =
+            base_grade == OutputGrade::Hdr10 && !self.hdr10_burn_with_preference(&preference).await;
         let Tracks {
             audio_index,
             subtitle_burn,
@@ -2101,7 +2103,7 @@ impl TranscodeManager {
             audio_override,
             subtitle_override,
             &Self::lang_prefs_from(&settings),
-            base_grade == OutputGrade::Hdr10,
+            burn_costs_hdr,
         );
 
         // The cache, before anything is claimed. A hit needs no encoder, no
@@ -2379,6 +2381,7 @@ impl TranscodeManager {
             .ensure_text_subtitle(
                 &file,
                 subtitle_burn.as_ref(),
+                grade,
                 crate::process_control::ChildWork::realtime("text subtitle for a session start"),
             )
             .await?;
@@ -3646,6 +3649,7 @@ impl TranscodeManager {
                 OutputGrade::Sdr,
             ),
             true,
+            false,
         );
         let audio_index = Self::select_tracks_with_prefs(
             &file,
