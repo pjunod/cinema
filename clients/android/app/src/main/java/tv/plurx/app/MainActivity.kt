@@ -78,7 +78,13 @@ import tv.plurx.app.librarychannels.LibraryChannelPlayer
 import tv.plurx.app.librarychannels.LibraryChannelsScreen
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.offset
+import kotlin.math.roundToInt
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
@@ -407,14 +413,35 @@ internal fun MainNav(
     Box(Modifier.fillMaxSize().onGloballyPositioned { remoteNavigation.viewport = it.boundsInWindow() }) {
     CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope, tv.plurx.app.ui.LocalImmersiveChrome provides immersive) {
     val chromeVisible = tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, route, remoteNavigation.route)
-    val marqueeInsets = if (marquee && chromeVisible) marqueeContentInsets(container) else MarqueeInsets()
-    val shellStart = if (marquee) marqueeInsets.start else if (chromeVisible && formFactor != FormFactor.Compact) (if (formFactor == FormFactor.Television) 88.dp else 208.dp) else 0.dp
+    // The navigation belongs to the page on screen, whether or not that page has gone full screen where it stands.
+    val chromeOnPage = tv.plurx.app.ui.shellChromeVisible(primaryShell, false, route, null)
+    val marqueeInsets = if (marquee) marqueeContentInsets(container, preferences.tabletNavigation) else MarqueeInsets()
+    val tabletChrome = remember { tv.plurx.app.ui.TabletChrome() }
+    val topBarRoom = if (marquee && chromeVisible && container == FormFactor.Expanded) with(androidx.compose.ui.platform.LocalDensity.current) { marqueeInsets.top.toPx() } else 0f
+    androidx.compose.runtime.SideEffect { tabletChrome.barRoom = topBarRoom }
+    LaunchedEffect(route, preferences.tabletNavigation, chromeVisible) { tabletChrome.rest() }
+    // What the navigation takes from a page it shows on. Encore's bar and pill
+    // float over the pages, so each page steps around them itself
+    // (ViewerPage); only its rail takes room.
+    val shellRoom = when {
+        encore -> tv.plurx.app.ui.ShellRoom(start = marqueeInsets.start)
+        marquee -> tv.plurx.app.ui.ShellRoom(marqueeInsets.start, marqueeInsets.top, marqueeInsets.bottom, navigationBar = formFactor == FormFactor.Compact)
+        meridian -> tv.plurx.app.ui.ShellRoom(
+            start = when (formFactor) { FormFactor.Compact -> 0.dp; FormFactor.Television -> 88.dp; FormFactor.Expanded -> 208.dp },
+            top = 88.dp,
+            bottom = if (formFactor == FormFactor.Compact) 88.dp else 0.dp,
+        )
+        else -> tv.plurx.app.ui.ShellRoom()
+    }
+    val shellCovered = if (encore) marqueeInsets.copy(start = 0.dp) else MarqueeInsets()
+    val shellPlacement = remember(shellRoom, shellCovered, primaryShell) {
+        tv.plurx.app.ui.ShellPlacement(shellRoom, shellCovered, topShown = { tabletChrome.barShown }) { pageRoute ->
+            tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, pageRoute.orEmpty(), remoteNavigation.route)
+        }
+    }
     CompositionLocalProvider(
         tv.plurx.app.ui.components.LocalTvFocusStyle provides if (marquee) tv.plurx.app.ui.components.TvFocusStyle.Marquee else tv.plurx.app.ui.components.TvFocusStyle.Standard,
-        tv.plurx.app.ui.LocalShellStartInset provides shellStart,
-        // Encore's bar and pill float over the pages, so each page steps
-        // around them itself (ViewerPage); only the rail takes room here.
-        tv.plurx.app.ui.LocalShellInsets provides if (encore) marqueeInsets.copy(start = 0.dp) else MarqueeInsets(),
+        tv.plurx.app.ui.LocalShellPlacement provides shellPlacement,
         tv.plurx.app.ui.LocalShellTabs provides primaryShell,
         tv.plurx.app.ui.LocalLiveTvSwitcher provides liveTvSwitcher,
         tv.plurx.app.ui.LocalEncoreTv provides (encore && television),
@@ -423,13 +450,10 @@ internal fun MainNav(
     ) {
     // Always this wrapper, so changing layout does not rebuild the pages under it.
     MaterialTheme(MaterialTheme.colorScheme, if (encore && television) tv.plurx.app.ui.encoreShapes(MaterialTheme.shapes) else MaterialTheme.shapes, if (encore && television) tv.plurx.app.ui.encoreType(MaterialTheme.typography) else MaterialTheme.typography) {
-    NavHost(navController = nav, startDestination = "viewer", modifier = if (encore) Modifier.padding(start = shellStart).then(if (television) tv.plurx.app.ui.encorePageFocus(shellFocus) else Modifier) else if (marquee) Modifier.padding(
-        start = shellStart, top = marqueeInsets.top, bottom = marqueeInsets.bottom,
-    ).then(if (chromeVisible && formFactor == FormFactor.Compact) Modifier.navigationBarsPadding() else Modifier) else Modifier.padding(
-        start = shellStart,
-        top = if (chromeVisible) 88.dp else 0.dp,
-        bottom = if (chromeVisible && formFactor == FormFactor.Compact) 88.dp else 0.dp,
-    )) {
+    // Unpadded: each page takes its own place beside the navigation (ViewerPage).
+    NavHost(navController = nav, startDestination = "viewer", modifier = Modifier.nestedScroll(tabletChrome.scroll)
+        .then(if (topBarRoom > 0f) Modifier.pointerInput(tabletChrome, tabletChrome.pull) else Modifier)
+        .then(if (encore && television) tv.plurx.app.ui.encorePageFocus(shellFocus) else Modifier)) {
         // A retained graph parent gives every primary root its own saved-state key.
         // Retaining Home itself would alias a popped foreign branch to Home.
         navigation(startDestination = "home", route = "viewer") {
@@ -483,7 +507,7 @@ internal fun MainNav(
                     }
                 }
             }
-            ViewerPage(nav, entry, behindBar = true, behindPill = true) {
+            ViewerPage(nav, entry, behindBar = true, behindPill = television) {
             HomeScreen(
                 vm = vm,
                 onOpenItem = { id -> nav.navigate("detail/$id") },
@@ -852,9 +876,11 @@ internal fun MainNav(
     }
     MeridianChrome(chromeVisible && meridian, formFactor, selectedPrimary, destinations, home.libraries,
         onSelect = ::selectPrimary, onLibrary = { selectSource(it.id.toString(), it.name) }, focus = shellFocus)
-    if (encore) MarqueeChrome(chromeVisible, container, selectedPrimary, destinations, onSelect = ::selectPrimary, focus = shellFocus,
-        tabs = tv.plurx.app.ui.encoreTabs(destinations, container), icon = ::encoreIcon, fade = true)
-    else MarqueeChrome(chromeVisible && marquee, formFactor, selectedPrimary, destinations, onSelect = ::selectPrimary, focus = shellFocus)
+    if (encore) MarqueeChrome(chromeOnPage, container, selectedPrimary, destinations, onSelect = ::selectPrimary, focus = shellFocus,
+        tabs = tv.plurx.app.ui.encoreTabs(destinations, container), icon = ::encoreIcon, fade = true,
+        immersive = chromeOnPage && !chromeVisible, navigation = preferences.tabletNavigation, tablet = tabletChrome)
+    else if (marquee) MarqueeChrome(chromeOnPage, formFactor, selectedPrimary, destinations, onSelect = ::selectPrimary, focus = shellFocus,
+        immersive = chromeOnPage && !chromeVisible, navigation = preferences.tabletNavigation, tablet = tabletChrome)
     }
     val requestedInvitation by invitationId.collectAsStateWithLifecycle()
     requestedInvitation?.let { invitation ->
@@ -888,15 +914,31 @@ private fun ViewerPage(
     // Only a layout with tabs has tab roots: a page left at the bottom by a
     // change to Standard needs its Back control, which goes Home.
     val root = remember(entry.id) { nav.isTabRoot(entry) } && tv.plurx.app.ui.LocalShellTabs.current
-    val covered = tv.plurx.app.ui.LocalShellInsets.current
+    // This page's own place, by its own route: a player has the whole window
+    // while the page under it is still beside the navigation.
+    val placement = tv.plurx.app.ui.LocalShellPlacement.current
+    val shown = placement.showsOn(entry.destination.route)
+    val room = if (shown) placement.room else tv.plurx.app.ui.ShellRoom()
+    val covered = if (shown) placement.covered else MarqueeInsets()
     val top = if (behindPill) 0.dp else covered.top
     val bottom = if (behindBar) 0.dp else covered.bottom
     CompositionLocalProvider(
         LocalRemoteScope provides entry.id,
         tv.plurx.app.ui.LocalTabRoot provides root,
+        tv.plurx.app.ui.LocalShellStartInset provides room.start,
         tv.plurx.app.ui.LocalShellInsets provides MarqueeInsets(top = covered.top - top, bottom = covered.bottom - bottom),
     ) {
         // Always this Box, so hiding the navigation for full screen moves the page and does not rebuild it.
-        Box(Modifier.fillMaxSize().padding(top = top, bottom = bottom).then(if (bottom > 0.dp) Modifier.navigationBarsPadding() else Modifier)) { content() }
+        Box(
+            Modifier.fillMaxSize()
+                .padding(start = room.start, bottom = room.bottom + bottom)
+                .then(if (room.navigationBar || bottom > 0.dp) Modifier.navigationBarsPadding() else Modifier)
+                // Read while laying out, so a top bar tucking away moves the page without recomposing it.
+                .layout { measurable, constraints ->
+                    val taken = ((room.top + top).toPx() * placement.topShown()).roundToInt()
+                    val page = measurable.measure(constraints.offset(vertical = -taken))
+                    layout(page.width, constraints.constrainHeight(page.height + taken)) { page.place(0, taken) }
+                },
+        ) { content() }
     }
 }
