@@ -5093,7 +5093,7 @@ and ordinary rescans; replacing the media invalidates its old associations.
 
 ## Generate subtitles offline
 
-Optional local CPU transcription (Settings → Subtitles → *Create them from the audio*; admins also get **Generate subtitles** on a title): setup, install, verification, Stop and troubleshooting are in [Generate subtitles offline — operations](server/SUBTITLE-GENERATION-OPERATIONS.md).
+Optional local transcription (Settings → Subtitles → *Create them from the audio*; admins also get **Generate subtitles** on a title): setup, [CPU or GPU](server/SUBTITLE-GENERATION-OPERATIONS.md#speech-on-the-gpu), Stop, troubleshooting: [its page](server/SUBTITLE-GENERATION-OPERATIONS.md).
 
 **AI subtitle time to first cue.** The node producing a viewer's captions
 logs one INFO line per operation, `first AI subtitle cue readable` (target
