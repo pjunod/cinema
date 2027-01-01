@@ -517,6 +517,7 @@ impl TranscodeManager {
                 memory,
                 start_seconds: request.start_seconds,
                 forward_ms,
+                link_kbps: prepared.link_down_kbps,
                 runtime_cache: &self.runtime_cache,
                 stop,
                 deadline,
@@ -525,6 +526,7 @@ impl TranscodeManager {
         )
         .await
         .map_err(|error| refuse(E::copy_failure(&error), error))?;
+        report.first_window_needed_ms = Some(window.needed_ms);
         report.stage = "growing.source_height";
         if file.height.is_none() {
             return Err(refuse(E::RescanRequired, "source_height_unknown"));
