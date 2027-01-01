@@ -11434,6 +11434,12 @@ async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
     assert_eq!(requested["state"], "requested");
     assert_eq!(requested["file_id"], file.to_string());
     let expires = requested["expires_at_ms"].as_i64().expect("expiry");
+    // A repeat in the same millisecond has the same expiry, which is how the
+    // Store tells a new request from a standing one.
+    let asked = expires - plurx_core::store::dv_title_jobs::PREPARE_TTL_MS;
+    while super::enhancement_work::now_ms() <= asked {
+        tokio::task::yield_now().await;
+    }
     let (status, joined) = call(&app, post(&uri, Some(viewer), json!({}))).await;
     assert_eq!(status, StatusCode::OK, "{joined}");
     assert_eq!(joined["state"], "joined");
