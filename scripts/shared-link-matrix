@@ -93,12 +93,19 @@ def interrupt(ends, rate):
 # Read the global timeline across seeks/successors. Only count an actual
 # presented video frame. A moving currentTime behind a spinner cannot pass.
 INSTALL = """() => {
-    const probe = window.linkProbe = { frames: 0, last: 0, gap: 0 };
+    const probe = window.linkProbe = { frames: 0, last: 0, gap: 0, decoded: 0, prior: 0 };
     const frame = now => {
         const video = document.getElementById("video");
         if (video !== probe.video) return;
         if (probe.last) probe.gap = Math.max(probe.gap, now - probe.last);
         probe.last = now;
+        // Chromium reports compressed bytes consumed by the decoder. Preserve
+        // the cumulative meter across reopens, seeks and prepared successors.
+        const count = video.webkitVideoDecodedByteCount;
+        if (Number.isFinite(count)) {
+            probe.decoded += count >= probe.prior ? count - probe.prior : count;
+            probe.prior = count;
+        }
         probe.frames++;
         video.requestVideoFrameCallback(frame);
     };
@@ -106,6 +113,7 @@ INSTALL = """() => {
         const video = document.getElementById("video");
         if (video && video !== probe.video) {
             probe.video = video;
+            probe.prior = 0;
             video.requestVideoFrameCallback(frame);
         }
         requestAnimationFrame(follow);
@@ -114,10 +122,18 @@ INSTALL = """() => {
 }"""
 SNAPSHOT = """() => {
     const v = document.getElementById("video");
-    return { frames: linkProbe.frames, gap: linkProbe.gap, age: performance.now()-linkProbe.last,
+    return { frames: linkProbe.frames, decoded: linkProbe.decoded, gap: linkProbe.gap, age: performance.now()-linkProbe.last,
              position: pbPosSec(), duration: pbTotalSec(),
              height: v.videoHeight, fatal: !!v.error || v.ended || !PLAYER,
              method: PLAYER?.method || null };
+}"""
+
+
+BEGIN_PLAY = """() => {
+    const opening = (""" + SNAPSHOT + """)();
+    linkProbe.gap = 0;
+    linkProbe.last = performance.now();
+    return opening;
 }"""
 
 
@@ -132,6 +148,19 @@ def observe(page, seconds, predicate):
     raise TimeoutError("playback condition missed")
 
 
+def media_evidence(row, stage, source_bytes, decoded_bytes, seconds):
+    # Use the delivered stream, not the title bitrate: the Receiver may have
+    # selected a smaller rendition. Demand enough traffic to rule out a cached
+    # movie plus a peer heartbeat. Allow for bursts across the sample edges.
+    minimum = max(64 * 1024, (decoded_bytes + 1) // 2)
+    row[stage + "_source_bytes"] = source_bytes
+    row[stage + "_decoded_bytes"] = decoded_bytes
+    row[stage + "_min_bytes"] = minimum
+    if seconds > 0:
+        row[stage + "_video_kbps"] = round(decoded_bytes * 8 / seconds / 1000)
+    return decoded_bytes > 0 and source_bytes >= minimum
+
+
 def exercise(page, title, ends, rate, row):
     row["stage"] = "cold"
     page.evaluate(INSTALL)
@@ -141,9 +170,15 @@ def exercise(page, title, ends, rate, row):
     first, row["first_s"] = observe(page, 20, lambda s, _: s["frames"] >= 1 and not s["fatal"])
     row["initial_height"] = first["height"]
     row["method"] = first["method"]
+    row["cold_source_bytes"] = counters(ends[0])["bytes"]
     row["stage"] = "play"
     if first["duration"] < 900 or first["position"] > 4:
         raise ValueError("need a fresh start and at least 900 s of media")
+
+    # Exclude late startup frames from the steady-play maximum. Re-sample
+    # the timeline at the boundary because counters can take time to read.
+    first = page.evaluate(BEGIN_PLAY)
+    row["cold_gap_ms"] = round(first["gap"])
 
     def uninterrupted(sample, elapsed):
         progress = sample["position"] - first["position"]
@@ -153,6 +188,10 @@ def exercise(page, title, ends, rate, row):
         return elapsed >= STEADY and progress >= STEADY
 
     last, _ = observe(page, STEADY + 5, uninterrupted)
+    played_bytes = counters(ends[0])["bytes"] - row["cold_source_bytes"]
+    if not media_evidence(row, "play", played_bytes, last["decoded"] - first["decoded"], row["played_s"]):
+        row.update(result="invalid", reason="insufficient Source traffic for steady playback")
+        return
     row["stage"] = "seek"
     target = round(last["duration"] * 0.85)
     row["seek_target_s"] = target
@@ -161,6 +200,8 @@ def exercise(page, title, ends, rate, row):
         page, 20, lambda s, _: s["frames"] > last["frames"] and abs(s["position"] - target) <= 2
         and not s["fatal"]
     )
+    seek_bytes = counters(ends[0])["bytes"]
+    row["seek_source_bytes"] = seek_bytes - row["cold_source_bytes"] - played_bytes
     row["stage"] = "quality"
     cap = page.evaluate("""height => qualityOptions().map(([v])=>v)
         .find(v=>/^\\d+$/.test(v) && +v < height)""", landed["height"])
@@ -175,18 +216,35 @@ def exercise(page, title, ends, rate, row):
     row["stage"] = "outage"
     row["switched_height"] = switched["height"]
     before = [counters(end) for end in ends]
+    row["quality_source_bytes"] = before[0]["bytes"] - seek_bytes
     page.evaluate("""() => { linkProbe.owner = PLAYER.sessionId || PLAYER.sharedDirect?.session_id; }""")
     row["outage_s"] = round(interrupt(ends, rate), 3)
     after = [counters(end) for end in ends]
+    row["outage_source_bytes"] = after[0]["bytes"] - before[0]["bytes"]
     row["outage_drops"] = sum(b["drops"] - a["drops"] for a, b in zip(before, after))
     if row["outage_drops"] <= 0:
         row.update(result="invalid", reason="outage missed all peer activity")
         return
     restored = page.evaluate(SNAPSHOT)
-    resumed, row["recovery_s"] = observe(
-        page, 20, lambda s, _: s["frames"] > restored["frames"] and not s["fatal"]
-        and s["position"] >= restored["position"] + 2 and counters(ends[0])["bytes"] > after[0]["bytes"]
-    )
+
+    def recovered(sample, _):
+        if sample["fatal"]:
+            raise ValueError("terminal playback after outage")
+        progress = sample["position"] - restored["position"]
+        if sample["frames"] <= restored["frames"] or progress < 2:
+            return False
+        return media_evidence(
+            row, "recovery", counters(ends[0])["bytes"] - after[0]["bytes"],
+            sample["decoded"] - restored["decoded"], progress,
+        )
+
+    try:
+        resumed, row["recovery_s"] = observe(page, 20, recovered)
+    except TimeoutError:
+        if "recovery_min_bytes" in row:
+            row.update(result="invalid", reason="insufficient Source traffic after restoration")
+            return
+        raise
     if not page.evaluate("() => !!linkProbe.owner && linkProbe.owner === (PLAYER.sessionId || PLAYER.sharedDirect?.session_id)"):
         raise ValueError("session changed during outage")
     row["advance_s"] = round(resumed["position"] - switched["position"], 3)

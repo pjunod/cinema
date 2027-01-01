@@ -33,6 +33,13 @@ PLURX_SHARING_LINK_MBPS=20 cargo test --locked -p plurxd-http --lib \
   -- --ignored --exact --nocapture
 ```
 
+The opt-in rate selects a serialization ceiling. The fixed 80 ms one-way delay
+and 1% modelled loss in this command add 160 ms per 100 KB across every stream
+in that direction. At 20 and 100 Mb/s that gives about 4 and 4.8 Mb/s effective
+throughput respectively. For tests comparing raw throughput, pass a Profile
+with zero loss to the hop directly. Use the kernel recipe for the three lab
+rates with true independent packet loss.
+
 ## Nine cases per build
 
 | Selected source file | 20 Mb/s | 50 Mb/s | 100 Mb/s |
@@ -57,6 +64,18 @@ build differences. Run one viewer at a time.
 | Far seek | Seek to 85% of runtime. A new frame appears within 20 s at the destination ±2 s. |
 | Change quality | Pick a lower height. Within 20 s see an actual frame at or below it, within 2 s of the uninterrupted timeline. |
 | Outage | Drop all traffic for 20 s both ways. Observe drops and subsequent Source bytes. Within 20 s of restoration the same session presents new frames, advances at least 2 s, with no restart or forward jump. |
+
+Require a dedicated, quiet pair. The receipt gives the Source queue's byte
+delta for each stage. During sustained playback and again after restoration,
+Chromium must consume video bytes and the Source must send at least half the
+consumed bytes, with a 64 KiB minimum per interval. Use the decoder's
+compressed-byte count so a smaller converted stream has the right baseline.
+The margin allows for bytes already buffered when the measurement begins.
+Control traffic alone, a missing decoder meter or a recovery playing only
+cached pictures disqualifies the cell. If the outage hits a fully buffered
+interval, retain the invalid receipt and schedule a repeat on a fresh pair.
+Use the reported cold gap for launch triage. The play-stage maximum starts
+from zero at the steady measurement boundary.
 
 A failed stage stops that cell. Later stages are unobserved. An invalid
 setup or missing traffic never counts as a pass. Keep failures in the receipt.

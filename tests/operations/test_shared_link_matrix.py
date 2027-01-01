@@ -66,16 +66,52 @@ class LinkTests(unittest.TestCase):
                 matrix.exercise(page, {}, ENDS, 100, {})
         page.wait_for_timeout.assert_called_once_with(200)
 
+    def test_heartbeat_alone_cannot_qualify_steady_play_or_restoration(self):
+        row = {}
+        # 8 Mb/s rendition cached at the Receiver. The sender exchanged
+        # heartbeats, lost a packet and sent a status reply after restore.
+        self.assertFalse(matrix.media_evidence(row, "play", 200_000, 600_000_000, 600))
+        self.assertFalse(matrix.media_evidence(row, "recovery", 800, 2_000_000, 2))
+        self.assertEqual(row["play_min_bytes"], 300_000_000)
+        self.assertEqual(row["recovery_min_bytes"], 1_000_000)
+        self.assertFalse(matrix.media_evidence(row, "play", 600_000_000, 0, 600))
+        self.assertTrue(matrix.media_evidence(row, "play", 620_000_000, 600_000_000, 600))
+
+    def test_cache_hit_with_heartbeat_traffic_invalidates_the_cell(self):
+        page = Mock()
+        row = {}
+        first = dict(frames=1, position=0, height=1080, fatal=False, method="encode",
+                     duration=1800, age=10, gap=1500, decoded=1000)
+        steady = dict(first, frames=14401, position=600, gap=42, decoded=600_001_000)
+        page.evaluate.side_effect = [None, None, first]
+        samples = iter([(first, 2), (steady, 600)])
+
+        def check(page, seconds, predicate):
+            sample, elapsed = next(samples)
+            self.assertTrue(predicate(sample, elapsed))
+            return sample, elapsed
+
+        with patch.object(matrix, "observe", check), patch.object(matrix, "counters",
+                side_effect=[dict(bytes=4000), dict(bytes=204000)]):
+            matrix.exercise(page, {}, ENDS, 50, row)
+        self.assertEqual(row["result"], "invalid")
+        self.assertEqual(row["stage"], "play")
+        self.assertEqual(row["play_source_bytes"], 200_000)
+        self.assertEqual(row["play_video_kbps"], 8000)
+        self.assertEqual(row["cold_gap_ms"], 1500)
+        self.assertEqual(row["max_gap_ms"], 42)
+        page.evaluate.assert_called_with(matrix.BEGIN_PLAY)
+
     def test_media_actions_and_recovery_require_a_real_session(self):
         page = Mock()
         row = {}
         cold = dict(frames=1, position=0, height=1080, fatal=False, method="encode",
-                    duration=1800, age=10, gap=0)
-        steady = dict(cold, frames=14401, position=600, gap=42)
+                    duration=1800, age=10, gap=0, decoded=0)
+        steady = dict(cold, frames=14401, position=600, gap=42, decoded=600_000_000)
         seek = dict(steady, frames=14500, position=1530)
         quality = dict(seek, frames=14510, position=1531, height=720)
-        resumed = dict(quality, frames=14580, position=1534)
-        page.evaluate.side_effect = [None, None, None, "720", None, None, quality, False]
+        resumed = dict(quality, frames=14580, position=1534, decoded=604_000_000)
+        page.evaluate.side_effect = [None, None, cold, None, "720", None, None, quality, False]
 
         def check(page, seconds, predicate):
             sample, elapsed = next(samples)
@@ -83,9 +119,13 @@ class LinkTests(unittest.TestCase):
             return sample, elapsed
 
         samples = iter([(cold, 2), (steady, 600), (seek, 3), (quality, 1), (resumed, 3)])
-        wire = [dict(bytes=10, drops=0), dict(bytes=50, drops=1), dict(bytes=90)]
+        initial = dict(bytes=1_000_000, drops=0)
+        playing = dict(bytes=610_000_000, drops=0)
+        interrupted = dict(bytes=620_000_000, drops=1)
+        replay = dict(bytes=624_000_000)
+        reads = [initial, playing, playing, playing, playing, interrupted, interrupted, replay]
         with patch.object(matrix, "observe", check), patch.object(matrix, "interrupt", return_value=20), \
-                patch.object(matrix, "counters", side_effect=[wire[0]]*2 + [wire[1]]*2 + [wire[2]]):
+                patch.object(matrix, "counters", side_effect=reads):
             with self.assertRaisesRegex(ValueError, "session changed"):
                 matrix.exercise(page, {}, ENDS, 50, row)
         self.assertEqual(row["stage"], "outage")
