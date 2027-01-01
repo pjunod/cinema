@@ -4,8 +4,17 @@ use super::recovery_guard_fixture::{
     prepare_test_verified_replacement, publication_context, stage_and_publish_without_probe,
     test_dv_media, TEST_NODE_ID,
 };
-use super::tests::{media_file, test_capacity};
+use super::tests::{capacity_over, media_file, migrated_store};
 use super::*;
+
+/// A node's own pools, over one Store for all the nodes of a test. These tests
+/// publish hundreds of films, nothing in them writes to the Store, and a new
+/// one runs every migration: in a debug build that is most of a step's work.
+async fn node_capacity() -> crate::transcode::TranscodeManager {
+    static STORE: tokio::sync::OnceCell<Arc<dyn plurx_core::store::Store>> =
+        tokio::sync::OnceCell::const_new();
+    capacity_over(Arc::clone(STORE.get_or_init(|| migrated_store(4)).await))
+}
 
 pub(super) struct Conversion {
     root: PathBuf,
@@ -77,7 +86,7 @@ impl Conversion {
 
     async fn publish(&self) -> Result<PublicationOutcome, String> {
         publish_verified(
-            &test_capacity(4).await,
+            &node_capacity().await,
             &self.file,
             TEST_NODE_ID,
             &CancellationToken::new(),
@@ -88,7 +97,7 @@ impl Conversion {
 
     async fn recover(&self) -> Result<PublicationOutcome, String> {
         recover_published(
-            &test_capacity(4).await,
+            &node_capacity().await,
             &self.file,
             TEST_NODE_ID,
             self.bytes,
@@ -161,7 +170,7 @@ impl Conversion {
             return Ok(outcome);
         }
         verify_existing(
-            &test_capacity(4).await,
+            &node_capacity().await,
             &self.file,
             TEST_NODE_ID,
             &CancellationToken::new(),
@@ -791,14 +800,14 @@ impl Conversion {
         &self,
         loss: &CancellationToken,
     ) -> Result<PublicationOutcome, String> {
-        let capacity = test_capacity(4).await;
+        let capacity = node_capacity().await;
         publish_verified(&capacity, &self.file, TEST_NODE_ID, loss, self.bytes).await
     }
 
     /// What the worker of another node does with the row.
     pub(super) async fn take_over(&self) -> Result<PublicationOutcome, String> {
         let loss = CancellationToken::new();
-        let capacity = test_capacity(4).await;
+        let capacity = node_capacity().await;
         finish_interrupted_move(&self.file, &loss).await?;
         return_unpublished_original(&self.file, OTHER_NODE, &loss).await?;
         let recovered =
