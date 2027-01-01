@@ -686,6 +686,10 @@ pub(super) const STALE_STORED_TRACKS_SQL: &str = "DELETE FROM subtitle_translati
           WHERE (file.size!=track.source_size OR file.mtime!=track.source_mtime)
             AND json_extract($1,'$.now_ms')>=0 ORDER BY track.asset_id LIMIT 16)";
 
+/// A retired asset holds no bytes. Its row stays as a tombstone, so without
+/// the last condition every pass would rewrite all of them on every node.
+const EMPTY_RETIRED_ASSETS_SQL: &str = "UPDATE subtitle_translation_assets SET accepted_bytes=0 WHERE retired_at_ms IS NOT NULL AND json_extract($1,'$.now_ms')>=0 AND accepted_bytes!=0";
+
 /// Retire at most sixteen idle assets per pass. Stop/request tombstones remain.
 /// Live demands and unexpired read leases protect bytes throughout their use.
 pub(super) async fn maintain<T: QueueSql>(store: &T, now_ms: i64) -> Result<(), StoreError> {
@@ -704,7 +708,7 @@ pub(super) async fn maintain<T: QueueSql>(store: &T, now_ms: i64) -> Result<(), 
             OR f.mtime!=json_extract(a.source_json,'$.source_mtime')))) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_read_leases l WHERE l.asset_id=a.id AND l.expires_at_ms>json_extract($1,'$.now_ms')) AND NOT EXISTS(SELECT 1 FROM shared_caption_read_leases g WHERE g.asset_id=a.id AND g.expires_at_ms>json_extract($1,'$.now_ms')) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_stored_tracks track WHERE track.asset_id=a.id) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_finish_demands finish JOIN subtitle_translation_operations op ON op.id=finish.operation_id WHERE op.id=a.operation_id AND op.stopped=0 AND op.state NOT IN ('failed','complete')) AND NOT EXISTS(SELECT 1 FROM subtitle_translation_demands d JOIN subtitle_translation_operations op ON op.id=d.operation_id WHERE op.id=a.operation_id AND op.operation_epoch=d.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms')) ORDER BY a.last_read_at_ms LIMIT 16)".into(),body.clone()),
         ("DELETE FROM subtitle_translation_stored_tracks WHERE json_extract($1,'$.now_ms')>=0 AND asset_id IN(SELECT id FROM subtitle_translation_assets WHERE retired_at_ms IS NOT NULL)".into(),body.clone()),
         ("DELETE FROM subtitle_translation_segments WHERE json_extract($1,'$.now_ms')>=0 AND asset_id IN(SELECT id FROM subtitle_translation_assets WHERE retired_at_ms IS NOT NULL)".into(),body.clone()),
-        ("UPDATE subtitle_translation_assets SET accepted_bytes=0 WHERE retired_at_ms IS NOT NULL AND json_extract($1,'$.now_ms')>=0".into(),body.clone()),
+        (EMPTY_RETIRED_ASSETS_SQL.into(),body.clone()),
         ("UPDATE subtitle_translation_operations SET asset_id=NULL,state=CASE WHEN stopped=1 THEN 'stopped' WHEN state='failed' THEN 'failed' ELSE 'suspended' END,operation_epoch=operation_epoch+1,view_revision=view_revision+1 WHERE asset_id IN(SELECT id FROM subtitle_translation_assets WHERE retired_at_ms IS NOT NULL) AND NOT (state='complete' AND EXISTS(SELECT 1 FROM files f,json_each(f.downloaded_subtitles) track WHERE f.id=subtitle_translation_operations.file_id AND f.size=json_extract(subtitle_translation_operations.source_json,'$.source_size') AND f.mtime=json_extract(subtitle_translation_operations.source_json,'$.source_mtime') AND json_extract(track.value,'$.transcription.artifact_key')=subtitle_translation_operations.asset_id AND json_extract(track.value,'$.source_size')=f.size AND json_extract(track.value,'$.source_mtime')=f.mtime)) AND view_revision<9223372036854775807 AND operation_epoch<9223372036854775806 AND json_extract($1,'$.now_ms')>=0".into(),body.clone()),
         (super::subtitle_translation_mutation::REAP_RECEIPTS.into(),body)
     ]).await?;
@@ -764,6 +768,34 @@ pub(super) async fn scans_behind_subtitles<T: QueueSql>(
         .iter()
         .map(|row| decode(row))
         .collect()
+}
+
+#[cfg(test)]
+mod retired_asset_tests {
+    use super::EMPTY_RETIRED_ASSETS_SQL;
+
+    #[test]
+    fn a_retired_asset_is_emptied_once_and_then_left_alone() {
+        let conn = rusqlite::Connection::open_in_memory().expect("database");
+        conn.execute_batch(
+            "CREATE TABLE subtitle_translation_assets(id TEXT, accepted_bytes INTEGER NOT NULL, retired_at_ms INTEGER);
+             INSERT INTO subtitle_translation_assets VALUES('retired',7,1),('live',9,NULL);",
+        )
+        .expect("assets");
+        let pass = || {
+            conn.execute(EMPTY_RETIRED_ASSETS_SQL, [r#"{"now_ms":2}"#])
+                .expect("pass")
+        };
+        assert_eq!((pass(), pass()), (1, 0));
+        let bytes: String = conn
+            .query_row(
+                "SELECT group_concat(id||accepted_bytes) FROM subtitle_translation_assets",
+                [],
+                |row| row.get(0),
+            )
+            .expect("bytes");
+        assert_eq!(bytes, "retired0,live9");
+    }
 }
 
 #[cfg(test)]
