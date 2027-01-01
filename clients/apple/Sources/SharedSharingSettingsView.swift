@@ -9,6 +9,9 @@ struct SharedSharingSettingsView: View {
         Form {
             SharedSharingEnableSection()
             Section {
+                NavigationLink("Playback limits") { SharedLimitSettings() }
+            }
+            Section {
                 // Under Encore they are on the Libraries page.
                 if model.layout != .encore { SharedLibrariesEntry(card: false) }
                 NavigationLink { SharedSharingManagementView() } label: {

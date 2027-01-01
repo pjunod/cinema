@@ -5235,6 +5235,22 @@ struct SharedPlayerSessionView: View {
                     } else if let summary = controller.statusSummary {
                         Text(summary).font(.caption).foregroundStyle(.secondary)
                     }
+                    if let current = controller.plan, current.decision.presentation.limits != nil || current.decision.presentation.fit != nil {
+                        #if os(tvOS)
+                        VStack(alignment: .leading) {
+                            Text("Playback info").font(.headline)
+                            ForEach(current.sharingInfo(server: serverName ?? current.sharingServer), id: \.0) { row in
+                                Text(row.0 + "   " + row.1).font(.caption)
+                            }
+                        }
+                        #else
+                        DisclosureGroup("Playback info") {
+                            ForEach(current.sharingInfo(server: serverName ?? current.sharingServer), id: \.0) { row in
+                                LabeledContent(row.0, value: row.1)
+                            }
+                        }.font(.caption)
+                        #endif
+                    }
                     if let notice = controller.notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
                     if let failure = controller.failure { Text(failure).foregroundStyle(.secondary) }
                     if findingNext { ProgressView("Finding the next episode") }
@@ -5319,9 +5335,7 @@ struct SharedPlayerControls: View {
                 .accessibilityLabel("Forward 10 seconds").accessibilityIdentifier("shared-seek-forward").focused($focusedAction, equals: "forward")
             #if os(tvOS)
             Button("Quality") {
-                openChoices("Quality", choices: PlaybackQuality.allCases.map { quality in
-                    RemoteChoice(id: quality.rawValue, label: quality.label, selected: plan.rawQuality == quality) { Task { await controller.change(SharedDirectedChange(quality: quality)) } }
-                })
+                openQualityChoices()
             }.accessibilityIdentifier("shared-quality")
                 .focused($focusedAction, equals: "quality")
                 .remoteControl("shared:quality", label: "Quality") { openQualityChoices() }
@@ -5342,8 +5356,10 @@ struct SharedPlayerControls: View {
             Menu("Quality") {
                 ForEach(PlaybackQuality.allCases) { quality in
                     Button { navigation.performPhysicalAction { Task { await controller.change(SharedDirectedChange(quality: quality)) } } } label: {
-                        mark(quality.label, plan.rawQuality == quality)
+                        mark(plan.qualityLabel(quality), plan.rawQuality == quality)
+                        if let reason = plan.restriction(quality) { Text(reason) }
                     }
+                    .disabled(plan.restriction(quality) != nil)
                 }
             }.accessibilityIdentifier("shared-quality")
             if let tracks = plan.decision.presentation.audio, tracks.count > 1 {
@@ -5466,8 +5482,8 @@ struct SharedPlayerControls: View {
         })
     }
     private func openQualityChoices() {
-        openChoices("Quality", choices: PlaybackQuality.allCases.map { quality in
-            RemoteChoice(id: quality.rawValue, label: quality.label, selected: plan.rawQuality == quality) { Task { await controller.change(SharedDirectedChange(quality: quality)) } }
+        openChoices("Quality", choices: EncoreSharedChoices.quality(plan) { quality in
+            Task { await controller.change(SharedDirectedChange(quality: quality)) }
         })
     }
     private func openChoices(_ title: String, choices: [RemoteChoice]) {

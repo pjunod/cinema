@@ -327,6 +327,8 @@ struct RemoteChoice: Identifiable {
     var value: String? = nil
     /// The panel stays up: the choice is one step of several, or adds rows.
     var staysOpen = false
+    /// Visible with an explanation but excluded from playback commands and focus.
+    var unavailable = false
     let choose: () -> Void
 
     /// The heading to draw above `choice`: only where its section begins.
@@ -418,7 +420,7 @@ struct RemoteChoicePanel: View {
     var body: some View {
         framedList
         .remoteChoiceFocusScope(focusNamespace)
-        .defaultFocus($nativeChoice, choices.first(where: \.selected).map { "choice:" + $0.id } ?? choices.first.map { "choice:" + $0.id } ?? "choice:close", priority: .userInitiated)
+        .defaultFocus($nativeChoice, preferredChoiceID.map { "choice:" + $0 } ?? "choice:close", priority: .userInitiated)
         .remoteScope(scope)
         .onChange(of: navigation.focusRequestRevision) { _, _ in
             guard navigation.activeScope == scope, let key = navigation.requestedFocus else { return }
@@ -480,8 +482,9 @@ struct RemoteChoicePanel: View {
                 }
                 .buttonStyle(EncoreSidePanelRowStyle())
                 .focused($nativeChoice, equals: "choice:" + choice.id)
-                .remoteChoiceDefaultFocus(choice.selected || (!choices.contains(where: \.selected) && choice.id == choices.first?.id), in: focusNamespace)
+                .remoteChoiceDefaultFocus(choice.id == preferredChoiceID, in: focusNamespace)
                 .id("choice:" + choice.id)
+                .disabled(choice.unavailable)
                 .accessibilityIdentifier("choice:" + choice.id)
                 .accessibilityAddTraits(choice.selected ? .isSelected : [])
                 .accessibilityValue(choice.value ?? "")
@@ -524,6 +527,7 @@ struct RemoteChoicePanel: View {
         }
         .focused($nativeChoice, equals: "choice:" + choice.id)
         .id("choice:" + choice.id)
+        .disabled(choice.unavailable)
         .accessibilityIdentifier("choice:" + choice.id)
         .remoteControl("choice:" + choice.id, label: choice.label, managesFocus: false, observesPhysicalActivation: false, admission: admission) {
             commit(choice)
@@ -612,9 +616,10 @@ struct RemoteChoicePanel: View {
                     #endif
                 }
                 .focused($nativeChoice, equals: "choice:" + choice.id)
-                .remoteChoiceDefaultFocus(choice.selected || (!choices.contains(where: \.selected) && choice.id == choices.first?.id), in: focusNamespace)
+                .remoteChoiceDefaultFocus(choice.id == preferredChoiceID, in: focusNamespace)
                 .id("choice:" + choice.id)
                 .buttonStyle(RemoteChoiceRowStyle())
+                .disabled(choice.unavailable)
                 .accessibilityIdentifier("choice:" + choice.id)
                 .accessibilityAddTraits(choice.selected ? .isSelected : [])
                 .accessibilityValue(choice.value ?? "")
@@ -651,7 +656,7 @@ struct RemoteChoicePanel: View {
     }
 
     private func commit(_ choice: RemoteChoice) {
-        guard admission() == nil else { return }
+        guard !choice.unavailable, admission() == nil else { return }
         #if os(tvOS)
         guard navigation.choiceActionAdmitted(scope: scope, key: "choice:" + choice.id) else { return }
         #endif
@@ -667,13 +672,17 @@ struct RemoteChoicePanel: View {
     }
     /// Encore's has no Close row; swiping, tapping outside or Back closes it.
     private var closeKeys: [String] { encoreLayout ? [] : ["choice:close"] }
+    private var preferredChoiceID: String? {
+        choices.first(where: { $0.selected && !$0.unavailable })?.id ?? choices.first(where: { !$0.unavailable })?.id
+    }
+
     private var panelKeys: [String] {
-        (tabs?.tabs.map { EncorePanelTabs.key($0.id) } ?? []) + choices.map { "choice:" + $0.id } + closeKeys
+        (tabs?.tabs.map { EncorePanelTabs.key($0.id) } ?? []) + choices.filter { !$0.unavailable }.map { "choice:" + $0.id } + closeKeys
     }
     private func enterPanel() {
         navigation.enterChoicePanel(scope: scope,
                                     keys: panelKeys,
-                                    selected: (choices.first(where: \.selected) ?? choices.first).map { "choice:" + $0.id })
+                                    selected: preferredChoiceID.map { "choice:" + $0 })
     }
 }
 

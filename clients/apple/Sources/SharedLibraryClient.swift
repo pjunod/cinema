@@ -113,6 +113,7 @@ struct SharedLibraryClient {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(type, from: data)
     }
+
     func assignments() async throws -> [SharedLibraryAssignment] {
         struct Reply: Decodable { let libraries: [SharedLibraryAssignment] }
         let rows = try decode(Reply.self, await request("shared/libraries")).libraries
@@ -128,10 +129,13 @@ struct SharedLibraryClient {
         guard reply.importId == first.importId, reply.serverId == first.serverId, reply.catalogueEpoch == first.catalogueEpoch,
               reply.libraries.count <= 64, Set(reply.libraries.map(\.libraryId)).count == reply.libraries.count else { throw APIError.badURL }
         try reply.libraries.forEach { guard PlaybackFileContext.canonicalID($0.libraryId) else { throw APIError.badURL } }
+        // Assignment facts are scoped to the signed-in viewer. Never call
+        // the management API from a grid, including for older Receivers.
         let allowed = Set(assigned.map(\.libraryId))
         return reply.libraries.filter { allowed.contains($0.libraryId) }.map {
             SharedLibraryRow(identity: .init(importId: first.importId, serverId: first.serverId, catalogueEpoch: first.catalogueEpoch, libraryId: $0.libraryId),
-                             name: $0.name, sourceName: first.sourceName, kind: $0.kind)
+                             name: $0.name, sourceName: first.sourceName, kind: $0.kind,
+                             playbackLimits: first.effective?.combined(with: first.sourceLimits?.value))
         }
     }
     func page(_ library: SharedLibraryIdentity, parent: SharedPlaybackReference? = nil, q: String = "",

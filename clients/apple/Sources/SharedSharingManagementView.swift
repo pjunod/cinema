@@ -122,6 +122,10 @@ struct SharedSharingManagementView: View {
                                 SharedSharingStateLabel(state: row.grant.state)
                             }
                         }
+                        if row.grant.state == "active" {
+                            SharedShareLimits(scope: .init(id: row.id, source: true), name: row.recipientName)
+                                .id(row.id)
+                        }
                         Button("Stop sharing with \(row.recipientName)", role: .destructive) { confirmation = .revoke(row.id) }.disabled(busy)
                     }
                     if let nextExport { Button("Show more") { Task { await loadMore(nextExport) } }.disabled(busy) }
@@ -291,6 +295,10 @@ struct SharedSharingManagementView: View {
                         .accessibilityLabel("Pairing code " + row.pairingCode.map(String.init).joined(separator: " "))
                     Text("Read this code to the other server's owner. They approve it on their server.").font(.caption).foregroundStyle(Palette.muted)
                 }
+            }
+            if state == "active" {
+                SharedShareLimits(scope: .init(id: row.id, source: false), name: row.import.sourceName)
+                    .id(row.id)
             }
             Button("Choose who can watch") { editingImport = row }.disabled(busy || state != "active")
             SettingsDisclosure("More") {

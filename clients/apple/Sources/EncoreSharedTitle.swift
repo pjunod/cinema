@@ -3,9 +3,8 @@ import SwiftUI
 // A title from another server on Encore's title page.
 //
 // `SharedLibraryDetailView` still reads the title, prepares and starts it and
-// owns the player. This page draws its answer with the parts a local title
-// uses, and asks it to start what the viewer chose. Opening the page asks the
-// other server about the title and nothing about playing it.
+// owns the player. The page may preview a decision. Only an explicit
+// viewer action asks the owner to start playback.
 
 /// What the page asks to be started.
 struct SharedTitleStart {
@@ -15,6 +14,7 @@ struct SharedTitleStart {
     var file: SharedLibraryFile?
     var fromStart = false
     var selection = PrePlaySelection.none
+    var quality: PlaybackQuality?
 
     /// The choice as the decision takes it. Off is what plays when nothing is
     /// chosen, so choosing it alone changes no request; beside a chosen
@@ -290,6 +290,7 @@ struct EncoreSharedTitle: View {
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @StateObject private var series = SharedSeries()
     @State private var pickedFile: String?
+    @State private var offerOriginal = false
     /// For `pickedFile`, and forgotten when another version is picked.
     @State private var selection = PrePlaySelection.none
     @State private var pickedSeason: Int?
@@ -444,6 +445,7 @@ struct EncoreSharedTitle: View {
         guard let title else { return answer.problem == nil ? [] : [Self.messageKey] }
         var keys: [String] = []
         if let primary, primary != "detail:more" { keys.append(primary) }
+        if offerOriginal { keys.append("shared:original") }
         if start(title) != nil, resumes(title) { keys.append("detail:start-over") }
         if answer.problem == nil, title.isMovieOrEpisode { keys.append("detail:watched") }
         keys.append("detail:more")
@@ -638,6 +640,9 @@ struct EncoreSharedTitle: View {
             },
             notice: {
                 if let startError { Text(startError).font(.system(size: MarqueeTVMetrics.secondary)).foregroundStyle(Palette.accent).lineLimit(2) }
+                if let start = start(title), start.file?.fileBase != nil {
+                    SharedPlaybackPreview(start: start, server: server, offerOriginal: $offerOriginal, play: play)
+                }
                 if problem == nil, let file { TrackChoiceCostNotice(file: file.media, selection: selection) }
             },
             rows: {
@@ -763,6 +768,9 @@ struct EncoreSharedTitle: View {
             notice: {
                 if let startError {
                     Text(startError).font(.callout).foregroundStyle(StatusPalette.color(.danger)).fixedSize(horizontal: false, vertical: true)
+                }
+                if let start = start(title), start.file?.fileBase != nil {
+                    SharedPlaybackPreview(start: start, server: server, offerOriginal: $offerOriginal, play: play)
                 }
                 if problem == nil, let file { TrackChoiceCostNotice(file: file.media, selection: selection) }
             },

@@ -430,6 +430,9 @@ struct SharedLibraryItemsView: View {
                 Text(title ?? library.name).font(SharedLibraryType.title).foregroundStyle(Palette.onBg).lineLimit(1)
                 #endif
                 SharedSourceBadge(name: library.sourceName, prefix: "From", compact: true)
+                if let policy = library.playbackLimits {
+                    Text(policy.summary + " on this share").font(.caption).foregroundStyle(Palette.muted)
+                }
                 searchField
                 if let error {
                     SharedNotice(symbol: "exclamationmark.triangle", title: "This library didn't load", message: error)
@@ -525,10 +528,17 @@ struct SharedLibraryItemsView: View {
     private func itemLink(_ item: SharedLibraryItem) -> some View {
         let line = SharedLibraryCopy.itemLine(item)
         return NavigationLink(value: Route.sharedItem(item.reference, library)) {
-            if wide { wideLabel(item, line: line) } else { posterLabel(item, line: line) }
+            Group {
+                if wide { wideLabel(item, line: line) } else { posterLabel(item, line: line) }
+            }.overlay(alignment: .topLeading) {
+                if let label = (library.playbackLimits ?? .init()).badge(height: item.resolution, range: item.dynamicRange) {
+                    SharedGridBadge(label: label)
+                }
+            }
         }
         .buttonStyle(SharedCardButtonStyle())
-        .accessibilityLabel([item.title, line].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityLabel([item.title, line, library.playbackLimits?.badge(height: item.resolution, range: item.dynamicRange)]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", "))
         .id("shared:item:" + item.id)
         .remoteControl("shared:item:" + item.id, label: item.title) { navigation.navigate(to: .sharedItem(item.reference, library)) }
     }
@@ -617,7 +627,7 @@ final class SharedLibraryGridState: ObservableObject {
     @Published private(set) var items: [Item] = []
     /// The server's count: only for the whole list, or a search of it.
     @Published private(set) var total: Int?
-    /// The orders the newest first page named; nil before one has arrived.
+    @Published private(set) var badges = [Int: String]()
     @Published private(set) var offeredSorts: [SharedLibrarySort]?
     @Published private(set) var loading = false
     @Published private(set) var failure: Failure?
@@ -699,6 +709,7 @@ final class SharedLibraryGridState: ObservableObject {
         browse = SharedBrowseAccumulator()
         started = false
         items = []
+        badges = [:]
         total = nil
         failure = nil
     }
@@ -728,7 +739,15 @@ final class SharedLibraryGridState: ObservableObject {
                     total = browse.total
                     if choosable, show == .all || show == .unwatched { offeredSorts = browse.offeredSorts ?? [.title] }
                 }
-                items += browse.items.dropFirst(known).compactMap { SharedItems.shared.item($0, in: library) }
+                var additions: [Item] = []
+                var newBadges: [Int: String] = [:]
+                for row in browse.items.dropFirst(known) {
+                    guard let item = SharedItems.shared.item(row, in: library) else { continue }
+                    newBadges[item.id] = (library.playbackLimits ?? .init()).badge(height: row.resolution, range: row.dynamicRange)
+                    additions.append(item)
+                }
+                badges.merge(newBadges) { _, current in current }
+                items += additions
             } while items.count == before && hasMore
         } catch {
             guard current() else { return }
@@ -843,7 +862,11 @@ struct SharedEncoreLibraryView: View {
     private var cards: some View {
         LazyVGrid(columns: columns, alignment: .leading, spacing: rowSpacing) {
             ForEach(Array(grid.items.enumerated()), id: \.element.id) { index, item in
-                NavigationLink(value: item.route) { card(item) }
+                NavigationLink(value: item.route) {
+                    card(item).overlay(alignment: .topLeading) {
+                        if let badge = grid.badges[item.id] { SharedGridBadge(label: badge) }
+                    }
+                }
                     .posterButtonStyle()
                     .titleQuickActions(item)
                     .id(item.id)
@@ -1055,6 +1078,9 @@ struct SharedEncoreLibraryView: View {
     }
 
     @ViewBuilder private var content: some View {
+        if let policy = grid.library.playbackLimits {
+            Text(policy.summary + " on this share").font(.caption).foregroundStyle(Palette.muted)
+        }
         if grid.pending {
             skeleton
         } else if grid.items.isEmpty {
@@ -1149,6 +1175,9 @@ struct SharedEncoreLibraryView: View {
     }
 
     @ViewBuilder private var content: some View {
+        if let policy = grid.library.playbackLimits {
+            Text(policy.summary + " on this share").font(.caption).foregroundStyle(Palette.muted)
+        }
         if grid.pending {
             skeleton
         } else if grid.items.isEmpty {
@@ -1188,6 +1217,7 @@ struct SharedLibraryDetailView: View {
     @State private var detail: SharedLibraryDetail?
     @State private var related: [SharedLibraryItem] = []
     @State private var selectedFileID: String?
+    @State private var offerOriginal = false
     @State private var error: String?
     @State private var remoteLoadGeneration = UUID()
     @State private var loading = false
@@ -1282,6 +1312,7 @@ struct SharedLibraryDetailView: View {
         .onChange(of: detail?.item.overview) { _, _ in updateRemoteDetailOrder() }
         .onChange(of: detail?.files.map(\.id)) { _, _ in navigation.contextChanged(); updateRemoteDetailOrder() }
         .onChange(of: selectedFileID) { _, _ in updateRemoteDetailOrder() }
+        .onChange(of: offerOriginal) { _, _ in updateRemoteDetailOrder() }
         .onChange(of: related.map(\.id)) { _, _ in updateRemoteDetailOrder() }
         #if os(tvOS)
         .navigationTitle("")
@@ -1386,6 +1417,11 @@ struct SharedLibraryDetailView: View {
                 if loading || preparingRemote { ProgressView().tint(Palette.accent) }
             }
             #endif
+            if let file, detail.deliveryStatus == "available" {
+                SharedPlaybackPreview(start: start(file), server: SharedLibraryCopy.sourceName(library.sourceName), offerOriginal: $offerOriginal) { chosen in
+                    Task { await play(chosen) }
+                }
+            }
             if fraction > 0 {
                 SharedProgressBar(fraction: fraction)
                     .frame(maxWidth: 420)
@@ -1563,7 +1599,10 @@ struct SharedLibraryDetailView: View {
         // Encore's page orders its own controls.
         guard !encoreLayout else { return }
         var keys: [String] = []
-        if let chosen = selectedFile { keys.append("shared:preplay:" + chosen.id) }
+        if let chosen = selectedFile {
+            keys.append("shared:preplay:" + chosen.id)
+            if offerOriginal { keys.append("shared:original") }
+        }
         #if os(tvOS)
         if detail?.item.overview?.isEmpty == false { keys.append("shared:about") }
         #endif
@@ -1591,7 +1630,9 @@ struct SharedLibraryDetailView: View {
                 !Task.isCancelled && remoteViewLifetime == lifetime && navigation.context == context && navigation.activeScope == scope && offers(start)
             }
             do {
-                let plan = try await model.prepareSharedPlayback(reference: start.reference, fileId: start.file?.fileId, fromStart: start.fromStart, selection: start.request, current: current)
+                let plan = try await model.prepareSharedPlayback(reference: start.reference, fileId: start.file?.fileId,
+                                                            fromStart: start.fromStart, selection: start.request,
+                                                            qualityOverride: start.quality, current: current)
                 guard current() else { if remoteViewLifetime == lifetime { preparingRemote = false }; return }
                 remotePreplay = true; playbackPlan = plan; error = nil
             } catch { if current() { self.error = "This title couldn't be prepared. Try again." } }
@@ -1603,7 +1644,9 @@ struct SharedLibraryDetailView: View {
         func current() -> Bool { lifetime == remoteViewLifetime && epoch == navigation.epoch && !Task.isCancelled }
         loading = true; defer { if current() { loading = false } }
         do {
-            let plan = try await model.prepareSharedPlayback(reference: start.reference, fileId: start.file?.fileId, fromStart: start.fromStart, selection: start.request, current: current)
+            let plan = try await model.prepareSharedPlayback(reference: start.reference, fileId: start.file?.fileId,
+                                                            fromStart: start.fromStart, selection: start.request,
+                                                            qualityOverride: start.quality, current: current)
             guard current() else { return }
             #if os(tvOS)
             playbackFocusOpener = start.file?.fileId

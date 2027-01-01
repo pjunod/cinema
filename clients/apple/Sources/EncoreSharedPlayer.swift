@@ -240,9 +240,13 @@ enum EncoreSharedChoices {
     static let madeHeading = "Made from the soundtrack"
     static let timingHeading = "Timing"
 
-    static func quality(_ plan: SharedPlaybackPlan, choose: @escaping (PlaybackQuality) -> Void) -> [RemoteChoice] {
+    @MainActor static func quality(_ plan: SharedPlaybackPlan, choose: @escaping (PlaybackQuality) -> Void) -> [RemoteChoice] {
         PlaybackQuality.allCases.map { quality in
-            RemoteChoice(id: quality.rawValue, label: quality.label, selected: plan.rawQuality == quality) { choose(quality) }
+            let restriction = plan.restriction(quality)
+            return RemoteChoice(id: quality.rawValue, label: plan.qualityLabel(quality), selected: plan.rawQuality == quality,
+                                detail: restriction, unavailable: restriction != nil) {
+                if restriction == nil { choose(quality) }
+            }
         }
     }
 
@@ -507,7 +511,7 @@ struct EncoreSharedPlayerScreen: View {
                                   scope: scope + ":panel", backdrop: .video, onDismiss: panelClosed) {
             if let panel {
                 RemoteChoicePanel(scope: scope + ":panel", title: panel.rawValue.capitalized, choices: choices(panel),
-                                  note: panel == .more ? EncoreSharedWords.status(controller.statusSummary, plan: plan, server: facts.server) : nil)
+                                  note: panel == .more ? playbackInfo : nil)
             }
         }
         .confirmationDialog("Bring playback back to this device for these subtitles?", isPresented: $confirmingLocal, titleVisibility: .visible) {
@@ -894,6 +898,12 @@ struct EncoreSharedPlayerScreen: View {
                 }
             }
         }
+    }
+
+    private var playbackInfo: String {
+        let method = EncoreSharedWords.status(controller.statusSummary, plan: plan, server: facts.server)
+        let lines = plan.sharingInfo(server: facts.server).map { "\($0.0)   \($0.1)" }
+        return ([method] + lines).joined(separator: "\n")
     }
 
     private func report() {

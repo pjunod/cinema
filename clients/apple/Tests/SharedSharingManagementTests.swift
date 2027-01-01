@@ -535,3 +535,41 @@ final class SharedSharingManagementTests: XCTestCase {
         draft.clear(ifRevision: draft.snapshot()!.revision); XCTAssertEqual(draft.snapshot()?.invitation, "")
     }
 }
+
+extension SharedSharingManagementTests {
+    func testSharingLimitSaveSendsGenerationAndNeverReplaysConflict() async throws {
+        let api = try client()
+        let scope = SharedLimitScope(id: uuid, source: true)
+        SharedManagementHTTP.body = Data(#"{"code":"stale","message":"Reload"}"#.utf8)
+        SharedManagementHTTP.status = 409
+        do {
+            _ = try await api.savePlaybackLimits(.init(maxHeight: 720, allowHdr: false), for: scope, generation: UInt64(precise))
+            XCTFail("A stale edit must not replace the latest policy.")
+        } catch {
+            XCTAssertEqual((error as? APIError)?.httpStatus, 409)
+        }
+        XCTAssertEqual(SharedManagementHTTP.requests.count, 1)
+        let put = try XCTUnwrap(SharedManagementHTTP.requests.first)
+        XCTAssertEqual(put.httpMethod, "PUT")
+        XCTAssertEqual(put.url?.path, "/api/v1/sharing/exports/\(uuid)/limits")
+        let data = try requestJSON()
+        XCTAssertEqual(data["generation"], .integer(precise))
+        XCTAssertEqual(data["limits"], .object(["max_height": .integer(720), "allow_hdr": .bool(false)]))
+    }
+
+    func testSharingLimitClearInheritsAndKeepsGenerationExact() async throws {
+        let api = try client()
+        let scope = SharedLimitScope(id: uuid, source: false)
+        SharedManagementHTTP.body = Data(#"{"limits":null,"effective":{"max_height":1080},"generation":4,"source_limits":"unknown"}"#.utf8)
+        let answer = try await api.savePlaybackLimits(nil, for: scope, generation: 3)
+        XCTAssertEqual(answer.effective.maxHeight, 1080)
+        XCTAssertNil(answer.limits)
+        XCTAssertEqual(answer.generation, 4)
+        XCTAssertEqual(SharedManagementHTTP.requests.last?.url?.path, "/api/v1/sharing/imports/\(uuid)/limits")
+        XCTAssertEqual(try requestJSON(), ["generation": .integer(3), "limits": .null])
+        do {
+            _ = try await api.playbackLimits(.init(id: "../imports", source: false))
+            XCTFail("Non-canonical identifiers cannot enter the management route.")
+        } catch { XCTAssertEqual(SharedManagementHTTP.requests.count, 1) }
+    }
+}

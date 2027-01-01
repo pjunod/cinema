@@ -1979,7 +1979,7 @@ final class AppModel: ObservableObject {
     /// request is the same as without it.
     /// `continuing` starts a playback that failed or dropped out again, from
     /// its place and with the choices the viewer had made in it.
-    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, selection: PrePlaySelection = .none, continuing: SharedPlaybackContinuation? = nil, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
+    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, selection: PrePlaySelection = .none, qualityOverride: PlaybackQuality? = nil, continuing: SharedPlaybackContinuation? = nil, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
         do {
             guard current?() ?? true else { throw CancellationError() }
             let catalogue = try sharedLibraryClient()
@@ -1994,7 +1994,7 @@ final class AppModel: ObservableObject {
             let context = try await sharedFileContext(reference, fileId)
             guard !Task.isCancelled, current?() ?? true, context.lifecycleGeneration == detail.lifecycleGeneration else { throw APIError.badURL }
             let client = try sharedDecisionClient()
-            let ask = continuing.flatMap { $0.applies(to: context) ? $0.ask : nil } ?? SharedPlaybackAsk(selection: selection, quality: playbackQuality)
+            let ask = continuing.flatMap { $0.applies(to: context) ? $0.ask : nil } ?? SharedPlaybackAsk(selection: selection, quality: qualityOverride ?? playbackQuality)
             let result = try await client.decision(context: context, selection: ask.selection, quality: ask.quality, displayPeak: hdrDisplayPeak)
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
             let position = fromStart ? 0 : continuing.map { Int64($0.positionMs) } ?? (detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0)

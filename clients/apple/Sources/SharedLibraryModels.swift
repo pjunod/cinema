@@ -22,6 +22,9 @@ struct SharedLibraryAssignment: Decodable, Identifiable {
     let libraryId: String
     let sourceName: String
     let availability: String
+    // Per assigned import; old Receivers omit both optional facts.
+    var effective: SharedPlaybackLimits?
+    var sourceLimits: SharedSourcePolicy?
     var identity: SharedLibraryIdentity { .init(importId: importId, serverId: serverId, catalogueEpoch: catalogueEpoch, libraryId: libraryId) }
     var id: String { identity.id }
 }
@@ -36,6 +39,7 @@ struct SharedLibraryRow: Identifiable, Hashable {
     let name: String
     let sourceName: String
     let kind: String
+    var playbackLimits: SharedPlaybackLimits? = nil
     var id: String { identity.id }
 }
 /// `sort` of the viewer list routes. The server's default is `title`; an older
@@ -98,10 +102,11 @@ struct SharedLibraryItem: Decodable, Identifiable {
     /// pages, from a Source that supports browse v2; not on children, detail,
     /// continue-watching or watched / in-progress rows.
     let resolution: Int?
+    var dynamicRange: String? = nil
     let watch: SharedLibraryItemWatch?
     let presentation: SharedLibraryItemPresentation?
     private(set) var artworkSubject: SharedArtworkSubject?
-    private enum CodingKeys: String, CodingKey { case source, reference, parent, title, kind, year, overview, genres, seasonNumber, episodeNumber, showTitle, art, posterUrl, backdropUrl, sortTitle, resolution, watch, presentation }
+    private enum CodingKeys: String, CodingKey { case source, reference, parent, title, kind, year, overview, genres, seasonNumber, episodeNumber, showTitle, art, posterUrl, backdropUrl, sortTitle, resolution, dynamicRange, watch, presentation }
     mutating func bindArtwork(_ subject: SharedArtworkSubject) throws {
         guard subject.reference == reference, subject.descriptors == (art ?? []) else { throw APIError.badURL }
         artworkSubject = subject

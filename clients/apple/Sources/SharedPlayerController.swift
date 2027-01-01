@@ -198,6 +198,10 @@ final class SharedPlayerController: ObservableObject {
     /// Quality, audio or subtitle. B declines a directed change on a shared
     /// session with `preparation: "none"`, and the answer is a fresh Start.
     func change(_ change: SharedDirectedChange) async {
+        if let quality = change.quality, let reason = plan?.restriction(quality) {
+            notice = reason
+            return
+        }
         if change.subtitleIndex != nil || change.audioIndex != nil { captionIntentSerial += 1 }
         await retireNetworkBeforePhysicalOperation(); await run(.change(change))
     }

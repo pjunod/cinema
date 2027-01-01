@@ -36,6 +36,7 @@ private final class SharedTitleHTTP: URLProtocol {
 @MainActor
 final class EncoreSharedTitleTests: XCTestCase {
     private static let origin = "https://b.test"
+    private var playbackPreview: [String: Any]?
     private let films = SharedLibraryRow(
         identity: SharedLibraryIdentity(importId: "11111111-1111-4111-8111-111111111111", serverId: "22222222-2222-4222-8222-222222222222",
                                         catalogueEpoch: "33333333-3333-4333-8333-333333333333", libraryId: "4"),
@@ -191,6 +192,19 @@ final class EncoreSharedTitleTests: XCTestCase {
     private func reply(_ request: URLRequest) throws -> (Int, String, Data) {
         let url = request.url!, path = url.path, name = url.lastPathComponent
         func json(_ value: Any, _ status: Int = 200) throws -> (Int, String, Data) { (status, "application/json", try JSONSerialization.data(withJSONObject: value)) }
+        if name == "decision", let playbackPreview {
+            let file = try file("50", title: 7, height: 2160, hdr: "hdr10", label: "HDR10+", audio: 1)
+            let base = try XCTUnwrap(file["file_base"] as? String)
+            var result = playbackPreview
+            result["reference"] = file["reference"]
+            result["file_id"] = file["file_id"]
+            result["method"] = "transcode"
+            result["play_url"] = base + "/stream.mp4"
+            result["delivery"] = ["mode": "transcode", "url": base + "/stream.mp4", "sessions_url": base + "/hls/sessions"]
+            result["source"] = ["height": 2160, "hdr": "hdr10", "hdr_format": "HDR10"]
+            result["delivered_dynamic_range"] = "hdr10"
+            return try json(result)
+        }
         if path.contains("/art/") { return (200, "image/png", pictures[String(name.prefix(1))] ?? Data()) }
         // This server cannot list its shared libraries now: what a test put on the shelves stays.
         if path.hasSuffix("/shared/libraries") { return try json(["message": "No"], 503) }
@@ -235,6 +249,14 @@ final class EncoreSharedTitleTests: XCTestCase {
         let model = AppModel(startServices: false, settings: SettingsStore(defaults: UserDefaults(suiteName: suite)!),
                              makeAPI: { PlurxAPI(origin: $0, testTransport: SharedTitleHTTP.session) })
         model.sharedLibraryClient = { try SharedLibraryClient(testTransport: SharedTitleHTTP.session) }
+        model.sharedFileContext = {
+            try await PlaybackFileContext.authenticatedDetail(reference: $0, fileId: $1, testTransport: SharedTitleHTTP.session)
+        }
+        model.sharedDecisionClient = {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [SharedTitleHTTP.self]
+            return try SharedDecisionClient(testConfiguration: config)
+        }
         model.theme = .marquee
         model.phase = .ready
         model.homeLoading = false
@@ -321,8 +343,33 @@ final class EncoreSharedTitleTests: XCTestCase {
         XCTAssertTrue(keys.isSuperset(of: ["detail:play", "detail:start-over", "detail:watched", "detail:more", "detail:selection"]), "\(keys.sorted())")
         XCTAssertFalse(keys.contains("detail:retry"))
         XCTAssertTrue(keys.isDisjoint(with: ["shared:about", "shared:detail-refresh"]), "the other layouts' page")
-        XCTAssertEqual(asked("/decision") + asked("/hls/"), 0, "\(SharedTitleHTTP.requests)")
+        XCTAssertEqual(asked("/decision"), 1, "One preview for the chosen file")
+        XCTAssertEqual(asked("/hls/"), 0)
+        XCTAssertEqual(asked("/sessions"), 0)
         XCTAssertNil(screen.navigation.consumePlaybackRequest(films.identity.reference("7")))
+    }
+
+    func testSharingLimitPreviewLeavesPlayFirstAndOffersOriginal() async throws {
+        playbackPreview = ["fit": ["measured": true, "link_kbps": 38000, "delivered_kbps": 25000,
+                                   "original_kbps": 66000, "link_bound": true, "original_fits": false]]
+        let screen = try show(7, in: films)
+        try await wait("A link-bound version offers Original") {
+            self.controls(screen)["shared:original"] != nil
+        }
+        let entries = controls(screen)
+        XCTAssertNotNil(entries["detail:play"])
+        let nav = screen.navigation
+        XCTAssertTrue(nav.focusControl(scope: nav.activeScope, key: "detail:play"))
+        XCTAssertTrue(nav.focusControl(scope: nav.activeScope, key: "shared:original"))
+        XCTAssertTrue(nav.focusControl(scope: nav.activeScope, key: "detail:play"))
+        XCTAssertEqual(asked("/decision"), 1)
+        XCTAssertEqual(asked("/sessions") + asked("/hls/"), 0)
+        try await settle(0.4)
+        try snapshot(screen, "sharing-limit-title-dark")
+        screen.model.appearance = .light
+        screen.window.rootViewController?.overrideUserInterfaceStyle = .light
+        try await settle(0.45)
+        try snapshot(screen, "sharing-limit-title-light")
     }
 
     func testAnotherLayoutKeepsItsOwnPage() async throws {
@@ -460,7 +507,8 @@ final class EncoreSharedTitleTests: XCTestCase {
             try await wait("The first season is shown") { self.controls(screen)["detail:children:item:\(self.id(101, in: self.shows))"] != nil }
         }
         #endif
-        XCTAssertEqual(asked("/decision"), 0)
+        XCTAssertEqual(asked("/decision"), 1)
+        XCTAssertEqual(asked("/sessions"), 0)
     }
 
     func testAnEpisodesPageIsHeadedByItsSeriesFromWhicheverAnswerNamesIt() async throws {

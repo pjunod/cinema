@@ -244,3 +244,35 @@ struct SharedSharingManagementClient {
     }
 
 }
+
+extension SharedSharingManagementClient {
+    private func limitsPath(_ scope: SharedLimitScope) throws -> String {
+        let kind = scope.source ? "exports" : "imports"
+        return "sharing/\(kind)/\(try id(scope.id))/limits"
+    }
+
+    private func encodedLimits<T: Encodable>(_ value: T) throws -> SharedPlaybackJSON {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        return try JSONDecoder().decode(SharedPlaybackJSON.self, from: encoder.encode(value))
+    }
+
+    func playbackDefaults() async throws -> SharedLimitDefaults {
+        try decode(SharedLimitDefaults.self, await request("sharing/limits"))
+    }
+
+    func savePlaybackDefaults(_ defaults: SharedLimitDefaults) async throws -> SharedLimitDefaults {
+        guard let body = try encodedLimits(defaults).object else { throw APIError.badURL }
+        return try decode(SharedLimitDefaults.self, await request("sharing/limits", method: "PUT", body: body))
+    }
+
+    func playbackLimits(_ scope: SharedLimitScope) async throws -> SharedLimitSnapshot {
+        try decode(SharedLimitSnapshot.self, await request(limitsPath(scope)))
+    }
+
+    func savePlaybackLimits(_ limits: SharedPlaybackLimits?, for scope: SharedLimitScope,
+                            generation: UInt64) async throws -> SharedLimitSnapshot {
+        let body: [String: SharedPlaybackJSON] = ["limits": try encodedLimits(limits), "generation": .unsigned(generation)]
+        return try decode(SharedLimitSnapshot.self, await request(limitsPath(scope), method: "PUT", body: body))
+    }
+}

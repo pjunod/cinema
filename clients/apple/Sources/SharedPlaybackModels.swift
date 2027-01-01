@@ -44,6 +44,9 @@ struct SharedPlaybackFileReference: Codable, Hashable {
 }
 
 struct SharedDecisionPresentation: Decodable {
+    // Optional presentation facts never grant permission to start playback.
+    var limits: SharedDecisionLimits?
+    var fit: SharedLinkFit?
     var delivery: Delivery?
     var reasons: [String]?
     var transcodeAudio: Bool?
