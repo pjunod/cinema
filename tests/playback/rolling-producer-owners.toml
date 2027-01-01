@@ -5632,7 +5632,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 19
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
 # The slow nonowner Start holds the owner's preparation past the peer liveness window with one sleep (+1).
-"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 16
+"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 18
 # One timeout_at bounds an unadmitted End's fence by the request deadline; it is awaited in the handler (+1).
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 9
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 10
@@ -9650,7 +9650,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_direct.rs" = 1
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 2
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
-"crates/plurxd-http/src/http/shared_source_playback.rs" = 6
+"crates/plurxd-http/src/http/shared_source_playback.rs" = 7
 # An unadmitted End test waits, bounded, for the registry entry's End receipt; no process is involved (+1).
 "crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 27
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 1
