@@ -1766,6 +1766,12 @@ pub(crate) fn fence_restored_sharing_within(tx: &rusqlite::Connection) -> Result
     )?;
     tx.execute("UPDATE sharing_imports SET state='disabled',lifecycle_generation=lifecycle_generation+1 WHERE state NOT IN ('disabled','revoked')",[])?;
     tx.execute("UPDATE sharing_delivery_grants SET state='revoked'", [])?;
+    // The servers of the backup may still run: a copy that took them for
+    // departed would delete their Tailscale devices.
+    tx.execute(
+        "DELETE FROM settings WHERE substr(key,1,length(?1))=?1",
+        [crate::sharing::NETWORK_DEVICE_PREFIX],
+    )?;
     // Preserve sharing_ingress_custody unchanged: restored boot/route metadata
     // cannot mint actual closure or adopt an old accepted driver. Its full
     // owner identity remains fenced, while disable/re-pair prevents new use.

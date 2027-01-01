@@ -31,7 +31,7 @@ registry.
    shares its machine or slice it stays at one job per 12 GiB, so one:
    concurrent Clippy drivers have exhausted a shared carrier's memory. A step
    after the build, failed or not, prints its jobs, peak memory (page cache
-   included), OOM kills and memory stall time. Full CI (`ci.yml`) pins one job.
+   included), OOM kills and memory stall time.
 5. **Type-checks once.** The fast gate runs `make fast-rust-gate`: format and
    spike-lock checks, one all-target Clippy pass with `-D warnings`, and the
    vendored hiqlite Clippy. It used to run `cargo check --all-targets` first

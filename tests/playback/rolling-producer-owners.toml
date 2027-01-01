@@ -1535,9 +1535,10 @@ pattern = "ProducerEnded"
 # PR1341: +6. publication.rs +2 (segment-gap 502 stamped with its attempt via
 # `for_attempt`); chunk_06.rs +4 test assertions.
 [module_symbols.occurrences]
-"crates/plurxd-http/src/http/hls/playlist.rs" = 3
+"crates/plurxd-http/src/http/hls/playlist.rs" = 4
 "crates/plurxd-http/src/http/hls/response.rs" = 2
 "crates/plurxd-http/src/http/hls/tests/chunk_01.rs" = 1
+"crates/plurxd-http/src/http/hls/tests/chunk_04.rs" = 1
 "crates/plurxd-http/src/http/hls/tests/chunk_05.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 9
 "crates/plurxd-media-core/src/transcode/response.rs" = 4
@@ -8569,7 +8570,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/hls/response.rs" = 2
 "crates/plurxd-http/src/http/hls/retain_output.rs" = 2
 # The writer-attested FEL master regression reads the Axum response status.
-"crates/plurxd-http/src/http/hls/segment.rs" = 3
+"crates/plurxd-http/src/http/hls/segment.rs" = 4
 "crates/plurxd-http/src/http/hls/session_guard.rs" = 3
 "crates/plurxd-http/src/http/hls/status.rs" = 1
 "crates/plurxd-http/src/http/hls/subtitle_playlist.rs" = 1

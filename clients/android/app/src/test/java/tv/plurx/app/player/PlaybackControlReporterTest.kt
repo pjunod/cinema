@@ -2009,7 +2009,16 @@ class DisplayAwareAutoEvidenceTest {
         var current = true
         var optionalOwner: Any? = null
         val commands = mutableListOf<Boolean>()
-        val wrapper = autoViewerTransport(delegate, { current }) { requested ->
+        val seeks = mutableListOf<String>()
+        var filmPositionMs = 3_600_000L
+        var filmDurationMs = 7_200_000L
+        val film = object : FilmTransport {
+            override fun positionMs() = filmPositionMs
+            override fun durationMs() = filmDurationMs
+            override fun seekTo(filmMs: Long) { seeks.add("to $filmMs") }
+            override fun seekBy(deltaMs: Long) { seeks.add("by $deltaMs") }
+        }
+        val wrapper = autoViewerTransport(delegate, { current }, film) { requested ->
             commands.add(requested)
             intent.setPlaybackRequested(requested)
             optionalOwner = if (requested) Any() else null
@@ -2026,14 +2035,60 @@ class DisplayAwareAutoEvidenceTest {
         assertEquals(listOf(true, false, false), commands)
         wrapper.setPlayWhenReady(true)
         assertTrue(intent.playbackRequested)
+        // A system seek (a voice command, a media key) is the viewer's seek,
+        // in film time. The delegate's clock belongs to the delivery: here it
+        // reads zero, live and unseekable, as a growing server session does.
         wrapper.seekTo(123L)
-        assertEquals(listOf("seekTo"), forwarded, "non-transport SDK forwarding is unchanged")
+        wrapper.seekTo(0, 456L)
+        wrapper.seekBack()
+        wrapper.seekForward()
+        assertEquals(listOf("to 123", "to 456", "by -10000", "by 10000"), seeks)
+        assertFalse("seekTo" in forwarded || "seekBack" in forwarded || "seekForward" in forwarded,
+            "a session seek never reaches the delegate's own timeline")
+        assertEquals(3_600_000L, wrapper.currentPosition)
+        assertEquals(3_600_000L, wrapper.contentPosition)
+        assertEquals(7_200_000L, wrapper.duration)
+        assertEquals(3_600_000L, wrapper.bufferedPosition)
+        assertEquals(50, wrapper.bufferedPercentage)
+        assertFalse(wrapper.isCurrentMediaItemLive)
+        assertFalse(wrapper.isCurrentMediaItemDynamic)
+        assertTrue(wrapper.isCurrentMediaItemSeekable)
+        assertEquals(10_000L, wrapper.seekBackIncrement)
+        assertEquals(10_000L, wrapper.seekForwardIncrement)
+        for (command in listOf(androidx.media3.common.Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+            androidx.media3.common.Player.COMMAND_SEEK_BACK, androidx.media3.common.Player.COMMAND_SEEK_FORWARD)) {
+            assertTrue(wrapper.isCommandAvailable(command), "command $command")
+        }
+        assertFalse(wrapper.isCommandAvailable(androidx.media3.common.Player.COMMAND_SET_VOLUME),
+            "other commands remain the delegate's")
+        filmDurationMs = 0L
+        assertEquals(androidx.media3.common.C.TIME_UNSET, wrapper.duration, "an unknown length is unset, not zero")
+        assertEquals(0, wrapper.bufferedPercentage)
+        assertEquals(7_000L, filmBufferedPositionMs(5_000L, 2_000L, 0L))
+        assertEquals(6_000L, filmBufferedPositionMs(5_000L, 2_000L, 6_000L))
+        assertEquals(5_000L, filmBufferedPositionMs(5_000L, -1L, 6_000L))
+        // A film's default position is its start. The delegate's would be
+        // the newest edge of a growing delivery, or an unpublished jump.
+        forwarded.clear()
+        seeks.clear()
+        wrapper.seekTo(0, androidx.media3.common.C.TIME_UNSET)
+        wrapper.seekToDefaultPosition()
+        wrapper.seekToDefaultPosition(0)
+        wrapper.seekToPrevious()
+        wrapper.seekToPreviousMediaItem()
+        assertEquals(List(5) { "to 0" }, seeks)
+        assertTrue(forwarded.none { it.startsWith("seek") }, "no default or previous seek reaches the delegate: $forwarded")
+        seeks.clear()
         current = false
         wrapper.play()
         wrapper.pause()
         wrapper.setPlayWhenReady(false)
+        wrapper.seekTo(789L)
+        wrapper.seekBack()
+        wrapper.seekForward()
         assertEquals(listOf(true, false, false, true), commands)
         assertTrue(intent.playbackRequested, "stale wrapper cannot pause the successor")
+        assertEquals(0, seeks.size, "stale wrapper cannot seek the successor")
 
         val manifest = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1.000000,\nseg00000.m4s\n#EXTINF:1.000000,\nseg00001.m4s\n#EXT-X-ENDLIST\n"
         assertTrue(autoImmutableVodPlaylist(manifest.toByteArray()))

@@ -62,8 +62,8 @@ The dispatch migration preserves wait credit and installs new trigger definition
 
 Needs attention, *Failed, by cause*, **Retry all** and
 [`analysis/reopen`](../OPERATIONS.md#putting-a-failed-queue-back-to-work) skip
-a failed analysis request when its target node currently reports a different
-index engine than the one it names and no reporting node runs that one, its
+a failed analysis request when its target node runs a different index engine
+than the one it names and no reporting node runs that one, its
 target node was removed from the cluster, its source revision is no longer in
 the catalog, or it ended as `pipeline_superseded`, `publication_superseded`, `source_superseded`,
 `source_changed`, `source_deleted`, `unsupported`, `source_video_short` or
@@ -79,11 +79,19 @@ quarantine a contradicted index stays in Needs attention, and Retry releases
 it. The rows stay in the analysis history as expected, and
 `plurx_analysis_queue_failed_by_code` still counts them, so that metric can
 exceed Needs attention. An idle node running the named engine may take the
-request, so any such node keeps the failure here. A target that is offline or
-restarting keeps its failures here, whatever other nodes run, and so does a
-request that names no target. While the worker inventory is unknown (no
-successful read in the last 90 seconds) no engine is treated as retired, so the
-count can rise until the next read.
+request, so any such node keeps the failure here.
+
+Each node records the engine it runs in the settings table when that changes.
+While a node does not answer, or the worker inventory is unknown (no
+successful read in the last 90 seconds), its own failures are judged by that
+record, so a server that is off does not bring back failures of engines it had
+already left. The record hides them and no more: it settles nothing, keeps no
+engine alive for other nodes' failures, and a retry does not name it. A node
+that reports an old engine again brings back the failures that can run there,
+except those a retry has settled (below). A node that has never recorded an
+engine keeps its failures here while it is silent, and so does a request that
+names no target. A release from before this record does not update it: after a
+rollback to one, a silent node is judged by the engine it ran before that.
 
 ### What a retry queues
 
@@ -102,10 +110,11 @@ every inventory from then on. **Retry all** counts such a request in
 `superseded`, not `retried`, and says so. A new generation under the current
 engine is requested from the file.
 
-A target that reports nothing is no evidence, so its retry names what the
-failed request named and waits for that node, as the request did. If the node
-comes back on another engine, the queue pass replaces the waiting retry with
-one for the engine it reports (the old one ends `request_reconciled`), and a
+A target that reports nothing settles nothing. Its retry is refused while its
+record says it has left the engine and no reporting node runs it; otherwise it
+names what the failed request named and waits for that node, as the request
+did. If the node comes back on another engine, the queue pass replaces the
+waiting retry with one for the engine it reports (the old one ends `request_reconciled`), and a
 retry that keeps its forced rebuild.
 
 A failure whose newest later run is queued or running is being retried. It
@@ -115,6 +124,11 @@ shown as work in progress, not as a failure waiting for someone. A later
 request that is still queued under a retired engine, or for a removed node,
 is no run of anything and holds no failure this way: the failure it was meant
 to retry is offered a retry again.
+
+An encoded output preparation names the recipe the player was offered. When
+the node resolves another one (`candidate_recipe_changed`), no attempt of that
+job can succeed, so it is cancelled at the first and is no failure. The next
+play queues what the node resolves then.
 
 A request that reaches a build which has already failed or been cancelled
 ends with that build's own code. It is the same work reaching the same end:
@@ -142,6 +156,14 @@ that it is rebuilt when the title is next played as a copy, not that it was
 retried. A coordinator that was already released, or that joined another
 coordinator for the same source, is history: it is listed as expected and
 offered no retry, and the single Retry answers `409`.
+
+A server that has to copy a finished index no reachable server holds asks for
+its rebuild and waits (`awaiting_artifact_repair`). It asks again every hour,
+and each request lasts two, so the rebuild keeps its place in the queue for as
+long as the server asks. When the last request runs out the rebuild ends
+`cancelled`, and a later request queues a new one. A rebuild whose request was
+cancelled before it ran out, as an administrator's cancel normally does, is
+not queued again while that request's receipt is kept, seven days at most.
 
 A failed or refused copy step (`copy_quarantine_retry`, `copy_gap_fill_retry`,
 `copy_publication_retry`, `copy_observation_refused`) is charged an attempt, records

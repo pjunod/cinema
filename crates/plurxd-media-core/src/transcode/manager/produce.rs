@@ -131,6 +131,24 @@ impl TranscodeManager {
         Ok(false)
     }
 
+    /// How a queued preparation ends when its encoding cannot be resolved.
+    ///
+    /// `candidate_recipe_changed` says that this node now resolves another
+    /// recipe than the job was queued for. The job names that recipe for
+    /// good, so it stops, like every other job whose candidate no longer
+    /// holds; the next play queues what the node resolves then. Any other
+    /// error stays an attempt.
+    pub(super) fn unresolved_preparation(
+        error: String,
+    ) -> crate::background_jobs::PreparationError {
+        use crate::background_jobs::PreparationError;
+        const CHANGED: &str = "candidate_recipe_changed";
+        match crate::transcode::vod_refusal(&error) {
+            Some((CHANGED, _)) => PreparationError::Stop(CHANGED),
+            _ => PreparationError::Retry(error),
+        }
+    }
+
     /// Reconstruct real process-local authority from the strict persisted
     /// carrier. A backend failure retries; incompatible evidence stops only
     /// this fenced task and never enters the producer.
@@ -703,7 +721,8 @@ impl TranscodeManager {
         }
         let encoding = self
             .prepare_vod_encoding(&request, file)
-            .await?
+            .await
+            .map_err(Self::unresolved_preparation)?
             .ok_or(PreparationError::Fail("encoded_plan_unavailable"))?;
         if encoding.source_object_version != source_object_version
             || self.encoded_output_intent(&request, &encoding, &intent.target_node_id)? != intent
