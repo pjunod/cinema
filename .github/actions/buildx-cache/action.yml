@@ -64,8 +64,12 @@ runs:
         echo "local=true" >> "$GITHUB_OUTPUT"
         echo "builder_name=plurx-$runner_name" >> "$GITHUB_OUTPUT"
 
+    # The action gives buildkitd about 30 s to answer and then fails, but leaves
+    # its container running. On a slow disk, opening a large state volume takes
+    # longer than that, so the next step decides whether the builder is usable.
     - name: Start a persistent self-hosted builder
       if: steps.configure.outputs.local == 'true'
+      continue-on-error: true
       uses: https://github.com/docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       with:
         name: ${{ steps.configure.outputs.builder_name }}
@@ -77,6 +81,49 @@ runs:
           # Only requests to this exact address are affected.
           [registry."${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}"]
             http = true
+    - name: Wait for the persistent self-hosted builder
+      if: steps.configure.outputs.local == 'true'
+      shell: bash
+      env:
+        BUILDER_NAME: ${{ steps.configure.outputs.builder_name }}
+        BOOT_LIMIT_SECONDS: "180"
+      run: |
+        set -euo pipefail
+        # `docker buildx inspect --bootstrap` cannot wait here: it skips a
+        # container that is already running and exits 0 without an answer from
+        # buildkitd. This asks buildkitd what buildx asks while it boots one.
+        container="buildx_buildkit_${BUILDER_NAME}0"
+        deadline=$((SECONDS + BOOT_LIMIT_SECONDS))
+        bounded() {
+          local left=$((deadline - SECONDS))
+          [ "$left" -gt 0 ] || return 124
+          timeout -k 5 "$((left < 30 ? left : 30))" "$@"
+        }
+        give_up() {
+          echo "::error::BuildKit builder $BUILDER_NAME $1"
+          timeout -k 5 10 docker logs --tail 20 "$container" 2>&1 || true
+          exit 1
+        }
+        while [ "$SECONDS" -lt "$deadline" ]; do
+          status=0
+          running=$(bounded docker container inspect \
+            --format '{{.State.Running}}' "$container" 2>&1) || status=$?
+          case "$status:$running" in
+            0:true)
+              if bounded docker exec "$container" buildctl debug workers \
+                >/dev/null 2>&1; then
+                echo "BuildKit builder $BUILDER_NAME is ready after ${SECONDS}s"
+                exit 0
+              fi
+              ;;
+            # Docker itself was too slow to answer, which says nothing about
+            # the container.
+            124:* | 137:*) ;;
+            *) give_up "is not running: ${running//$'\n'/ }" ;;
+          esac
+          sleep 2
+        done
+        give_up "did not answer within ${BOOT_LIMIT_SECONDS}s"
     - name: Start an ephemeral hosted builder
       if: steps.configure.outputs.local != 'true'
       uses: https://github.com/docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3

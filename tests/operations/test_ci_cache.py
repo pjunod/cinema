@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -1725,6 +1726,112 @@ class CiCacheContractCase(unittest.TestCase):
             # name that is only the hostname would have them pruning each other.
             self.assertTrue(outputs["builder_name"].startswith("plurx-"))
             self.assertIn("forgejo-runner-03", outputs["builder_name"])
+
+    BUILDX_ACTION = ".github/actions/buildx-cache/action.yml"
+
+    def _wait_for_builder(self, running="true", answers_on=1, limit="60", hang=""):
+        """Run the builder wait against a fake Docker; return result and calls.
+
+        `answers_on` is the `docker exec` call buildkitd first answers (0: never).
+        """
+        self.assertIn(
+            "- name: Wait for the persistent self-hosted builder",
+            (ROOT / self.BUILDX_ACTION).read_text(encoding="utf-8"),
+        )
+        block = self._composite_run_block(
+            self.BUILDX_ACTION, "Wait for the persistent self-hosted builder"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            fixture, _, environment = self._runner_fixture(directory)
+            fakes = {
+                "sleep": "#!/bin/sh\nexit 0\n",
+                "docker": "#!/bin/sh\n"
+                f'echo "$*" >> "{fixture}/calls"\n'
+                f'[ "$1" != "{hang}" ] || exec /bin/sleep 30\n'
+                'case "$1" in\n'
+                "  container)\n"
+                f'    [ "{running}" != missing ] || {{ echo "No such container" >&2; exit 1; }}\n'
+                f'    echo "{running}" ;;\n'
+                "  exec)\n"
+                f'    tries=$(grep -c "^exec " "{fixture}/calls")\n'
+                f'    [ {answers_on} -gt 0 ] && [ "$tries" -ge {answers_on} ] ;;\n'
+                "  logs) echo 'buildkitd said why' ;;\n"
+                "  *) exit 64 ;;\n"
+                "esac\n",
+            }
+            if shutil.which("timeout") is None:  # macOS
+                fakes["timeout"] = '#!/bin/sh\nshift 3\nexec "$@"\n'
+            for name, text in fakes.items():
+                fake = fixture / "bin" / name
+                fake.write_text(text, encoding="utf-8")
+                fake.chmod(0o755)
+            environment["BUILDER_NAME"] = "plurx-heavy-01"
+            environment["BOOT_LIMIT_SECONDS"] = limit
+            result = subprocess.run(
+                ["bash", "-c", block],
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+            calls = (fixture / "calls").read_text(encoding="utf-8").splitlines()
+            return result, calls
+
+    def test_a_builder_still_booting_after_setup_is_waited_for(self):
+        result, calls = self._wait_for_builder(answers_on=4)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            calls.count(
+                "exec buildx_buildkit_plurx-heavy-010 buildctl debug workers"
+            ),
+            4,
+        )
+        # The setup step gives up first, so its failure must reach the wait,
+        # and only the persistent builder may have its failure set aside.
+        action = (ROOT / self.BUILDX_ACTION).read_text(encoding="utf-8")
+        setup = action.index("- name: Start a persistent self-hosted builder")
+        wait = action.index("- name: Wait for the persistent self-hosted builder")
+        hosted = action.index("- name: Start an ephemeral hosted builder")
+        self.assertLess(setup, wait)
+        self.assertLess(wait, hosted)
+        self.assertEqual(action.count("continue-on-error:"), 1)
+        self.assertIn("\n      continue-on-error: true\n", action[setup:wait])
+        self.assertIn(
+            "\n      if: steps.configure.outputs.local == 'true'\n", action[wait:hosted]
+        )
+        self.assertIn('\n        BOOT_LIMIT_SECONDS: "180"\n', action[wait:hosted])
+
+    def test_a_builder_that_never_answers_fails_the_job_by_name(self):
+        result, _ = self._wait_for_builder(answers_on=0, limit="1")
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(
+            "::error::BuildKit builder plurx-heavy-01 did not answer within 1s",
+            result.stdout,
+        )
+        self.assertIn("buildkitd said why", result.stdout)
+
+    def test_a_builder_without_a_running_container_fails_at_once(self):
+        for running, reason in (("false", "false"), ("missing", "No such container")):
+            with self.subTest(running=running):
+                result, calls = self._wait_for_builder(running=running)
+
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(
+                    "::error::BuildKit builder plurx-heavy-01 is not running: " + reason,
+                    result.stdout,
+                )
+                self.assertFalse([call for call in calls if call.startswith("exec ")])
+
+    @unittest.skipUnless(shutil.which("timeout"), "needs coreutils timeout")
+    def test_a_docker_that_hangs_does_not_outlast_the_builder_limit(self):
+        for command in ("container", "exec"):
+            with self.subTest(command=command):
+                result, _ = self._wait_for_builder(hang=command, limit="2")
+
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("did not answer within 2s", result.stdout)
 
 
 if __name__ == "__main__":
