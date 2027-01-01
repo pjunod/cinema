@@ -11,8 +11,8 @@
 //! ready (storage, a producer, a relay from another node) the clock stops,
 //! because that is not the device's link and has its own reporting.
 //!
-//! What this cannot see: a piece small enough to fit in the socket's send
-//! buffer is handed over at once, however slowly it then leaves.
+//! What this cannot see: the clock stops when the last bytes enter the socket's
+//! send buffer, however slowly they then leave it.
 
 use std::net::IpAddr;
 use std::sync::LazyLock;
@@ -23,9 +23,11 @@ use tokio::time::Instant;
 
 use super::AccessLineThrottle;
 use crate::connection_link::{TcpLink, TcpSample};
+use crate::media_sessions::PLAYING_TIME_HEADER;
 
-/// Allowed when the piece's own playing time is not known here: a relayed
-/// response does not carry it, and an init has none.
+/// Allowed when the piece's own playing time is not known here: an init has
+/// none, and neither a title shared from another server nor a node still
+/// running an older version says.
 const UNKNOWN_PLAYING_TIME: Duration = Duration::from_secs(6);
 /// A short byte range plays for almost no time; do not call it slow for one
 /// ordinary round trip.
@@ -34,11 +36,6 @@ const SHORTEST_ALLOWANCE: Duration = Duration::from_secs(1);
 /// At most one line a second. The bounded log ring is the only log the
 /// product can show, and slow pieces must not evict everything else in it.
 static SLOW_PIECE_LINES: LazyLock<AccessLineThrottle> = LazyLock::new(AccessLineThrottle::default);
-
-/// The media time a response's bytes play for. Set where the segment's plan
-/// is known.
-#[derive(Clone, Copy)]
-struct PlayingTime(Duration);
 
 /// Marks a response as a video piece on its way to a device.
 #[derive(Clone)]
@@ -60,8 +57,19 @@ pub(super) fn note_playing_time(
     let share = u128::from(segment_ms) * u128::from(len.min(total)) / u128::from(total);
     let share = u64::try_from(share).unwrap_or(u64::MAX);
     response
-        .extensions_mut()
-        .insert(PlayingTime(Duration::from_millis(share)));
+        .headers_mut()
+        .insert(PLAYING_TIME_HEADER, share.into());
+}
+
+/// What [`note_playing_time`] recorded, here or on the node that answered.
+pub(super) fn playing_time_ms(response: &Response) -> Option<u64> {
+    response
+        .headers()
+        .get(PLAYING_TIME_HEADER)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
 }
 
 /// Called by the handlers a device fetches pieces from, and by none that
@@ -79,8 +87,8 @@ pub(super) fn mark(mut response: Response, session: &str, object: &str) -> Respo
 #[cfg(test)]
 pub(super) fn marked(response: &Response) -> Option<(String, Option<Duration>)> {
     let piece = response.extensions().get::<VideoPiece>()?;
-    let time = response.extensions().get::<PlayingTime>();
-    Some((piece.object.clone(), time.map(|PlayingTime(time)| *time)))
+    let time = playing_time_ms(response).map(Duration::from_millis);
+    Some((piece.object.clone(), time))
 }
 
 /// Who is on the other end of a request, read before the handler consumes it.
@@ -108,15 +116,15 @@ pub(super) struct DeliveryWatch {
 impl DeliveryWatch {
     pub(super) fn begin(response: &mut Response, device: Option<Device>) -> Option<Self> {
         let piece = response.extensions_mut().remove::<VideoPiece>()?;
-        let playing_time = response.extensions_mut().remove::<PlayingTime>();
+        let playing_time = playing_time_ms(response).map(Duration::from_millis);
+        response.headers_mut().remove(PLAYING_TIME_HEADER);
         let device = device?;
         Some(Self {
             opening: device.link.as_ref().and_then(TcpLink::sample),
             piece,
             device,
-            allowance: playing_time.map_or(UNKNOWN_PLAYING_TIME, |PlayingTime(time)| {
-                time.max(SHORTEST_ALLOWANCE)
-            }),
+            allowance: playing_time
+                .map_or(UNKNOWN_PLAYING_TIME, |time| time.max(SHORTEST_ALLOWANCE)),
             started: Instant::now(),
             source_waiting_since: None,
             source_wait: Duration::ZERO,
@@ -166,7 +174,7 @@ impl DeliveryWatch {
             min_rtt_ms = tcp.map(|tcp| tcp.min_rtt_ms),
             sent_packets = tcp.map(|tcp| tcp.sent_segments),
             resent_packets = tcp.map(|tcp| tcp.resent_segments),
-            device_not_reading_ms = tcp.map(|tcp| tcp.receiver_limited_ms),
+            receive_window_limited_ms = tcp.map(|tcp| tcp.receiver_limited_ms),
             unsent_bytes = tcp.map(|tcp| tcp.unsent_bytes),
             congestion_window = tcp.map(|tcp| tcp.congestion_window),
             also_suppressed,

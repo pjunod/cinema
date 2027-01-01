@@ -31,6 +31,10 @@ impl ConnectionLink {
         None
     }
 
+    /// Give the descriptor back. The peer sees the connection end only when
+    /// every descriptor for it is closed.
+    pub(crate) fn close(self) {}
+
     pub(crate) fn share(&self) -> TcpLink {
         TcpLink {
             #[cfg(target_os = "linux")]
@@ -76,8 +80,9 @@ pub(crate) struct TcpSample {
     pub(crate) resent_segments: u32,
     /// Bytes the peer has acknowledged.
     pub(crate) acked_bytes: u64,
-    /// Time spent held back by the peer's receive window: the device was not
-    /// reading, whatever the network could carry.
+    /// Time the peer's receive window, not the congestion window, was what
+    /// held the sender back. A device that stops reading does this, and so
+    /// does a long queue on the way to one whose window is small.
     pub(crate) receiver_limited_us: u64,
 }
 
@@ -189,7 +194,7 @@ mod tests {
         assert!(closing.rtt_us > 0 && closing.congestion_window > 0);
 
         drop(server);
-        drop(connection);
+        connection.close();
         assert_eq!(device.read(&mut received).await.expect("end of stream"), 0);
         assert!(link.sample().is_none());
     }

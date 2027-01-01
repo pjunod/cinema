@@ -233,6 +233,8 @@ async fn a_device_that_stops_reading_is_logged_from_its_real_connection() {
     let mut received = Vec::new();
     device.read_to_end(&mut received).await.expect("response");
     assert!(received.len() > LEN);
+    let head = String::from_utf8_lossy(&received[..512]).to_lowercase();
+    assert!(!head.contains("x-plurx-playing-time-ms"), "{head}");
     stop.cancel();
     serving.await.expect("server task").expect("server");
 
@@ -244,7 +246,7 @@ async fn a_device_that_stops_reading_is_logged_from_its_real_connection() {
     {
         let stopped: u64 = lines[0]
             .split_whitespace()
-            .find_map(|field| field.strip_prefix("device_not_reading_ms="))
+            .find_map(|field| field.strip_prefix("receive_window_limited_ms="))
             .expect("the kernel's figure")
             .parse()
             .expect("milliseconds");

@@ -1006,7 +1006,7 @@ fn the_metrics_layer_is_outside_the_capacity_gate_and_the_id_layer_is_outermost(
         .find("http_store_attribution,")
         .expect("attribution layer");
     let metrics = router
-        .find("from_fn(http_request_metrics)")
+        .find("            http_request_metrics,\n")
         .expect("metrics layer");
     let id = router.find("from_fn(http_request_id)").expect("id layer");
     assert!(gate < attribution, "gate then attribution");

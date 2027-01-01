@@ -1088,7 +1088,7 @@ Three details, each load-bearing:
 
 - **A piece that reaches a device slower than it plays is logged** with the
   device's address and its connection's figures:
-  [SLOW-DELIVERY-LOG.md](streaming/SLOW-DELIVERY-LOG.md).
+  [SLOW-DELIVERY-LOG.md](performance/SLOW-DELIVERY-LOG.md).
 
 **Native startup and web bootstrap candidate (2026-10-02).** Native web HLS
 assigns its source only after bounded current master/selected-child readiness.

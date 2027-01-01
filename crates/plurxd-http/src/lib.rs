@@ -1459,7 +1459,9 @@ async fn serve_http_listener<A: HttpAcceptor>(
                 result=&mut connection=> {if let Err(error)=result {tracing::debug!(%error,%remote,"HTTP connection closed with an error");}},
             }
             drop(connection);
-            drop(link);
+            if let Some(link) = link {
+                link.close();
+            }
             connection_cancel.writer_closed();
             connection_cancel.join_monitors().await;
         });
