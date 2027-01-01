@@ -983,80 +983,111 @@ async fn another_node_ends_a_rollback_where_its_client_still_has_the_film() {
     assert!(away >= 3, "{away}");
 }
 
+/// What the next node's client has in its cache for a name.
+enum Answer {
+    TheOriginal,
+    Nothing,
+}
+
 /// The next node's client answers from its cache: a name that is gone is still
 /// there and is the original, or a name that is there is not. Whatever it then
 /// does, and it also tries to clean up, the original stays.
-#[tokio::test(flavor = "multi_thread")]
-async fn no_outdated_answer_costs_the_original() {
-    enum Answer {
-        TheOriginal,
-        Nothing,
+///
+/// One case at a time, and one test for each name: all cases side by side took
+/// the whole host from the tests that run beside them.
+async fn no_outdated_answer_costs_the_original(name: &str, cases: &[(Answer, bool)]) {
+    for (answer, listings) in cases {
+        let listings = *listings;
+        for step in 0.. {
+            let conversion = Conversion::new(true).await;
+            let by_links = conversion.by_links();
+            let loss = CancellationToken::new();
+            by_links.filesystem.stop_after(step, &loss);
+            let _ = conversion.publish_until(&loss).await;
+            let stopped = by_links.filesystem.take_over();
+            let path = &match name {
+                "film" => conversion.source.clone(),
+                "staged" => conversion.paths.staged_original.clone(),
+                "retained" => conversion.paths.retained_original.clone(),
+                // The one that is there, or one that is long gone.
+                prefix => conversion.in_scratch(prefix).pop().unwrap_or_else(|| {
+                    conversion
+                        .paths
+                        .directory
+                        .join(format!("{prefix}film-gone"))
+                }),
+            };
+            // Beside every other name, so that only a link of it is found.
+            let now = conversion.originals()[0].clone();
+            let now = matches!(answer, Answer::TheOriginal).then_some(now.as_path());
+            by_links.filesystem.remember(path, now, listings);
+            let case = format!("{name}, step {step}, listings {listings}");
+            let none = CancellationToken::new();
+            let _ = finish_interrupted_move(&conversion.file, &none).await;
+            assert!(!conversion.originals().is_empty(), "{case}: finished");
+            cleanup_after_failure(&conversion.file, &none).await;
+            let _ = cleanup_after_commit(&conversion.file, &none).await;
+            assert!(!conversion.originals().is_empty(), "{case}: cleaned");
+            let _ = return_unpublished_original(&conversion.file, OTHER_NODE, &none).await;
+            cleanup_after_failure(&conversion.file, &none).await;
+            assert!(!conversion.originals().is_empty(), "{case}: returned");
+            if !stopped {
+                break;
+            }
+        }
     }
+}
+
+#[tokio::test]
+async fn no_outdated_answer_about_the_film_costs_the_original() {
+    use Answer::*;
+    let cases = [(TheOriginal, false), (TheOriginal, true), (Nothing, true)];
+    no_outdated_answer_costs_the_original("film", &cases).await;
+}
+
+#[tokio::test]
+async fn no_outdated_answer_about_the_staged_name_costs_the_original() {
+    use Answer::*;
+    let cases = [(TheOriginal, true), (Nothing, true)];
+    no_outdated_answer_costs_the_original("staged", &cases).await;
+}
+
+#[tokio::test]
+async fn no_outdated_answer_about_the_retained_name_costs_the_original() {
+    use Answer::*;
+    let cases = [(TheOriginal, false), (TheOriginal, true)];
+    no_outdated_answer_costs_the_original("retained", &cases).await;
+}
+
+#[tokio::test]
+async fn no_outdated_answer_about_a_parked_name_costs_the_original() {
     use Answer::*;
     let cases = [
-        ("film", TheOriginal, false),
-        ("film", TheOriginal, true),
-        ("film", Nothing, true),
-        ("staged", TheOriginal, true),
-        ("staged", Nothing, true),
-        ("retained", TheOriginal, false),
-        ("retained", TheOriginal, true),
-        (".plurx-parked-", TheOriginal, false),
-        (".plurx-parked-", TheOriginal, true),
-        (".plurx-parked-", Nothing, false),
-        (".plurx-parked-", Nothing, true),
-        (".plurx-settled-", TheOriginal, false),
-        (".plurx-settled-", TheOriginal, true),
-        (".plurx-settled-", Nothing, false),
-        (".plurx-settled-", Nothing, true),
-        (".plurx-move.", TheOriginal, true),
-        (".plurx-move.", Nothing, false),
-        (".plurx-move.", Nothing, true),
+        (TheOriginal, false),
+        (TheOriginal, true),
+        (Nothing, false),
+        (Nothing, true),
     ];
-    let cases = cases.map(|(name, answer, listings)| {
-        tokio::spawn(async move {
-            for step in 0.. {
-                let conversion = Conversion::new(true).await;
-                let by_links = conversion.by_links();
-                let loss = CancellationToken::new();
-                by_links.filesystem.stop_after(step, &loss);
-                let _ = conversion.publish_until(&loss).await;
-                let stopped = by_links.filesystem.take_over();
-                let path = &match name {
-                    "film" => conversion.source.clone(),
-                    "staged" => conversion.paths.staged_original.clone(),
-                    "retained" => conversion.paths.retained_original.clone(),
-                    // The one that is there, or one that is long gone.
-                    prefix => conversion.in_scratch(prefix).pop().unwrap_or_else(|| {
-                        conversion
-                            .paths
-                            .directory
-                            .join(format!("{prefix}film-gone"))
-                    }),
-                };
-                // Beside every other name, so that only a link of it is found.
-                let now = conversion.originals()[0].clone();
-                let now = matches!(answer, TheOriginal).then_some(now.as_path());
-                by_links.filesystem.remember(path, now, listings);
-                let case = format!("{name}, step {step}, listings {listings}");
-                let none = CancellationToken::new();
-                let _ = finish_interrupted_move(&conversion.file, &none).await;
-                assert!(!conversion.originals().is_empty(), "{case}: finished");
-                cleanup_after_failure(&conversion.file, &none).await;
-                let _ = cleanup_after_commit(&conversion.file, &none).await;
-                assert!(!conversion.originals().is_empty(), "{case}: cleaned");
-                let _ = return_unpublished_original(&conversion.file, OTHER_NODE, &none).await;
-                cleanup_after_failure(&conversion.file, &none).await;
-                assert!(!conversion.originals().is_empty(), "{case}: returned");
-                if !stopped {
-                    break;
-                }
-            }
-        })
-    });
-    for case in cases {
-        case.await.expect("case");
-    }
+    no_outdated_answer_costs_the_original(".plurx-parked-", &cases).await;
+}
+
+#[tokio::test]
+async fn no_outdated_answer_about_a_settled_name_costs_the_original() {
+    use Answer::*;
+    let cases = [
+        (TheOriginal, false),
+        (TheOriginal, true),
+        (Nothing, false),
+        (Nothing, true),
+    ];
+    no_outdated_answer_costs_the_original(".plurx-settled-", &cases).await;
+}
+
+#[tokio::test]
+async fn no_outdated_answer_about_the_move_record_costs_the_original() {
+    use Answer::*;
+    let cases = [(TheOriginal, true), (Nothing, false), (Nothing, true)];
+    no_outdated_answer_costs_the_original(".plurx-move.", &cases).await;
 }
 
 /// The next node's client still answers as before the move, for its listings
