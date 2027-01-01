@@ -825,8 +825,10 @@ struct EncoreSharedPlayerScreen: View {
                 afterPanel = { confirmingLocal = true }
                 return
             }
-            controller.viewerChoseSubtitles()
-            intents.change(Self.changingSubtitles) { [controller] in await controller.selectCaption(asset) }
+            intents.change(Self.changingSubtitles) { [controller] in
+                await controller.viewerChoseMadeCaptions()
+                await controller.selectCaption(asset)
+            }
         case .more: captions.more()
         case .shift(let step): captions.offsetMs = min(10_000, max(-10_000, captions.offsetMs + step))
         }

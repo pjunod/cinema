@@ -303,6 +303,19 @@ final class SubtitleReplaySharedPlayerTests: XCTestCase {
         await shared.controller.stop()
     }
 
+    func testCaptionsMadeFromTheSoundtrackSendTheBorrowedTrackBackFirst() async throws {
+        let shared = try await playing()
+        XCTAssertTrue(replay(shared))
+        try await until("the track is on") { subtitle(shared) == 3 && !shared.controller.busy }
+        await shared.controller.viewerChoseMadeCaptions()
+        XCTAssertNil(subtitle(shared), "left in the plan, the next reopen would put it on over the viewer's captions")
+        XCTAssertEqual(shared.controller.subtitleReplay.pillLabel, SubtitleReplayRules.alreadyOnPillLabel)
+        play(shared, to: 600_500)
+        try await settle()
+        XCTAssertNil(subtitle(shared))
+        await shared.controller.stop()
+    }
+
     func testAskingAgainGoesFurtherBackAndKeepsTheEnd() async throws {
         let shared = try await playing()
         XCTAssertTrue(replay(shared))

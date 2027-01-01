@@ -859,6 +859,17 @@ extension SharedPlayerController {
         subtitleReplayLoan = nil
     }
 
+    /// The viewer chose captions made from the soundtrack. Those are drawn over
+    /// the picture and leave the plan as it is, so a track still on loan goes
+    /// first, to Off: left in the plan, the next reopen would put it on again.
+    func viewerChoseMadeCaptions() async {
+        subtitleReplay.userChangedSubtitles()
+        guard let loan = subtitleReplayLoan else { return }
+        subtitleReplayLoan = SharedSubtitleLoan(track: loan.track, replaced: nil)
+        queueSubtitleReplayWork { await self.takeBackSubtitleReplayTrack() }
+        await subtitleReplayWork?.value
+    }
+
     /// A retried start asks for the plan's tracks, which may include one a
     /// replay only borrowed.
     func keepingViewerSubtitles(_ from: SharedPlaybackContinuation) -> SharedPlaybackContinuation {
@@ -936,6 +947,10 @@ extension SharedPlayerController {
             while busy, !Task.isCancelled {
                 for await busy in $busy.values where !busy { break }
             }
+            // A press that waited for the same moment goes first: taking the
+            // player here would drop it.
+            await Task.yield()
+            if busy { continue }
             guard !closing, !Task.isCancelled, wanted(), let plan else { return false }
             if SharedSubtitleReplay.selected(plan) == index { return true }
             let before = preemptions

@@ -39,24 +39,24 @@ class SubtitleReplayOtherPlayersTest {
         assertEquals(listOf(english, french, forced, forcedByTitle), sharedOfferedSubtitles(tracks))
     }
 
-    @Test fun `the borrowed track goes back once the replay is over and the track is on`() {
+    @Test fun `a loan is followed by what the other server settles on`() {
         val loan = SharedReplayLoan(track = 0, replaced = 2)
-        assertFalse(sharedReplayTakesBack(loan, replaying = true, selected = 0))
-        assertTrue(sharedReplayTakesBack(loan, replaying = false, selected = 0))
-        // Still on its way from the other server, or never granted: nothing to take back yet.
-        assertFalse(sharedReplayTakesBack(loan, replaying = false, selected = 2))
-        assertFalse(sharedReplayTakesBack(loan, replaying = false, selected = null))
-        assertFalse(sharedReplayTakesBack(null, replaying = false, selected = 0))
-    }
-
-    @Test fun `a track that lands after it was given up for refused is shown as on`() {
-        val session = SubtitleReplaySession()
-        val begun = session.begin(600_000, false, sharedReplayCandidate(tracks, "eng", "eng"), null)
-        assertEquals(0L, begun.enableTrack)
-        session.enableFailed()
-        assertEquals(SubtitleReplaySubtitles.Unavailable, session.state?.subtitles)
-        session.observe(begun.seekToMs!!, sharedReplayCaptionsOn(tracks, 0, made = false))
-        assertEquals(SubtitleReplaySubtitles.AlreadyOn, session.state?.subtitles)
+        // Lending: nothing is asked, and an ask that settled without the track was refused.
+        assertEquals(SharedLoanStep(loan), sharedReplayLoanStep(loan, lending = true, settling = true, selected = 2))
+        assertEquals(SharedLoanStep(loan), sharedReplayLoanStep(loan, lending = true, settling = false, selected = 0))
+        assertEquals(SharedLoanStep(loan, refused = true), sharedReplayLoanStep(loan, lending = true, settling = false, selected = 2))
+        // Over: asked back at once, even with the track still on its way.
+        val asked = loan.copy(asks = 1)
+        assertEquals(SharedLoanStep(asked, ask = true, subtitle = 2), sharedReplayLoanStep(loan, lending = false, settling = true, selected = 2))
+        // The loan stands until that has settled, so a second hold does not take the track for the viewer's.
+        assertEquals(SharedLoanStep(asked), sharedReplayLoanStep(asked, lending = false, settling = true, selected = 0))
+        assertEquals(SharedLoanStep(null), sharedReplayLoanStep(asked, lending = false, settling = false, selected = 2))
+        // Still on the picture: Off once, and then the loan stands without asking again.
+        val again = loan.copy(asks = 2)
+        assertEquals(SharedLoanStep(again, ask = true, subtitle = null), sharedReplayLoanStep(asked, lending = false, settling = false, selected = 0))
+        assertEquals(SharedLoanStep(again), sharedReplayLoanStep(again, lending = false, settling = false, selected = 0))
+        assertEquals(SharedLoanStep(null), sharedReplayLoanStep(again, lending = false, settling = false, selected = null))
+        assertEquals(SharedLoanStep(null), sharedReplayLoanStep(null, lending = false, settling = false, selected = 0))
     }
 
     @Test fun `a download's replay is the rewind, and ends without touching its captions`() {

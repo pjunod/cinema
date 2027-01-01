@@ -119,7 +119,14 @@ the same case file. What differs comes from what each player can do.
   taking it back. The player remembers the track it borrowed and what it
   replaced apart from the replay itself. A track that arrives after the replay
   is over is still taken back, and a track the server refuses leaves the
-  replay running with the pill saying there are none.
+  replay running with the pill saying there are none. If the server will not
+  put the old track back, Off is asked once, so the replay's own track goes
+  either way; if that fails too the track stays on, and the player still knows
+  it is not the viewer's.
+- **A choice during the replay is the viewer's.** Captions made from the
+  soundtrack send the borrowed track back first, so it cannot come on over
+  them later. An audio or quality change made under a replay keeps the
+  replay's subtitles.
 - **Apple only:** the replay lives in the player's controller, so it ends on
   position and at the title's end with nothing drawing it, and a start that is
   retried asks for the viewer's own subtitles, never the borrowed track.

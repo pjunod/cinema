@@ -672,6 +672,9 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     // and a track that lands after the replay is over still has to go back.
     val replay = remember(plan.subject) { SubtitleReplaySession() }
     var replayLoan by remember(plan.subject) { mutableStateOf<SharedReplayLoan?>(null) }
+    // The last selection asked of the other server. While it settles, the next
+    // ask is made from it: the owner's selection is still the one before.
+    var lastAsked by remember(plan.subject) { mutableStateOf<SharedSelection?>(null) }
     // The hint after a skip back; the ticket restarts its window on another one.
     var skippedBack by remember { mutableStateOf(false) }
     var skipBackTicket by remember { mutableIntStateOf(0) }
@@ -693,26 +696,36 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     /** The viewer's own subtitles: a track still on loan to a replay is not theirs, what it replaced is. */
     fun viewersSubtitle(): Int? = replayLoan.let { if (it != null) it.replaced else owner.selection.value?.subtitle }
     fun captionsOn() = sharedReplayCaptionsOn(presentation.subtitles, viewersSubtitle(), captions.selected != null)
-    /** Where the viewer is, for the replay; once it is over, the track it borrowed goes back. */
+    fun lending() = replay.state?.subtitles == SubtitleReplaySubtitles.Temporary
+    /**
+     * What the next ask starts from: every ask is a whole selection, so one made
+     * from a selection that is about to change would undo the change. The
+     * subtitle is the one wanted now, which under a loan is the replay's track
+     * while it runs and what that replaced once it is over.
+     */
+    fun standing(): SharedSelection? = (lastAsked?.takeIf { owner.settling } ?: owner.selection.value)?.let { from ->
+        replayLoan?.let { from.copy(subtitle = if (lending()) it.track else it.replaced) } ?: from
+    }
+    fun request(next: SharedSelection, source: Boolean = false) {
+        lastAsked = next
+        if (source) controller.changeSourceSubtitle(next) else controller.change(next)
+    }
+    /** Where the viewer is, for the replay, and how the track it borrowed stands. */
     fun observeReplay() {
-        // A finished title has nothing left of the replay to play.
         val now = owner.selection.value ?: return
-        // What is on the picture, the replay's own track too: one that lands
-        // after it was given up for refused is on all the same.
+        // What is on the picture, the replay's own track too.
         if (replay.state != null) replay.observe(
+            // A finished title has nothing left of the replay to play.
             if (ended) Long.MAX_VALUE else clock.positionMs,
             sharedReplayCaptionsOn(presentation.subtitles, now.subtitle, captions.selected != null),
         )
-        // Not under a finished title: the change would open its stream again.
-        if (!ended && sharedReplayTakesBack(replayLoan, replay.state != null, now.subtitle)) {
-            val back = replayLoan?.replaced
-            replayLoan = null
-            controller.change(now.copy(subtitle = back))
-        }
+        // Not under a finished title: a change would open its stream again.
+        if (ended) return
+        val step = sharedReplayLoanStep(replayLoan, lending(), owner.settling, now.subtitle)
+        replayLoan = step.loan
+        if (step.refused) replay.enableFailed()
+        if (step.ask) standing()?.let { request(it.copy(subtitle = step.subtitle)) }
     }
-    /** An audio or quality change made under a replay keeps the track the replay is still waiting for. */
-    fun keepingReplayTrack(now: SharedSelection): SharedSelection =
-        replayLoan?.takeIf { replay.state?.subtitles == SubtitleReplaySubtitles.Temporary }?.let { now.copy(subtitle = it.track) } ?: now
     /** The viewer chose their subtitles: nothing is on loan any more. */
     fun viewerChoseSubtitles() { replay.viewerChangedSubtitles(); replayLoan = null }
     fun seekTo(target: Long) {
@@ -778,9 +791,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
         seekTo(start)
         begun.enableTrack?.let { track ->
             replayLoan = SharedReplayLoan(track.toInt(), theirs)
-            // An old notice left standing would hide the same refusal arriving again.
-            owner.failure.value = null
-            now?.let { controller.changeSourceSubtitle(it.copy(subtitle = track.toInt())) }
+            standing()?.let { request(it.copy(subtitle = track.toInt()), source = true) }
         }
         if (!playing) controller.togglePlaying()
         controlsVisible = false
@@ -835,12 +846,6 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     BackHandler { repeatCount = 0; route(PlayerContractInput.Back) }
 
     LaunchedEffect(surface, covered, ended) { while (true) { sample(); observeReplay(); delay(500) } }
-    // The change of subtitles is asked for and answered later. Something refused
-    // while it is still out is taken as its refusal, and the pill says so; if the
-    // track lands after all, the replay shows it and the loan still takes it back.
-    LaunchedEffect(failure) {
-        if (failure != null && replay.state?.subtitles == SubtitleReplaySubtitles.Temporary && owner.selection.value?.subtitle != replayLoan?.track) replay.enableFailed()
-    }
     LaunchedEffect(covered, ended) { if (covered || ended) { panel = null; pendingMs = null } }
     LaunchedEffect(lastInteraction, playing, waiting, panel, aboutOpen, aboutHeld, pendingMs, covered) {
         if (idleHideArmed(playing && !waiting, panel != null || aboutOpen || aboutHeld, pendingMs != null, covered || ended, docked = false)) {
@@ -967,15 +972,23 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             fun ask(act: () -> Unit) { remoteClient?.physicalInput(); act(); poke() }
             EncorePlayerPanel(
                 opener = opener, bounds = transportBounds,
-                audio = sharedPlayerAudio(presentation.audio, heard) { ask { controller.change(keepingReplayTrack(now).copy(audio = it)) } },
+                audio = sharedPlayerAudio(presentation.audio, heard) { ask { standing()?.let { from -> request(from.copy(audio = it)) } } },
                 subtitles = sharedPlayerSubtitles(
                     presentation.subtitles, now.subtitle, captions.assets, captions.selected, captions.status, captions.offsetMs, captions.nextAsset != null,
                     // A choice made here is the viewer's, and the replay's end leaves it.
-                    onSubtitle = { ask { viewerChoseSubtitles(); controller.changeSourceSubtitle(now.copy(subtitle = it)) } },
-                    onMade = { ask { viewerChoseSubtitles(); controller.chooseSharedCaption(it) } },
+                    onSubtitle = { ask { viewerChoseSubtitles(); standing()?.let { from -> request(from.copy(subtitle = it), source = true) } } },
+                    onMade = {
+                        ask {
+                            val borrowed = replayLoan != null
+                            viewerChoseSubtitles()
+                            controller.chooseSharedCaption(it)
+                            // A track the replay asked for and has not been given yet would land over these.
+                            if (borrowed && owner.selection.value?.subtitle == null) standing()?.let { from -> request(from.copy(subtitle = null)) }
+                        }
+                    },
                     onOffset = captions::setOffset, onMore = { captions.loadCatalog(more = true) },
                 ),
-                quality = sharedPlayerQuality(presentation.ladder, now.quality) { ask { controller.change(keepingReplayTrack(now).copy(quality = it)) } },
+                quality = sharedPlayerQuality(presentation.ladder, now.quality) { ask { standing()?.let { from -> request(from.copy(quality = it)) } } },
                 more = listOf(action("more:report", "Report a problem") { closePanel(); tv.plurx.app.diagnostics.openDiagnosticReport("playback", null, null) }),
                 extra = {
                     EncoreReadable {

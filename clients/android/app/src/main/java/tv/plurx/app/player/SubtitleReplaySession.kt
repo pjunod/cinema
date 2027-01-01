@@ -138,16 +138,39 @@ internal fun sharedReplayCandidate(tracks: List<SubTrack>, preferred: String?, a
     return offered.firstOrNull { it.index == pick }
 }
 
-/** The track a shared-library replay turned on, and what it has to put back; null for [replaced] is subtitles off. */
-internal data class SharedReplayLoan(val track: Int, val replaced: Int?)
+/**
+ * The track a shared-library replay turned on, and what it has to put back;
+ * null for [replaced] is subtitles off. [asks] counts the times it has been
+ * asked back.
+ */
+internal data class SharedReplayLoan(val track: Int, val replaced: Int?, val asks: Int = 0)
 
 /**
- * Whether the borrowed track goes back now: the replay is over and the track
- * is the one on the picture. The other server may deliver it late, even after
- * the replay; until it is there, there is nothing to take back.
+ * One look at a loan: how it stands now, the subtitle to [ask] the other
+ * server for, and whether the track was [refused] the replay.
  */
-internal fun sharedReplayTakesBack(loan: SharedReplayLoan?, replaying: Boolean, selected: Int?): Boolean =
-    loan != null && !replaying && selected == loan.track
+internal data class SharedLoanStep(val loan: SharedReplayLoan?, val ask: Boolean = false, val subtitle: Int? = null, val refused: Boolean = false)
+
+/**
+ * The other server answers when it answers, so a loan is followed by what is
+ * [selected] once nothing is [settling], never by what was asked.
+ *
+ * While the replay is [lending] the track, an ask that settled without it was
+ * refused. Once the replay is over the track is asked back at once, which
+ * also overtakes a loan still on its way. If it is still on the picture when
+ * that has settled, Off is asked once more: the replay's own track has to go
+ * even where the old one will not come back. After that the loan stands, so
+ * the track is never taken for the viewer's.
+ */
+internal fun sharedReplayLoanStep(loan: SharedReplayLoan?, lending: Boolean, settling: Boolean, selected: Int?): SharedLoanStep = when {
+    loan == null -> SharedLoanStep(null)
+    lending -> SharedLoanStep(loan, refused = !settling && selected != loan.track)
+    loan.asks == 0 -> SharedLoanStep(loan.copy(asks = 1), ask = true, subtitle = loan.replaced)
+    settling -> SharedLoanStep(loan)
+    selected != loan.track -> SharedLoanStep(null)
+    loan.asks == 1 -> SharedLoanStep(loan.copy(asks = 2), ask = true, subtitle = null)
+    else -> SharedLoanStep(loan)
+}
 
 /**
  * [pickReplayTrack], and then among the tracks of the language it picked, one
