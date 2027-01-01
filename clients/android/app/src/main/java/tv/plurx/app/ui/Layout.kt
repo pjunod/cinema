@@ -47,6 +47,30 @@ fun toolbarScrollsAway(): Boolean = when (currentFormFactor()) {
 /** How far the shell's side menu already holds content off the screen's start edge. */
 val LocalShellStartInset = staticCompositionLocalOf { 0.dp }
 
+/** What a shell's navigation takes from the edges of a page it shows on. */
+internal data class ShellRoom(val start: Dp = 0.dp, val top: Dp = 0.dp, val bottom: Dp = 0.dp, val navigationBar: Boolean = false)
+
+/**
+ * Where the shell puts a page. Each page takes its own place
+ * (MainActivity's ViewerPage) instead of the NavHost placing them all by the
+ * page on top: a player then has the whole window from its first frame, while
+ * the page it opened from stays beside the navigation until it has gone.
+ * Before, both were laid out beside a tablet's rail and widened together when
+ * the rail left, which moved and resized the picture as it opened.
+ */
+internal class ShellPlacement(
+    /** What the navigation takes from a page it shows on. */
+    val room: ShellRoom = ShellRoom(),
+    /** What Encore's floating navigation covers of such a page ([LocalShellInsets]). */
+    val covered: MarqueeInsets = MarqueeInsets(),
+    /** How much of [room]'s and [covered]'s top is taken now: a tablet's top bar gives it back as it tucks away. */
+    val topShown: () -> Float = { 1f },
+    /** Whether the navigation shows on the page with this route. */
+    val showsOn: (String?) -> Boolean = { false },
+)
+
+internal val LocalShellPlacement = staticCompositionLocalOf { ShellPlacement() }
+
 /**
  * The one horizontal edge every page starts its content at, when the layout
  * names one (ENCORE-DESIGN-CONTRACT.md §3, "One edge"). Null keeps each

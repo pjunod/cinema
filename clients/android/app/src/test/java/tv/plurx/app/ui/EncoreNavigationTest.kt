@@ -21,6 +21,9 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
@@ -40,6 +43,7 @@ import tv.plurx.app.data.Hubs
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.Library
 import tv.plurx.app.data.PosterSize
+import tv.plurx.app.data.TabletNavigation
 import tv.plurx.app.data.ViewerLayout
 import tv.plurx.app.ui.theme.PlurxTheme
 
@@ -64,6 +68,9 @@ class EncoreNavigationTest {
         settled { vm.phase.value != Phase.Loading }
         compose.runOnIdle { vm.setLayout(ViewerLayout.Encore) }
         settled { vm.preferences.value.layout == ViewerLayout.Encore }
+        // Saved choices outlive a test; each starts from the rail a tablet has until asked otherwise.
+        compose.runOnIdle { vm.setTabletNavigation(TabletNavigation.Rail) }
+        settled { vm.preferences.value.tabletNavigation == TabletNavigation.Rail }
         // A server that refuses every call: these pages are about where they are, not what they hold.
         AppViewModel::class.java.getDeclaredField("origin").apply { isAccessible = true }.set(vm, "http://127.0.0.1:9")
         restored.setContent {
@@ -207,6 +214,94 @@ class EncoreNavigationTest {
         compose.onNode(control("Channels", Role.Tab) and hasAnyAncestor(hasTestTag("marquee-rail"))).assertIsSelected()
         compose.onNode(control("On now", Role.Tab) and !hasAnyAncestor(hasTestTag("marquee-rail"))).assertIsSelected()
         compose.onNode(control("Guide", Role.Tab) and !hasAnyAncestor(hasTestTag("marquee-rail"))).assertExists()
+    }
+
+    private fun navigation(choice: TabletNavigation) {
+        compose.runOnIdle { vm.setTabletNavigation(choice) }
+        settled { vm.preferences.value.tabletNavigation == choice }
+        compose.waitForIdle()
+    }
+
+    private fun librariesList(): androidx.compose.ui.test.SemanticsNodeInteraction {
+        libraries(*Array(9) { "movie" })
+        press("Libraries", Role.Tab)
+        return compose.onNode(hasScrollToIndexAction())
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-xhdpi")
+    fun aPlayerOpeningLeavesThePageUnderItBesideTheRail() {
+        val list = librariesList()
+        val rail = compose.onNodeWithTag("marquee-rail").getBoundsInRoot()
+        val before = list.getBoundsInRoot()
+        assertEquals(rail.right, before.left)
+        compose.mainClock.autoAdvance = false
+        compose.runOnUiThread { nav.navigate("offline/none") }
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        // Mid-crossfade: the page the player opened from has not moved or
+        // widened, and the rail is still beside it. Both were placed by the
+        // page on top before, so a player opening slid them under it.
+        assertTrue(route.startsWith("offline/"))
+        assertEquals(before, list.getBoundsInRoot())
+        compose.onNodeWithTag("marquee-rail").assertExists()
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        compose.onNodeWithTag("marquee-rail").assertDoesNotExist()
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-xhdpi")
+    fun anAutoHideRailComesOutOverThePageWhenAskedFor() {
+        val list = librariesList()
+        navigation(TabletNavigation.AutoHide)
+        compose.onNodeWithTag("marquee-rail").assertDoesNotExist()
+        assertEquals("the page has the window's full width", 0f, list.getBoundsInRoot().left.value)
+        val handle = compose.onNodeWithTag("marquee-rail-handle")
+        handle.performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        compose.onNodeWithTag("marquee-rail").assertExists()
+        assertEquals("and keeps it with the rail out", 0f, list.getBoundsInRoot().left.value)
+        back()
+        compose.onNodeWithTag("marquee-rail").assertDoesNotExist()
+        assertEquals("libraries", route)
+        handle.performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithTag("marquee-rail-scrim").performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        compose.onNodeWithTag("marquee-rail").assertDoesNotExist()
+        handle.performSemanticsAction(SemanticsActions.OnClick)
+        press("Settings", Role.Tab)
+        assertEquals("settings", route)
+        compose.onNodeWithTag("marquee-rail").assertDoesNotExist()
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-xhdpi")
+    fun aTopBarTucksAwayAsThePageScrollsAndReturnsWithIt() {
+        val list = librariesList()
+        navigation(TabletNavigation.TopBar)
+        compose.onNodeWithTag("marquee-rail").assertDoesNotExist()
+        val bar = compose.onNodeWithTag("marquee-topbar")
+        compose.onNode(control("Libraries", Role.Tab) and hasAnyAncestor(hasTestTag("marquee-topbar"))).assertIsSelected()
+        val resting = list.getBoundsInRoot()
+        assertEquals(0f, resting.left.value)
+        assertTrue("the page starts under the bar", resting.top >= bar.getBoundsInRoot().bottom)
+        list.performTouchInput { swipeUp() }
+        compose.waitForIdle()
+        assertTrue("the bar has left the window", bar.getBoundsInRoot().bottom.value <= 0f)
+        assertEquals("and the page has its room", 0f, list.getBoundsInRoot().top.value)
+        list.performTouchInput { swipeDown() }
+        compose.waitForIdle()
+        assertEquals(resting, list.getBoundsInRoot())
+        press("Settings", Role.Tab)
+        assertEquals("settings", route)
+    }
+
+    @Test @Config(qualifiers = "sw360dp-w408dp-h900dp-port-xhdpi")
+    fun aPhoneKeepsItsBarWhateverATabletWouldDo() {
+        TabletNavigation.entries.forEach { choice ->
+            navigation(choice)
+            compose.onNodeWithTag("marquee-tabbar").assertExists()
+            compose.onNodeWithTag("marquee-rail").assertDoesNotExist()
+            compose.onNodeWithTag("marquee-rail-handle").assertDoesNotExist()
+            compose.onNodeWithTag("marquee-topbar").assertDoesNotExist()
+        }
     }
 
     @Test @Config(qualifiers = "sw360dp-w408dp-h900dp-port-xhdpi")

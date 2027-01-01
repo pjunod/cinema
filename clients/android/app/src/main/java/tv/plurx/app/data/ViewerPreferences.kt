@@ -201,7 +201,23 @@ data class ViewerPreferences(
     val bedsideOnTent: Boolean = false,
     /** Show the card that offers to sign in a device on the same network. */
     val nearbySignIn: Boolean = true,
+    /** Where a tablet's navigation sits in the Marquee and Encore layouts. */
+    val tabletNavigation: TabletNavigation = TabletNavigation.Rail,
 )
+
+/**
+ * A tablet's navigation in the layouts that draw a rail. Rail is what it always
+ * was; the other two give its room back to the page.
+ */
+enum class TabletNavigation(val storageValue: String, val label: String) {
+    Rail("rail", "Side rail"),
+    AutoHide("rail_auto_hide", "Auto-hide side rail"),
+    TopBar("top_bar", "Top bar");
+
+    companion object {
+        fun fromStorage(value: String?): TabletNavigation = entries.firstOrNull { it.storageValue == value } ?: Rail
+    }
+}
 
 /** What closing a foldable during a video does. Stop is what it always did. */
 enum class CloseBehaviour(val storageValue: String, val label: String) {

@@ -1,9 +1,17 @@
 package tv.plurx.app.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +27,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -33,6 +45,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,10 +54,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -56,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import tv.plurx.app.data.TabletNavigation
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
@@ -76,8 +102,9 @@ import tv.plurx.app.ui.components.tvFocusRing
  * Meridian projects from the existing routes and feature policy, in the same
  * order, so changing layout never adds, drops or reorders a destination.
  *
- * Containers: phone = floating bottom pill; tablet = navigation rail;
- * Android TV = centred top tab pill inside the 48 dp / 27 dp overscan margins,
+ * Containers: phone = floating bottom pill; tablet = navigation rail, which
+ * the viewer may have come out only when asked for or trade for a top bar
+ * ([TabletNavigation]); Android TV = centred top tab pill inside the 48 dp / 27 dp overscan margins,
  * Settings as a separate trailing control. Colours come from the theme only.
  */
 
@@ -87,14 +114,24 @@ internal val MarqueeTvTop: Dp = 27.dp
 private val MarqueeTvPillHeight: Dp = 56.dp
 private val MarqueePhonePillHeight: Dp = 64.dp
 private val MarqueeRailWidth: Dp = 88.dp
+private val MarqueeTopBarHeight: Dp = 56.dp
+private val MarqueeTopBarGap: Dp = 8.dp
+
+/** The NavHost's own crossfade between two pages, which the tablet's navigation leaves and returns with. */
+private const val PageFadeMillis = 700
 
 /** How much of the window the Marquee chrome takes, so the NavHost can step around it. */
 internal data class MarqueeInsets(val start: Dp = 0.dp, val top: Dp = 0.dp, val bottom: Dp = 0.dp)
 
-internal fun marqueeContentInsets(formFactor: FormFactor): MarqueeInsets = when (formFactor) {
+internal fun marqueeContentInsets(formFactor: FormFactor, tablet: TabletNavigation = TabletNavigation.Rail): MarqueeInsets = when (formFactor) {
     // The pill floats 12 dp above the navigation bar; content scrolls clear of it.
     FormFactor.Compact -> MarqueeInsets(bottom = MarqueePhonePillHeight + 12.dp + 12.dp)
-    FormFactor.Expanded -> MarqueeInsets(start = MarqueeRailWidth)
+    FormFactor.Expanded -> when (tablet) {
+        TabletNavigation.Rail -> MarqueeInsets(start = MarqueeRailWidth)
+        // Comes out over the page, so it takes nothing from it.
+        TabletNavigation.AutoHide -> MarqueeInsets()
+        TabletNavigation.TopBar -> MarqueeInsets(top = MarqueeTopBarGap + MarqueeTopBarHeight + MarqueeTopBarGap)
+    }
     FormFactor.Television -> MarqueeInsets(top = MarqueeTvTop + MarqueeTvPillHeight + 12.dp)
 }
 
@@ -136,8 +173,45 @@ internal fun marqueeTabs(destinations: List<MeridianDestination>, formFactor: Fo
     }
 }
 
+/** Where a top bar [offset] pixels out of place (0 in place, -[room] tucked away) is after the page scrolls by [dy]. */
+internal fun tuckedBy(offset: Float, dy: Float, room: Float): Float = (offset + dy).coerceIn(-room, 0f)
+
+/**
+ * What a tablet's navigation is doing when it is not a fixed rail: whether
+ * the auto-hide rail is out, and how far the top bar has tucked away. The top
+ * bar follows the page's own scrolling, as a collapsing toolbar does: it
+ * takes the scroll it needs to leave or return, so the page under it moves
+ * with the finger throughout.
+ */
+@Stable
+internal class TabletChrome {
+    var railOpen by mutableStateOf(false)
+
+    /** The room the top bar takes from a page, in pixels. Zero without a top bar, which makes the rest of this inert. */
+    var barRoom by mutableFloatStateOf(0f)
+    private var barOffset by mutableFloatStateOf(0f)
+
+    /** 1 with the bar in place, 0 with it tucked away. */
+    val barShown: Float get() = if (barRoom > 0f) 1f + barOffset.coerceIn(-barRoom, 0f) / barRoom else 1f
+
+    val scroll = object : NestedScrollConnection {
+        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+            val was = barOffset.coerceIn(-barRoom, 0f)
+            barOffset = tuckedBy(was, available.y, barRoom)
+            return Offset(0f, barOffset - was)
+        }
+    }
+
+    /** A new page starts with the bar in place and the rail away. */
+    fun rest() {
+        railOpen = false
+        barOffset = 0f
+    }
+}
+
 @Composable
 internal fun MarqueeChrome(
+    /** Whether the page on screen is one the navigation belongs to: false in a layout without it, and on a player. */
     enabled: Boolean,
     formFactor: FormFactor,
     selected: String,
@@ -148,11 +222,28 @@ internal fun MarqueeChrome(
     icon: (String) -> ImageVector = ::meridianIcon,
     /** Encore's phone bar: its pages run behind it and fade into it, and it stays, no wider than a thumb reaches, on a phone on its side. */
     fade: Boolean = false,
+    /** A page has gone full screen where it stands (ImmersiveChrome), which takes the navigation away at once. */
+    immersive: Boolean = false,
+    navigation: TabletNavigation = TabletNavigation.Rail,
+    tablet: TabletChrome = remember { TabletChrome() },
 ) {
-    if (!enabled) return
+    if (formFactor == FormFactor.Expanded) {
+        // A player is a page of the same NavHost and fades in over the whole
+        // window, so the navigation fades with the page it belongs to instead
+        // of vanishing under it. Full screen in place moves no page: a cut.
+        AnimatedVisibility(enabled, enter = fadeIn(tween(PageFadeMillis)), exit = fadeOut(tween(PageFadeMillis))) {
+            if (!immersive) when (navigation) {
+                TabletNavigation.Rail -> MarqueeRail(tabs, selected, icon, onSelect)
+                TabletNavigation.AutoHide -> MarqueeRailDrawer(tablet, tabs, selected, icon, onSelect)
+                TabletNavigation.TopBar -> MarqueeTopBar(tablet, tabs, selected, onSelect)
+            }
+        }
+        return
+    }
+    if (!enabled || immersive) return
     when (formFactor) {
         FormFactor.Compact -> MarqueePhoneBar(tabs, selected, icon, fade, onSelect)
-        FormFactor.Expanded -> MarqueeRail(tabs, selected, icon, onSelect)
+        FormFactor.Expanded -> Unit
         FormFactor.Television -> MarqueeTvTabs(tabs, selected, focus, onSelect)
     }
 }
@@ -278,6 +369,98 @@ private fun MarqueeRail(tabs: MarqueeTabs, selected: String, icon: (String) -> I
                     contentAlignment = Alignment.Center,
                 ) { Icon(icon(destination.id), null, tint = if (active) Accent else Muted) }
                 Text(destination.label, color = if (active) Accent else Muted, style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            }
+        }
+    }
+}
+
+/**
+ * Tablet, auto-hide: the same rail, kept off the page until asked for. The
+ * system owns swipes from the screen's edge (they are Back), and lends an app
+ * at most 200 dp of each edge, so the rail answers a swipe or a tap on that
+ * much of it, marked by a handle. It leaves on a destination, a tap outside
+ * it, or Back.
+ */
+@Composable
+private fun MarqueeRailDrawer(tablet: TabletChrome, tabs: MarqueeTabs, selected: String, icon: (String) -> ImageVector, onSelect: (MeridianDestination) -> Unit) {
+    val towardPage = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
+    BackHandler(tablet.railOpen) { tablet.railOpen = false }
+    Box(Modifier.fillMaxSize()) {
+        AnimatedVisibility(tablet.railOpen, enter = fadeIn(), exit = fadeOut()) {
+            Box(
+                Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.5f))
+                    .clickable(interactionSource = null, indication = null, onClickLabel = "Hide navigation") { tablet.railOpen = false }
+                    .testTag("marquee-rail-scrim"),
+            )
+        }
+        AnimatedVisibility(
+            tablet.railOpen,
+            enter = slideInHorizontally { -it * towardPage },
+            exit = slideOutHorizontally { -it * towardPage },
+        ) {
+            MarqueeRail(tabs, selected, icon) { tablet.railOpen = false; onSelect(it) }
+        }
+        if (!tablet.railOpen) Box(
+            Modifier
+                .align(Alignment.CenterStart)
+                .width(20.dp)
+                .height(200.dp)
+                .systemGestureExclusion()
+                .pointerInput(towardPage) { detectHorizontalDragGestures { _, dx -> if (dx * towardPage > 0f) tablet.railOpen = true } }
+                .clickable(interactionSource = null, indication = null, onClickLabel = "Show navigation", role = Role.Button) { tablet.railOpen = true }
+                .semantics { contentDescription = "Navigation" }
+                .testTag("marquee-rail-handle"),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(Modifier.width(5.dp).height(56.dp).background(Muted, RoundedCornerShape(topEnd = 3.dp, bottomEnd = 3.dp)))
+        }
+    }
+}
+
+/**
+ * Tablet, top bar: every destination in one floating pill under the status
+ * bar. It slides out of the window as [TabletChrome.barShown] falls; a tablet
+ * held upright may be too narrow for all of it, so it scrolls and keeps the
+ * current destination in view.
+ */
+@Composable
+private fun MarqueeTopBar(tablet: TabletChrome, tabs: MarqueeTabs, selected: String, onSelect: (MeridianDestination) -> Unit) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .graphicsLayer { translationY = -(1f - tablet.barShown) * size.height }
+            .statusBarsPadding()
+            .padding(horizontal = 16.dp, vertical = MarqueeTopBarGap),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Row(
+            Modifier
+                .shadow(12.dp, CircleShape)
+                .background(SurfaceColor, CircleShape)
+                .border(1.dp, Outline, CircleShape)
+                .padding(4.dp)
+                .height(MarqueeTopBarHeight - 8.dp)
+                .horizontalScroll(rememberScrollState())
+                .testTag("marquee-topbar"),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            tabs.primary.forEach { destination ->
+                val active = selected == destination.id
+                val inView = remember { BringIntoViewRequester() }
+                LaunchedEffect(active) { if (active) inView.bringIntoView() }
+                Box(
+                    Modifier
+                        .fillMaxHeight()
+                        .bringIntoViewRequester(inView)
+                        .clip(CircleShape)
+                        .background(if (active) SurfaceHi else Color.Transparent)
+                        .selectable(selected = active, role = Role.Tab) { onSelect(destination) }
+                        .tvFocusRing(CircleShape)
+                        .padding(horizontal = 16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(destination.label, color = if (active) Accent else Muted, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                }
             }
         }
     }
