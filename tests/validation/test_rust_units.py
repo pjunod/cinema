@@ -1421,7 +1421,8 @@ class CompileWorkflowContractTests(unittest.TestCase):
 
     def test_the_compile_workflow_and_what_its_job_runs_before_the_tests_are_key_inputs(self):
         for path in (ru.COMPILE_PATH, ".github/actions/cargo-cache/action.yml", "scripts/ci-cargo-jobs",
-                     ".github/actions/rust-native-deps/action.yml", ".github/actions/ffmpeg/action.yml"):
+                     ".github/actions/rust-native-deps/action.yml", ".github/actions/ffmpeg/action.yml",
+                     ".github/actions/rust-toolchain/action.yml", ".github/actions/rust-toolchain/setup.sh"):
             self.assertTrue(ru.matches(path, tuple(self.config.harness)), path)
         cache = (ROOT / ".github/actions/cargo-cache/action.yml").read_text()
         for script in set(re.findall(r"scripts/[A-Za-z0-9_.-]+", cache)):

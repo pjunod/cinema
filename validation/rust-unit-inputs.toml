@@ -44,6 +44,7 @@ harness = [
     ".forgejo/workflows/compile.yml",
     ".github/actions/ffmpeg/**",
     ".github/actions/rust-native-deps/**",
+    ".github/actions/rust-toolchain/**",
     # Run before the tests are built, in the archive job and the development
     # check, so they can change what the tests are: the Cargo cache action and
     # every script it or the build step runs.

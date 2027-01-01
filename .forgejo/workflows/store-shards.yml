@@ -146,10 +146,13 @@ jobs:
           persist-credentials: false
           # store_shard binds receipts to HEAD's commit and tree only, and the
           # binary carries its fixtures, so a shard needs only `validation/`
-          # checked out, from a blobless, single-commit fetch.
+          # checked out, from a blobless, single-commit fetch. Coverage also
+          # runs the toolchain action; rust-toolchain.toml is at the root.
           fetch-depth: 1
           filter: blob:none
-          sparse-checkout: validation
+          sparse-checkout: |
+            validation
+            .github/actions/rust-toolchain
       - name: Fetch the shared Store test binary
         id: build_store_binary
         if: needs.build.result == 'success'
@@ -170,7 +173,7 @@ jobs:
           chmod 0755 store-contract-export/store_contract
       - name: Install matching LLVM report tools
         if: inputs.measure-coverage && steps.build_store_binary.outcome == 'success'
-        uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        uses: ./.github/actions/rust-toolchain
         with:
           components: llvm-tools-preview
       - name: Prepare a fresh Store profile directory
@@ -293,7 +296,7 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-toolchain
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:

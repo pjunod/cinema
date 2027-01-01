@@ -469,10 +469,10 @@ test deliberately_skipped ... ignored
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         proof.selected_preflight_projection(raw)
         before, coverage = raw.split(b'\n  rust_coverage:\n', 1)
-        action = b'https://github.com/dtolnay/rust-toolchain@'
+        action = b'uses: ./.github/actions/rust-toolchain\n'
         setup = coverage.split(b'      - id: cargo-cache', 1)[0]
         self.assertEqual(setup.count(action), 1)
-        changed = coverage.replace(action, action + b'0', 1)
+        changed = coverage.replace(action, action + b'        with:\n          components: llvm-tools-preview\n', 1)
         # A coverage run never supplies native passes (authenticate_native_inputs).
         self.assert_independent_change(raw, before + b'\n  rust_coverage:\n' + changed)
 
