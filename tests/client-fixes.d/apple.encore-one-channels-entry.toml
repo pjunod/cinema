@@ -1,0 +1,18 @@
+# Make channel told a page that did not exist yet, and its editor never opened. The same
+# commit keeps a pause made during a channel join: testAPauseDuringAJoinHoldsWhenThePictureArrives.
+[[fixes]]
+id = "apple.make-channel-waits-for-its-page"
+commits = ["c54591148b703f07a8bc75a468cbc9f5381832a7"]
+source = "clients/apple/Sources/HomeView.swift"
+source_anchor = "remoteNavigation.requestedChannelSeed = seed"
+test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
+test_anchor = "func testMakeChannelOpensTheEditorForTheTitle()"
+
+# Picking another library in Meridian's side panel on Apple TV left the remote on the panel's button.
+[[fixes]]
+id = "apple.meridian-panel-source-takes-focus"
+commits = ["c4c0e8a423c2f868742c64a08f821e54f389045c"]
+source = "clients/apple/Sources/HomeView.swift"
+source_anchor = "// Also for the same tab: its first page may have changed, and the side"
+test = "clients/apple/UITests/TVMeridianNavigationTests.swift"
+test_anchor = "Changed source realizes its visible tools instead of a stale category opener"

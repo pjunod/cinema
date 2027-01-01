@@ -4633,9 +4633,13 @@ impl TranscodeManager {
             // video tone-map proof merely because its source contains HDR.
             (Encoder::Software, OutputGrade::Sdr)
         } else {
+            // Converting a text track's colours runs FFmpeg outside a shared
+            // Source's owned preparation, so its burns stay SDR.
+            let source_text_burn = source_evidence.is_some()
+                && subtitle_burn.as_ref().is_some_and(|burn| !burn.bitmap);
             self.encoder_and_grade_preferring(
                 file,
-                req.hdr10,
+                req.hdr10 && !source_text_burn,
                 target_height,
                 subtitle_burn.is_some(),
                 hwaccel,
@@ -4716,6 +4720,20 @@ impl TranscodeManager {
                 }
             }
             None => (None, None),
+        };
+        let burn_file = match (&subtitle_burn, burn_file) {
+            (Some(burn), Some(sidecar)) if !burn.bitmap && grade == OutputGrade::Hdr10 => Some(
+                crate::subtitles::hdr10_text_burn(
+                    &self.subtitle_cache,
+                    file,
+                    burn.subtitle_index,
+                    &sidecar,
+                    SESSION_START_CLASS,
+                )
+                .await
+                .map_err(|error| vod_refusal_error("vod_subtitle_burn_unavailable", error))?,
+            ),
+            (_, burn_file) => burn_file,
         };
         let software_threads = crate::vodencode::frozen_software_threads(
             &Workload::of(file, target_height),

@@ -48,6 +48,7 @@ pub(crate) use plurxd_cluster::cluster;
 #[path = "cluster/census.rs"]
 mod cluster_census;
 mod cluster_feature_facts;
+mod connection_link;
 pub(crate) use plurxd_base::delivery;
 pub(crate) use plurxd_cluster::cluster_features;
 pub(crate) use plurxd_media::decoder_health;
@@ -1289,6 +1290,12 @@ trait HttpAcceptor {
     type Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static;
 
     async fn accept(&self) -> std::io::Result<(Self::Stream, SocketAddr)>;
+
+    /// The TCP connection under an accepted stream, for listeners devices
+    /// fetch video from.
+    fn link(_stream: &Self::Stream) -> Option<connection_link::ConnectionLink> {
+        None
+    }
 }
 
 impl HttpAcceptor for tokio::net::TcpListener {
@@ -1298,6 +1305,10 @@ impl HttpAcceptor for tokio::net::TcpListener {
         let (stream, remote) = tokio::net::TcpListener::accept(self).await?;
         disable_nagle(&stream, remote);
         Ok((stream, remote))
+    }
+
+    fn link(stream: &Self::Stream) -> Option<connection_link::ConnectionLink> {
+        connection_link::ConnectionLink::open(stream)
     }
 }
 impl HttpAcceptor for plurx_core::sharing_tls::SharingTlsListener {
@@ -1406,10 +1417,15 @@ async fn serve_http_listener<A: HttpAcceptor>(
         // is private to `axum::serve`.
         let connection_cancel = SharingConnectionCancellation::new();
         let request_cancel = connection_cancel.clone();
+        let link = A::link(&stream);
+        let request_link = link.as_ref().map(connection_link::ConnectionLink::share);
         let service = tower::ServiceBuilder::new()
             .map_request(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(ConnectInfo(remote));
                 request.extensions_mut().insert(request_cancel.clone());
+                if let Some(link) = &request_link {
+                    request.extensions_mut().insert(link.clone());
+                }
                 request.map(axum::body::Body::new)
             })
             .service(app.clone());
@@ -1425,6 +1441,9 @@ async fn serve_http_listener<A: HttpAcceptor>(
             // Declared before the owned connection so unwinding also drops the
             // actual writer before signalling closure to capacity monitors.
             let _closed_after_writer = connection_cancel.writer_closure_guard();
+            // Also before the connection, so its last body can still sample
+            // the socket, and released before the closure is announced.
+            let link = link;
             let mut connection = Box::pin(connection);
             tokio::select! {
                 () = async {
@@ -1447,6 +1466,9 @@ async fn serve_http_listener<A: HttpAcceptor>(
                 result=&mut connection=> {if let Err(error)=result {tracing::debug!(%error,%remote,"HTTP connection closed with an error");}},
             }
             drop(connection);
+            if let Some(link) = link {
+                link.close();
+            }
             connection_cancel.writer_closed();
             connection_cancel.join_monitors().await;
         });

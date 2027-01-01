@@ -184,6 +184,22 @@ impl Window {
         Some(playlist)
     }
 
+    fn segment(&self, sequence: u64) -> Option<&Segment> {
+        self.segments.get(&sequence).or_else(|| {
+            self.retained
+                .get(&sequence)
+                .filter(|old| old.expires > tokio::time::Instant::now())
+                .map(|old| &old.segment)
+        })
+    }
+
+    pub(super) fn seconds(&self, role: Role, sequence: u64) -> Option<f64> {
+        self.segment(sequence).map(|segment| match role {
+            Role::Video => segment.video_seconds,
+            Role::Audio => segment.audio_seconds,
+        })
+    }
+
     pub(super) fn object(&self, role: Role, id: &str, sequence: Option<u64>) -> Option<Bytes> {
         if self.id(role) != id {
             return None;
@@ -193,19 +209,10 @@ impl Window {
                 Role::Video => self.layout.video_init.clone(),
                 Role::Audio => self.layout.audio_init.clone(),
             }),
-            Some(sequence) => self
-                .segments
-                .get(&sequence)
-                .or_else(|| {
-                    self.retained
-                        .get(&sequence)
-                        .filter(|old| old.expires > tokio::time::Instant::now())
-                        .map(|old| &old.segment)
-                })
-                .map(|segment| match role {
-                    Role::Video => segment.video.clone(),
-                    Role::Audio => segment.audio.clone(),
-                }),
+            Some(sequence) => self.segment(sequence).map(|segment| match role {
+                Role::Video => segment.video.clone(),
+                Role::Audio => segment.audio.clone(),
+            }),
         }
     }
 }

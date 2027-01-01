@@ -66,9 +66,9 @@ white and never amber. Each screen has one primary action.
 |---|---|---|
 | Google TV, Apple TV | Top tab pill, centred, floating over artwork; Settings as a round control at the trailing edge | Home · Movies · Shows · Live TV · Search |
 | Android phone | Floating bottom pill, fixed | Home · Libraries · Live TV · Search · More |
-| iPhone | Floating bottom pill, fixed; a profile button on tab roots opens Recordings, Downloads and Settings | Home · Libraries · Live TV · Channels · Search |
+| iPhone | Floating bottom pill, fixed; a profile button on tab roots opens Recordings, Downloads and Settings | Home · Libraries · Live TV · Search |
 | Android tablet | Navigation rail with a distinct icon per destination | Home · Libraries · Live TV · Recordings · Channels · Search · Downloads · Settings |
-| iPad | Top tab pill that converts to a sidebar listing destinations, each library by name, Recordings and Downloads, with Settings pinned at the bottom | Home · Libraries · Live TV · Channels |
+| iPad | Top tab pill that converts to a sidebar listing destinations, each library by name, Recordings and Downloads, with Settings pinned at the bottom | Home · Libraries · Live TV |
 
 TV tab rule: `Movies` and `Shows` are the server's one movie library and one
 show library. If the server has any other library, or any shared library,
@@ -77,6 +77,9 @@ the server has Live TV. Recordings and library channels are views inside
 Live TV (`On now · Guide · Recordings · Channels`), not tabs. The pill never
 holds more than five tabs, so it never overflows (GTV-30). The selected tab
 is filled (`raised`) as well as amber, never colour alone.
+
+On iPhone and iPad library channels are also a view inside Live TV, not a
+tab. Only a server that has them and no Live TV gives them a `Channels` tab.
 
 The phone tab bar never changes its tabs and stays visible on pushed pages
 (IOS-09, IOS-13). It floats over content, which scrolls behind it (AND-08, IOS-14). A phone in landscape keeps the
@@ -246,7 +249,7 @@ when the viewer's own server is on the version that adds `show_title`.
 
 On Android tablets the rail owns Live TV, Recordings and Channels. Each
 selects its own entry. With no rail, keep the view switcher available on
-every screen. Apple touch devices retain the Channels tab. In Live TV,
+every screen; iPhone and iPad always have it, with Channels in it. In Live TV,
 select a programme to inspect it beside the guide on a tablet. The play
 button tunes directly. Compact windows can use a sheet.
 
@@ -270,9 +273,9 @@ Rules:
   television with none says so.
 - There is no Subtitles or Audio control in full screen on Android, Google TV
   or Apple TV. iPhone and iPad list the stream's subtitle tracks under `More`.
-- On an Android phone, and on any Android screen that shows Live TV's four
-  views, the channel guide is under `More`: the `Guide` segment there is the
-  antenna's guide.
+- Wherever Live TV's four views are shown on a phone or tablet, the channel
+  guide is under `More`: the `Guide` segment there is the antenna's guide.
+  A Channels page of its own has an `On now` and `Guide` switch.
 - A playing channel stops when the app leaves the screen, as Live TV does
   (on iPhone and iPad, not while picture in picture carries it).
 

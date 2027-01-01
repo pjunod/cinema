@@ -1425,8 +1425,11 @@
     return promptUp ? "preserve_prompt" : "buffer";
   }
 
-  function subtitleBurnAction({ requiresBurn, deliveredRange = null }) {
+  // `burnKeepsHdr10`: the picture is an HDR10 encode and the server draws into
+  // it without losing the grade. A copied or original picture never qualifies.
+  function subtitleBurnAction({ requiresBurn, deliveredRange = null, burnKeepsHdr10 = false }) {
     if (!requiresBurn) return "native";
+    if (burnKeepsHdr10 && String(deliveredRange || "").toLowerCase() === "hdr10") return "burn";
     return ["dolby_vision", "hdr10", "hlg"].includes(
       String(deliveredRange || "").toLowerCase(),
     )

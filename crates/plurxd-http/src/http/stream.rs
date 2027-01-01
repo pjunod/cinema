@@ -781,6 +781,7 @@ pub(super) async fn render_caps(state: &AppState) -> playback::RenderCaps {
         // after it stopped.
         state.transcode.dv_convert_enabled().await,
         video_codec_tags_recorded(state).await,
+        state.transcode.hdr10_burn().await,
     )
 }
 
@@ -818,12 +819,14 @@ pub(super) fn render_caps_with(
     hdr10_max_height: i64,
     dolby_vision_convert: bool,
     video_codec_tags_recorded: bool,
+    hdr10_burn: bool,
 ) -> playback::RenderCaps {
     playback::RenderCaps {
         dv_strippable: state.system.dovi_rpu,
         dolby_vision_p5_render: state.system.dovi_passthrough,
         hdr10_passthrough: state.system.hdr10_passthrough,
         hdr10_max_height,
+        hdr10_burn,
         dolby_vision_convert,
         video_codec_tags_recorded,
     }
@@ -854,6 +857,13 @@ pub(super) fn render_caps_from_snapshot(
         // caller reviews a plan `render_caps` decided earlier in the same
         // request, so the two agree.
         VIDEO_CODEC_TAGS_RECORDED.load(std::sync::atomic::Ordering::Relaxed),
+        state.transcode.hdr10_burn_in_snapshot(
+            snapshot
+                .settings
+                .get(plurx_core::store::keys::HWACCEL)
+                .map(String::as_str)
+                .unwrap_or_default(),
+        ),
     )
 }
 
@@ -1035,6 +1045,15 @@ fn effective_subtitle_selection(
     }
 }
 
+/// Whether this player draws an image subtitle out of the file it is playing.
+///
+/// mpv reads PGS, VobSub, XSUB and DVB from the original file itself, so on
+/// direct play such a track costs nothing. Any other delivery has no image
+/// track to read.
+fn player_draws_images(transport: Option<&str>, method: playback::PlaybackMethod) -> bool {
+    transport == Some("mpv") && method == playback::PlaybackMethod::DirectPlay
+}
+
 fn subtitle_requires_burn_in(
     file: &MediaFile,
     selected: Option<i64>,
@@ -1068,7 +1087,8 @@ fn subtitle_requires_burn_in(
 ///   untouched.
 /// - `native` — a codec that survives WebVTT conversion, so the server can
 ///   publish it as an HLS rendition and the player renders text the server
-///   never drew.
+///   never drew. Also an image track that the player itself reads out of the
+///   original file ([`player_draws_images`]).
 /// - `sidecar` — text the server can extract but cannot publish as a
 ///   rendition: ASS/SSA and `mov_text`, whose authored positioning and
 ///   typefaces do not survive the conversion. `GET /files/{id}/subs/{i}.vtt`
@@ -1104,6 +1124,7 @@ fn subtitle_route(
     file: &MediaFile,
     selected: Option<i64>,
     overlay_enabled: bool,
+    player_draws_images: bool,
 ) -> Option<&'static str> {
     let track = selected.and_then(|index| {
         file.subtitle_streams
@@ -1113,6 +1134,7 @@ fn subtitle_route(
     Some(match subtitle_kind(&track.codec) {
         SubtitleKind::Pgs if overlay_enabled => "overlay",
         SubtitleKind::NativeText => "native",
+        SubtitleKind::Pgs | SubtitleKind::Bitmap if player_draws_images => "native",
         SubtitleKind::Text | SubtitleKind::StyledText => "sidecar",
         SubtitleKind::Pgs | SubtitleKind::Bitmap => "burn",
         SubtitleKind::Undeliverable => "unavailable",
@@ -1215,6 +1237,7 @@ fn apply_selected_subtitle(
     selected: Option<i64>,
     requires_burn_in: bool,
     base_delivered_range: &str,
+    burn_keeps_hdr10: bool,
 ) {
     if !requires_burn_in {
         return;
@@ -1233,14 +1256,21 @@ fn apply_selected_subtitle(
     // tone-mapped to SDR (for example because the display has `hdr=0`) loses
     // no dynamic range by drawing its forced PGS subtitle into that SDR
     // transcode. Looking at `file.hdr` here used to reject that valid plan.
-    if plurx_core::playback::burn_would_discard_hdr(base_delivered_range, requires_burn_in) {
+    if plurx_core::playback::burn_would_discard_hdr(
+        base_delivered_range,
+        requires_burn_in,
+        burn_keeps_hdr10,
+    ) {
         return;
     }
 
     decision.method = playback::PlaybackMethod::Transcode;
     decision.transcode_audio = true;
     decision.preserve_dolby_vision = false;
-    decision.delivered_dynamic_range = "sdr";
+    // The guard above let an HDR10 base through only when the burn keeps it.
+    if base_delivered_range != "hdr10" {
+        decision.delivered_dynamic_range = "sdr";
+    }
     decision.delivered_hdr10plus = None;
     decision
         .reasons
@@ -1697,7 +1727,12 @@ async fn decision_for_file(
     // asking what adding a burn would cost — and a plan that is already SDR
     // because of the burn answers that question with its own effect.
     let base_delivered_range = decision.delivered_dynamic_range;
-    let base_is_hdr = plurx_core::playback::burn_would_discard_hdr(base_delivered_range, true);
+    let burn_keeps_hdr10 = node.hdr10_burn
+        && decision.method == playback::PlaybackMethod::Transcode
+        && base_delivered_range == "hdr10";
+    let burn_costs_hdr =
+        plurx_core::playback::burn_would_discard_hdr(base_delivered_range, true, burn_keeps_hdr10);
+    let draws_images = player_draws_images(q.transport.as_deref(), decision.method);
     // A default nobody asked for must be one the viewer can actually see on
     // *this* delivery. The clients already refuse to auto-start a burn for a
     // non-forced track; saying it here is what stops the server proposing one
@@ -1707,22 +1742,19 @@ async fn decision_for_file(
         &file.subtitle_streams,
         &prefs,
         |track| {
-            plurx_core::tracks::deliverable_as_default(
-                &track.codec,
-                track.forced,
-                pgs_overlay,
-                base_is_hdr,
-            )
+            (draws_images && is_bitmap_subtitle(&track.codec))
+                || plurx_core::tracks::deliverable_as_default(
+                    &track.codec,
+                    track.forced,
+                    pgs_overlay,
+                    burn_costs_hdr,
+                )
         },
     )
     .subtitle_index;
     let selected_subtitle = effective_subtitle_selection(&file, q.subtitle, policy_subtitle)?;
-    let selected_subtitle_requires_burn =
-        subtitle_requires_burn_in(&file, selected_subtitle, pgs_overlay);
-    let subtitle_burn_in_blocked_by_hdr = plurx_core::playback::burn_would_discard_hdr(
-        base_delivered_range,
-        selected_subtitle_requires_burn,
-    );
+    let burn_unless_drawn = subtitle_requires_burn_in(&file, selected_subtitle, pgs_overlay);
+    let mut selected_subtitle_requires_burn = burn_unless_drawn && !draws_images;
     // Only an explicit subtitle choice may change the delivery verdict. An
     // audio-only request still echoes the effective policy subtitle below,
     // but delivery does not burn that track unless the caller chose it.
@@ -1733,6 +1765,7 @@ async fn decision_for_file(
             selected_subtitle,
             selected_subtitle_requires_burn,
             base_delivered_range,
+            burn_keeps_hdr10,
         );
     }
     // Likewise, only an explicit `audio=` may change the transport: criterion 4
@@ -1779,6 +1812,27 @@ async fn decision_for_file(
     // pictures, which the processed (re-encoded) route would replace.
     let processed_hdr10 = !q.compatible_hdr_base
         && apply_processed_hdr10(&mut decision, &file, q.caps_v2.as_ref(), dv_hdr_processing);
+    // The audio choice or the HDR processing took the original file away, and
+    // the player's own image renderer with it: the track is a burn after all.
+    let draws_images = draws_images && player_draws_images(q.transport.as_deref(), decision.method);
+    if burn_unless_drawn && !draws_images && !selected_subtitle_requires_burn {
+        selected_subtitle_requires_burn = true;
+        if q.subtitle.is_some() {
+            apply_selected_subtitle(
+                &mut decision,
+                &file,
+                selected_subtitle,
+                true,
+                base_delivered_range,
+                burn_keeps_hdr10,
+            );
+        }
+    }
+    let subtitle_burn_in_blocked_by_hdr = plurx_core::playback::burn_would_discard_hdr(
+        base_delivered_range,
+        selected_subtitle_requires_burn,
+        burn_keeps_hdr10,
+    );
     // Subtitle burn and an explicit non-default track can change the method
     // after the pure decision ran. Resolve audio again against that final
     // method. The legacy bool intentionally keeps its old compatibility
@@ -2158,6 +2212,7 @@ async fn decision_for_file(
         measured_candidate_outputs,
         file_id: id,
         vod_indexed,
+        subtitle_burn_keeps_hdr10: node.hdr10_burn,
         source: source_summary(&file, probe_json.as_deref()),
         sent_stream: direct_sent_stream(id, &delivery),
         decision,
@@ -2170,7 +2225,7 @@ async fn decision_for_file(
             subtitle_index: selected_subtitle,
             subtitle_requires_burn_in: selected_subtitle_requires_burn,
             subtitle_burn_in_blocked_by_hdr,
-            subtitle_route: subtitle_route(&file, selected_subtitle, pgs_overlay),
+            subtitle_route: subtitle_route(&file, selected_subtitle, pgs_overlay, draws_images),
         }),
         markers,
         audio_offset_ms: file.audio_offset_ms,

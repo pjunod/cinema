@@ -2643,11 +2643,21 @@ pub(crate) async fn receiver_media(
     if session_id.to_string() != session {
         return next.run(request).await;
     }
+    // The same pieces `hls::segment` marks, answered here for a shared title.
+    let piece = [".m4s", ".mp4", ".ts"]
+        .iter()
+        .any(|kind| suffix.ends_with(kind))
+        .then(|| suffix.rsplit('/').next().unwrap_or(suffix));
+    let marked = |response| match piece {
+        Some(object) => super::slow_delivery::mark(response, session, object),
+        None => response,
+    };
     // A Plex session this node owns is answered by its own media layer,
     // before Cinema's receiver actor and never by Local HLS.
     if let Some(plex) = state.sharing.plex_sessions.get(session_id) {
-        let suffix = suffix.to_owned();
-        return crate::plex_source::media::serve_public(&state, plex, &suffix, request).await;
+        return marked(
+            crate::plex_source::media::serve_public(&state, plex, suffix, request).await,
+        );
     }
     let actor = state.sharing.receiver_starts.by_session(session_id);
     if actor.is_none()
@@ -2692,7 +2702,9 @@ pub(crate) async fn receiver_media(
             // forwarded to it, or an ended one. It never reaches the Local
             // HLS handlers.
             Ok(Some(route)) if crate::plex_source::media::is_plex_route(&route) => {
-                return crate::plex_source::media::elsewhere(&state, &route, suffix, request).await;
+                return marked(
+                    crate::plex_source::media::elsewhere(&state, &route, suffix, request).await,
+                );
             }
             Ok(Some(route)) => {
                 // Only the explicit remote discriminant is inspected here;
@@ -2703,7 +2715,7 @@ pub(crate) async fn receiver_media(
                         value.get("kind").and_then(|kind| kind.as_str()) == Some("remote_source")
                     });
                 if remote {
-                    return forwarding::relay_public(state, route, request).await;
+                    return marked(forwarding::relay_public(state, route, request).await);
                 }
             }
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -2711,13 +2723,15 @@ pub(crate) async fn receiver_media(
         }
         return next.run(request).await;
     }
-    receiver_media_actor(
-        state,
-        actor.expect("actual receiver actor"),
-        suffix,
-        request,
+    marked(
+        receiver_media_actor(
+            state,
+            actor.expect("actual receiver actor"),
+            suffix,
+            request,
+        )
+        .await,
     )
-    .await
 }
 /// The Source HLS resource a viewer's public B request names.
 ///

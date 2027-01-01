@@ -22,7 +22,7 @@ pub async fn segment(
     )
     .await?
     {
-        return Ok(response);
+        return Ok(slow_delivery::mark(response, &session, &seg));
     }
     segment_local_before(
         &state,
@@ -32,6 +32,7 @@ pub async fn segment(
         request_deadline,
     )
     .await
+    .map(|response| slow_delivery::mark(response, &session, &seg))
 }
 
 /// Independently versioned family metadata; legacy start/control JSON is unchanged.
@@ -257,6 +258,7 @@ pub async fn child_segment(
     }
     let deadline = segment_request_deadline();
     let headers = RelayHeaders::from_http(&headers);
+    let name = format!("{}/{}/{}", child.role, child.kind, child.object);
     if let Some(response) = relay_if_remote(
         &state,
         &session,
@@ -268,9 +270,11 @@ pub async fn child_segment(
     )
     .await?
     {
-        return Ok(response);
+        return Ok(slow_delivery::mark(response, &session, &name));
     }
-    child_segment_local_before(&state, &session, &child, &headers, deadline).await
+    child_segment_local_before(&state, &session, &child, &headers, deadline)
+        .await
+        .map(|response| slow_delivery::mark(response, &session, &name))
 }
 
 pub(super) async fn child_segment_local_before(
@@ -1196,6 +1200,12 @@ async fn vod_segment_response_before(
     ));
     let body = resident_local_body(receiver, terminal, body_deadline);
     let mut response = Response::new(body);
+    slow_delivery::note_playing_time(
+        &mut response,
+        observed_media_duration_ms.map(u64::from),
+        len,
+        ready.len,
+    );
     *response.status_mut() = status;
     let headers_mut = response.headers_mut();
     headers_mut.insert(header::CONTENT_TYPE, content_type.parse().expect("mime"));
@@ -1718,6 +1728,7 @@ async fn segment_local_answer(
     let mut authorization = authorization;
     authorization.pin_scratch_object(total_len);
     let mut delivery = opened.delivery;
+    let segment_duration_ms = delivery.segment_duration_ms();
     delivery.expect_at_most(opened_len);
     let body_deadline = tokio::time::Instant::from_std(body_deadline_std);
     let (sender, receiver) = tokio::sync::mpsc::channel(LOCAL_MEDIA_BODY_CHANNEL_CAPACITY);
@@ -1808,6 +1819,15 @@ async fn segment_local_answer(
         // reading it into memory before the first byte goes out is an
         // allocation and a copy per request for data on its way to a socket.
         .body(resident_local_body(receiver, terminal, body_deadline))
+        .map(|mut response| {
+            slow_delivery::note_playing_time(
+                &mut response,
+                segment_duration_ms,
+                opened_len,
+                total_len,
+            );
+            response
+        })
         .map_err(|error| ApiError::Internal(error.to_string()))
 }
 

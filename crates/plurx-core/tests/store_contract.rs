@@ -34690,6 +34690,81 @@ async fn analysis_admission_rejected_force_keeps_the_other_generation() {
     .await;
 }
 
+/// A retry names the identity whose build failed. A prediction names none and
+/// leaves a finished request behind: once one had, no failed build of that
+/// film could be retried while that history was kept. Only one still at work
+/// refuses the retry, which would cancel its build.
+#[tokio::test]
+async fn analysis_finished_request_without_an_identity_does_not_refuse_a_retry() {
+    use plurx_core::error::{
+        AnalysisAdmissionRefusal::GenerationConflict, StoreError::AnalysisAdmission,
+    };
+    use plurx_core::store::NewAnalysisRequest;
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "retry-after-prediction").await;
+        let unnamed = NewAnalysisRequest {
+            request_id: "unnamed".into(),
+            file_id,
+            source_size: 10_000,
+            source_mtime: 1,
+            component: "fragment_index".into(),
+            pipeline_version: "engine".into(),
+            video_identity: String::new(),
+            requested_generation: "played".into(),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: "node-a".into(),
+            not_before_ms: 1,
+            created_at_ms: 1,
+        };
+        let retry = NewAnalysisRequest {
+            request_id: "retry".into(),
+            video_identity: "identity-a".into(),
+            requested_generation: "retry".into(),
+            priority: "forced".into(),
+            trigger: "admin".into(),
+            force_rebuild: true,
+            created_at_ms: 20,
+            not_before_ms: 20,
+            ..unnamed.clone()
+        };
+        store
+            .enqueue_analysis_request(&unnamed)
+            .await
+            .expect("unnamed request");
+        let running = store
+            .claim_analysis_request_compatible("node-a", Some("engine"), 10, 1_000)
+            .await
+            .expect("claim")
+            .expect("unnamed request is due");
+        assert!(
+            matches!(
+                store.enqueue_analysis_request(&retry).await,
+                Err(AnalysisAdmission(GenerationConflict))
+            ),
+            "{backend}: a retry does not cancel a request at work"
+        );
+        assert!(
+            store
+                .complete_analysis_request(&running, "published", 11)
+                .await
+                .expect("finish"),
+            "{backend}"
+        );
+        let admitted = store
+            .enqueue_analysis_request(&retry)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: retry after it finished: {error}"));
+        assert_eq!(
+            (admitted.request_id.as_str(), admitted.state.as_str()),
+            ("retry", "queued"),
+            "{backend}"
+        );
+    })
+    .await;
+}
+
 /// A single replicated fixture write fills the queue, so this test exercises
 /// the real transaction and leader reads without thousands of setup commits.
 #[cfg(feature = "hiqlite-contract-tests")]
