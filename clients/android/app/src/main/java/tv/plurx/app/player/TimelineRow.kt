@@ -69,6 +69,8 @@ internal fun TimelineRow(
     tip: Boolean = true,
     /** The time left at the end instead of the length, and a thumb only while the bar has focus. */
     countsDown: Boolean = false,
+    /** A stretch of the title drawn as its own segment: what a subtitle replay is replaying. */
+    marked: LongRange? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
     val shownMs = pendingMs ?: positionMs
@@ -139,6 +141,16 @@ internal fun TimelineRow(
                     topLeft = Offset(0f, trackTop),
                     size = Size(size.width, trackHeight),
                 )
+                // Taller than the bar, so the whole stretch shows once the elapsed part runs through it.
+                marked?.takeIf { safeDuration > 0L }?.let { stretch ->
+                    val from = size.width * stretch.first.coerceIn(0L, safeDuration) / safeDuration
+                    val to = size.width * stretch.last.coerceIn(0L, safeDuration) / safeDuration
+                    drawRoundRect(
+                        color = Color.White.copy(alpha = 0.7f),
+                        topLeft = Offset(from, trackTop - trackHeight / 2f),
+                        size = Size((to - from).coerceAtLeast(trackHeight), trackHeight * 2f),
+                    )
+                }
                 drawRoundRect(
                     color = accent,
                     topLeft = Offset(0f, trackTop),

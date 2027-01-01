@@ -19,6 +19,7 @@ enum PlayerContractInput: String, CaseIterable {
     case up
     case down
     case select
+    case selectHold = "select_hold"
     case back
     case playPause = "play_pause"
     case skipBack = "skip_back"
@@ -35,6 +36,7 @@ enum PlayerInputOutcome: String, CaseIterable {
     case activate
     case togglePlay = "toggle_play"
     case skip
+    case replay
     case preview
     case commit
     case cancel
@@ -111,6 +113,7 @@ enum PlayerInputRouting {
         case .hidden:
             switch input {
             case .left, .right, .up, .down, .select, .tapSurface: .reveal
+            case .selectHold: .replay
             case .back: .exit
             case .playPause: .togglePlay
             case .skipBack, .skipForward: .skip
@@ -120,6 +123,7 @@ enum PlayerInputRouting {
             switch input {
             case .left, .right, .up, .down: .focusRow
             case .select: .activate
+            case .selectHold: .replay
             case .back: .hide
             case .playPause: .togglePlay
             case .skipBack, .skipForward: .skip
@@ -132,6 +136,7 @@ enum PlayerInputRouting {
             case .up: .focusMarkerOrIgnore
             case .down: .focusTransport
             case .select, .playPause: .togglePlay
+            case .selectHold: .replay
             case .back, .idle: .hide
             case .skipBack, .skipForward: .skip
             case .tapSurface: .ignore
@@ -144,12 +149,12 @@ enum PlayerInputRouting {
             case .select: .commit
             case .back: .cancel
             case .playPause: .commitThenTogglePlay
-            case .skipBack, .skipForward, .tapSurface, .idle: .ignore
+            case .selectHold, .skipBack, .skipForward, .tapSurface, .idle: .ignore
             }
         case .menu:
             switch input {
             case .left, .right, .up, .down: .menuFocus
-            case .select: .activate
+            case .select, .selectHold: .activate
             case .back, .tapSurface: .closeMenu
             case .playPause: .togglePlay
             case .skipBack, .skipForward, .idle: .ignore
@@ -157,7 +162,7 @@ enum PlayerInputRouting {
         case .info:
             switch input {
             case .left, .right, .up, .down: .menuFocus
-            case .select: .activate
+            case .select, .selectHold: .activate
             case .back, .tapSurface: .closeInfo
             case .playPause: .togglePlay
             case .skipBack, .skipForward, .idle: .ignore
@@ -165,7 +170,7 @@ enum PlayerInputRouting {
         case .failed:
             switch input {
             case .left, .right: .focusRow
-            case .select: .activate
+            case .select, .selectHold: .activate
             case .back: .exit
             case .up, .down, .playPause, .skipBack, .skipForward, .tapSurface, .idle: .ignore
             }
@@ -183,7 +188,7 @@ enum PlayerInputRouting {
             case .playPause: .togglePlay
             case .skipBack, .skipForward: .skip
             case .tapSurface: .toggleChrome
-            case .left, .right, .up, .down, .select, .idle: .ignore
+            case .left, .right, .up, .down, .select, .selectHold, .idle: .ignore
             }
         case .transport:
             switch input {
@@ -192,7 +197,7 @@ enum PlayerInputRouting {
             case .playPause: .togglePlay
             case .skipBack, .skipForward: .skip
             case .tapSurface: .toggleChrome
-            case .left, .right, .up, .down: .ignore
+            case .selectHold, .left, .right, .up, .down: .ignore
             }
         case .timeline:
             switch input {
@@ -200,34 +205,34 @@ enum PlayerInputRouting {
             case .playPause: .togglePlay
             case .skipBack, .skipForward: .skip
             case .tapSurface: .toggleChrome
-            case .left, .right, .up, .down, .select: .ignore
+            case .left, .right, .up, .down, .select, .selectHold: .ignore
             }
         case .scrub:
             switch input {
             case .select: .commit
             case .back: .cancel
             case .playPause: .commitThenTogglePlay
-            case .left, .right, .up, .down, .skipBack, .skipForward, .tapSurface, .idle: .ignore
+            case .selectHold, .left, .right, .up, .down, .skipBack, .skipForward, .tapSurface, .idle: .ignore
             }
         case .menu:
             switch input {
             case .select: .activate
             case .back, .tapSurface: .closeMenu
             case .playPause: .togglePlay
-            case .left, .right, .up, .down, .skipBack, .skipForward, .idle: .ignore
+            case .selectHold, .left, .right, .up, .down, .skipBack, .skipForward, .idle: .ignore
             }
         case .info:
             switch input {
             case .select: .activate
             case .back, .tapSurface: .closeInfo
             case .playPause: .togglePlay
-            case .left, .right, .up, .down, .skipBack, .skipForward, .idle: .ignore
+            case .selectHold, .left, .right, .up, .down, .skipBack, .skipForward, .idle: .ignore
             }
         case .failed:
             switch input {
             case .select: .activate
             case .back: .exit
-            case .left, .right, .up, .down, .playPause, .skipBack, .skipForward, .tapSurface, .idle: .ignore
+            case .selectHold, .left, .right, .up, .down, .playPause, .skipBack, .skipForward, .tapSurface, .idle: .ignore
             }
         }
     }
