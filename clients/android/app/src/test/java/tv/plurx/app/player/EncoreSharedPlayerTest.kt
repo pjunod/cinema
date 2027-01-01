@@ -283,6 +283,10 @@ class EncoreSharedPlayerTest {
         until("reconnecting banner") { rig.shows(text) }
         assertTrue(requested)
         assertFalse(rig.shows("Try again"))
+        if (touch) {
+            reveal(touch = true)
+            assertTrue("the reconnecting banner clears the heading", pill(text).top > pill("From Juniper").bottom)
+        }
         keep("reconnecting-${appearance.name.lowercase()}", still = true)
         compose.runOnIdle { controller.owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(200, null)) }
         until("banner clears") { !rig.shows(text) }

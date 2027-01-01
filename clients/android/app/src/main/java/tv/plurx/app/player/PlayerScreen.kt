@@ -2904,7 +2904,7 @@ internal fun Controls(
     val aboutWords = about?.let { EncorePlayerAbout.text(title, subtitle, releaseDate, durationMs, overview) }
     if (LocalEncoreTv.current) {
         EncorePlayerChrome(
-            title = title, subtitle = subtitle, releaseDate = releaseDate, durationMs = durationMs,
+            bounds = encoreBounds, title = title, subtitle = subtitle, releaseDate = releaseDate, durationMs = durationMs,
             facts = mediaFacts, method = playbackMethod, reasons = playbackReasons, enhancement = enhancementStatus?.chipWord, from = from,
             markerAvailable = markerAvailable, onMarkerSlot = onMarkerSlot, replayHint = replayHint,
             timeline = { Timeline(24.dp) }, buttons = { Buttons() },

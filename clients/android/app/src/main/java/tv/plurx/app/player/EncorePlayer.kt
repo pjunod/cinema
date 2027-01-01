@@ -202,6 +202,7 @@ internal fun EncorePlayerChrome(
     aboutOpen: Boolean = false,
     /** The About handle and its shelf, under the controls. */
     about: (@Composable () -> Unit)? = null,
+    bounds: EncoreTransportBounds? = null,
     options: @Composable RowScope.() -> Unit,
 ) = OverPicture {
     val scrim = MaterialTheme.colorScheme.scrim
@@ -209,7 +210,10 @@ internal fun EncorePlayerChrome(
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxWidth().height(170.dp).background(Brush.verticalGradient(listOf(scrim.copy(alpha = 0.82f), Color.Transparent))))
         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(shade).background(Brush.verticalGradient(0f to Color.Transparent, 0.6f to scrim.copy(alpha = 0.7f), 1f to scrim.copy(alpha = 0.92f))))
-        EncorePlayerTitle(title, subtitle, releaseDate, durationMs, facts, method, reasons, enhancement, from, Modifier.padding(horizontal = EncoreTvEdge).padding(top = EncoreTvBottom))
+        val density = LocalDensity.current
+        EncorePlayerTitle(title, subtitle, releaseDate, durationMs, facts, method, reasons, enhancement, from,
+            Modifier.onGloballyPositioned { bounds?.headingHeight = with(density) { it.size.height.toDp() } }
+                .padding(horizontal = EncoreTvEdge).padding(top = EncoreTvBottom))
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = EncoreTvEdge).padding(bottom = EncoreTvBottom + 3.dp)) {
             // The skip offer's own row, and its place when it is made with the controls hidden (see Controls).
             val density = LocalDensity.current
@@ -861,7 +865,8 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             onSettings = { panel = PlayerControlId.Settings }, onInfo = null, onPip = null,
             about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { seekTo(0L) }, onTouched = ::poke, onHeld = { aboutHeld = it }),
         )
-        if (reconnecting) SharedReconnectBanner(serverName, Modifier.align(Alignment.TopCenter))
+        if (reconnecting) SharedReconnectBanner(serverName, Modifier.align(Alignment.TopCenter)
+            .padding(top = if (controlsShown) transportBounds.headingHeight else 0.dp))
         // Something asked for was refused; what was playing still is.
         failure?.let { refused ->
             LaunchedEffect(refused) { delay(SHARED_NOTICE_MS); owner.failure.compareAndSet(refused, null) }
