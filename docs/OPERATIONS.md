@@ -2450,7 +2450,7 @@ the target must apply and hash the seeded image exactly, then complete one
 unmeasured recovery warmup cycle so lazy transport and database resources
 exist. Baseline and post-cycle counts need two identical idle samples three
 seconds apart, or five that differ only in threads, recorded at each node's
-lowest; active snapshot work resets that proof. Every post-cycle sample must
+recent lowest; active snapshot work resets that proof. Every post-cycle sample must
 return to the fixed warmed baseline within one 60-second cleanup horizon.
 The summary records the worst recovery, transfer, and install duration for each
 role. Do not accept an artifact if its build SHA differs from the candidate,

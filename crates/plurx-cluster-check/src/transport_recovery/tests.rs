@@ -2217,13 +2217,47 @@ fn settle(samples: &[(Option<u64>, NodeCounts)]) -> Option<(usize, NodeCounts, u
 }
 
 #[test]
-fn identical_samples_settle_at_once_on_the_lowest_threads_of_the_run() {
+fn identical_samples_settle_at_once_on_what_they_read() {
     let at = |threads| (Some(1), vec![resource_counts(2, threads, 9, 10)]);
     // Node 2 in cycle 4 of CI run 23364 read 12, 13, 10, 10.
     assert_eq!(
         settle(&[at(12), at(13), at(10), at(10)]),
         Some((4, vec![resource_counts(2, 10, 9, 10)], 1))
     );
+    // Threads that block after the first idle sample are still counted.
+    assert_eq!(
+        settle(&[at(10), at(13), at(13)]),
+        Some((3, vec![resource_counts(2, 13, 9, 10)], 1))
+    );
+}
+
+/// Node 1 flickers, so only the five-sample rule can settle these. Threads that
+/// block while node 4 settles must not be hidden behind a lower, older count.
+#[test]
+fn threads_that_rise_while_settling_are_counted() {
+    for (read, recorded) in [
+        ([10, 11, 12, 13, 14], 12),
+        ([13, 12, 13, 14, 15], 13),
+        ([10, 11, 11, 11, 11], 11),
+        ([11, 10, 11, 10, 11], 10),
+    ] {
+        let samples = read
+            .iter()
+            .zip([13, 14, 13, 14, 13])
+            .map(|(&threads, flickering)| {
+                let nodes = vec![
+                    resource_counts(1, flickering, 19, 40),
+                    resource_counts(4, threads, 8, 7),
+                ];
+                (Some(1), nodes)
+            })
+            .collect::<Vec<_>>();
+        let floor = vec![
+            resource_counts(1, 13, 19, 40),
+            resource_counts(4, recorded, 8, 7),
+        ];
+        assert_eq!(settle(&samples), Some((5, floor, 1)), "{read:?}");
+    }
 }
 
 /// Cycle 9 of CI run 23364: every count but threads had settled, and the
