@@ -115,8 +115,9 @@ pub fn merge_limits(
     for (party, limits) in [(Source, source), (Receiver, receiver), (Device, device)] {
         macro_rules! minimum {
             ($field:ident, $binds:expr) => {
-                if let Some(value) = limits.$field
-                    && effective.$field.is_none_or(|previous| value < previous)
+                if let Some(value) = limits
+                    .$field
+                    .filter(|v| effective.$field.is_none_or(|previous| *v < previous))
                 {
                     effective.$field = Some(value);
                     result.bound_by.$field = ($binds)(value).then_some(party);
@@ -135,7 +136,7 @@ pub fn merge_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, from_value, json};
+    use serde_json::{from_value, json, Value};
 
     fn limits(v: Value) -> SharedPlaybackLimits {
         from_value(v).unwrap()
