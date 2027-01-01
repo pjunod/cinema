@@ -584,6 +584,45 @@ mod tests {
         assert!(!conclusive.to_json().contains("reader"));
     }
 
+    /// A Linux rolling start plans from a probe it has just taken, which has
+    /// no census in it. The catalog's record still reaches the copy.
+    #[test]
+    fn a_copy_planned_from_a_fresh_probe_keeps_the_recorded_verdict() {
+        use super::super::CopyVideoOptions;
+        let file = hevc();
+        let fresh = r#"{"streams":[{"codec_type":"video","codec_name":"hevc"}]}"#;
+        let record =
+            |observed| probe_with(&Census::from_observations(&file, &seen([observed]), true));
+        let varying = record(InBandParameterSets::DifferFromSampleEntry);
+        let constant = record(InBandParameterSets::MatchSampleEntry);
+        let options = CopyVideoOptions::from_probe(&file, Some(fresh), true, false)
+            .with_parameter_set_retention(true);
+        assert!(!options.hevc_parameter_sets_vary());
+
+        let recorded = options.with_rolling_census(&file, Some(&varying));
+        assert!(recorded.hevc_parameter_sets_vary());
+        assert_eq!(options.with_rolling_census(&file, Some(&constant)), options);
+        assert_eq!(options.with_rolling_census(&file, None), options);
+
+        // With no record for this revision the start does not wait for one, so
+        // the copy is written as if the film varied.
+        let mut replaced = file.clone();
+        replaced.mtime += 1;
+        assert!(options
+            .with_rolling_census(&replaced, Some(&constant))
+            .hevc_parameter_sets_vary());
+        assert!(options
+            .with_rolling_census(&file, Some(fresh))
+            .hevc_parameter_sets_vary());
+
+        // A run that could not tell keeps the historical decision.
+        let inconclusive = probe_with(&Census::from_observations(&file, &[], false));
+        assert_eq!(
+            options.with_rolling_census(&file, Some(&inconclusive)),
+            options
+        );
+    }
+
     #[test]
     fn a_record_counts_only_for_the_revision_it_measured() {
         let file = hevc();

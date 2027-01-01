@@ -2140,8 +2140,12 @@ impl Session {
         clock.next_publish_at = (!end_list).then(|| available_at + ROLLING_PUBLICATION_TARGET);
         clock.hard_deadline = (!end_list).then(|| available_at + ROLLING_PUBLICATION_HARD);
         let carried_surplus_ms = clock.carried_surplus_ms;
+        let after_first_publication = clock.after_first_publication.take();
         drop(clock);
         self.control.request_flow();
+        if let Some(work) = after_first_publication {
+            tokio::spawn(work);
+        }
         if let (Some(publication), Some(context)) =
             (first_publication, self.retirement_context.as_ref())
         {
@@ -2232,6 +2236,20 @@ impl Session {
             }
         };
         Ok(bytes)
+    }
+
+    /// Run `work` once this session's first playlist is out: now if it is.
+    pub(super) async fn after_first_publication(
+        &self,
+        work: futures_util::future::BoxFuture<'static, ()>,
+    ) {
+        let mut clock = self.publication.lock().await;
+        if clock.has_published {
+            drop(clock);
+            tokio::spawn(work);
+        } else {
+            clock.after_first_publication = Some(work);
+        }
     }
 
     pub(super) async fn served_playlist(&self, producer_attempt: u64) -> Option<Arc<[u8]>> {

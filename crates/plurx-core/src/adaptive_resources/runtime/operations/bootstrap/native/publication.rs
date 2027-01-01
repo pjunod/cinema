@@ -2,11 +2,20 @@
 //! Nothing exported here is a receipt constructor or a pathname fallback.
 use super::*;
 use crate::fs_secure::publication::{ExpectedPublishedObject, PublicationIo, PublicationRequest};
-use sha2::{Digest, Sha256};
 use v2::scratch::{
     AssetEventV1, AssetIoV1, AssetObservationV1, FileObservedV1, FileSlotId, NativeOutcomeV1,
     OutputKey,
 };
+
+/// The journal's note of what one published object held.
+///
+/// It is a record, not a proof: the journal requires some text and nothing
+/// compares it with the bytes later. It is computed on the producer's own task
+/// for every segment, so it has to cost less than the copy it describes. A
+/// SHA-256 here took most of the server's share of a 4K start.
+fn content_binding(payload: &[u8]) -> String {
+    format!("crc32:{:08x}:{}", crc32fast::hash(payload), payload.len())
+}
 
 pub(in crate::adaptive_resources::runtime::operations) struct Publication {
     io_id: v2::Id,
@@ -393,7 +402,7 @@ impl NodeResourceRuntime {
             OutputKey::EncodedProcessMetadata => "encoded-process".to_owned(),
             OutputKey::CompleteArtifactManifest => "complete-v1.json".to_owned(),
         };
-        let content_binding = format!("sha256:{:x}", Sha256::digest(payload.as_slice()));
+        let content_binding = content_binding(payload.as_slice());
         let metadata = output.is_fixed_metadata();
         let validated = if matches!(output, OutputKey::Playlist) {
             if let Some((_, old)) = prior_playlist {
@@ -911,3 +920,15 @@ pub(in crate::adaptive_resources::runtime::operations) fn queue_output_change(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod content_binding_tests {
+    #[test]
+    fn a_published_object_is_noted_by_checksum_and_length() {
+        assert_eq!(super::content_binding(b"123456789"), "crc32:cbf43926:9");
+        assert_ne!(
+            super::content_binding(b"segment a"),
+            super::content_binding(b"segment b")
+        );
+    }
+}

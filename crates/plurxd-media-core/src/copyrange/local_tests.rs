@@ -895,6 +895,117 @@ mod engine {
         assert!(!payload.exists(), "the rolling session retires its range");
     }
 
+    /// A film served without its Dolby Vision layers loses them in a range as
+    /// it does in the rolling copy, whose own reader drops them. A range has
+    /// no such reader: what it serves would keep them, and differ from what
+    /// it measures.
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires the Linux FFmpeg fixture")]
+    #[tokio::test]
+    async fn a_local_range_strips_the_layers_a_rolling_copy_would_drop() {
+        use crate::transcode::{
+            attach_test_local_rolling_range, SessionRecoveryIdentity, TranscodeManager,
+        };
+
+        plurx_core::testfixtures::require_ffmpeg();
+        let title = crate::test_tempdir().expect("title");
+        let (vector, path) = (
+            title.path().join("vector.mp4"),
+            title.path().join("title.mp4"),
+        );
+        let bytes = plurx_core::testfixtures::synthetic_dv_vector("p7-fel");
+        std::fs::write(&vector, bytes).expect("the vector");
+        // Without in-band parameter sets: FFmpeg's strip deletes those of an
+        // `hvc1` copy after the packet clock counted them, and a range
+        // declines such a film for the rolling copy.
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&vector)
+            .args(["-c", "copy", "-tag:v", "hvc1"])
+            .args(["-bsf:v", "filter_units=remove_types=32-34"])
+            .args(["-movflags", "frag_keyframe+empty_moov+default_base_moof"])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg runs");
+        assert!(made.success());
+        let source = std::fs::read(&path).expect("the title");
+        let mut fixture = Session::on(&path, 248).await;
+        fixture.file.hdr = Some("dolby_vision".to_owned());
+        fixture.file.bit_depth = Some(10);
+        fixture.file.video_profile = Some("Main 10".to_owned());
+        fixture.file.container = Some("mp4".to_owned());
+        let video = plurxd_media::copyseg::rolling_copy_video_options(
+            &fixture.file,
+            None,
+            true,
+            false,
+            false,
+        );
+        assert!(video.drops_dolby_vision_after_mux(&fixture.file));
+        let manager = Arc::new(
+            TranscodeManager::new(
+                Arc::clone(&fixture.store),
+                fixture.work.path().to_owned(),
+                plurx_core::transcode::EncoderCaps::default(),
+                plurx_core::transcode::Pipeline::Cpu,
+            )
+            .with_source_identity(NODE.into(), fixture.identity.boot_id)
+            .with_copy_observation_dir(Some(fixture.observation_root.clone())),
+        );
+        let recovery = SessionRecoveryIdentity {
+            principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 7 },
+            incarnation_id: uuid::Uuid::new_v4().to_string(),
+            recovery_epoch: String::new(),
+        };
+        let started = within(attach_test_local_rolling_range(
+            &manager,
+            &fixture.file,
+            video,
+            0.0,
+            &recovery,
+        ))
+        .await
+        .expect("local attachment is bounded")
+        .expect("registration")
+        .expect("the local range serves");
+        let playlist = manager
+            .playlist(&started.session_id)
+            .await
+            .expect("EVENT playlist");
+        let payload = fixture
+            .work
+            .path()
+            .join("local-copy-ranges")
+            .join(&started.session_id);
+        // The one generation's own directory.
+        let payload = std::fs::read_dir(&payload)
+            .expect("the session's directory")
+            .map(|entry| entry.expect("an entry").path())
+            .find(|path| path.join("init.mp4").is_file())
+            .expect("a generation with its init");
+        let mut served = std::fs::read(payload.join("init.mp4")).expect("the init");
+        for name in advertised(&playlist) {
+            served.extend(std::fs::read(payload.join(name)).expect("a segment"));
+        }
+        assert!(
+            manager
+                .stop_session(&started.session_id, "client_released")
+                .await
+        );
+        released(&fixture.store).await;
+
+        let kinds = |stream: &[u8]| -> Vec<u8> {
+            crate::copyseg::tests::video_nals(stream)
+                .iter()
+                .map(|nal| (nal[0] >> 1) & 63)
+                .collect()
+        };
+        let pictures = |kinds: &[u8]| kinds.iter().filter(|kind| **kind < 32).count();
+        let (before, after) = (kinds(&source), kinds(&served));
+        assert!(before.iter().any(|kind| matches!(kind, 62 | 63)));
+        assert!(after.iter().all(|kind| !matches!(kind, 62 | 63)));
+        assert_eq!(pictures(&after), pictures(&before));
+    }
+
     /// A resumed range keeps the source's clock, so its captions are mapped
     /// onto its landing. Mapped onto zero they would be early by the whole
     /// seek, and never show.

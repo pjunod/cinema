@@ -58,12 +58,41 @@ any in-band parameter set disagrees with the `hvcC`. The daemon measures it
 (`plurxd::hevc_census`) by copying seven single keyframes spread over the film
 — about a second on a cold NAS-mounted 2160p film — and grafts the record onto
 the file's stored probe JSON under `plurx_hevc_parameter_sets`, fenced to the
-file's size and mtime. It runs on the playback copy decision path the first
-time a file without a current record is played as a copy; encodes, direct
+file's size and mtime. It runs the first time a file without a current record
+is played as a copy (see "A first play does not wait" below); encodes, direct
 plays and background index discovery do not measure, so the library is never
 swept. A run in which any sample failed or overran can record a disagreement
 it saw but never agreement; otherwise it records an `inconclusive` verdict
 against the same revision and the copy keeps the historical behaviour.
+
+**A first play does not wait.** Until 2026-12-30 the playback decision, the
+VOD create and the rolling start each waited for the census, 1.7 s in one
+Linux run of a full 4K film. Now a start whose file has no record, on a node
+that holds no index for it, goes ahead without one:
+
+- The decision answers that no index exists. The VOD create refuses as
+  `vod_index_pending` before any index lookup or demand, because both name a
+  recipe the census decides, and the rolling copy takes over.
+- The rolling copy writes sets into bare keyframes from the first one, as for
+  a `varying` title. For a title that proves `constant` these are repeats of
+  its record.
+- Once that session's first playlist is out, it measures the revision and then
+  files the index demand with the measured recipe
+  (`measure_after_first_publication`). The samples run one at a time as
+  background work, because the viewer's copy is reading the same file. A
+  session that never publishes, or a run that leaves no record, files no
+  demand; the next start measures.
+- A prepared FEL opening is compared byte for byte with the rolling copy, so
+  its preparation measures first and writes sets by the same rule.
+- A start that could open a local copy range does so only for a film with a
+  record that does not say `varying`. A range ends where the configuration
+  changes, so an unmeasured film's first play stays on the rolling copy.
+
+A start still waits when nothing can take over from it: a VOD-only request,
+live recovery switched off, a restored split layout. It also waits when this
+node holds an index but the record is missing, to find that index again. An
+index that exists only on another node, with the record lost, is missed for
+one play.
 
 **A shared copy does not play a varying title.** Since 2026-12-25 every shared
 video copy is a bounded range, whose source tap ends the copy as
@@ -255,11 +284,15 @@ whose sets never change, or whose keyframes all carry them, keeps its bytes.
   change. If it runs out, the indexer returns Unsupported before recording
   another change.
 - **Rolling.** The copy follows the sets as it reads (`HevcActiveSets`). With a
-  `varying` census it writes them from the first keyframe; without one, once
-  the stream has shown a change, because a title that never repeats its sets
-  usually never changes them. Without a census, bare keyframes before the first
+  `varying` census, or none yet, it writes them from the first keyframe. With
+  a `constant` or `inconclusive` one it does so once the stream has shown a
+  change, because a title that never repeats its sets usually never changes
+  them. If an `inconclusive` title does change, bare keyframes before the first
   change have already been served without sets, so a seek back to one after
   playing past the change decodes with the later PPS until the index exists.
+  A Linux start plans from a probe it takes of the source itself, which has no
+  census in it, so it reads the record from the stored probe. Until 2026-12-30
+  it did not, and copied a `varying` title as an unmeasured one.
 - **Not covered: a rolling start past the last change.** Such a copy never
   reads the definition in force, and the sample entry's may be stale. Only
   reading the film from its start would tell, which is what the index pass

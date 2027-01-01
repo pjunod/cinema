@@ -23939,6 +23939,209 @@ async fn the_shipped_default_answers_an_index_refusal_with_the_retained_engine()
         .await;
 }
 
+/// The first play of an unindexed HEVC film: neither the decision nor the
+/// create opens it for the parameter-set census, the rolling copy serves it,
+/// and the census is recorded once that session has published.
+#[tokio::test]
+async fn a_first_hevc_play_starts_before_its_census_and_records_it_after() {
+    use plurx_core::domain::ProbeResult;
+    use plurx_core::transcode::hevc_census;
+
+    crate::transcode::require_ffmpeg();
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let s = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(s.file)
+        .await
+        .expect("file read")
+        .expect("file");
+    let made = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=20",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=20"])
+        .args([
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .args(["-x265-params", "keyint=24:min-keyint=24:log-level=error"])
+        .args(["-c:a", "aac", "-shortest", "-f", "matroska"])
+        .arg(&file.path)
+        .status()
+        .expect("ffmpeg");
+    assert!(made.success(), "the HEVC fixture encodes");
+    let held = std::fs::File::open(&file.path).expect("held fixture source");
+    let raw_json = crate::ffmpeg::held_source_probe_json(
+        &held,
+        crate::process_control::ChildWork::background("test fixture probe"),
+    )
+    .await
+    .expect("fixture probe");
+    let metadata = std::fs::metadata(&file.path).expect("fixture metadata");
+    let mtime = metadata
+        .modified()
+        .expect("fixture mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("fixture after Unix epoch")
+        .as_secs() as i64;
+    state
+        .store
+        .upsert_file(
+            file.item_id,
+            &file.path.to_string_lossy(),
+            metadata.len() as i64,
+            mtime,
+            &ProbeResult {
+                duration_ms: Some(20_000),
+                container: Some("mkv".into()),
+                video_codec: Some("hevc".into()),
+                width: Some(320),
+                height: Some(180),
+                audio_streams: file.audio_streams.clone(),
+                raw_json: Some(raw_json),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("refresh fixture probe");
+    let file = state
+        .store
+        .get_file(s.file)
+        .await
+        .expect("file read")
+        .expect("file");
+    let recorded = || async {
+        let probe = state
+            .store
+            .get_file_probe_json(s.file)
+            .await
+            .expect("probe read");
+        hevc_census::stored(&file, probe.as_deref())
+    };
+
+    let (status, decision) = call(
+        &app,
+        get(
+            &format!(
+                "/api/v1/files/{}/decision?vcodec=h264,hevc&acodec=aac&container=mp4",
+                s.file
+            ),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["method"], "remux", "{decision}");
+    assert!(
+        recorded().await.is_none(),
+        "the decision must not wait for a census"
+    );
+
+    let (status, body) = start_recovery_copy(&app, &admin, s.file, "pb-first-hevc").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["vod"], false, "{body}");
+    assert!(
+        recorded().await.is_none(),
+        "the create must not wait for a census"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let census = loop {
+        // The player asks for its playlist, which is what publication serves.
+        let playlist = body["playlist_url"].as_str().expect("playlist url");
+        let _ = app.clone().oneshot(get(playlist, Some(&admin))).await;
+        if let Some(census) = recorded().await {
+            break census;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session that published must record the census"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(census.verdict, hevc_census::Verdict::Constant);
+
+    // The fixture's keyframes are bare, so sets in the first segment are the
+    // ones an unmeasured copy writes as for a title that varies.
+    let read = |url: String| {
+        let (app, admin) = (app.clone(), admin.clone());
+        async move {
+            let response = app
+                .oneshot(get(&url, Some(&admin)))
+                .await
+                .expect("media response");
+            assert_eq!(response.status(), StatusCode::OK, "{url}");
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("media body")
+        }
+    };
+    let playlist_url = body["playlist_url"].as_str().expect("playlist url");
+    let base = playlist_url
+        .split('?')
+        .next()
+        .and_then(|path| path.rsplit_once('/'))
+        .expect("playlist path")
+        .0;
+    let resolve = |uri: &str| {
+        if uri.starts_with('/') {
+            uri.to_owned()
+        } else {
+            format!("{base}/{uri}")
+        }
+    };
+    let playlist = String::from_utf8(read(playlist_url.to_owned()).await.to_vec()).expect("utf-8");
+    let init_uri = playlist
+        .lines()
+        .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no init segment in {playlist}"));
+    let segment_uri = playlist
+        .lines()
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or_else(|| panic!("no segment in {playlist}"));
+    let mut reader = plurx_core::fmp4::FragmentReader::new();
+    reader.push(&read(resolve(init_uri)).await);
+    reader.push(&read(resolve(segment_uri)).await);
+    let mut init = None;
+    let mut first = None;
+    while let Some(unit) = reader.next_unit().expect("served fragments parse") {
+        match unit {
+            plurx_core::fmp4::Unit::Init(read) => init = Some(read),
+            plurx_core::fmp4::Unit::Fragment(read) => {
+                first = Some(read);
+                break;
+            }
+            plurx_core::fmp4::Unit::Trailer => break,
+        }
+    }
+    assert!(
+        plurx_core::fmp4::carries_in_band_parameter_sets(
+            &init.expect("init"),
+            &first.expect("first fragment")
+        ),
+        "an unmeasured copy writes its sets into a bare keyframe"
+    );
+
+    state
+        .transcode
+        .stop_session(
+            body["session_id"].as_str().expect("session id"),
+            "test cleanup",
+        )
+        .await;
+}
+
 /// S-05: with VOD switched off (`playback.vod_presentation=0`) the
 /// rolling engine is the only presentation left, so an ordinary create
 /// is served by it and attributed to `vod_disabled`. The surface

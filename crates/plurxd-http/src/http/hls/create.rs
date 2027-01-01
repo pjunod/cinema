@@ -4847,17 +4847,11 @@ pub(super) async fn validate_hevc_copy_transport(
     {
         return Ok(());
     }
-    // The create's plan read this revision's probe with the file (D3b).
+    // The create's plan read this revision's probe with the file (D3b). The
+    // sample entry follows from the probe's own facts, never from the census.
     let probe_json = match plan.and_then(|plan| plan.probe_for(source)) {
-        Some(probe) => {
-            crate::hevc_census::probe_json_for_copy_from(
-                state.store.as_ref(),
-                source,
-                probe.map(str::to_owned),
-            )
-            .await?
-        }
-        None => crate::hevc_census::probe_json_for_copy(state.store.as_ref(), source).await?,
+        Some(probe) => probe.map(str::to_owned),
+        None => state.store.get_file_probe_json(source.id).await?,
     };
     validate_hevc_copy_transport_from_probe(source, caps, request, probe_json.as_deref())
 }

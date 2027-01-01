@@ -2222,6 +2222,72 @@ where
     rewrite_timed_video_samples(fragment, tracks, video_track, |sample, _| rewrite(sample))
 }
 
+/// Drop the Dolby Vision RPU and enhancement-layer units (HEVC types 62 and
+/// 63) from one fragment. Every other unit keeps its bytes and its order, the
+/// in-band parameter sets included.
+///
+/// This is `dovi_rpu=strip=1,filter_units=remove_types=62-63` without the
+/// parse FFmpeg does for it.
+///
+/// One damaged picture must not end a film: FFmpeg's filter discards it and
+/// carries on. Here a sample whose lengths do not add up keeps the units before
+/// the damage, and the unreadable rest is dropped, since it could hold a layer.
+/// A sample left with nothing becomes an access unit delimiter, so its place in
+/// the timeline survives. Returns how many samples were damaged.
+///
+/// A sample that holds only layers means the layers were muxed as pictures of
+/// their own. `opening` refuses that as `Unsupported`, while FFmpeg's own HLS
+/// writer can still take over; later it is emptied like a damaged one.
+pub fn drop_dolby_vision_layers(
+    fragment: &mut Fragment,
+    tracks: &[Track],
+    video_track: u32,
+    nal_length_size: u8,
+    opening: bool,
+) -> Result<usize, Fmp4Error> {
+    const DELIMITER: [u8; 3] = [0x46, 0x01, 0x50];
+    let prefix = usize::from(nal_length_size);
+    if !(1..=4).contains(&prefix) {
+        return malformed("an HEVC track without a usable NAL length size");
+    }
+    let mut damaged = 0;
+    rewrite_video_samples(fragment, tracks, video_track, |sample| {
+        let mut kept = Vec::with_capacity(sample.len());
+        let mut rest = sample;
+        let mut whole = true;
+        while !rest.is_empty() {
+            let Some((length, body)) = rest.split_at_checked(prefix) else {
+                whole = false;
+                break;
+            };
+            let length = length
+                .iter()
+                .fold(0usize, |value, byte| (value << 8) | usize::from(*byte));
+            let Some(nal) = body.get(..length) else {
+                whole = false;
+                break;
+            };
+            if !matches!(hevc_nal_type(nal), Some(62 | 63)) {
+                kept.extend_from_slice(&rest[..prefix + length]);
+            }
+            rest = &body[length..];
+        }
+        damaged += usize::from(!whole);
+        if kept.is_empty() && !sample.is_empty() {
+            if whole && opening {
+                return Err(Fmp4Error::Unsupported(
+                    "an HEVC sample holds only Dolby Vision layers".into(),
+                ));
+            }
+            kept.resize(prefix - 1, 0);
+            kept.push(DELIMITER.len() as u8);
+            kept.extend_from_slice(&DELIMITER);
+        }
+        Ok(kept)
+    })?;
+    Ok(damaged)
+}
+
 /// When one video sample presents, in its track's timescale: the fragment's
 /// `tfdt`, plus the durations of the samples before it in the fragment's
 /// runs, plus its own composition offset. Nothing else contributes, so a

@@ -280,6 +280,9 @@ pub(super) struct RollingPublicationClock {
     pub(super) served: Option<ServedPlaylistSnapshot>,
     /// The session's first publication is recorded once across producer attempts.
     pub(super) has_published: bool,
+    /// Work the start left until its first playlist is out. Taken once, by
+    /// that commit; dropped with a session that never publishes.
+    pub(super) after_first_publication: Option<futures_util::future::BoxFuture<'static, ()>>,
     pub(super) staged_attempt: Option<u64>,
     /// Actual monotonic observation of the writer's first gated inventory.
     /// Diagnostic only; never used to grant publication or reset a deadline.
@@ -343,10 +346,12 @@ impl RollingPublicationClock {
     pub(super) fn clear_attempt(&mut self) {
         let policy = self.startup_policy;
         let bound = self.startup_policy_bound;
+        let after_first_publication = self.after_first_publication.take();
         *self = Self {
             startup_policy: policy,
             startup_policy_bound: bound,
             has_published: self.has_published,
+            after_first_publication,
             ..Self::default()
         };
     }

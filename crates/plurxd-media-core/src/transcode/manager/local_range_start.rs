@@ -56,6 +56,14 @@ fn record_refusal(reason: &str) {
     tracing::debug!(target: "plurxd::transcode", %reason, "local copy range declined; using rolling copy");
 }
 
+/// A rolling copy's recipe for a range. The rolling segmenter drops a stripped
+/// film's Dolby Vision layers after the muxer; a range has no such reader, and
+/// its measured output must match the one it serves, so FFmpeg strips both.
+fn range_recipe(mut recipe: CopyRecipe) -> CopyRecipe {
+    recipe.video = recipe.video.with_dolby_vision_dropped_after_mux(false);
+    recipe
+}
+
 impl TranscodeManager {
     pub(super) async fn try_attach_local_rolling_range(
         &self,
@@ -71,8 +79,10 @@ impl TranscodeManager {
             transport,
             item_title,
         } = start;
+        let recipe = range_recipe(recipe);
         // A range ends at an SPS or VPS that changes, or a second PPS id. The
-        // rolling copy plays on, so a film known to change its sets stays there.
+        // rolling copy plays on, so a film known to change its sets stays there,
+        // and so does one nobody has measured yet. That start measures it.
         if recipe.video.hevc_parameter_sets_vary() {
             record_refusal("hevc_parameter_sets_vary");
             return Ok(None);

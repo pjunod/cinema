@@ -3759,7 +3759,7 @@ pub(crate) fn sound_groups_at_keyframes(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn native_fel_private_windows_fill_from_the_proved_rolling_cut() {
         let grid = plurx_core::transcode::VodFrameGrid::new(24_000, 1_001)
@@ -4461,6 +4461,155 @@ mod tests {
                 .len(),
             "every source frame is served"
         );
+    }
+
+    /// Every video NAL unit of one fragmented stream, in order.
+    pub(crate) fn video_nals(stream: &[u8]) -> Vec<Vec<u8>> {
+        let mut reader = FragmentReader::new();
+        reader.push(stream);
+        let mut video = None;
+        let mut nals = Vec::new();
+        while let Some(unit) = reader.next_unit().expect("stream parses") {
+            match unit {
+                Unit::Init(init) => video = init.video().map(|track| track.id),
+                Unit::Fragment(fragment) => {
+                    let track = fragment
+                        .track(video.expect("init first"))
+                        .expect("video track");
+                    for run in &track.runs {
+                        let mut at = run.data_offset;
+                        for sample in &run.samples {
+                            let end = at + sample.size as usize;
+                            while at < end {
+                                let length = u32::from_be_bytes(
+                                    fragment.bytes[at..at + 4].try_into().expect("length"),
+                                ) as usize;
+                                nals.push(fragment.bytes[at + 4..at + 4 + length].to_vec());
+                                at += 4 + length;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        nals
+    }
+
+    /// A stripping rolling copy drops the Dolby Vision layers here, not in an
+    /// FFmpeg filter: every other unit is served unchanged and in order.
+    #[tokio::test]
+    async fn a_stripping_rolling_copy_drops_only_the_dolby_vision_layers() {
+        let kind = |nal: &Vec<u8>| (nal[0] >> 1) & 63;
+        let source = plurx_core::testfixtures::synthetic_dv_vector("p7-fel");
+        let media = hevc_source(Some("dolby_vision"));
+        let video =
+            plurxd_media::copyseg::rolling_copy_video_options(&media, None, true, false, false);
+        assert!(video.drops_dolby_vision_after_mux(&media));
+        let dir = tempfile::tempdir().expect("scratch");
+        let outcome = run(
+            &source[..],
+            dir.path().to_path_buf(),
+            "test",
+            brisk(),
+            &media,
+            video,
+            None,
+        )
+        .await;
+        assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+
+        let before = video_nals(&source);
+        assert!(
+            before.iter().any(|nal| kind(nal) == 62),
+            "the source must carry a layer for this test to mean anything"
+        );
+        let after = video_nals(&served_stream(dir.path()));
+        assert!(after.iter().all(|nal| !matches!(kind(nal), 62 | 63)));
+        // Parameter sets apart, which the segmenter may add to a bare keyframe.
+        let rest = |nals: Vec<Vec<u8>>| -> Vec<Vec<u8>> {
+            nals.into_iter()
+                .filter(|nal| !matches!(kind(nal), 32..=34 | 62 | 63))
+                .collect()
+        };
+        assert_eq!(rest(after), rest(before));
+    }
+
+    /// FFmpeg's strip filter discards a picture it cannot parse and carries on,
+    /// so the segmenter must not end the film over one either.
+    #[tokio::test]
+    async fn a_damaged_picture_does_not_end_a_stripped_dolby_vision_copy() {
+        let kind = |nal: &Vec<u8>| (nal[0] >> 1) & 63;
+        let source = plurx_core::testfixtures::synthetic_dv_vector("p7-fel");
+        let media = hevc_source(Some("dolby_vision"));
+        let units = video_nals(&source);
+        let layers: Vec<usize> = (0..units.len())
+            .filter(|&n| kind(&units[n]) == 62)
+            .collect();
+        assert!(layers.len() > 4, "the source needs several pictures");
+        let (hit, next) = (layers[2], layers[3]);
+        // Each picture ends with its RPU, so the unit after one opens a picture.
+        let overrun = |unit: usize| {
+            let mut framed = (units[unit].len() as u32).to_be_bytes().to_vec();
+            framed.extend_from_slice(&units[unit]);
+            let at: Vec<usize> = source
+                .windows(framed.len())
+                .enumerate()
+                .filter_map(|(at, bytes)| (bytes == framed).then_some(at))
+                .collect();
+            // Equal units repeat in the fixture; pick this one by its turn.
+            let equal = |units: &[Vec<u8>], of: &Vec<u8>| units.iter().filter(|u| *u == of).count();
+            assert_eq!(
+                at.len(),
+                equal(&units, &units[unit]),
+                "every match is a unit"
+            );
+            let turn = equal(&units[..unit], &units[unit]);
+            let mut damaged = source.to_vec();
+            damaged[at[turn]] = 0x7f;
+            damaged
+        };
+        let rest = |nals: &[Vec<u8>]| -> Vec<Vec<u8>> {
+            nals.iter()
+                .filter(|nal| !matches!(kind(nal), 32..=34 | 62 | 63))
+                .cloned()
+                .collect()
+        };
+        let mut emptied = rest(&units[..=hit]);
+        emptied.push(vec![0x46, 0x01, 0x50]);
+        emptied.extend(rest(&units[next + 1..]));
+        for (what, damaged, expected) in [
+            ("a damaged layer costs nothing", overrun(hit), rest(&units)),
+            (
+                "a damaged opening unit costs one picture",
+                overrun(hit + 1),
+                emptied,
+            ),
+        ] {
+            let video =
+                plurxd_media::copyseg::rolling_copy_video_options(&media, None, true, false, false);
+            let dir = tempfile::tempdir().expect("scratch");
+            let outcome = run(
+                &damaged[..],
+                dir.path().to_path_buf(),
+                "test",
+                brisk(),
+                &media,
+                video,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(outcome, Outcome::Completed(_)),
+                "{what}: {outcome:?}"
+            );
+            let served = video_nals(&served_stream(dir.path()));
+            assert!(
+                served.iter().all(|nal| !matches!(kind(nal), 62 | 63)),
+                "{what}"
+            );
+            assert!(rest(&served) == expected, "{what}");
+        }
     }
 
     /// A converting HLS session (Profile 7 FEL → 8.1) keeps the blocks it

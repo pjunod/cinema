@@ -472,6 +472,35 @@ struct FallbackAnalysisInterestOwner {
     receipt: Option<plurx_core::store::background_jobs_resources::PlaybackAnalysisSuspension>,
 }
 impl FallbackAnalysisInterestOwner {
+    /// Demote this viewer's demand for the file's index while the rolling
+    /// session reads the same source.
+    async fn suspend(
+        &mut self,
+        identity: &SessionRecoveryIdentity,
+        playback_id: &str,
+        file: &plurx_core::domain::MediaFile,
+    ) {
+        let receipt = plurx_core::store::background_jobs_resources::PlaybackAnalysisSuspension {
+            receipt_id: uuid::Uuid::new_v4().to_string(),
+            principal: identity.principal.clone(),
+            playback_id: playback_id.to_owned(),
+            incarnation_id: identity.incarnation_id.clone(),
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+        };
+        match self
+            .store
+            .suspend_playback_analysis_interest(receipt, crate::clock::clock_ms())
+            .await
+        {
+            Ok(receipt) => self.receipt = receipt,
+            Err(error) => {
+                tracing::warn!(target: "plurxd::transcode", %error, "could not demote exact fallback preparation interest; source custody arbitration remains authoritative")
+            }
+        }
+    }
+
     fn transfer(mut self, session: &Arc<Session>) {
         if let Some(receipt) = self.receipt.take() {
             let mut target = session
@@ -528,6 +557,95 @@ impl Session {
 }
 
 impl TranscodeManager {
+    /// Record the HEVC census a rolling copy started without, once its first
+    /// playlist is out. With `settings` the start also skipped its index
+    /// demand, which needs the census: the ordinary recipe preparation files
+    /// it now, and it is demoted like any demand behind a rolling session.
+    async fn measure_after_first_publication(
+        &self,
+        req: &SessionRequest,
+        session_id: &str,
+        recovery: Option<&SessionRecoveryIdentity>,
+        settings: Option<crate::vodserve::VodSettings>,
+    ) {
+        if !matches!(req.kind, SessionKind::Copy { .. }) {
+            return;
+        }
+        // An indexed session is not in this registry and was measured already.
+        let Some(session) = self.sessions.lock().await.get(session_id).cloned() else {
+            return;
+        };
+        let store = Arc::clone(&self.store);
+        let vod = Arc::clone(&self.vod);
+        let sessions = Arc::downgrade(&self.sessions);
+        let started = Arc::downgrade(&session);
+        let session_id = session_id.to_owned();
+        let req = req.clone();
+        let identity = recovery.cloned();
+        let work = async move {
+            let file = match store.get_file(req.file_id).await {
+                Ok(Some(file)) => file,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(target: "plurxd::transcode", file_id = req.file_id, %error, "reading the file for its HEVC census");
+                    return;
+                }
+            };
+            match crate::hevc_census::record_in_background(store.as_ref(), &file).await {
+                Ok(true) => {}
+                // Without a record the demand would name the wrong recipe; the
+                // next start measures again.
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::warn!(target: "plurxd::transcode", file_id = file.id, %error, "recording the HEVC census after a rolling start");
+                    return;
+                }
+            }
+            let (Some(settings), Some(identity)) = (settings, identity) else {
+                return;
+            };
+            if identity.principal.local_user_id().is_none() {
+                return;
+            }
+            let viewer = crate::playback_viewer_demand::PlaybackViewerDemand {
+                principal: identity.principal.clone(),
+                playback_id: req.playback_id.clone(),
+            };
+            // The answer is a refusal until the index is built; what this
+            // start wants from it is the demand it files on the way.
+            if let Err(reason) = vod
+                .preview_recipe((&req).into(), &file, &settings, Some(&viewer))
+                .await
+            {
+                tracing::debug!(target: "plurxd::transcode", file_id = file.id, %reason, "index demand filed after a rolling start");
+            }
+            let mut interest = FallbackAnalysisInterestOwner {
+                store: Arc::clone(&store),
+                receipt: None,
+            };
+            interest.suspend(&identity, &req.playback_id, &file).await;
+            // A session that ended meanwhile restores the interest at once:
+            // here if it has left the registry, else in its retirement.
+            let Some(session) = started.upgrade() else {
+                return;
+            };
+            interest.transfer(&session);
+            let registered = match sessions.upgrade() {
+                Some(sessions) => sessions.lock().await.contains_key(&session_id),
+                None => false,
+            };
+            if !registered {
+                if let Err(error) = session
+                    .restore_fallback_analysis_interest(store.as_ref())
+                    .await
+                {
+                    tracing::warn!(target: "plurxd::transcode", %error, "exact fallback preparation interest cleanup remains durable");
+                }
+            }
+        };
+        session.after_first_publication(Box::pin(work)).await;
+    }
+
     /// Retained output is authoritative; an initial claim is negotiated only
     /// after this producer has selected the encoded route and its AAC lattice.
     pub(super) fn encoded_start_audio_options(
@@ -1464,6 +1582,8 @@ impl TranscodeManager {
             prepared_start
         };
 
+        // Set when the index demand was left to the rolling start's follow-up.
+        let mut follow_up_settings = None;
         let info = if let Some(started) = prepared_start {
             started
         } else if req.presentation == Presentation::Live {
@@ -1503,6 +1623,9 @@ impl TranscodeManager {
         } else {
             let (vod_lookup_at, vod_settings, live_recovery_enabled) =
                 vod_policy.expect("VOD startup policy");
+            let fallback_settings = vod_settings
+                .clone()
+                .filter(|_| matches!(req.kind, SessionKind::Copy { .. }));
             // VOD attaches probe and rendition subgraphs under this same
             // create worker. Keep their future states off its poll stack.
             let vod = Box::pin(
@@ -1579,9 +1702,13 @@ impl TranscodeManager {
                                 store: Arc::clone(&self.store),
                                 receipt: None,
                             };
-                            if let Some(identity) = recovery
-                                .filter(|identity| identity.principal.local_user_id().is_some())
-                            {
+                            // An unmeasured start filed no demand, so it has
+                            // none to suspend; its follow-up does both.
+                            let unmeasured = refusal_detail.as_deref()
+                                == Some(crate::hevc_census::UNMEASURED_AT_START);
+                            if let Some(identity) = recovery.filter(|identity| {
+                                !unmeasured && identity.principal.local_user_id().is_some()
+                            }) {
                                 let file = match plan
                                     .filter(|plan| plan.snapshot.file.id == req.file_id)
                                 {
@@ -1589,24 +1716,9 @@ impl TranscodeManager {
                                     None => self.store.get_file(req.file_id).await.ok().flatten(),
                                 };
                                 if let Some(file) = file {
-                                    let receipt=plurx_core::store::background_jobs_resources::PlaybackAnalysisSuspension {
-                                        receipt_id:uuid::Uuid::new_v4().to_string(),principal:identity.principal.clone(),
-                                        playback_id:req.playback_id.clone(),incarnation_id:identity.incarnation_id.clone(),
-                                        file_id:file.id,source_size:file.size,source_mtime:file.mtime,
-                                    };
-                                    match self
-                                        .store
-                                        .suspend_playback_analysis_interest(
-                                            receipt,
-                                            crate::clock::clock_ms(),
-                                        )
-                                        .await
-                                    {
-                                        Ok(receipt) => fallback_interest.receipt = receipt,
-                                        Err(error) => {
-                                            tracing::warn!(target: "plurxd::transcode", %error,"could not demote exact fallback preparation interest; source custody arbitration remains authoritative")
-                                        }
-                                    }
+                                    fallback_interest
+                                        .suspend(identity, &req.playback_id, &file)
+                                        .await;
                                 }
                             }
                             #[cfg(unix)]
@@ -1643,6 +1755,9 @@ impl TranscodeManager {
                             {
                                 fallback_interest.transfer(&session);
                             }
+                            if unmeasured {
+                                follow_up_settings = fallback_settings;
+                            }
                             record_live_recovery(reason);
                             crate::telemetry::emit(
                                 Arc::clone(&self.store),
@@ -1664,6 +1779,8 @@ impl TranscodeManager {
                 }
             }
         };
+        self.measure_after_first_publication(req, &info.session_id, recovery, follow_up_settings)
+            .await;
         if let Some(claim) = claim {
             let mut live: std::collections::HashSet<String> =
                 self.sessions.lock().await.keys().cloned().collect();
