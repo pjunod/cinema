@@ -77,6 +77,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import tv.plurx.app.data.SharedItems
+import tv.plurx.app.data.linkFit
+import tv.plurx.app.data.limitDecision
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
@@ -3894,8 +3897,11 @@ internal fun PlayerScreen(vm: AppViewModel, plan: tv.plurx.app.data.SharedPlayba
             androidx.compose.material3.TextButton(onClick = { remoteClient?.physicalInput(); controller.seekBy(-10_000) }, enabled = !starting) { Text("−10 s") }
             androidx.compose.material3.TextButton(onClick = { remoteClient?.physicalInput(); controller.togglePlaying() }, enabled = !starting) { Text(if (playing) "Pause" else "Play") }
             androidx.compose.material3.TextButton(onClick = { remoteClient?.physicalInput(); controller.seekBy(30_000) }, enabled = !starting) { Text("+30 s") }
+            val decision = controller.owner.currentPlan?.decision ?: plan.decision
+            val sharer = plan.subject.context.reference?.let { SharedItems.link(SharedItems.id(it)) }?.serverName ?: "The sharer"
             selection?.let { current ->
-                SharedChoiceMenu("Quality", current.quality.label, tv.plurx.app.data.PlaybackQuality.entries.map { it.label to current.copy(quality = it) }, !starting, { choice -> remoteClient?.physicalInput(); controller.change(choice) })
+                SharedChoiceMenu("Quality", current.quality.label, tv.plurx.app.data.PlaybackQuality.entries.map { it.label to current.copy(quality = it) }, !starting, { choice -> remoteClient?.physicalInput(); controller.change(choice) },
+                    restriction = { decision.qualityRestriction(it.quality, sharer) })
                 val audio = plan.decision.presentation.audio
                 if (audio.size > 1) SharedChoiceMenu("Audio", audio.firstOrNull { it.index.toInt() == current.audio }?.let(::sharedTrackLabel) ?: "Default",
                     audio.filter { it.index in 0..1024 }.map { sharedTrackLabel(it) to current.copy(audio = it.index.toInt()) }, !starting, { choice -> remoteClient?.physicalInput(); controller.change(choice) })
@@ -3904,6 +3910,14 @@ internal fun PlayerScreen(vm: AppViewModel, plan: tv.plurx.app.data.SharedPlayba
                     listOf("Off" to current.copy(subtitle = null)) + subtitles.map { sharedTrackLabel(it.language, it.title, it.codec) to current.copy(subtitle = it.index.toInt()) }, !starting, { choice -> remoteClient?.physicalInput(); controller.changeSourceSubtitle(choice) })
             }
             SharedCachedCaptionMenu(controller, !starting)
+            var showInfo by remember { mutableStateOf(false) }
+            androidx.compose.material3.TextButton(onClick = { showInfo = true }) { Text("Playback info") }
+            if (showInfo) androidx.compose.material3.AlertDialog(
+                onDismissRequest = { showInfo = false },
+                title = { Text("Playback info") },
+                text = { SharedPlaybackInfoRows(decision.limitDecision(), decision.linkFit(), sharer) },
+                confirmButton = { androidx.compose.material3.TextButton(onClick = { showInfo = false }) { Text("Close") } },
+            )
             tv.plurx.app.diagnostics.DiagnosticReportButton(category="playback")
             androidx.compose.material3.TextButton(onClick = { remoteClient?.physicalInput(); controller.beginStop(); onExit() }) { Text("Close") }
         }
@@ -3947,6 +3961,7 @@ private fun sharedTrackLabel(language: String?, title: String?, codec: String): 
 private fun SharedChoiceMenu(
     label: String, current: String, options: List<Pair<String, tv.plurx.app.data.SharedSelection>>, enabled: Boolean,
     onChoose: (tv.plurx.app.data.SharedSelection) -> Unit,
+    restriction: (tv.plurx.app.data.SharedSelection) -> String? = { null },
 ) {
     var open by remember { mutableStateOf(false) }
     val remoteClient = LocalRemoteClient.current
@@ -3955,7 +3970,13 @@ private fun SharedChoiceMenu(
         androidx.compose.material3.TextButton(onClick = { remoteClient?.physicalInput(); open = true }, enabled = enabled) { Text("$label: $current") }
         androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { remoteClient?.physicalInput(); open = false }) {
             options.forEach { (text, choice) ->
-                androidx.compose.material3.DropdownMenuItem(text = { Text(text) }, onClick = { open = false; onChoose(choice) })
+                val reason = restriction(choice)
+                androidx.compose.material3.DropdownMenuItem(enabled = reason == null, text = {
+                    Column {
+                        Text(text)
+                        reason?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    }
+                }, onClick = { open = false; onChoose(choice) })
             }
         }
     }

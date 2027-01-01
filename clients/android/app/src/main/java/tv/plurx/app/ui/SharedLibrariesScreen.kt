@@ -239,6 +239,7 @@ private fun SharedLibraryItems(route: SharedBrowseRoute.Library, onItem: (Shared
     val visibleItems = if (currentQuery) browse.items else emptyList()
     val nextPage = currentQuery && browse.nextCursor != null
     val currentItems by rememberUpdatedState(visibleItems)
+    val limits = rememberLibraryLimits(route.row.identity.import_id)
     val itemOffset = 2 + if (error != null) 1 else 0
     RemoteOrder(listOf("shared:back") + visibleItems.take(16380).map { "shared-item:" + it.reference } + (if (nextPage) listOf("shared:more") else emptyList()) + "shared:refresh") { key ->
         val index = currentItems.indexOfFirst { "shared-item:" + it.reference == key }
@@ -247,12 +248,16 @@ private fun SharedLibraryItems(route: SharedBrowseRoute.Library, onItem: (Shared
         if (target != null) scope.launch { grid.scrollToItem(target) }
     }
     LazyColumn(state = grid, verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        item { Text(route.title, style = MaterialTheme.typography.headlineMedium); Text("Source · ${route.row.sourceName}") }
+        item { Text(route.title, style = MaterialTheme.typography.headlineMedium); Text(route.row.sourceName); limits?.let { LibraryLimitsHeading(it) } }
         item { OutlinedTextField(value = q, onValueChange = { q = it }, label = { Text("Find a title") }) }
         error?.let { item { Text(it) } }
         items(visibleItems, key = { it.id }) { item -> Button(modifier = Modifier.remoteAction("shared-item:" + item.reference, item.title, enabled = visibleItems.indexOf(item) < 16380) { if (onItem(item.reference)) RemoteOutcome.Applied else RemoteOutcome.Unavailable }, onClick = { onItem(item.reference) }) {
             SharedArtworkImage(item.artworkSubject, modifier = Modifier.size(width = 72.dp, height = 108.dp))
-            Text("${item.title} · ${item.kind} · ${route.row.sourceName}")
+            Column {
+                Text(item.title)
+                Text(route.row.sourceName)
+                deliveredBadge(item.resolution, item.dynamic_range, limits)?.let { LimitPill(it, accent = true) }
+            }
         } }
         if (loading) item { CircularProgressIndicator() }
         if (!loading && error == null && visibleItems.isEmpty()) item { Text("No matching titles in this Shared library.") }
@@ -318,11 +323,18 @@ private fun SharedLibraryDetails(route: SharedBrowseRoute.Detail, restoreParent:
             }
             if (value.item.hasChildren) item { Button(modifier = Modifier.remoteAction("shared:children", "Browse children") { if (onChildren(value.item.title)) RemoteOutcome.Applied else RemoteOutcome.Unavailable }, onClick = { onChildren(value.item.title) }) { Text("Browse children") } }
             items(value.files, key = { it.file_id + "|" + it.revision }) { file ->
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(listOfNotNull(file.container, file.video_codec).joinToString(" · "))
                     if (file.width != null && file.height != null) Text("${file.width} × ${file.height}")
                     file.duration_ms?.let { Text("Duration: ${it / 1000} seconds") }
-                    if (value.delivery_status == "available" && file.file_base != null) Button(modifier = Modifier.remoteAction("shared-file:" + file.file_id + ":" + file.revision, "Prepare Shared file", enabled = value.files.indexOf(file) < 16380, deferred = { action -> if (action.type == "select") playback.fileEffect(SharedStartRequest(route.reference, file.file_id)) else null }) { RemoteOutcome.Unsupported }, enabled = !loading, onClick = { playback.play(SharedStartRequest(route.reference, file.file_id)) }) { Text("Play Shared file") }
+                    if (value.delivery_status == "available" && file.file_base != null) {
+                        Button(modifier = Modifier.remoteAction("shared-file:" + file.file_id + ":" + file.revision, "Prepare Shared file", enabled = value.files.indexOf(file) < 16380, deferred = { action -> if (action.type == "select") playback.fileEffect(SharedStartRequest(route.reference, file.file_id)) else null }) { RemoteOutcome.Unsupported }, enabled = !loading, onClick = { playback.play(SharedStartRequest(route.reference, file.file_id)) }) {
+                            Text("Play")
+                        }
+                        FilePreview(vm, file.reference, route.row.sourceName, tv.plurx.app.player.PreplayTracks.NONE) {
+                            playback.play(SharedStartRequest(route.reference, file.file_id, quality = PlaybackQuality.Original))
+                        }
+                    }
                 }
             }
         }

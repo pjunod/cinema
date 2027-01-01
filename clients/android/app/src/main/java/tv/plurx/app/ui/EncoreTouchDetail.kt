@@ -282,6 +282,7 @@ internal fun EncoreTouchDetail(
             MainAction(Modifier.fillMaxWidth(), concise = false)
             if (secondary.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) { secondary.forEach { it(Modifier.weight(1f)) } }
         }
+        if (video != null && shared != null) SharedPlayPreview(vm, shared, video, tracks)
         notice?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium) }
         download?.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
         if (binge?.context?.kind == "episode") BingeSkipButton(vm, binge)

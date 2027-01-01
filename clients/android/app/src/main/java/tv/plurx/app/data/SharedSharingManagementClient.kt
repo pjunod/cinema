@@ -30,11 +30,22 @@ internal class SharedSharingManagementClient private constructor(private val aut
             require(bytes.size <= limit)
             val text = bytes.toString(Charsets.UTF_8)
             if (!response.isSuccessful) {
+                if (response.code == 409 && path.endsWith("/limits")) throw RefusalException(409, "limits_conflict", "Reload limits", null)
                 throw (parseRefusal(response.code, text) ?: IllegalStateException("Server returned ${response.code}"))
             }
             Json.parseToJsonElement(text)
         }
     }
+    suspend fun defaults(value: SharedDefaults? = null): SharedDefaults {
+        val body = value?.let { Json.encodeToJsonElement(it).jsonObject }
+        return json.decodeFromJsonElement(request("sharing/limits", if (body == null) "GET" else "PUT", body))
+    }
+
+    suspend fun limits(id: String, source: Boolean, update: JsonObject? = null): ShareLimitsReply {
+        val path = shareLimitsPath(id, source)
+        return json.decodeFromJsonElement(request(path, if (update == null) "GET" else "PUT", update))
+    }
+
     suspend fun libraries(): List<SharedSharingLocalLibrary> = json.decodeFromJsonElement<List<SharedSharingLocalLibrary>>(request("libraries")).also {
         require(it.size <= 4096 && it.map { row -> row.id }.toSet().size == it.size && it.all { row -> row.id >= 0 })
     }.filter { it.kind in listOf("movies", "shows") }

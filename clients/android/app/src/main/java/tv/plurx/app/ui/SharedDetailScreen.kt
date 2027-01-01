@@ -121,6 +121,7 @@ internal class SharedPage(
     /** The page is drawn and has taken its own first focus. */
     val onArrived: () -> Unit,
     /** The companion remote's Select on what plays this: it prepares, and the viewer confirms. */
+    val playOriginal: (Long, PreplayTracks) -> Unit = { _, _ -> },
     val remotePlay: (itemId: Long, fileId: Long?, startMs: Long, tracks: PreplayTracks) -> RemoteDeferredEffect?,
 )
 
@@ -255,6 +256,9 @@ internal fun SharedDetailScreen(vm: AppViewModel, itemId: Long, onOpenItem: (Lon
         busy = playback.loading || reading && (problem != null || cannotStart),
         canMark = problem == null && detail.item.capabilities.markWatched,
         onArrived = { opener?.let { navigation?.restoreFocus(remoteScope, it) }; opener = null },
+        playOriginal = { file, tracks ->
+            request(itemId, file, -1L, tracks)?.let { playback.play(it.copy(quality = tv.plurx.app.data.PlaybackQuality.Original)) }
+        },
         remotePlay = { id, file, start, tracks -> request(id, file, start, tracks)?.let(playback::fileEffect) },
     )
     // The page is out of sight while the player is up, and comes back scrolled and focused as it was.

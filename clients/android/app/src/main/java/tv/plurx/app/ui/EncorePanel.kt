@@ -187,7 +187,7 @@ internal fun EncorePanel(
                     choices.forEachIndexed { index, choice ->
                         androidx.compose.runtime.key(tab, choice.key) {
                             EncoreRow(
-                                choice.label, choice.detail, detailLines = if (choice.key.startsWith("version:")) Int.MAX_VALUE else 2,
+                                choice.label, choice.detail, enabled = choice.enabled, detailLines = if (choice.key.startsWith("version:")) Int.MAX_VALUE else 2,
                                 onClick = {
                                     menu.physicalInput()
                                     choice.activate()
@@ -202,7 +202,7 @@ internal fun EncorePanel(
                                     .onFocusChanged { if (it.isFocused) held = HeldRow(tab, choice.key, index) }
                                     .then(if (index == heir) Modifier.focusRequester(inItsPlace) else Modifier)
                                     .then(if (index == current) Modifier.focusRequester(arrival) else Modifier)
-                                    .then(menu.action("$tab:${choice.key}", choice.label) { choice.activate().also { if (!many && it == RemoteOutcome.Applied) menu.close() } }),
+                                    .then(menu.action("$tab:${choice.key}", choice.label) { if (!choice.enabled) RemoteOutcome.Unavailable else choice.activate().also { if (!many && it == RemoteOutcome.Applied) menu.close() } }),
                                 trailing = if (choice.selected) Icons.Filled.Check else null,
                             )
                         }

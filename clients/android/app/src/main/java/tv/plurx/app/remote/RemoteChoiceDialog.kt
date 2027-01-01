@@ -23,7 +23,7 @@ import tv.plurx.app.ui.components.RequestInitialFocus
 import java.util.UUID
 
 /** [detail] is a second, quieter line under the label (a version's Dolby Vision facts, say). */
-internal data class RemoteChoice(val key: String, val label: String, val selected: Boolean = false, val detail: String? = null, val activate: () -> RemoteOutcome)
+internal data class RemoteChoice(val key: String, val label: String, val selected: Boolean = false, val detail: String? = null, val enabled: Boolean = true, val activate: () -> RemoteOutcome)
 
 /** A menu's claim on the companion remote: its order while it is open, and its window. */
 @Stable

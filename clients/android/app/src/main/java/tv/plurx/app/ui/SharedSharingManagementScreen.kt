@@ -92,6 +92,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
     LaunchedEffect(draftRevision) {
         if (secrets.snapshot() == null) { networkWaiting = false; networkLinks = emptyList(); imports = emptyList(); unmanagedImports = emptyList(); exports = emptyList(); invitationId = null; editingExport = null; editingImport = null; editingEndpoints = null; confirmation = null }
     }
+    var defaults by remember(draft != null) { mutableStateOf<SharedDefaults?>(null) }
     LaunchedEffect(Unit) { load() }
     BackHandler { secrets.leave(); onBack() }
     Column(Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -114,7 +115,8 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                 networkLinks.forEach { share -> TextButton(onClick = { uriHandler.openUri(share.url) }) { Text("Authorize connection to ${share.fqdn}") } }
                 TextButton(onClick = { networkWaiting = false; networkLinks = emptyList() }) { Text("Cancel connection") }
             }
-            Text("Source invitations", style = MaterialTheme.typography.titleLarge)
+            PlaybackDefaults(onSaved = { defaults = it })
+            Text("Invitations", style = MaterialTheme.typography.titleLarge)
             Text("Select this server's movie/show libraries. An invitation grants no access until the recipient's pairing code is explicitly approved.")
             libraries.forEach { library ->
                 Row {
@@ -154,9 +156,15 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                     if (secrets.snapshot() != null) { imports = imports.filterNot { it.`import`.id == result.`import`.id } + result; secrets.clear(requested.revision); message = "Source imported. Compare pairing code with the exporting server." }
                 }
             } }) { Text("Import entered invitation") }
-            Text("Imported Sources", style = MaterialTheme.typography.titleLarge)
+            Text("Libraries shared with you", style = MaterialTheme.typography.titleLarge)
+            Text("From other Cinemas. Choose who on this server can watch each one.")
             imports.forEach { row ->
                 Text(row.`import`.source_name, style = MaterialTheme.typography.titleMedium)
+                if (row.`import`.state == "active") key(row.`import`.id) {
+                    ShareLimitsRow(row.`import`.id, row.`import`.source_name, false, defaults)
+                }
+                tv.plurx.app.ui.components.Disclosure("Connection details") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("${row.`import`.source_server_id} · ${row.`import`.catalogue_epoch}")
                 Text("${row.`import`.state} · Pairing code: ${row.pairing_code}")
                 Text("Compare this code with the exporting server before approval.")
@@ -174,8 +182,10 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                         if (secrets.snapshot() != null) { imports = imports.filterNot { it.`import`.id == result.`import`.id } + result; secrets.clear(requested.revision); message = "Source re-paired. Compare current pairing code." }
                     }
                 } }) { Text("Re-pair using entered invitation") }
-                TextButton(enabled = !busy && row.`import`.state == "active", onClick = { editingImport = row }) { Text("Manage B viewer assignments") }
-                TextButton(enabled = !busy, onClick = { confirmation = "Disconnect ${row.`import`.source_name}" to { client -> client.disconnect(row.`import`.id); client.requireCurrent() } }) { Text("Disconnect Source") }
+                    }
+                }
+                TextButton(enabled = !busy && row.`import`.state == "active", onClick = { editingImport = row }) { Text("Viewers") }
+                TextButton(enabled = !busy, onClick = { confirmation = "Disconnect ${row.`import`.source_name}" to { client -> client.disconnect(row.`import`.id); client.requireCurrent() } }) { Text("Delete") }
             }
             // Read-only: the app shows that the import exists, so it is neither
             // mistaken for lost nor imported twice, but offers no action it
@@ -186,10 +196,17 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                 Text("This app can’t manage this imported Source. Manage it from the web app. Your other Sources are unaffected.")
             }
             if (imports.isEmpty() && unmanagedImports.isEmpty()) Text("No imported Sources.")
-            Text("Exports", style = MaterialTheme.typography.titleLarge)
+            Text("Libraries you are sharing", style = MaterialTheme.typography.titleLarge)
+            Text("With other Cinemas. Each one sees only the libraries you choose.")
             exports.forEach { row ->
-                TextButton(onClick = { editingExport = row }) { Text("${row.recipient_name} · ${row.grant.state}") }
-                TextButton(enabled = !busy, onClick = { confirmation = "Revoke ${row.recipient_name}" to { client -> client.revoke(row.grant.id); client.requireCurrent() } }) { Text("Revoke export") }
+                Text(row.recipient_name, style = MaterialTheme.typography.titleMedium)
+                val names = libraries.filter { it.id.toString() in row.library_ids }.map { it.name }
+                Text(if (row.grant.state == "active") "Sharing · " + names.joinToString(", ") else row.grant.state)
+                TextButton(onClick = { editingExport = row }) { Text("Libraries") }
+                if (row.grant.state == "active") key(row.grant.id) {
+                    ShareLimitsRow(row.grant.id, row.recipient_name, true, defaults)
+                }
+                TextButton(enabled = !busy, onClick = { confirmation = "Revoke ${row.recipient_name}" to { client -> client.revoke(row.grant.id); client.requireCurrent() } }) { Text("Delete") }
             }
             nextExport?.let { cursor -> TextButton(enabled = !busy, onClick = { scope.launch { run { client ->
                 require(cursor !in cursors); val page = client.exports(cursor); client.requireCurrent()

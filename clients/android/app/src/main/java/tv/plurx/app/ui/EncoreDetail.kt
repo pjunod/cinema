@@ -387,6 +387,7 @@ internal fun EncoreDetail(
                         if (binge?.context?.kind == "episode") BingeSkipButton(vm, binge)
                         action("more", "More", moreFocus, Icons.Filled.MoreHoriz) { panel = DetailPanel.More }
                     }
+                    if (video != null && shared != null) SharedPlayPreview(vm, shared, video, tracks)
                     video?.let { file -> SelectionLine(encoreSelection(file, tracks)) { panel = DetailPanel.Tracks } }
                     item.overview?.takeIf { it.isNotBlank() }?.let {
                         Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 19.sp), maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp).widthIn(max = 620.dp))

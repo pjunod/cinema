@@ -89,6 +89,8 @@ import tv.plurx.app.data.Rung
 import tv.plurx.app.data.SharedBoundSession
 import tv.plurx.app.data.SharedCaptionAsset
 import tv.plurx.app.data.SharedDecisionClient
+import tv.plurx.app.data.linkFit
+import tv.plurx.app.data.limitDecision
 import tv.plurx.app.data.SharedItems
 import tv.plurx.app.data.SharedPlaybackPlan
 import tv.plurx.app.data.SharedPlaybackReference
@@ -890,12 +892,13 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
                     onMade = { ask { controller.chooseSharedCaption(it) } },
                     onOffset = captions::setOffset, onMore = { captions.loadCatalog(more = true) },
                 ),
-                quality = sharedPlayerQuality(presentation.ladder, now.quality) { ask { controller.change(now.copy(quality = it)) } },
+                quality = sharedQualityRows(current, now.quality, serverName) { ask { controller.change(now.copy(quality = it)) } },
                 more = listOf(action("more:report", "Report a problem") { closePanel(); tv.plurx.app.diagnostics.openDiagnosticReport("playback", null, null) }),
                 extra = {
                     EncoreReadable {
                         Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                            Text("Playback", color = OnBg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Playback info", color = OnBg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            SharedPlaybackInfoRows(current.limitDecision(), current.linkFit(), serverName)
                             Text(status ?: if (direct) "Direct Play" else "Nothing reported yet", color = Muted, fontSize = 13.sp, lineHeight = 17.sp)
                         }
                     }

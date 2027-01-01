@@ -50,6 +50,7 @@ internal data class SharedLibraryItem(val source: String, val reference: SharedP
     val sort_title: String? = null,
     /** Best stored file height, 1..65535: root-list movies from a browse v2 Source only. */
     val resolution: Int? = null,
+    val dynamic_range: String? = null,
     val watch: SharedListWatch? = null,
     val presentation: SharedItemPresentation? = null,
     @kotlinx.serialization.Transient val artworkSubject: SharedArtworkSubject? = null) {

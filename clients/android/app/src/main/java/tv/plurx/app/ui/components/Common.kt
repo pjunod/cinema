@@ -149,6 +149,7 @@ internal fun PosterCard(
     markShared: Boolean = false,
     /** The whole companion-remote id, for a card that has one of its own wherever it stands. */
     remoteName: String? = null,
+    shareLimits: tv.plurx.app.data.ShareLimitsReply? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -225,7 +226,8 @@ internal fun PosterCard(
                         .padding(horizontal = badges.padding, vertical = 2.dp),
                 )
             }
-            val overlayResolution = if (captionBadge) null else resolutionLabel(null, item.resolution)
+            val badge = item.shared?.let { tv.plurx.app.ui.deliveredBadge(item.resolution?.toInt(), it.dynamicRange, shareLimits) }
+            val overlayResolution = badge ?: if (captionBadge) null else resolutionLabel(null, item.resolution)
             val watched = item.watch?.watched == true
             if (watched || overlayResolution != null) {
                 val horizontalPadding = if (badges.compact) 3.dp else badges.padding
@@ -300,7 +302,7 @@ internal fun PosterCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (captionBadge) item.resolution?.let { height ->
+            if (captionBadge && shareLimits == null) item.resolution?.let { height ->
                 itemResolutionFact(height)?.let { fact ->
                     MediaFactChip(
                         fact,

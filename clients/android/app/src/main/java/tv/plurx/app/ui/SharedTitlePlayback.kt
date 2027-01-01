@@ -38,6 +38,7 @@ internal data class SharedStartRequest(
     /** Stream indexes the viewer chose; null leaves the audio to the server and the subtitles off. */
     val audio: Int? = null,
     val subtitle: Int? = null,
+    val quality: tv.plurx.app.data.PlaybackQuality? = null,
 )
 
 /**
@@ -82,7 +83,7 @@ internal class SharedTitlePlayback(
     fun retire() { live = false; preparation++; remotePreparation.retire(); autoplay.retire() }
 
     private suspend fun prepare(request: SharedStartRequest, permitted: () -> Boolean): SharedPlaybackPlan =
-        vm.prepareSharedPlayback(request.reference, request.fileId, request.fromStart, request.audio, request.subtitle, permitted)
+        vm.prepareSharedPlayback(request.reference, request.fileId, request.fromStart, request.audio, request.subtitle, permitted, request.quality)
 
     /** The companion's Select on a control that plays [request]: it prepares, and the viewer confirms. */
     fun fileEffect(request: SharedStartRequest): RemoteDeferredEffect {

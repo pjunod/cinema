@@ -53,12 +53,13 @@ fun SharedSharingSettingsScreen(onBack: () -> Unit, onLibraries: () -> Unit) {
     Column(Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         TextButton(onClick = onBack) { Text("Back") }
         Text("Sharing", style = MaterialTheme.typography.headlineMedium)
+        TextButton(onClick = { management = true }) { Text("Playback limits and shares") }
         SharedLibrariesEntry(onLibraries)
         SharedSharingEnableSection()
         summaries.forEach { (label, value) -> Text("$label: $value") }
         errors.forEach { Text(it) }
         TextButton(enabled = !busy, onClick = { scope.launch { load() } }) { Text("Refresh status") }
-        TextButton(onClick = { management = true }) { Text("Manage invitations and Sources") }
+
     }
 }
 

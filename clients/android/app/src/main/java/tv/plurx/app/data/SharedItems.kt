@@ -28,6 +28,7 @@ class SharedLink internal constructor(
     val serverName: String,
     /** Null for a title known only as another's season or show. */
     internal val artwork: SharedArtworkSubject?,
+    internal val dynamicRange: String? = null,
 ) {
     internal val library get() = reference.library
 
@@ -190,7 +191,7 @@ internal fun SharedLibraryItem.asItem(
         runtime_ms = presentation?.runtime_ms,
         resolution = resolution?.toLong(),
         watch = watch,
-        shared = SharedLink(reference, name, artworkSubject),
+        shared = SharedLink(reference, name, artworkSubject, dynamic_range),
     ).also { SharedItems.remember(it, above) }
 }
 
