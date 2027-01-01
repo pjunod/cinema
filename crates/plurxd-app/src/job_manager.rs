@@ -1189,9 +1189,11 @@ fn planned_index_read_rate_from(measured: u64) -> u64 {
 /// may reach. The 30-minute ceiling is a guess about time; these budgets are
 /// derived from what the file and this node actually are, and both local and
 /// queued passes yield to viewers, so a long one costs playback nothing.
-const INDEX_MEASURED_BUDGET_CEILING_SECS: u64 = 6 * 60 * 60;
+const INDEX_MEASURED_BUDGET_CEILING_SECS: u64 = crate::fragindex::INDEX_PASS_LONGEST.as_secs();
 
-/// The wall-clock budget for one whole-file index read.
+/// The active-time budget for one whole-file index read: when the pass is first
+/// asked whether it is still indexing. One that is keeps going, up to
+/// [`crate::fragindex::INDEX_PASS_LONGEST`]; one that has stopped is ended.
 ///
 /// Three bounds, the largest wins: the film's length read at eight times real
 /// time (capped at 30 minutes, as before); the file's size read at the slowest

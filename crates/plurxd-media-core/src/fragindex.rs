@@ -104,6 +104,44 @@ const PACKET_PROBE_HEAD_PACKETS: u32 = 256;
 const PACKET_PROBE_ATTEMPT_MAX_BYTES: u64 = 1024 * 1024;
 const PACKET_PROBE_TAIL_OFFSETS_SECS: [i64; 3] = [128, 512, 2_048];
 
+/// The longest active time one index pass may take, however it progresses.
+pub const INDEX_PASS_LONGEST: Duration = Duration::from_secs(6 * 60 * 60);
+/// What a pass that is still indexing gets when its budget is spent, and how
+/// long it may then go without indexing anything before it is ended.
+const INDEX_PASS_EXTENSION: Duration = Duration::from_secs(2 * 60);
+
+/// The active time one pass is allowed. Its budget is a guess at the read
+/// rate, made before the read; ending a pass that is still moving throws the
+/// whole read away and starts it again. So a spent budget ends only a pass
+/// that has stopped indexing, or one that has reached `longest`.
+struct PassAllowance {
+    allowed: Duration,
+    longest: Duration,
+    covered_ms: i64,
+}
+
+impl PassAllowance {
+    fn new(budget: Duration, longest: Duration) -> Self {
+        Self {
+            allowed: budget,
+            longest,
+            covered_ms: 0,
+        }
+    }
+
+    /// More time for a pass whose allowance is spent with `covered_ms` of the
+    /// film indexed, or `None` when it must end.
+    fn extend(&mut self, covered_ms: i64) -> Option<Duration> {
+        if covered_ms <= self.covered_ms {
+            return None;
+        }
+        self.covered_ms = covered_ms;
+        let granted = INDEX_PASS_EXTENSION.min(self.longest.saturating_sub(self.allowed));
+        self.allowed += granted;
+        (!granted.is_zero()).then_some(granted)
+    }
+}
+
 type IndexProgress = dyn Fn(u64, i64, usize) + Send + Sync;
 pub type SharedIndexProgress = Arc<dyn Fn(&PassProgress) + Send + Sync>;
 
@@ -2258,6 +2296,8 @@ struct IndexPass {
     /// Its argv is already at the end of `args`; the plan rides with the pass
     /// so the verdict and the stage's removal belong to the same owner.
     ride_along: Option<RideAlongPlan>,
+    /// The longest active time the pass may take while it keeps indexing.
+    longest: Duration,
 }
 
 /// The content-analysis pass also yields the title's Dolby Vision aggregate.
@@ -2638,6 +2678,7 @@ fn shared_index_pass(
         expectation,
         refit_origin: None,
         ride_along,
+        longest: INDEX_PASS_LONGEST,
     }
 }
 
@@ -3593,6 +3634,7 @@ async fn build_with_args_shared(
         expectation,
         refit_origin,
         ride_along,
+        longest,
     } = pass;
     let identities = outputs
         .iter()
@@ -3973,6 +4015,14 @@ async fn build_with_args_shared(
         .as_ref()
         .map_or(Duration::ZERO, |control| control.paused_duration());
     let active_budget = budget.saturating_sub(started.elapsed().saturating_sub(paused));
+    let allowance = std::sync::Mutex::new(PassAllowance::new(budget, longest));
+    let more = || {
+        let covered = observed.lock().map(|value| value.1).unwrap_or_default();
+        allowance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(covered)
+    };
     let stream = async {
         let collecting = futures_util::future::join(
             futures_util::future::join_all(streams),
@@ -3981,17 +4031,27 @@ async fn build_with_args_shared(
         match (source_pause_guard.as_ref(), source_pause_pid) {
             (Some(guard), Some(pid)) => {
                 guard
-                    .run_group(pid, active_budget, async { Ok(collecting.await) })
+                    .run_group_while(pid, active_budget, more, async { Ok(collecting.await) })
                     .await
             }
-            _ => tokio::time::timeout(active_budget, collecting)
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "index active budget exhausted",
-                    )
-                }),
+            _ => {
+                tokio::pin!(collecting);
+                let mut allowed = active_budget;
+                loop {
+                    if let Ok(done) = tokio::time::timeout(allowed, &mut collecting).await {
+                        break Ok(done);
+                    }
+                    match more() {
+                        Some(granted) => allowed = granted,
+                        None => {
+                            break Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "index active budget exhausted",
+                            ))
+                        }
+                    }
+                }
+            }
         }
     };
     tokio::pin!(stream);
@@ -3999,6 +4059,10 @@ async fn build_with_args_shared(
         result = &mut stream => Some(result),
         () = async { match cancel { Some(token) => token.cancelled().await, None => std::future::pending().await } } => None,
     };
+    let allowed = allowance
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .allowed;
     let mut early = vec![false; identities.len()];
     if result.is_some()
         && source_pause
@@ -4040,7 +4104,7 @@ async fn build_with_args_shared(
                     .map(|_| {
                         IndexOutcome::Failed(Box::new(IndexFailure::new(
                             IndexFailureCode::IndexBudgetExceeded,
-                            format!("exceeded the {}s index budget", budget.as_secs()),
+                            format!("exceeded the {}s index budget", allowed.as_secs()),
                             rows,
                         )))
                     })
@@ -4184,7 +4248,7 @@ async fn build_with_args_shared(
             failure.diagnostic.elapsed_ms =
                 Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
             failure.diagnostic.budget_ms =
-                Some(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
+                Some(u64::try_from(allowed.as_millis()).unwrap_or(u64::MAX));
             failure.diagnostic.exit_category = exit_category.clone();
             failure.diagnostic.stderr_tail = stderr_tail.clone();
         }
