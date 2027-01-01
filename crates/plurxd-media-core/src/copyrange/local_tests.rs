@@ -899,7 +899,6 @@ mod engine {
     /// it does in the rolling copy, whose own reader drops them. A range has
     /// no such reader: what it serves would keep them, and differ from what
     /// it measures.
-    #[cfg_attr(not(target_os = "linux"), ignore = "requires the Linux FFmpeg fixture")]
     #[tokio::test]
     async fn a_local_range_strips_the_layers_a_rolling_copy_would_drop() {
         use crate::transcode::{
@@ -936,7 +935,7 @@ mod engine {
         let video = plurxd_media::copyseg::rolling_copy_video_options(
             &fixture.file,
             None,
-            true,
+            crate::ffmpeg::has_dovi_rpu().await,
             false,
             false,
         );
