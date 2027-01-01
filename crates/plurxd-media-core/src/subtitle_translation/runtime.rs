@@ -215,6 +215,8 @@ struct ClockObserver {
     /// The timestamp the sample count starts from: the first in the current
     /// sound format, or the first after missing sound.
     count_from: i64,
+    /// Samples the source skipped, written as silence.
+    missing: i64,
     /// The current sound format, as logged.
     format: String,
     /// The next output frame is the first after a change of format.
@@ -238,6 +240,7 @@ impl ClockObserver {
             raw_previous: None,
             raw_samples: 0,
             count_from: 0,
+            missing: 0,
             format: String::new(),
             format_changed: false,
             anchor: None,
@@ -341,11 +344,12 @@ impl ClockObserver {
                         tolerance / rate_scale,
                     ));
                 }
-                // A jump ahead is sound the file does not have: the decoder stops
-                // at any it cannot read. The filter writes silence there, and
+                // A jump ahead is sound the file does not have, or container
+                // damage FFmpeg read past. The filter writes silence there, and
                 // both go on counting from the new timestamp.
                 let ahead = if cumulative { elapsed_off } else { step_off };
                 if ahead > tolerance {
+                    self.missing += i64::try_from(ahead / rate_scale).unwrap_or(i64::MAX);
                     self.count_from = pts;
                     self.raw_samples = 0;
                 }
@@ -397,7 +401,7 @@ impl ClockObserver {
         // after the requested window. Only the selected stream's verified leading
         // delay can justify padding; its rational source anchor stays authoritative.
         // Padding is legitimate only before the selected stream's measured start.
-        // A later input seek overshoot is still refused, as are gaps/overlaps above.
+        // A later input seek overshoot is still refused, as are overlaps above.
         let delayed_start = begin < audio_start && (raw_first - audio_start).abs() <= 1;
         if (raw_first > begin && !delayed_start)
             || anchor != begin
@@ -408,6 +412,13 @@ impl ClockObserver {
                  kept {anchor}..{:?}: source_clock_unsupported",
                 self.next
             )));
+        }
+        if self.missing > 0 {
+            tracing::info!(
+                begin_ms = begin / (RATE / 1_000),
+                missing_ms = self.missing / (RATE / 1_000),
+                "subtitle window audio has holes, kept as silence"
+            );
         }
         Ok(ClockObservation {
             raw_first_sample: raw_first,
@@ -3867,6 +3878,7 @@ mod tests {
         begin: i64,
         end: i64,
         audio_start: i64,
+        tolerance: i64,
     ) -> (ClockObservation, Vec<u8>) {
         let root = tempfile::tempdir().expect("owned output directory");
         let pcm = root.path().join("late.pcm");
@@ -3876,11 +3888,16 @@ mod tests {
             .args(["-nostdin", "-nostats", "-v", "info", "-y", "-copyts"])
             .args(["-threads", "1", "-filter_threads", "1", "-f", "lavfi", "-i"])
             .arg(input)
-            .args(["-af", &clock_filter(begin, end, 33, begin < audio_start)])
+            .args([
+                "-af",
+                &clock_filter(begin, end, tolerance, begin < audio_start),
+            ])
             .args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
             .args(["-t", &seconds, "-f", "s16le"])
             .arg(&pcm);
-        let clock = Arc::new(std::sync::Mutex::new(ClockObserver::new(begin, end, 33)));
+        let clock = Arc::new(std::sync::Mutex::new(ClockObserver::new(
+            begin, end, tolerance,
+        )));
         let observed = Arc::clone(&clock);
         let output = plurx_core::process::bounded::output_command_clean_env_folding_stderr_lines(
             &mut decode,
@@ -3905,7 +3922,8 @@ mod tests {
     #[tokio::test]
     async fn a_late_eight_channel_window_starts_where_it_was_asked_to() {
         let (begin, end) = (1_075 * RATE, 1_115 * RATE);
-        let (clock, pcm) = filtered_window(crate::audio_window::LATE_SURROUND, begin, end, 0).await;
+        let (clock, pcm) =
+            filtered_window(crate::audio_window::LATE_SURROUND, begin, end, 0, 33).await;
         assert_eq!(clock.anchor_sample, begin);
         assert_eq!(clock.samples, end - begin);
         crate::audio_window::assert_late_surround(&pcm, 40);
@@ -3917,7 +3935,7 @@ mod tests {
     async fn sound_with_grouped_timestamps_is_heard_without_cuts() {
         let (begin, end) = (1_075 * RATE, 1_085 * RATE);
         let input = "aevalsrc=gte(t\\,7)*0.5*sin(880*PI*t):s=48000:d=14,asetnsamples=512,asetpts=1073*48000+48*(floor(floor(N/4096)*4096/48)+10*mod(floor(N/512)\\,8))";
-        let (clock, pcm) = filtered_window(input, begin, end, 0).await;
+        let (clock, pcm) = filtered_window(input, begin, end, 0, 33).await;
         assert_eq!(clock.anchor_sample, begin);
         assert_eq!(clock.samples, end - begin);
         let sound: Vec<f64> = pcm
@@ -3939,8 +3957,20 @@ mod tests {
     /// more are missing from 4 s on, and two hours from 8 s on.
     #[tokio::test]
     async fn missing_sound_is_silence_and_the_rest_stays_on_time() {
-        let input = "aevalsrc=0.5*sin(880*PI*t):s=48000:d=12,asetnsamples=40,asetpts=48*floor(N/48+if(gte(N\\,40)\\,100\\,32)+250*gte(N\\,192000)+7200000*gte(N\\,384000))";
-        let (clock, pcm) = filtered_window(input, 0, 10 * RATE, 512).await;
+        // A millisecond clock with very short frames, and an exact clock.
+        keeps_missing_sound_as_silence(40, "floor", 33).await;
+        keeps_missing_sound_as_silence(480, "", 1).await;
+        // Without the cap FFmpeg takes gigabytes for the two hours.
+        for tolerance in [33, 1] {
+            assert!(clock_filter(0, 160_000, tolerance, true).contains("min(PTS,176000)"));
+        }
+    }
+
+    async fn keeps_missing_sound_as_silence(frame: i64, rounded: &str, tolerance: i64) {
+        let input = format!(
+            "aevalsrc=0.5*sin(880*PI*t):s=48000:d=12,asetnsamples={frame},asetpts=48*{rounded}((N+if(gte(N\\,{frame})\\,4800-{frame}\\,1536))/48+250*gte(N\\,192000)+7200000*gte(N\\,384000))"
+        );
+        let (clock, pcm) = filtered_window(&input, 0, 10 * RATE, 512, tolerance).await;
         assert_eq!((clock.anchor_sample, clock.samples), (0, 10 * RATE));
         let sound: Vec<f64> = pcm
             .chunks_exact(2)
