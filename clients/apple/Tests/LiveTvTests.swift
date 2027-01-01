@@ -45,6 +45,72 @@ final class LiveTvTests: XCTestCase {
         XCTAssertNil(lease.current)
     }
 
+    /// The page once read this out of `message`, which a pause, a refresh and a
+    /// refused start all write over and a successful retry never cleared.
+    func testTheTunerIsCalledReleasedOnlyOnceTheServerSaysSo() async {
+        let requests = LiveTvMockRequests(result: started())
+        let controller = LiveTvPlayerController.testing(requests: requests, channels: [channel])
+        XCTAssertEqual(controller.release, .none)
+        await controller.watch(channel)
+        XCTAssertNil(controller.tuning, "it plays")
+        controller.setPaused(true)
+        requests.releaseFails = true
+        await controller.stop(saying: "")
+        XCTAssertEqual(controller.release, .unconfirmed)
+        XCTAssertTrue(controller.message.contains("Cleanup is unconfirmed"))
+        requests.releaseFails = false
+        await controller.stop(saying: "")
+        XCTAssertEqual(controller.release, .confirmed, "a retry that succeeds is believed")
+        XCTAssertEqual(controller.message, "", "nothing is left to say about a pause or a failed release")
+        await controller.watch(channel)
+        XCTAssertEqual(controller.release, .none, "the last session's tuner is not this one's")
+        await controller.stop()
+    }
+
+    func testTheChannelOnItsWayIsNamedUntilItPlaysOrFails() async {
+        let requests = LiveTvMockRequests(result: started())
+        requests.holdStart = true
+        let entered = expectation(description: "the start is under way")
+        requests.started = entered
+        let controller = LiveTvPlayerController.testing(requests: requests, channels: [channel])
+        let watching = Task { await controller.watch(channel) }
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertEqual(controller.tuning?.id, channel.id)
+        requests.continuation?.resume(throwing: LiveTvFailure(code: "tuner_capacity", ownerDecided: true, status: 409))
+        await watching.value
+        XCTAssertNil(controller.tuning)
+        XCTAssertEqual(controller.release, .confirmed)
+    }
+
+    /// The page ignores a press on the channel already on its way, so one that
+    /// failed must stop being that before its slow release has finished.
+    func testAFailedChannelCanBePressedAgainWhileItsTunerIsStillBeingReleased() async {
+        let requests = LiveTvMockRequests(result: LiveTvStarted(
+            sessionId: "unplayable", playlistUrl: "https://elsewhere.example/master.m3u8",
+            channel: channel, live: true))
+        requests.holdRelease = true
+        let releasing = expectation(description: "the release is under way")
+        requests.releaseEntered = releasing
+        let controller = LiveTvPlayerController.testing(requests: requests, channels: [channel])
+        let first = Task { await controller.watch(channel) }
+        await fulfillment(of: [releasing], timeout: 5)
+        XCTAssertNil(controller.tuning, "a channel that failed is not on its way")
+        XCTAssertFalse(controller.busy, "every play button waits for this")
+        XCTAssertEqual(controller.release, .pending)
+        requests.holdRelease = false
+        requests.result = started()
+        let second = Task { await controller.watch(channel) }
+        await Task.yield()
+        requests.releaseContinuation?.resume(returning: ())
+        await first.value
+        await second.value
+        XCTAssertEqual(controller.watching?.id, channel.id, "the new press plays")
+        XCTAssertEqual(controller.release, .none, "the failed start has no say over the new one")
+        XCTAssertEqual(requests.events, ["start:\(channel.id)", "release:unplayable", "start:\(channel.id)"])
+        XCTAssertNil(controller.tuning)
+        await controller.stop()
+    }
+
     func testWatchableCapacityOfferNeedsAnExplicitCurrentAction() async throws {
         let offered = LiveTvChannel(id: "offered-id", guideNumber: "6.1", guideName: "Shared",
                                     favorite: false, drm: false, support: "ready",
@@ -3388,6 +3454,9 @@ private final class LiveTvMockRequests: LiveTvRequests {
     var retireEntered: XCTestExpectation?
     var retireContinuation: CheckedContinuation<Void, Error>?
     var retireFinished = false
+    var holdRelease = false
+    var releaseEntered: XCTestExpectation?
+    var releaseContinuation: CheckedContinuation<Void, Error>?
 
     init(result: LiveTvStarted) { self.result = result }
 
@@ -3409,6 +3478,12 @@ private final class LiveTvMockRequests: LiveTvRequests {
     }
     func release(_ capability: String) async throws {
         events.append("release:\(capability)")
+        if holdRelease {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                self.releaseContinuation = continuation
+                releaseEntered?.fulfill()
+            }
+        }
         if releaseFails { throw LiveTvFailure(code: "owner_unavailable") }
     }
     func resume(_ requestId: String) async throws -> LiveTvResumeAnswer {

@@ -503,6 +503,7 @@ internal fun MainNav(
                 onOpenRecordings = { nav.navigate("recordings") },
                 onOpenLibraryChannels = { nav.navigate("library-channels") },
                 onOpenSharedLibraries = { nav.navigate("shared-libraries") },
+                onOpenSharedLibrary = { nav.navigate(it) },
             )
             }
         }
@@ -619,7 +620,7 @@ internal fun MainNav(
                 library = remember(entry) { tv.plurx.app.ui.sharedLibraryOf(entry.arguments!!) },
                 onOpenItem = { id -> nav.navigate("detail/$id") },
                 onBack = { back(entry) },
-            ) else SharedLibrariesScreen(onBack = { back(entry) })
+            ) else SharedLibrariesScreen(onBack = { back(entry) }, initial = remember(entry) { tv.plurx.app.ui.sharedLibraryOf(entry.arguments!!) })
             }
         }
         composable("shared-libraries") { entry ->

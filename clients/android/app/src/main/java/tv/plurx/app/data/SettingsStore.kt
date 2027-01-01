@@ -66,7 +66,6 @@ class SettingsStore(private val context: Context) {
         val LIBRARY_PRESENTATION = stringPreferencesKey("library_presentation")
         val LIBRARY_PRESENCE = stringPreferencesKey("library_presence")
         val POSTER_SIZE = stringPreferencesKey("poster_size")
-        val HOME_GROUPING = stringPreferencesKey("home_grouping")
         val PLAYBACK_QUALITY = stringPreferencesKey("playback_quality")
         val HDR_DISPLAY_PEAK = stringPreferencesKey("hdr_display_peak")
         val SUBTITLE_READINESS = stringPreferencesKey("subtitle_readiness")
@@ -86,6 +85,7 @@ class SettingsStore(private val context: Context) {
         val LIVE_TV_VIEW = stringPreferencesKey("live_tv_view")
         val LIVE_TV_LAYOUT = stringPreferencesKey("live_tv_layout")
         val LIVE_TV_MOBILE_GUIDE = stringPreferencesKey("live_tv_mobile_guide")
+        val LIVE_TV_GUIDE_EXPANDED = booleanPreferencesKey("live_tv_guide_expanded")
         val PREPARED_REPLACEMENT = booleanPreferencesKey("prepared_replacement")
         val CLOSE_BEHAVIOUR = stringPreferencesKey("close_behaviour")
         val BEDSIDE_ON_TENT = booleanPreferencesKey("bedside_on_tent")
@@ -117,7 +117,6 @@ class SettingsStore(private val context: Context) {
                 posterSize = PosterSize.fromStorage(p[Keys.POSTER_SIZE]),
                 libraryPresentation = LibraryPresentation.fromStorage(p[Keys.LIBRARY_PRESENTATION]),
                 libraryPresence = LibraryPresence.fromStorage(p[Keys.LIBRARY_PRESENCE]),
-                homeGrouping = HomeGrouping.fromStorage(p[Keys.HOME_GROUPING]),
                 playbackQuality = PlaybackQuality.fromStorage(p[Keys.PLAYBACK_QUALITY]),
                 hdrDisplayPeak = HdrDisplayPeak.fromStorage(p[Keys.HDR_DISPLAY_PEAK]),
                 subtitleReadiness = SubtitleReadiness.fromStorage(p[Keys.SUBTITLE_READINESS]),
@@ -293,6 +292,13 @@ class SettingsStore(private val context: Context) {
         edit { it[Keys.LIVE_TV_MOBILE_GUIDE] = storage }
     }
 
+    /** Whether Live TV's guide has the page on this device, with the picture in a strip over it. */
+    val liveTvGuideExpanded: Flow<Boolean> = context.dataStore.data.map { it[Keys.LIVE_TV_GUIDE_EXPANDED] ?: false }
+
+    suspend fun saveLiveTvGuideExpanded(expanded: Boolean) {
+        context.dataStore.edit { it[Keys.LIVE_TV_GUIDE_EXPANDED] = expanded }
+    }
+
     /** When "Not me" on the nearby sign-in card stops hiding it. */
     val nearbySignInMutedUntil: Flow<Long> = context.dataStore.data.map { it[Keys.NEARBY_SIGN_IN_MUTED_UNTIL] ?: 0L }
 
@@ -308,7 +314,6 @@ class SettingsStore(private val context: Context) {
             p[Keys.POSTER_SIZE] = value.posterSize.storageValue
             p[Keys.LIBRARY_PRESENTATION] = value.libraryPresentation.storageValue
             p[Keys.LIBRARY_PRESENCE] = value.libraryPresence.storageValue
-            p[Keys.HOME_GROUPING] = value.homeGrouping.storageValue
             p[Keys.PLAYBACK_QUALITY] = value.playbackQuality.storageValue
             p[Keys.HDR_DISPLAY_PEAK] = value.hdrDisplayPeak.storageValue
             p[Keys.SUBTITLE_READINESS] = value.subtitleReadiness.storageValue

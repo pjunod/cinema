@@ -1,0 +1,8 @@
+# A width with no height was read as the short edge, so 1920 wide said 4K.
+[[fixes]]
+id = "android.resolution-needs-a-height"
+commits = ["9d65fe4ec05795f4633a02694c182d24152c300e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/MediaFacts.kt"
+source_anchor = "val h = height?.takeIf { it > 0 } ?: return null"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/PosterResolutionBadgeTest.kt"
+test_anchor = "assertEquals(null, resolutionLabel(1920, 0))"

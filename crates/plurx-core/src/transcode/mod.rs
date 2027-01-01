@@ -3021,7 +3021,8 @@ fn copy_input_args(
 /// The descriptor on which a producer receives the object render's PCM
 /// (`plurx-object-render`): raw s24le, 48 kHz, 7.1.4 in FFmpeg order, whose
 /// first frame is the source instant the producer's input seek names (the
-/// renderer applies the file's A/V offset itself). A producer that plans an
+/// renderer applies the file's A/V offset itself), or, for a native FEL splice,
+/// the first copied picture ([`place_object_render`]; no offset). A producer that plans an
 /// object render without wiring this descriptor fails to open it, so an
 /// unwired path refuses rather than upmixing the bed. Descriptors 6 and 7 are
 /// the copy measurement outputs and 8 is a copy range child's HEVC source
@@ -3043,6 +3044,74 @@ pub fn object_render_input_args() -> Vec<String> {
         OBJECT_RENDER_LAYOUT.into(),
         "-i".into(),
         format!("pipe:{OBJECT_RENDER_INPUT_FD}"),
+    ]
+}
+
+fn is_object_render_input(arg: &str) -> bool {
+    arg.strip_prefix("pipe:")
+        .and_then(|descriptor| descriptor.parse().ok())
+        == Some(OBJECT_RENDER_INPUT_FD)
+}
+
+/// Give the object render's first frame its own output time, in 48 kHz samples.
+///
+/// The raw input has no clock, so FFmpeg starts it at zero whatever the
+/// video's first packet says, and ignores `-itsoffset` once it is decoded. A
+/// fragmented muxer without edit lists then stretches the first sample of the
+/// later track back to zero. A stretched PCM sample claims more time than it
+/// has sound, so a split rendition starts the render on the video's first
+/// decode time instead.
+pub fn place_object_render(args: &mut Vec<String>, first_sample: i64) -> Result<(), &'static str> {
+    if !args.iter().any(|arg| is_object_render_input(arg)) {
+        return Err("copy arguments have no object render input");
+    }
+    let mut codecs = args
+        .iter()
+        .enumerate()
+        .filter_map(|(at, arg)| (arg == "-c:a").then_some(at));
+    let (Some(at), None) = (codecs.next(), codecs.next()) else {
+        return Err("copy arguments have no single object render output");
+    };
+    if args.iter().any(|arg| arg == "-af") {
+        return Err("copy arguments already filter the object render");
+    }
+    args.splice(at..at, ["-af".into(), format!("asetpts=N{first_sample:+}")]);
+    Ok(())
+}
+
+/// One framehash row for the first video packet a copy from `start_seconds`
+/// writes, on the source's own clock.
+pub fn copy_opening_clock_args(source: &MediaFile, start_seconds: f64) -> Vec<String> {
+    let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-copyts"]
+        .map(str::to_owned)
+        .into();
+    args.extend(copy_input_seek_args(start_seconds));
+    args.extend(["-i".to_owned(), source.path.to_string_lossy().into_owned()]);
+    args.extend(copy_picture_clock_output_args().map(str::to_owned));
+    args.extend(["1".to_owned(), "pipe:1".to_owned()]);
+    args
+}
+
+/// The picture clock's output, up to the value of `-frames:v`.
+fn copy_picture_clock_output_args() -> [&'static str; 17] {
+    [
+        "-map",
+        "0:v:0?",
+        "-an",
+        "-sn",
+        "-c:v",
+        "copy",
+        "-bsf:v",
+        "filter_units=pass_types=0-31",
+        "-copytb",
+        "1",
+        "-avoid_negative_ts",
+        "disabled",
+        "-f",
+        "framehash",
+        "-hash",
+        "sha256",
+        "-frames:v",
     ]
 }
 
@@ -3813,32 +3882,16 @@ pub fn copy_pipe_args_with_picture_clock(
         video,
         audio,
     );
-    if args.iter().filter(|arg| arg.as_str() == "-i").count() != 1 {
+    // The object render's PCM is not a second reader of the source.
+    let sources = args
+        .windows(2)
+        .filter(|pair| pair[0] == "-i" && !is_object_render_input(&pair[1]))
+        .count();
+    if sources != 1 {
         return Err("picture clock requires a single production input");
     }
     args.insert(0, "-copyts".to_owned());
-    args.extend(
-        [
-            "-map",
-            "0:v:0?",
-            "-an",
-            "-sn",
-            "-c:v",
-            "copy",
-            "-bsf:v",
-            "filter_units=pass_types=0-31",
-            "-copytb",
-            "1",
-            "-avoid_negative_ts",
-            "disabled",
-            "-f",
-            "framehash",
-            "-hash",
-            "sha256",
-            "-frames:v",
-        ]
-        .map(str::to_owned),
-    );
+    args.extend(copy_picture_clock_output_args().map(str::to_owned));
     args.push(picture_limit.to_string());
     args.push(clock_url.to_owned());
     Ok(args)

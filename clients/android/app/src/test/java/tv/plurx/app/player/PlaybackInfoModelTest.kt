@@ -407,6 +407,21 @@ class PlaybackInfoModelTest {
         assertEquals("854×480", sent.group.lines.filterIsInstance<InfoLine.Compare>().single { it.label == "Resolution" }.sent)
     }
 
+    /** The summary names a cropped picture by both edges, as its card does. */
+    @Test
+    fun theSummaryNamesACroppedPictureByBothEdges() {
+        fun summary(from: Pair<Int, Int>, to: Pair<Long, Long>) = checkNotNull(pictureComparison(rich.copy(
+            source = SourcePicture(width = from.first.toLong(), height = from.second.toLong()),
+            sentStream = encoded.copy(video = SentVideo(action = planned("encode"), width = planned(to.first), height = planned(to.second))),
+        ))).summary
+        assertEquals("4K → 1080p", summary(3840 to 1600, 1920L to 800L))
+        assertEquals("1080p → 720p", summary(1920 to 800, 1280L to 534L))
+        assertEquals("1440p → 480p", summary(2560 to 1072, 854L to 356L))
+        assertNull(summary(1920 to 1080, 1920L to 800L))
+        val widthOnly = SourcePicture(width = 1920)
+        assertNull(pictureComparison(rich.copy(source = widthOnly))?.sourceSummary)
+    }
+
     /** A video copy can change its signalling; its own planned range and profile win over the file's (API §9.7). */
     @Test
     fun aCopyDrawsTheRangeAndProfileItCarries() {

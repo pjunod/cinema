@@ -162,7 +162,7 @@ let applePlaybackInfoFields: [ApplePlaybackInfoField] = [
     .init("display_output", "Display output", .diagnostics, .player, kinds: "DRTCLO", measuredHere: false),
     .init("display_hdr", "Display HDR support", .diagnostics, .player, kinds: "DRTCLO", measuredHere: false),
     .init("stalls", "Buffering interruptions", .health, kinds: "DRTCL", summary: [.overview]),
-    .init("finding", "Playback finding", .health, kinds: "DRTC", summary: [.overview], measuredHere: false),
+    .init("finding", "Playback finding", .health, kinds: "DRTC", summary: [.overview]),
     .init("subtitles", "Subtitles", .audio, kinds: "DRTCLO", summary: [.overview]),
     .init("server_ready", "Ready on server", .health, kinds: "RTCL"),
     .init("ready_state", "Ready state", .health, kinds: "RTCL", foldsInto: "server_ready"),

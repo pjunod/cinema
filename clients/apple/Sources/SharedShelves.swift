@@ -203,7 +203,7 @@ extension AppModel {
 
     /// A library's newest titles. A server that does not know `sort` answers
     /// without it, in title order.
-    private static func newest(_ row: SharedLibraryRow, client: SharedLibraryClient) async throws -> SharedLibraryPage {
+    static func newest(_ row: SharedLibraryRow, client: SharedLibraryClient) async throws -> SharedLibraryPage {
         do { return try await client.page(row.identity, sort: .added, limit: 24) }
         catch APIError.refused(400, _, _, _), APIError.http(400) { return try await client.page(row.identity, limit: 24) }
     }
@@ -233,6 +233,11 @@ extension AppModel {
     /// A title's new watched state on the shared shelves and history held here.
     func applySharedTitleChange(_ changed: Item) {
         guard changed.isShared else { return }
+        homeShared = homeShared.mapValues { library in
+            var library = library
+            library.items = library.items.applyingReaderState(of: changed)
+            return library
+        }
         sharedBook.recent = sharedBook.recent.mapValues { $0.applyingReaderState(of: changed) }
         publishSharedContinue()
         sharedServers = sharedServers.map { server in

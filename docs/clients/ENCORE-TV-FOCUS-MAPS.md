@@ -48,7 +48,8 @@ are built.
   the card it was left on, or the first card on screen if that one has
   scrolled away. Up from the first shelf goes to `Resume` and the full band.
   `View all` is reached with Up from its own shelf, and Down returns to the
-  shelf. `Group by` sits between the shelves it groups and the one above.
+  shelf. The Shortcuts row is a shelf of tiles and moves like one. `Customize
+  Home` is the last stop, one Down below the last shelf.
 - **Band while browsing:** its words follow focus at once. Artwork and the
   file's facts wait 250 ms; nothing plays.
 - **Select:** a card opens its title page. Resume and Start over play.
@@ -117,7 +118,7 @@ are built.
 
 ### Side panel (`EncorePanel.kt`)
 
-Every Encore picker on a television: Sort, Show, Files, View, Group by, a
+Every Encore picker on a television: Sort, Show, Files, View, a
 setting's value, and the title page's tracks.
 
 - **Arrival:** the ticked current choice.

@@ -79,9 +79,8 @@ class EncoreTouchPagesTest {
         rig.tap("Details")
         assertEquals(listOf("play 1", "open 1"), did)
         assertTrue(rig.shows("1 h 30 min left"))
-        // The featured title is not also the first card, and grouping is Settings' to change.
+        // The featured title is not also the first card.
         assertEquals(1, compose.onAllNodes(hasText("Harbor", substring = true)).fetchSemanticsNodes().size)
-        assertFalse(rig.shows("Group by"))
     }
 
     @Test fun aPhonesHomeResumesFromItsCard() = homeLeads()

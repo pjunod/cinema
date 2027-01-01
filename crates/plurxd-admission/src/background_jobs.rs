@@ -1317,7 +1317,11 @@ impl JobFence {
         Ok(Instant::now() < deadline)
     }
 
+    /// End this claim. A due time that has passed by the time the settlement
+    /// is made means "at once": the Store refuses one, and a refused
+    /// settlement would hold the job until its lease ran out.
     pub async fn settle(&self, settlement: JobSettlement) -> Result<bool, StoreError> {
+        let mut settlement = settlement;
         let mut state = self.0.state.lock().await;
         if self.0.lost.is_cancelled() || Instant::now() >= *self.0.deadline.borrow() {
             return Ok(false);
@@ -1327,13 +1331,19 @@ impl JobFence {
         };
         let binding = original_claim_binding(&token);
         let event = settlement_event(&settlement);
+        let now_ms = unix_ms()?;
+        if let JobSettlement::Yield { not_before_ms, .. }
+        | JobSettlement::Retry { not_before_ms, .. } = &mut settlement
+        {
+            *not_before_ms = (*not_before_ms).max(now_ms);
+        }
         let result = self
             .0
             .store
             .settle_job(SettleJob {
                 token,
                 settlement,
-                now_ms: unix_ms()?,
+                now_ms,
             })
             .await;
         #[cfg(any(test, feature = "test-support"))]
@@ -4608,6 +4618,39 @@ pub(crate) mod tests {
         active.finish().await;
     }
 
+    /// The clock moves between building a settlement and making it.
+    #[tokio::test]
+    async fn a_due_time_that_has_passed_queues_the_job_at_once() {
+        for retry in [false, true] {
+            let (store, id, active) = active().await;
+            let passed = unix_ms().expect("clock") - 50;
+            let settlement = if retry {
+                JobSettlement::Retry {
+                    error_code: "copy_output_failed".into(),
+                    not_before_ms: passed,
+                }
+            } else {
+                JobSettlement::Yield {
+                    error_code: Some("library_turn_limit".into()),
+                    checkpoint: None,
+                    not_before_ms: passed,
+                }
+            };
+            assert!(active.fence().settle(settlement).await.expect("settle"));
+            let job = store
+                .background_job(&id)
+                .await
+                .expect("job read")
+                .expect("job");
+            assert_eq!(
+                job.state,
+                plurx_core::store::background_jobs::JobState::Queued
+            );
+            assert!(job.not_before_ms > passed);
+            active.finish().await;
+        }
+    }
+
     #[tokio::test]
     async fn source_checkpoint_keeps_ownership_revision_and_survives_yield_without_accepting_stale_writers(
     ) {
@@ -4630,13 +4673,10 @@ pub(crate) mod tests {
             )
             .await
             .expect("stale fence"));
-        // `settle` samples its own request time after this fixture builds the
-        // yield. Keep the due time safely after that second wall-clock read.
         assert!(fence
             .settle(JobSettlement::Yield {
                 error_code: Some("foreground_preempted".into()),
                 checkpoint: Some(serde_json::json!({"staging_node_id":"node-a"})),
-                // Settlement samples its own clock after taking the fence lock.
                 not_before_ms: token.lease_expires_ms,
             })
             .await

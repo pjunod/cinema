@@ -13,7 +13,7 @@
 // What this file deliberately does NOT contain, same as the two drops before
 // it: a card renderer, a rail renderer, a grid renderer, an escape function,
 // or a fetch. Every view here is a composition of shipped helpers — card(),
-// rail(), grid(), comingCard(), installBannerHtml(), groupToggleHtml(),
+// rail(), grid(), comingCard(), installBannerHtml(),
 // specBadges(), specBlock(), unprobedNote(), episodeRow(), watchControls(),
 // pageHead(), artHtml(), photoUrl(), progressPct(), watchLine(), fmtDur(),
 // fmtDate(), endsAt(), esc(), tok(). Larger posters and hover captions are CSS
@@ -69,7 +69,7 @@ function theaterNavItems(active){
   // library. Home means the home page.
   const homeOn = active==="home" && (hash==="#/"||hash==="#"||hash==="");
   const items=[{tab:"home", href:"#/", label:"Home", on:homeOn},
-               {tab:"shared", href:"#/shared", label:"Shared libraries", on:active==="shared"},
+               {tab:"libraries", href:"#/libraries", label:"Libraries", on:active==="libraries"},
                {tab:"live-tv", href:"#/live-tv", label:"Live TV", on:active==="live-tv"},
                {tab:"recordings", href:"#/recordings", label:"Recordings", on:active==="recordings"},
                {tab:"library-channels", href:"#/library-channels", label:"Library channels", on:active==="library-channels"},
@@ -230,7 +230,6 @@ function theaterHeroHtml(pick){
 
 // Each Home layout retains its original composition and asynchronous regions.
 function theaterHomeBody(p){
-  const hub=k=>(p.hubs&&p.hubs[k])||[];
   const pick=theaterHeroPick(p);
   // The hero is emitted FIRST and outside .th-rails: styles.css cancels main's
   // gutter and lead padding on it so it runs full-bleed under the fixed bar.
@@ -238,36 +237,13 @@ function theaterHomeBody(p){
   // simply starts with the install banner — the empty-continue-hub and
   // empty-server paths are the same code path, not a special case.
   let hero = pick ? theaterHeroHtml(pick) : "";
-  // Shelves, Coming soon and custom rows come from homeRegions() in the
-  // reader's chosen order (CUSTOM-TAGS-PLAN.md §2.2); previews stay per layout.
-  let previews="";
-  if(p.previewsPending){
-    previews+=`<div class="empty">Loading library previews…</div>`;
-  }else if(p.previewsError){
-    previews+=`<div class="empty">Library previews are unavailable right now.</div>`;
-  }else if(p.libs.length){
-    previews+=groupToggleHtml(p.group);
-    for(const s of p.sections){
-      const count=s.total==null?"preview unavailable":`view all (${esc(String(s.total))})`;
-      const head=`${esc(s.name)} <a class="muted" style="font-size:12px" href="${esc(s.href)}">· ${count}</a>`;
-      // Two cases still take a grid rather than a rail, both inherited from
-      // the catalog drop's reasoning. An EMPTY section, because rail() on an
-      // empty row renders a heading over nothing while grid([]) renders the
-      // "Nothing here yet." card the rest of the app uses; and any section
-      // holding PHOTOS, because grid() is what populates PHOTO_SET and
-      // without it the lightbox opens on one picture and cannot page to the
-      // next.
-      const photos=s.items.some(i=>i.kind==="photo");
-      previews += (!s.items.length||photos)
-        ? `<h2 class="section">${head}</h2>${grid(s.items)}`
-        : rail(head, s.items.map(i=>card(i)).join(""));
-      if(s.unavailable) previews+=`<div class="hint">Some library previews are unavailable right now.</div>`;
-    }
-  } else {
-    previews+=`<div class="empty">No libraries yet.${ME&&ME.is_admin?' Add one in <a href="#/settings/libraries">Settings</a>.':""}</div>`;
-  }
   return `<div data-home-region="hubs" data-home-slot="hero">${hero}</div>`+
-    `<div class="th-rails">${homeRegions(p,previews)}</div>`;
+    `<div class="th-rails">${homeRegions(p,theaterLibraryRow)}</div>`;
+}
+function theaterLibraryRow(s){
+  const head=`${s.title} <a class="muted" style="font-size:12px" href="${esc(s.href)}">· view all${s.total==null?"":` (${esc(String(s.total))})`}</a>`;
+  // Photos take a grid, as in catalog: grid() is what populates PHOTO_SET.
+  return s.photos?`<h2 class="section">${head}</h2>${s.wall()}`:rail(head,s.cards());
 }
 // ---------------------------------------------------------------------------
 // 4. Library — shell only (items and count are inherited from classic)
@@ -334,7 +310,8 @@ function theaterItemBody(p){
     .concat(NAV_ORIGIN?[{href:NAV_ORIGIN.href,label:NAV_ORIGIN.label}]:[])
     .concat((p.ancestors||[]).map(a=>({href:`#/item/${exactWireId(a)}`,label:a.title})))
     .concat([{label:it.title}]);
-  const crumbs=pageHead(trail,"",itemManageMenu(p));
+  const crumbs=pageHead(trail);
+  const manage=itemManageSlot(p), mg=()=>manage.take();
 
   // The kicker: kind above the title, the way a cinema detail page labels
   // itself, with the item's span beside it: a season's air dates, otherwise
@@ -370,11 +347,11 @@ function theaterItemBody(p){
     // A photo is a picture, not a playback session: show it, and let a click
     // open the same full-screen view the grid uses.
     PHOTO_SET=[{id:it.id,title:it.title,recorded_at:it.recorded_at}];
-    acts=`<div class="actions"><button class="btnplay" onclick="openLightbox(${it.id})">View full size</button></div>`;
+    acts=`<div class="actions"><button class="btnplay" onclick="openLightbox(${it.id})">View full size</button>${mg()}</div>`;
     rest=`<img class="art th-photo" style="aspect-ratio:auto;max-height:64vh;width:auto;border-radius:var(--radius);cursor:zoom-in"
            src="${esc(photoUrl(it.id,'thumb'))}" alt="" onclick="openLightbox(${it.id})">`;
   } else if(p.shape==="book"){
-    acts=bookActions(p);
+    acts=bookActions(p,mg);
     rest=bookVersions(p);
   } else if(p.shape==="versions"){
     // Movie / episode / clip: play the best AVAILABLE version, plus labelled
@@ -384,18 +361,18 @@ function theaterItemBody(p){
     const resume=p.resume, playable=p.playable, pmeta=playbackMetaFor(p,playable);
     const watchBtn=watchControls(it);
     if(it.offloaded){
-      acts=offloadActions(it); watchOffload(exactWireId(it));
+      acts=offloadActions(it,mg); watchOffload(exactWireId(it));
     } else if(playable){
       acts=`<div class="actions">
         <button class="btnplay" onclick='play(${playable.id},${esc(JSON.stringify(it.title))},${resume},${playable.duration_ms||0},${esc(JSON.stringify(pmeta))})'>▶ ${resume?`Resume · ${fmtDur(resume)}`:'Play'}</button>
         ${resume?`<button class="ghost" onclick='play(${playable.id},${esc(JSON.stringify(it.title))},0,${playable.duration_ms||0},${esc(JSON.stringify(pmeta))})'>Start over</button>`:''}
-        ${watchBtn}</div>`;
+        ${watchBtn}${mg()}</div>`;
       acts+=playInfo;
     } else {
       // `mp`, not `p`: classic can shadow its page argument here because it
       // never uses it again. This function's `p` is still live.
       const mp=p.best?p.best.missing_path:null;
-      acts=`<div class="filemissing">⚠ This file is missing on the server, so it can’t be played — its library path may be unmounted, moved, or renamed${ME.is_admin&&mp?`:<br><code>${esc(mp)}</code>`:'.'}</div><div class="actions">${watchBtn}</div>`;
+      acts=`<div class="filemissing">⚠ This file is missing on the server, so it can’t be played — its library path may be unmounted, moved, or renamed${ME.is_admin&&mp?`:<br><code>${esc(mp)}</code>`:'.'}</div><div class="actions">${watchBtn}${mg()}</div>`;
     }
     rest=p.files.map(v=>{
       const miss=!v.available;
@@ -410,12 +387,12 @@ function theaterItemBody(p){
     }).join("");
   } else if(p.shape==="episodes"){
     const a=watchControls(it);
-    acts=bingeStripSlot(it)+(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="${a?"actions":manage.alone}">${a}${mg()}</div>`:'')+offloadContainerActions(it);
     rest=`<h2 class="section">${p.children.length} episode${p.children.length>1?'s':''}</h2>
       <div class="eplist">${p.children.map(episodeRow).join("")}</div>`;
   } else if(p.shape==="children"){
     const a=watchControls(it);
-    acts=bingeStripSlot(it)+(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="${a?"actions":manage.alone}">${a}${mg()}</div>`:'')+offloadContainerActions(it);
     // `p.childLabel` straight, with no folder re-test on top of it: the model
     // already answers 'Contents' for a folder, 'Seasons' for a show and
     // 'Episodes' otherwise. classic and catalog both wrap it in a ternary that
@@ -442,8 +419,8 @@ function theaterItemBody(p){
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips th-tags">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}
         ${heroBadges?`<div class="vbadges">${heroBadges}</div>`:''}
-        ${it.overview?`<p class="overview">${esc(it.overview)}</p>`:''}
-        ${acts}</div>
+        ${it.overview?itemOverviewHtml(it):''}
+        ${acts}${manage.row()}</div>
     </div></div>${rest?`<div class="th-rest">${rest}</div>`:''}`;
 }
 

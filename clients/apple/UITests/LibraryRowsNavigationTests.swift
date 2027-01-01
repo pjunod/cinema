@@ -17,8 +17,8 @@ final class LibraryRowsNavigationTests: XCTestCase {
         ])
         defer { app.terminate() }
         signInToFixture(app)
-        let live = app.viewerTab("Live TV")
-        XCTAssertTrue(live.waitForExistence(timeout: 15), app.debugDescription)
+        let live = app.viewerTab("Live TV", waiting: 15)
+        XCTAssertTrue(live.exists, app.debugDescription)
         live.tap()
         // On now, Guide and Recordings are always on show: no menu to open.
         let guide = app.buttons["Guide"]
@@ -62,7 +62,7 @@ final class LibraryRowsNavigationTests: XCTestCase {
         defer { app.terminate() }
         signInToFixture(app)
 
-        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Home", waiting: 15).exists, app.debugDescription)
         let bar = app.tabBars.firstMatch
         XCTAssertFalse(bar.buttons["More"].exists, "The bar must not overflow into a More list\n\(app.debugDescription)")
         XCTAssertFalse(bar.buttons["Settings"].exists, "Settings is behind the gear, not in the bar")
@@ -103,7 +103,7 @@ final class LibraryRowsNavigationTests: XCTestCase {
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in downloads.exists && downloads.isHittable }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed, app.debugDescription)
         downloads.tap()
-        XCTAssertTrue(app.viewerTab("Downloads").waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Downloads", waiting: 10).exists, app.debugDescription)
         XCTAssertLessThanOrEqual(bar.buttons.count, 5)
         keep(app, "phone-downloads")
         app.viewerTab("Home").tap()
@@ -177,7 +177,7 @@ final class LibraryRowsNavigationTests: XCTestCase {
         XCTAssertTrue(app.buttons["Add server manually"].waitForExistence(timeout: 5), app.debugDescription)
         connectManually(origin: origin, in: app)
         signInToFixture(app)
-        XCTAssertTrue(app.viewerTab("Libraries").waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.viewerTab("Libraries", waiting: 15).exists, app.debugDescription)
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "sign-in-server-picker-recovery"
         attachment.lifetime = .keepAlways
@@ -217,8 +217,8 @@ final class LibraryRowsNavigationTests: XCTestCase {
         let app = appAtLogin(origin: origin, launchArguments: ["-plurx.layout", "encore", "-plurx.theme", "marquee"])
         defer { app.terminate() }
         signInToFixture(app)
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 15), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 15)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         libraries.tap()
         let open = app.buttons["library-open-category:movie"]
         XCTAssertTrue(open.waitForExistence(timeout: 10), app.debugDescription)
@@ -280,8 +280,8 @@ final class LibraryRowsNavigationTests: XCTestCase {
     private func openLibrary(origin: String) -> XCUIApplication {
         let app = appAtLogin(origin: origin)
         signInToFixture(app)
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 15), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 15)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         libraries.tap()
         let open = app.buttons["library-open-category:movie"]
         XCTAssertTrue(open.waitForExistence(timeout: 10), app.debugDescription)
@@ -301,11 +301,10 @@ final class LibraryRowsNavigationTests: XCTestCase {
         app.launch()
         let manual = app.buttons["Add server manually"]
         let changeServer = app.buttons["Use a different server"]
-        let libraries = app.viewerTab("Libraries")
         // A previous fixture's closed port may spend the production 30 s
         // connectivity budget before recovery controls replace the spinner.
         let initialScreen = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            manual.exists || changeServer.exists || libraries.exists
+            manual.exists || changeServer.exists || app.viewerTab("Libraries").exists
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [initialScreen], timeout: 45), .completed, app.debugDescription)
         if !manual.exists {
@@ -340,8 +339,8 @@ final class LibraryRowsNavigationTests: XCTestCase {
             XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed, app.debugDescription)
             entry.tap()
         } else {
-            let settings = app.viewerTab("Settings")
-            XCTAssertTrue(settings.waitForExistence(timeout: 10), app.debugDescription)
+            let settings = app.viewerTab("Settings", waiting: 10)
+            XCTAssertTrue(settings.exists, app.debugDescription)
             settings.tap()
         }
     }
@@ -488,7 +487,19 @@ private final class LibraryRowsServer: @unchecked Sendable {
          "overview": "Page of film \(id)", "poster": "/art/\(id)/wide.png"]
     }
 
+    /// Each library's preview, from the same pages its own route serves.
+    private func homePreviews() -> Data {
+        func read(_ target: String) -> Any { try! JSONSerialization.jsonObject(with: response(target)) }
+        let libraries = read("/api/v1/libraries") as? [[String: Any]] ?? []
+        let previews = libraries.map { library -> [String: Any] in
+            let page = read("/api/v1/libraries/\(library["id"]!)/items?sort=added&limit=24") as? [String: Any] ?? [:]
+            return ["library": library, "items": page["items"] ?? [], "total": page["total"] ?? 0]
+        }
+        return try! JSONSerialization.data(withJSONObject: ["libraries": previews])
+    }
+
     private func response(_ target: String) -> Data {
+        if URLComponents(string: "http://fixture" + target)!.path == "/api/v1/home/previews" { return homePreviews() }
         let url = URLComponents(string: "http://fixture" + target)!
         let path = url.path
         let user: [String: Any] = ["id": 1, "username": "fixture"]

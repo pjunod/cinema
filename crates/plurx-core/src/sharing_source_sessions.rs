@@ -509,8 +509,14 @@ pub struct SupersededSourceIncarnation {
     pub(crate) initial_credential_hash: String,
     pub(crate) grant_token_hash: Option<String>,
     pub(crate) published: Option<(Uuid, i64)>,
+    pub(crate) lineage_lost: bool,
 }
 impl SupersededSourceIncarnation {
+    /// Whether the Start resolved but no durable row still says with which
+    /// session and control epoch, so `published` cannot disprove a claimed one.
+    pub fn lineage_lost(&self) -> bool {
+        self.lineage_lost
+    }
     pub fn assignment(&self) -> &SourceDispatchAssignment {
         &self.assignment
     }
