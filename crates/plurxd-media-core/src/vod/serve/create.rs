@@ -5004,7 +5004,7 @@ pub(super) fn issued_split_allows_generated_video(
 /// own index is already built on this node; otherwise the plain strip copy,
 /// so a session never waits on the carrying index (the indexer builds it in
 /// the background, `hdr10plus_copy_serving::index_digest`).
-async fn generated_copy_video(
+pub(super) async fn generated_copy_video(
     store: &dyn plurx_core::store::Store,
     file: &plurx_core::domain::MediaFile,
     video: plurx_core::transcode::CopyVideoOptions,

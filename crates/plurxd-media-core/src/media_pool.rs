@@ -1668,6 +1668,51 @@ pub struct MediaOfferRequest {
     pub bounded_planning: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finite_service: Option<FiniteServiceRequest>,
+    /// What a copy start will plan from, so that each node can answer
+    /// [`MediaOffer::copy_index_usable`]. It is left out of the fingerprint:
+    /// a peer without the field must still accept the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<CopyOffer>,
+}
+
+/// The choices of a copy start that select its fragment index. Each node
+/// derives the output from these and its own engine, as the owner will.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CopyOffer {
+    pub preserve_dolby_vision: bool,
+    pub convert_dolby_vision: bool,
+    /// The session takes generated HDR10+ where the title and the node have
+    /// it. Whether they do is the answering node's to decide.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated_hdr10plus: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dv_refit_digest: Option<String>,
+}
+
+impl CopyOffer {
+    /// `None` for a transcode.
+    pub fn of(request: &crate::transcode::SessionRequest) -> Option<Self> {
+        let crate::transcode::SessionKind::Copy {
+            preserve_dolby_vision,
+            convert_dolby_vision,
+            ..
+        } = request.kind
+        else {
+            return None;
+        };
+        Some(Self {
+            preserve_dolby_vision,
+            convert_dolby_vision,
+            generated_hdr10plus: crate::hdr10plus_copy_serving::wants_generated(request),
+            dv_refit_digest: request.dv_refit_digest.clone(),
+        })
+    }
+
+    fn is_valid(&self) -> bool {
+        self.dv_refit_digest
+            .as_ref()
+            .is_none_or(|digest| digest.len() <= MAX_CAPABILITY_BYTES)
+    }
 }
 
 impl FiniteServiceEvidence {
@@ -1746,12 +1791,20 @@ impl MediaOfferRequest {
             scratch_bytes_required,
             bounded_planning: false,
             finite_service: None,
+            copy: None,
         };
         request.request_fingerprint = request.fingerprint();
         request
             .is_valid()
             .then_some(request)
             .ok_or("invalid_request")
+    }
+
+    /// Ask each node whether it can plan `session`'s copy from an index.
+    #[must_use]
+    pub fn for_session(mut self, session: &crate::transcode::SessionRequest) -> Self {
+        self.copy = CopyOffer::of(session);
+        self
     }
 
     fn finite_service_key(&self) -> Option<[u8; 32]> {
@@ -1786,6 +1839,7 @@ impl MediaOfferRequest {
                     && self.audio_index.is_none()
                     && self.subtitle_index.is_none()))
             && self.scratch_bytes_required > 0
+            && self.copy.as_ref().is_none_or(CopyOffer::is_valid)
             && self.request_fingerprint.len() == 64
             && self.request_fingerprint == self.fingerprint()
     }
@@ -1875,6 +1929,11 @@ pub struct MediaOffer {
     /// Positive support for a bounded whole-planner offer on this exact owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whole_planner_quote: Option<AdaptiveWorkerQuote>,
+    /// This node can plan the requested copy from a fragment index now. False
+    /// for a transcode, from a peer without the field, and when the answer did
+    /// not arrive in time: the node then ranks as it would have without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copy_index_usable: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -3292,14 +3351,37 @@ impl MediaPool {
         })
         .await
         .ok()?;
-        let (mut offers, local_snapshot) = match tokio::time::timeout_at(deadline, async {
-            tokio::join!(local_offer(state, request), local_snapshot(state))
-        })
-        .await
-        {
-            Ok((offer, snapshot)) => (vec![offer], Some(snapshot)),
-            Err(_) => (Vec::new(), None),
+        let (local, remote) = gather_offers(
+            deadline,
+            async { tokio::join!(local_offer(state, request), local_snapshot(state)) },
+            self.collect_peer_offers(&snapshots, request, deadline),
+        )
+        .await;
+        let (mut offers, local_snapshot) = match local {
+            Some((offer, snapshot)) => (vec![offer], Some(snapshot)),
+            None => (Vec::new(), None),
         };
+        offers.extend(remote);
+        let mut ranking_snapshots = snapshots;
+        if let Some(local_snapshot) = local_snapshot {
+            ranking_snapshots.insert(state.node_id.clone(), local_snapshot);
+        }
+        let evidence_window = request.finite_service_key().zip(evidence_exchange.as_ref());
+        for row in &mut offers {
+            row.finite_service = row
+                .finite_service
+                .zip(evidence_window)
+                .and_then(|(evidence, (digest, exchange))| evidence.age_at(digest, exchange));
+        }
+        Some((offers, ranking_snapshots))
+    }
+
+    async fn collect_peer_offers(
+        &self,
+        snapshots: &HashMap<String, MediaNodeSnapshot>,
+        request: &MediaOfferRequest,
+        deadline: tokio::time::Instant,
+    ) -> Vec<MediaOffer> {
         let peers = tokio::time::timeout_at(deadline, self.media_workers())
             .await
             .ok()
@@ -3315,47 +3397,46 @@ impl MediaPool {
             })
             .take(MAX_PEERS)
             .collect::<Vec<_>>();
-        if !peers.is_empty() && tokio::time::Instant::now() < deadline {
-            let body = serde_json::to_vec(request).unwrap_or_default();
-            let transport = self.transport.clone();
-            let remote = stream::iter(peers.into_iter().map(|peer| {
-                let transport = transport.clone();
-                let body = body.clone();
-                let fingerprint = request.request_fingerprint.clone();
-                let scratch_bytes_required = request.scratch_bytes_required;
-                async move {
-                    fetch_offer(
-                        &transport,
-                        peer,
-                        body,
-                        &fingerprint,
-                        scratch_bytes_required,
-                        deadline,
-                    )
-                    .await
-                }
-            }))
-            .buffer_unordered(MAX_PEERS)
-            .filter_map(|offer| async move { offer })
-            .collect::<Vec<_>>();
-            let remote = tokio::time::timeout_at(deadline, remote)
+        if peers.is_empty() || tokio::time::Instant::now() >= deadline {
+            return Vec::new();
+        }
+        let body = serde_json::to_vec(request).unwrap_or_default();
+        let transport = self.transport.clone();
+        let remote = stream::iter(peers.into_iter().map(|peer| {
+            let transport = transport.clone();
+            let body = body.clone();
+            let fingerprint = request.request_fingerprint.clone();
+            let scratch_bytes_required = request.scratch_bytes_required;
+            async move {
+                fetch_offer(
+                    &transport,
+                    peer,
+                    body,
+                    &fingerprint,
+                    scratch_bytes_required,
+                    deadline,
+                )
                 .await
-                .unwrap_or_default();
-            offers.extend(remote);
-        }
-        let mut ranking_snapshots = snapshots;
-        if let Some(local_snapshot) = local_snapshot {
-            ranking_snapshots.insert(state.node_id.clone(), local_snapshot);
-        }
-        let evidence_window = request.finite_service_key().zip(evidence_exchange.as_ref());
-        for row in &mut offers {
-            row.finite_service = row
-                .finite_service
-                .zip(evidence_window)
-                .and_then(|(evidence, (digest, exchange))| evidence.age_at(digest, exchange));
-        }
-        Some((offers, ranking_snapshots))
+            }
+        }))
+        .buffer_unordered(MAX_PEERS)
+        .filter_map(|offer| async move { offer })
+        .collect::<Vec<_>>();
+        tokio::time::timeout_at(deadline, remote)
+            .await
+            .unwrap_or_default()
     }
+}
+
+/// This node answers beside its peers: a slow answer here must not use up the
+/// time they have. `peers` keeps `deadline` itself.
+async fn gather_offers<L, P>(
+    deadline: tokio::time::Instant,
+    local: impl std::future::Future<Output = L>,
+    peers: impl std::future::Future<Output = P>,
+) -> (Option<L>, P) {
+    let (local, peers) = tokio::join!(tokio::time::timeout_at(deadline, local), peers);
+    (local.ok(), peers)
 }
 
 fn select_live_tv_worker(
@@ -3938,6 +4019,41 @@ pub async fn prepared_vod_owner(
     None
 }
 
+/// How long an offer may spend on [`MediaOffer::copy_index_usable`]. It runs
+/// beside the encoder probe and stays well inside [`OFFER_DEADLINE`], because
+/// an offer that misses that deadline loses the node, not just this answer.
+const COPY_INDEX_ANSWER_BUDGET: Duration = Duration::from_millis(80);
+
+/// Answers that may be outstanding on this node. One that misses its budget
+/// keeps its permit until its stat and Store reads return, so a mount that
+/// hangs holds this many threads at most, and later offers say no at once.
+const MAX_COPY_INDEX_ANSWERS: usize = 8;
+static COPY_INDEX_ANSWERS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_COPY_INDEX_ANSWERS);
+
+/// The answer stats the source, so one whose root does not look readable is
+/// not asked.
+async fn copy_index_answer(
+    answers: &'static tokio::sync::Semaphore,
+    source_likely_readable: bool,
+    answer: impl std::future::Future<Output = bool> + Send + 'static,
+) -> bool {
+    if !source_likely_readable {
+        return false;
+    }
+    let Ok(permit) = answers.try_acquire() else {
+        return false;
+    };
+    let answer = plurx_core::store::spawn_in_http_store_scope(|_| async move {
+        let _permit = permit;
+        answer.await
+    });
+    matches!(
+        tokio::time::timeout(COPY_INDEX_ANSWER_BUDGET, answer).await,
+        Ok(Ok(true))
+    )
+}
+
 pub async fn local_offer(state: &MediaPoolDeps, request: &MediaOfferRequest) -> MediaOffer {
     #[cfg(target_os = "linux")]
     let finite_query = request.finite_service.as_ref().filter(|query| {
@@ -4003,6 +4119,7 @@ async fn base_local_offer(
         initial_hardware_vod: false,
         finite_service: None,
         whole_planner_quote: None,
+        copy_index_usable: false,
     };
     if !request.is_valid() {
         return MediaOffer {
@@ -4129,27 +4246,38 @@ async fn base_local_offer(
     }
     let source_likely_readable = state.availability.recently_present(file.id)
         || state.media_pool.root_likely_readable(&file.path).await;
-    match state
-        .transcode
-        .media_offer_probe(
-            file,
-            request.target_height,
-            request.start_millis as f64 / 1_000.0,
-            request.audio_index,
-            request.subtitle_index,
-            request.hdr10,
-            snapshot.as_deref(),
-        )
+    let probe = state.transcode.media_offer_probe(
+        file,
+        request.target_height,
+        request.start_millis as f64 / 1_000.0,
+        request.audio_index,
+        request.subtitle_index,
+        request.hdr10,
+        snapshot.as_deref(),
+    );
+    let copy_index = async {
+        let Some(copy) = request.copy.clone() else {
+            return false;
+        };
+        copy_index_answer(&COPY_INDEX_ANSWERS, source_likely_readable, {
+            let transcode = state.transcode.clone();
+            let file = file.clone();
+            async move { transcode.copy_index_usable(&file, &copy).await }
+        })
         .await
-    {
+    };
+    let (probe, copy_index_usable) = tokio::join!(probe, copy_index);
+    match probe {
         Ok(probe) => {
             let scratch_ok = probe.scratch_bytes_free >= request.scratch_bytes_required;
             // A split copy reuses its shared video, which the live-transcode
             // plan for one soundtrack cannot describe.
+            // A muxed copy cannot reuse a cached transcode either, so one must
+            // not make this node look ready for it.
             let cache_hit = if request.split_copy() {
                 state.transcode.vod_holds_split_video(file).await
             } else {
-                probe.cache_hit
+                request.copy.is_none() && probe.cache_hit
             };
             let capability_ok = probe.decoder_supported
                 && probe.target_supported
@@ -4224,6 +4352,7 @@ async fn base_local_offer(
                 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
                 whole_planner_quote,
                 cache_hit,
+                copy_index_usable,
                 source_likely_readable,
                 scratch_bytes_free: probe.scratch_bytes_free,
                 initial_hardware_vod: cfg!(target_os = "linux")
@@ -4445,6 +4574,7 @@ fn compare_offer(
     left.eligible
         .cmp(&right.eligible)
         .then_with(|| left.cache_hit.cmp(&right.cache_hit))
+        .then_with(|| copy_index_ready(left).cmp(&copy_index_ready(right)))
         .then_with(|| left_can_start.cmp(&right_can_start))
         .then_with(|| {
             pressure_score(left, common_source_held).cmp(&pressure_score(right, common_source_held))
@@ -4491,6 +4621,14 @@ fn compare_offer(
             rendezvous(fingerprint, &left.node_id).cmp(&rendezvous(fingerprint, &right.node_id))
         })
         .then_with(|| (left.node_id == local_node_id).cmp(&(right.node_id == local_node_id)))
+}
+
+/// A copy without an index falls back to the rolling path, which waits for
+/// seconds of media before its first segment. A copy uses no encoder slot, so
+/// this outranks `can_start_now`; it does use egress, so a node whose link is
+/// already crowded gains nothing from its index.
+fn copy_index_ready(offer: &MediaOffer) -> bool {
+    offer.copy_index_usable && offer.egress_pressure != PressureBand::High
 }
 
 fn can_start_now(offer: &MediaOffer, snapshot: Option<&MediaNodeSnapshot>) -> bool {
@@ -5488,6 +5626,7 @@ mod tests {
             initial_hardware_vod: false,
             finite_service: None,
             whole_planner_quote: None,
+            copy_index_usable: false,
         }
     }
 
@@ -5821,6 +5960,171 @@ mod tests {
         assert_eq!(offers[0].node_id, "cache");
     }
 
+    /// File 115: the index was on one node and the start went to another,
+    /// which could only play it through the slow rolling path.
+    #[test]
+    fn a_copy_goes_to_a_node_that_can_use_its_index() {
+        let rank = |mut offers: Vec<MediaOffer>, snapshots: &HashMap<String, MediaNodeSnapshot>| {
+            rank_offers(
+                &mut offers,
+                snapshots,
+                &"a".repeat(64),
+                "idle",
+                SourcePlacementPressure::Unknown,
+            );
+            offers[0].node_id.clone()
+        };
+        let mut indexed = offer("indexed");
+        indexed.copy_index_usable = true;
+        indexed.free_software_threads = 0;
+        indexed.source_io_pressure = PressureBand::High;
+        indexed.recent_speed = Some(0.5);
+        let idle = offer("idle");
+
+        // Background work on the indexed node takes nothing a copy needs.
+        let mut busy = snapshot("indexed", &["hevc"], 1080);
+        busy.background_active = true;
+        let snapshots = HashMap::from([
+            ("indexed".to_owned(), busy),
+            ("idle".to_owned(), snapshot("idle", &["hevc"], 1080)),
+        ]);
+        assert_eq!(
+            rank(vec![idle.clone(), indexed.clone()], &snapshots),
+            "indexed"
+        );
+
+        // A crowded link or a refusal is not outweighed by an index.
+        let mut crowded = indexed.clone();
+        crowded.egress_pressure = PressureBand::High;
+        assert_eq!(rank(vec![crowded, idle.clone()], &snapshots), "idle");
+        let mut refused = indexed.clone();
+        refused.eligible = false;
+        assert_eq!(rank(vec![refused, idle.clone()], &snapshots), "idle");
+
+        // Without the answer the order is what it was.
+        indexed.copy_index_usable = false;
+        assert_eq!(rank(vec![indexed, idle], &snapshots), "idle");
+    }
+
+    #[test]
+    fn the_copy_index_question_is_optional_on_the_wire() {
+        let file = media_file_with_tracks();
+        let plain = MediaOfferRequest::new(&file, 1080, 0, None, None, false, false)
+            .expect("offer request");
+        let mut asking = plain.clone();
+        asking.copy = Some(CopyOffer {
+            preserve_dolby_vision: true,
+            convert_dolby_vision: false,
+            generated_hdr10plus: false,
+            dv_refit_digest: None,
+        });
+        // A peer without the field computes the same fingerprint, so it
+        // accepts the request and answers as before.
+        assert_eq!(asking.request_fingerprint, asking.fingerprint());
+        assert_eq!(asking.request_fingerprint, plain.request_fingerprint);
+        assert!(asking.is_valid());
+        let wire = serde_json::to_value(&asking).expect("request");
+        assert_eq!(
+            serde_json::from_value::<MediaOfferRequest>(wire).expect("read request"),
+            asking
+        );
+        assert!(serde_json::to_value(&plain)
+            .expect("plain request")
+            .get("copy")
+            .is_none());
+
+        let old = serde_json::to_value(offer("old")).expect("old offer");
+        assert!(old.get("copy_index_usable").is_none());
+        assert!(
+            !serde_json::from_value::<MediaOffer>(old)
+                .expect("read old offer")
+                .copy_index_usable
+        );
+
+        let mut oversized = asking;
+        oversized.copy.as_mut().expect("copy").dv_refit_digest =
+            Some("f".repeat(MAX_CAPABILITY_BYTES + 1));
+        assert!(!oversized.is_valid());
+    }
+
+    /// A hung source must cost an offer its answer, not its deadline, and
+    /// must not collect a thread for every later start.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_copy_index_answer_is_bounded() {
+        static ANSWERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        assert!(copy_index_answer(&ANSWERS, true, async { true }).await);
+        let started = tokio::time::Instant::now();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let hung = copy_index_answer(&ANSWERS, true, async move { released.await.is_ok() });
+        assert!(!hung.await);
+        assert_eq!(started.elapsed(), COPY_INDEX_ANSWER_BUDGET);
+        assert!(COPY_INDEX_ANSWER_BUDGET < OFFER_DEADLINE);
+
+        assert!(
+            !copy_index_answer(&ANSWERS, true, async { true }).await,
+            "the hung answer still holds the only permit"
+        );
+        assert_eq!(
+            started.elapsed(),
+            COPY_INDEX_ANSWER_BUDGET,
+            "refused at once"
+        );
+        release.send(()).expect("the answer is still running");
+        drop(ANSWERS.acquire().await.expect("permit returns"));
+        assert!(copy_index_answer(&ANSWERS, true, async { true }).await);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_source_is_never_asked_for_its_index() {
+        static ANSWERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let question = |asked: &Arc<std::sync::atomic::AtomicBool>| {
+            let asked = Arc::clone(asked);
+            async move {
+                asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            }
+        };
+        assert!(!copy_index_answer(&ANSWERS, false, question(&asked)).await);
+        drop(ANSWERS.acquire().await.expect("permit"));
+        assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(copy_index_answer(&ANSWERS, true, question(&asked)).await);
+    }
+
+    /// The local answer and a peer's each fit the deadline, but not one after
+    /// the other. A local answer that never comes leaves the peers' offers.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_local_offer_leaves_its_peers_their_time() {
+        let slow = OFFER_DEADLINE * 3 / 4;
+        let peers = |deadline| async move {
+            tokio::time::timeout_at(deadline, tokio::time::sleep(slow))
+                .await
+                .map_or_else(|_| Vec::new(), |()| vec![offer("peer")])
+        };
+        let deadline = tokio::time::Instant::now() + OFFER_DEADLINE;
+        let (local, remote) = gather_offers(
+            deadline,
+            async {
+                tokio::time::sleep(slow).await;
+                offer("local")
+            },
+            peers(deadline),
+        )
+        .await;
+        assert!(local.is_some());
+        assert_eq!(remote.len(), 1);
+
+        let deadline = tokio::time::Instant::now() + OFFER_DEADLINE;
+        let (local, remote) = gather_offers(
+            deadline,
+            std::future::pending::<MediaOffer>(),
+            peers(deadline),
+        )
+        .await;
+        assert!(local.is_none());
+        assert_eq!(remote.len(), 1);
+    }
+
     #[test]
     fn hard_refusals_and_saturated_egress_never_win() {
         let healthy = offer("healthy");
@@ -5860,6 +6164,7 @@ mod tests {
             scratch_bytes_required: 1,
             bounded_planning: false,
             finite_service: None,
+            copy: None,
         };
         assert!(snapshot_can_answer(
             &snapshot("capable", &["hevc"], 1080),

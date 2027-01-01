@@ -2334,7 +2334,8 @@ async fn prepared_relocation_owner(
         candidate.hdr10,
         crate::transcode::split_copy_eligible(candidate, source),
     )
-    .ok()?;
+    .ok()?
+    .for_session(candidate);
     state
         .media_pool
         .offers(&crate::media_pool::MediaPoolDeps::from(state), request)

@@ -453,6 +453,21 @@ async fn exercise_cluster_converting_artifact(stale_refusal: bool) {
         None,
         None,
     );
+    // The cluster index is keyed by this process's engine; without the Dolby
+    // Vision filter a start here would derive another key. An offer reads no
+    // blob, so it cannot see a stale refusal inside one: not asserted.
+    if !stale_refusal && crate::ffmpeg::has_dovi_rpu().await {
+        let copy = crate::media_pool::CopyOffer {
+            preserve_dolby_vision: true,
+            convert_dolby_vision: true,
+            generated_hdr10plus: false,
+            dv_refit_digest: None,
+        };
+        assert!(serve
+            .copy_index_usable(&file, &copy)
+            .await
+            .expect("offer answer"));
+    }
     let hydrated = serve
         .try_cluster_fragment_index(
             &file,
@@ -550,6 +565,155 @@ async fn exercise_cluster_converting_artifact(stale_refusal: bool) {
 }
 
 include!("../../vodencode_tests.rs");
+
+/// An Original start of a plain HEVC film from a display that reported no
+/// peak: the common copy. Its offer must carry the question, and the answer
+/// must follow the rules the start itself applies to this node's own index.
+#[tokio::test]
+async fn an_ordinary_copy_offer_answers_from_this_nodes_own_index() {
+    use plurx_core::store::SettingsStore;
+
+    let source_dir = crate::test_tempdir().expect("source directory");
+    let source_path = source_dir.path().join("plain.mkv");
+    std::fs::write(&source_path, b"a plain hevc source object").expect("source object");
+    let metadata = std::fs::metadata(&source_path).expect("source metadata");
+    let mtime = metadata
+        .modified()
+        .expect("mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix mtime")
+        .as_secs() as i64;
+    let sqlite = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let library = sqlite
+        .create_library(&plurx_core::domain::NewLibrary {
+            name: "Own index".to_owned(),
+            kind: plurx_core::domain::LibraryKind::Movies,
+            paths: Vec::new(),
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = sqlite
+        .insert_item(&plurx_core::domain::NewItem {
+            library_id: library.id,
+            kind: plurx_core::domain::ItemKind::Movie,
+            parent_id: None,
+            title: "Plain".to_owned(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let file_id = sqlite
+        .upsert_file(
+            item,
+            &source_path.to_string_lossy(),
+            metadata.len() as i64,
+            mtime,
+            &plurx_core::domain::ProbeResult {
+                duration_ms: Some(12_000),
+                container: Some("mkv".to_owned()),
+                video_codec: Some("hevc".to_owned()),
+                width: Some(3840),
+                height: Some(2160),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file");
+    let file = sqlite
+        .get_file(file_id)
+        .await
+        .expect("read file")
+        .expect("stored file");
+
+    let start = request("plain", 0.0);
+    assert!(crate::hdr10plus_copy_serving::wants_generated(&start));
+    let copy = crate::media_pool::CopyOffer::of(&start).expect("a copy start asks");
+    let transcode = SessionRequest {
+        kind: SessionKind::Transcode { height: 1080 },
+        ..request("plain", 0.0)
+    };
+    assert!(crate::media_pool::CopyOffer::of(&transcode).is_none());
+
+    let base = crate::test_tempdir().expect("base");
+    let store: Arc<dyn Store> = sqlite.clone();
+    let serve = VodServe::new_cluster(
+        base.path().join("vod"),
+        store,
+        "node-a".to_owned(),
+        base.path().join("indexes"),
+        None,
+        None,
+    );
+    let usable = || async {
+        serve
+            .copy_index_usable(&file, &copy)
+            .await
+            .expect("offer answer")
+    };
+    assert!(!usable().await, "there is no index yet");
+
+    let video = copy_video_pipeline(
+        &file,
+        None,
+        crate::ffmpeg::has_dovi_rpu().await,
+        false,
+        false,
+    );
+    let mut index = FragmentIndex::new(
+        16_000,
+        synthetic_index(3).rows,
+        "sha",
+        crate::fragindex::identity_for(&file, video),
+    );
+    sqlite
+        .put_fragment_index(file.id, &index)
+        .await
+        .expect("unproven index");
+    assert!(!usable().await, "a start refuses an HEVC index with no proof");
+
+    let object = crate::fragment_index_cluster::inspect_source(&file)
+        .await
+        .expect("source object");
+    let proof = |node: &str| plurx_core::hevc_configuration::Proof {
+        revision: plurx_core::hevc_configuration::REVISION,
+        source_node_id: node.into(),
+        source_object_version: object.clone(),
+        source_sha256: None,
+        stream_index: 0,
+        slices: 12,
+        refusal: None,
+        parser: 0,
+    };
+    index.promotion.hevc_configuration = Some(proof("node-b"));
+    sqlite
+        .put_fragment_index(file.id, &index)
+        .await
+        .expect("another node's proof");
+    assert!(!usable().await, "another node's proof is not this node's");
+    sqlite
+        .put_setting(plurx_core::store::keys::HEVC_UNVERIFIED_COPY, "true")
+        .await
+        .expect("setting");
+    assert!(usable().await, "the setting lets a start use it anyway");
+    sqlite
+        .put_setting(plurx_core::store::keys::HEVC_UNVERIFIED_COPY, "false")
+        .await
+        .expect("setting");
+
+    index.promotion.hevc_configuration = Some(proof("node-a"));
+    sqlite
+        .put_fragment_index(file.id, &index)
+        .await
+        .expect("proven index");
+    assert!(usable().await);
+    assert!(
+        sqlite.analysis_requests(10).await.expect("requests").is_empty(),
+        "asking queues nothing"
+    );
+}
 
 fn request(playback_id: &str, start_seconds: f64) -> SessionRequest {
     SessionRequest {
