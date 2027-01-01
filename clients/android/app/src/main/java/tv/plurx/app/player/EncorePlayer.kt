@@ -88,6 +88,7 @@ import tv.plurx.app.data.PlaybackQuality
 import tv.plurx.app.data.Rung
 import tv.plurx.app.data.SharedBoundSession
 import tv.plurx.app.data.SharedCaptionAsset
+import tv.plurx.app.data.SharedSelection
 import tv.plurx.app.data.SharedDecisionClient
 import tv.plurx.app.data.SharedItems
 import tv.plurx.app.data.SharedPlaybackPlan
@@ -572,7 +573,7 @@ internal fun sharedPlayerSubtitles(
     onMore: () -> Unit,
 ): List<RemoteChoice> = buildList {
     add(choice("subtitle:off", "Off" to "", chosen == null && chosenMade == null) { onSubtitle(null) })
-    tracks.filter { it.native == true && it.index in 0..1024 }.forEach { track ->
+    sharedOfferedSubtitles(tracks).forEach { track ->
         val (name, detail) = encoreSubtitleName(SubtitleStream(track.index, track.codec, track.language, track.title, track.default, isForcedSubtitle(track)))
         val index = track.index.toInt()
         add(choice("subtitle:$index", name to listOfNotNull("In this title", detail.ifEmpty { null }).joinToString(" · "), chosen == index && chosenMade == null) { onSubtitle(index) })
@@ -665,6 +666,19 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     var focusTicket by remember { mutableIntStateOf(0) }
     val focus = remember { PlayerControlFocus() }
     val surfaceFocus = remember { FocusRequester() }
+    val television = isTelevision(context)
+    // "What was that?" (docs/clients/SUBTITLE-REPLAY.md). The track it borrowed is
+    // remembered apart from the replay: the other server answers when it answers,
+    // and a track that lands after the replay is over still has to go back.
+    val replay = remember(plan.subject) { SubtitleReplaySession() }
+    var replayLoan by remember(plan.subject) { mutableStateOf<SharedReplayLoan?>(null) }
+    // The hint after a skip back; the ticket restarts its window on another one.
+    var skippedBack by remember { mutableStateOf(false) }
+    var skipBackTicket by remember { mutableIntStateOf(0) }
+    LaunchedEffect(skipBackTicket, controlsVisible) {
+        if (controlsVisible && skippedBack) delay(CHIP_MS)
+        skippedBack = false
+    }
     val transportBounds = remember { EncoreTransportBounds() }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     val inputs = playerInputSurfaceFor(currentFormFactor())
@@ -676,6 +690,31 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     fun sample() { if (!seeking && !covered && !ended) clock.sample(owner.currentSession, surface) }
     fun poke() { controlsVisible = true; lastInteraction += 1 }
     fun focusOn(control: PlayerControlId) { arrival = control; focusTicket += 1 }
+    /** The viewer's own subtitles: a track still on loan to a replay is not theirs, what it replaced is. */
+    fun viewersSubtitle(): Int? = replayLoan.let { if (it != null) it.replaced else owner.selection.value?.subtitle }
+    fun captionsOn() = sharedReplayCaptionsOn(presentation.subtitles, viewersSubtitle(), captions.selected != null)
+    /** Where the viewer is, for the replay; once it is over, the track it borrowed goes back. */
+    fun observeReplay() {
+        // A finished title has nothing left of the replay to play.
+        val now = owner.selection.value ?: return
+        // What is on the picture, the replay's own track too: one that lands
+        // after it was given up for refused is on all the same.
+        if (replay.state != null) replay.observe(
+            if (ended) Long.MAX_VALUE else clock.positionMs,
+            sharedReplayCaptionsOn(presentation.subtitles, now.subtitle, captions.selected != null),
+        )
+        // Not under a finished title: the change would open its stream again.
+        if (!ended && sharedReplayTakesBack(replayLoan, replay.state != null, now.subtitle)) {
+            val back = replayLoan?.replaced
+            replayLoan = null
+            controller.change(now.copy(subtitle = back))
+        }
+    }
+    /** An audio or quality change made under a replay keeps the track the replay is still waiting for. */
+    fun keepingReplayTrack(now: SharedSelection): SharedSelection =
+        replayLoan?.takeIf { replay.state?.subtitles == SubtitleReplaySubtitles.Temporary }?.let { now.copy(subtitle = it.track) } ?: now
+    /** The viewer chose their subtitles: nothing is on loan any more. */
+    fun viewerChoseSubtitles() { replay.viewerChangedSubtitles(); replayLoan = null }
     fun seekTo(target: Long) {
         remoteClient?.physicalInput()
         val to = clampToKnownDuration(target, clock.durationMs)
@@ -683,9 +722,17 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
         seeking = true; clock.positionMs = to
         val asked = owner.launch { seek(to) }
         scope.launch { asked.join(); if (turn == seeks) { seeking = false; sample() } }
+        // With the seek and not at the next sample: past the end point, the
+        // subtitle change queues straight behind it.
+        observeReplay()
         poke()
     }
     fun seekBy(deltaMs: Long) { sample(); seekTo(clock.positionMs + deltaMs) }
+    /** Every skip by a fixed step, from the buttons and the remote's own keys. */
+    fun skip(deltaMs: Long) {
+        seekBy(deltaMs)
+        if (television && deltaMs < 0) { skippedBack = true; skipBackTicket += 1 }
+    }
     fun playPause() { remoteClient?.physicalInput(); controller.togglePlaying(); poke() }
     fun commit() { pendingMs?.let(::seekTo); pendingMs = null; poke() }
     fun transportControl() = lastFocused.takeIf { it.isTransport } ?: PlayerControlId.PlayPause
@@ -708,6 +755,38 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
         scope.launch { asked.join(); fault = surface.playerError; retrying = false }
     }
 
+    /** "What was that?" False when there is nothing to replay, which leaves a held Select the tap it otherwise is. */
+    fun startSubtitleReplay(): Boolean {
+        if (covered || ended) return false
+        sample()
+        val now = owner.selection.value
+        val heardAudio = now?.audio?.toLong() ?: reading?.audioOrdinal
+        val candidate = now?.let {
+            sharedReplayCandidate(
+                presentation.subtitles, controller.subtitleLanguage,
+                (presentation.audio.firstOrNull { track -> track.index == heardAudio } ?: presentation.audio.singleOrNull())?.language,
+            )
+        }
+        val on = captionsOn()
+        // No cue timings: there is no WebVTT path to another server's track.
+        val theirs = viewersSubtitle()
+        val begun = replay.begin(clock.positionMs, on, candidate, cues = null)
+        val start = begun.seekToMs ?: return false
+        pendingMs = null
+        // The seek first: the owner runs what it is asked in order, so the change
+        // of subtitles reads the position the seek left.
+        seekTo(start)
+        begun.enableTrack?.let { track ->
+            replayLoan = SharedReplayLoan(track.toInt(), theirs)
+            // An old notice left standing would hide the same refusal arriving again.
+            owner.failure.value = null
+            now?.let { controller.changeSourceSubtitle(it.copy(subtitle = track.toInt())) }
+        }
+        if (!playing) controller.togglePlaying()
+        controlsVisible = false
+        return true
+    }
+
     fun inputState(): PlayerInputState = when {
         covered || ended -> PlayerInputState.Failed
         panel != null -> PlayerInputState.Menu
@@ -724,7 +803,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             PlayerInputOutcome.Reveal -> { poke(); focusOn(lastFocused) }
             PlayerInputOutcome.FocusTransport -> focusTransport()
             PlayerInputOutcome.TogglePlay -> playPause()
-            PlayerInputOutcome.Skip -> seekBy(if (input == PlayerContractInput.SkipBack) -PlayerInputPolicy.SKIP_STEP_MS else PlayerInputPolicy.SKIP_STEP_MS)
+            PlayerInputOutcome.Skip -> skip(if (input == PlayerContractInput.SkipBack) -PlayerInputPolicy.SKIP_STEP_MS else PlayerInputPolicy.SKIP_STEP_MS)
             PlayerInputOutcome.Preview -> {
                 if (clock.durationMs > 0L) {
                     val step = PlayerInputPolicy.previewStepMs(repeatCount) * if (input == PlayerContractInput.Left) -1 else 1
@@ -742,8 +821,8 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             PlayerInputOutcome.ToggleChrome -> if (controlsVisible) controlsVisible = false else { poke(); focusOn(lastFocused) }
             // No other server sends skip markers, so nothing is above the timeline.
             PlayerInputOutcome.FocusMarkerOrIgnore -> Unit
-            // SUBTITLE-REPLAY: not built for this player yet (docs/clients/SUBTITLE-REPLAY.md §5)
-            PlayerInputOutcome.Replay -> return false
+            // The held Select, or its button; a refused one stays the ordinary tap.
+            PlayerInputOutcome.Replay -> return startSubtitleReplay()
             PlayerInputOutcome.FocusRow, PlayerInputOutcome.Activate -> { poke(); return false }
             PlayerInputOutcome.MenuFocus -> return false
             PlayerInputOutcome.Ignore -> return input == PlayerContractInput.PlayPause || input == PlayerContractInput.SkipBack || input == PlayerContractInput.SkipForward
@@ -755,7 +834,13 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     fun route(input: PlayerContractInput) = apply(PlayerInputPolicy.route(inputs, inputState(input), input), input)
     BackHandler { repeatCount = 0; route(PlayerContractInput.Back) }
 
-    LaunchedEffect(surface, covered, ended) { while (true) { sample(); delay(500) } }
+    LaunchedEffect(surface, covered, ended) { while (true) { sample(); observeReplay(); delay(500) } }
+    // The change of subtitles is asked for and answered later. Something refused
+    // while it is still out is taken as its refusal, and the pill says so; if the
+    // track lands after all, the replay shows it and the loan still takes it back.
+    LaunchedEffect(failure) {
+        if (failure != null && replay.state?.subtitles == SubtitleReplaySubtitles.Temporary && owner.selection.value?.subtitle != replayLoan?.track) replay.enableFailed()
+    }
     LaunchedEffect(covered, ended) { if (covered || ended) { panel = null; pendingMs = null } }
     LaunchedEffect(lastInteraction, playing, waiting, panel, aboutOpen, aboutHeld, pendingMs, covered) {
         if (idleHideArmed(playing && !waiting, panel != null || aboutOpen || aboutHeld, pendingMs != null, covered || ended, docked = false)) {
@@ -850,11 +935,22 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             playbackMethod = playbackMethod(if (direct) "direct" else if (current.method == "transcode") "transcode" else "remux"),
             playbackReasons = current.presentation.reasons,
             onClose = ::leave, onPlayPause = ::playPause,
-            onSeekBack30 = { seekBy(-30_000) }, onSeekBack = { seekBy(-10_000) }, onSeekForward = { seekBy(10_000) }, onSeekForward30 = { seekBy(30_000) },
+            onSeekBack30 = { skip(-30_000) }, onSeekBack = { skip(-10_000) }, onSeekForward = { skip(10_000) }, onSeekForward30 = { skip(30_000) },
             onScrub = { remoteClient?.physicalInput(); pendingMs = it.coerceIn(0L, clock.durationMs.coerceAtLeast(0L)) }, onScrubEnd = ::commit,
             onTracks = { panel = PlayerControlId.Tracks }, onAudio = { panel = PlayerControlId.Audio }, onQuality = { panel = PlayerControlId.Quality },
             onSettings = { panel = PlayerControlId.Settings }, onInfo = null, onPip = null,
             about = PlayerAbout(aboutOpen, { aboutOpen = it }, onStartOver = { seekTo(0L) }, onTouched = ::poke, onHeld = { aboutHeld = it }),
+            // No skip markers or enhancement chip here, so nothing else claims the hint's place.
+            replayHint = television && replayHintOnScreen(
+                skippedBack, controlsVisible && panel == null, null, markerOffered = false, enhancementOffered = false, replay.state != null, pendingMs != null,
+            ),
+            replaySpan = replay.state?.let { it.startMs..it.originMs },
+            onReplay = if (television) { { startSubtitleReplay() } } else null,
+        )
+        // Under the title while the controls are up, and in its place while they are not.
+        if (television) ReplayPill(
+            replay.state,
+            Modifier.align(Alignment.TopStart).padding(start = EncoreTvEdge, top = EncoreTvBottom + if (controlsShown) 100.dp else 0.dp),
         )
         // Something asked for was refused; what was playing still is.
         failure?.let { refused ->
@@ -871,14 +967,15 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             fun ask(act: () -> Unit) { remoteClient?.physicalInput(); act(); poke() }
             EncorePlayerPanel(
                 opener = opener, bounds = transportBounds,
-                audio = sharedPlayerAudio(presentation.audio, heard) { ask { controller.change(now.copy(audio = it)) } },
+                audio = sharedPlayerAudio(presentation.audio, heard) { ask { controller.change(keepingReplayTrack(now).copy(audio = it)) } },
                 subtitles = sharedPlayerSubtitles(
                     presentation.subtitles, now.subtitle, captions.assets, captions.selected, captions.status, captions.offsetMs, captions.nextAsset != null,
-                    onSubtitle = { ask { controller.changeSourceSubtitle(now.copy(subtitle = it)) } },
-                    onMade = { ask { controller.chooseSharedCaption(it) } },
+                    // A choice made here is the viewer's, and the replay's end leaves it.
+                    onSubtitle = { ask { viewerChoseSubtitles(); controller.changeSourceSubtitle(now.copy(subtitle = it)) } },
+                    onMade = { ask { viewerChoseSubtitles(); controller.chooseSharedCaption(it) } },
                     onOffset = captions::setOffset, onMore = { captions.loadCatalog(more = true) },
                 ),
-                quality = sharedPlayerQuality(presentation.ladder, now.quality) { ask { controller.change(now.copy(quality = it)) } },
+                quality = sharedPlayerQuality(presentation.ladder, now.quality) { ask { controller.change(keepingReplayTrack(now).copy(quality = it)) } },
                 more = listOf(action("more:report", "Report a problem") { closePanel(); tv.plurx.app.diagnostics.openDiagnosticReport("playback", null, null) }),
                 extra = {
                     EncoreReadable {

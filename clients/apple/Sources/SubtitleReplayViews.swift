@@ -38,7 +38,8 @@ struct SubtitleReplayHint: View {
 
 /// The replay's pill.
 struct SubtitleReplayOverlay: View {
-    @ObservedObject var controller: PlayerController
+    /// The session's pill, nil while there is no replay.
+    let label: String?
     /// Something else has the screen.
     let concealed: Bool
     /// Room for a title drawn top-leading.
@@ -47,14 +48,14 @@ struct SubtitleReplayOverlay: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             Color.clear
-            if let label = controller.subtitleReplay.pillLabel, !concealed {
+            if let label, !concealed {
                 SubtitleReplayCapsule(text: label)
                     .accessibilityIdentifier("player-replay-pill")
                     .padding(.top, max(0, topInset) + 16)
                     .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.2), value: controller.subtitleReplay.pillLabel)
+        .animation(.easeOut(duration: 0.2), value: label)
         .allowsHitTesting(false)
     }
 }

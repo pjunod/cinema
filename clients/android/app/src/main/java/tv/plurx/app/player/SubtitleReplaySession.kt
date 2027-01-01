@@ -115,6 +115,40 @@ internal fun subtitleReplayTracks(
     )
 }
 
+/** The title's own tracks the shared-library player offers: the ones another server can render as text. */
+internal fun sharedOfferedSubtitles(tracks: List<SubTrack>): List<SubTrack> =
+    tracks.filter { it.native == true && it.index in 0..1024 }
+
+/**
+ * Whether the shared-library player already shows captions: ones [made] from the
+ * soundtrack, or a chosen track that is not forced. A choice the plan no longer
+ * lists counts as on, so a replay never covers something it cannot name.
+ */
+internal fun sharedReplayCaptionsOn(tracks: List<SubTrack>, chosen: Int?, made: Boolean): Boolean =
+    made || chosen != null && tracks.firstOrNull { it.index == chosen.toLong() }?.let(::isForcedSubtitle) != true
+
+/** The offered track a shared-library replay turns on. All are native text, so none costs more to leave. */
+internal fun sharedReplayCandidate(tracks: List<SubTrack>, preferred: String?, audio: String?): SubTrack? {
+    val offered = sharedOfferedSubtitles(tracks)
+    val pick = pickReplayTrack(
+        subtitleReplayTracks(offered, deliveredRange = null) { SubtitleDelivery.NativeSession },
+        preferred = DeviceCaptionLanguage.normalized(preferred),
+        audio = DeviceCaptionLanguage.normalized(audio),
+    )
+    return offered.firstOrNull { it.index == pick }
+}
+
+/** The track a shared-library replay turned on, and what it has to put back; null for [replaced] is subtitles off. */
+internal data class SharedReplayLoan(val track: Int, val replaced: Int?)
+
+/**
+ * Whether the borrowed track goes back now: the replay is over and the track
+ * is the one on the picture. The other server may deliver it late, even after
+ * the replay; until it is there, there is nothing to take back.
+ */
+internal fun sharedReplayTakesBack(loan: SharedReplayLoan?, replaying: Boolean, selected: Int?): Boolean =
+    loan != null && !replaying && selected == loan.track
+
 /**
  * [pickReplayTrack], and then among the tracks of the language it picked, one
  * that [returns] to the forced track on now without a reopen, if there is any.

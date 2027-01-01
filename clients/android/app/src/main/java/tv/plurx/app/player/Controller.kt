@@ -9436,6 +9436,9 @@ internal class SharedPlayerController(private val context: android.content.Conte
         preparedHandoff = vm.preferences.value.preparedReplacement,
         deadlineClock = android.os.SystemClock::elapsedRealtime)
 
+    /** The viewer's subtitle language, which a subtitle replay prefers as the library player does. */
+    val subtitleLanguage: String get() = vm.subLang
+
     val sharedCaptions = SharedProgressiveCaptions(api = { vm.api() }, scope = scope,
         currentBinding = { owner.captionReadBinding.value }, player = { active }, mediaOriginMs = { activeOriginMs })
 
