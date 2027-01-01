@@ -955,7 +955,7 @@ struct PlurxAPI {
                 tuneSequence: tuneSequence,
                 playback: playback
             ),
-            using: Self.playbackPreparationSession
+            using: preparationSession
         )
     }
 

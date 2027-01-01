@@ -17,7 +17,7 @@ class PlaybackInfoOutputTest {
         assertEquals("c2.vendor.hevc · Hardware · hvc1", decoderReading("c2.vendor.hevc", true, "hvc1"))
         assertEquals("c2.android.avc · Software", decoderReading("c2.android.avc", false, null))
         assertEquals("c2.vendor.hevc · hvc1", decoderReading("c2.vendor.hevc", null, "hvc1"))
-        assertEquals("hvc1", decoderReading(null, true, "hvc1"))
+        assertNull(decoderReading(null, true, "hvc1"))
         assertNull(decoderReading(null, null, null))
     }
 

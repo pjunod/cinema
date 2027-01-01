@@ -8,13 +8,12 @@ import java.util.Locale
  * Each is null when nothing was observed, so no row is drawn.
  */
 
-/** "c2.vendor.hevc.decoder · Hardware · hvc1…"; the kind needs a named decoder. */
+/** "c2.vendor.hevc.decoder · Hardware · hvc1…"; the codec alone names no decoder. */
 internal fun decoderReading(name: String?, hardwareAccelerated: Boolean?, codec: String?): String? =
-    listOfNotNull(
-        name,
-        hardwareAccelerated?.takeIf { name != null }?.let { if (it) "Hardware" else "Software" },
-        codec,
-    ).joinToString(" · ").ifEmpty { null }
+    name?.let {
+        listOfNotNull(it, hardwareAccelerated?.let { hardware -> if (hardware) "Hardware" else "Software" }, codec)
+            .joinToString(" · ")
+    }
 
 /** "3840×2160 · 23.976 Hz", the display mode's own pixels and rate. */
 internal fun displayOutputLabel(width: Int, height: Int, refreshHz: Float): String? {

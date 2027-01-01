@@ -104,7 +104,7 @@ L Live TV · O downloaded.
 |---|---|---|
 | Comparison, Source and Sent (or Planned) | Resolution, range, codec, bitrate, frame rate, container. One "File, sent unchanged" column for D and O | All |
 | Provenance line | "Sent: reported by the server for this session", or "Planned: the server's plan; no sample yet" | R T C L |
-| Player | Display size, rendered as, measured rate (web) | All |
+| Player | Display size, dynamic range, measured rate (web) | All |
 | Dolby Vision or HDR10+ | In the file, applied by server, left for display, mapped for | Titles that carry it |
 | Shape | Pixel and display aspect, drawn only when pixels are not square | Mostly L |
 | Shape warning | One line when the sent shape differs from the source | When they differ |

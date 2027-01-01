@@ -162,7 +162,7 @@ final class EncoreShellTests: XCTestCase {
         #if os(tvOS)
         let roots: [HomeTab] = [.home, .movies, .libraries, .liveTv, .search, .settings]
         #else
-        let roots: [HomeTab] = [.home, .libraries, .liveTv, .libraryChannels, .search, .settings]
+        let roots: [HomeTab] = [.home, .libraries, .liveTv, .search, .settings]
         #endif
         for root in roots {
             let model = fixtureModel()

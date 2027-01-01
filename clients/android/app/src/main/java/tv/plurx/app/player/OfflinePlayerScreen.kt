@@ -555,7 +555,6 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
                     frames = videoFramesSummary(player),
                     displayOutput = tv.plurx.app.data.Caps.displayOutput(context),
                     displayHdr = displayHdrLabel(tv.plurx.app.data.Caps.displayHdrTypes(context)),
-                    decoder = player.videoFormat?.let { it.codecs ?: it.sampleMimeType },
                     streamRate = player.videoFormat?.bitrate?.takeIf { it > 0 }?.toLong()?.let(::formatBitrate),
                     build = "${tv.plurx.app.BuildConfig.VERSION_NAME} (${tv.plurx.app.BuildConfig.VERSION_CODE})",
                     transport = "Offline Media3 cache",

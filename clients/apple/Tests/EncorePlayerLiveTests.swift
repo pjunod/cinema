@@ -388,6 +388,23 @@ final class EncoreSharedPlayerTests: XCTestCase {
         XCTAssertEqual(film.line(durationMs: 0), "2023")
     }
 
+    func testAboutReadsASharedTitleAsItReadsAnOwnOne() {
+        var episode = EncoreSharedHeading(title: "The Crossing", showTitle: "Harbor Lights", season: 2, episode: 4, isEpisode: true,
+                                          server: "Juniper", overview: "  The ferry is late.  ", airDate: "2024-03-04")
+        let words = episode.about(durationMs: 3_120_000)
+        XCTAssertEqual(words.title, "The Crossing")
+        XCTAssertEqual(words.facts, "Harbor Lights · S2 · E4 · Mar 4, 2024 · 52 min")
+        XCTAssertEqual(words.synopsis, "The ferry is late.")
+        episode.showTitle = nil
+        XCTAssertEqual(episode.about(durationMs: 0).facts, "S2 · E4 · Mar 4, 2024")
+        let film = EncoreSharedHeading(title: "The Long Tide", year: 2023, server: "Juniper")
+        XCTAssertEqual(film.about(durationMs: 7_440_000), .init(title: "The Long Tide", facts: "2023 · 2 hr 4 min", synopsis: EncorePlayerAbout.missing))
+        XCTAssertNil(EncoreSharedHeading(title: "Untitled", server: "Juniper").about(durationMs: 0).facts)
+        // The same film as an own title reads the same.
+        XCTAssertEqual(film.about(durationMs: 7_440_000),
+                       EncorePlayerAbout.text(title: "The Long Tide", subtitle: nil, airDate: nil, year: 2023, durationMs: 7_440_000, overview: nil))
+    }
+
     func testTryAgainKeepsThePlaceAndTheChoicesInTheSameFileOnly() async throws {
         let playing = try await plan(method: "transcode", quality: .p720, audio: 2, subtitle: 4)
         let kept = SharedPlaybackContinuation(after: playing, positionMs: 1_684_000)

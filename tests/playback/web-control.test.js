@@ -6653,7 +6653,7 @@ async function main() {
   for (const [outcome, code, message] of [
     ["timeout", "alignment_seek", /could not seek to the switch position in time/],
     ["unbuffered", "alignment_buffer", /did not have enough video buffered at the switch position/],
-    ["drift", "alignment_drift", /48 ms behind the original picture/],
+    ["drift", "alignment_drift", /279 ms behind the original picture/],
   ]) {
     const h = preparedHarness();
     const p = h.set(preparedPlayer({ vod: false, offset: 600,
@@ -6672,8 +6672,9 @@ async function main() {
       else {
         if (outcome === "unbuffered") h.spare.ranges = [[320, 330]];
         // The second seek aims half a frame (20.8ms) ahead after the first
-        // lost 48ms; losing 69ms it still lands 48ms behind, more than a frame.
-        else h.live.currentTime += attempt === 0 ? 0.048 : 0.069;
+        // lost 48ms; losing 300ms it lands 279ms behind, past what the
+        // decoded-frame step is given to finish.
+        else h.live.currentTime += attempt === 0 ? 0.048 : 0.3;
         h.spare.emit("seeked");
       }
       await flush(); await flush();

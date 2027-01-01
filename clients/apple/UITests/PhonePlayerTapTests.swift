@@ -667,6 +667,35 @@ final class PhonePlayerTapTests: XCTestCase {
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
             expect("\(name) closes", app) { !row.exists }
         }
+        // The bar under the controls brings up the other server's words.
+        let about = app.buttons["player-about"], startOver = app.buttons["player-about-start-over"]
+        if !about.exists { app.tap() }
+        XCTAssertTrue(about.waitForExistence(timeout: 5) && about.isHittable, app.debugDescription)
+        XCTAssertFalse(startOver.exists, "Nothing about the title shows until it is asked for")
+        let resting = pause.frame.midY
+        about.tap()
+        XCTAssertTrue(startOver.waitForExistence(timeout: 5) && startOver.isHittable, app.debugDescription)
+        Thread.sleep(forTimeInterval: 1)
+        keepScreenshot(app, "encore-shared-about")
+        XCTAssertLessThan(pause.frame.midY, resting, "The controls rise with the words")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Shared synopsis part 1")).firstMatch.exists, app.debugDescription)
+        XCTAssertTrue(pause.isHittable, "The controls stay live above About")
+        about.tap()
+        expect("About closes", app) { !startOver.exists }
+        // A tap on the picture puts it away too, and a panel takes its place.
+        about.tap()
+        XCTAssertTrue(startOver.waitForExistence(timeout: 5), app.debugDescription)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
+        expect("A tap on the picture closes About", app) { !startOver.exists }
+        if !about.exists { app.tap() }
+        about.tap()
+        XCTAssertTrue(startOver.waitForExistence(timeout: 5), app.debugDescription)
+        app.buttons["player-more"].tap()
+        let moreRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'choice:'")).firstMatch
+        XCTAssertTrue(moreRow.waitForExistence(timeout: 10), app.debugDescription)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+        expect("More closes with About put away", app) { !moreRow.exists && !startOver.exists }
+        if !pause.exists { app.tap() }
         // Turning the phone keeps the player and its place.
         XCUIDevice.shared.orientation = .landscapeLeft
         Thread.sleep(forTimeInterval: 2)

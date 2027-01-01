@@ -966,6 +966,7 @@ pub(crate) async fn split_object(
     )>,
     State(state): State<AppState>,
 ) -> Result<Response<Body>, ApiError> {
+    let name = format!("{role}/{kind}/{object}");
     let role =
         crate::live_tv::split::Role::parse(&role).ok_or(ApiError::NotFound("live-TV rendition"))?;
     let request = match kind.as_str() {
@@ -995,7 +996,9 @@ pub(crate) async fn split_object(
         }
         _ => return Err(ApiError::NotFound("live-TV fragment")),
     };
-    owner_resource(&state, request).await
+    let session = request.capability().to_owned();
+    let response = owner_resource(&state, request).await?;
+    Ok(super::slow_delivery::mark(response, &session, &name))
 }
 
 pub(crate) async fn segment(
@@ -1031,7 +1034,9 @@ pub(crate) async fn segment(
             sequence,
         }
     };
-    owner_resource(&state, request).await
+    let session = request.capability().to_owned();
+    let response = owner_resource(&state, request).await?;
+    Ok(super::slow_delivery::mark(response, &session, &segment))
 }
 
 pub(crate) async fn session_status(

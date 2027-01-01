@@ -619,7 +619,7 @@ fn wanted_analysis_keys_sql(claimant: &AnalysisClaimant) -> String {
               WHERE required.request_id = analysis_requests.request_id AND {foreground}))",
         wanted = wanted_keys_cte(ANALYSIS_GROUP, node, now),
         component = claimant.mode.component_clause(),
-        turn = analysis::analysis_file_turn_clause(now),
+        turn = analysis::analysis_file_turn_clause(now, node),
         exclusion = analysis::analysis_executor_exclusion_clause(
             node,
             "json_extract($1,'$.excluded_video_identities')"

@@ -255,7 +255,7 @@ function playbackInfoFieldOffered(field,kind){
 // its page's last group, so no reading is dropped.
 const PI_TOPIC_GROUPS=Object.freeze({
   picture:[
-    {title:"Player",rows:[["decode_resolution","Display size"],["dynamic_range","Rendered as"],["frame_rate","Measured rate"]]},
+    {title:"Player",rows:[["decode_resolution","Display size"],["dynamic_range","Dynamic range"],["frame_rate","Measured rate"]]},
     {title:"Dolby Vision",rows:[["dv_metadata"],["enhancement","Enhancement"],["display_target"],["dv_refit","F+ curves"]]},
     {title:"HDR10+",rows:[["hdr10plus_metadata"]]},
     {title:"Shape",shape:true,rows:[["source_pixel_aspect","Source pixel aspect"],["source_display_aspect","Source display aspect"],

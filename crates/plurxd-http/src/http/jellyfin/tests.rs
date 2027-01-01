@@ -662,6 +662,26 @@ async fn native_hls_copy_flow(duplicate: bool, encoded: bool) {
         fresh.fetched_through_ms, 0,
         "a partial composite read cannot mark a full native fragment fetched"
     );
+    let mut part = HeaderMap::new();
+    part.insert(
+        "range",
+        format!("bytes={}-{}", init_len - 3, init_len + 4)
+            .parse()
+            .expect("range"),
+    );
+    let joined = Box::pin(super::representation::inline_native_fragment(
+        &f.state,
+        &route.session_id,
+        "seg00000.m4s",
+        &part,
+    ))
+    .await
+    .expect("joined init and fragment");
+    let (piece, time) = super::super::slow_delivery::marked(&joined)
+        .expect("the joined answer is a watched video piece");
+    assert_eq!(piece, "seg00000.m4s");
+    assert!(time.is_some(), "it plays for its share of the fragment");
+    drop(joined);
     // While a node has lost serving authority (a quorum leader restart),
     // the gate answers the facade as it answers native media: 503 with
     // Retry-After, before any store read. The binding and route are

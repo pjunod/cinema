@@ -128,9 +128,14 @@ effort-rust-check: fmt-check spike-lock-check standalone-graph-check # Compile s
 # separate check pass the lane used to run first compiled the workspace twice.
 # The workspace pass turns on cluster-integration-tests, which includes cluster:
 # some Linux tests build only with it, and nothing else on a PR compiles them.
+# The standalone pass and the macOS type-check each compile three large crates
+# in a chain, so either alone keeps one CPU busy; they run at the same time, the
+# macOS one in its own target directory (docs/ci/RUST-GATE-IMAGE.md).
 .PHONY: fast-rust-gate
-fast-rust-gate: fmt-check spike-lock-check standalone-graph-check # Run Clippy for standalone, clustered workspace and vendored Hiqlite
-	$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings
+fast-rust-gate: fmt-check spike-lock-check standalone-graph-check # Run Clippy for standalone, clustered workspace and vendored Hiqlite, and the macOS type-check
+	scripts/run-together \
+	  "standalone Clippy" "$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings" \
+	  "macOS type-check" "CARGO='$(CARGO)' scripts/check-macos-cross"
 	$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster-integration-tests -- -D warnings
 	$(MAKE) hiqlite-vendor-clippy
 
@@ -353,6 +358,10 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::management::interrupted_promotion_tests::a_retry_finishes_a_promotion_that_stopped_between_its_two_entries \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  network::management::interrupted_promotion_tests::a_promotion_does_not_return_the_vote_an_interrupted_removal_took \
 	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
@@ -2039,9 +2048,10 @@ docker-startup-budget-check: # Prove the resolved Compose startup budget before 
 # checkout is dirty, or an overlay pins its own image (the Pi runtime).
 # `shared-image turn` first makes hosts started together go one after another,
 # so the later ones find that image, and `settle` holds a cluster member's turn
-# until it is healthy. `turn` gets the build's variables because the preferred
-# builder compiles in there while its claim settles; the build below then finds
-# every layer cached. No step can fail the deploy.
+# until it is healthy, then removes this host's old `build-` images. `turn` gets
+# the build's variables because the preferred builder compiles in there while its
+# claim settles; the build below then finds every layer cached. No step can fail
+# the deploy.
 #
 # A signal exits the recipe's shell, not only the command it reached: Ctrl-C
 # during the push, whose own failure is ignored, must not go on to replace the

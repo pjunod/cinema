@@ -185,6 +185,21 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
             assertFocus(opener, in: app, context: "Shared \(name) Back restores its control", timeout: 10)
         }
 
+        // About is under these controls too, with the other server's words.
+        let about = app.buttons["player-about"], words = app.descendants(matching: .any)["player-about-text"]
+        XCTAssertFalse(words.exists, "Nothing about the title shows until it is asked for")
+        remote.press(.down)
+        assertFocus(about, in: app, context: "Down from shared More opens About", timeout: 10)
+        XCTAssertTrue(words.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(words.label.contains("Shared synopsis part 1"), words.label)
+        remote.press(.up)
+        assertFocus(app.buttons["player-more"], in: app, context: "Up from shared About returns to More", timeout: 10)
+        remote.press(.down)
+        assertFocus(about, in: app, context: "Down opens shared About again", timeout: 10)
+        remote.press(.menu)
+        assertFocus(app.buttons["player-more"], in: app, context: "Back from shared About returns to More", timeout: 10)
+        waitUntil("About closes when focus leaves it", app: app, timeout: 5) { !words.exists }
+
         remote.press(.menu)
         waitUntil("Back hides the controls", app: app, timeout: 5) { !pause.exists }
         remote.press(.right)

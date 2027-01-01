@@ -899,10 +899,27 @@ pub(crate) async fn cues(
                 };
                 let duration_ms = summary["duration_ms"].as_i64().unwrap_or(0);
                 let ready = text_coverage(&cues, total_cues, duration_ms, from, to);
-                let visible = cues
+                // Lines read ahead of the whole track fill in until the job
+                // publishes the same ones.
+                let covered: Vec<_> = cues.iter().map(|cue| (cue.start_ms, cue.end_ms)).collect();
+                let head = state
+                    .subtitle_models
+                    .translation
+                    .heads
+                    .uncovered(&intent.id, &covered, from, to);
+                let mut visible: Vec<_> = cues
                     .into_iter()
                     .filter(|cue| cue.start_ms < to && cue.end_ms > from)
-                    .map(|cue| json!({"start_ms":cue.start_ms,"end_ms":cue.end_ms,"text":cue.text}))
+                    .map(|cue| (cue.start_ms, cue.end_ms, cue.text))
+                    .chain(
+                        head.into_iter()
+                            .map(|cue| (cue.start_ms, cue.end_ms, cue.text)),
+                    )
+                    .collect();
+                visible.sort();
+                let visible = visible
+                    .into_iter()
+                    .map(|(start_ms, end_ms, text)| json!({"start_ms":start_ms,"end_ms":end_ms,"text":text}))
                     .collect();
                 (visible, ready)
             }

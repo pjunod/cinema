@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -62,6 +63,14 @@ class CollectorGuards(unittest.TestCase):
                     self.assertEqual([call.args[0] for call in run.call_args_list],
                                      ['install-toolchain'] + ([] if cached else ['install-llvm-cov']))
                     capture.assert_any_call('llvm-cov-version', command)
+
+    def test_every_subnet_the_host_wrapper_can_pick_is_accepted(self):
+        wrapper = runpy.run_path(str(Path(campaign.__file__).resolve().parents[1] / 'unit-coverage'))
+        for subnet in wrapper['FIXTURE_SUBNETS']:
+            self.assertEqual(campaign.fixture_ip(str(subnet[2])), str(subnet[2]))
+        for refused in ('100.64.0.2', '100.127.250.1', '192.168.0.2'):
+            with self.subTest(refused=refused), self.assertRaises(argparse.ArgumentTypeError):
+                campaign.fixture_ip(refused)
 
     def test_exact_archive_and_commit(self):
         self.assertEqual(self.verify()['files_verified'], 1)

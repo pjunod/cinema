@@ -1240,6 +1240,17 @@ impl SourceViewerActor {
             .expect("Source worker state")
             .startup_failure_stage
     }
+    /// The error this owner's start ended with, if it did not publish. It is
+    /// recorded before the owner retires, so it outlives the retirement.
+    pub fn startup_error(&self) -> Option<SourceWorkerError> {
+        let state = self.0.state.lock().expect("Source worker state");
+        let hls = state.start.as_ref().and_then(|start| start.as_ref().err());
+        let direct = state
+            .direct_start
+            .as_ref()
+            .and_then(|start| start.as_ref().err());
+        hls.or(direct).copied()
+    }
     /// The underlying error this owner's start failed with, as it was logged.
     pub fn startup_failure_reason(&self) -> Option<String> {
         self.0
