@@ -94,6 +94,11 @@ runs:
         # buildkitd. This asks buildkitd what buildx asks while it boots one.
         container="buildx_buildkit_${BUILDER_NAME}0"
         deadline=$((SECONDS + BOOT_LIMIT_SECONDS))
+        # Docker's warnings go to stderr too, so it is kept apart from answers,
+        # and each question keeps its own errors. They are appended, because the
+        # last round may reach the limit before it asks anything.
+        errors=$(mktemp -d)
+        trap 'rm -rf "$errors"' EXIT
         bounded() {
           local left=$((deadline - SECONDS))
           [ "$left" -gt 0 ] || return 124
@@ -101,17 +106,22 @@ runs:
         }
         give_up() {
           echo "::error::BuildKit builder $BUILDER_NAME $1"
+          tail -qn 3 "$errors"/* 2>/dev/null || true
           timeout -k 5 10 docker logs --tail 20 "$container" 2>&1 || true
           exit 1
         }
         while [ "$SECONDS" -lt "$deadline" ]; do
           status=0
           running=$(bounded docker container inspect \
-            --format '{{.State.Running}}' "$container" 2>&1) || status=$?
+            --format '{{.State.Running}}' "$container" 2>>"$errors/container") || status=$?
           case "$status:$running" in
             0:true)
               if bounded docker exec "$container" buildctl debug workers \
-                >/dev/null 2>&1; then
+                >/dev/null 2>>"$errors/buildkitd"; then
+                # Setup may have failed before it registered the builder, with
+                # an older container still running under its name.
+                timeout -k 5 30 docker buildx inspect "$BUILDER_NAME" \
+                  >/dev/null 2>>"$errors/buildx" || give_up "could not be inspected by buildx"
                 echo "BuildKit builder $BUILDER_NAME is ready after ${SECONDS}s"
                 exit 0
               fi
@@ -119,7 +129,7 @@ runs:
             # Docker itself was too slow to answer, which says nothing about
             # the container.
             124:* | 137:*) ;;
-            *) give_up "is not running: ${running//$'\n'/ }" ;;
+            *) give_up "has no running container" ;;
           esac
           sleep 2
         done

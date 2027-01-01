@@ -1729,7 +1729,8 @@ class CiCacheContractCase(unittest.TestCase):
 
     BUILDX_ACTION = ".github/actions/buildx-cache/action.yml"
 
-    def _wait_for_builder(self, running="true", answers_on=1, limit="60", hang=""):
+    def _wait_for_builder(self, running="true", answers_on=1, limit="60", hang="",
+                          known=True):
         """Run the builder wait against a fake Docker; return result and calls.
 
         `answers_on` is the `docker exec` call buildkitd first answers (0: never).
@@ -1748,13 +1749,16 @@ class CiCacheContractCase(unittest.TestCase):
                 "docker": "#!/bin/sh\n"
                 f'echo "$*" >> "{fixture}/calls"\n'
                 f'[ "$1" != "{hang}" ] || exec /bin/sleep 30\n'
+                "echo 'WARNING: Error loading config file' >&2\n"
                 'case "$1" in\n'
                 "  container)\n"
                 f'    [ "{running}" != missing ] || {{ echo "No such container" >&2; exit 1; }}\n'
                 f'    echo "{running}" ;;\n'
                 "  exec)\n"
                 f'    tries=$(grep -c "^exec " "{fixture}/calls")\n'
-                f'    [ {answers_on} -gt 0 ] && [ "$tries" -ge {answers_on} ] ;;\n'
+                f'    [ {answers_on} -gt 0 ] && [ "$tries" -ge {answers_on} ] '
+                "|| { echo 'no such socket' >&2; exit 1; } ;;\n"
+                f"  buildx) exit {0 if known else 1} ;;\n"
                 "  logs) echo 'buildkitd said why' ;;\n"
                 "  *) exit 64 ;;\n"
                 "esac\n",
@@ -1803,26 +1807,37 @@ class CiCacheContractCase(unittest.TestCase):
         self.assertIn('\n        BOOT_LIMIT_SECONDS: "180"\n', action[wait:hosted])
 
     def test_a_builder_that_never_answers_fails_the_job_by_name(self):
-        result, _ = self._wait_for_builder(answers_on=0, limit="1")
+        result, _ = self._wait_for_builder(answers_on=0, limit="3")
 
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(
-            "::error::BuildKit builder plurx-heavy-01 did not answer within 1s",
+            "::error::BuildKit builder plurx-heavy-01 did not answer within 3s",
             result.stdout,
         )
+        self.assertIn("no such socket", result.stdout)
         self.assertIn("buildkitd said why", result.stdout)
 
     def test_a_builder_without_a_running_container_fails_at_once(self):
-        for running, reason in (("false", "false"), ("missing", "No such container")):
+        for running, reason in (("false", ""), ("missing", "No such container")):
             with self.subTest(running=running):
                 result, calls = self._wait_for_builder(running=running)
 
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(
-                    "::error::BuildKit builder plurx-heavy-01 is not running: " + reason,
+                    "::error::BuildKit builder plurx-heavy-01 has no running container",
                     result.stdout,
                 )
+                self.assertIn(reason, result.stdout)
                 self.assertFalse([call for call in calls if call.startswith("exec ")])
+
+    def test_an_answering_container_buildx_does_not_know_fails_the_job(self):
+        result, _ = self._wait_for_builder(known=False)
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(
+            "::error::BuildKit builder plurx-heavy-01 could not be inspected by buildx",
+            result.stdout,
+        )
 
     @unittest.skipUnless(shutil.which("timeout"), "needs coreutils timeout")
     def test_a_docker_that_hangs_does_not_outlast_the_builder_limit(self):
