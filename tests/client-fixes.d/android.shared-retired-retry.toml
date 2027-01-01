@@ -1,0 +1,8 @@
+# An untyped retirement left active playback paused with no explanation.
+[[fixes]]
+id = "android.shared-retired-retry"
+commits = ["207f6496cb5444d79d63f98adfd439304e8cf4fd"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/SharedPlaybackOwner.kt"
+source_anchor = "retiredWhilePlaying.value = true"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/EncoreSharedPlayerTest.kt"
+test_anchor = "fun retiredPlaybackOffersTryAgainAtTheSavedPosition()"
