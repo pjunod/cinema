@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.shared-player-control"
+commits = ["fd37e659c34e8045b8b5d47d5130d80bc6f6b153"]
+source = "clients/apple/Sources/SharedPlayerController.swift"
+source_anchor = "source = try SharedControlSource("
+test = "clients/apple/Tests/SharedPlaybackControlTests.swift"
+test_anchor = "func testSharedPlayAppliesLocallyAndReportsWithoutFurtherInput()"
