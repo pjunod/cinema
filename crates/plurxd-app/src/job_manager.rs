@@ -179,40 +179,41 @@ const HDR10PLUS_AUTHORED_BACK_OFF: Duration = Duration::from_secs(3600);
 /// size and mtime it was read at, so a replaced file is read again at once.
 type AuthoredVersion = (i64, i64, i64);
 
-fn hdr10plus_authored_back_offs() -> &'static std::sync::Mutex<HashMap<AuthoredVersion, Instant>> {
-    static BACK_OFFS: OnceLock<std::sync::Mutex<HashMap<AuthoredVersion, Instant>>> =
-        OnceLock::new();
-    BACK_OFFS.get_or_init(Default::default)
+/// What the authored-HDR10+ walk remembers between ticks. Node-local and
+/// advisory: the store's candidate query is the truth. It belongs to the job
+/// manager whose catalogue the ids come from, never to the process.
+#[derive(Default)]
+struct Hdr10PlusAuthoredWalk {
+    /// Where the next tick resumes listing candidates. A tick that reaches
+    /// the end starts over from the first id.
+    cursor: AtomicI64,
+    /// Titles held back after a read that gave no answer, and until when.
+    held: std::sync::Mutex<HashMap<AuthoredVersion, Instant>>,
+}
+
+impl Hdr10PlusAuthoredWalk {
+    /// Hold a title back from the check on this node.
+    fn back_off(&self, version: AuthoredVersion) {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        held.retain(|_, until| *until > now);
+        held.insert(version, now + HDR10PLUS_AUTHORED_BACK_OFF);
+    }
+
+    fn backing_off(&self, version: AuthoredVersion) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&version)
+            .is_some_and(|until| *until > Instant::now())
+    }
 }
 
 fn authored_version(candidate: &plurx_core::store::MissingVideoCodecTag) -> AuthoredVersion {
     (candidate.id, candidate.size, candidate.mtime)
-}
-
-/// Hold a title back from the authored-HDR10+ check on this node.
-fn hdr10plus_authored_back_off(version: AuthoredVersion) {
-    let mut held = hdr10plus_authored_back_offs()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = Instant::now();
-    held.retain(|_, until| *until > now);
-    held.insert(version, now + HDR10PLUS_AUTHORED_BACK_OFF);
-}
-
-fn hdr10plus_authored_backing_off(version: AuthoredVersion) -> bool {
-    hdr10plus_authored_back_offs()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&version)
-        .is_some_and(|until| *until > Instant::now())
-}
-
-/// Where this node's next authored-HDR10+ tick resumes listing candidates.
-/// Node-local and advisory: the store's candidate query is the truth, and a
-/// tick that reaches the end starts over from the first id.
-pub(crate) fn hdr10plus_authored_cursor() -> &'static std::sync::atomic::AtomicI64 {
-    static CURSOR: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-    &CURSOR
 }
 
 /// The Activity purpose of the Dolby Vision packet-sample walk's reads.
@@ -503,6 +504,7 @@ pub struct JobManager {
     /// The filesystems, as this node mounts them, that refused an exclusive
     /// rename, and when. Losing this costs one new check for each.
     dv_disk_refusing: std::sync::Mutex<HashMap<u64, Instant>>,
+    hdr10plus_authored: Hdr10PlusAuthoredWalk,
     /// By file, the folder and its filesystem in which an empty file made the
     /// moves of a film that is still waiting.
     dv_disk_moving: std::sync::Mutex<HashMap<i64, (PathBuf, u64)>>,
@@ -2559,6 +2561,7 @@ impl JobManager {
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
             dv_disk_refusing: std::sync::Mutex::default(),
+            hdr10plus_authored: Hdr10PlusAuthoredWalk::default(),
             dv_disk_moving: std::sync::Mutex::default(),
             dv_disk_visits: dv_visits::DvVisits::default(),
             #[cfg(test)]
@@ -8749,7 +8752,7 @@ impl JobManager {
     /// and is paged past, held back on this node for
     /// [`HDR10PLUS_AUTHORED_BACK_OFF`] when the read itself gave no answer.
     /// Each tick resumes where the last one stopped
-    /// ([`hdr10plus_authored_cursor`]) and wraps at the end, so any number
+    /// ([`Hdr10PlusAuthoredWalk`]) and wraps at the end, so any number
     /// of unreadable titles only slows the titles behind them.
     async fn observe_hdr10plus_authored_with<F, Fut>(&self, read_frame: F)
     where
@@ -8769,7 +8772,7 @@ impl JobManager {
             }
         };
         let lost = lease.loss_token();
-        let cursor = hdr10plus_authored_cursor();
+        let cursor = &self.hdr10plus_authored.cursor;
         let start = cursor.load(std::sync::atomic::Ordering::Relaxed);
         let mut after = start;
         let mut wrapped = start == 0;
@@ -8802,7 +8805,10 @@ impl JobManager {
                     break 'pages;
                 }
                 after = candidate.id;
-                if hdr10plus_authored_backing_off(authored_version(&candidate)) {
+                if self
+                    .hdr10plus_authored
+                    .backing_off(authored_version(&candidate))
+                {
                     skipped += 1;
                     continue;
                 }
@@ -8827,7 +8833,8 @@ impl JobManager {
                                 file_id = candidate.id,
                                 "authored HDR10+ check: no frame was decoded; holding the title back"
                             );
-                                hdr10plus_authored_back_off(authored_version(&candidate));
+                                self.hdr10plus_authored
+                                    .back_off(authored_version(&candidate));
                                 skipped += 1;
                                 continue;
                             }
@@ -8840,7 +8847,8 @@ impl JobManager {
                             verdict = error.is_file_verdict(),
                             "authored HDR10+ check: the first frame could not be read; holding the title back"
                         );
-                        hdr10plus_authored_back_off(authored_version(&candidate));
+                        self.hdr10plus_authored
+                            .back_off(authored_version(&candidate));
                         skipped += 1;
                         continue;
                     }

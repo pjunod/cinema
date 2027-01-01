@@ -713,10 +713,18 @@ class Campaign:
             self.run(tag, [binary, *sorted(selected), '--exact', '--test-threads=1'], cwd=cwd, bound=300)
 
     def failed_cases(self, tag):
-        """Libtest names a phase's log reports as failed; no other log text."""
+        """Libtest names a phase's log reports as failed; no other log text.
+
+        Some tests run themselves as a child that must fail, and print its
+        output. Name those only when nothing else explains the exit status.
+        """
+        verdicts = {'ok': set(), 'FAILED': set()}
         with (self.output / 'logs' / (tag + '.log')).open(errors='replace') as log:
-            return {match[1] for line in log
-                    if (match := re.fullmatch(r'test ([\w:]+)(?: - should panic)? \.\.\. FAILED', line.strip()))}
+            for line in log:
+                match = re.fullmatch(r'test ([\w:]+)(?: - should panic)? \.\.\. (ok|FAILED)', line.strip())
+                if match:
+                    verdicts[match[2]].add(match[1])
+        return verdicts['FAILED'] - verdicts['ok'] or verdicts['FAILED']
 
     def sharing(self, metadata, receipt):
         if os.environ.get('PLURX_SHARING_FIXTURE_IP') != self.env['PLURX_SHARING_FIXTURE_IP']:
