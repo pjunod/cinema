@@ -278,6 +278,51 @@ async fn cancelled_job_memos_for_negative_ttl_without_reenqueue() {
     assert!(!rows[0].force_rebuild);
 }
 
+/// A node whose disk has no reader free: the job stays queued.
+struct NoReader;
+
+#[async_trait::async_trait]
+impl JobsPort for NoReader {
+    fn request_foreground_source(
+        &self,
+        _: &MediaFile,
+        _: &str,
+    ) -> Option<crate::source_custody::SourceRequest> {
+        None
+    }
+
+    async fn source_queue_enabled(&self) -> bool {
+        true
+    }
+
+    async fn claim_queued_source(self: Arc<Self>, _: &str, _: &Path) -> bool {
+        false
+    }
+}
+
+/// 2026-12-31: a viewer's track whose job waited behind other disk work was
+/// reported as unusable, and the next requests were refused for it.
+#[tokio::test(start_paused = true)]
+async fn a_job_still_queued_for_a_reader_is_pending_and_not_remembered_as_a_failure() {
+    let base = crate::test_tempdir().expect("fixture");
+    let (store, file, access) = source_and_access(base.path()).await;
+    let access = access.with_jobs(Arc::new(NoReader));
+    let cache = base.path().join("subs");
+    for _ in 0..2 {
+        let why = ensure_vtt_with_store(&cache, &file, 0, &access, TEST_TRACK)
+            .await
+            .expect_err("no reader came free");
+        assert!(
+            plurxd_media_core::subtitles::is_sidecar_pending_error(&why),
+            "{why}"
+        );
+    }
+    assert_eq!(remembered_failure(&vtt_path(&cache, &file, 0)).await, None);
+    let rows = store.analysis_requests(10).await.expect("requests");
+    assert_eq!(rows.len(), 1, "asking again joins the same job");
+    assert_eq!(rows[0].state, "queued");
+}
+
 #[tokio::test(start_paused = true)]
 async fn unreachable_holders_release_inline_after_claim_wait_without_second_producer() {
     let base = crate::test_tempdir().expect("fixture");

@@ -732,10 +732,11 @@ async fn cluster_vtt_into(
                         .flatten()
                         .is_some_and(|latest| latest.state == "queued")
                 {
-                    return Err(
-                        "subtitle cluster job is still queued after the foreground claim wait"
-                            .to_owned(),
-                    );
+                    // Every reader of this disk is taken. That says nothing
+                    // about the track, so the caller asks again.
+                    return Err(sidecar_pending_error(
+                        "its job is still queued after the foreground claim wait",
+                    ));
                 }
             }
             _ => {}
