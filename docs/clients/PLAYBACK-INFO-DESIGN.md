@@ -145,19 +145,21 @@ absent when the tuner reports none, and Data availability says so.
 
 ### 2.6 Diagnostics
 
+On Android, Player also shows hardware or software decoding, tunnelling, and
+display output and HDR types, when observed.
+
 Groups of at most nine rows, so a television page can show whole groups:
 Session · Player · Production · Ready window · Requests and delivery ·
 Surface (only after a surface event) · Prepared switch (only after a switch)
 · Data availability. On web and touch surfaces a Copy report or Share report
 button exports every reading except the title, file name and a downloaded
-subtitle's release name. Televisions have no such button. A group that still outgrows a
-television page is split at a row boundary, and each part keeps the group's
+subtitle's release name. Televisions have none. A group that outgrows a
+television page splits at a row boundary, and each part keeps the group's
 accessible name ("Session, part 1 of 2").
 
-With no group to show, Diagnostics is absent on Android, topic row and page
-both, for the same reason as any empty page. The web and Apple always offer
-it; on the web it is never empty in practice, because Data availability
-always lists the audio route the browser does not report.
+With no group to show, Android omits Diagnostics, topic row and page both,
+like any empty page. The web and Apple always offer it; on the web, Data
+availability always lists the audio route the browser does not report.
 
 **Data availability** lists each reading that should exist for this session
 and does not, with the reason: "Dropped frames — not exposed by this player",

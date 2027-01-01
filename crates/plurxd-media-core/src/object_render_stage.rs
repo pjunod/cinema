@@ -382,14 +382,15 @@ fn drain_diagnostics(stderr: impl Read, first: mpsc::SyncSender<i64>) {
     let mut first = Some(first);
     let mut logged = 0;
     for line in io::BufReader::new(stderr).lines().map_while(Result::ok) {
-        if let Some(base) = framecrc_time_base(&line) {
+        let line = after_log_prefix(&line);
+        if let Some(base) = framecrc_time_base(line) {
             time_base = Some(base);
             continue;
         }
         if line.starts_with('#') {
             continue;
         }
-        if let (Some(base), Some(pts)) = (time_base, framecrc_pts(&line)) {
+        if let (Some(base), Some(pts)) = (time_base, framecrc_pts(line)) {
             if let Some(first) = first.take() {
                 let _ = first.send(samples(pts, base));
             }
@@ -401,6 +402,19 @@ fn drain_diagnostics(stderr: impl Read, first: mpsc::SyncSender<i64>) {
             tracing::debug!(diagnostic = %line, "object render demuxer");
         }
     }
+}
+
+/// The line without FFmpeg's `[muxer @ 0x…] ` log prefixes. FFmpeg writes a
+/// message's prefix and its text separately, so a framecrc line from another
+/// thread can land right behind a prefix.
+fn after_log_prefix(mut line: &str) -> &str {
+    while let Some((_, rest)) = line
+        .strip_prefix('[')
+        .and_then(|prefixed| prefixed.split_once("] "))
+    {
+        line = rest;
+    }
+    line
 }
 
 /// `#tb 0: 1/1000` → (1, 1000).
@@ -568,6 +582,19 @@ mod tests {
         assert_eq!(rx.recv(), Ok(4_800));
         assert_eq!(samples(1, (1, 1200)), 40);
         assert_eq!(samples(-1, (1, 1000)), -48);
+    }
+
+    /// FFmpeg writes a log message's prefix and text separately, so the
+    /// packet line the other muxer thread writes can land between them. The
+    /// render waits for that line before it reads any unit.
+    #[test]
+    fn the_unit_clock_starts_behind_an_interrupted_log_message() {
+        let lines = "[truehd @ 0x7c7482c780] #tb 0: 1/1000\n#media_type 0: audio\n\
+            [truehd @ 0x7c7482c780] 0,        100,        100,        1,     1328, 0xa86768a3\n\
+            Application provided invalid, non monotonically increasing dts to muxer\n";
+        let (tx, rx) = mpsc::sync_channel(1);
+        drain_diagnostics(lines.as_bytes(), tx);
+        assert_eq!(rx.recv(), Ok(4_800));
     }
 
     #[test]

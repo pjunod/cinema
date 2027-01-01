@@ -178,9 +178,9 @@ So GPU speech needs real admission work, not a reuse:
 
 On 2026-12-22 the owner dropped the Mac worker and any change to cluster
 membership. Every node uses its own accelerator. On-device captions (6a) are
-not designed until iPhone, iPad and Apple TV chips have been measured.
+built and have not run on a device.
 
-**6a. On-device generation on clients (not pursued now).** A client cannot be
+**6a. On-device generation on clients.** A client cannot be
 an executor of the server's ranges. Publication requires a cluster node and
 boot that own the job, are the operation's target, and hold a source binding
 they attested by hashing the source
@@ -189,7 +189,8 @@ none of these, receives a rendition rather than the source, and would run a
 different model, which is a different profile and asset. The only honest
 client shape is device-local captions that are never stored or shared, as an
 explicit exception to "either route finishes as an ordinary stored subtitle
-track".
+track". That is what was built, for iOS and tvOS 26 and Android 14
+([DEVICE-CAPTIONS.md](DEVICE-CAPTIONS.md)); speed and accuracy are unmeasured.
 
 **6b. An Apple-silicon Mac as a non-voting worker: dropped.** Dropped by the
 owner on 2026-12-22, with the membership change and the speech-only work
@@ -507,10 +508,11 @@ to remove there.
   the session gets it, and the speech attempt stops. With none free the
   attempt runs on the CPU engine.
 - **Demotion.** Any recognizer-stage failure on the GPU engine short of an
-  interruption retries the job through the queue on the CPU engine and
-  records the failure for this boot. If that retry returns the same
-  `output_invalid` or `output_too_large`, the content caused it and the record
-  is cleared. A crash, a backend that does not start or a timeout stays.
+  interruption, or an engine file that was replaced or cannot be staged,
+  retries the job through the queue on the CPU engine and records the failure
+  for this boot. If that retry returns the same `output_invalid`,
+  `output_too_large` or `engine_staging_failed`, the content or the node caused
+  it and the record is cleared. Shown with stand-in engines only. A crash, a backend that does not start or a timeout stays.
 - **Readiness.** The `subtitle_speech_engine` item of
   `GET /api/v1/developer/readiness` lists both engines, what has passed or
   failed on each, both figures and both decisions per model, and why a GPU
