@@ -4335,6 +4335,55 @@ async fn encoder_capacity_is_settable_and_the_admission_path_reads_what_was_save
     assert_eq!(state.transcode.max_hw_sessions().await, 0);
     assert_eq!(state.transcode.software_budget().await, 0);
 
+    // Automatic leaves the saved numbers in the store for older releases.
+    // Admission must not go on using them.
+    let (_, saved) = call(&app, get("/api/v1/settings", Some(&admin))).await;
+    let (status, automatic) = call(
+        &app,
+        put(
+            "/api/v1/settings/transcode-capacity",
+            Some(&admin),
+            json!({ "expected_revision": saved["transcode_capacity_revision"],
+                    "hardware_sessions": { "mode": "automatic" },
+                    "software_pool_threads": { "mode": "automatic" } }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{automatic}");
+    assert_eq!(
+        state.transcode.max_hw_sessions().await,
+        crate::admission::DEFAULT_MAX_HW_SESSIONS
+    );
+    assert_eq!(
+        state.transcode.software_budget().await,
+        crate::admission::software_budget()
+    );
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({ "transcode_max_hw_sessions": 1 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state.transcode.max_hw_sessions().await,
+        1,
+        "a new limit binds"
+    );
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({ "transcode_max_hw_sessions": 0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
     for (field, value) in [
         ("transcode_max_hw_sessions", -1),
         ("transcode_max_hw_sessions", 1_025),

@@ -10003,7 +10003,9 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-media-core/src/dv_runtime.rs" = 15
 "crates/plurxd-media-core/src/dv_runtime/window_run.rs" = 4
 "crates/plurxd-media-core/src/dv_segment.rs" = 4
-"crates/plurxd-media-core/src/dv_segment/window_run.rs" = 8
+# 8 -> 9: the pre-started encoder graph test kills its own run and checks that
+# its encoder left the process list. No production kill was added.
+"crates/plurxd-media-core/src/dv_segment/window_run.rs" = 9
 "crates/plurxd-media-core/src/ffmpeg.rs" = 14
 "crates/plurxd-media-core/src/fontenv_tests.rs" = 1
 "crates/plurxd-media-core/src/fragindex.rs" = 8

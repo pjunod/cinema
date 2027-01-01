@@ -164,6 +164,77 @@ pub(crate) fn frozen_admission_floor(
     }
 }
 
+/// Why a frozen plan got no permit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrozenRefusal {
+    /// The plan alone needs more threads than the whole software budget; no
+    /// release anywhere can admit it.
+    OverBudget,
+    /// The plan needs a GPU slot and this node's limit allows none.
+    NoGpuAllowed,
+    /// The caller's deadline passed, or its viewer's incumbent has not handed
+    /// over yet. The pool itself refused nothing.
+    NotReady,
+    Pool(crate::admission::BundleRefusal),
+}
+
+impl FrozenRefusal {
+    /// Whether no released permit on this node can ever answer it.
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
+    pub fn never_fits(self) -> bool {
+        matches!(self, Self::OverBudget | Self::NoGpuAllowed)
+    }
+
+    /// The reason one Dolby Vision graph did not start here: what it needs,
+    /// which resource is short, and whether a saved limit is what binds it.
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
+    pub(crate) fn processed_message(
+        self,
+        resources: &TranscodeResourceEstimate,
+        renderer_threads: usize,
+        limits: crate::transcode::CapacityLimits,
+    ) -> String {
+        use crate::admission::RefusalCause;
+        let needs = format!(
+            "DV processing needs a GPU slot and {} CPU threads ({renderer_threads} renderer, {} encoder)",
+            resources.cpu_threads,
+            resources.cpu_threads.saturating_sub(renderer_threads)
+        );
+        let saved = |names: &[(bool, &str)]| {
+            names
+                .iter()
+                .filter(|(applies, _)| *applies)
+                .map(|(_, name)| format!("; the {name} limit is a saved setting"))
+                .collect::<String>()
+        };
+        match self {
+            Self::OverBudget => format!(
+                "{needs} and this server's software encoder budget is {}{}",
+                limits.software,
+                saved(&[(limits.software_saved, "CPU")])
+            ),
+            Self::NoGpuAllowed => format!(
+                "{needs} and this server's hardware transcode limit is 0{}",
+                saved(&[(limits.hardware_saved, "GPU session")])
+            ),
+            Self::NotReady => format!("{needs}; no capacity was handed over in time"),
+            Self::Pool(refusal) => {
+                let (hardware, software) = match refusal.cause {
+                    RefusalCause::Capacity { hardware, software } => (hardware, software),
+                    _ => (false, false),
+                };
+                format!(
+                    "{needs}; {refusal}{}",
+                    saved(&[
+                        (hardware && limits.hardware_saved, "GPU session"),
+                        (software && limits.software_saved, "CPU"),
+                    ])
+                )
+            }
+        }
+    }
+}
+
 /// Current policy must still allow the frozen encoder. The shared admission
 /// pool owns the conservative pipeline claim and its isolated oversize rule.
 pub(crate) fn try_admit_frozen_bundle(
@@ -174,13 +245,13 @@ pub(crate) fn try_admit_frozen_bundle(
     software_threads: Option<u32>,
     priority: Priority,
     claim: Option<u64>,
-) -> Result<crate::admission::TranscodePermit, bool> {
+) -> Result<crate::admission::TranscodePermit, FrozenRefusal> {
     if frozen_admission_floor(resources, software_threads) > software_budget {
-        return Err(true);
+        return Err(FrozenRefusal::OverBudget);
     }
     admissions
-        .try_admit_bundle_claiming(hardware_limit, software_budget, resources, priority, claim)
-        .ok_or(false)
+        .admit_bundle_claiming(hardware_limit, software_budget, resources, priority, claim)
+        .map_err(FrozenRefusal::Pool)
 }
 
 /// What a processed upgrade trial learned at, and brings to, its admission.
@@ -255,14 +326,14 @@ pub async fn admit_processed_trial(
     software_budget: usize,
     resources: &TranscodeResourceEstimate,
     deadline: Instant,
-) -> Result<crate::admission::TranscodePermit, bool> {
+) -> Result<crate::admission::TranscodePermit, FrozenRefusal> {
     let scoped = PROCESSED_TRIAL_ADMISSION.try_with(Arc::clone).ok();
     let claim = scoped.as_ref().and_then(|scope| scope.claim());
     let claimed = claim.as_ref().is_some_and(|claim| !claim.is_closed());
     let result = match claim.as_ref().filter(|claim| !claim.is_closed()) {
         // No release raises a limit of zero, so this is as final as a bundle
         // over the whole budget.
-        _ if resources.hardware_slot && hardware_limit == 0 => Err(true),
+        _ if resources.hardware_slot && hardware_limit == 0 => Err(FrozenRefusal::NoGpuAllowed),
         Some(claim) => match claim.token() {
             Some(token) => try_admit_frozen_bundle(
                 admissions,
@@ -274,7 +345,7 @@ pub async fn admit_processed_trial(
                 Some(token),
             )
             .inspect(|_| claim.mark_admitted()),
-            None => Err(false),
+            None => Err(FrozenRefusal::NotReady),
         },
         None => {
             admit_frozen_preparation(
@@ -288,7 +359,8 @@ pub async fn admit_processed_trial(
             .await
         }
     };
-    if let (Err(true), Some(scope)) = (&result, scoped.as_ref()) {
+    let never_fits = result.as_ref().is_err_and(|refusal| refusal.never_fits());
+    if let Some(scope) = scoped.as_ref().filter(|_| never_fits) {
         scope
             .never_fits
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -297,7 +369,7 @@ pub async fn admit_processed_trial(
     // yield. A deadline spent waiting for background work to yield is not
     // this viewer's incumbent's doing, and a claim for it would end that
     // incumbent for nothing.
-    if !claimed && matches!(result, Err(false)) && !admissions.background_is_active() {
+    if !claimed && result.is_err() && !never_fits && !admissions.background_is_active() {
         if let Some(scope) = scoped.as_ref() {
             scope.record_needed(*resources);
         }
@@ -322,15 +394,16 @@ pub async fn admit_frozen_preparation(
     resources: &TranscodeResourceEstimate,
     software_threads: Option<u32>,
     deadline: Instant,
-) -> Result<crate::admission::TranscodePermit, bool> {
+) -> Result<crate::admission::TranscodePermit, FrozenRefusal> {
     if Instant::now() >= deadline {
-        return Err(false);
+        return Err(FrozenRefusal::NotReady);
     }
     let mut waiting =
         admissions.queue_for_slot(crate::admission::demand_purpose::VOD_PROCESSED_WINDOW);
+    let mut last = FrozenRefusal::NotReady;
     loop {
         if Instant::now() >= deadline {
-            return Err(false);
+            return Err(last);
         }
         match try_admit_frozen_bundle(
             admissions,
@@ -342,11 +415,13 @@ pub async fn admit_frozen_preparation(
             None,
         ) {
             Ok(permit) if Instant::now() < deadline => return Ok(permit),
-            Ok(_) => return Err(false),
-            Err(true) => return Err(true),
-            Err(false) if Instant::now() >= deadline => return Err(false),
-            Err(false) if !admissions.background_is_active() => return Err(false),
-            Err(false) => {
+            Ok(_) => return Err(FrozenRefusal::NotReady),
+            Err(FrozenRefusal::OverBudget) => return Err(FrozenRefusal::OverBudget),
+            Err(refusal) if Instant::now() >= deadline || !admissions.background_is_active() => {
+                return Err(refusal)
+            }
+            Err(refusal) => {
+                last = refusal;
                 waiting.mark_capacity_blocked();
                 tokio::time::sleep_until(
                     deadline
@@ -1892,9 +1967,9 @@ impl Encoding {
                 None,
             ) {
                 Ok(permit) => return Ok(EncodePermit::from(permit)),
-                Err(true) => return Err(InitialHardwareRefusal::Unavailable),
-                Err(false) if !background_active => return Err(InitialHardwareRefusal::Busy),
-                Err(false) => {}
+                Err(FrozenRefusal::OverBudget) => return Err(InitialHardwareRefusal::Unavailable),
+                Err(_) if !background_active => return Err(InitialHardwareRefusal::Busy),
+                Err(_) => {}
             }
             let now = tokio::time::Instant::now();
             if now >= yield_until {
@@ -2054,7 +2129,8 @@ impl Encoding {
             claim.as_ref().map(|claim| claim.token),
         ) {
             Ok(bundle) => bundle,
-            Err(over_budget) => {
+            Err(refusal) => {
+                let over_budget = refusal == FrozenRefusal::OverBudget;
                 if !over_budget {
                     if let Some(waiting) = queued.as_mut() {
                         waiting.mark_capacity_blocked();
@@ -3266,6 +3342,82 @@ mod source_copy_admission_tests {
         drop(held);
     }
 
+    /// The reason names the resource that is short and only a saved limit
+    /// that binds, never both resources because both were asked for.
+    #[tokio::test]
+    async fn a_processed_refusal_names_what_is_short_and_which_limit_was_saved() {
+        let graph = TranscodeResourceEstimate {
+            hardware_slot: true,
+            cpu_threads: 9,
+            decoder_threads: Some(1),
+        };
+        let hold = |hardware_slot, cpu_threads| TranscodeResourceEstimate {
+            hardware_slot,
+            cpu_threads,
+            decoder_threads: None,
+        };
+        let needs = "DV processing needs a GPU slot and 9 CPU threads (4 renderer, 5 encoder)";
+        for (held, hardware_limit, budget, saved, expected) in [
+            (
+                hold(true, 0),
+                1,
+                11,
+                (true, true),
+                "; 1 of 1 GPU sessions are in use; the GPU session limit is a saved setting",
+            ),
+            (
+                hold(false, 6),
+                1,
+                11,
+                (true, false),
+                "; 6 of 11 CPU threads are in use",
+            ),
+            (
+                hold(true, 6),
+                1,
+                11,
+                (false, true),
+                "; 1 of 1 GPU sessions are in use and 6 of 11 CPU threads are in use\
+                 ; the CPU limit is a saved setting",
+            ),
+            (
+                hold(false, 1),
+                0,
+                11,
+                (true, false),
+                " and this server's hardware transcode limit is 0\
+                 ; the GPU session limit is a saved setting",
+            ),
+        ] {
+            let admissions = Admissions::new();
+            let _held = admissions
+                .try_admit_bundle(1, 11, &held, Priority::Live)
+                .expect("holder");
+            let refusal = admit_processed_trial(
+                &admissions,
+                hardware_limit,
+                budget,
+                &graph,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .expect_err("refused");
+            assert_eq!(
+                refusal.processed_message(
+                    &graph,
+                    4,
+                    crate::transcode::CapacityLimits {
+                        hardware: hardware_limit,
+                        software: budget,
+                        hardware_saved: saved.0,
+                        software_saved: saved.1,
+                    }
+                ),
+                format!("{needs}{expected}")
+            );
+        }
+    }
+
     /// The one case the wait exists for: background work owns the capacity,
     /// so the preparation registers its foreground demand (which tells that
     /// work to yield) and waits for the release, inside its deadline.
@@ -3454,6 +3606,11 @@ mod source_copy_admission_tests {
             ))
         );
         assert_eq!(
+            crate::transcode::TranscodeManager::software_budget_of(&store).await,
+            crate::admission::software_budget(),
+            "every other path ignores the rollback cache too"
+        );
+        assert_eq!(
             store
                 .get_setting(keys::SW_POOL_THREADS)
                 .await
@@ -3535,8 +3692,18 @@ mod source_copy_admission_tests {
             )
             .await;
         assert!(
-            matches!(refused, Err(false)),
-            "foreground capacity is refused at once"
+            matches!(
+                refused,
+                Err(FrozenRefusal::Pool(crate::admission::BundleRefusal {
+                    cause: crate::admission::RefusalCause::Capacity {
+                        hardware: false,
+                        software: true,
+                    },
+                    software_used: 6,
+                    ..
+                }))
+            ),
+            "foreground capacity is refused at once, for the CPU alone"
         );
         assert_eq!(
             scope.needed(),
@@ -3557,7 +3724,7 @@ mod source_copy_admission_tests {
                 ),
             )
             .await;
-        assert!(matches!(refused, Err(true)));
+        assert!(matches!(refused, Err(FrozenRefusal::OverBudget)));
         assert!(small.never_fits(), "a budget below the bundle is final");
         let no_gpu = Arc::new(ProcessedTrialAdmission::default());
         let refused = PROCESSED_TRIAL_ADMISSION
@@ -3572,7 +3739,7 @@ mod source_copy_admission_tests {
                 ),
             )
             .await;
-        assert!(matches!(refused, Err(true)));
+        assert!(matches!(refused, Err(FrozenRefusal::NoGpuAllowed)));
         assert!(no_gpu.never_fits(), "a node allowed no GPU slot is final");
         assert!(
             no_gpu.needed().is_none(),

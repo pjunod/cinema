@@ -70,7 +70,7 @@ fn refresh_encoded_plan(file: &MediaFile, encoding: &mut crate::vodencode::Encod
 #[test]
 fn encoded_vod_frozen_cpu_floor_preserves_empty_pool_and_lowered_policy() {
     use crate::admission::{Admissions, Priority, TranscodeResourceEstimate, Workload};
-    use crate::vodencode::{frozen_software_threads, try_admit_frozen_bundle};
+    use crate::vodencode::{frozen_software_threads, try_admit_frozen_bundle, FrozenRefusal};
     use plurx_core::transcode::{
         vod_pipe_args, Encoder, Pacing, TranscodeExecution, TranscodeOptions, VodFrameGrid,
     };
@@ -149,7 +149,7 @@ fn encoded_vod_frozen_cpu_floor_preserves_empty_pool_and_lowered_policy() {
                 Priority::Live,
                 None
             ),
-            Err(true)
+            Err(FrozenRefusal::OverBudget)
         ));
         assert_eq!(admissions.software_in_use(), 0);
     }
@@ -178,7 +178,7 @@ fn encoded_vod_frozen_cpu_floor_preserves_empty_pool_and_lowered_policy() {
             Priority::Live,
             None
         ),
-        Err(true)
+        Err(FrozenRefusal::OverBudget)
     ));
     let hardware_only = TranscodeResourceEstimate {
         hardware_slot: true,
@@ -202,7 +202,7 @@ fn encoded_vod_frozen_cpu_floor_preserves_empty_pool_and_lowered_policy() {
             Priority::Live,
             None
         ),
-        Err(true)
+        Err(FrozenRefusal::OverBudget)
     ));
     assert_eq!(admissions.software_in_use(), 0);
     assert_eq!(admissions.in_use(), 0);

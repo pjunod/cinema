@@ -1207,16 +1207,8 @@ pub(super) struct RollingStartInputs {
 
 impl RollingStartInputs {
     pub(super) fn capacity_limits(&self) -> (usize, usize) {
-        let parse = |key, default| {
-            TranscodeManager::parse_num_setting(
-                self.capacity.admission_value(&self.settings, key),
-                default,
-            )
-        };
-        (
-            parse(keys::MAX_HW_SESSIONS, DEFAULT_MAX_HW_SESSIONS),
-            parse(keys::SW_POOL_THREADS, crate::admission::software_budget()),
-        )
+        let limits = super::CapacityLimits::of_snapshot(&self.capacity, &self.settings);
+        (limits.hardware, limits.software)
     }
 
     /// The stored encoder preference; empty is auto.

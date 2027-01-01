@@ -1427,6 +1427,7 @@ pub use manager_create::{
 };
 #[path = "transcode/manager/describe.rs"]
 mod manager_describe;
+pub(crate) use manager_describe::CapacityLimits;
 #[cfg(unix)]
 #[path = "transcode/manager/local_range_start.rs"]
 mod manager_local_range_start;
