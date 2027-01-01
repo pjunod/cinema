@@ -2816,7 +2816,7 @@ async fn rolling_attested_initial_spawn_does_not_reresolve_changed_executable_sy
         DiagnosticObservation::copy("executable-provenance-test"),
     )
     .expect("captured executable launch");
-    let (mut child, job, diagnostics) = spawned.into_parts();
+    let (mut child, job, diagnostics, _) = spawned.into_parts();
     let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
         Ok(status) => status.expect("wait"),
         Err(_) => {

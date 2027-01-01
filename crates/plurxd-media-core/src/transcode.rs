@@ -1440,6 +1440,9 @@ mod manager_native_cra_resume;
 #[cfg(target_os = "linux")]
 #[path = "transcode/manager/native_fel.rs"]
 mod manager_native_fel;
+#[cfg(any(target_os = "linux", test))]
+#[path = "transcode/manager/object_render_opening.rs"]
+mod manager_object_render_opening;
 #[path = "transcode/manager/plan.rs"]
 mod manager_plan;
 #[path = "transcode/manager/produce.rs"]
