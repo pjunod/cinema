@@ -2215,11 +2215,11 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                      AND legacy.video_identity = ''
                      -- See the SQLite twin: a blank force displaces an ordinary
                      -- blank request and not another blank force still in
-                     -- flight; a finished one leaves room for the next.
-                     AND (($7 <> ''
-                           AND legacy.state IN ('queued','running','submitted','ready'))
-                       OR (legacy.force_rebuild = 1
-                           AND legacy.state IN ('queued','running','submitted')))))
+                     -- flight, and a force that names an identity yields to
+                     -- any blank row in flight. A finished row is history:
+                     -- the next click is a rebuild of its own.
+                     AND ($7 <> '' OR legacy.force_rebuild = 1)
+                     AND legacy.state IN ('queued','running','submitted')))
                 AND ($11 = 1 OR (
                   NOT EXISTS (SELECT 1 FROM analysis_requests
                     WHERE file_id = $2 AND source_size = $3 AND source_mtime = $4

@@ -4486,6 +4486,15 @@ fn finish_header_scans(
     evidence: Option<HevcEvidence>,
     expectation: &VideoCompletionExpectation,
 ) {
+    let read_failed = faults.as_ref().is_some_and(|faults| faults.read_failed());
+    // The same failed read can also end the child with an error status.
+    for outcome in &mut *outcomes {
+        if let IndexOutcome::Failed(failure) = outcome {
+            if failure.code == IndexFailureCode::IndexProcessFailed {
+                failure.transient_allowlisted |= read_failed;
+            }
+        }
+    }
     let shortfall = |outcome: &IndexOutcome| {
         matches!(outcome, IndexOutcome::Failed(failure)
             if failure.code == IndexFailureCode::IndexVideoShortfall)
@@ -4534,13 +4543,16 @@ fn finish_header_scans(
                 rows,
             )));
         } else if let Some(fault) = fault {
-            *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
-                IndexFailureCode::IndexProcessFailed,
-                format!(
-                    "ffmpeg reported a damaged source packet ({fault}); the index is incomplete"
-                ),
-                rows,
-            )));
+            *outcome = IndexOutcome::Failed(Box::new(
+                IndexFailure::new(
+                    IndexFailureCode::IndexProcessFailed,
+                    format!(
+                        "ffmpeg reported a damaged source packet ({fault}); the index is incomplete"
+                    ),
+                    rows,
+                )
+                .transient(read_failed),
+            ));
         } else if (hevc || short) && faults.is_none() {
             *outcome = IndexOutcome::Failed(Box::new(
                 IndexFailure::new(
