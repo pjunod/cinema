@@ -764,6 +764,7 @@ function preparedHlsAttach(p,state,spare){
     ...(tgt.budgeted?{maxBufferSize:tgt.fwdBytes}:{}),
     ...(StockLoader?{loader:createPreparedHlsLoader(StockLoader,p,state)}:{}),
     fragLoadPolicy:vodClientContract().fragLoadPolicy,
+    ...(sharedPlaybackActive(p)?sharedHlsLoadPolicies():{}),
     // Told before the first fragment, exactly as the incumbent was: seeking
     // after attach downloads the opening of the successor and throws it away,
     // which on a prepared handoff is the entire cost the preparation exists to
@@ -882,11 +883,17 @@ function attachedPreparedHls(p,state){
 }
 function createPreparedHlsLoader(StockLoader,p,state){
   return class PlurxPreparedLoader extends StockLoader{
+    readystatechange(){
+      if(this.loader?.readyState===4&&sharedPlaybackActive(p)&&attachedPreparedHls(p,state)
+        &&sharedMediaReply(this,p,this.loader)) return;
+      return super.readystatechange();
+    }
     load(context,config,callbacks){
       this.plurxMediaProgress=null;
       return super.load(context,config,callbacks);
     }
     openAndSendXhr(xhr,context,config){
+      if(sharedPlaybackActive(p)) setSharedMediaBudget(xhr,context.url);
       if(context&&context.frag&&context.frag.type==='main'
         &&context.frag.duration>0&&typeof xhr.addEventListener==='function'){
         xhr.addEventListener('progress',event=>{
@@ -2098,6 +2105,13 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   p.vod=!!state.vod&&state.mediaOriginMs===0;
   p.rangePresentation=!p.vod;
   const candidate=(p.qualityCandidates||[]).find(row=>row.id===state.selection?.candidate_id);
+  if(!candidate&&state.sharedContext&&state.selection?.height>0){
+    p.method="transcode";
+    p.copyHls=false;
+    p.autoHeight=state.selection.height;
+    p.qualityCandidateId=null;
+    p.encoder=null;
+  }
   if(candidate){
     p.qualityCandidateId=candidate.id;
     p.method=candidate.route==='encode'?'transcode':'remux';
@@ -2230,7 +2244,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     // and still owes them its one reopen.
     fallBackDirectedChange(p,p.directedChange,"failed");
     clientLog(Object.assign({level:"error",event:"prepared_replacement",detail:"no_first_frame",
-      message:`successor ${state.sessionId} rendered no frame within ${PREPARED_FIRST_FRAME_MS}ms`},
+      message:`successor ${state.sessionId} rendered no frame before its frame deadline`},
       playbackContext()));
   });
   return true;

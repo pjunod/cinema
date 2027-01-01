@@ -151,7 +151,7 @@ async function playNextSharedEpisode(current){
   catch(error){if(current())toast("Could not load the next shared episode. Choose it from the library to retry.");return false;}
   finally{preparation.finish();}
   if(!next||!current())return false;
-  try{toast("▶ Up next");await sharedCatalogueLaunch(next,null,current);return true;}
+  try{toast("▶ Up next");await sharedCatalogueLaunch(next,null,current,false,null,PLAYER?.meta?.sharedSourceName);return true;}
   catch(error){if(current())toast(error.message||"The next shared episode is not available.");return false;}
 }
 function playbackContinuation(p){

@@ -40,8 +40,13 @@ const FILE_CONTEXT_SOURCE=fs.readFileSync(path.join(__dirname,
   "../../crates/plurxd/src/web/core/file-context.js"),"utf8");
 const PLAYBACK_FRAME_SOURCE=fs.readFileSync(path.join(__dirname,
   "../../crates/plurxd/src/web/player/video-frames.js"),"utf8");
+const sharedHls=["sharedPlaybackActive","sharedHlsLoadPolicies","setSharedMediaBudget",
+  "sharedMediaReply","sharedReconnectDelay","showSharedRecovery","sharedSourceLabel","finishSharedOutage","endSharedPlayback"];
+const SHARED_HLS_FIXTURE=sharedHls.map(shippedSource).join("\n");
 function PlaybackContextFunction(...args){
-  args[args.length-1]=FILE_CONTEXT_SOURCE+"\n"+PLAYBACK_FRAME_SOURCE+"\n"+args[args.length-1];
+  args[args.length-1]=[FILE_CONTEXT_SOURCE,PLAYBACK_FRAME_SOURCE,
+    "const SHARED_RECOVERY_MS=60000,SHARED_FIRST_BYTE_MS=40000;",
+    SHARED_HLS_FIXTURE,args[args.length-1]].join("\n");
   return new Function(...args);
 }
 const DECLARATIONS = ["\nfunction ", "\nasync function "];

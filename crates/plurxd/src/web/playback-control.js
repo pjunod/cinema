@@ -379,7 +379,8 @@
       this.clientInstanceId = value.clientInstanceId;
       // Fixed for the reporter's life: one reporter speaks for one session,
       // and a Shared session is Shared on every exchange.
-      this.supportedActions = value.sharedSuccessor === true
+      this.sharedSuccessor = value.sharedSuccessor === true;
+      this.supportedActions = this.sharedSuccessor
         ? SHARED_SUPPORTED_ACTIONS : SUPPORTED_ACTIONS;
       // A final exchange keeps the source turn that authored it, even after
       // the visible media changes or its live capture becomes unavailable.
@@ -388,6 +389,8 @@
       this.acceptingCapture = null;
       this.capture = () => this.terminalCapture || value.capture();
       this.send = value.send;
+      this.exchangeDeadlineMs = this.sharedSuccessor ? 40_000 : EXCHANGE_DEADLINE_MS;
+      this.reconnectingSince = null;
       // Wrapped, not assigned. `setTimeout` and `clearTimeout` are
       // WindowTimers methods and every browser brand-checks their receiver:
       // stored on an object and invoked as `this.setTimer(...)`, the receiver
@@ -529,7 +532,7 @@
         this.exchangeTimer = this.setTimer(() => {
           this.deadlineExceeded = true;
           this.abortController.abort();
-        }, EXCHANGE_DEADLINE_MS);
+        }, this.exchangeDeadlineMs);
       }
       // Marked per send, retries included: a response answers the send that
       // carried it, and a deadline it renders starts from that send.
@@ -539,8 +542,10 @@
           this.bootstrap.url,
           request,
           this.abortController ? this.abortController.signal : undefined,
+          this.exchangeDeadlineMs - 2000,
         );
         if (this.stopped) return;
+        this.reconnectingSince = null;
         if (!validResponse(this.bootstrap, request, response)) {
           const error = new Error("invalid playback-control response");
           error.name = "PlaybackControlProtocolError";
@@ -602,6 +607,15 @@
             reportedError = new Error("playback-control exchange deadline exceeded");
             reportedError.name = "TimeoutError";
           }
+          const reconnecting = this.sharedSuccessor
+            && [503, 429].includes(reportedError.status) && reportedError.code === "sharing_source_reconnecting";
+          if (reconnecting) {
+            if (this.reconnectingSince == null) this.reconnectingSince = this.now();
+            const left = 60_000 - (this.now() - this.reconnectingSince);
+            const requested = reportedError.retryAfterMs;
+            reportedError.recoverySpent = (Number.isSafeInteger(requested)
+              ? Math.max(requested, MIN_EXCHANGE_MS) : 500) >= left;
+          }
           this.onExchange({ request, response: null, error: reportedError,
             capture:requestCapture, intentGeneration:requestCapture.intentGeneration, sent });
           const status = Number(reportedError && reportedError.status);
@@ -609,7 +623,8 @@
             && reportedError.name === "PlaybackControlProtocolError";
           const ownerChanged = status === 409 && reportedError.code === "owner_changed"
             && this.resetForOwner(reportedError);
-          const retryableControl = (status === 425 && reportedError.code === "owner_transition")
+          const retryableControl = (reconnecting && !reportedError.recoverySpent)
+            || (status === 425 && reportedError.code === "owner_transition")
             || (status === 429 && reportedError.code === "control_rate_limited")
             || (status === 503 && ["control_unavailable", "serving_fenced"].includes(reportedError.code));
           const retryableTransport = status === 408 || status === 0 || !Number.isFinite(status);

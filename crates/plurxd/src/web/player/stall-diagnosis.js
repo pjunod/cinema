@@ -364,6 +364,15 @@ function queueAutoControllerTick(p,urgent){
   });
 }
 function scheduleUrgentAutoControllerTick(p,kbps,now){
+  if(p?.abr&&PLAYER===p&&sharedPlaybackActive(p)&&!p.abr.switching&&qualityForce()==="auto"
+    &&SERVER?.playback_auto_abr&&p.abr.qualityPressureTransfer?.atMs===now){
+    const sample=p.abr.qualityPressureTransfer;
+    if(sample.bps<sample.mediaBps&&(p.abr.lastUrgentAutoTickAtMs==null||now-p.abr.lastUrgentAutoTickAtMs>=1000)){
+      p.abr.lastUrgentAutoTickAtMs=now;
+      queueAutoControllerTick(p,true);
+    }
+    return;
+  }
   if(p&&PLAYER===p&&p.abr&&!p.abr.switching&&qualityForce()==='auto'
     &&SERVER&&SERVER.playback_auto_abr&&SERVER.playback_display_aware_auto
     &&p.qualityProtocol==='route-v1'&&Array.isArray(p.qualityCandidates)){
@@ -392,6 +401,32 @@ function scheduleUrgentAutoControllerTick(p,kbps,now){
   p.abr.lastUrgentAutoTickAtMs=now;
   queueAutoControllerTick(p,true);
 }
+// Shared successors accept an Auto height, never a local catalogue id.
+// Use a body-rate observation tied to this attachment. Waiting for production
+// or a reconnect response is not evidence of a slower link.
+function sharedAutoRung(p,v,now){
+  const body=candidateTransferEvidence(p,now);
+  const mediaMs=body?.server_media_duration_ms||body?.media_duration_ms;
+  const completed=body&&mediaMs>0&&body.elapsed_ms>0&&body.completed
+    &&body.from_cache===false&&body.producer_paced===false
+    ?{attachment:body.attachment,atMs:body.atMs,bps:body.bytes*8000/body.elapsed_ms,
+      mediaBps:body.bytes*8000/mediaMs}:null;
+  const pressure=p.abr.qualityPressureTransfer;
+  const sample=completed&&(!pressure||pressure.attachment!==p.mediaAttachment||completed.atMs>=pressure.atMs)
+    ?completed:pressure;
+  const current=Number(p.autoHeight||v.videoHeight);
+  if(!sample||sample.attachment!==p.mediaAttachment||!current||(p.directedChange&&!p.directedChange.settled)||p.waitAt
+    ||p.sessionTerminal||p.sharedRecovery||!p.started||v.seeking||p.controlSeek||!(bufferRunway(v)>0)
+    ||now<sample.atMs||now-sample.atMs>PlaybackPolicy.AUTO_DEFAULTS.recentSampleMaxAgeMs
+    ||!(sample.bps>0&&sample.bps<sample.mediaBps)||!Number.isFinite(sample.mediaBps)
+    ||!p.controlReporter||p.controlReporter.stopped||!preparedHandoffOffered(p)
+    ||!directedChangeIncumbentReady(p,v)) return null;
+  const lower=PlaybackPolicy.normalizedLadder(p.ladder).filter(rung=>rung.height<current
+    &&!p.abr.failedHeights?.has(rung.height));
+  const fits=lower.filter(rung=>rung.total_kbps*1000<=sample.bps);
+  const target=fits[fits.length-1]||lower[0];
+  return target?{from:current,height:target.height,reason:"measured supply",retainIncumbent:true}:null;
+}
 async function switchAutoRung(currentHeight,decision){
   const p=PLAYER, v=document.getElementById("video");
   if(!p||!v||!p.abr||p.abr.switching||!(decision&&decision.height>0)) return;
@@ -417,12 +452,15 @@ async function switchAutoRung(currentHeight,decision){
     // preparation on `waiting` or `stalled` anyway, so asking would spend the
     // whole offer bound to be told no and leave the viewer stalled for it.
     if(!preparedHandoffOffered(p)||!directedChangeIncumbentReady(p,v)){
+      if(decision.retainIncumbent) return;
       await reopen();
       return;
     }
     // Set BEFORE the ask, so the very first exchange after this decision
     // already carries the rung and the server sees a selection change rather
     // than the same Auto it has been reading all along.
+    const previousCandidateId=p.abr.requestedCandidateId;
+    if(decision.retainIncumbent) p.abr.requestedCandidateId=null;
     p.autoRequestedHeight=decision.height;
     p.abr.switching=true;
     if(decision.reason==="bandwidth cliff"){
@@ -436,13 +474,19 @@ async function switchAutoRung(currentHeight,decision){
           `from=${currentHeight}p to=${decision.height}p`},playbackContext()));
     }
     const outcome=await requestQualityChange(p,"auto-quality",reopen,
-      {from:currentHeight,to:decision.height,switchReason:decision.reason});
+      {from:currentHeight,to:decision.height,switchReason:decision.reason,
+        retainIncumbent:!!decision.retainIncumbent,previousCandidateId});
     if(outcome==="continuous"&&p.directedChange&&!p.directedChange.settled){
       retainClaim=true;
       return;
     }
     if(outcome==="prepared"&&p.directedChange&&!p.directedChange.settled){
       const change=p.directedChange;
+      // A dated successor already owns expiry and rollback.
+      if(decision.retainIncumbent&&preparedState(p)?.deadline){
+        retainClaim=true;
+        return;
+      }
       change.commitTimer=setTimeout(()=>fallBackDirectedChange(p,change,"commit_timeout"),
         Math.max(0,10000-(performance.now()-change.tappedAt)));
       retainClaim=true;
@@ -531,6 +575,16 @@ async function autoControllerTick(){
     p.abr.stallEvents[kind]=(p.abr.stallEvents[kind]||[]).filter(at=>now-at<windowMs);
   }
   const causeEvidence=autoCauseEvidence(p,now);
+  if(sharedPlaybackActive(p)){
+    if(p.sharedRecovery||p.sessionTerminal) return;
+    if(!p.abr.qualityTransfer?.linkPositiveReported)
+      reportCandidateLinkSample(p,v,causeEvidence.kind,now);
+    const move=sharedAutoRung(p,v,now);
+    if(move&&["unknown","stale","bandwidth-limited"].includes(causeEvidence.kind)){
+      await switchAutoRung(move.from,move);
+      return;
+    }
+  }
   if(SERVER.playback_display_aware_auto&&p.qualityProtocol==='route-v1'
     &&Array.isArray(p.qualityCandidates)){
     await candidateAutoControllerTick(p,v,causeEvidence,now);
@@ -654,7 +708,8 @@ function candidateTransferEvidence(p,now){
 }
 function candidateLinkReceipt(p,fileId,now=performance.now()){
   const localId=fileId&&typeof fileId==="object"&&fileId.source_ref?.kind==="local"?fileId.source_ref.file_id:fileId;
-  if(!p||PLAYER!==p||p.fileId!==localId||qualityForce()!=='auto'
+  const sameFile=!!p&&(sharedPlaybackActive(p)?fileId===p.fileContext:p.fileId===localId);
+  if(!p||PLAYER!==p||!sameFile||qualityForce()!=='auto'
     ||!playbackOwnsAttachedMedia(p)) return null;
   const sample=candidateTransferEvidence(p,now);
   return sample&&candidateTransferOriginCurrent(sample)&&sample.linkPositiveReported&&sample.etag
@@ -906,6 +961,7 @@ async function switchAutoCandidate(p,v,current,decision){
 // file is already open on the server, so 20s of nothing is already wrong.
 function armStall(fromSec, graceMs){
   clearStall(); if(!PLAYER||PLAYER.playPermissionDenied) return;
+  if(sharedPlaybackActive(PLAYER)) graceMs=SHARED_RECOVERY_MS;
   configureHlsStartupDeadline(PLAYER,graceMs||PlaybackPolicy.HLS_STARTUP.cold_deadline_ms);
   if(PLAYER.samplingStopped) armPlaybackSampling(document.getElementById("video"),PLAYER);
   PLAYER.stallFrom=(fromSec!=null)?fromSec:pbPosSec();
@@ -959,9 +1015,11 @@ async function stallDiagnose(sourceOwner=null){
       &&sourceOwner.episode.state==='exhausted'&&sourceOwner.current()
     : playbackOwnsAttachedMedia(p);
   if(sourceOwner&&!ownsDiagnosis()) return;
-  // The native timer and this existing timer can mature in either order.
-  // A fresh independent-progress diagnosis concludes only the sensor, never
-  // the attached transport. Do this before generic stall reporting/effects.
+  // The loader already owns this exact resource and its paced retry.
+  const waitingSince=p?.sharedRecovery?.channels.get("media")??p?.sharedRecovery?.channels.get("playlist");
+  if(waitingSince!=null&&p.sharedRecovery.attachment===p.mediaAttachment
+    &&!p.sessionTerminal&&performance.now()-waitingSince<SHARED_RECOVERY_MS) return;
+  // The native and stall timers may fire in either order.
   const native=p&&p.hlsStartup;
   if(native?.transport==='native'&&native.state==='active'
     &&performance.now()>=native.deadlineMs&&concludeNativeHlsObservation(p,native)) return;
