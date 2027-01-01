@@ -722,6 +722,45 @@ mod tests {
     }
 
     #[test]
+    fn sharing_link_decision_projects_negotiated_rate_and_fit() {
+        use super::super::sharing_decision_decode::DecodedDecision;
+        let mut engine = decision(PlaybackMethod::DirectPlay);
+        engine.prior_kbps = Some(12000);
+        let mut payload = super::super::shared_playback::source_decision_payload(engine);
+        payload["fit"] = json!(crate::sharing::decision_wire::LinkFit {
+            measured: true,
+            link_kbps: Some(12000),
+            delivered_kbps: 6000,
+            original_kbps: Some(6000),
+            link_bound: false,
+            original_fits: Some(true)
+        });
+        for (field, value) in [
+            ("measured", json!(false)),
+            ("link_kbps", json!(0)),
+            ("link_bound", json!("true")),
+            ("extra", json!(true)),
+        ] {
+            let mut invalid = payload.clone();
+            invalid["fit"][field] = value;
+            assert!(
+                DecodedDecision::parse(invalid, i64::MAX).is_err(),
+                "{field}"
+            );
+        }
+        let decoded = DecodedDecision::parse(payload.clone(), i64::MAX).expect("link-aware Source");
+        let projected = project_decoded_decision(decoded, &reference(), &key()).expect("project");
+        let viewer = serde_json::to_value(projected).expect("viewer decision");
+        assert_eq!(viewer["fit"], payload["fit"]);
+        assert_eq!(viewer["prior_kbps"], 12000);
+        payload.as_object_mut().unwrap().remove("prior_kbps");
+        payload["fit"]["measured"] = json!(false);
+        payload["fit"]["link_kbps"] = serde_json::Value::Null;
+        payload["fit"]["original_fits"] = serde_json::Value::Null;
+        DecodedDecision::parse(payload, i64::MAX).expect("affirmed, still unmeasured");
+    }
+
+    #[test]
     fn sharing_peer_decision_decoder_retains_complete_engine_and_refuses_shape_drift() {
         use super::super::sharing_decision_decode::DecodedDecision;
         for method in [
@@ -794,7 +833,7 @@ mod tests {
                 ("/delivery/mode", json!("remote_decode")),
             ] {
                 let mut wrong = payload.clone();
-                // prior_kbps is intentionally omitted by the Source engine.
+                // A bare prior without a matching negotiated fit is never accepted.
                 if pointer == "/prior_kbps" {
                     wrong["prior_kbps"] = value;
                 } else {

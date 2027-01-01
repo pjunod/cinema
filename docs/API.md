@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-30, Cinema has 531 routes declared by the ordinary listener's
+As of 2026-12-30, Cinema has 532 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 531 routes across the registered routers.
+plurx has 532 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -5548,6 +5548,7 @@ including errors, carries `Cache-Control: no-store`.
 | GET | `/api/v1/sharing/imports/{import}/libraries` | Read fresh Source library scope using the current administrator login and import authority, independently of viewer assignments. |
 | PUT | `/api/v1/sharing/imports/{id}/endpoints` | Update recipient-side numeric hints, retaining approved pins unless an owner explicitly confirms replacements. |
 | GET | `/api/v1/sharing/imports/{id}/connection` | Diagnose this serving node's pinned connection to the import's approved source endpoints; read-only, sends no credential. |
+| GET | `/api/v1/sharing/imports/{id}/link` | Admin only. This node’s median completed Source body rate for the import, in decimal `down_kbps`, with `age_ms` and `samples`. The last five transfers within ten minutes count. Without a usable sample both rate and age are null and the count is zero. |
 | DELETE | `/api/v1/sharing/imports/{id}` | Delete the import (or dismiss its ended notice): hidden from every list, viewer assignments cleared, lifecycle advanced. The Source is told through `POST /sharing/v1/grant/end`, retried until delivered. |
 | ANY | `/sharing` | Refuse peer traffic on the ordinary listener with `404 sharing_not_found`. |
 | ANY | `/sharing/{*path}` | Refuse every peer path on the ordinary listener with the same typed 404. |

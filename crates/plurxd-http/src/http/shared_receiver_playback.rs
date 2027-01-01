@@ -272,6 +272,9 @@ struct ReceiverStartInner {
     peer_session: crate::sharing_client::SourcePeerSession,
     request_id: String,
     fingerprint: String,
+    // The login-derived advisory follows prepared successors on the same
+    // receiver. Never persist network identity or let a retry replace it.
+    client_rate: std::sync::OnceLock<(crate::sharing::decision_wire::LinkRate, tokio::time::Instant)>,
     state: Mutex<ReceiverStartState>,
     // Serialize actual owner observations with the SQL lease commit and its
     // retained-owner writeback. SQL remains the exact authority fence.
@@ -578,6 +581,13 @@ pub(crate) enum ReceiverPublished {
 }
 #[derive(Clone)]
 pub(crate) struct ReceiverStartActor(Arc<ReceiverStartInner>);
+/// The authenticated viewer prior is advisory, outside the durable request
+/// fingerprint. Only the first owner selects the offer for a request ID.
+pub(crate) struct SourceOffer {
+    pub wrapper: String,
+    pub client: Option<crate::sharing::decision_wire::LinkRate>,
+}
+
 impl ReceiverStartRegistry {
     pub(crate) fn processed_activities(&self) -> Vec<ReceiverProcessedActivity> {
         self.entries
@@ -800,10 +810,10 @@ impl ReceiverStartRegistry {
         intent: ReceiverSessionIntent,
         request_id: String,
         playback_id: String,
-        source_wrapper: String,
+        offer: SourceOffer,
         clock: Option<crate::media_pool::CreateStartupBudget>,
     ) -> Result<ReceiverStartActor, ReceiverStartError> {
-        let (entry, created) = self.register(intent, request_id, &playback_id, &source_wrapper)?;
+        let (entry, created) = self.register(intent, request_id, &playback_id, &offer.wrapper)?;
         if !created {
             return Ok(ReceiverStartActor(entry));
         }
@@ -815,7 +825,10 @@ impl ReceiverStartRegistry {
             ));
             let _ = entry.clock.set(clock);
         }
-        Ok(self.spawn_owner(state, entry, source_wrapper))
+        if let Some(rate) = offer.client {
+            let _ = entry.client_rate.set((rate, tokio::time::Instant::now()));
+        }
+        Ok(self.spawn_owner(state, entry, offer.wrapper))
     }
     /// Spawn the one owner task of a just-registered attempt.
     fn spawn_owner(
@@ -993,6 +1006,7 @@ impl ReceiverStartRegistry {
             bodies: Arc::new(retirement::ReceiverBodyRegistry::default()),
             retirement_task: Mutex::new(None),
             changed: tokio::sync::Notify::new(),
+            client_rate: std::sync::OnceLock::new(),
             clock: std::sync::OnceLock::new(),
             rejoin_window: std::sync::OnceLock::new(),
         });
@@ -1681,6 +1695,7 @@ impl ReceiverStartActor {
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
         let opened = peer
+            .observe_body(state.sharing.links.observer(self.0.intent.scope.import_id))
             .file_resource(
                 &received.credential,
                 &received.viewer_hash,
@@ -2162,6 +2177,10 @@ async fn run_owner(
         &dispatch_owner,
         crate::sharing::ReceiverSourceStartRequest {
             request_json: &source_wrapper,
+            client_link: entry.client_rate.get().map(|&(mut prior, captured)| {
+                prior.age_ms = prior.age_ms.saturating_add(captured.elapsed().as_millis() as u64);
+                prior
+            }),
             connection_lifetime: connection_lifetime.clone(),
             clock: entry.clock.get(),
             rejoin_window: entry.rejoin_window.get().copied(),
@@ -3253,7 +3272,10 @@ mod tests {
                 request.clone(),
                 "attempt".into(),
                 "player".into(),
-                wrapper(&request),
+                SourceOffer {
+                    wrapper: wrapper(&request),
+                    client: None,
+                },
                 None,
             )
             .expect("owned attempt");

@@ -206,6 +206,8 @@ struct EngineDecision {
     pub ladder: Vec<Rung>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prior_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<crate::sharing::decision_wire::LinkFit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_segmented: Option<String>,
 }
@@ -227,7 +229,15 @@ impl DecodedDecision {
             serde_json::from_value(payload.clone()).map_err(|_| SharingResourceUnsupported)?;
         if file_id < 0
             || decoded.file_id != file_id
-            || decoded.prior_kbps.is_some()
+            || decoded.prior_kbps.is_some_and(|rate| {
+                decoded.fit.as_ref().and_then(|fit| fit.link_kbps) != Some(rate)
+            })
+            || decoded.fit.as_ref().is_some_and(|fit| {
+                fit.measured != fit.link_kbps.is_some()
+                    || fit.link_kbps == Some(0)
+                    || (fit.original_fits.is_some()
+                        && (!fit.measured || fit.original_kbps.is_none()))
+            })
             || !matches!(
                 (&decoded.method, &decoded.delivery),
                 (PlaybackMethod::DirectPlay, DeliveryPlan::Direct { .. })

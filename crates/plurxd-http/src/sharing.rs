@@ -94,6 +94,7 @@ pub(crate) struct NetworkFixture {
     pub alone: bool,
 }
 pub(crate) struct SharingManager {
+    pub(crate) links: crate::sharing_link::Links,
     pub(crate) accepted_drivers: crate::sharing_connection_custody::AcceptedDriverRegistry,
     #[allow(dead_code)] // Receiver HTTP registration follows relay qualification.
     pub(crate) receiver_starts: crate::http::shared_receiver_playback::ReceiverStartRegistry,
@@ -182,6 +183,7 @@ pub(crate) struct ReceiverSourceStartResult {
 /// re-post of that request.
 pub(crate) struct ReceiverSourceStartRequest<'a> {
     pub request_json: &'a str,
+    pub client_link: Option<decision_wire::LinkRate>,
     pub connection_lifetime: std::sync::Arc<dyn Send + Sync>,
     pub clock: Option<&'a crate::media_pool::CreateStartupBudget>,
     pub rejoin_window: Option<tokio::time::Instant>,
@@ -273,6 +275,7 @@ impl SharingManager {
         use ReceiverStartReason as Reason;
         let ReceiverSourceStartRequest {
             request_json,
+            client_link,
             connection_lifetime,
             clock,
             rejoin_window,
@@ -382,6 +385,15 @@ impl SharingManager {
         // for this request is rejoined, never a second producer. The viewer's
         // clock bounds the re-posts by the attempt's fixed rejoin window, the
         // same instant its abandonment decision reads.
+        // Sample once per owner. The bytes, including age, must remain
+        // identical across re-posts and never change the viewer's recipe.
+        let offer = crate::sharing_link::start_body(
+            request_json,
+            peer.supports_link_rate(),
+            self.links
+                .estimate(intent.scope.import_id)
+                .bottleneck(client_link),
+        )?;
         let window = rejoin_window.filter(|_| clock.is_some());
         let reply = loop {
             match peer
@@ -389,7 +401,7 @@ impl SharingManager {
                     &credential.credential,
                     &expected,
                     &viewer,
-                    request_json,
+                    &offer,
                     clock.map(crate::media_pool::CreateStartupBudget::viewer_remaining),
                 )
                 .await
@@ -544,6 +556,7 @@ impl SharingManager {
             #[cfg(test)]
             network_fixture: Mutex::new(Default::default()),
             native_host: std::sync::atomic::AtomicBool::new(false),
+            links: Default::default(),
             receiver_starts: Default::default(),
             accepted_drivers: Default::default(),
             key,

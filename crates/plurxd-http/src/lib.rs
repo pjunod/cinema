@@ -141,6 +141,7 @@ pub(crate) use plurxd_playback::playback_control;
 pub(crate) use plurxd_telemetry::playstart;
 mod sharing;
 mod sharing_client;
+mod sharing_link;
 #[cfg(not(test))]
 pub(crate) use plurxd_media_core::sharing_connection_custody;
 #[cfg(test)]

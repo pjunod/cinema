@@ -272,6 +272,8 @@ pub struct PeerConnection {
     host: String,
     verified_endpoint: Option<Endpoint>,
     receiver_presentation_affirmed: bool,
+    link_rate: bool,
+    body_observer: Option<Box<dyn FnOnce(BodyReceipt) + Send + Sync>>,
 }
 
 // The socket future is dropped before its lifetime guard, including task
@@ -517,8 +519,22 @@ impl PeerConnection {
             host,
             verified_endpoint: None,
             receiver_presentation_affirmed: false,
+            link_rate: false,
+            body_observer: None,
         })
     }
+    pub fn observe_body(
+        mut self,
+        observer: impl FnOnce(BodyReceipt) + Send + Sync + 'static,
+    ) -> Self {
+        self.body_observer = Some(Box::new(observer));
+        self
+    }
+
+    pub fn supports_link_rate(&self) -> bool {
+        self.link_rate
+    }
+
     pub fn receiver_presentation_affirmed(&self) -> bool {
         self.receiver_presentation_affirmed
     }
@@ -544,6 +560,7 @@ impl PeerConnection {
         if identity.features.len() > 32 || identity.features.iter().any(|f| f.len() > 64) {
             return Err(PeerError::InvalidResponse);
         }
+        self.link_rate = identity.supports(LINK_RATE_FEATURE);
         Ok(identity)
     }
     async fn request<T: DeserializeOwned>(
@@ -596,6 +613,9 @@ impl PeerConnection {
                     crate::sharing::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER,
                     crate::sharing::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER_VALUE,
                 );
+            if self.link_rate && matches!(budget, ResponseBudget::Decision) {
+                request = request.header("x-plurx-receiver-link", "v1");
+            }
             if let Some(secret) = credential {
                 let mut value = HeaderValue::from_str(&format!("CinemaShare {}", secret.expose()))
                     .map_err(|_| PeerError::InvalidResponse)?;
@@ -801,12 +821,14 @@ impl PeerConnection {
         )
         .map_err(|_| PeerError::InvalidResponse)?;
         // B decodes only the presentation its own canonical request names.
-        let direct = serde_json::from_str::<serde_json::Value>(request_json)
-            .ok()
-            .and_then(|value| value.get("session").cloned())
-            .is_some_and(|session| {
-                crate::sharing::direct_wire::session_presentation_is_direct(&session)
-            });
+        let wrapper = serde_json::from_str::<serde_json::Value>(request_json)
+            .map_err(|_| PeerError::InvalidResponse)?;
+        if !self.link_rate && wrapper.get("link").is_some() {
+            return Err(PeerError::InvalidResponse);
+        }
+        let direct = wrapper.get("session").is_some_and(|session| {
+            crate::sharing::direct_wire::session_presentation_is_direct(session)
+        });
         if viewer_hash.len() != 64
             || !viewer_hash
                 .bytes()
@@ -860,6 +882,9 @@ impl PeerConnection {
             // Outside the canonical body: the Source's Start identity is the
             // digest of those bytes, so a re-post with less time left is
             // still the same Start.
+            if self.link_rate {
+                request = request.header("x-plurx-receiver-link", "v1");
+            }
             if let Some(remaining) = startup_remaining {
                 request = request.header(
                     plurxd_media_core::transcode::source_playback::STARTUP_REMAINING_HEADER,
@@ -920,7 +945,18 @@ impl PeerConnection {
         credential: &Secret,
         input: &crate::sharing::decision_wire::SourceDecisionRequest,
     ) -> Result<crate::sharing::decision_wire::SourceDecisionReply, PeerError> {
-        let bytes = serde_json::to_string(input).map_err(|_| PeerError::InvalidResponse)?;
+        let bytes = if self.link_rate || input.link.is_none() {
+            serde_json::to_string(input)
+        } else {
+            // The legacy request is closed. Never send even a null extension.
+            let mut legacy = serde_json::to_value(input).map_err(|_| PeerError::InvalidResponse)?;
+            legacy
+                .as_object_mut()
+                .ok_or(PeerError::InvalidResponse)?
+                .remove("link");
+            serde_json::to_string(&legacy)
+        }
+        .map_err(|_| PeerError::InvalidResponse)?;
         if bytes.len() > 128 * 1024 {
             return Err(PeerError::InvalidResponse);
         }
@@ -938,7 +974,12 @@ impl PeerConnection {
                 ResponseBudget::Decision,
             )
             .await?;
-        if reply.protocol != 1 || reply.reference != input.reference {
+        if reply.protocol != 1
+            || reply.reference != input.reference
+            || (!self.link_rate
+                && (reply.decision.get("fit").is_some()
+                    || reply.decision.get("prior_kbps").is_some()))
+        {
             return Err(PeerError::InvalidResponse);
         }
         Ok(reply)
@@ -1220,6 +1261,117 @@ mod tests {
             server,
         )
     }
+    #[tokio::test]
+    async fn sharing_link_peer_sends_only_negotiated_decision_and_start() {
+        use crate::sharing::decision_wire::{LinkRate, SourceDecisionRequest};
+        use plurx_core::sharing_catalogue_details::FileRevision;
+        use plurxd_media_core::transcode::source_playback::SourcePlaybackTarget;
+        let input = SourceDecisionRequest {
+            link: Some(LinkRate { down_kbps: 12000, age_ms: 80 }),
+            reference: SourcePlaybackTarget {
+                server_id: Uuid::new_v4(), catalogue_epoch: Uuid::new_v4(),
+                library_id: SourceId::parse("9007199254740993").expect("library"),
+                item_id: SourceId::parse("9223372036854775807").expect("item"),
+                file_id: SourceId::parse("0").expect("file"),
+                revision: FileRevision::parse(&"d".repeat(64)).expect("revision"),
+            },
+            caps: serde_json::from_value(serde_json::json!({"v":2,"video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],"audio":["aac"],"containers":["mp4"],"transports":["hls","progressive"]})).expect("actual caps"),
+            audio: Some(2), subtitle: Some(3), audio_offset_ms: Some(-100), force: None,
+        };
+        let credential = plurx_core::sharing::new_secret().expect("credential");
+        let wrapper = serde_json::json!({
+            "reference": input.reference,
+            "session": {"request_id": Uuid::new_v4(), "playback_id": "fixture"}
+        });
+        for negotiated in [false, true] {
+            let (client, server) = tokio::io::duplex(32768);
+            let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+            let server = tokio::spawn(async move {
+                let service =
+                    hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let send = send.clone();
+                        async move {
+                            let header = req.headers().get("x-plurx-receiver-link").cloned();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            send.send((
+                                header,
+                                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                            ))
+                            .unwrap();
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::UNAUTHORIZED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(server), service)
+                    .await;
+            });
+            let mut peer =
+                PeerConnection::from_stream(client, "source.fixture.ts.net:32443".into())
+                    .await
+                    .expect("fixture connection");
+            peer.link_rate = negotiated;
+            if !negotiated {
+                let mut unnegotiated = wrapper.clone();
+                unnegotiated["link"] = serde_json::json!(input.link);
+                assert!(matches!(
+                    peer.file_start(
+                        &credential,
+                        &input.reference,
+                        &"a".repeat(64),
+                        &unnegotiated.to_string(),
+                        None
+                    )
+                    .await,
+                    Err(PeerError::InvalidResponse)
+                ));
+                assert!(receive.try_recv().is_err());
+            }
+            let mut decision = serde_json::to_value(&input).unwrap();
+            if !negotiated {
+                decision.as_object_mut().unwrap().remove("link");
+            }
+            let _ = peer.file_decision(&credential, &input).await;
+            let (header, observed) = tokio::time::timeout(Duration::from_secs(2), receive.recv())
+                .await
+                .expect("wire request")
+                .expect("recorded wrapper");
+            assert_eq!(
+                header.as_ref().map(|h| h.as_bytes()),
+                negotiated.then_some(b"v1".as_slice())
+            );
+            assert_eq!(observed, decision);
+
+            let mut start = wrapper.clone();
+            if negotiated {
+                start["link"] = serde_json::json!(input.link);
+            }
+            let _ = peer
+                .file_start(
+                    &credential,
+                    &input.reference,
+                    &"a".repeat(64),
+                    &start.to_string(),
+                    None,
+                )
+                .await;
+            let (header, observed) = tokio::time::timeout(Duration::from_secs(2), receive.recv())
+                .await
+                .expect("wire request")
+                .expect("recorded wrapper");
+            assert_eq!(
+                header.as_ref().map(|h| h.as_bytes()),
+                negotiated.then_some(b"v1".as_slice())
+            );
+            assert_eq!(observed, start);
+            server.abort();
+        }
+    }
+
     #[tokio::test]
     async fn sharing_decision_client_binds_complete_reference_and_refuses_redirect_or_body_amplification(
     ) {

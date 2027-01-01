@@ -156,6 +156,39 @@ pub(crate) fn client_class(headers: &HeaderMap) -> &'static str {
     "other"
 }
 
+pub(super) fn viewer_identity(
+    user: &plurx_core::domain::User,
+    headers: &HeaderMap,
+    remote: Option<SocketAddr>,
+) -> Option<NetworkIdentity> {
+    let mut viewer = identity(headers, remote)?;
+    viewer.user_id = Some(user.id);
+    viewer.credential_generation = Some(plurx_core::domain::CredentialGeneration::derive(
+        user.id,
+        user.created_at,
+        &user.password_hash,
+    ));
+    Some(viewer)
+}
+
+/// Reuse the authenticated local playback prior without disclosing a user,
+/// credential generation or network fingerprint to a sharing peer.
+pub(super) async fn sharing_prior(
+    state: &AppState,
+    user: &plurx_core::domain::User,
+    headers: &HeaderMap,
+    remote: Option<SocketAddr>,
+) -> Option<crate::sharing::decision_wire::LinkRate> {
+    let viewer = viewer_identity(user, headers, remote)?;
+    // Advisory evidence: a missing observation cannot revoke playback.
+    let prior = stored_prior(state.store.as_ref(), Some(&viewer))
+        .await
+        .ok()??;
+    let down_kbps = prior.sustained_kbps.filter(|kbps| *kbps > 0)?;
+    let age_ms = u64::try_from(crate::state::clock_ms().checked_sub(prior.updated_at_ms)?).ok()?;
+    Some(crate::sharing::decision_wire::LinkRate { down_kbps, age_ms })
+}
+
 pub(crate) async fn stored_prior(
     store: &dyn Store,
     identity: Option<&NetworkIdentity>,

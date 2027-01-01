@@ -1590,15 +1590,7 @@ async fn local_decision(
     remote: Option<std::net::SocketAddr>,
     policy: PlanningReadPolicy,
 ) -> Result<Json<DecisionResponse>, ApiError> {
-    let mut identity = super::network::identity(headers, remote);
-    if let Some(ref mut id) = identity {
-        id.user_id = Some(user.id);
-        id.credential_generation = Some(plurx_core::domain::CredentialGeneration::derive(
-            user.id,
-            user.created_at,
-            &user.password_hash,
-        ));
-    }
+    let identity = super::network::viewer_identity(user, headers, remote);
     let network_prior =
         super::network::stored_prior(state.store.as_ref(), identity.as_ref()).await?;
     let file = load_file(state, id).await?;

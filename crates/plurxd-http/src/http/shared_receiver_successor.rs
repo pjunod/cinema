@@ -517,6 +517,9 @@ impl ReceiverStartRegistry {
     ) -> Result<ReceiverStartActor, ReceiverStartError> {
         let (entry, wrapper) =
             self.register_successor(predecessor, request_json, digest, deadline_ms)?;
+        if let Some(&sample) = predecessor.0.client_rate.get() {
+            let _ = entry.client_rate.set(sample);
+        }
         Ok(self.spawn_owner(state, entry, wrapper))
     }
 }

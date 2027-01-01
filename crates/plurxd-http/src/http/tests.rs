@@ -15826,6 +15826,72 @@ async fn sharing_http_isolates_peer_routes_and_saves_without_readiness() {
     );
 }
 
+/// T9 serializes bytes across real TCP connections in each direction. All
+/// three segments cost one second on the wire, after different publish waits.
+#[tokio::test]
+async fn sharing_link_three_completed_segments_track_the_shaped_hop() {
+    use super::shared_receiver_fixture::shaped_link::{Link, Profile};
+    use plurxd_app::sharing_client::{relay_body, BodyBounds};
+    use tokio::{io::AsyncWriteExt, net::{TcpListener, TcpStream}, time::{Duration, Instant}};
+    let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = Link::between(&source, Profile {
+        mbps: 8, delay: Duration::from_millis(20), loss_percent: 0, outage: None,
+    }).await.unwrap();
+    let links = crate::sharing_link::Links::default();
+    let import = uuid::Uuid::new_v4();
+    for (index, wait) in [0, 1, 3].into_iter().enumerate() {
+        let reader = TcpStream::connect(link.endpoint).await.unwrap();
+        let mut writer = source.accept().await.unwrap().0;
+        let producer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            writer.write_all(&vec![42; 1_000_000]).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let body = relay_body(
+            Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
+            BodyBounds {
+                head_deadline: Instant::now() + Duration::from_secs(15),
+                idle: Duration::from_secs(10),
+            },
+            links.observer(import),
+        );
+        let bytes = tokio::time::timeout(Duration::from_secs(15), axum::body::to_bytes(body, 1_000_000))
+            .await.expect("shaped hop").expect("complete segment");
+        assert_eq!(bytes.len(), 1_000_000);
+        producer.await.expect("producer");
+        let estimate = serde_json::to_value(links.estimate(import)).unwrap();
+        assert_eq!(estimate["samples"], index as u32 + 1);
+        if index == 2 {
+            assert!(estimate["down_kbps"].as_u64().unwrap().abs_diff(8000) <= 1600, "{estimate}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn sharing_link_admin_read_checks_import_authority() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let user = state
+        .store
+        .create_user("link-reader", "fixture hash", false)
+        .await
+        .unwrap();
+    let token = "link-reader-token";
+    state
+        .store
+        .create_token(&plurx_core::auth::hash_token(token), user.id, None)
+        .await
+        .unwrap();
+    let path = format!("/api/v1/sharing/imports/{}/link", uuid::Uuid::new_v4());
+    for (login, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(token), StatusCode::FORBIDDEN),
+        (Some(admin.as_str()), StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(call(&app, get(&path, login)).await.0, expected);
+    }
+}
+
 #[tokio::test]
 async fn sharing_http_assignment_snapshot_is_complete_private_and_admin_only() {
     use plurx_core::{secrets::SharingSecretPurpose, sharing::*};
@@ -15910,6 +15976,22 @@ async fn sharing_http_assignment_snapshot_is_complete_private_and_admin_only() {
         call(&app, get(&libraries_path, Some(&admin))).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let link_path = format!("/api/v1/sharing/imports/{id}/link");
+    let (status, cold) = call(&app, get(&link_path, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cold, json!({"down_kbps": null, "age_ms": null, "samples": 0}));
+    let now = tokio::time::Instant::now();
+    state.sharing.links.observer(id)(plurxd_app::sharing_client::BodyReceipt {
+        bytes: 1_000_000,
+        first_byte_at: now - std::time::Duration::from_secs(1),
+        last_byte_at: now,
+        complete: true,
+    });
+    let (status, link) = call(&app, get(&link_path, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(link["down_kbps"], 8000);
+    assert_eq!(link["samples"], 1);
+    assert!(link["age_ms"].is_u64());
     let (status, empty) = call(&app, get(&path, Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(empty["state"], "claiming");

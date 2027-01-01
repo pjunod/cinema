@@ -338,6 +338,7 @@ async fn start(
     Path((import, locator)): Path<(String, String)>,
     connection: Option<axum::Extension<crate::SharingConnectionCancellation>>,
     headers: axum::http::HeaderMap,
+    super::network::RemoteAddress(remote): super::network::RemoteAddress,
     body: Body,
 ) -> Result<Response, ApiError> {
     // The viewer's start clock, through the local create's own rule: this
@@ -422,7 +423,10 @@ async fn start(
             intent,
             request.request_id,
             request.playback_id,
-            wrapper,
+            super::shared_receiver_playback::SourceOffer {
+                wrapper,
+                client: super::network::sharing_prior(&state, &user, &headers, remote).await,
+            },
             clock.clone(),
         )
         .map_err(|error| refuse(ReceiverStartStep::Registered, error))?;

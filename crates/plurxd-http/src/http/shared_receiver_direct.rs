@@ -102,6 +102,7 @@ impl ReceiverStartActor {
             .lineage()
             .map_err(|_| ReceiverStartError::Unresolved)?;
         let opened = peer
+            .observe_body(state.sharing.links.observer(self.0.intent.scope.import_id))
             .file_direct(
                 &received.credential,
                 &received.viewer_hash,

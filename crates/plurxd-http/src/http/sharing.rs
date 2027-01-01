@@ -145,6 +145,7 @@ pub(crate) fn admin_router(state: AppState) -> Router<AppState> {
         )
         .route("/sharing/imports/{id}/endpoints", put(import_endpoints))
         .route("/sharing/imports/{id}/name", put(import_name))
+        .route("/sharing/imports/{id}/link", get(import_link))
         .route("/sharing/imports/{id}/connection", get(import_connection))
         .route("/sharing/imports/{id}", delete(disconnect))
         .merge(super::shared_library::admin_library_router(state))
@@ -1823,6 +1824,19 @@ fn legacy_code(outcome: &str) -> &'static str {
         _ => "sharing_peer_unavailable",
     }
 }
+/// Completed Source transfers on the node serving this request.
+async fn import_link(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+    Path(value): Path<String>,
+) -> Result<Json<crate::sharing_link::Estimate>, ApiError> {
+    let import_id = id(&value)?;
+    if state.store.sharing_import(import_id).await.map_err(authority)?.is_none() {
+        return Err(failure(StatusCode::NOT_FOUND, "sharing_not_found"));
+    }
+    Ok(Json(state.sharing.links.estimate(import_id)))
+}
+
 /// Diagnose the saved import's approved endpoints from this serving node.
 /// Read-only: it persists nothing and sends no credential.
 async fn import_connection(

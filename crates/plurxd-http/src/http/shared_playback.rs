@@ -296,6 +296,8 @@ async fn viewer_decision(
     super::extract::RawToken(token): super::extract::RawToken,
     Path((import, locator)): Path<(String, String)>,
     axum::extract::Query(q): axum::extract::Query<stream::Caps>,
+    headers: HeaderMap,
+    super::network::RemoteAddress(remote): super::network::RemoteAddress,
     body: Body,
 ) -> Result<Response, ApiError> {
     let import_id = uuid::Uuid::parse_str(&import).map_err(|_| invalid())?;
@@ -321,6 +323,11 @@ async fn viewer_decision(
     let bytes = to_bytes(body, 128 * 1024).await.map_err(|_| invalid())?;
     let body: stream::DecisionBody = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     let input = SourceDecisionRequest {
+        link: state
+            .sharing
+            .links
+            .estimate(import_id)
+            .bottleneck(super::network::sharing_prior(&state, &user, &headers, remote).await),
         reference: SourcePlaybackTarget {
             server_id: reference.item.server_id,
             catalogue_epoch: reference.item.catalogue_epoch,

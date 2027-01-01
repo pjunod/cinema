@@ -284,6 +284,12 @@
       {"id":"unknown-shape","layer":"client","row":{"unexpected":true},"expected":"error"}
     ]
   },
+  "link_rate_v1": [
+    {"id":"legacy-cold","features":[],"estimate":null,"link":null,"affirm":false},
+    {"id":"legacy-measured","features":[],"estimate":{"down_kbps":8000,"age_ms":123},"link":null,"affirm":false},
+    {"id":"capable-cold","features":["link_rate_v1"],"estimate":null,"link":null,"affirm":true},
+    {"id":"capable-measured","features":["link_rate_v1"],"estimate":{"down_kbps":8000,"age_ms":123},"link":{"down_kbps":8000,"age_ms":123},"affirm":true}
+  ],
   "invitation_qr": {
     "accepted": [
       {"id":"one-node","qr":"cinema-connect-qr1:{\"version\":1,\"server_id\":\"00000000-0000-4000-8000-000000000001\",\"catalogue_epoch\":\"00000000-0000-4000-8000-000000000002\",\"name\":\"Cinema\",\"endpoints\":[{\"ipv4\":\"100.64.0.1\",\"ipv6\":null,\"ts_fqdn\":\"cinema-node-1.example-tailnet.ts.net\",\"port\":32443,\"spki_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}],\"invitation_id\":\"00000000-0000-4000-8000-000000000003\",\"secret\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"expires_at_ms\":1800000000000}\n[{\"ts_fqdn\":\"cinema-node-1.example-tailnet.ts.net\",\"invite_url\":\"https://login.tailscale.com/admin/invite/synthetic_1-xxxxxxxx\"}]","invitation":"cinema-connect-v1:eyJ2ZXJzaW9uIjoxLCJpbnZpdGF0aW9uIjoiY2luZW1hLXNoYXJlLXYxOmV5SjJaWEp6YVc5dUlqb3hMQ0p6WlhKMlpYSmZhV1FpT2lJd01EQXdNREF3TUMwd01EQXdMVFF3TURBdE9EQXdNQzB3TURBd01EQXdNREF3TURFaUxDSmpZWFJoYkc5bmRXVmZaWEJ2WTJnaU9pSXdNREF3TURBd01DMHdNREF3TFRRd01EQXRPREF3TUMwd01EQXdNREF3TURBd01ESWlMQ0p1WVcxbElqb2lRMmx1WlcxaElpd2laVzVrY0c5cGJuUnpJanBiZXlKcGNIWTBJam9pTVRBd0xqWTBMakF1TVNJc0ltbHdkallpT201MWJHd3NJblJ6WDJaeFpHNGlPaUpqYVc1bGJXRXRibTlrWlMweExtVjRZVzF3YkdVdGRHRnBiRzVsZEM1MGN5NXVaWFFpTENKd2IzSjBJam96TWpRME15d2ljM0JyYVY5emFHRXlOVFlpT2lJeE1URXhNVEV4TVRFeE1URXhNVEV4TVRFeE1URXhNVEV4TVRFeE1URXhNVEV4TVRFeE1URXhNVEV4TVRFeE1URXhNVEV4TVRFeE1URXhNVEV4TVRFeEluMWRMQ0pwYm5acGRHRjBhVzl1WDJsa0lqb2lNREF3TURBd01EQXRNREF3TUMwME1EQXdMVGd3TURBdE1EQXdNREF3TURBd01EQXpJaXdpYzJWamNtVjBJam9pUVVGQlFVRkJRVUZCUVVGQlFVRkJRVUZCUVVGQlFVRkJRVUZCUVVGQlFVRkJRVUZCUVVGQlFVRkJRU0lzSW1WNGNHbHlaWE5mWVhSZmJYTWlPakU0TURBd01EQXdNREF3TURCOSIsIm5ldHdvcmsiOlt7InRzX2ZxZG4iOiJjaW5lbWEtbm9kZS0xLmV4YW1wbGUtdGFpbG5ldC50cy5uZXQiLCJpbnZpdGVfdXJsIjoiaHR0cHM6Ly9sb2dpbi50YWlsc2NhbGUuY29tL2FkbWluL2ludml0ZS9zeW50aGV0aWNfMS14eHh4eHh4eCJ9XX0","server_spelling":true},
