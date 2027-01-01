@@ -618,6 +618,9 @@ fn occupancy(local: bool) -> String {
             "1".to_owned()
         }
     };
+    // Count the other viewers: replacing a stream keeps its slot even on a
+    // full share. The in-flight and rolling-window start limits still count
+    // actual work. The authority guard requires every obligation's binding.
     let active_obligation = active_identity("obligations");
     let active_binding = active_identity("sharing_source_session_bindings");
     format!("WITH obligations(incarnation_id,grant_id) AS (
@@ -625,7 +628,11 @@ fn occupancy(local: bool) -> String {
  UNION SELECT incarnation_id,share_grant_id FROM media_session_requests WHERE principal_kind='sharing' AND state='starting'
  UNION SELECT incarnation_id,share_grant_id FROM media_sessions WHERE principal_kind='sharing' AND state IN('starting','active')
  UNION SELECT staged_incarnation_id,share_grant_id FROM media_session_preparations WHERE principal_kind='sharing'),
- counts AS(SELECT count(*) AS source_slots,coalesce(sum(grant_id=$5),0) AS grant_slots FROM obligations WHERE {active_obligation}),
+ viewers AS(SELECT DISTINCT obligations.grant_id, binding.share_viewer_key
+ FROM obligations JOIN sharing_source_session_bindings binding ON binding.incarnation_id=obligations.incarnation_id
+ WHERE {active_obligation}),
+ counts AS(SELECT count(*) AS source_slots,coalesce(sum(grant_id=$5),0) AS grant_slots FROM viewers
+ WHERE NOT (grant_id=$5 AND share_viewer_key=$6)),
  pending AS(SELECT count(*) AS grant_starts FROM sharing_source_session_bindings WHERE share_grant_id=$5 AND reservation_state='held' AND start_resolved_at_ms IS NULL AND {active_binding})")
 }
 
@@ -964,10 +971,13 @@ struct OccupancyRow {
 async fn capacity<T: Backend>(
     backend: &T,
     grant: Uuid,
+    viewer: &str,
 ) -> Result<Option<SourceCapacity>, StoreError> {
-    let sql = occupancy(backend.local_source_authority().is_some()).replace("$5", "$1");
+    let sql = occupancy(backend.local_source_authority().is_some())
+        .replace("$5", "$1")
+        .replace("$6", "$2");
     let window = window_starts("$1", &now_ms()?.to_string());
-    let rows=backend.sharing_read(&format!("{sql} SELECT json_object('source_slots',source_slots,'grant_slots',grant_slots,'grant_starts',grant_starts,'window_starts',{window}) AS payload FROM counts,pending"),vec![grant.into()]).await?;
+    let rows=backend.sharing_read(&format!("{sql} SELECT json_object('source_slots',source_slots,'grant_slots',grant_slots,'grant_starts',grant_starts,'window_starts',{window}) AS payload FROM counts,pending"),vec![grant.into(),viewer.to_owned().into()]).await?;
     let [row] = rows.as_slice() else {
         return Err(invalid());
     };
@@ -2548,10 +2558,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
                 if authorized(self, &unassigned, values.clone()).await? {
                     return Ok(SourceClaimOutcome::RetargetUnassigned);
                 }
-                let PlaybackPrincipal::Sharing { grant_id, .. } = intent.request.principal else {
-                    return Err(invalid());
-                };
-                match capacity(self, grant_id).await? {
+                match capacity(self, *grant_id, viewer_key.as_str()).await? {
                     Some(occupancy) => Ok(SourceClaimOutcome::Capacity(occupancy)),
                     // The guard holds and no limit is reached: the claim's
                     // own transaction refused for a reason neither names.
