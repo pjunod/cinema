@@ -3275,6 +3275,13 @@ async fn fragment_candidate_compatible(
         }))
 }
 
+/// The boot every index claim of this process carries. The store lets a pass
+/// claim its siblings beside its own running build by this identity.
+fn fragment_boot() -> &'static str {
+    static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
 /// Reserve this node's actual indexing capacity before acquiring a durable lease.
 pub async fn claim_fragment(
     store: Arc<dyn Store>,
@@ -3295,8 +3302,7 @@ pub async fn claim_fragment(
     use plurx_core::store::background_jobs::{
         CandidateQuery, JobKind, JobPayload, MAX_ACTIVE_JOBS, MAX_PAGE_SIZE,
     };
-    static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let boot = BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string());
+    let boot = fragment_boot();
     // Authority once per pass, as in `claim_pretranscode`.
     let mut eligible_kinds = Vec::new();
     for kind in [JobKind::FragmentIndexBuild, JobKind::ArtifactHydrate] {
@@ -3360,7 +3366,7 @@ pub async fn claim_fragment(
                 job_id: candidate.id.clone(),
                 expected_revision: candidate.revision,
                 node_id: node.into(),
-                boot_id: boot.clone(),
+                boot_id: boot.into(),
                 claim_id: uuid::Uuid::new_v4().to_string(),
                 kind,
                 payload_version: 1,
@@ -3459,8 +3465,9 @@ async fn want_fragment_reader(
 ///
 /// Walks the same candidate pages [`claim_fragment`] reads — no new store
 /// query. With `claim` false it only reports which are queued, so the lead's
-/// pass can build them from its one read. With `claim` true, which the worker
-/// does once the lead has settled and released its source reservation, each
+/// pass can build them from its one read; no other process may claim them while
+/// the lead runs (`ClaimBlock::SameFile`). With `claim` true, which the worker
+/// does once that read is over and before the build before it settles, each
 /// is CAS-claimed under a fence and heartbeat of its own, exactly as a claim
 /// of its own would be, so its prebuilt index is published under that fence.
 /// A candidate another worker took first, or one in `excluded`, is left where
@@ -3485,8 +3492,7 @@ pub async fn fragment_siblings(
     use plurx_core::store::background_jobs::{
         CandidateQuery, JobKind, JobPayload, MAX_ACTIVE_JOBS, MAX_PAGE_SIZE,
     };
-    static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let boot = BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string());
+    let boot = fragment_boot();
     let mut found: Vec<(
         plurx_core::store::ClusterFragmentIndexJob,
         Option<ActiveBackgroundJob>,
@@ -3549,7 +3555,7 @@ pub async fn fragment_siblings(
                 job_id: candidate.id.clone(),
                 expected_revision: candidate.revision,
                 node_id: node.into(),
-                boot_id: boot.clone(),
+                boot_id: boot.into(),
                 claim_id: uuid::Uuid::new_v4().to_string(),
                 kind: JobKind::FragmentIndexBuild,
                 payload_version: 1,

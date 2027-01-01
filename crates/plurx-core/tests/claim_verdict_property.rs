@@ -152,6 +152,21 @@ async fn the_verdict_and_the_admissible_listing_agree_with_the_claim_statement()
         jobs.push(job.id.clone());
         store.enqueue_job(job).await.expect("enqueue");
     }
+    // Another build of the target's own file.
+    let mut builder = fragment_job(1);
+    let builder_id = builder.id.clone();
+    builder.dedupe_key = "fragment:1:other".into();
+    let JobPayload::FragmentIndexBuild {
+        cache_key,
+        pipeline_digest,
+        ..
+    } = &mut builder.payload
+    else {
+        unreachable!("fragment_job builds an index");
+    };
+    *cache_key = "c".repeat(64);
+    *pipeline_digest = "c".repeat(64);
+    store.enqueue_job(builder).await.expect("enqueue");
     drop(store);
     let db = rusqlite::Connection::open(&path).expect("connection");
     // Preserve v1's two total source slots: one maintenance reader plus the live-demand slot.
@@ -252,6 +267,17 @@ async fn the_verdict_and_the_admissible_listing_agree_with_the_claim_statement()
                 ),
             );
         }
+        // The file's other build: running elsewhere, or expired.
+        let builder_expires = match *rng.pick(&["queued", "queued", "queued", "live", "expired"]) {
+            "live" => Some(now + 10_000),
+            "expired" => Some(now - 1),
+            _ => None,
+        };
+        if let Some(expires) = builder_expires {
+            exec(&db, &mut state, format!(
+                "UPDATE background_jobs SET state='running', owner_node_id='node-b', owner_boot_id='boot-b', \
+                 claim_id='claim-other', fence=fence+1, revision=revision+1, lease_expires_ms={expires} WHERE id='{builder_id}'"));
+        }
         // A foreground owner.
         match *rng.pick(&[
             "none",
@@ -328,6 +354,7 @@ async fn the_verdict_and_the_admissible_listing_agree_with_the_claim_statement()
         "state",
         "kind_demand",
         "foreground_window",
+        "same_file",
         "source_holders",
         "maintenance_reader",
     ] {
