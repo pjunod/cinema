@@ -214,7 +214,7 @@ jobs:
           set -euo pipefail
           dir="$RUNNER_TEMP/nextest-$NEXTEST_VERSION"
           mkdir -p "$dir"
-          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors \
             --connect-timeout 20 --max-time 180 --max-filesize 33554432 \
             --output "$dir/nextest.tar.gz" \
             "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz"
@@ -382,7 +382,7 @@ jobs:
           set -euo pipefail
           dir="$RUNNER_TEMP/nextest-$NEXTEST_VERSION"
           mkdir -p "$dir"
-          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors \
             --connect-timeout 20 --max-time 180 --max-filesize 33554432 \
             --output "$dir/nextest.tar.gz" \
             "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz"
@@ -776,7 +776,7 @@ jobs:
           set -euo pipefail
           dir="$RUNNER_TEMP/nextest-$NEXTEST_VERSION"
           mkdir -p "$dir"
-          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors \
             --connect-timeout 20 --max-time 180 --max-filesize 33554432 \
             --output "$dir/nextest.tar.gz" \
             "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz"
@@ -898,7 +898,7 @@ jobs:
           set -euo pipefail
           dir="$RUNNER_TEMP/nextest-$NEXTEST_VERSION"
           mkdir -p "$dir"
-          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors \
             --connect-timeout 20 --max-time 180 --max-filesize 33554432 \
             --output "$dir/nextest.tar.gz" \
             "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz"
