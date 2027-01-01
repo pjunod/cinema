@@ -1338,6 +1338,8 @@ function buildPlayer(attempt,decided,prepared){
     // deliveredRange this never changes when a session response reports what
     // it actually produced, so seek/audio/quality reopens retain the grade.
     requestHdr10:decision.method==='transcode'&&decision.delivered_dynamic_range==='hdr10',
+    burnKeepsHdr10:decision.method==='transcode'&&decision.delivered_dynamic_range==='hdr10'
+      &&decision.subtitle_burn_keeps_hdr10===true,
     // What grade the DECISION plans to put on the wire. A session overrides it
     // the moment one attaches (a burn or a forced rung transcodes something the
     // decision never promised); direct play has no session, so this stands for

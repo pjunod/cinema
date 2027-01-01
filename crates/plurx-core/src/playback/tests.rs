@@ -1541,6 +1541,7 @@ fn the_grade_is_the_highest_all_three_parties_admit() {
         dolby_vision_p5_render: true,
         hdr10_passthrough: false,
         hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
+        hdr10_burn: false,
         dolby_vision_convert: false,
         video_codec_tags_recorded: false,
     };
@@ -1549,6 +1550,7 @@ fn the_grade_is_the_highest_all_three_parties_admit() {
         dolby_vision_p5_render: false,
         hdr10_passthrough: true,
         hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
+        hdr10_burn: false,
         dolby_vision_convert: false,
         video_codec_tags_recorded: false,
     };
@@ -2865,6 +2867,7 @@ fn the_hdr10_rung_is_refused_for_every_source_it_was_not_measured_on() {
         dolby_vision_p5_render: true,
         hdr10_passthrough: false,
         hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
+        hdr10_burn: false,
         dolby_vision_convert: false,
         video_codec_tags_recorded: false,
     };
@@ -3003,6 +3006,7 @@ fn a_delivery_that_encodes_nothing_reports_no_grade() {
         dolby_vision_p5_render: false,
         hdr10_passthrough: true,
         hdr10_max_height: HDR10_MAX_MEASURED_HEIGHT,
+        hdr10_burn: false,
         dolby_vision_convert: false,
         video_codec_tags_recorded: false,
     };

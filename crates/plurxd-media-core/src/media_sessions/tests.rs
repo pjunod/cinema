@@ -4284,6 +4284,7 @@ async fn relay_forwards_only_media_headers_without_buffering_the_body() {
                 .header(header::SET_COOKIE, "peer-secret=must-not-leak")
                 .header(header::CONNECTION, "close")
                 .header("x-peer-internal", "must-not-leak")
+                .header(PLAYING_TIME_HEADER, "2000")
                 .body(Body::from_stream(chunks))
                 .expect("fixture response")
         }),
@@ -4321,6 +4322,11 @@ async fn relay_forwards_only_media_headers_without_buffering_the_body() {
     assert!(relayed.headers().get(header::SET_COOKIE).is_none());
     assert!(relayed.headers().get(header::CONNECTION).is_none());
     assert!(relayed.headers().get("x-peer-internal").is_none());
+    // The node the device is connected to judges the delivery by this.
+    assert_eq!(
+        relayed.headers().get(PLAYING_TIME_HEADER),
+        Some(&"2000".parse().expect("playing time"))
+    );
 
     let mut stream = relayed.into_body().into_data_stream();
     assert_eq!(

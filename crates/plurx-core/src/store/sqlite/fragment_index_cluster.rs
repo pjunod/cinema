@@ -656,12 +656,16 @@ impl ClusterFragmentIndexStore for SqliteStore {
                          AND legacy.source_mtime = ?4 AND legacy.component = ?5
                          AND legacy.video_identity = ''
                          -- A force that names an identity is still blocked by
-                         -- any active blank row. A force that names none is
+                         -- any active blank row: it may cover that identity,
+                         -- and admitting the force would cancel its build. A
+                         -- finished one says nothing about it, and every
+                         -- predicted film has one. A force that names none is
                          -- what the admin button sends, and it displaces an
                          -- ordinary blank request -- but not another blank
                          -- force, or two clicks would each buy a whole-file
                          -- index build and neither would cancel the other.
-                         AND (?7 <> '' OR legacy.force_rebuild = 1)
+                         AND ((?7 <> '' AND legacy.state <> 'ready')
+                           OR (?7 = '' AND legacy.force_rebuild = 1))
                          AND legacy.state IN ('queued','running','submitted','ready')))
                     AND (?11 = 1 OR (
                       NOT EXISTS (SELECT 1 FROM analysis_requests
