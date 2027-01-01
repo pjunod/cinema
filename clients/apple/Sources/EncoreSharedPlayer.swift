@@ -805,6 +805,8 @@ struct EncoreSharedPlayerScreen: View {
             if durationMs > 0 {
                 PlayerTouchTimeline(positionMs: shownMs, durationMs: durationMs, previews: previews.none,
                                     isScrubbing: $scrubbing, scrubMs: $scrubMs) { seek(to: $0) }
+                    // The scrubber always sits over a dark video scrim.
+                    .environment(\.colorScheme, .dark)
             }
         } options: {
             Group {

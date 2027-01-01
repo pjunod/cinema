@@ -469,7 +469,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
 
     /// The shipping player, attached to a session of audio 2, subtitle 4 and
     /// 720p, with a real picture running.
-    private func playing(reconnecting: Bool = false) async throws -> Playing {
+    private func playing(reconnecting: Bool = false, observeItem: Bool = false) async throws -> Playing {
         let plan = try await plan(method: "transcode", quality: .p720, audio: 2, subtitle: 4, resumeMs: Int64(placeMs),
                                   asked: SharedPlaybackAsk(selection: PrePlaySelection(audioIndex: 2, subtitleIndex: 4), quality: .p720))
         let session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -492,7 +492,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
 
         let picture = AVPlayerItem(url: try await movie())
         let controller = SharedPlayerController(testConfiguration: configuration)
-        try controller.seedCaptionPlaybackForTesting(plan: plan, playback: started, client: client, item: picture)
+        try controller.seedCaptionPlaybackForTesting(plan: plan, playback: started, client: client, item: picture, observeItem: observeItem)
 
         let suite = "EncoreSharedPlayerTests.\(UUID())"
         suites.append(suite)
@@ -519,6 +519,41 @@ final class EncoreSharedPlayerTests: XCTestCase {
         return Playing(looks: looks, controller: controller, player: controller.player, plan: plan, model: model, picture: picture, again: { again })
     }
 
+    func testSharedStallAndFailedFragmentRetryAfterTransientStart() async throws {
+        let current = try await playing(observeItem: true)
+        let controller = current.controller
+        let decision = try decisionJSON(method: "transcode")
+        var starts = 0
+        SharedPlayerHTTP.respond = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/decision") { return (200, decision) }
+            if path.hasSuffix("/hls/sessions") {
+                starts += 1
+                return (503, Data(#"{"code":"sharing_source_reconnecting","retry_after_ms":250}"#.utf8))
+            }
+            return (404, Data())
+        }
+        // Drive the real adapter at the same two-second sampling cadence
+        // as the watchdog. Only film time and the supply gap are synthetic.
+        let now = ProcessInfo.processInfo.systemUptime
+        for second in stride(from: 0, through: 15, by: 2) {
+            controller.observeSupply(position: placeMs + 6_000,
+                status: second == 0 ? .playing : .waitingToPlayAtSpecifiedRate, now: now + Double(second))
+        }
+        try await until("the first reopen got a transient Start") { starts == 1 && !controller.busy }
+        XCTAssertNil(controller.failure)
+        XCTAssertTrue(controller.reconnecting)
+        XCTAssertTrue(current.player.currentItem === current.picture)
+        guard controller.failure == nil else { return }
+        try await Task.sleep(for: .milliseconds(350))
+        NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: current.picture,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: URLError(.networkConnectionLost)])
+        try await until("the incumbent can ask again after the link fault") { starts == 2 && !controller.busy }
+        XCTAssertNil(controller.failure)
+        XCTAssertTrue(current.player.currentItem === current.picture)
+        await controller.stop()
+    }
+
     func testSharedSeekAndPauseDoNotWaitForSourceRecovery() async throws {
         let playing = try await playing(reconnecting: true)
         try await until("the link is down") { playing.controller.reconnecting }
@@ -536,19 +571,28 @@ final class EncoreSharedPlayerTests: XCTestCase {
         let playing = try await playing(reconnecting: true)
         try await until("the Receiver asked for a retry") { playing.controller.reconnecting }
         let window = try XCTUnwrap(windows.last)
-        for style in [UIUserInterfaceStyle.dark, .light] {
-            window.overrideUserInterfaceStyle = style
-            try await playing.looks.pass(2)
-            try await noCard(playing, "temporary loss keeps the current picture")
-            XCTAssertTrue(playing.player.currentItem === playing.picture)
-            XCTAssertEqual(playing.player.timeControlStatus, .playing)
-            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
-                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        for layout in [ViewerLayout.encore, .standard] {
+            playing.model.layout = layout
+            for style in [UIUserInterfaceStyle.dark, .light] {
+                window.overrideUserInterfaceStyle = style
+                if layout == .encore {
+                    try await playing.looks.pass(2)
+                    try await noCard(playing, "temporary loss keeps the current picture")
+                } else {
+                    try await Task.sleep(for: .milliseconds(350))
+                }
+                XCTAssertTrue(playing.controller.reconnecting)
+                XCTAssertTrue(playing.player.currentItem === playing.picture)
+                XCTAssertEqual(playing.player.timeControlStatus, .playing)
+                let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                    window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+                }
+                let shot = XCTAttachment(image: image)
+                let name = layout == .encore ? "encore" : "classic"
+                shot.name = "06-\(name)-" + (style == .dark ? "dark" : "light")
+                shot.lifetime = .keepAlways
+                add(shot)
             }
-            let shot = XCTAttachment(image: image)
-            shot.name = style == .dark ? "06-player-dark" : "06-player-light"
-            shot.lifetime = .keepAlways
-            add(shot)
         }
         await playing.controller.stop()
     }

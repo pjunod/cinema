@@ -171,6 +171,13 @@ final class SharedPlaybackControlTests: XCTestCase {
         XCTAssertNil(choose(78_000_000))
         XCTAssertNil(choose(nil))
         XCTAssertNil(choose(38_000_000, runway: 0))
+        func pressure(average: Double, previous: Int) -> PlaybackQuality? {
+            SharedPlayerController.stepDown(height: 2160, streamBps: average, peakBps: 90_000_000,
+                downloadBps: 75_000_000, runwayMs: 14_000, previousRunwayMs: previous, ladder: rungs)
+        }
+        XCTAssertNil(pressure(average: 60_000_000, previous: 12_000))
+        XCTAssertNil(pressure(average: 0, previous: 12_000))
+        XCTAssertEqual(pressure(average: 0, previous: 16_000), .p1080)
     }
 
     func testBoundedSharedStartAtNinetyMinutesRequiresTheImplementedCapability() async throws {

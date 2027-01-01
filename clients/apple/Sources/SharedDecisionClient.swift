@@ -572,7 +572,16 @@ private final class SharedDecisionReadOperation: NSObject, URLSessionDataDelegat
         do { try current() } catch { finish(.failure(error)); return }
         lock.lock(); let result = SharedDecisionHTTPResponse(data: data, status: responseStatus, retryAfter: retryAfter); let valid = allowEmpty || !data.isEmpty
         let refused = refusalStatus; lock.unlock()
-        if let refused { finish(.failure(SharedRefusal.error(status: refused, body: result.data))); return }
+        if let refused {
+            // C1 can omit the human-readable message. Preserve the delay
+            // from both the header and body on a decision or Start retry.
+            if refused == 503, result.controlFailure.code == "sharing_source_reconnecting" {
+                finish(.failure(result.controlFailure))
+            } else {
+                finish(.failure(SharedRefusal.error(status: refused, body: result.data)))
+            }
+            return
+        }
         if valid { finish(.success(result)) } else { finish(.failure(APIError.badURL)) }
     }
 }

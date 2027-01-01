@@ -13433,7 +13433,13 @@ extension PlayerController {
             kind: kind, reopenStorm: &recoveryReopenBudget)
     }
 
-    func resolvedSharedReopen(at position: Int) {
+    func resolvedSharedReopen(at position: Int, attached: Bool) {
         stallReopenBudget.resolved(height: nil, previousHeight: nil, at: position)
+        if !attached {
+            // There was no new delivery to try. Keep both the floor and
+            // storm charges, but let the incumbent report another stall.
+            sameDeliveryStallRecovery.reset()
+            playbackRecoveryMonitor.reset()
+        }
     }
 }

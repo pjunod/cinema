@@ -28,6 +28,8 @@ final class SharedPlayerController: ObservableObject {
     private var source: SharedControlSource?
     @Published private(set) var reconnecting = false
     private weak var pressureItem: AVPlayerItem?
+    private var previousRunwayMs: Int?
+    private var reopenAfter: ContinuousClock.Instant?
     private var automatic = false
     private var steppedDown = false
     private weak var recoveryItem: AVPlayerItem?
@@ -286,8 +288,10 @@ final class SharedPlayerController: ObservableObject {
             switch delivery.deliveryRecovery(for: kind, at: position) {
             case .reopen:
                 await reopen(at: position, change: nil, play: playing)
-                if player.currentItem === item, !closing { recoveryExhausted() }
-                else if !closing { delivery.resolvedSharedReopen(at: position) }
+                guard !closing else { return }
+                let attached = player.currentItem !== item
+                delivery.resolvedSharedReopen(at: position, attached: attached)
+                if !attached { recoveryItem = nil }
             case .stop: recoveryExhausted()
             }
         case .caption(let asset, let intent): await performCaptionSelection(asset, intent: intent)
@@ -545,6 +549,15 @@ final class SharedPlayerController: ObservableObject {
                 quality: quality, audioIndex: audio, subtitleIndex: subtitle, playbackId: plan.request.playbackId)
             try await attach(next, client: client, play: play, predecessor: predecessor)
         } catch is CancellationError {
+        } catch APIError.http(let status) where [401, 403, 410].contains(status) {
+            recoveryExhausted()
+        } catch APIError.refused(let status, _, _, _) where status == 410 {
+            recoveryExhausted()
+        } catch let failure as ControlTransportError where failure.code == "sharing_source_reconnecting" {
+            reconnecting = true
+            if case .retry(let delay) = SharedControlChannel.classify(failure) {
+                reopenAfter = .now.advanced(by: .milliseconds(delay))
+            }
         } catch {
             notice = "This Shared change could not start: \(error.localizedDescription)"
         }
@@ -567,13 +580,14 @@ final class SharedPlayerController: ObservableObject {
         let current = [start.height, plan.request.height, source?.height].compactMap { $0 }.first { $0 > 0 }
         guard let current else { return }
         let ladder = start.ladder ?? plan.decision.presentation.ladder ?? []
-        let indicated = event.indicatedBitrate
-        let fallback = plan.request.copy == true ? Double(source?.bitrate ?? 0)
+        let average = plan.request.copy == true ? Double(source?.bitrate ?? 0)
             : Double(ladder.first { $0.height == current }?.totalKbps ?? 0) * 1_000
-        let rate = indicated > 0 ? indicated : fallback
         let sample = sample()
-        guard let quality = Self.stepDown(height: current, streamBps: rate, downloadBps: sample.downloadBps,
-            runwayMs: sample.bufferedThroughMs - sample.positionMs, ladder: ladder) else { return }
+        let runway = sample.bufferedThroughMs - sample.positionMs
+        defer { previousRunwayMs = runway }
+        guard let quality = Self.stepDown(height: current, streamBps: average, peakBps: event.indicatedBitrate,
+            downloadBps: sample.downloadBps, runwayMs: runway, previousRunwayMs: previousRunwayMs,
+            ladder: ladder) else { return }
         pressureItem = item
         Task { [weak self, weak item] in
             guard let self, let item, self.player.currentItem === item, self.playing, !self.busy else { return }
@@ -583,10 +597,17 @@ final class SharedPlayerController: ObservableObject {
         }
     }
 
-    static func stepDown(height: Int, streamBps: Double, downloadBps: Int64?,
-                         runwayMs: Int, ladder: [QualityRung]) -> PlaybackQuality? {
-        guard runwayMs > 0, streamBps.isFinite, let downloadBps, downloadBps > 0,
-              Double(downloadBps) < streamBps else { return nil }
+    static func stepDown(height: Int, streamBps: Double, peakBps: Double = 0, downloadBps: Int64?,
+                         runwayMs: Int, previousRunwayMs: Int? = nil, ladder: [QualityRung]) -> PlaybackQuality? {
+        guard runwayMs > 0, let downloadBps, downloadBps > 0 else { return nil }
+        // BANDWIDTH can be a peak well above the sustained rate. Only use
+        // it without an average when the incumbent is losing runway too.
+        if streamBps.isFinite && streamBps > 0 {
+            guard Double(downloadBps) < streamBps else { return nil }
+        } else {
+            guard peakBps.isFinite, Double(downloadBps) < peakBps,
+                  let previousRunwayMs, runwayMs < previousRunwayMs else { return nil }
+        }
         let lower = ladder.filter { $0.height < height && $0.totalKbps > 0 &&
             PlaybackQuality(rawValue: String($0.height)) != nil }.sorted { $0.height > $1.height }
         if let rung = lower.first(where: { $0.totalKbps <= downloadBps / 1_000 }) ?? lower.last {
@@ -615,6 +636,8 @@ final class SharedPlayerController: ObservableObject {
     private func install(_ item: AVPlayerItem, at position: Int) {
         recoveryItem = nil
         pressureItem = nil
+        previousRunwayMs = nil
+        reopenAfter = nil
         delivery.attachShared(item, position: position, growing: !timeline.wholeTitle,
                               poll: { [weak self] in self?.observeSupply() }, onEnd: { [weak self, weak item] in
             guard let self, let item else { return }
@@ -632,6 +655,7 @@ final class SharedPlayerController: ObservableObject {
 
     private func recover(_ item: AVPlayerItem, kind: PlaybackStallKind) {
         guard !closing, player.currentItem === item, recoveryItem !== item else { return }
+        if let reopenAfter, ContinuousClock.now < reopenAfter { return }
         recoveryItem = item
         if preparing || source?.waitingForChange == true && preparation == nil { preemptRequested = true; source?.interruptChange() }
         Task { [weak self] in
@@ -643,10 +667,13 @@ final class SharedPlayerController: ObservableObject {
     }
 
     private func observeSupply() {
+        observeSupply(position: currentPositionMs(), status: player.timeControlStatus, now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func observeSupply(position: Int, status: AVPlayer.TimeControlStatus, now: TimeInterval) {
         guard !closing, let item = player.currentItem else { return }
-        let position = currentPositionMs()
         if let event = delivery.sampleSharedSupply(position: position, playing: playing && (!busy || preparing),
-                                       status: player.timeControlStatus) {
+                                                   status: status, now: now) {
             switch event.action {
             case .nudge: delivery.applyStallRecoveryNudge()
             case .reopen: recover(item, kind: event.kind)
