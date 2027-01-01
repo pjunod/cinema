@@ -1989,7 +1989,13 @@ pub(crate) async fn detect_spoken_language(
     let scratch = crate::subtitle_transcription::private_attempt(&root)
         .map_err(|_| failure("output_invalid"))?;
     let invocation =
-        crate::subtitle_transcription::engine_invocation(engine, scratch.path(), cancel).await?;
+        crate::subtitle_transcription::engine_invocation(engine, scratch.path(), cancel)
+            .await
+            .map_err(|error| {
+                execution
+                    .translation
+                    .attempt_error(engine, &spec.id, &job_id, error)
+            })?;
     let shader_cache = recognizer_child::shader_cache(execution.cache_root, engine).await;
     if let Some(span) = playhead_ms.and_then(|playhead| {
         head_window(clock.audio_start_samples / 16, clock.duration_ms, playhead)
@@ -2136,7 +2142,13 @@ pub(crate) async fn detect_spoken_language(
         {
             return Err(failure("artifact_changed"));
         }
-        crate::subtitle_transcription::managed_artifacts_unchanged(engine, &model)?;
+        crate::subtitle_transcription::managed_artifacts_unchanged(engine, &model).map_err(
+            |error| {
+                execution
+                    .translation
+                    .attempt_error(engine, &spec.id, &job_id, error)
+            },
+        )?;
         source.recheck(execution.store, file, cancel).await?;
         let Some(output) = output else {
             interrupted(cancel)?;

@@ -69,6 +69,9 @@ pub struct Runtime {
     maintenance_at: std::sync::atomic::AtomicI64,
 }
 const ACCELERATOR_PREFIX: &str = "accelerator_";
+/// The engine's own file is gone, replaced or could not be made ready to run.
+/// Unlike the codes [`recognizer_stage_error`] marks, no other stage has them.
+const ENGINE_FILE_CODES: [&str; 2] = ["packaged_engine_changed", "engine_staging_failed"];
 
 /// For each demoted GPU engine and model: the job and failure code that would
 /// clear it if the CPU engine reproduced them, when the failure could have
@@ -148,7 +151,8 @@ impl Runtime {
             .remove(&(engine_sha256.to_owned(), model_id.to_owned()));
     }
     /// The error of job `job_id`'s attempt on `engine`. A failure a GPU
-    /// engine's recognizer stage marked ([`recognizer_stage_error`]) takes the
+    /// engine's recognizer stage marked ([`recognizer_stage_error`]), or a GPU
+    /// engine whose file cannot be run ([`ENGINE_FILE_CODES`]), takes the
     /// engine out of use for the model; the job is retried, not failed. When
     /// the retry on the CPU engine returns the same code, the content caused
     /// it and the engine is back in use.
@@ -190,6 +194,14 @@ impl Runtime {
         job_id: &str,
         error: StoreError,
     ) -> StoreError {
+        let StoreError::Task(reason) = &error else {
+            return error;
+        };
+        let error = if ENGINE_FILE_CODES.contains(&reason.as_str()) {
+            StoreError::Task(format!("{ACCELERATOR_PREFIX}{reason}"))
+        } else {
+            error
+        };
         let StoreError::Task(reason) = &error else {
             return error;
         };
