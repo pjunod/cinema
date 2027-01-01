@@ -3520,7 +3520,7 @@ impl TranscodeManager {
             } else if self.source_identity.is_some() {
                 return Err("original cache producer has no durable source owner".into());
             }
-            let (mut child,child_job,diagnostics)=spawn(input.as_ref().map(|input|input.url()))?.into_parts();
+            let (mut child,child_job,diagnostics,_object_render)=spawn(input.as_ref().map(|input|input.url()))?.into_parts();
             let ended=self.run_part(&mut child,deadline,yield_to_offline,cancelled).await;
             if !matches!(ended,PartEnd::Finished) {
                 if let Some(pid)=child.id() {let _=crate::source_custody::signal_group(pid,crate::process_control::ProcessSignal::Terminate);}
