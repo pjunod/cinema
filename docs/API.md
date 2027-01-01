@@ -1888,6 +1888,12 @@ same form for the title's own artwork logo: a PNG with transparency, which every
 `size` keeps. The key is absent when there is none, on every other kind, and in
 every other listing.
 
+An episode has no backdrop of its own. In the rows of `GET /api/v1/hubs` and in
+`GET /api/v1/search` it may carry `show_backdrop`, a URL of the same form for
+its show's backdrop, for a page that features the episode full-width. The key
+is absent when the show has none, on every other kind, and in every other
+listing; `backdrop` stays the item's own.
+
 `GET /api/v1/items/{id}/photo` serves the thumbnail for `?size=thumb` and the
 original bytes with range support otherwise. When enrichment has not produced
 a thumbnail yet it falls through to the original, because a real image beats a

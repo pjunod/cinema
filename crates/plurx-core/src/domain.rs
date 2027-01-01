@@ -2189,6 +2189,9 @@ pub struct InProgressItem {
     /// For episodes: the season's poster, so rail cards can show the season
     /// artwork instead of a (often arbitrary) per-episode still.
     pub season_poster: Option<String>,
+    /// For episodes: the show's backdrop. An episode has no wide artwork of
+    /// its own, so a layout that fronts the page with one draws the show's.
+    pub show_backdrop: Option<String>,
     pub state: WatchState,
 }
 
@@ -2199,6 +2202,8 @@ pub struct RecentItem {
     pub show_title: Option<String>,
     /// For episodes: the season's poster (see [`InProgressItem::season_poster`]).
     pub season_poster: Option<String>,
+    /// For episodes: the show's backdrop (see [`InProgressItem::show_backdrop`]).
+    pub show_backdrop: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

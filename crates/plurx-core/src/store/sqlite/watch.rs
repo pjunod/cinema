@@ -242,24 +242,27 @@ impl WatchStore for SqliteStore {
             let mut rails = ProgressRails::default();
             let mut rows = stmt.query(params![user_id, limit])?;
             // Columns: rail, rail_key_int, rail_key_text, items…, show title,
-            // season poster, four watch columns, ord.
+            // season poster, show backdrop, four watch columns, ord.
             const ITEM_BASE: usize = 3;
             while let Some(row) = rows.next()? {
                 let item = item_from_row(row, ITEM_BASE)?;
                 let show_title = row.get(ITEM_BASE + ITEM_COL_COUNT)?;
                 let season_poster = row.get(ITEM_BASE + ITEM_COL_COUNT + 1)?;
+                let show_backdrop = row.get(ITEM_BASE + ITEM_COL_COUNT + 2)?;
                 if row.get::<_, i64>(0)? == 0 {
                     rails.continue_watching.push(InProgressItem {
                         item,
                         show_title,
-                        state: watch_from_row(row, ITEM_BASE + ITEM_COL_COUNT + 2)?,
+                        state: watch_from_row(row, ITEM_BASE + ITEM_COL_COUNT + 3)?,
                         season_poster,
+                        show_backdrop,
                     });
                 } else {
                     rails.next_up.push(RecentItem {
                         item,
                         show_title,
                         season_poster,
+                        show_backdrop,
                     });
                 }
             }
@@ -605,7 +608,7 @@ impl WatchStore for SqliteStore {
             let sql = format!(
                 "SELECT {i}, show.title,
                         w.position_ms, w.duration_ms, w.watched, w.updated_at,
-                        season.poster_path
+                        season.poster_path, show.backdrop_path
                  FROM watch_state w
                  JOIN items i ON i.id = w.item_id
                  LEFT JOIN items season
@@ -626,6 +629,7 @@ impl WatchStore for SqliteStore {
                         show_title: row.get(ITEM_COL_COUNT)?,
                         state: watch_from_row(row, ITEM_COL_COUNT + 1)?,
                         season_poster: row.get(ITEM_COL_COUNT + 5)?,
+                        show_backdrop: row.get(ITEM_COL_COUNT + 6)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -649,6 +653,7 @@ impl WatchStore for SqliteStore {
                         item: item_from_row(row, 0)?,
                         show_title: row.get(ITEM_COL_COUNT)?,
                         season_poster: row.get(ITEM_COL_COUNT + 1)?,
+                        show_backdrop: row.get(ITEM_COL_COUNT + 2)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

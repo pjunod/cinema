@@ -1906,6 +1906,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/hls-seek.test.js
 	@node --test tests/web/local-search.test.js
 	@node --test tests/web/title-logo.test.js
+	@node --test tests/web/theater-hero.test.js
 	@node --test tests/web/ui-baseline-capture-clamp.test.js
 	# The split shell is sixty-five plain scripts in one scope: the order they
 	# are served in is a load order. One reads them, one runs them.

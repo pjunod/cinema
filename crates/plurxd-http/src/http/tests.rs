@@ -21695,6 +21695,69 @@ async fn item_detail_carries_the_title_logo_when_there_is_one() {
     }
 }
 
+/// An episode has no backdrop of its own, so Home sends its show's beside it
+/// and leaves `backdrop`, which clients prefer on ordinary cards, alone.
+#[tokio::test]
+async fn home_and_search_send_an_episode_its_shows_backdrop() {
+    use plurx_core::domain::MetadataPatch;
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let (status, _) = call(
+        &app,
+        post(
+            &format!("/api/v1/items/{}/progress", seeded.ep),
+            Some(&admin),
+            json!({ "position_ms": 600_000, "duration_ms": 6_000_000 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let card = |body: &Value, row: &str, id: i64| {
+        body[row]
+            .as_array()
+            .expect("row")
+            .iter()
+            .find(|card| card["id"] == id)
+            .unwrap_or_else(|| panic!("item {id} is in {row}: {body}"))
+            .clone()
+    };
+    let (_, hubs) = call(&app, get("/api/v1/hubs", Some(&admin))).await;
+    let episode = card(&hubs, "continue_watching", seeded.ep);
+    assert!(episode.get("show_backdrop").is_none(), "{episode}");
+
+    for (id, file) in [
+        (seeded.show, "show-wide.jpg"),
+        (seeded.movie, "movie-wide.jpg"),
+    ] {
+        state
+            .store
+            .apply_metadata(
+                id,
+                &MetadataPatch {
+                    backdrop_path: Some(file.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("backdrop");
+    }
+    let (_, hubs) = call(&app, get("/api/v1/hubs", Some(&admin))).await;
+    for row in ["continue_watching", "recently_added"] {
+        let episode = card(&hubs, row, seeded.ep);
+        assert_eq!(
+            episode["show_backdrop"],
+            format!("/api/v1/images/show-wide.jpg?v={}", episode["updated_at"]),
+            "{row}"
+        );
+        assert!(episode["backdrop"].is_null(), "{row}: {episode}");
+    }
+    let movie = card(&hubs, "recently_added", seeded.movie);
+    assert!(movie.get("show_backdrop").is_none(), "{movie}");
+}
+
 #[tokio::test]
 async fn item_detail_reports_policy_defaults_and_language_match_states() {
     use plurx_core::domain::{AudioStream, ProbeResult, SubtitleStream};
