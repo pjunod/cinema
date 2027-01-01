@@ -87,6 +87,7 @@ class SettingsStore(private val context: Context) {
         val LIVE_TV_GUIDE_EXPANDED = booleanPreferencesKey("live_tv_guide_expanded")
         val PREPARED_REPLACEMENT = booleanPreferencesKey("prepared_replacement")
         val CLOSE_BEHAVIOUR = stringPreferencesKey("close_behaviour")
+        val TABLET_NAVIGATION = stringPreferencesKey("tablet_navigation")
         val BEDSIDE_ON_TENT = booleanPreferencesKey("bedside_on_tent")
         val NEARBY_SIGN_IN = booleanPreferencesKey("nearby_sign_in")
         val NEARBY_SIGN_IN_MUTED_UNTIL = longPreferencesKey("nearby_sign_in_muted_until")
@@ -128,6 +129,7 @@ class SettingsStore(private val context: Context) {
                 offlineNetwork = OfflineNetwork.fromStorage(p[Keys.OFFLINE_NETWORK]),
                 preparedReplacement = p[Keys.PREPARED_REPLACEMENT] ?: true,
                 closeBehaviour = CloseBehaviour.fromStorage(p[Keys.CLOSE_BEHAVIOUR]),
+                tabletNavigation = TabletNavigation.fromStorage(p[Keys.TABLET_NAVIGATION]),
                 bedsideOnTent = p[Keys.BEDSIDE_ON_TENT] ?: false,
                 nearbySignIn = p[Keys.NEARBY_SIGN_IN] ?: true,
             ),
@@ -325,6 +327,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.OFFLINE_NETWORK] = value.offlineNetwork.storageValue
             p[Keys.PREPARED_REPLACEMENT] = value.preparedReplacement
             p[Keys.CLOSE_BEHAVIOUR] = value.closeBehaviour.storageValue
+            p[Keys.TABLET_NAVIGATION] = value.tabletNavigation.storageValue
             p[Keys.BEDSIDE_ON_TENT] = value.bedsideOnTent
             p[Keys.NEARBY_SIGN_IN] = value.nearbySignIn
         }

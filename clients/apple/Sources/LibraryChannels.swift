@@ -466,6 +466,8 @@ final class LibraryChannelPlayerController: ObservableObject {
             let oldSession = sessionId
             sessionId = started.playback.sessionId
             if let oldSession { await model.endHlsSession(oldSession) }
+            // Stopped or tuned again meanwhile, and that has the new session to end.
+            guard expected == tuneSequence else { return }
             resolved = occurrence
             watching = channel
             title = programmes.first(where: {
@@ -628,7 +630,7 @@ final class LibraryChannelPlayerController: ObservableObject {
         player.pause()
         playbackControl.end()
         player.replaceCurrentItem(with: nil)
-        if let sessionId, let model { await model.endHlsSession(sessionId) }
+        let ended = sessionId
         sessionId = nil
         watching = nil
         resolved = nil
@@ -643,6 +645,9 @@ final class LibraryChannelPlayerController: ObservableObject {
             options: .notifyOthersOnDeactivation
         )
         #endif
+        // Last, with nothing written after it: a join asked for while the
+        // server answers has the player to itself.
+        if let ended, let model { await model.endHlsSession(ended) }
     }
 
     private func startAudioSessionObservation() {
@@ -952,7 +957,7 @@ struct LibraryChannelsView: View {
     @State private var returnsToFullscreen = false
     private var encore: EncoreChannelsState { encoreState ?? ownEncoreState }
     #if os(iOS)
-    /// Live TV's views, which Encore's phone page draws under the picture.
+    /// Live TV's views, which Encore's page draws in their place.
     var switcher: AnyView?
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
@@ -1102,9 +1107,21 @@ struct LibraryChannelsView: View {
                     if let next = afterFullscreen { afterFullscreen = nil; next() } else { encoreReturn += 1 }
                     #else
                     if let next = afterFullscreen { afterFullscreen = nil; next() }
+                    // Still wanted, so it was not closed: its page was taken
+                    // away under it, and nothing is left to stop the channel.
+                    else if fullscreen { Task { await encore.stop(controller: controller) } }
                     #endif
                 }
                 .diagnosticReportHost(owner: "channel-player")
+                #if os(iOS)
+                // Channels switched off on the server. A tab that goes keeps
+                // its page for as long as full screen covers it.
+                .onChange(of: model.features.libraryChannels) { _, offered in
+                    guard !offered else { return }
+                    fullscreen = false
+                    Task { await encore.stop(controller: controller) }
+                }
+                #endif
 
         }
         .onAppear { channelNavigation.setOrder(scope: "library-channels", keys: encoreLayout ? [] : ["channel:layout"], columns: 1) }
@@ -1236,7 +1253,11 @@ struct LibraryChannelsView: View {
 
     /// The title's own page. Channels stops as the page takes its place.
     private func openTitle(_ itemId: Int) {
-        let open = { channelNavigation.navigate(to: .item(itemId)) }
+        leavingFullscreen { channelNavigation.navigate(to: .item(itemId)) }
+    }
+
+    /// Nothing opens under full screen, so it closes first.
+    private func leavingFullscreen(_ open: @escaping () -> Void) {
         if fullscreen { afterFullscreen = open; fullscreen = false } else { open() }
     }
 
@@ -1247,13 +1268,13 @@ struct LibraryChannelsView: View {
         EncoreChannelTouchPlayer(
             pictureInPicture: channelPictureInPicture, captions: channelCaptions, muted: channelMuted,
             toggleMute: { channelMuted.toggle(); controller.player.isMuted = channelMuted },
-            watchFromStart: watchFromStart, openTitle: openTitle)
+            watchFromStart: watchFromStart, openTitle: openTitle, edit: { channel in leavingFullscreen { editing = channel } })
     }
 
     private var encoreTouchPage: some View {
         EncoreChannelsTouchPage(state: encore, controller: controller, captions: channelCaptions,
                                 pictureInPicture: channelPictureInPicture, fullscreen: $fullscreen, player: touchPlayer,
-                                embedded: embedded, switcher: switcher, newChannel: { creating = true }, edit: { editing = $0 })
+                                embedded: embedded, switcher: switcher, newChannel: { creating = true })
     }
     #endif
 

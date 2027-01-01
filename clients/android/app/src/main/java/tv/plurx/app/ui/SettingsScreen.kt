@@ -227,6 +227,7 @@ fun SettingsScreen(
         val appearance: @Composable () -> Unit = {
             SettingsSection("Appearance", "Theme and room brightness are independent, matching the web viewer.") {
                 ChoicePicker("Layout", preferences.layout, tv.plurx.app.data.ViewerLayout.entries, { it.label }, vm::setLayout)
+                if (tabletNavigationOffered(preferences.layout)) ChoicePicker("Navigation", preferences.tabletNavigation, tv.plurx.app.data.TabletNavigation.entries, { it.label }, vm::setTabletNavigation)
                 ChoicePicker("Theme", preferences.theme, ThemeId.entries, { it.label }, vm::setTheme)
                 ChoicePicker("Appearance", preferences.appearance, Appearance.entries, { it.label }, vm::setAppearance)
                 ChoicePicker("Poster size", preferences.posterSize, PosterSize.entries, { it.label }, vm::setPosterSize)

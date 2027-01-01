@@ -418,7 +418,7 @@ test_anchor = "func testAJoinThePlayerMadeByItselfFailsInThePicturesPlace()"
 id = "apple.channel-retry-is-the-main-action"
 commits = ["054762f288f909168d82634715211afe6796e3bc"]
 source = "clients/apple/Sources/EncoreChannelsTouch.swift"
-source_anchor = "control(\"channel-retry\", \"Try again\", \"arrow.clockwise\", primary: true, stacked: false)"
+source_anchor = "{ Task { await state.watch(failure.channel, controller: controller) } }\n                .button(EncoreLiveTouchActionStyle(primary: true))"
 test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
 test_anchor = "func testAProgrammeThatCannotPlay()"
 
@@ -436,7 +436,7 @@ test_anchor = "func testTryAgainHeldFromABusyPageStillAsksOnceThePageIsReady()"
 id = "apple.phone-channel-guide-under-more"
 commits = ["935b6f1b2309d2b4d727cbfd1afc9a18f835abc4"]
 source = "clients/apple/Sources/EncoreChannelsTouch.swift"
-source_anchor = "private var guideInMore: Bool { embedded }"
+source_anchor = "guideOpen: embedded ? guideOpen : nil"
 test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
 test_anchor = "func testChannels()"
 

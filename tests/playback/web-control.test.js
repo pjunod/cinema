@@ -4560,7 +4560,7 @@ async function main() {
         shippedSource("resumePreparedIncumbentLoad"),
         shippedSource("notePreparedMetadata"), shippedSource("preparedBufferedThroughMs"),
         shippedConst("PREPARED_ALIGN_SEEK_MS"), shippedConst("PREPARED_ALIGN_ATTEMPTS"),
-        shippedConst("PREPARED_CHASE_ATTEMPTS"), shippedConst("PREPARED_CHASE_LEAD_MS"),
+        shippedConst("PREPARED_CHASE_ATTEMPTS"), shippedConst("PREPARED_CHASE_LEAD_MS"), shippedConst("PREPARED_DISPLAY_CLOCK_MS"),
         shippedSource("preparedSuccessorBehind"), shippedSource("preparedChaseTargetSec"),
         shippedSource("preparedChaseIncumbent"),
         shippedSource("notePreparedBuffer"), shippedSource("preparedClockAlignmentSlackMs"), shippedSource("commitPreparedReplacement"),
@@ -4569,6 +4569,7 @@ async function main() {
         // blank element in front of the viewer.
         shippedSource("alignPreparedReplacement"), shippedSource("holdPreparedNativeSuccessor"), shippedSource("preparedAlignSeek"),
         shippedSource("preparedAlignedBuffered"), shippedSource("preparedFrameCadence"),
+        shippedSource("preparedFramesShareDisplayClock"), shippedSource("preparedFrameDueMs"),
         shippedSource("preparedFrameOffsetSeconds"), shippedSource("preparedFramesMeet"),
         shippedSource("exposePreparedReplacementAtFrame"),
         shippedSource("preparedDecodedFrameCount"), shippedSource("exposePreparedReplacementAfterDecodedFrames"),
@@ -8232,20 +8233,21 @@ test("Shared visible commit refusal reopens once and ends both old sessions even
 });
 
 test("prepared frame boundary uses decoded cadence and playback-rate display projection",()=>{
-  const scope=new Function([shippedSource("preparedFrameCadence"),shippedSource("preparedFrameOffsetSeconds"),
+  const scope=new Function([shippedConst("PREPARED_DISPLAY_CLOCK_MS"),shippedSource("preparedFrameCadence"),
+    shippedSource("preparedFramesShareDisplayClock"), shippedSource("preparedFrameDueMs"),shippedSource("preparedFrameOffsetSeconds"),
     shippedSource("preparedFramesMeet"),
     "return {cadence:preparedFrameCadence,meet:preparedFramesMeet};"].join("\n"));
   const {cadence,meet}=scope();
   const interval=cadence({mediaTime:8,presentedFrames:10},{mediaTime:8.125,presentedFrames:13});
   assert.ok(Math.abs(interval-1/24)<1e-9,"dropped callbacks retain one-frame cadence");
-  const current={filmSeconds:10,displayMs:1000};
-  assert.equal(meet(current,{filmSeconds:9.96,displayMs:1000},interval,1),true);
-  assert.equal(meet(current,{filmSeconds:9.9,displayMs:1000},interval,1),false,
+  const current={filmSeconds:10,displayMs:1000,callbackMs:1000};
+  assert.equal(meet(current,{filmSeconds:9.96,displayMs:1000,callbackMs:1000},interval,1),true);
+  assert.equal(meet(current,{filmSeconds:9.9,displayMs:1000,callbackMs:1000},interval,1),false,
     "a picture inside the former 250ms allowance is still stale");
-  assert.equal(meet(current,{filmSeconds:9.8,displayMs:900},interval,2),true);
-  assert.equal(meet(current,{filmSeconds:9.8,displayMs:900},interval,0.5),false);
+  assert.equal(meet(current,{filmSeconds:9.8,displayMs:900,callbackMs:900},interval,2),true);
+  assert.equal(meet(current,{filmSeconds:9.8,displayMs:900,callbackMs:900},interval,0.5),false);
   assert.equal(cadence({mediaTime:8,presentedFrames:10},{mediaTime:7,presentedFrames:11}),null);
-  assert.equal(meet(current,{filmSeconds:10,displayMs:1000},null,1),false);
+  assert.equal(meet(current,{filmSeconds:10,displayMs:1000,callbackMs:1000},null,1),false);
 });
 
 
