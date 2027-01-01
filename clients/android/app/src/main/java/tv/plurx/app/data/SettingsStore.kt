@@ -296,7 +296,7 @@ class SettingsStore(private val context: Context) {
     val liveTvGuideExpanded: Flow<Boolean> = context.dataStore.data.map { it[Keys.LIVE_TV_GUIDE_EXPANDED] ?: false }
 
     suspend fun saveLiveTvGuideExpanded(expanded: Boolean) {
-        context.dataStore.edit { it[Keys.LIVE_TV_GUIDE_EXPANDED] = expanded }
+        edit { it[Keys.LIVE_TV_GUIDE_EXPANDED] = expanded }
     }
 
     /** When "Not me" on the nearby sign-in card stops hiding it. */
