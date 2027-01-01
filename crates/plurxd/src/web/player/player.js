@@ -611,8 +611,7 @@ function completeHlsStartup(player){
 function configureHlsStartupDeadline(player,graceMs){
   const episode=player&&player.hlsStartup;
   if(!episode||!hlsStartupCurrent(player,episode)||['presenting','observation_unavailable'].includes(episode.state)) return;
-  const grace=sharedPlaybackActive(player)?SHARED_RECOVERY_MS:
-    Number(graceMs)||PlaybackPolicy.HLS_STARTUP.cold_deadline_ms;
+  const grace=Number(graceMs)||PlaybackPolicy.HLS_STARTUP.cold_deadline_ms;
   episode.deadlineMs=Math.min(episode.deadlineMs,performance.now()+grace);
   if(episode.transport==='native') armNativeHlsDeadline(player,episode);
   episode.pausedSeek?.armDeadline?.();
@@ -1168,7 +1167,17 @@ function showSharedRecovery(p,channel,waiting){
     host.append(banner);
     p.sharedRecovery=state={attachment:p.mediaAttachment,banner,channels:new Map()};
   }
-  if(!state.channels.has(channel)) state.channels.set(channel,performance.now());
+  if(state.channels.has(channel)) return;
+  const since=performance.now();
+  state.channels.set(channel,since);
+  // Only a Receiver-confirmed outage may extend a cold or seek startup.
+  // Repeated replies for this channel cannot refresh the original bound.
+  const episode=p.hlsStartup;
+  if(channel!=="control"&&episode?.state==="active"&&episode.mediaAttachment===p.mediaAttachment){
+    episode.deadlineMs=Math.max(episode.deadlineMs,since+SHARED_RECOVERY_MS);
+    if(episode.transport==="native") armNativeHlsDeadline(p,episode);
+    episode.pausedSeek?.armDeadline?.();
+  }
 }
 function endSharedPlayback(p){
   if(PLAYER!==p||playbackAttemptTerminallyStopped(p)) return;
@@ -1188,8 +1197,11 @@ function finishSharedOutage(p){
   raisePlaybackSurface("decoder_failed",{player_stopped:true,title,actions:["close","retry"]});
 }
 function setSharedMediaBudget(xhr,url){
-  if(new URL(url,location.href).origin===location.origin)
-    xhr.setRequestHeader("x-plurx-budget-ms",String(SHARED_FIRST_BYTE_MS-2000));
+  if(new URL(url,location.href).origin!==location.origin) return;
+  // Without an authorization header the stock loader opens the XHR
+  // inside openAndSendXhr. Open it here before declaring our budget.
+  if(xhr.readyState===0) xhr.open("GET",url,true);
+  xhr.setRequestHeader("x-plurx-budget-ms",String(SHARED_FIRST_BYTE_MS-2000));
 }
 // hls.js owns cancellation, dispatch and the outstanding fragment. Give its
 // XHR retry scheduler the Receiver's interval before hls.js discards the body
@@ -1490,7 +1502,7 @@ function hlsStartupEpisode(attachedPlayer,attachment,playlistUrl,startAt,transpo
     startAt:Math.max(0,Number(startAt)||0),hls:null,state:'active',
     manifestState:'unknown',levelState:'unknown',mediaLoaded:false,decoderFailed:false,
     startedAt:performance.now(),
-    deadlineMs:performance.now()+(sharedPlaybackActive(attachedPlayer)?SHARED_RECOVERY_MS:PlaybackPolicy.HLS_STARTUP.cold_deadline_ms),
+    deadlineMs:performance.now()+PlaybackPolicy.HLS_STARTUP.cold_deadline_ms,
     dispatches:0,loaders:new Set(),latestFailure:null,
     intentGeneration:attachedPlayer.controlIntentGeneration||0,
     evidenceOrdinal:0,establishedSuspension:null,

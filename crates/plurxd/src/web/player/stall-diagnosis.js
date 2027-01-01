@@ -961,7 +961,6 @@ async function switchAutoCandidate(p,v,current,decision){
 // file is already open on the server, so 20s of nothing is already wrong.
 function armStall(fromSec, graceMs){
   clearStall(); if(!PLAYER||PLAYER.playPermissionDenied) return;
-  if(sharedPlaybackActive(PLAYER)) graceMs=SHARED_RECOVERY_MS;
   configureHlsStartupDeadline(PLAYER,graceMs||PlaybackPolicy.HLS_STARTUP.cold_deadline_ms);
   if(PLAYER.samplingStopped) armPlaybackSampling(document.getElementById("video"),PLAYER);
   PLAYER.stallFrom=(fromSec!=null)?fromSec:pbPosSec();

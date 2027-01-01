@@ -1,6 +1,6 @@
 "use strict";
-// Exercise the shipped control, Auto and media owners in a browser. Only the
-// receiver, film clock and decoder are synthetic.
+// Exercise the shipped control, Auto and media owners in a browser.
+// The live HLS case runs both decoders against a synthetic Receiver.
 const {test,after}=require("node:test");
 const assert=require("node:assert/strict");
 const path=require("node:path");
@@ -65,12 +65,12 @@ async function recoveryProof(page,theme){
   }finally{await spec.close();}
 }
 
-async function player(t){
+async function player(t,origin="https://viewer.test/"){
   const page=await (await browser).newPage({viewport:{width:510,height:300}});
   t.after(()=>page.close());
-  await page.route("https://viewer.test/",route=>route.fulfill({contentType:"text/html",
-    body:'<div class="player" id="player"><video id="video"></video></div>'}));
-  await page.goto("https://viewer.test/");
+  await page.route(origin,route=>route.fulfill({contentType:"text/html",
+    body:'<div class="player" id="player"><video id="video" muted playsinline></video></div>'}));
+  await page.goto(origin);
   const errors=[];
   page.on("pageerror",error=>errors.push(error.message));
   t.after(()=>assert.deepEqual(errors,[]));
@@ -94,7 +94,7 @@ async function player(t){
       return episode;
     }
     var video=document.getElementById("video");
-    Object.defineProperties(video,{videoHeight:{value:1080},paused:{value:false},readyState:{value:4}});
+    if(location.hostname==="viewer.test") Object.defineProperties(video,{videoHeight:{value:1080},paused:{value:false},readyState:{value:4}});
     function hasPendingPlaybackOpen(){return false}
     function playbackContext(){return {}}
     function clientLog(){}
@@ -157,6 +157,12 @@ test("shared Auto stages a height while a copy still has buffer",async t=>{
     PLAYER.abr.qualityPressureTransfer=pressure;
     PLAYER.healthObservedAt=now;
     await autoControllerTick();
+    const state=PLAYER.prepared;
+    state.sharedContext={...PLAYER.fileContext};
+    state.selection={height:480};
+    if(preparedQualityProofReady(PLAYER,state)) throw new Error("wrong shared height accepted");
+    state.selection.height=720;
+    if(!preparedQualityProofReady(PLAYER,state)) throw new Error("requested shared height blocked");
     if(!PLAYER.abr.switching||PLAYER.directedChange?.commitTimer!=null)
       throw new Error("a second timer owns the dated offer");
     return asks;
@@ -210,7 +216,7 @@ async function segment(page,delay=20000,terminal=false){
   return requests;
 }
 
-test("typed 20 second outage plays through without replacing the attachment",async t=>{
+test("typed retry honors the exact delay and clears the banner",async t=>{
   const page=await player(t);
   await page.clock.install();
   await page.clock.pauseAt(new Date(Date.now()+2000));
@@ -306,4 +312,186 @@ test("control replays one sequence after B's delay and stops on retirement",asyn
   assert.deepEqual(result.requests,[[1,38000],[1,38000],[2,38000]]);
   assert.deepEqual(result.delays,[40000,20000,40000,250,40000]);
   assert.equal(result.stopped,true);
+});
+
+// Generate finite, silent VODs locally. Body shaping happens below HTTP, so
+// both HLS pipelines use real XHR progress, MSE appends and decoded frames.
+async function films(t){
+  const fs=require("node:fs"),http=require("node:http");
+  const target=path.resolve(__dirname,"../../target");
+  fs.mkdirSync(target,{recursive:true});
+  const dir=fs.mkdtempSync(path.join(target,"shared-hls-"));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const files=new Map();
+  for(const [name,size,seconds] of [["active","960x540",46],["spare","426x240",14]]){
+    require("node:child_process").execFileSync("ffmpeg",["-nostdin","-v","error","-f","lavfi","-i",
+      "testsrc2=s="+size+":r=8:d="+seconds,"-an","-c:v","libx264","-threads","2","-preset","ultrafast",
+      "-pix_fmt","yuv420p","-g","16","-sc_threshold","0","-f","hls","-hls_time","2",
+      "-hls_playlist_type","vod",path.join(dir,name+".m3u8")]);
+  }
+  for(const file of fs.readdirSync(dir)) files.set("/"+file,fs.readFileSync(path.join(dir,file)));
+  const requests=[];
+  const server=http.createServer(async(req,res)=>{
+    const filename=req.url.replace(/^\/api\/v1\/hls\/spare\//,"/").replace("/index.m3u8","/spare.m3u8");
+    const body=files.get(filename);
+    if(!body){res.writeHead(404);res.end();return;}
+    const manifest=req.url.endsWith(".m3u8");
+    const headers={"Content-Type":manifest?"application/vnd.apple.mpegurl":"video/mp2t",
+      "Content-Length":body.length,"Cache-Control":"no-store","X-Plurx-Producer-Paced":"0"};
+    if(req.url==="/active18.ts"){
+      requests.push(Date.now());
+      if(requests.length===1){
+        res.writeHead(503,{"Content-Type":"application/json","Retry-After":"20"});
+        res.end(JSON.stringify({code:"sharing_source_reconnecting",retry_after_ms:20000}));
+        return;
+      }
+    }
+    res.writeHead(200,headers);
+    if(req.url==="/active19.ts"){
+      // Deliver this two-second fragment over six seconds.
+      for(let part=0;part<30&&!res.destroyed;part++){
+        res.write(body.subarray(Math.floor(part*body.length/30),Math.floor((part+1)*body.length/30)));
+        await new Promise(resolve=>setTimeout(resolve,200));
+      }
+    }else res.write(body);
+    res.end();
+  });
+  await new Promise((resolve,reject)=>server.once("error",reject).listen(0,"127.0.0.1",resolve));
+  t.after(()=>{server.close();server.closeAllConnections();});
+  return {origin:"http://127.0.0.1:"+server.address().port+"/",requests};
+}
+
+test("live HLS survives 20 seconds offline and stages a lower stream on a slow link",
+  {timeout:60000},async t=>{
+  const {origin,requests}=await films(t);
+  const page=await player(t,origin);
+  for(const file of ["measurements.js","decode-margin.js","video-frames.js"])
+    await page.addScriptTag({path:path.join(web,"player",file)});
+  await page.evaluate(()=>{
+    const p=PLAYER,episode=attachmentEpisode();
+    window.incumbent=p.mediaAttachment;
+    p.ladder=[{height:240,total_kbps:240}];
+    p.curSub=-1;
+    window.discoverQualityControl=async()=>{};
+    window.qualityControlSupported=()=>false;
+    window.pollSessionHealth=async()=>{p.healthObservedAt=performance.now();};
+    window.waits=[];
+    window.clientLog=row=>{if(row.level==="warn")fatalErrors.push(row.message);};
+    window.fatalErrors=[];
+    // The synthetic receiver returns an offer for the requested height.
+    // Let the normal waiter confirm that the preparation was actually built.
+    window.SHARED_DECISION={successor:(context,offer)=>({...context,session_id:offer.session_id})};
+    p.controlReporter={bootstrap:{generation:"test",control_epoch:1},notify(){
+      if(p.controlAcknowledgements?.some(row=>row.state==="buffer_ready")){
+        window.staged={successor:preparedVideoElement().videoHeight,runway:bufferRunway(video),
+          attached:p.mediaAttachment===incumbent&&!video.paused};
+      }
+      if(!p.directedChange||p.prepared||window.ask) return true;
+      window.ask={quality:playbackControlSelection(p).quality,runway:bufferRunway(video),
+        rate:p.abr.qualityPressureTransfer};
+      setTimeout(()=>{
+        const waiter=p.controlWaiters.find(row=>row.kind==="offer");
+        const action={type:PlurxPlaybackControl.PREPARE_ACTION_TAG,action_id:crypto.randomUUID(),
+          session_id:"spare",playlist_url:"/api/v1/hls/spare/index.m3u8",
+          media_origin_ms:Math.floor(video.currentTime*1000),expires_in_ms:45000,
+          effective_selection:{height:ask.quality.height,codec:"server_selected",quality_auto:true,audio_offset_ms:0}};
+        settlePreparedOfferWaiter(p,waiter,true,{action},null);
+        const clock=new PlurxPlaybackControl.ElapsedClock();
+        handlePreparedReplacementAction(p,action,{clock,sent:{elapsed:clock.sample(),epoch:clock.epoch}});
+      },0);
+      return true;
+    }};
+    const hls=new Hls({loader:createHlsStartupLoader(Hls.DefaultConfig.loader,episode),
+      ...sharedHlsLoadPolicies(),enableWorker:false,maxBufferLength:40,maxMaxBufferLength:42});
+    p.hls=episode.hls=hls;
+    hls.on(Hls.Events.ERROR,(_,error)=>{fatalErrors.push([error.details,error.error?.message]);});
+    hls.loadSource(location.href+"active.m3u8");
+    hls.attachMedia(video);
+    video.muted=true;
+    video.play().catch(e=>fatalErrors.push(e.message));
+  });
+  await page.getByRole("status").waitFor({timeout:12000}).catch(async err=>{
+    console.log(await page.evaluate(()=>[video.currentTime,video.error?.message,PLAYER.hls?.url,fatalErrors]));
+    throw err;
+  });
+  await page.waitForFunction(()=>video.currentTime>0.25&&bufferRunway(video)>25);
+  const start=await page.evaluate(()=>{
+    video.addEventListener("waiting",()=>waits.push(video.currentTime));
+    return {position:video.currentTime,runway:bufferRunway(video)};
+  });
+  assert.ok(start.runway>25);
+  await page.getByRole("status").waitFor({state:"detached",timeout:30000});
+  assert.equal(requests.length,2);
+  assert.ok(requests[1]-requests[0]>=19900);
+  assert.ok(await page.evaluate(()=>video.currentTime)-start.position>18);
+  await page.waitForFunction(()=>window.staged,null,{timeout:9500}).catch(async err=>{
+    console.log(await page.evaluate(()=>[window.ask,PLAYER.directedChange?.outcome,PLAYER.prepared?.state,fatalErrors]));
+    throw err;
+  });
+  const result=await page.evaluate(()=>{
+    const evidence={quality:ask.quality,pressure:ask.rate.bps<ask.rate.mediaBps,runway:ask.runway,
+      playing:staged.attached&&staged.runway>0,successor:staged.successor,waits,fatalErrors};
+    PLAYER.hls.destroy();
+    PLAYER.prepared?.hls?.destroy();
+    return evidence;
+  });
+  assert.deepEqual(result.quality,{mode:"auto",height:240});
+  assert.ok(result.pressure&&result.runway>0&&result.playing);
+  assert.equal(result.successor,240);
+  assert.deepEqual(result.waits,[]);
+  assert.deepEqual(result.fatalErrors,[]);
+});
+
+test("uncommitted spare replies cannot end, start or clear incumbent recovery",async t=>{
+  const page=await player(t);
+  const result=await page.evaluate(()=>{
+    const p=PLAYER;
+    const state={hls:{},sessionId:"spare",sharedContext:{...p.fileContext}};
+    // Include the reversible session swap, before the Receiver accepts it.
+    p.sessionId=state.sessionId;
+    p.hls=state.hls;
+    const delivered=[];
+    const Loader=createPreparedHlsLoader(class {
+      readystatechange(){delivered.push(this.loader.status);}
+    },p,state);
+    const loader=new Loader();
+    loader.stats={aborted:false};
+    loader.callbacks={};
+    loader.context={frag:{}};
+    function reply(status,code){
+      loader.loader={status,readyState:4,responseText:JSON.stringify({code}),getResponseHeader:()=>null};
+      loader.readystatechange();
+    }
+    reply(503,"sharing_source_reconnecting");
+    if(p.sharedRecovery) throw new Error("the spare raised the incumbent banner");
+    showSharedRecovery(p,"media",true);
+    const original=p.sharedRecovery;
+    state.hlsAdopted=true;
+    reply(200);
+    reply(410,"session_ended");
+    if(p.sharedRecovery!==original||p.sessionTerminal||window.result) throw new Error("incumbent lost");
+    p.fileContext=state.sharedContext;
+    reply(200);
+    return {delivered,cleared:!p.sharedRecovery};
+  });
+  assert.deepEqual(result,{delivered:[503,200,410,200],cleared:true});
+});
+
+test("only a typed outage extends the shared startup deadline",async t=>{
+  const page=await player(t);
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now()+1000));
+  const budgets=await page.evaluate(()=>{
+    const episode=attachmentEpisode();
+    episode.mediaAttachment=PLAYER.mediaAttachment;
+    episode.state="active";
+    episode.deadlineMs=performance.now()+PlaybackPolicy.HLS_STARTUP.cold_deadline_ms;
+    const delays=[];
+    window.setTimeout=(fn,ms)=>delays.push(ms);
+    armStall(0,12000);
+    const initial=episode.deadlineMs-performance.now();
+    showSharedRecovery(PLAYER,"media",true);
+    return [delays[0],initial,episode.deadlineMs-performance.now()];
+  });
+  assert.deepEqual(budgets,[12000,12000,60000]);
 });

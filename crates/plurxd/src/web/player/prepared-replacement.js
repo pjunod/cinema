@@ -884,7 +884,11 @@ function attachedPreparedHls(p,state){
 function createPreparedHlsLoader(StockLoader,p,state){
   return class PlurxPreparedLoader extends StockLoader{
     readystatechange(){
-      if(this.loader?.readyState===4&&sharedPlaybackActive(p)&&attachedPreparedHls(p,state)
+      // The staging owns its own network failures until the session and
+      // delivered file context are both authoritative. In particular a
+      // retired spare cannot stop, or clear an outage on, the incumbent.
+      if(this.loader?.readyState===4&&state.hlsAdopted&&state.sharedContext
+        &&p.fileContext===state.sharedContext&&attachedPreparedHls(p,state)
         &&sharedMediaReply(this,p,this.loader)) return;
       return super.readystatechange();
     }
@@ -1045,7 +1049,12 @@ function preparedBufferedThroughMs(state,spare){
   return null;
 }
 function preparedQualityProofReady(p,state){
-  const id=p.directedChange?.autoMove?.candidateId;
+  const move=p.directedChange?.autoMove, id=move?.candidateId;
+  // A shared height offer has already been bound to its successor by
+  // preparedSharedSuccessor. It has no local candidate or transfer receipt.
+  // Verify the requested rung at both readiness and exposure.
+  if(state.sharedContext&&!id&&move?.to>0)
+    return preparedState(p)===state&&!state.selection?.candidate_id&&state.selection?.height===move.to;
   if(!id||state.selection?.candidate_id!==id) return false;
   const candidate=(p.qualityCandidates||[]).find(row=>row.id===id);
   const now=performance.now(), proof=state.qualityTransfer;
