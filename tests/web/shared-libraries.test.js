@@ -449,3 +449,56 @@ test("a Shared play begun on its page takes that page's slot and never the local
   assert.equal(vm.runInContext('watchPrepare("120",{}).page===WATCH_ITEM_PAGE&&WATCH.mode',local),"slot");
   assert.deepEqual(Array.from(local.calls),["local"]);
 });
+
+test("shared grid shows the available resolution from import facts without a title request",()=>{
+ const {context:c,requests}=harness();
+ c.resLabel=(_,h)=>c.sharedHeight(h);
+ const share={effective:{max_height:1080,allow_hdr:false},source_limits:{}};
+ assert.equal(c.sharedGridBadge({dynamic_range:"sdr"},2160,share),"4K → 1080p");
+ assert.equal(c.sharedGridBadge({dynamic_range:"hdr10"},2160,share),"4K → 1080p SDR");
+ assert.equal(c.sharedGridBadge({dynamic_range:"sdr"},720,share),"720p");
+ assert.equal(c.sharedGridBadge({},2160,{source_limits:"unknown"}),"4K");
+ assert.equal(requests.length,0);
+});
+
+test("shared decision attributes the conversion and an original override is offered only for link fit",()=>{
+ const {context:c}=harness();
+ // Decision projections from the C5 fixtures, including absence of a sample.
+ const decisions={
+  original:{"limits":{"effective":{},"bound_by":{},"reduced":[]},"fit":{"measured":true,"link_kbps":84000,"delivered_kbps":52000,"original_kbps":52000,"link_bound":false,"original_fits":true}},
+  limited:{"limits":{"effective":{"max_height":1080,"max_bitrate_kbps":20000,"allow_hdr":true,"allow_dolby_vision":false,"allow_dv_processing":false,"when_over_limit":"convert","max_streams":4},"bound_by":{"max_height":"source","max_bitrate_kbps":"source","allow_dolby_vision":"source","allow_dv_processing":"source"},"reduced":["resolution","bitrate","dolby_vision"]},"fit":{"measured":true,"link_kbps":38000,"delivered_kbps":12000,"original_kbps":78000,"link_bound":false,"original_fits":false}},
+  link_bound:{"limits":{"effective":{},"bound_by":{},"reduced":[]},"fit":{"measured":true,"link_kbps":38000,"delivered_kbps":25000,"original_kbps":66000,"link_bound":true,"original_fits":false}},
+  not_offered:{"code":"sharing_limits_not_offered"},
+  unmeasured:{"limits":{"effective":{},"bound_by":{},"reduced":[]},"fit":{"measured":false,"link_kbps":null,"delivered_kbps":9000,"original_kbps":9000,"link_bound":false,"original_fits":null}}
+ };
+ const render=(key,source)=>c.sharedPlanHtml(c.sharedLimitPlan({...decisions[key],source:{height:2160,dynamic_range:"dv"},
+   method:key==="original"?"direct_play":"transcode"},source));
+ assert.match(render("original","Rob"),/Plays as the original/);
+ const capped=render("limited","<img>");
+ assert.match(capped,/Limited by &lt;img>/);
+ assert.match(capped,/1080p/);
+ assert.doesNotMatch(capped,/data-original|<img>/);
+ assert.match(render("link_bound","Tom"),/data-original/);
+ assert.match(render("unmeasured","Rob"),/not measured yet/);
+ assert.match(c.sharedRefusalHtml(decisions.not_offered.code,"Dana"),/Ask Dana/);
+ assert.match(c.sharedRefusalHtml("sharing_decision_busy","Dana"),/check right now/);
+});
+
+test("preview uses the selected context without launching and ignores a retired page",async()=>{
+ const {context:c,capture}=harness();
+ const context={source_file_id:"11"},calls=[];
+ const target={isConnected:true,innerHTML:"Checking",querySelector:()=>null};
+ const mount={querySelector:()=>target};
+ c.SHARED_DECISION={details:async()=>({detail:{delivery_status:"available"},files:[{context,file:{height:1080}}]})};
+ c.qualityForce=()=>"auto";
+ c.prePlaySelection=()=>({audio:2});
+ c.askDecision=async(file,force,selection)=>{calls.push([file,force,selection.audio]);throw new Error("busy");};
+ const check=()=>c.sharedCheckPlan(mount,ref,capture(),{source:"Rob"},{file_id:"11"},[]);
+ await check();
+ assert.deepEqual(calls,[[context,"auto",2]]);
+ assert.match(target.innerHTML,/check right now/);
+ target.innerHTML="next page";
+ c.askDecision=async()=>{target.isConnected=false;return {method:"direct_play",limits:{effective:{}}};};
+ await check();
+ assert.equal(target.innerHTML,"next page");
+});

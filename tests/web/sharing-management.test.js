@@ -968,7 +968,7 @@ test("the page's own timer reads local names, viewers, assignments and the log o
  const h=harness(async(path)=>reply(path==="/api/v1/libraries"?[{id:large,name:"Movies",kind:"movies"}]:path==="/api/v1/users"?[{id:0n,username:"Current",is_admin:false}]:path===base+"/assignments"?snapshot:path===base+"/libraries"?{...snapshot,libraries:[{library_id:"8",name:"Source Movies",kind:"movies",anime:false}]}:path.startsWith("/api/v1/system/logs")?[]:{})),timers=ownedTimers(h.c);
  h.m.panel({...h.data,sharingStatus:readyStatus()});assert.equal(h.requests.length,0,"nothing is read until the page timer runs");
  const timer=h.m.state().backgroundTimer;assert.ok(timer);await timers.run(timer);await settle(h);await new Promise(setImmediate);
- assert.deepEqual(h.requests.map(r=>r.path).sort(),["/api/v1/libraries","/api/v1/system/logs?scope=sharing&level=info&limit=300","/api/v1/users",base+"/assignments",base+"/libraries"].sort());assert.ok(h.requests.every(r=>r.options.method==="GET"));
+ assert.deepEqual(h.requests.map(r=>r.path).sort(),["/api/v1/libraries","/api/v1/sharing/limits","/api/v1/system/logs?scope=sharing&level=info&limit=300","/api/v1/users",base+"/assignments",base+"/libraries"].sort());assert.ok(h.requests.every(r=>r.options.method==="GET"));
  assert.match(h.element.innerHTML,/Source Movies/);assert.match(h.element.innerHTML,/1 viewer/);
  const retired=harness(),pending=ownedTimers(retired.c);retired.m.panel({...retired.data,sharingStatus:readyStatus()});const late=retired.m.state().backgroundTimer;retired.m.retire();assert.equal(pending.pending.size,0);assert.equal(retired.requests.length,0);
 });
@@ -1292,4 +1292,53 @@ test("an invitation offers an older recipient four addresses only when this Cine
     }
     assert.deepEqual(bodies.map(b=>b.older_recipient),[undefined,count>4?true:undefined]);
   }
+});
+
+test("share limits preserve the exact generation and require reload after conflict",async()=>{
+ const maximum=18446744073709551614n;
+ const defaults={source_default:{max_height:1080n},receiver_default:{}};
+ const original={limits:null,effective:{},generation:maximum,source_limits:"unknown"};
+ const h=harness(async(path,options)=>{
+   if(options.method==="PUT")return reply({code:"conflict"},409);
+   if(path==="/api/v1/sharing/limits")return reply(defaults);
+   return reply({...original,generation:maximum+1n});
+ });
+ const s=h.m.state(),key="imports/"+id;
+ s.limitRows=new Map([["defaults",defaults],[key,original]]);
+ h.c.sharingOpenLimits(key);
+ const submit=()=>h.c.sharingSaveLimits({preventDefault(){},currentTarget:{elements:{scope:{value:"default"}}}},key);
+ await submit();
+ assert.equal(h.requests[0].path,"/api/v1/sharing/imports/"+id+"/limits");
+ assert.equal(h.requests[0].options.body,'{"generation":18446744073709551614,"limits":null}');
+ assert.match(s.editor.error,/changed this share/);
+ assert.equal(s.editor.ready,false);
+ await submit();
+ assert.equal(h.requests.length,1);
+ await h.c.sharingReloadLimits();
+ assert.equal(s.editor.generation,maximum+1n);
+ assert.equal(s.editor.ready,true);
+});
+test("limits distinguish an older source from an unrestricted one and escape its name",()=>{
+ const h=harness(),s=h.m.state(),key="imports/"+id;
+ const data={limits:null,effective:{},generation:large,source_limits:"unknown"};
+ s.limitRows=new Map([["defaults",{source_default:{},receiver_default:{max_bitrate_kbps:40000n}}],[key,data]]);
+ const row=()=>h.c.sharingLimitsRow(s,key,"<script>");
+ assert.match(row(),/older version/);
+ assert.doesNotMatch(row(),/<script>|No limits/);
+ data.source_limits={};
+ assert.match(row(),/No limits/);
+ assert.match(row(),/Not measured yet/);
+ assert.match(h.c.sharingLimitsCard(s),/Playback limits/);
+});
+
+test("switches inherit an unset value and source-only fields stay out of receiver limits",()=>{
+ const h=harness(),c=h.c;
+ const defaults={max_height:1080n,max_streams:4n,allow_hdr:false};
+ const editor=c.sharingLimitFields({},false,defaults);
+ assert.match(editor,/Use my default .1080p./);
+ assert.doesNotMatch(editor,/max_streams|when_over_limit/);
+ const panel={querySelectorAll:q=>q==="[data-limit]"?
+   [{dataset:{limit:"allow_hdr",inherited:"true"}},{dataset:{limit:"allow_dolby_vision",inherited:"false"},getAttribute:()=>"false"}]:
+   [{name:"max_height",value:""},{name:"max_bitrate_kbps",value:"12000"}]};
+ assert.equal(c.sharingJSONString(c.sharingLimitValues(panel)),'{"max_bitrate_kbps":12000,"allow_dolby_vision":false}');
 });

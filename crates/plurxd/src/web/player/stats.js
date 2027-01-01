@@ -408,7 +408,7 @@ function playbackInfoModel(r){
   if(inStrip("client_loaded")) strip.push({id:"buffer",label:"Buffer",strong:piValueText(values.client_loaded)});
   if(inStrip("delivered_audio")) strip.push({id:"audio",text:piValueText(values.delivered_audio),optional:true});
   if(inStrip("observed_rate")) strip.push({id:"rate",text:piValueText(values.observed_rate),optional:true});
-  return {kind,title:r.title||"",state:playbackInfoState(r.state,r.startingSeconds),method,reason:r.reason||null,
+  return {kind,sharedPlan:r.sharedPlan,title:r.title||"",state:playbackInfoState(r.state,r.startingSeconds),method,reason:r.reason||null,
     pages:[{id:"overview",label:"Overview",groups:[]}].concat(pages),topics,availability,strip,
     tabs:["overview"].concat(pageIds)};
 }
@@ -498,6 +498,7 @@ function piOverviewHtml(model,form){
   return `<div class="pi-verdict-wrap" data-pi-key="verdict">${form==="dock"?"":piStateHtml(model,true)}`+
     (m?`<h2 class="pi-verdict">${piGlyph(m.glyph,m.role)}<span>${esc(m.word)}</span></h2>`:"")+
     (model.reason?`<p class="pi-reason">${esc(model.reason)}</p>`:"")+`</div>`+
+    (model.sharedPlan?sharedLimitInfo(model.sharedPlan):"")+
     `<div class="pi-topics" data-pi-key="topics">${model.topics.map(piTopicHtml).join("")}</div>`;
 }
 function piIconButton(action,glyph,label,extra){
@@ -1342,7 +1343,7 @@ function playbackInfoPlayerReadings(){
   const notices=[{label:"Audio route",reason:"Not reported by the browser"}];
   if(kind!=="D"&&h&&!sent) notices.push({label:"Sent",reason:"The server has not described this session"});
   const ages=playbackInfoHealthAges(p,values,notices);
-  return {kind,methodKind:kind,title:p.title||"",state,startingSeconds:elapsed,
+  return {kind,sharedPlan:p.sharedPlan,methodKind:kind,title:p.title||"",state,startingSeconds:elapsed,
     reason:playbackInfoPlayerReason(p,kind,state,elapsed,h),values,notes,ages,unsupported,notices,
     source,sent,language:langName};
 }

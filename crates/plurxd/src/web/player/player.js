@@ -21,6 +21,7 @@
  * @property {number|string|null} fileId          the media file being played
  * @property {Object} [fileContext]             explicit B-relative file identity
  * @property {string} [title]
+ * @property {any} [sharedPlan]            current shared playback limits and measured fit
  * @property {any} [meta]                  the item card's metadata (book parts, poster, episode facts)
  * @property {string} [method]             direct_play | remux | transcode — mutates as the session moves
  * @property {string} [decidedMethod]      the DECISION's method; never mutated (sessionHeight)

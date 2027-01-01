@@ -147,10 +147,24 @@ function toggleMenu(kind,low){
         ${esc(decodeLimitWhy(lim))}, ${esc(agoLabel(Math.round(lim.at/1000)))}.
         ${limWhat}${rangeNote}</div>
       <button onclick="forgetDecodeLimitHere()">Forget this measurement</button>`:"";
+    const plan=PLAYER?.sharedPlan,cap=plan?.limits?.effective||{};
+    const why=plan?.reasons?.join(" ")||(plan?.blocked?"This share limits the original. Ask the other Cinema or this server’s administrator to raise the limits.":"");
     m.innerHTML=`<div class="amsec">Quality</div>`+qualityOptions().map(([v,l])=>{
+      if(plan){
+        const original=v==="original"||v==="nomse";
+        const rows=PLAYER.qualityCandidates?.filter(c=>c.route==="encode"&&c.decoder_compatible&&String(c.target_height)===v)||[];
+        const overHeight=h=>cap.max_height!=null&&h>cap.max_height;
+        const overRate=r=>cap.max_bitrate_kbps!=null&&r>cap.max_bitrate_kbps;
+        const blocked=original?plan.blocked||overHeight(plan.original.height)||overRate(plan.fit?.original_kbps):
+          v!=="auto"&&(overHeight(Number(v))||rows.length>0&&rows.every(c=>overRate(c.bitrate_kbps)));
+        const rate=original?plan.fit?.original_kbps:v==="auto"?plan.fit?.delivered_kbps:rows[0]?.bitrate_kbps;
+        const label=original?[l,sharedHeight(plan.original.height),plan.original.dynamic_range==="dv"?"Dolby Vision":""].filter(Boolean).join(" · "):l;
+        const fact=[v==="auto"?sharedHeight(plan.height):"",sharedRate(rate)].filter(Boolean).join(" · ");
+        return `<button class="sx-quality ${playQuality()===v?"sel":""}" data-remote-track="${v}" ${blocked?'disabled aria-describedby="shared-quality-note"':`onclick="setQuality('${v}')"`}><span>${esc(label)}</span><span>${esc(fact)}</span></button>`;
+      }
       const note=v==="auto"?" — automatic":v==="original"?" — max, no transcode":"";
       return `<button class="${playQuality()===v?'sel':''}" data-remote-track="${v}" onclick="setQuality('${v}')">${l}${note}</button>`;
-    }).join("")+limNote+(retainedQualityChange(PLAYER)?
+    }).join("")+(why?`<div id="shared-quality-note" class="menunote">${esc(why)}</div>`:"")+limNote+(retainedQualityChange(PLAYER)?
       `<div class="menunote">Your preference is saved; the current stream is still playing.</div>
       <button onclick="retryQualityChange()">Retry quality change</button>
       <button onclick="applyQualityWithRestart()">Apply with restart</button>`:"");
@@ -164,7 +178,7 @@ function toggleMenu(kind,low){
   });
   m.classList.add("on");
   positionMenu(kind,low);
-  const initial=m.querySelector(".sel")||m.querySelector("button");
+  const initial=m.querySelector(".sel:not(:disabled)")||m.querySelector("button:not(:disabled)");
   if(initial){
     initial.focus({preventScroll:true});
     // The menu scrolls now; the entry that took focus (the ✓ one) has to be

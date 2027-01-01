@@ -1,4 +1,142 @@
 "use strict";
+// C5 decisions are scoped to one file and one selection. The summary never
+// grants playback. A click still obtains fresh details and an authorized Start.
+function sharedLimitSummary(l){
+  if(!l||l==="unknown")return "";
+  return [l.max_height?"Up to "+sharedHeight(l.max_height):"",sharedRate(l.max_bitrate_kbps),
+    l.allow_hdr===false?"SDR only":l.allow_dolby_vision===false?"No Dolby Vision":"",
+    l.allow_dv_processing===false?"No DV processing":""].filter(Boolean).join(" · ");
+}
+function sharedHeight(height){
+  return height===2160?"4K":height>0?Number(height)+"p":"";
+}
+function sharedRate(kbps){
+  return Number(kbps)>0?(Math.round(Number(kbps)/100)/10)+" Mb/s":"";
+}
+function sharedCinema(source){
+  return !source?"The other Cinema":/Cinema$/i.test(source)?source:source+(/s$/i.test(source)?"’":"’s")+" Cinema";
+}
+function sharedLimitFieldsByParty(limits,party){
+  const names={max_height:"resolution",max_bitrate_kbps:"bitrate",allow_hdr:"HDR",allow_dolby_vision:"Dolby Vision",allow_dv_processing:"DV processing"};
+  return Object.keys(names).filter(k=>limits?.bound_by?.[k]===party).map(k=>names[k]);
+}
+function sharedLimitReason(limits,cinema,party){
+  const l=limits?.effective,b=limits?.bound_by;
+  if(!l||!b)return "";
+  const caps=[],off=[];
+  if(b.max_height===party&&l.max_height)caps.push(sharedHeight(l.max_height));
+  if(b.max_bitrate_kbps===party&&l.max_bitrate_kbps)caps.push(sharedRate(l.max_bitrate_kbps));
+  for(const [k,label] of [["allow_hdr","HDR"],["allow_dolby_vision","Dolby Vision"],["allow_dv_processing","DV processing"]]){
+    if(b[k]===party&&l[k]===false)off.push(label);
+  }
+  const who=party==="source"?cinema:party==="receiver"?"This server":"This device";
+  return caps.length||off.length?who+" allows "+(caps.length?"up to "+caps.join(" and "):"playback")+(off.length?", without "+off.join(" or "):"")+".":"";
+}
+function sharedLinkLine(fit){
+  if(!fit?.measured||!fit.link_kbps)return "Not measured yet";
+  return sharedRate(fit.link_kbps)+" measured"+(fit.delivered_kbps?" · stream needs "+sharedRate(fit.delivered_kbps):"");
+}
+function sharedLimitInfo(plan){
+  if(!plan)return "";
+  const {limits,fit,cinema}=plan;
+  const row=(label,value)=>`<dt>${label}</dt><dd>${esc(value)}</dd>`;
+  const parties=[["source",cinema],["receiver","This server"],["device","This device"]];
+  const reasons=parties.map(([party,name])=>[name,sharedLimitFieldsByParty(limits,party)]);
+  const by=reasons.filter(([,fields],i)=>i<2||fields.length).map(([name,fields])=>name+" ("+(fields.join(", ")||"none")+")");
+  if(fit?.link_bound)by.push("Link speed");
+  return `<dl class="sx-info" data-pi-key="shared-limits">${row("Limited by",limits?by.join(" · "):"Limits cannot be listed")}${row("Served by",cinema+", through this server")}${row("Link from sharer",sharedLinkLine(fit))}</dl>`;
+}
+function sharedLimitPlan(decision,source){
+  const limits=decision.limits,fit=decision.fit,original=decision.source||{};
+  const cinema=sharedCinema(source);
+  const blocked=!!limits?.reduced?.length;
+  const capped=Number(limits?.effective?.max_height)||0;
+  const height=decision.sent_stream?.height||decision.delivery?.height||decision.target_height||
+    (original.height&&capped?Math.min(original.height,capped):original.height);
+  const range=decision.sent_stream?.dynamic_range||original.dynamic_range||original.hdr_format||original.hdr;
+  const hdr=limits?.effective?.allow_hdr===false?"SDR":/dv|dolby/i.test(range)?
+    (limits?.effective?.allow_dolby_vision===false?"HDR10":"Dolby Vision"):/hdr10|hlg/i.test(range)?String(range).toUpperCase():"";
+  const reasons=["source","receiver","device"].map(p=>sharedLimitReason(limits,cinema,p)).filter(Boolean);
+  return {limits,fit,cinema,original,blocked,height,hdr,reasons,method:decision.method};
+}
+function sharedPlanHtml(plan){
+  const {limits,fit,cinema,blocked,height,hdr,reasons,method,original}=plan;
+  if(!limits&&!fit)return "Couldn’t check right now";
+  const link=!!fit?.link_bound,measured=fit?.measured&&fit.link_kbps>0;
+  const rate=sharedRate(fit?.delivered_kbps),initial=sharedRate(fit?.original_kbps),speed=sharedRate(fit?.link_kbps);
+  const originalQuality=method!=="transcode"&&!blocked&&!link;
+  const quality=[sharedHeight(height),hdr].filter(Boolean).join(" ");
+  const title=originalQuality?"Plays as the original":(quality?"Plays in "+quality:"Plays converted")+(link&&rate?" at "+rate:"");
+  const by=["source","receiver","device"].filter(p=>sharedLimitFieldsByParty(limits,p).length)
+    .map(p=>p==="source"?cinema:p==="receiver"?"this server":"this device");
+  const pill=blocked&&by.length?"Limited by "+by.join(" and "):link?"Fitted to your link":fit?.original_fits===true?"Fits your link":"";
+  const badge=(v,cls="")=>v?`<span class="vbadge ${cls}">${esc(v)}</span>`:"";
+  const before=blocked?badge(sharedHeight(original.height),"res off")+(/dv|dolby/i.test(original.dynamic_range||original.hdr_format||original.hdr)?badge("DV","dv off"):"")+badge(initial,"off"):link&&initial?badge(initial+" original","off"):"";
+  const after=badge(sharedHeight(height),"res")+badge(hdr,hdr==="Dolby Vision"?"dv":"hdr")+badge(rate);
+  const explanation=blocked?reasons.join(" ")+(method==="transcode"?" It converts this title as you watch.":""):
+    link&&initial&&measured?`The original needs ${initial} and the link to ${cinema} has been ${speed}. Auto picked a version that fits.`:"";
+  const width=Math.min(100,100*Number(fit?.delivered_kbps)/Number(fit?.link_kbps));
+  const marker=link?Math.min(100,100*Number(fit?.link_kbps)/Number(fit?.original_kbps)):width;
+  const meter=measured&&Number.isFinite(width)?`<div class="sx-meter"><b style="width:${width}%"></b><i style="left:${Number.isFinite(marker)?marker:width}%"></i></div>`:"";
+  const methodLabel=method==="direct_play"?"Direct play":method==="remux"?"Direct Stream":"Transcode";
+  return `<div class="sx-plan${blocked?" acc":link?" warn":""}"><strong>${esc(title)}</strong>
+    ${pill?`<span class="pill ${blocked?"acc":link?"warn":"ok"}">${esc(pill)}</span>`:""}
+    <div class="sx-limits">${before?before+" → ":""}${after} ${methodLabel}</div>
+    ${explanation?`<p>${esc(explanation)}</p>`:""}${meter}
+    <div class="sx-link"><span>${esc(link?"Original "+initial:rate?"Needs "+rate:"")}</span><span>${esc(measured?(link?"Link ":originalQuality?"Link to "+cinema+": ":"Link: ")+speed:"Link not measured yet")}</span></div>
+    ${link&&!blocked?`<button class="ghost sm" data-original>Play the original anyway</button> <small>It may buffer.</small>`:""}</div>`;
+}
+function sharedRefusalHtml(code,source){
+  const cinema=sharedCinema(source);
+  const reasons={
+    sharing_limits_not_offered:cinema+" does not convert titles that are over its limits. Ask "+source+" to raise the limits or allow conversion for your share.",
+    sharing_limits_unsatisfiable:"Ask "+source+" or this server’s administrator to raise the limits or allow a compatible format.",
+    sharing_share_streams_full:cinema+" has no streams left for this share. Wait for a viewer to stop or ask "+source+" to allow more streams."
+  };
+  const reason=Object.hasOwn(reasons,code)?reasons[code]:"";
+  if(!reason)return "Couldn’t check right now";
+  return `<div class="sx-plan bad"><strong>Can’t play on this share</strong> <span class="pill bad">${code==="sharing_limits_not_offered"?"Over "+esc(source)+"’s limits":"Playback limit"}</span><p>${esc(reason)}</p></div>`;
+}
+async function sharedCheckPlan(mount,ref,capture,trail,first,crumbs){
+  const target=mount?.querySelector("#shared-plan");
+  if(!target||!first)return;
+  const current=()=>sharedCatalogueCurrent(capture)&&target.isConnected&&mount.querySelector("#shared-plan")===target;
+  try{
+    const fresh=await SHARED_DECISION.details(ref);
+    if(!current())return;
+    if(fresh.detail.delivery_status!=="available")throw new Error("Playback unavailable");
+    const selected=fresh.files.find(f=>f.context.source_file_id===first.file_id);
+    if(!selected)throw new Error("Shared file changed");
+    const decision=await askDecision(selected.context,qualityForce(),prePlaySelection(selected.context));
+    if(!current())return;
+    const plan=sharedLimitPlan({...decision,source:{...selected.file,...decision.source}},trail.source);
+    target.innerHTML=sharedPlanHtml(plan);
+    const original=target.querySelector("[data-original]");
+    if(original)original.onclick=async()=>{
+      if(!current())return;
+      original.disabled=true;
+      try{await sharedCatalogueLaunch(ref,first.file_id,current,false,crumbs,true,trail.source);}
+      catch{if(current())target.textContent="Couldn’t play the original. Try Play.";}
+      finally{if(current())original.disabled=false;}
+    };
+  }catch(error){
+    if(current())target.innerHTML=sharedRefusalHtml(error?.code,trail.source);
+  }
+}
+function sharedGridBadge(item,height,share){
+  const original=resLabel(0,height);
+  const limits=share?.effective||item.effective;
+  if(!limits)return original;
+  const capped=limits.max_height&&height>limits.max_height;
+  const range=item.dynamic_range;
+  const sdr=range&&range!=="sdr"&&limits.allow_hdr===false;
+  const dv=range==="dv"&&limits.allow_dolby_vision===false;
+  if(!capped&&!sdr&&!dv)return original;
+  if(share?.source_limits?.when_over_limit==="dont_offer"&&
+     (height>share.source_limits.max_height||sdr&&share.source_limits.allow_hdr===false||dv&&share.source_limits.allow_dolby_vision===false))return original+" · Over limit";
+  return original+" → "+[capped?sharedHeight(limits.max_height):"",sdr?"SDR":dv?"No DV":""].filter(Boolean).join(" ");
+}
+
 // Shared catalogue routes never enter the local numeric item/library router.
 function sharedCatalogueId(value){
   if(typeof value!=="string"||! /^(?:0|[1-9][0-9]{0,18})$/.test(value)
@@ -59,7 +197,8 @@ function sharedCatalogueItemHtml(item,expected,capture=null,sourceName="",histor
   if(typeof item.title!=="string"||item.title.length>16384) throw new TypeError("Invalid shared item");
   const art=SHARED_ARTWORK.markup(item,expected,capture);
   const height=Number.isSafeInteger(item.resolution)&&item.resolution>0&&item.resolution<=65535?item.resolution:0;
-  const res=height?`<span class="resbadge resgrad ${resClass(height)}">${esc(resLabel(0,height))}</span>`:"";
+  const share=capture?.shares?.get(ref.import_id)||expected;
+  const res=height?`<span class="resbadge resgrad ${resClass(height)}">${esc(sharedGridBadge(item,height,share))}</span>`:"";
   const given=history===undefined?item.watch:history,watch=given&&typeof given==="object"?given:null,pct=watch?progressPct(watch):0;
   const watched=watch?.watched===true?'<span class="badge">✓</span>':"",prog=!watched&&pct>0&&pct<100?`<div class="prog"><i style="width:${pct}%"></i></div>`:"";
   const ep=item.kind==="episode"?`S${item.season_number||0}E${item.episode_number||0}`:"";
@@ -100,7 +239,7 @@ function sharedCatalogueDetailHtml(detail,ref,capture,trail=null){
   const note=!launch&&playable?'<div class="sx-note" role="status">Playback is not available for this shared item yet.</div>':"";
   const crumbs=trail?pageHead(trail.crumbs):`<p class="crumbs"><a href="${esc(sharedCatalogueHref(ref,"library"))}">Library</a></p>`;
   const badges=first?specBadges(first):"";
-  return `<div class="hero shared-detail">${backdrop?`<div class="shared-backdrop" aria-hidden="true">${backdrop}</div>`:""}<div class="dwrap"><div class="poster shared-detail-poster"><div class="art">${poster||'<span class="shared-art-placeholder" aria-hidden="true">◇</span>'}</div></div><div class="dhead">${crumbs}<h1>${esc(item.title||"")}</h1><div class="chips">${chips.map(v=>`<span>${esc(String(v))}</span>`).join("")}${source?sharedCatalogueSourcePill("Shared by "+source):""}</div>${badges?`<div class="vbadges" style="margin-top:10px">${badges}</div>`:""}${presentation.air_date?`<p class="muted">Released ${esc(presentation.air_date)}</p>`:""}${ratings?`<div class="shared-ratings" aria-label="Ratings">${ratings}</div>`:""}${item.overview?`<p class="overview">${esc(item.overview)}</p>`:""}${acts}${note}<div id="shared-play-note"></div>${detail.files.map((file,index)=>{
+  return `<div class="hero shared-detail">${backdrop?`<div class="shared-backdrop" aria-hidden="true">${backdrop}</div>`:""}<div class="dwrap"><div class="poster shared-detail-poster"><div class="art">${poster||'<span class="shared-art-placeholder" aria-hidden="true">◇</span>'}</div></div><div class="dhead">${crumbs}<h1>${esc(item.title||"")}</h1><div class="chips">${chips.map(v=>`<span>${esc(String(v))}</span>`).join("")}${source?sharedCatalogueSourcePill("Shared by "+source):""}</div>${badges?`<div class="vbadges" style="margin-top:10px">${badges}</div>`:""}${presentation.air_date?`<p class="muted">Released ${esc(presentation.air_date)}</p>`:""}${ratings?`<div class="shared-ratings" aria-label="Ratings">${ratings}</div>`:""}${item.overview?`<p class="overview">${esc(item.overview)}</p>`:""}${acts}${note}${launch&&playable?'<div id="shared-plan" role="status">Checking how this will play…</div>':""}<div id="shared-play-note"></div>${detail.files.map((file,index)=>{
     sharedCatalogueId(file.file_id);
     const fileRef=sharedCatalogueReference(file.reference?.item);
     if(JSON.stringify(fileRef)!==JSON.stringify(ref)||file.reference.file_id!==file.file_id) throw new Error("Shared file changed");
@@ -127,8 +266,11 @@ async function viewSharedCatalogue(generation=++PAGE_RENDER_GENERATION){
   }
   try{
     const groups=await sharedCatalogueAssigned(capture);
+    capture.shares=new Map([...groups.values()].map(group=>[group.import_id,group]));
     const ref=parsed.reference,group=groups.get(sharedCatalogueGroupKey(ref));
     if(!group||!group.assigned.has(ref.library_id)) throw new Error("This shared library is not assigned to you.");
+    await sharedCatalogueLimits(group,capture);
+    if(!sharedCatalogueCurrent(capture))return;
     const source=sharedCatalogueSourceName(group),base=`/shared/imports/${ref.import_id}`;
     // Watch history is kept per episode, so Show applies to movie libraries.
     let libraryName="Shared library",watchable=true;
@@ -138,10 +280,11 @@ async function viewSharedCatalogue(generation=++PAGE_RENDER_GENERATION){
       paint(pageHead([{href:"#/",label:"Home"},{href:"#/libraries",label:"Libraries"},{label:"Library"}],"")+`<h2 class="phtitle">${esc(source)}${sharedCatalogueSourcePill(source)}</h2>`+sharedCatalogueUnreachableHtml(source,admin));
       if(sharedCatalogueCurrent(capture)) setPagePhase(capture.route,generation,"settled");return;
     }
+    const facts=capture.shares.get(ref.import_id),summary=sharedLimitSummary(facts.effective);
     const libHref=sharedCatalogueHref(ref,"library"),crumbs=[{href:"#/",label:"Home"},{href:"#/libraries",label:"Libraries"},{href:libHref,label:libraryName}];
     if(parsed.kind==="item") await sharedCatalogueItemPage(parsed,ref,base,capture,paint,{source,crumbs,admin});
     else{
-      const head=pageHead([...crumbs.slice(0,2),{href:"",label:libraryName}],"")+`<h2 class="phtitle">${esc(libraryName)}${sharedCatalogueSourcePill(source)}</h2>`;
+      const head=pageHead([...crumbs.slice(0,2),{href:"",label:libraryName}],"")+`<h2 class="phtitle">${esc(libraryName)}${sharedCatalogueSourcePill(source)}</h2>${summary?`<p class="sub">${esc(summary)} on this share</p>`:facts.source_limits==="unknown"?"<p class=muted>Limits cannot be listed</p>":""}`;
       paint(`${head}<div id="shared-libbar">${sharedCatalogueLibbarHtml(parsed,["title"],watchable)}</div><div id="libbody"><div id="shared-items" class="grid shared-grid"></div></div>`);
       sharedCatalogueWireLibbar(parsed,ref,capture);
       await sharedCatalogueLoadPage(`${base}/libraries/${ref.library_id}/items`,ref,capture,"shared-items",{q:parsed.q,sort:parsed.sort,show:watchable?parsed.show:"all"},page=>{
@@ -163,6 +306,20 @@ function sharedCatalogueWireLibbar(parsed,ref,capture){
   for(const id of ["shared-sort","shared-show"]){const el=document.getElementById(id);if(el)el.onchange=go;}
 }
 // The viewer's assigned shared libraries, grouped by the share they come from.
+// Limit reads are local, once per assigned import per view. A legacy server
+// can still browse while its limits are unavailable. Never query per title.
+async function sharedCatalogueLimits(group,capture){
+  // C5's management read is admin-only. Assigned viewers use the limits
+  // projected by the catalogue, without making an administrative request.
+  if(!sharedCatalogueCurrent(capture)||group.effective||typeof ME==="undefined"||!ME?.is_admin)return;
+  try{
+    const facts=await api("/sharing/imports/"+sharedCatalogueUuid(group.import_id)+"/limits");
+    if(sharedCatalogueCurrent(capture)&&facts?.effective){
+      group.effective=facts.effective;
+      group.source_limits=facts.source_limits;
+    }
+  }catch{/* An older receiver still serves its catalogue. */}
+}
 async function sharedCatalogueAssigned(capture){
   const assigned=await sharedCatalogueRead("/shared/libraries",capture);
   if(!Array.isArray(assigned.libraries)||assigned.libraries.length>2048) throw new Error("Shared assignments unavailable");
@@ -174,7 +331,10 @@ async function sharedCatalogueAssigned(capture){
 }
 // One share's library labels, limited to the libraries assigned to the viewer.
 async function sharedCatalogueGroupLibraries(group,capture){
-  const reply=await sharedCatalogueRead(`/shared/imports/${group.import_id}/libraries`,capture);
+  const [reply]=await Promise.all([
+    sharedCatalogueRead(`/shared/imports/${group.import_id}/libraries`,capture),
+    sharedCatalogueLimits(group,capture)
+  ]);
   if(sharedCatalogueGroupKey(reply)!==sharedCatalogueGroupKey(group)||!Array.isArray(reply.libraries)||reply.libraries.length>64) throw new Error("Shared source changed");
   return reply.libraries.filter(lib=>group.assigned.has(sharedCatalogueId(lib.library_id)));
 }
@@ -198,6 +358,7 @@ async function sharedCatalogueHome(home,capture,found){
     imports.get(entry.import_id).push(entry);
   }
   const groups=Array.from((await sharedCatalogueAssigned(capture)).values());
+  capture.shares=new Map(groups.map(group=>[group.import_id,group]));
   await sharedCatalogueEach(Array.from(imports),capture,async([importId,entries])=>{
     const group=groups.find(g=>g.import_id===importId);if(!group) return;
     const wanted=entries.filter(e=>group.assigned.has(e.library_id)).map(entry=>({entry,row:(home.layout||[]).includes(entry),
@@ -251,6 +412,7 @@ async function librariesIndex(capture,paint,admin){
 // row of titles, a source label and "view all". An unreachable Cinema keeps
 // its sections with the standard empty box, so nothing silently disappears.
 async function sharedCatalogueIndex(groups,capture,paint,admin){
+  capture.shares=new Map([...groups.values()].map(group=>[group.import_id,group]));
   const entries=Array.from(groups.values()).sort((a,b)=>sharedCatalogueSourceName(a).localeCompare(sharedCatalogueSourceName(b),undefined,{numeric:true,sensitivity:"base"})||a.import_id.localeCompare(b.import_id));
   if(!entries.length) return;
   const head='<h3 class="libraries-part">Shared with you</h3>';
@@ -311,6 +473,7 @@ async function sharedCatalogueItemPage(parsed,ref,base,capture,paint,trail){
   const crumbs=trail.crumbs.concat([{label:item.title||"Title"}]);
   paint(sharedCatalogueDetailHtml(detail,ref,capture,{source:trail.source,crumbs}));
   const mount=document.getElementById("shared-catalogue");
+  if(launch&&detail.files.length)void sharedCheckPlan(mount,ref,capture,trail,detail.files[0],crumbs);
   const watchButton=mount?.querySelector("button[data-shared-watched]");
   if(watchButton instanceof HTMLButtonElement)watchButton.onclick=async()=>{
     if(!sharedCatalogueCurrent(capture))return;watchButton.disabled=true;
@@ -324,7 +487,8 @@ async function sharedCatalogueItemPage(parsed,ref,base,capture,paint,trail){
     button.onclick=async()=>{if(!launch||!sharedCatalogueCurrent(capture))return;button.disabled=true;
       const note=document.getElementById("shared-play-note");if(note)note.innerHTML="";
       try{await sharedCataloguePlay(ref,file.file_id,capture,fromStart,crumbs,trail.source);}
-      catch(error){if(sharedCatalogueCurrent(capture)&&note)note.innerHTML=`<div class="sx-note bad" role="status"><strong>${esc(trail.source)}${/s$/i.test(trail.source)?"’":"’s"} Cinema isn’t reachable right now.</strong> This can’t play until it reconnects. <button class="ghost sm" onclick="render()">Try again</button><span class="hint">${esc(error.message||"")}</span></div>`;}
+      catch(error){if(sharedCatalogueCurrent(capture)&&note&&["sharing_limits_not_offered","sharing_limits_unsatisfiable","sharing_share_streams_full"].includes(error?.code))note.innerHTML=sharedRefusalHtml(error.code,trail.source);
+      else if(sharedCatalogueCurrent(capture)&&note)note.innerHTML=`<div class="sx-note bad" role="status"><strong>${esc(trail.source)}${/s$/i.test(trail.source)?"’":"’s"} Cinema isn’t reachable right now.</strong> This can’t play until it reconnects. <button class="ghost sm" onclick="render()">Try again</button><span class="hint">${esc(error.message||"")}</span></div>`;}
       finally{if(sharedCatalogueCurrent(capture))button.disabled=!launch;}
     };
   }
@@ -380,11 +544,11 @@ const SHARED_CATALOGUE_REOPEN=Object.freeze(["sharing_cursor_expired","sharing_q
 
 // Fresh B details mint the opaque context. Displayed cached file facts never
 // become a Play authority, and Source numbers never enter the Local router.
-async function sharedCataloguePlay(reference,fileId,capture,fromStart=false,crumbs=null,sharedSourceName=null){
-  return sharedCatalogueLaunch(reference,sharedCatalogueId(fileId),()=>sharedCatalogueCurrent(capture),fromStart,crumbs,sharedSourceName);
+async function sharedCataloguePlay(reference,fileId,capture,fromStart=false,crumbs=null,sourceName=""){
+  return sharedCatalogueLaunch(reference,sharedCatalogueId(fileId),()=>sharedCatalogueCurrent(capture),fromStart,crumbs,false,sourceName);
 }
 // A null file selects the first file of the fresh details (next episode).
-async function sharedCatalogueLaunch(reference,fileId,stillCurrent,fromStart=false,crumbs=null,sharedSourceName=null){
+async function sharedCatalogueLaunch(reference,fileId,stillCurrent,fromStart=false,crumbs=null,original=false,sourceName=""){
   const ref=sharedCatalogueReference(reference),id=fileId===null?null:sharedCatalogueId(fileId);
   if(!stillCurrent())throw new Error("Shared page changed.");
   const fresh=await SHARED_DECISION.details(ref);
@@ -396,7 +560,7 @@ async function sharedCatalogueLaunch(reference,fileId,stillCurrent,fromStart=fal
   if(!Number.isSafeInteger(position)||position<0||!Number.isSafeInteger(duration)||duration<0)throw new Error("Shared timeline unavailable.");
   const resume=fromStart?0:playbackResumeMs(watch,duration);
   return play(selected.context.source_file_id,fresh.detail.item.title||"Shared item",resume,duration,
-    {...fresh.detail.item,runtime_ms:fresh.detail.item.presentation?.runtime_ms||duration,fileContext:selected.context,sharedReference:ref,sharedSourceName,...(crumbs?{sharedCrumbs:crumbs}:{})});
+    {...fresh.detail.item,runtime_ms:fresh.detail.item.presentation?.runtime_ms||duration,fileContext:selected.context,sharedReference:ref,sharedSourceName:sourceName,sharedOriginal:original,...(crumbs?{sharedCrumbs:crumbs}:{})});
 }
 // B-private explicit watched state; the server takes the next history
 // sequence, so a beat sent before this click cannot restore the old position.

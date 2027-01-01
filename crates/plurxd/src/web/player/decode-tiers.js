@@ -1168,7 +1168,7 @@ async function decideForPlay(attempt){
   // play. Asking for the policy default and correcting afterwards is what used
   // to force a remux over a perfectly decodable audio choice.
   let decision;
-  try{ decision=await preparation.run(signal=>askDecision(attempt.fileContext||fileId, qualityForce(), requestSelection,signal,attempt.peakIncumbent));}
+  try{ decision=await preparation.run(signal=>askDecision(attempt.fileContext||fileId, attempt.meta?.sharedOriginal&&attempt.fileContext?.source_ref?.import_id?"original":qualityForce(), requestSelection,signal,attempt.peakIncumbent));}
   catch(e){failPreparation(e,attempt);return null;}
   if(!openIsCurrent()) return null;
   let retestDecodeLimit=false;
@@ -1304,6 +1304,8 @@ function buildPlayer(attempt,decided,prepared){
     // this keeps the DECISION's verdict, which is what sessionHeight() needs
     // to tell a burn-over-remux from a burn on a genuine transcode.
     decidedMethod:decision.method,
+    sharedPlan:attempt.fileContext?.source_ref?.import_id&&(decision.limits||decision.fit)
+      ?sharedLimitPlan(decision,meta?.sharedSourceName):null,
     // `default` on both arrays is the EFFECTIVE selection, not the container's
     // flag: the server marks whatever it selected, including the index this
     // request asked for. So a pre-play audio choice is already the checked one.

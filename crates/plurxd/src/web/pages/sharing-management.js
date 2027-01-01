@@ -29,7 +29,11 @@ function sharingJSONString(value){
   if(typeof value==="bigint")return sharingInteger(value,0n).toString();
   if(value===null||typeof value==="string"||typeof value==="boolean")return JSON.stringify(value);
   if(Array.isArray(value))return "["+value.map(sharingJSONString).join(",")+"]";
-  if(value&&typeof value==="object")return "{"+Object.entries(value).map(([k,v])=>JSON.stringify(k)+":"+sharingJSONString(v)).join(",")+"}";
+  if(value&&typeof value==="object")return "{"+Object.entries(value).map(([k,v])=>{
+    // C5 generations are unsigned. Other management integers remain signed.
+    if(k==="generation"&&typeof v==="bigint"&&v>=0n&&v<=18446744073709551615n)return '"generation":'+v;
+    return JSON.stringify(k)+":"+sharingJSONString(v);
+  }).join(",")+"}";
   throw new Error("Sharing requests require exact typed values");
 }
 function sharingInteger(v,min=1n){if(typeof v!=="bigint"||v<min||v>9223372036854775807n)throw new Error("Invalid Sharing integer");return v;}
@@ -141,6 +145,8 @@ async function sharingRequest(path,{method="GET",body=null,capture=sharingCaptur
     sharingUUID(segments[2]);allowed=segments.length===3||(segments[1]==="imports"&&["re-pair","rotate","assignments","libraries","endpoints","connection","name"].includes(segments[3]))||(segments[1]==="exports"&&["approve","libraries","name","device-links"].includes(segments[3]));
   }
   if(segments[0]==="sharing"&&segments[1]==="network-authorization"&&segments[2]==="stranded"&&segments.length===4&&method==="DELETE"){sharingUUID(segments[3]);allowed=true;}
+  if((method==="GET"||method==="PUT")&&(parts[0]==="/sharing/limits"||
+      (segments.length===4&&["imports","exports"].includes(segments[1])&&segments[0]==="sharing"&&segments[3]==="limits")))allowed=true;
   if(!allowed)throw new Error("Invalid management route");
   if(parts[0]==="/system/logs"&&(parts.length!==2||!/^scope=sharing&level=(?:info|warn)&limit=[1-9][0-9]{0,2}$/.test(parts[1])))throw new Error("Invalid management route");
   if(parts.length===2&&parts[0]!=="/system/logs"){if(parts[0]!=="/sharing/exports"||!/^after=[0-9a-f-]+$/.test(parts[1]))throw new Error("Invalid management cursor");sharingUUID(parts[1].slice(6));}
@@ -231,7 +237,7 @@ function sharingEndedNotices(imports,exports){
   for(const r of Array.isArray(exports?.ended)?exports.ended.slice(0,32):[]){sharingExport(r);ended.push({kind:"export",id:r.grant.id,name:text(r.recipient_name)||"A Cinema"});}
   return ended;
 }
-function sharingButton(label,action,disabled=false,cls="ghost sm"){return `<button class="${cls}" onclick="${action}"${disabled?" disabled":""}>${esc(label)}</button>`;}
+function sharingButton(label,action,disabled=false,cls="ghost sm"){return `<button type="button" class="${cls}" onclick="${action}"${disabled?" disabled":""}>${esc(label)}</button>`;}
 function sharingInput(label,key,value,kind="text"){
   const e=SHARING_MANAGEMENT.editor;return `<label>${esc(label)}<input type="${kind}" value="${esc(value||"")}" autocomplete="off" autocapitalize="none" spellcheck="false" oninput="sharingEdit('${key}',this.value)"${e.busy?" disabled":""}></label>`;
 }
@@ -642,8 +648,8 @@ function sharingImportsHTML(s,blocked){
     const open=s.openRows?.has(r.id),sub=libs.length?`<div class="sx-sub"><div class="sx-subrow sx-subhead"><span>Library</span><span>Who can watch</span></div>${libs.map(l=>`<div class="sx-subrow"><span><strong>${esc(l.name)}</strong></span><span class="muted">${esc(l.who.length?l.who.join(", "):"Nobody yet")}</span></div>`).join("")}</div>`:"";
     const extra=(libs.length?`<button type="button" class="linkbtn sx-disclose" aria-expanded="${!!open}" onclick="sharingToggleRow('${r.id}')">${open?"Hide libraries ‹":"Show libraries ›"}</button>${open?sub:""}`:"")+(sharingEditorIn(["matrix","rotate","endpoints","code"],row)?`<div class="sx-panel">${sharingEditorHTML(s.editor)}</div>`:"");
     const more=`<details class="sx-more" data-keep="more-${r.id}"><summary class="ghost sm" aria-label="More for ${esc(name)}">⋯</summary><div class="sx-menu" role="menu">${sharingButton("Use a new invitation",`sharingOpen('repair',${i})`,s.busy||blocked)}${sharingButton("Replace credential",`sharingOpen('rotate',${i})`,s.busy||blocked)}${sharingButton("Source addresses",`sharingOpen('endpoints',${i})`,s.busy)}</div></details>`;
-    const actions=(!blocked&&connection&&!reachable?sharingButton(check?.busy?"Checking…":"Check now",`sharingCheckImport(${i})`,!!check?.busy):"")+sharingButton("Viewers",`sharingOpen('matrix',${i})`,s.busy)+sharingButton("Rename",`sharingRenameManaged('import',${i})`,s.busy)+sharingButton("Delete",`sharingConfirm('import','${r.id}')`,s.busy,"danger sm")+more;
-    return sharingRowHTML(sharingMarkHTML(name,r.id),name,pill,esc(facts)+reason,actions,extra);
+    const actions=(!blocked&&connection&&!reachable?sharingButton(check?.busy?"Checking…":"Check now",`sharingCheckImport(${i})`,!!check?.busy):"")+sharingButton("Viewers",`sharingOpen('matrix',${i})`,s.busy)+sharingLimitsButton(s,"imports/"+r.id)+sharingButton("Rename",`sharingRenameManaged('import',${i})`,s.busy)+sharingButton("Delete",`sharingConfirm('import','${r.id}')`,s.busy,"danger sm")+more;
+    return sharingRowHTML(sharingMarkHTML(name,r.id),name,pill,esc(facts)+reason,actions,sharingLimitsRow(s,"imports/"+r.id,name)+extra);
   }).join("");
   return sharingCard(head+notices+`<div class="sx-list">${rows}</div>`,"sharing-imports");
 }
@@ -660,7 +666,7 @@ function sharingExportsHTML(s){
     const sub=`${names.length} ${names.length===1?"library":"libraries"} · ${esc(names.join(", "))}`;
     if(sharingConfirming("export",id))return sharingRowHTML(sharingMarkHTML(name,id),name,sharingPill("Sharing","ok"),sub,"",sharingConfirmHTML(`<strong>Delete the share with ${esc(name)}?</strong> ${esc(name)}'s Cinema loses ${esc(sharingList(names))} right away, including anything playing now. To share again you send a new invitation.`,"Delete share",`sharingDelete('export','${id}')`),"sx-deleting");
     const editor=sharingEditorIn(["scope"],row)?`<div class="sx-panel">${sharingEditorHTML(s.editor)}</div>`:"";
-    return sharingRowHTML(sharingMarkHTML(name,id),name,sharingPill("Sharing","ok"),sub,sharingButton("Libraries",`sharingOpen('scope',${i})`,s.busy)+sharingButton("Rename",`sharingRenameManaged('export',${i})`,s.busy)+(sharingOffersDeviceLinks(s)?sharingButton("New device link",`sharingConfirm('links','${id}')`,s.busy):"")+sharingButton("Delete",`sharingConfirm('export','${id}')`,s.busy,"danger sm"),editor+(sharingConfirming('links',id)?sharingConfirmHTML(`<strong>Make a new device link for ${esc(name)}?</strong> A link you sent them before that they haven't accepted stops working.`,"New device link",`sharingDeviceLinks('${id}')`):"")+sharingDeviceLinksHTML(s,id,name));
+    return sharingRowHTML(sharingMarkHTML(name,id),name,sharingPill("Sharing","ok"),sub,sharingButton("Libraries",`sharingOpen('scope',${i})`,s.busy)+sharingLimitsButton(s,"exports/"+id)+sharingButton("Rename",`sharingRenameManaged('export',${i})`,s.busy)+(sharingOffersDeviceLinks(s)?sharingButton("New device link",`sharingConfirm('links','${id}')`,s.busy):"")+sharingButton("Delete",`sharingConfirm('export','${id}')`,s.busy,"danger sm"),sharingLimitsRow(s,"exports/"+id,name)+editor+(sharingConfirming('links',id)?sharingConfirmHTML(`<strong>Make a new device link for ${esc(name)}?</strong> A link you sent them before that they haven't accepted stops working.`,"New device link",`sharingDeviceLinks('${id}')`):"")+sharingDeviceLinksHTML(s,id,name));
   }).join("");
   return sharingCard(head+notices+`<div class="sx-list">${rows}</div>`+toast,"sharing-exports");
 }
@@ -669,7 +675,7 @@ function sharingExportsHTML(s){
 function sharingScheduleBackground(log){
   const s=SHARING_MANAGEMENT;if(!s||!sharingCurrent(s.capture)||typeof setTimeout!=="function")return;
   s.backgroundLog=s.backgroundLog||log;if(s.backgroundTimer!=null)return;
-  s.backgroundTimer=setTimeout(()=>{s.backgroundTimer=null;if(SHARING_MANAGEMENT!==s||!sharingCurrent(s.capture))return;const log=s.backgroundLog;s.backgroundLog=false;void sharingLoadDetails();void sharingLoadNodes();if(log)void sharingLoadLog();},0);
+  s.backgroundTimer=setTimeout(()=>{s.backgroundTimer=null;if(SHARING_MANAGEMENT!==s||!sharingCurrent(s.capture))return;const log=s.backgroundLog;s.backgroundLog=false;void sharingLoadLimits(s);void sharingLoadDetails();void sharingLoadNodes();if(log)void sharingLoadLog();},0);
 }
 // Library names and viewer counts for each share, read once per page.
 async function sharingLoadDetails(){
@@ -802,11 +808,221 @@ function sharingTroubleshootingHTML(s){
     +`<details class="setdetails" data-keep="ts-addresses"${s.editor?.mode==="manifest"?" open":""}><summary>Advanced: this server's addresses and certificate</summary><div class="setdetails-body">${sharingAddressesHTML(s)}</div></details>`
     +`<details class="setdetails" data-keep="ts-technical"><summary>Advanced: technical status and readiness checks</summary><div class="setdetails-body">${sharingReadinessHTML(s)}${sharingRecoveryHTML(s.status)}</div></details>`,"sharing-troubleshooting");
 }
+// The page owns one snapshot per share. Never refresh the generation beneath a draft.
+function sharingLimitsPath(key){
+  if(key==="defaults")return "/sharing/limits";
+  const [kind,id,...rest]=key.split("/");
+  if(rest.length||!["exports","imports"].includes(kind))throw new Error("Invalid share");
+  return "/sharing/"+kind+"/"+sharingUUID(id)+"/limits";
+}
+async function sharingLoadLimits(s){
+  if(s.limitRows)return;
+  const rows=s.limitRows=new Map();
+  const current=()=>SHARING_MANAGEMENT===s&&sharingCurrent(s.capture)&&s.limitRows===rows;
+  try{
+    const defaults=await sharingRequest("/sharing/limits",{capture:s.capture});
+    if(!current())return;
+    if(!defaults?.source_default||!defaults.receiver_default)throw new Error("Missing defaults");
+    rows.set("defaults",defaults);
+  }catch{
+    if(current()){rows.set("defaults",null);sharingPaint();}
+    return;
+  }
+  sharingPaint();
+  const pending=[
+    ...s.imports.filter(r=>r.import.state==="active").map(r=>"imports/"+sharingUUID(r.import.id)),
+    ...s.exports.filter(r=>r.grant.state==="active").map(r=>"exports/"+sharingUUID(r.grant.id))
+  ];
+  let next=0;
+  await Promise.all(Array.from({length:Math.min(4,pending.length)},async()=>{
+    while(current()&&next<pending.length){
+      const key=pending[next++];
+      let data=null;
+      try{
+        data=await sharingRequest(sharingLimitsPath(key),{capture:s.capture});
+        if(!data?.effective||typeof data.generation!=="bigint")data=null;
+      }catch{/* Other shares remain editable. */}
+      if(!current())return;
+      rows.set(key,data);
+    }
+  }));
+  if(current())sharingPaint();
+}
+function sharingLimitLabel(key,v){
+  if(v==null)return "No limit";
+  if(key==="max_height")return Number(v)===2160?"4K":Number(v)+"p";
+  if(key==="max_bitrate_kbps")return Number(v)/1000+" Mb/s";
+  if(key==="when_over_limit")return v==="convert"?"convert":"Don't offer";
+  return String(v);
+}
+function sharingLimitFields(values,source,defaults=null){
+  const field=(key,label,options)=>{
+    const current=values[key];
+    const choices=[...options];
+    if(current!=null&&!choices.some(v=>String(v)===String(current)))choices.push(current);
+    const option=(v,name)=>`<option value="${esc(String(v??""))}"${String(v??"")===String(current??"")?" selected":""}>${esc(name)}</option>`;
+    const inherit=defaults?"Use my default ("+sharingLimitLabel(key,defaults[key])+")":"No limit";
+    return `<label>${label}<select name="${key}">${option(null,inherit)}${choices.map(v=>option(v,sharingLimitLabel(key,v))).join("")}</select></label>`;
+  };
+  const toggle=(key,label,hint="")=>{
+    const checked=values[key]??defaults?.[key]??true;
+    return `<button type="button" role="switch" aria-checked="${checked}" data-limit="${key}" data-inherited="${values[key]==null}" class="sx-switch${checked?" on":""}" onclick="sharingLimitSwitch(this)"><i></i><span>${label}${hint?`<small>${hint}</small>`:""}</span></button>`;
+  };
+  const fields=field("max_height","Maximum resolution",[2160,1440,1080,720,480])+
+    field("max_bitrate_kbps","Maximum bitrate",[120000,80000,60000,40000,25000,20000,12000,8000,4000,2000])+
+    (source?field("max_streams",defaults?"Streams at once":"Streams at once, per share",[1,2,3,4]):"")+
+    (defaults&&source?field("when_over_limit","Over-limit titles",["convert","dont_offer"]):"");
+  const policy=source&&!defaults?`<div class="sub">When a title is over these limits</div>${sharingLimitChoices("when_over_limit",values.when_over_limit!=="dont_offer","convert","Convert it on this server","dont_offer","Don't offer it")}`:"";
+  return `<div class="sx-limit-fields">${fields}</div>`+
+    toggle("allow_hdr","Allow HDR",source&&!defaults?"Off sends SDR, tone-mapped on this server.":"")+
+    toggle("allow_dolby_vision","Allow Dolby Vision",source&&!defaults?"Off sends the HDR10 layer when a file has one.":"")+
+    toggle("allow_dv_processing","Allow Dolby Vision processing",defaults?"":source?"FEL and display-targeted upgrades. Uses this server's GPU for each viewer.":"Only when the sharer also allows it.")+policy;
+}
+function sharingLimitChoices(key,first,a,labelA,b,labelB){
+  const choice=(v,label,on)=>`<label class="sx-radio${on?" on":""}"><input type="radio" name="${key}" value="${v}"${on?" checked":""} onchange="sharingLimitChoice(this)"><i></i>${label}</label>`;
+  return `<div class="sx-radios">${choice(a,labelA,first)}${choice(b,labelB,!first)}</div>`;
+}
+function sharingLimitSwitch(button){
+  const on=button.getAttribute("aria-checked")!=="true";
+  button.setAttribute("aria-checked",String(on));
+  button.classList.toggle("on",on);
+  button.dataset.inherited="false";
+  sharingRememberLimits(button.form);
+}
+function sharingLimitChoice(input){
+  for(const radio of input.closest(".sx-radios").children)radio.classList.toggle("on",radio.contains(input));
+  const fields=input.form.querySelector("[data-share-fields]");
+  if(fields)fields.hidden=input.value==="default";
+}
+function sharingLimitValues(panel){
+  const limits={};
+  for(const field of panel.querySelectorAll("select, input:checked")){
+    if(!field.value)continue;
+    limits[field.name]=field.name==="when_over_limit"?field.value:BigInt(field.value);
+  }
+  for(const button of panel.querySelectorAll("[data-limit]")){
+    if(button.dataset.inherited!=="true")limits[button.dataset.limit]=button.getAttribute("aria-checked")==="true";
+  }
+  return limits;
+}
+function sharingLimitsCard(s){
+  const defaults=s.defaultDraft||s.limitRows?.get("defaults");
+  const head=sharingCardHead("Playback limits","Optional. Shared titles travel over the internet, so a limit can keep playback smooth. Each share can have its own.");
+  if(!defaults)return sharingCard(head+(s.limitRows?.has("defaults")?'Limits unavailable. '+sharingButton("Reload","sharingRetryLimits()",s.busy):"Loading limits…"),"sharing-limits");
+  const panels=["source_default","receiver_default"].map(key=>{
+    const source=key==="source_default";
+    return `<fieldset class="sx-panel" data-default="${key}"><h3>${source?"When others watch your libraries":"When this server watches shared libraries"}</h3>
+      ${sharingLimitFields(defaults[key],source)}
+      ${source?'<p class="sx-limit-note warn">Converting 4K HDR needs a hardware encoder.</p>':'<p class="sx-limit-note">Applies to everyone on this server. Each person can still pick a lower Quality on their own device. The other Cinema’s limits apply as well. The stricter one wins.</p>'}</fieldset>`;
+  }).join("");
+  return sharingCard(head+`<form onchange="sharingRememberLimits(this)" onsubmit="sharingSaveLimits(event,'defaults')"><div class="sx-limit-pair">${panels}</div><div class="sx-panelfoot"><button class="sm"${s.busy||s.editor?" disabled":""}>Save limits</button></div></form>`,"sharing-limits");
+}
+function sharingRetryLimits(){
+  const s=SHARING_MANAGEMENT;
+  if(!s||s.busy||s.editor||!sharingCurrent(s.capture))return;
+  s.limitRows=null;
+  void sharingLoadLimits(s);
+}
+function sharingLinkText(link){
+  if(!link?.down_kbps)return "Not measured yet. It is measured the first time something plays.";
+  const minutes=Math.floor(Number(link.age_ms)/60000);
+  const age=minutes<1?"just now":minutes+" minute"+(minutes===1?"":"s")+" ago";
+  return Number(link.down_kbps)/1000+" Mb/s"+(link.age_ms!=null?", measured "+age:"");
+}
+function sharingLimitBadges(l){
+  if(!l||l==="unknown")return "Limits cannot be listed";
+  const badge=(label,cls)=>`<span class="vbadge ${cls}">${esc(label)}</span>`;
+  if(!l.max_height&&!l.max_bitrate_kbps&&l.allow_hdr==null&&l.allow_dolby_vision==null&&l.allow_dv_processing==null)return "No limits";
+  return (l.max_height?badge("Up to "+sharingLimitLabel("max_height",l.max_height),"res"):"")+
+    (l.max_bitrate_kbps?badge(sharingLimitLabel("max_bitrate_kbps",l.max_bitrate_kbps),"codec"):"")+
+    badge("HDR",l.allow_hdr===false?"off":"hdr")+badge("DV",l.allow_dolby_vision===false?"off":"dv")+
+    (l.allow_dv_processing===true?badge("DV processing","enh"):"");
+}
+function sharingLimitsRow(s,key,name){
+  const data=s.limitRows?.get(key);
+  if(data===undefined)return "";
+  if(!data)return '<div class="sx-limits">Limits unavailable. '+sharingButton("Reload","sharingRetryLimits()",s.busy)+'</div>';
+  const source=key.startsWith("exports/");
+  const defaults=s.limitRows.get("defaults")[source?"source_default":"receiver_default"];
+  const line=(who,value)=>`<div class="sx-limits">${who?`<b>${who}</b>`:""}${value}</div>`;
+  const own=data.limits?"Set for this share":"Your default";
+  const summary=source?line("",sharingLimitBadges(data.effective)+" "+own):
+    line("They allow",data.source_limits==="unknown"?`Not shown. ${esc(name)} is on an older version, so its limits still apply but cannot be listed here.`:sharingLimitBadges(data.source_limits))+
+    line("Link",sharingLinkText(data.link))+
+    line("Your limits",data.limits?sharingLimitBadges(data.effective)+" "+own:
+      own+" ("+([defaults.max_height&&sharingLimitLabel("max_height",defaults.max_height),defaults.max_bitrate_kbps&&sharingLimitLabel("max_bitrate_kbps",defaults.max_bitrate_kbps)].filter(Boolean).join(" · ")||"No limit")+")");
+  if(s.editor?.mode!=="limits"||s.editor.key!==key)return summary;
+  const e=s.editor;
+  return summary+`<form class="sx-panel" data-limits onchange="sharingRememberLimits(this)" onsubmit="sharingSaveLimits(event,'${key}')"><h3>Limits for ${esc(name)}</h3>
+    ${sharingLimitChoices("scope",!e.draft,"default","Use my default","custom","Set for this share")}
+    <div data-share-fields${e.draft?"":" hidden"}>${sharingLimitFields(e.draft||{},source,defaults)}</div>
+    <p class="sx-limit-note">${data.link?.down_kbps?"Recent link to "+esc(name)+": "+sharingLinkText(data.link)+". ":""}Applies from the next title started.</p>
+    ${e.error?`<p role="alert" class="sx-alert">${esc(e.error)}</p>`:""}
+    <div class="sx-panelfoot">${e.ready?`<button class="sm"${s.busy?" disabled":""}>Save limits</button>`:sharingButton("Reload","sharingReloadLimits()",s.busy)}
+    ${sharingButton("Cancel","sharingCloseEditor()",s.busy)}</div></form>`;
+}
+function sharingLimitsButton(s,key){
+  if(!s.limitRows?.get(key))return "";
+  return sharingButton("Limits",`sharingOpenLimits('${key}')`,s.busy,s.editor?.key===key?"sm":"ghost sm");
+}
+function sharingOpenLimits(key){
+  const s=SHARING_MANAGEMENT,data=s?.limitRows?.get(key);
+  if(!data||s.busy||!sharingCurrent(s.capture))return;
+  sharingStopConnection();sharingQRStop();s.confirm=null;s.revision++;
+  s.editor={mode:"limits",key,generation:data.generation,draft:data.limits,ready:true,revision:0};
+  sharingPaint();
+}
+async function sharingReloadLimits(){
+  await sharingWork(async(s,e)=>{
+    const data=await sharingRequest(sharingLimitsPath(e.key),{capture:s.requestCapture});
+    if(!sharingCurrent(s.requestCapture))return;
+    if(!data?.effective||typeof data.generation!=="bigint")throw new Error("Could not reload these limits.");
+    s.limitRows.set(e.key,data);
+    e.generation=data.generation;e.draft=data.limits;e.error="";e.ready=true;
+  });
+}
+async function sharingSaveLimits(event,key){
+  event.preventDefault();
+  const form=event.currentTarget,s=SHARING_MANAGEMENT,e=s?.editor;
+  if(!s||s.busy||!sharingCurrent(s.capture))return;
+  const defaults=key==="defaults";
+  if(defaults?e:e?.key!==key||!e.ready)return;
+  const body=defaults?sharingDefaultValues(form):
+    {generation:e.generation,limits:form.elements.scope.value==="default"?null:sharingLimitValues(form.querySelector("[data-share-fields]"))};
+  await sharingWork(async state=>{
+    let reply;
+    if(!defaults)e.sent=true;
+    try{reply=await sharingRequest(sharingLimitsPath(key),{method:"PUT",body,capture:state.requestCapture});}
+    catch(error){
+      if(error.status===409)throw new Error("Someone else changed this share. Reload its limits before saving again.");
+      throw error;
+    }
+    if(!sharingCurrent(state.requestCapture))return;
+    if(!reply||(defaults?(!reply.source_default||!reply.receiver_default):typeof reply.generation!=="bigint"))throw new Error("Reload to confirm the saved limits.");
+    state.limitRows.set(key,{...state.limitRows.get(key),...reply});
+    if(defaults){state.defaultDraft=null;state.limitRows=null;void sharingLoadLimits(state);}
+    else{state.editor=null;state.revision++;}
+    state.flash="Playback limits saved.";
+  });
+}
+function sharingDefaultValues(form){
+  return Object.fromEntries(Array.from(form.querySelectorAll("[data-default]"),panel=>[panel.dataset.default,sharingLimitValues(panel)]));
+}
+function sharingRememberLimits(form){
+  const s=SHARING_MANAGEMENT;
+  if(!s||s.busy||!sharingCurrent(s.capture))return;
+  if(!form.elements.scope)s.defaultDraft=sharingDefaultValues(form);
+  else if(s.editor?.mode==="limits"){
+    s.editor.draft=form.elements.scope.value==="default"?null:sharingLimitValues(form.querySelector("[data-share-fields]"));
+    s.editor.revision++;
+  }
+}
+
 function sharingManagementHTML(){
   const s=SHARING_MANAGEMENT;if(!s)return "";
   if(!s.enabled)return sharingSwitchHTML(s);
   const blocked=!!sharingTailscaleModel(s.status).blocked;
-  return sharingSwitchHTML(s)+sharingTailscaleHTML(s)+(s.flash?`<p role="status" class="sx-toast">${esc(s.flash)}</p>`:"")+(s.error?`<p role="alert" class="sx-alert">${esc(s.error)}</p>`:"")+sharingInvitationsHTML(s,blocked)+sharingImportsHTML(s,blocked)+sharingExportsHTML(s)+sharingLogHTML(s)+sharingTroubleshootingHTML(s);
+  return sharingSwitchHTML(s)+sharingTailscaleHTML(s)+sharingLimitsCard(s)+(s.flash?`<p role="status" class="sx-toast">${esc(s.flash)}</p>`:"")+(s.error?`<p role="alert" class="sx-alert">${esc(s.error)}</p>`:"")+sharingInvitationsHTML(s,blocked)+sharingImportsHTML(s,blocked)+sharingExportsHTML(s)+sharingLogHTML(s)+sharingTroubleshootingHTML(s);
 }
 // A local label never changes the Source identity or viewer access: only
 // people on this server see it, and the other Cinema keeps its own name.
@@ -1201,7 +1417,7 @@ async function sharingSave(){
   },"save");
 }
 async function sharingReload(){await sharingWork(async(s)=>{
-  s.nodesAt=0;
+  s.nodesAt=0;s.limitRows=null;
   const [,status]=await Promise.all([sharingRefreshLists(s,s.requestCapture),sharingManagementRead("/sharing/status",s.requestCapture)]);
   if(!sharingCurrent(s.requestCapture))throw new Error("Sharing edit changed");s.status=status;s.error="";s.details=Object.create(null);
 });sharingScheduleBackground(false);}
