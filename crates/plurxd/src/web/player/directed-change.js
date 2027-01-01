@@ -1253,8 +1253,7 @@ async function openSessionRetryingNotYet(fileId, opts, signal, options){
           pendingSessions.add(failure.pending_session_id);
         if(signal&&signal.aborted) throw superseded();
         if(answeredLocally&&failure&&answeredLocally(failure)) throw error;
-        const source=failure?PlaybackPolicy.classifyStreamFailure({
-          status:failure.status,code:failure.code,context:where}):null;
+        const source=PlaybackPolicy.createRefusalSource(failure,where);
         const step=PlaybackPolicy.createRetryStep({
           attempt,elapsedMs:Date.now()-began,source});
         if(step.action==="fail") throw error;
