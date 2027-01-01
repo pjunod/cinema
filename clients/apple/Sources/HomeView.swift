@@ -154,24 +154,24 @@ struct HomeView: View {
     private func keepSelectionVisible() {
         let visible = selectedTab.visibleSelection(model.features)
         if visible != selectedTab { selectedTab = visible }
-        #if os(tvOS)
-        placeForLayout()
-        #endif
+        place(selectedTab)
+    }
+
+    /// Encore keeps Channels inside Live TV, and on television Recordings too,
+    /// with Movies and Shows where the other layouts have Libraries. Moves the
+    /// viewer, with their history, to the tab that holds the page of `tab`.
+    private func place(_ tab: HomeTab) {
+        let old = EncoreNavigation.Placement(tab: tab, paths: remoteNavigation.paths)
+        let new = EncoreNavigation.place(old, tabs: model.encoreTabs, collection: model.collection(kind:))
+        if let view = new.liveView { remoteNavigation.requestedLiveView = view }
+        if new.paths != old.paths { remoteNavigation.paths = new.paths }
+        if new.tab != remoteNavigation.selectedTab { remoteNavigation.selectedTab = new.tab }
+        // Also for the same tab: its first page may have changed, and the side
+        // panel asks for focus on the page right after this.
+        remoteNavigation.synchronizeRoute()
     }
 
     #if os(tvOS)
-    /// Encore on television has Movies and Shows where the other layouts have
-    /// Libraries, and keeps Recordings and Channels inside Live TV. Moves the
-    /// viewer, with their history, to the tab that holds the same page.
-    private func placeForLayout() {
-        let old = EncoreNavigation.Placement(tab: selectedTab, paths: remoteNavigation.paths)
-        let new = EncoreNavigation.place(old, tabs: model.layout == .encore ? model.encoreTelevisionTabs : nil,
-                                         collection: model.collection(kind:))
-        if let view = new.liveView { remoteNavigation.requestedLiveView = view }
-        if new.paths != old.paths { remoteNavigation.paths = new.paths }
-        if new.tab != selectedTab { selectedTab = new.tab }
-    }
-
     private struct SharedLibraryQuestion: Equatable { let asks: Bool, epoch: UInt64, identity: String }
 
     private func learnSharedLibraries() async {
@@ -192,7 +192,26 @@ struct HomeView: View {
     /// ignored rather than flashed and then snapped back to Home.
     private func select(_ tab: HomeTab) {
         guard tab.isVisible(model.features) else { return }
-        selectedTab = tab
+        place(tab)
+    }
+
+    /// A title's "Make channel". The Channels page may not have been opened
+    /// yet, so the request waits for it.
+    private func makeChannel(_ note: Notification) {
+        guard HomeTab.libraryChannels.isVisible(model.features), let seed = LibraryChannelCreationSeed(note) else { return }
+        remoteNavigation.requestedChannelSeed = seed
+        select(.libraryChannels)
+        // The title may be open over Live TV, which now has to show Channels.
+        if selectedTab == .liveTv, remoteNavigation.paths[.liveTv]?.isEmpty == false { remoteNavigation.paths[.liveTv] = [] }
+    }
+
+    /// Encore on iPhone and iPad has no Channels page beside Live TV's.
+    private var shellTabs: [HomeTab] {
+        let tabs = HomeTab.viewerTabs.filter { $0.isVisible(model.features) }
+        #if os(iOS)
+        if let encore = model.encoreTabs { return tabs.filter(encore.contains) }
+        #endif
+        return tabs + encoreLibraryTabs
     }
 
     private var encoreLibraryTabs: [HomeTab] {
@@ -213,7 +232,7 @@ struct HomeView: View {
             selection: selectedTab, layout: model.layout, expanded: navigationExpanded,
             chromeFocusRequested: viewerNavigationFocusRequested,
             accessibilityNavigation: dynamicTypeSize.isAccessibilitySize,
-            visibleTabs: HomeTab.viewerTabs.filter { $0.isVisible(model.features) } + encoreLibraryTabs,
+            visibleTabs: shellTabs,
             recordingsAttention: model.features.recordings ? (dvr.overview?.counts.attention ?? 0) : 0,
             selectionChanged: select,
             standardNavigationIsPushed: !(remoteNavigation.paths[selectedTab] ?? []).isEmpty || destinationRootVisible[selectedTab] == false,
@@ -251,7 +270,7 @@ struct HomeView: View {
             guard phase == .active, model.phase == .ready else { return }
             Task { await model.loadHome() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .makeLibraryChannelFromItem)) { _ in select(.libraryChannels) }
+        .onReceive(NotificationCenter.default.publisher(for: .makeLibraryChannelFromItem), perform: makeChannel)
         #if os(iOS)
         .onReceive(NotificationCenter.default.publisher(for: .plurxReminderWatch)) { _ in select(.liveTv) }
         #endif

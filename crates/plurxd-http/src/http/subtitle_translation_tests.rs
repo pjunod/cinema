@@ -3165,9 +3165,13 @@ async fn an_interrupted_text_start_resumes_once_its_claim_lapses() {
     )
     .expect("extracted track");
     let owner = uuid();
-    let claim = |until_ms| {
+    // A claim must end after the moment it is made, so both come from one
+    // reading of the clock.
+    let claim = |lasts_ms| {
+        let now = crate::clock::clock_ms();
+        let until_ms = now + lasts_ms;
         access(
-            crate::clock::clock_ms(),
+            now,
             IntentAccess::PrepareText {
                 id: intent.id.clone(),
                 owner: owner.clone(),
@@ -3192,14 +3196,12 @@ async fn an_interrupted_text_start_resumes_once_its_claim_lapses() {
         assert_eq!(answer["reason"], "preparing_source", "{answer}");
     };
     // Another node is at work: reading here starts nothing.
-    claim(crate::clock::clock_ms() + 60_000)
-        .await
-        .expect("claim");
+    claim(60_000).await.expect("claim");
     waiting(&read(verified()).await.expect("read").0);
     settle().await;
     waiting(&read(vec![]).await.expect("still theirs").0);
     // That node went away. One without a text model leaves the request alone.
-    claim(crate::clock::clock_ms() + 1).await.expect("lapse");
+    claim(1).await.expect("lapse");
     settle().await;
     waiting(&read(vec![]).await.expect("read").0);
     settle().await;

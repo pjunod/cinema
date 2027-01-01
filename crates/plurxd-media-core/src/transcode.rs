@@ -1403,6 +1403,7 @@ pub use manager_create::{
 };
 #[path = "transcode/manager/describe.rs"]
 mod manager_describe;
+pub(crate) use manager_describe::CapacityLimits;
 #[path = "transcode/manager/maintenance.rs"]
 mod manager_maintenance;
 #[cfg(target_os = "linux")]

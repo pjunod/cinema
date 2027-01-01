@@ -194,16 +194,18 @@ enum EncoreNavigation {
         return [.home] + libraries + outside + [.search]
     }
 
-    /// A phone's five, less what the server has switched off. Which page is
+    /// A phone's tabs, less what the server has switched off. Which page is
     /// open never changes them.
-    static func phoneTabs(_ features: ServerFeatures) -> [HomeTab] {
-        [.home, .libraries, .liveTv, .libraryChannels, .search].filter { $0.isVisible(features) }
+    static func phoneTabs(_ features: ServerFeatures) -> [HomeTab] { tabletTabs(features) + [.search] }
+
+    /// The tablet's pill. Search is the round button beside it. Channels is a
+    /// view inside Live TV, with a tab only on a server that has no Live TV.
+    static func tabletTabs(_ features: ServerFeatures) -> [HomeTab] {
+        [.home, .libraries, features.liveTv ? .liveTv : .libraryChannels].filter { $0.isVisible(features) }
     }
 
-    /// The tablet's pill. Search is the round button beside it.
-    static func tabletTabs(_ features: ServerFeatures) -> [HomeTab] {
-        [.home, .libraries, .liveTv, .libraryChannels].filter { $0.isVisible(features) }
-    }
+    /// Every page iPhone and iPad have a way to.
+    static func touchTabs(_ features: ServerFeatures) -> [HomeTab] { phoneTabs(features) + profileTabs(features) }
 
     /// Behind the profile button on iPhone and iPad.
     static func profileTabs(_ features: ServerFeatures) -> [HomeTab] {
@@ -216,7 +218,7 @@ enum EncoreNavigation {
         var liveView: LiveTvBrowseView?
     }
 
-    /// The same page and history, in the tabs a television shows. `tabs` is
+    /// The same page and history, in the tabs this device shows. `tabs` is
     /// nil when Encore is not the layout.
     static func place(_ old: Placement, tabs: [HomeTab]?, collection: (String) -> LibraryCollection?) -> Placement {
         var new = old
@@ -246,8 +248,8 @@ enum EncoreNavigation {
             if new.tab == tab { new.tab = .libraries }
             if new.paths[tab] != nil { new.paths[tab] = nil }
         }
-        // Recordings and Channels are views of Live TV.
-        if tabs.contains(.liveTv), new.tab == .recordings || new.tab == .libraryChannels {
+        // Recordings and Channels are views of Live TV, where they have no page of their own.
+        if tabs.contains(.liveTv), !tabs.contains(new.tab), new.tab == .recordings || new.tab == .libraryChannels {
             new.liveView = new.tab == .recordings ? .recordings : .channels
             new.tab = .liveTv
         }
@@ -256,6 +258,16 @@ enum EncoreNavigation {
 }
 
 extension AppModel {
+    /// Every page Encore has a way to on this device; nil in another layout.
+    var encoreTabs: [HomeTab]? {
+        guard layout == .encore else { return nil }
+        #if os(tvOS)
+        return encoreTelevisionTabs
+        #else
+        return EncoreNavigation.touchTabs(features)
+        #endif
+    }
+
     var encoreTelevisionTabs: [HomeTab] {
         EncoreNavigation.televisionTabs(libraryKinds: libraries.map { Self.canonicalLibraryKind($0.kind) },
                                         shared: features.sharedLibraries ? hasSharedLibraries : false,
