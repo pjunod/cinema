@@ -29198,7 +29198,9 @@ async fn source_readers_per_root_setting_round_trips_and_rejects_only_bad_input(
                     source_generation: "source:1".into(),
                     source_size: 100,
                     source_mtime: 1,
-                    source_sha256: "d".repeat(64),
+                    // Different bytes each: one process at a time builds
+                    // the indexes of the same bytes.
+                    source_sha256: format!("{index:064}"),
                     cache_key: format!("{index:064}"),
                     pipeline_digest: "a".repeat(64),
                 },
@@ -29815,6 +29817,54 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         format!("row:{row_id}"),
         "{home}"
     );
+
+    // A row that is only a Shortcuts tile still sends its first page: the
+    // tile is drawn from its newest titles.
+    let row_key = format!("row:{row_id}");
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts"}, {"key": row_key, "hidden": true}], "shortcuts": [row_key]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert_eq!(home["shortcuts"][0]["key"], row_key, "{home}");
+    assert_eq!(home["rows"][row_id.to_string()]["total"], 1, "{home}");
+    assert_eq!(
+        home["rows"][row_id.to_string()]["items"]
+            .as_array()
+            .expect("items")
+            .len(),
+        1,
+        "{home}"
+    );
+    assert!(
+        home["layout"]
+            .as_array()
+            .expect("layout")
+            .iter()
+            .all(|e| e["key"] != row_key),
+        "{home}"
+    );
+    // With the Shortcuts row hidden no tile is drawn, so the row is not read.
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts", "hidden": true}, {"key": row_key, "hidden": true}], "shortcuts": [row_key]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert!(home["rows"].get(row_id.to_string()).is_none(), "{home}");
+    let (status, _) = call(&app, delete("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Customize Home says which listed rows are empty and why; Home leaves
     // them out. A row on a tag nobody has applied names that tag.

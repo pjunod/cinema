@@ -128,9 +128,14 @@ effort-rust-check: fmt-check spike-lock-check standalone-graph-check # Compile s
 # separate check pass the lane used to run first compiled the workspace twice.
 # The workspace pass turns on cluster-integration-tests, which includes cluster:
 # some Linux tests build only with it, and nothing else on a PR compiles them.
+# The standalone pass and the macOS type-check each compile three large crates
+# in a chain, so either alone keeps one CPU busy; they run at the same time, the
+# macOS one in its own target directory (docs/ci/RUST-GATE-IMAGE.md).
 .PHONY: fast-rust-gate
-fast-rust-gate: fmt-check spike-lock-check standalone-graph-check # Run Clippy for standalone, clustered workspace and vendored Hiqlite
-	$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings
+fast-rust-gate: fmt-check spike-lock-check standalone-graph-check # Run Clippy for standalone, clustered workspace and vendored Hiqlite, and the macOS type-check
+	scripts/run-together \
+	  "standalone Clippy" "$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings" \
+	  "macOS type-check" "CARGO='$(CARGO)' scripts/check-macos-cross"
 	$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster-integration-tests -- -D warnings
 	$(MAKE) hiqlite-vendor-clippy
 
@@ -1680,7 +1685,7 @@ cinema-remote-browser-check: # Run Cinema browser contracts with provisioned Pla
 	@export PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}"; \
 		node="$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}"; \
 		if [ "$$(uname -s)" = Linux ]; then set -- xvfb-run -a "$$node"; else set -- "$$node"; fi; \
-		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs tests/web/title-logo.browser.cjs tests/web/item-actions.browser.cjs
+		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs tests/web/title-logo.browser.cjs tests/web/item-actions.browser.cjs tests/web/home-shortcuts.browser.cjs
 
 .PHONY: library-rows-browser-check
 library-rows-browser-check: # Test grouped library rows and the duplicate-show finder with provisioned Playwright

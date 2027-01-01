@@ -2037,7 +2037,9 @@ jobs:
     name: Apple iOS + tvOS tests
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && ((needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true') || needs.scope.outputs.desktop_macos == 'true')
-    runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.3]
+    # `primary` is the Mac this suite is timed for. On the M5's CI account the
+    # caption tests ran 20 to 200 times slower and failed (run 23496).
+    runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.3, primary]
     # Full mobile units precede the same mandatory native suite as the fast lane.
     timeout-minutes: 120
     env:

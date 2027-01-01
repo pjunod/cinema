@@ -893,7 +893,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
         let pipeline_version = pipeline_version.map(str::to_owned);
         self.with_conn(move |conn| {
             let capacity = super::super::fragment_index_cluster::analysis_source_capacity_clause("?3", "?1");
-            let file_turn = super::super::fragment_index_cluster::analysis_file_turn_clause("?3");
+            let file_turn = super::super::fragment_index_cluster::analysis_file_turn_clause("?3", "?1");
             let viewer = if viewer_only {
                 super::super::fragment_index_cluster::analysis_live_viewer_clause("?3")
             } else { "1".to_owned() };

@@ -1485,7 +1485,7 @@ class CompileWorkflowContractTests(unittest.TestCase):
                     re.search(r"NEXTEST_SHA256: [0-9a-f]{64}", self.lane).group(0),
                     'RUST_MIN_STACK: "8388608"', "PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe",
                     "python3 -m validation.rust_units shard --archive target/rust-units/archive.tar.zst "
-                    "--index 1 --threads 2",
+                    "--index 1 --threads 4",
                     "--workspace-remap . --profile ci --run-ignored all --message-format json",
                     # The shard refuses a plan that does not state its archive.
                     "--listing target/rust-units/listing.json --archive target/rust-units/archive.tar.zst"):
@@ -2965,6 +2965,23 @@ class TestDiskTests(unittest.TestCase):
         with mock.patch("sys.stdout", io.StringIO()) as out:
             ru.require_test_disk("/tmp", statvfs=enough)
         self.assertIn("test disk:", out.getvalue())
+
+    def test_more_threads_do_not_widen_the_cpus_the_tests_see(self):
+        # A development check runs four threads. The daemon's software budget
+        # follows the CPU count, so with a fourth CPU it could pass a test that
+        # fails on a lane shard, and the lane would adopt that pass.
+        plan = {"run": 9, "head": "a" * 40, "filters": ["all()"], "serial_filters": [], "crates": {}}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(ru, "STATE", Path(directory)), \
+                mock.patch.object(ru, "EXTRACT", Path(directory, "extract")), \
+                mock.patch.object(ru, "require_test_disk"), \
+                mock.patch.object(ru.os, "sched_getaffinity", return_value={0, 1, 2, 3}, create=True), \
+                mock.patch.object(ru.os, "sched_setaffinity", create=True) as pinned, \
+                mock.patch.object(ru, "run_nextest", return_value=(0, {})) as nextest, \
+                mock.patch("sys.stdout", io.StringIO()):
+            ru.run_shard_tests(plan, "archive.tar.zst", 1, 1, 4, Path(directory), checked="d" * 64)
+        pinned.assert_called_once_with(0, [0, 1, 2])
+        command = nextest.call_args.args[0]
+        self.assertEqual(command[command.index("--test-threads") + 1], "4")
 
     def test_shards_slice_the_plan_and_ask_nextest_for_its_event_stream(self):
         plan = {"run": 9, "head": "a" * 40, "filters": ["all()"], "serial_filters": ["test(=s::c)"],

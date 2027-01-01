@@ -328,7 +328,7 @@ async fn a_tile_between_distant_hevc_keyframes_shows_the_earlier_one() {
     let Some(mut fixture) = fixture_at(14, 70, &codec).await else {
         return;
     };
-    fixture.sweep.turn(&CancellationToken::new()).await;
+    assert!(turns_until(&mut fixture, 1).await);
     let held = fixture.sweep.deps.previews.held(&fixture.file).await;
     assert!(held.is_some_and(|held| held.manifest.complete()));
     let levels = tile_levels(&fixture, 35).await;
@@ -348,7 +348,7 @@ async fn an_idle_node_makes_a_set_whose_tiles_show_their_own_time() {
         return;
     };
     let shutdown = CancellationToken::new();
-    fixture.sweep.turn(&shutdown).await;
+    assert!(turns_until(&mut fixture, 1).await);
     let previews = Arc::clone(&fixture.sweep.deps.previews);
     assert_eq!(
         previews.snapshot().sets_built,
@@ -423,7 +423,7 @@ async fn a_run_told_to_stop_keeps_its_place_and_blames_nobody() {
     let previews = Arc::clone(&fixture.sweep.deps.previews);
     assert!(fixture.sweep.build.is_some(), "kept for the next run");
     assert_eq!(previews.snapshot().sets_failed, 0);
-    fixture.sweep.turn(&CancellationToken::new()).await;
+    assert!(turns_until(&mut fixture, 1).await);
     assert_eq!(previews.snapshot().sets_built, 1);
 }
 
@@ -444,8 +444,13 @@ async fn an_undecodable_file_is_noted_once_and_not_tried_again() {
         .and_then(|file| file.set_modified(modified))
         .expect("restore the time");
     let shutdown = CancellationToken::new();
-    fixture.sweep.turn(&shutdown).await;
     let previews = Arc::clone(&fixture.sweep.deps.previews);
+    for _ in 0..TURNS {
+        fixture.sweep.turn(&shutdown).await;
+        if previews.snapshot().sets_failed > 0 {
+            break;
+        }
+    }
     assert_eq!(previews.snapshot().sets_failed, 1);
     assert!(previews.held(&fixture.file).await.is_none());
     previews.want(fixture.file.id);
@@ -465,36 +470,44 @@ async fn a_file_a_viewer_opened_is_made_even_after_the_walk_passed_it() {
     let previews = Arc::clone(&fixture.sweep.deps.previews);
     assert_eq!(previews.snapshot().sets_built, 0);
     previews.want(fixture.file.id);
-    fixture.sweep.turn(&shutdown).await;
+    assert!(turns_until(&mut fixture, 1).await);
     assert_eq!(previews.snapshot().sets_built, 1);
 }
 
-/// Turns until the first sheet is written, then holds the build there.
+/// Whether the build at hand has a sheet.
+fn has_a_sheet(sweep: &Sweep) -> bool {
+    let build = sweep.build.as_ref();
+    build.is_some_and(|build| build.stored.manifest.ready_tiles > 0)
+}
+
+/// Turns until the first sheet is written, then holds the build there. A run
+/// ends after `RUN` whatever it made, and a loaded host may need several for
+/// one sheet.
 async fn stopped_after_a_sheet(fixture: &mut Fixture) -> PathBuf {
-    let stop = CancellationToken::new();
     let previews = Arc::clone(&fixture.sweep.deps.previews);
-    let sheet_written = async {
-        while previews
-            .snapshot()
-            .building
-            .is_none_or(|(_, ready, _)| ready == 0)
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    for _ in 0..TURNS {
+        let stop = CancellationToken::new();
+        let sheet_written = async {
+            while previews
+                .snapshot()
+                .building
+                .is_none_or(|(_, ready, _)| ready == 0)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            stop.cancel();
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = fixture.sweep.turn(&stop) => {}
+            () = sheet_written => {}
         }
-        stop.cancel();
-        std::future::pending::<()>().await
-    };
-    let turns = async {
-        while !stop.is_cancelled() {
-            fixture.sweep.turn(&stop).await;
+        if has_a_sheet(&fixture.sweep) {
+            break;
         }
-    };
-    tokio::select! {
-        () = turns => {}
-        () = sheet_written => {}
     }
-    let build = fixture.sweep.build.as_ref().expect("kept for the next run");
-    assert!(build.stored.manifest.ready_tiles > 0);
+    assert!(has_a_sheet(&fixture.sweep), "kept for the next run");
+    let build = fixture.sweep.build.as_ref().expect("a build");
     build.dir.clone()
 }
 
@@ -506,26 +519,47 @@ async fn a_viewer_who_arrives_during_a_run_gets_the_lane_at_once() {
     let transcode = Arc::clone(&fixture.sweep.deps.transcode);
     let previews = Arc::clone(&fixture.sweep.deps.previews);
     let shutdown = CancellationToken::new();
-    let viewer = async {
-        while previews
-            .snapshot()
-            .building
-            .is_none_or(|(_, ready, _)| ready == 0)
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    // A run that ends by itself just as the viewer arrives gives nothing up,
+    // so that viewer comes again during the next one.
+    let mut yielded = None;
+    for _ in 0..TURNS {
+        let over = CancellationToken::new();
+        let viewer = async {
+            while !transcode.admissions().background_is_active()
+                || previews
+                    .snapshot()
+                    .building
+                    .is_none_or(|(_, ready, _)| ready == 0)
+            {
+                if over.is_cancelled() {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _waiting = transcode.admissions().wait_for_slot();
+            let since = Instant::now();
+            while transcode.admissions().background_is_active() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let waited = since.elapsed();
+            // Still in line while the run ends.
+            over.cancelled().await;
+            Some(waited)
+        };
+        let run = async {
+            let (pause, _) = fixture.sweep.turn(&shutdown).await;
+            over.cancel();
+            pause
+        };
+        let (pause, waited) = tokio::join!(run, viewer);
+        if pause == BUSY {
+            yielded = waited;
+            break;
         }
-        assert!(transcode.admissions().background_is_active());
-        let waiting = transcode.admissions().wait_for_slot();
-        let since = Instant::now();
-        while transcode.admissions().background_is_active() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        (since.elapsed(), waiting)
-    };
-    let ((pause, _), (waited, _waiting)) = tokio::join!(fixture.sweep.turn(&shutdown), viewer);
+    }
     // The local check, the kill, and at worst the grace for a hung child.
+    let waited = yielded.expect("a run left for the viewer");
     assert!(waited < Duration::from_secs(3), "{waited:?}");
-    assert_eq!(pause, BUSY);
     let build = fixture.sweep.build.as_ref().expect("kept for later");
     assert!(!build.stored.manifest.complete());
     assert_eq!(build.failed, 0, "a killed frame is not the file's fault");
@@ -565,12 +599,7 @@ async fn sheets_removed_between_runs_are_never_counted_again() {
     // Made again from the start when it comes up next. A run ends after a
     // while, so a slow machine needs more than one.
     previews.want(fixture.file.id);
-    for _ in 0..20 {
-        fixture.sweep.turn(&shutdown).await;
-        if fixture.sweep.build.is_none() {
-            break;
-        }
-    }
+    assert!(turns_until(&mut fixture, 1).await);
     let held = previews.held(&fixture.file).await.expect("set").manifest;
     assert!(held.complete());
     let sheets = held.tile_count.div_ceil(TILES_PER_SHEET);
@@ -715,9 +744,13 @@ async fn close_root(fixture: &Fixture, file: &MediaFile) -> BackgroundSourceOwne
     owner
 }
 
+/// Runs a set may take on a loaded host, where each stops after `RUN`. At
+/// full length they still end before the harness kills the test.
+const TURNS: usize = 30;
+
 /// Turns, without the pauses between them, until `done` sets are made.
 async fn turns_until(fixture: &mut Fixture, done: u64) -> bool {
-    for _ in 0..12 {
+    for _ in 0..TURNS {
         fixture.sweep.turn(&CancellationToken::new()).await;
         if fixture.sweep.deps.previews.snapshot().sets_built >= done {
             return true;
@@ -819,7 +852,7 @@ async fn sets_a_viewer_wants_on_a_closed_root_leave_turns_for_other_roots() {
     fixture
         .sweep
         .closed
-        .insert(own, Instant::now() + Duration::from_secs(60));
+        .insert(own, Instant::now() + Duration::from_secs(60 * 60));
     assert!(
         fixture.sweep.due_aside(false).is_none(),
         "its root is closed"
@@ -875,7 +908,7 @@ async fn an_opened_film_gets_its_pictures_while_it_plays_and_the_library_waits()
     assert!(wakeable, "opening a film cuts the wait short");
     assert_eq!(previews.snapshot().sets_built, 0, "nobody opened it");
     previews.want(fixture.file.id);
-    fixture.sweep.turn(&shutdown).await;
+    assert!(turns_until(&mut fixture, 1).await);
     assert_eq!(previews.snapshot().sets_built, 1);
     // And then nothing more while the film plays.
     let (_, newer) = second_library(&fixture).await;
@@ -903,7 +936,7 @@ async fn an_opened_film_never_takes_a_thread_a_stream_holds() {
     assert!(previews.held(&fixture.file).await.is_none());
     assert!(fixture.sweep.build.is_some(), "kept for later");
     drop(playing);
-    fixture.sweep.turn(&CancellationToken::new()).await;
+    assert!(turns_until(&mut fixture, 1).await);
     assert_eq!(previews.snapshot().sets_built, 1);
 }
 
@@ -989,9 +1022,7 @@ async fn an_opened_film_gets_its_pictures_beside_a_job_that_keeps_the_lane() {
         .try_acquire(1, Priority::Background)
         .expect("encoder");
     previews.want(fixture.file.id);
-    for _ in 0..3 {
-        fixture.sweep.turn(&CancellationToken::new()).await;
-    }
+    assert!(turns_until(&mut fixture, 1).await);
     assert_eq!(previews.snapshot().sets_built, 1);
     drop((job, encoder));
     // Nobody opened this one, so it still waits for the lane.
@@ -1238,6 +1269,6 @@ async fn a_film_another_node_is_making_is_looked_at_again_in_case_it_stops() {
     for (_, due) in &mut fixture.sweep.recheck {
         *due = Instant::now();
     }
-    fixture.sweep.turn(&shutdown).await;
+    assert!(turns_until(&mut fixture, 1).await);
     assert_eq!(previews.snapshot().sets_built, 1, "it stopped");
 }
