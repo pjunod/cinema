@@ -4,6 +4,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
@@ -366,5 +367,78 @@ class PlayerControlsFocusTest {
         report.assertIsFocused()
         report.performKeyInput { pressKey(Key.DirectionLeft) }
         pip.assertIsFocused()
+    }
+
+    @Test
+    fun theReplayButtonIsFirstInTheRowAndLeftStopsOnIt() {
+        val calls = mutableListOf<String>()
+        replayPlayer(calls)
+        val replay = compose.onNodeWithTag("player-replay")
+        val back30 = compose.onNodeWithContentDescription("Back 30 seconds")
+        back30.performSemanticsAction(SemanticsActions.RequestFocus)
+        back30.performKeyInput { pressKey(Key.DirectionLeft) }
+        replay.assertIsFocused()
+        replay.performKeyInput { pressKey(Key.DirectionLeft) }
+        replay.assertIsFocused()
+        replay.performKeyInput { pressKey(Key.DirectionRight) }
+        back30.assertIsFocused()
+    }
+
+    @Test
+    fun holdingOkReplaysOnceAndATapStillClicks() {
+        val calls = mutableListOf<String>()
+        replayPlayer(calls)
+        val pause = compose.onNodeWithContentDescription("Pause")
+        pause.performSemanticsAction(SemanticsActions.RequestFocus)
+        pause.performKeyInput { pressKey(Key.DirectionCenter) }
+        compose.runOnIdle { assertEquals(listOf("pause"), calls) }
+        pause.performKeyInput {
+            keyDown(Key.DirectionCenter)
+            advanceEventTime(HOLD_MS + 400)
+            keyUp(Key.DirectionCenter)
+        }
+        compose.runOnIdle { assertEquals(listOf("pause", "replay"), calls) }
+    }
+
+    /** The controls under the shipped adapter; a replay takes them away, as in the player. */
+    private fun replayPlayer(calls: MutableList<String>) {
+        val shown = mutableStateOf(true)
+        fun replay(): Boolean {
+            calls += "replay"
+            shown.value = false
+            return true
+        }
+        compose.setContent {
+            val inputMode = LocalInputModeManager.current
+            SideEffect { inputMode.requestInputMode(InputMode.Keyboard) }
+            PlurxTheme {
+                Box(
+                    Modifier.fillMaxSize().focusable().playerInputAdapter(
+                        state = { if (shown.value) PlayerInputState.Transport else PlayerInputState.Hidden },
+                    ) { outcome, _, _ -> outcome == PlayerInputOutcome.Replay && replay() },
+                ) {
+                    if (shown.value) Controls(
+                        title = "Example episode",
+                        positionMs = 30_000,
+                        durationMs = 60_000,
+                        isPlaying = true,
+                        requestInitialFocus = false,
+                        onReplay = { replay() },
+                        onClose = {},
+                        onPlayPause = { calls += "pause" },
+                        onSeekBack30 = {},
+                        onSeekBack = {},
+                        onSeekForward = {},
+                        onSeekForward30 = {},
+                        onScrub = {},
+                        onScrubEnd = {},
+                        onTracks = {},
+                        onSettings = {},
+                        onInfo = {},
+                        onPip = null,
+                    )
+                }
+            }
+        }
     }
 }

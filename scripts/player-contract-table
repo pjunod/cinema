@@ -211,6 +211,7 @@ function renderTimingsBlock(contract) {
     out.push(`| \`${name}\` | ${show(value)} |`);
   }
   out.push(`| \`steps.skip_seconds\` | ${show(contract.steps.skip_seconds)} |`);
+  out.push(`| \`steps.replay_seconds\` | ${show(contract.steps.replay_seconds)} |`);
   out.push(
     `| \`steps.preview_acceleration\` | ${contract.steps.preview_acceleration
       .map((step) => `${step.step_seconds} s from repeat ${step.from_repeat}`)

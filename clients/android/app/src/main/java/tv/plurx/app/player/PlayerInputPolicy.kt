@@ -21,6 +21,7 @@ internal enum class PlayerContractInput(val contractName: String) {
     Up("up"),
     Down("down"),
     Select("select"),
+    SelectHold("select_hold"),
     Back("back"),
     PlayPause("play_pause"),
     SkipBack("skip_back"),
@@ -37,6 +38,7 @@ internal enum class PlayerInputOutcome(val contractName: String) {
     Activate("activate"),
     TogglePlay("toggle_play"),
     Skip("skip"),
+    Replay("replay"),
     Preview("preview"),
     Commit("commit"),
     Cancel("cancel"),
@@ -92,6 +94,7 @@ internal object PlayerInputPolicy {
             PlayerContractInput.Select,
             PlayerContractInput.TapSurface,
             -> PlayerInputOutcome.Reveal
+            PlayerContractInput.SelectHold -> PlayerInputOutcome.Replay
             PlayerContractInput.Back -> PlayerInputOutcome.Exit
             PlayerContractInput.PlayPause -> PlayerInputOutcome.TogglePlay
             PlayerContractInput.SkipBack,
@@ -106,6 +109,7 @@ internal object PlayerInputPolicy {
             PlayerContractInput.Down,
             -> PlayerInputOutcome.FocusRow
             PlayerContractInput.Select -> PlayerInputOutcome.Activate
+            PlayerContractInput.SelectHold -> PlayerInputOutcome.Replay
             PlayerContractInput.Back -> PlayerInputOutcome.Hide
             PlayerContractInput.PlayPause -> PlayerInputOutcome.TogglePlay
             PlayerContractInput.SkipBack,
@@ -123,6 +127,7 @@ internal object PlayerInputPolicy {
             PlayerContractInput.Select,
             PlayerContractInput.PlayPause,
             -> PlayerInputOutcome.TogglePlay
+            PlayerContractInput.SelectHold -> PlayerInputOutcome.Replay
             PlayerContractInput.Back -> PlayerInputOutcome.Hide
             PlayerContractInput.SkipBack,
             PlayerContractInput.SkipForward,
@@ -139,6 +144,7 @@ internal object PlayerInputPolicy {
             PlayerContractInput.Select -> PlayerInputOutcome.Commit
             PlayerContractInput.Back -> PlayerInputOutcome.Cancel
             PlayerContractInput.PlayPause -> PlayerInputOutcome.CommitThenTogglePlay
+            PlayerContractInput.SelectHold,
             PlayerContractInput.SkipBack,
             PlayerContractInput.SkipForward,
             PlayerContractInput.TapSurface,
@@ -151,7 +157,9 @@ internal object PlayerInputPolicy {
             PlayerContractInput.Up,
             PlayerContractInput.Down,
             -> PlayerInputOutcome.MenuFocus
-            PlayerContractInput.Select -> PlayerInputOutcome.Activate
+            PlayerContractInput.Select,
+            PlayerContractInput.SelectHold,
+            -> PlayerInputOutcome.Activate
             PlayerContractInput.Back -> PlayerInputOutcome.CloseMenu
             PlayerContractInput.PlayPause -> PlayerInputOutcome.TogglePlay
             PlayerContractInput.SkipBack,
@@ -166,7 +174,9 @@ internal object PlayerInputPolicy {
             PlayerContractInput.Up,
             PlayerContractInput.Down,
             -> PlayerInputOutcome.MenuFocus
-            PlayerContractInput.Select -> PlayerInputOutcome.Activate
+            PlayerContractInput.Select,
+            PlayerContractInput.SelectHold,
+            -> PlayerInputOutcome.Activate
             PlayerContractInput.Back -> PlayerInputOutcome.CloseInfo
             PlayerContractInput.PlayPause -> PlayerInputOutcome.TogglePlay
             PlayerContractInput.SkipBack,
@@ -179,7 +189,9 @@ internal object PlayerInputPolicy {
             PlayerContractInput.Left,
             PlayerContractInput.Right,
             -> PlayerInputOutcome.FocusRow
-            PlayerContractInput.Select -> PlayerInputOutcome.Activate
+            PlayerContractInput.Select,
+            PlayerContractInput.SelectHold,
+            -> PlayerInputOutcome.Activate
             PlayerContractInput.Back -> PlayerInputOutcome.Exit
             PlayerContractInput.Up,
             PlayerContractInput.Down,

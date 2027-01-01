@@ -89,6 +89,7 @@ player obeys, subtitles and overlays, layouts and themes.
 | [playback-info-redesign.md](../apple-builds/playback-info-redesign.md) | Apple build 161 playback-info changes. | open |
 | [328-native-stall-parity.md](../apple-builds/328-native-stall-parity.md) | Apple release note for recipe-preserving native stall recovery. | open |
 | [PLAYER-INPUT-CONTRACT.md](PLAYER-INPUT-CONTRACT.md) | One routing table every client obeys — which key does what, in which state. | live |
+| [SUBTITLE-REPLAY.md](SUBTITLE-REPLAY.md) | "What was that?": replay the last 30 seconds with temporary subtitles on Apple TV and Android TV — the ways in, the snap, the track pick, when it ends, and what is not built yet. | open |
 | [PLAYER-INPUT-CONTRACT-PLAN.md](PLAYER-INPUT-CONTRACT-PLAN.md) | How that contract was implemented. | built |
 | [PLAYER-INPUT-PHYSICAL-VERIFICATION-2026-09-02.md](PLAYER-INPUT-PHYSICAL-VERIFICATION-2026-09-02.md) | What the physical devices did on 2026-09-02. | done |
 | [PLAYBACK-SURFACE-CONTRACT.md](PLAYBACK-SURFACE-CONTRACT.md) | Why an error overlay sits over a playing picture on every client, and the one fault contract that ends it (v2, ruled). | live |
