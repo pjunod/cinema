@@ -13,6 +13,17 @@ enum CopyStartPreference {
 }
 
 impl CopyStartPreference {
+    /// A proved resume whose own opening was refused starts again as the
+    /// ordinary mux. That mux would play the bed, so a start that only prefers
+    /// this route sends the object render to the indexed one instead.
+    #[cfg(target_os = "linux")]
+    fn refused_resume(self, carries_render: bool, reason: String) -> String {
+        if carries_render && matches!(self, Self::NativeFel) {
+            return self.local_failure(reason);
+        }
+        vod_refusal_error(NATIVE_CRA_RESUME_RETRY_MUXED, reason)
+    }
+
     fn local_failure(self, error: String) -> String {
         match self {
             Self::Required => error,
@@ -1188,16 +1199,8 @@ pub(super) struct RollingStartInputs {
 
 impl RollingStartInputs {
     pub(super) fn capacity_limits(&self) -> (usize, usize) {
-        let parse = |key, default| {
-            TranscodeManager::parse_num_setting(
-                self.capacity.admission_value(&self.settings, key),
-                default,
-            )
-        };
-        (
-            parse(keys::MAX_HW_SESSIONS, DEFAULT_MAX_HW_SESSIONS),
-            parse(keys::SW_POOL_THREADS, crate::admission::software_budget()),
-        )
+        let limits = super::CapacityLimits::of_snapshot(&self.capacity, &self.settings);
+        (limits.hardware, limits.software)
     }
 
     /// The stored encoder preference; empty is auto.
@@ -2090,6 +2093,8 @@ impl TranscodeManager {
         let base_grade = self
             .grade_preview_with_preference(&file, hdr10, target_height, None, &preference)
             .await;
+        let burn_costs_hdr =
+            base_grade == OutputGrade::Hdr10 && !self.hdr10_burn_with_preference(&preference).await;
         let Tracks {
             audio_index,
             subtitle_burn,
@@ -2098,7 +2103,7 @@ impl TranscodeManager {
             audio_override,
             subtitle_override,
             &Self::lang_prefs_from(&settings),
-            base_grade == OutputGrade::Hdr10,
+            burn_costs_hdr,
         );
 
         // The cache, before anything is claimed. A hit needs no encoder, no
@@ -2376,6 +2381,7 @@ impl TranscodeManager {
             .ensure_text_subtitle(
                 &file,
                 subtitle_burn.as_ref(),
+                grade,
                 crate::process_control::ChildWork::realtime("text subtitle for a session start"),
             )
             .await?;
@@ -3389,13 +3395,14 @@ impl TranscodeManager {
     pub(super) fn reserve_prepared_native_fel_start(
         &self,
         planning: &plurx_core::store::PlaybackPlanningSnapshot,
+        audio: Option<&plurx_core::playback::audio::AudioDelivery>,
         head: Option<Arc<super::manager_native_fel::NativeFelHead>>,
         requires_cra_proof: bool,
     ) -> Option<PreparedNativeFelStart> {
         if !copyseg::supports(planning.file.video_codec.as_deref()) {
             return None;
         }
-        let startup_bytes = rolling_startup_bytes(copy_bitrate(&planning.file), 1.0);
+        let startup_bytes = rolling_startup_bytes(split_copy_bitrate(&planning.file, audio), 1.0);
         let limits = self.ahead_limits_for_start(&planning.settings);
         // Without a prepared head, the split stages beside the ordinary copy
         // within the session's ceiling, which the writer measures as it goes;
@@ -3479,10 +3486,13 @@ impl TranscodeManager {
                 generation: planning_generation,
             ..
         } = self.rolling_start_inputs(file_id, None, plan).await?;
-        // The rolling copy has no object render stage (it runs when the VOD
-        // path refuses, e.g. while the index is pending). A delivery planned
-        // as the render becomes the same claim's answer without that rung,
-        // the lossless bed, which transcodes exactly as the render did.
+        // Only the native Dolby Vision split carries the object render, chosen
+        // below once that split is certain. Any other rolling copy (it runs
+        // when the VOD path refuses, e.g. while the index is pending) serves a
+        // delivery planned as the render as the same claim's answer without
+        // that rung, the lossless bed, which transcodes exactly as the render did.
+        #[cfg(target_os = "linux")]
+        let object_render = audio_delivery.filter(|delivery| delivery.is_object_render());
         let rolling_audio = audio_delivery
             .filter(|delivery| delivery.is_object_render())
             .map(|_| {
@@ -3538,6 +3548,8 @@ impl TranscodeManager {
             (prepared.head, Some(prepared.scratch))
         } else if native_split_requested
             && split_audio == copyseg::SplitAudioEncode::Aac
+            // The head is AAC, and the render may yet replace this start's bed.
+            && object_render.is_none()
             && start_seconds == 0.0
             && recovery.is_some()
         {
@@ -3637,6 +3649,7 @@ impl TranscodeManager {
                 OutputGrade::Sdr,
             ),
             true,
+            false,
         );
         let audio_index = Self::select_tracks_with_prefs(
             &file,
@@ -3777,6 +3790,15 @@ impl TranscodeManager {
             );
         }
         let limits = self.ahead_limits_for_start(&settings);
+        #[cfg(target_os = "linux")]
+        let copy_bitrate = split_copy_bitrate(
+            &file,
+            object_render.filter(|_| {
+                options.convert_dolby_vision
+                    && (native_split_requested || expected_layout.is_some())
+            }),
+        );
+        #[cfg(not(target_os = "linux"))]
         let copy_bitrate = copy_bitrate(&file);
         let startup_bytes = rolling_startup_bytes(copy_bitrate, 1.0);
         // Keep the original mux and both role objects alive through their
@@ -3817,6 +3839,58 @@ impl TranscodeManager {
                 "the rolling start could not reserve split output or identify the Resume picture track",
             ));
         }
+        #[cfg(target_os = "linux")]
+        let render_opening =
+            if object_render.is_some() && native_split && options.convert_dolby_vision {
+                // An issued rolling recipe names the render only when its media
+                // carries it, muxed or split, so a takeover reproduces it.
+                let maximum = crate::m7_copy::MEDIA_ORIGIN_PROBE_TIMEOUT;
+                super::manager_object_render_opening::measure(
+                    &file,
+                    start_seconds,
+                    probe_json.as_deref(),
+                    replacement_deadline.map_or(maximum, |deadline| {
+                        crate::media_pool::advisory_share(deadline, maximum)
+                            .saturating_duration_since(tokio::time::Instant::now())
+                    }),
+                )
+                .await
+                .inspect_err(|error| {
+                    tracing::info!(
+                        target: "plurxd::transcode",
+                        file_id,
+                        start_seconds,
+                        %error,
+                        "native FEL splice cannot place the object render"
+                    );
+                })
+                .ok()
+            } else {
+                None
+            };
+        // The indexed route carries the render, so a start that only prefers
+        // this one leaves it there instead of playing the bed.
+        #[cfg(target_os = "linux")]
+        if object_render.is_some()
+            && render_opening.is_none()
+            && matches!(preference, CopyStartPreference::NativeFel)
+        {
+            return Err(preference
+                .local_failure("the native FEL splice could not carry the object render".into()));
+        }
+        #[cfg(target_os = "linux")]
+        if object_render.is_some() && render_opening.is_none() && expected_layout.is_some() {
+            return Err("the issued object render could not be placed again".to_owned());
+        }
+        #[cfg(target_os = "linux")]
+        let (audio_delivery, split_audio) = match object_render.filter(|_| render_opening.is_some())
+        {
+            Some(render) => (
+                Some(render),
+                copyseg::selected_split_audio(render, true).unwrap_or_default(),
+            ),
+            None => (audio_delivery, split_audio),
+        };
         if expected_layout.is_some() && !native_split {
             return Err("could not reserve scratch to reproduce the rolling generation".to_owned());
         }
@@ -4015,7 +4089,7 @@ impl TranscodeManager {
                 !file.audio_streams.is_empty(),
                 served.transcode_audio,
             )),
-            bandwidth: None,
+            bandwidth: plurxd_media::hls_codecs::object_render_bandwidth(&file, audio_delivery),
             file_id,
             start_seconds,
             media_origin_seconds: 0.0,
@@ -4072,7 +4146,7 @@ impl TranscodeManager {
         {
             let mut proof = None;
             if let Some(video_index) = resume_video_index {
-                if let Ok(args) = transcode::copy_pipe_args_with_picture_clock(
+                let args = transcode::copy_pipe_args_with_picture_clock(
                     &file,
                     start_seconds,
                     audio_index,
@@ -4083,7 +4157,25 @@ impl TranscodeManager {
                     "pipe:7",
                     std::num::NonZeroUsize::new(crate::copyseg::COPY_PICTURE_LIMIT)
                         .expect("nonzero picture cap"),
-                ) {
+                )
+                .and_then(|mut args| {
+                    if let Some(opening) = render_opening {
+                        transcode::place_object_render(
+                            &mut args,
+                            opening.first_sample(true, true),
+                        )?;
+                    }
+                    Ok(args)
+                });
+                if let Ok(args) = args {
+                    let render = render_opening.map(|opening| {
+                        super::manager_native_cra_resume::ResumeObjectRender {
+                            audio_index: audio_delivery
+                                .and_then(|audio| audio.delivered_index(audio_index))
+                                .unwrap_or(0),
+                            start_seconds: opening.start_seconds(true),
+                        }
+                    });
                     let maximum = Duration::from_secs(6);
                     let stage = crate::media_pool::create_stage_deadline(maximum);
                     let deadline = replacement_deadline.map_or(stage, |deadline| {
@@ -4091,7 +4183,14 @@ impl TranscodeManager {
                     });
                     let requested_us = (start_seconds * 1_000_000.0).round() as u64;
                     match self
-                        .probe_native_cra_resume(&file, video_index, requested_us, &args, deadline)
+                        .probe_native_cra_resume(
+                            &file,
+                            video_index,
+                            requested_us,
+                            &args,
+                            render,
+                            deadline,
+                        )
                         .await
                     {
                         Ok(resume) => proof = Some(resume),
@@ -4128,6 +4227,18 @@ impl TranscodeManager {
         // Freeze the achieved media origin before actor admission. The actor,
         // retry recipe, and response contract must describe one immutable
         // presentation even if the start future is later cancelled.
+        #[cfg(target_os = "linux")]
+        let without_sound = render_opening.map(|_| plurx_core::playback::audio::AudioDelivery {
+            action: plurx_core::playback::audio::AudioAction::None,
+            downmix: None,
+            reason: String::new(),
+            source_index: None,
+        });
+        // The render starts on the first picture, so that picture is the origin.
+        #[cfg(target_os = "linux")]
+        let origin_audio = without_sound.as_ref().or(audio_delivery);
+        #[cfg(not(target_os = "linux"))]
+        let origin_audio = audio_delivery;
         let origin = if let Some(origin) = proved_cra_origin {
             MediaOrigin::exact(origin)
         } else if selected_core_copy {
@@ -4140,7 +4251,7 @@ impl TranscodeManager {
                 start_seconds,
                 audio_index,
                 transcode_audio: options.transcode_audio,
-                audio: audio_delivery,
+                audio: origin_audio,
                 keeps_track_starts,
             })
             .await
@@ -4381,7 +4492,8 @@ impl TranscodeManager {
         } else {
             transcode::copy_pipe_args_with_audio_delivery
         };
-        let initial_args = if selected_core_copy {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut initial_args = if selected_core_copy {
             None
         } else if segmenting {
             Some(pipe_args(
@@ -4403,6 +4515,11 @@ impl TranscodeManager {
                     .base_url(0),
             ))
         };
+        #[cfg(target_os = "linux")]
+        if let (Some(args), Some(opening)) = (initial_args.as_mut(), render_opening) {
+            transcode::place_object_render(args, opening.first_sample(false, false))
+                .map_err(|error| preference.local_failure(error.to_owned()))?;
+        }
         if let Some(initial_args) = initial_args.as_ref() {
             tracing::info!(
                 target: "plurxd::transcode",
@@ -4435,7 +4552,12 @@ impl TranscodeManager {
                 .ok_or("legacy copy upload is absent")?
                 .bind_retained(Arc::clone(collection));
         }
-        let retry = if selected_core_copy || proved_cra_origin.is_some() {
+        // The legacy muxer has no object render input.
+        #[cfg(target_os = "linux")]
+        let feeds_render = render_opening.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let feeds_render = false;
+        let retry = if selected_core_copy || proved_cra_origin.is_some() || feeds_render {
             None
         } else {
             let mut args = legacy_args(
@@ -4832,6 +4954,13 @@ impl TranscodeManager {
                                         )
                                         .ok()?;
                                     }
+                                    if let Some(opening) = render_opening {
+                                        transcode::place_object_render(
+                                            &mut args,
+                                            opening.first_sample(normalize_cra_prefix, true),
+                                        )
+                                        .ok()?;
+                                    }
                                     Some((version, video_index, write, read, args))
                                 })
                         });
@@ -4841,6 +4970,31 @@ impl TranscodeManager {
                         .map_or(initial_args, |(_, _, _, _, args)| args);
                     #[cfg(not(target_os = "linux"))]
                     let args = initial_args;
+                    #[cfg(target_os = "linux")]
+                    let (render_pcm, render_stage) = render_opening
+                        .map(|opening| {
+                            use crate::object_render_stage::{start, RenderSource};
+                            let source = match source_input {
+                                Some(input) => {
+                                    input.share_with_object_render();
+                                    RenderSource::Url(input.url())
+                                }
+                                None => RenderSource::Path(&file.path),
+                            };
+                            start(
+                                source,
+                                audio_delivery
+                                    .and_then(|audio| audio.delivered_index(audio_index))
+                                    .unwrap_or(0),
+                                opening
+                                    .start_seconds(normalize_cra_prefix && clock_output.is_some()),
+                                0,
+                                &self.runtime_cache,
+                            )
+                        })
+                        .transpose()
+                        .map_err(|reason| preference.local_failure(reason))?
+                        .unzip();
                     let spawn_pipe = || {
                         #[cfg(all(test, target_os = "linux"))]
                         BrowserSplitTestFailure::ProducerSpawn.check()?;
@@ -4877,6 +5031,11 @@ impl TranscodeManager {
                                 } else {
                                     descriptors
                                 };
+                                #[cfg(target_os = "linux")]
+                                let descriptors = match &render_pcm {
+                                    Some(pcm) => descriptors.with_object_render_input(pcm),
+                                    None => descriptors,
+                                };
                                 #[cfg(windows)]
                                 let descriptors = windows_session_descriptors(&session)?;
                                 descriptors
@@ -4886,6 +5045,8 @@ impl TranscodeManager {
                         )
                     };
                     let output = spawn_pipe().map_err(|reason| preference.local_failure(reason))?;
+                    #[cfg(target_os = "linux")]
+                    let output = (output.0.with_object_render(render_stage), output.1);
                     #[cfg(target_os = "linux")]
                     if let Some((version, video_index, _, read, _)) = clock_output {
                         picture_clock = Some(crate::copyseg::CopyPicturePipe::spawn(
@@ -5107,7 +5268,7 @@ impl TranscodeManager {
                         && replacement_deadline
                             .is_none_or(|deadline| tokio::time::Instant::now() < deadline)
                     {
-                        return Err(vod_refusal_error(NATIVE_CRA_RESUME_RETRY_MUXED, reason));
+                        return Err(preference.refused_resume(render_opening.is_some(), reason));
                     }
                     return Err(reason);
                 }
@@ -5215,6 +5376,20 @@ fn copy_bitrate(file: &plurx_core::domain::MediaFile) -> Option<f64> {
         .map(|rate| rate as f64)
 }
 
+/// A split copy's rate. The object render is far larger than the TrueHD it
+/// replaces; any other soundtrack is inside the container's own rate.
+#[cfg(target_os = "linux")]
+fn split_copy_bitrate(
+    file: &plurx_core::domain::MediaFile,
+    audio: Option<&plurx_core::playback::audio::AudioDelivery>,
+) -> Option<f64> {
+    let render = audio
+        .filter(|delivery| delivery.is_object_render())
+        .and_then(|delivery| delivery.bitrate_kbps())
+        .map_or(0.0, |kbps| f64::from(kbps) * 1_000.0);
+    copy_bitrate(file).map(|rate| rate + render)
+}
+
 #[cfg(target_os = "linux")]
 fn native_split_startup_budget(startup_bytes: i64, limits: AheadLimits) -> i64 {
     RollingScratchSizing::Startup(startup_bytes.saturating_mul(2))
@@ -5234,6 +5409,26 @@ fn prepared_native_fel_sizing(
     (native_split_startup_budget(startup_bytes, limits) > 0
         && sizing.grant_bytes(limits) >= required)
         .then_some(sizing)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_refused_resume_leaves_the_object_render_to_the_indexed_route() {
+    let code = |preference: CopyStartPreference, render| {
+        let error = preference.refused_resume(render, "refused".to_owned());
+        vod_refusal(&error).map(|(code, _)| code.to_owned())
+    };
+    let native = CopyStartPreference::NativeFel;
+    assert_eq!(
+        code(native, true).as_deref(),
+        Some(NATIVE_FEL_START_UNAVAILABLE)
+    );
+    for (preference, render) in [(native, false), (CopyStartPreference::Required, true)] {
+        assert_eq!(
+            code(preference, render).as_deref(),
+            Some(NATIVE_CRA_RESUME_RETRY_MUXED)
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

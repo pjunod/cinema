@@ -1,0 +1,16 @@
+# A bitstream the output advertises and refuses to play (AM9 Pro and receivers).
+[[fixes]]
+id = "android.refused-bitstream-converts-sound"
+commits = ["63c83cc96ab67274bfd14745c139dcf468ad0b9e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackPolicy.kt"
+source_anchor = "bitstreamRefused: () -> Boolean"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioSinkPolicyTest.kt"
+test_anchor = "fun aRefusedBitstreamCostsTheSoundFormatAndNotThePicture()"
+
+[[fixes]]
+id = "android.busy-server-keeps-the-ordinary-start"
+commits = ["6d21f752ebc73af5ebfa2f19d62e872d3db80e08", "16a73f43f073c61f0bc3e8b60195405c297faace", "2121fb71e23901b5bf3612c6d9cbbe30bea586c0"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ContinuousEnrollment.kt"
+source_anchor = "internal class OrdinaryInstead("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/ContinuousEnrollmentTest.kt"
+test_anchor = "fun aServerWithNoRoomForAFamilyLeavesTheStartToTheOrdinaryCreate()"

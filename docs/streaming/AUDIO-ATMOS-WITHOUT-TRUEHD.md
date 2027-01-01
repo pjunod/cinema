@@ -80,3 +80,13 @@ rejected: plurx forbids non-launcher spawns, and feeding FFmpeg from itself
 deadlocks its scheduler. tvOS proves heights by route channels (12 or more),
 since `isSpatialAudioEnabled` is false on HDMI. The copy master declares the
 source rate plus 13.824 Mb/s for a render session.
+
+A Dolby Vision title whose picture is spliced inside one player (the native FEL
+splice) carries the render as its own `ipcm` rendition. The PCM starts on the
+decode time of the first copied picture, measured before the start, so neither
+track is stretched: a stretched PCM sample would claim time it has no sound for.
+If that time cannot be measured, or the splice's resume is refused, a start that
+only prefers this route goes to the indexed one, which serves the render. Any
+other rolling copy serves the lossless bed as it always has. When the split
+itself is declined after the start, the same rolling copy keeps the render,
+muxed, and a takeover reproduces it in the layout the session was issued.

@@ -140,7 +140,9 @@ test("artwork refresh retains opaque 64-bit item identifiers in every detail lay
   };
   for (const name of ["classicItemBody", "catalogItemBody", "theaterItemBody"]) {
     const body = sourceOf(name);
-    assert.match(body, /pageHead\(trail,"",itemManageMenu\(p\)\)/, `${name} takes its admin tools from the Manage menu`);
+    assert.match(body, /const manage=itemManageSlot\(p\)/, `${name} takes its admin tools from the Manage menu`);
+    assert.match(body, /pageHead\(trail\);/, `${name} keeps the menu out of the breadcrumb row`);
+    assert.match(body, /manage\.row\(\)/, `${name} still offers the menu on a page with no action row`);
     assert.doesNotMatch(body, /refreshArtwork\(/, `${name} emits no artwork button of its own`);
   }
   const menu = sourceOf("itemManageMenu");

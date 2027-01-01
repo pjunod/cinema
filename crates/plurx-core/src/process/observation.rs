@@ -26,6 +26,31 @@ pub async fn graph_scope<F: std::future::Future>(future: F) -> F::Output {
     OBSERVATION_GRAPH.scope(id, future).await
 }
 
+/// The graph of the task that captured it, for the later members of a graph
+/// whose launcher runs in other tasks. It keeps nothing alive and grants no
+/// more than [`graph_scope`] does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphHandle(Option<u64>);
+
+impl GraphHandle {
+    pub fn current() -> Self {
+        Self(current_graph())
+    }
+
+    /// Register the children that `launch` starts as members of this graph.
+    pub fn enter<R>(self, launch: impl FnOnce() -> R) -> R {
+        match self.0 {
+            Some(id) => OBSERVATION_GRAPH.sync_scope(id, launch),
+            None => launch(),
+        }
+    }
+
+    /// The id [`managed_graphs`] reports.
+    pub fn id(self) -> Option<u64> {
+        self.0
+    }
+}
+
 pub(crate) fn current_graph() -> Option<u64> {
     OBSERVATION_GRAPH.try_with(|id| *id).ok()
 }

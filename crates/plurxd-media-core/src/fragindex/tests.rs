@@ -1268,6 +1268,59 @@ async fn a_shortfall_with_a_read_fault_is_a_failed_run_not_a_verdict_on_the_file
     );
 }
 
+/// A read the storage failed says nothing about the file, so the job runs
+/// again by itself. Before this it ended at the first attempt, after a whole
+/// film had been read, and waited for someone to press Retry. A file that
+/// stops early reads the same every time and is not run again.
+#[tokio::test]
+async fn a_read_the_storage_failed_runs_again_and_a_file_that_ends_early_does_not() {
+    const FAILED: &str = "[in#0/matroska,webm @ 0x1] Error during demuxing: Input/output error\n";
+    // FFmpeg that could not open or read on may also exit with an error.
+    fn exited() -> IndexOutcome {
+        IndexOutcome::Failed(Box::new(IndexFailure::new(
+            IndexFailureCode::IndexProcessFailed,
+            "index pipe exited with exit status: 251",
+            0,
+        )))
+    }
+    for build in [
+        shortfall_for_guard as fn() -> IndexOutcome,
+        built_for_proof,
+        exited,
+    ] {
+        for (log, runs_again) in [
+            (FAILED.to_owned(), true),
+            (
+                format!(
+                    "[matroska,webm @ 0x1] File ended prematurely at pos. 4096 (0x1000)\n{FAILED}"
+                ),
+                false,
+            ),
+            (
+                "in.mkv: corrupt input packet in stream 0\n".to_owned(),
+                false,
+            ),
+        ] {
+            let (_, _, faults) = read_stderr_tail(
+                log.as_bytes(),
+                None,
+                Some(plurx_core::hevc_configuration::SourceFaults::default()),
+            )
+            .await;
+            let mut outcome = build();
+            finish_header_scan(&mut outcome, false, faults, None, &proof_expectation());
+            let IndexOutcome::Failed(failure) = &outcome else {
+                panic!("{outcome:?}")
+            };
+            assert_eq!(
+                (failure.code, failure.transient_allowlisted),
+                (IndexFailureCode::IndexProcessFailed, runs_again),
+                "{log}"
+            );
+        }
+    }
+}
+
 /// Units FFmpeg read and could not parse are the file's own damage, whether
 /// the index covers the duration or not. A read error in the same pass, or a
 /// tap or log not read to its end, leaves the run at fault instead.

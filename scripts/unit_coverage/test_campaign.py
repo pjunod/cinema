@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -62,6 +63,14 @@ class CollectorGuards(unittest.TestCase):
                     self.assertEqual([call.args[0] for call in run.call_args_list],
                                      ['install-toolchain'] + ([] if cached else ['install-llvm-cov']))
                     capture.assert_any_call('llvm-cov-version', command)
+
+    def test_every_subnet_the_host_wrapper_can_pick_is_accepted(self):
+        wrapper = runpy.run_path(str(Path(campaign.__file__).resolve().parents[1] / 'unit-coverage'))
+        for subnet in wrapper['FIXTURE_SUBNETS']:
+            self.assertEqual(campaign.fixture_ip(str(subnet[2])), str(subnet[2]))
+        for refused in ('100.64.0.2', '100.127.250.1', '192.168.0.2'):
+            with self.subTest(refused=refused), self.assertRaises(argparse.ArgumentTypeError):
+                campaign.fixture_ip(refused)
 
     def test_exact_archive_and_commit(self):
         self.assertEqual(self.verify()['files_verified'], 1)
@@ -538,6 +547,13 @@ class CollectorGuards(unittest.TestCase):
             'test a::ok ... ok\ntest a::bad ... FAILED\ntest b::loud - should panic ... FAILED\n'
             'test secret=value printed ... FAILED\n')
         self.assertEqual(collector.failed_cases('default-tests-core'), {'a::bad', 'b::loud'})
+        # A test that runs itself as a child that must fail also logs its own pass.
+        log = collector.output / 'logs/default-tests-core.log'
+        child = 'test c::refuses_child ... FAILED\ntest c::refuses_child ... ok\n'
+        log.write_text(child + 'test a::bad ... FAILED\n')
+        self.assertEqual(collector.failed_cases('default-tests-core'), {'a::bad'})
+        log.write_text(child)
+        self.assertEqual(collector.failed_cases('default-tests-core'), {'c::refuses_child'})
 
     def test_no_native_threshold_or_driver_corpus(self):
         self.assertEqual(len(campaign.NATIVE), 12)

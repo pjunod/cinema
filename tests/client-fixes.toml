@@ -436,7 +436,7 @@ test_anchor = "func testTryAgainHeldFromABusyPageStillAsksOnceThePageIsReady()"
 id = "apple.phone-channel-guide-under-more"
 commits = ["935b6f1b2309d2b4d727cbfd1afc9a18f835abc4"]
 source = "clients/apple/Sources/EncoreChannelsTouch.swift"
-source_anchor = "private var guideInMore: Bool { switcher != nil && !wide }"
+source_anchor = "private var guideInMore: Bool { embedded }"
 test = "clients/apple/Tests/EncoreTouchScreensTests.swift"
 test_anchor = "func testChannels()"
 

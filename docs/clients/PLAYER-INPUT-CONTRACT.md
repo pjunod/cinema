@@ -799,7 +799,10 @@ Session kinds: **D** Direct play: the file is sent as stored. **R** Direct strea
 | `Player state` | ✓ | ✓ | ✓ | ✓ | text | grid | all | Overview | all | One vocabulary: Playing · Paused · Buffering · Ended · Failed. |
 | `Waiting reason` | – | – | – | ✓ | text | notes | apple | Diagnostics / Player | all |  |
 | `Caption placement` | – | – | ✓ | ✓ | text | notes | apple | Diagnostics / Player | D R T C | Where generated captions are placed: Detector (the luma bar detector alone), Level 5 confirmed (a Dolby Vision Level 5 active-area timeline the picture has confirmed moves them ahead of the detector) or Level 5 distrusted (the picture contradicted the timeline, dropped for the title), with the reason and the server's count of malformed Level 5 pictures as a note. No row while no generated captions show. docs/clients/DV-LEVEL5-CAPTION-HINT.md §6.5. |
-| `Decoder` | – | – | – | ✓ | text | grid | web · android | Diagnostics / Player | all | Android reports decoder identity; web reports nullable MediaCapabilities predictions with provenance. Browser predictions do not identify active hardware or software decoding. |
+| `Decoder` | – | – | – | ✓ | text | grid | web · android | Diagnostics / Player | all | Android reports decoder identity, with Hardware or Software from MediaCodecInfo for that decoder (Android 10 and later; neither word when the platform cannot say); web reports nullable MediaCapabilities predictions with provenance. Browser predictions do not identify active hardware or software decoding. |
+| `Tunnelling` | – | – | – | ✓ | yesno | grid | android | Diagnostics / Player | all | Whether the sound track the player has open now is tunnelled, as the platform's AudioTrack was configured; not the request or a prediction. No row while no sound track is open. Only the Android library player observes it. |
+| `Display output` | – | – | – | ✓ | text | grid | android | Diagnostics / Player | all | The display's current mode as Android reports it (Display.mode): resolution and refresh rate, read again when the display changes. |
+| `Display HDR support` | – | – | – | ✓ | list | grid | android | Diagnostics / Player | all | The HDR types the display reports now. No row when it reports none or cannot be asked, which this client cannot tell apart. |
 | `Buffering interruptions` | – | ✓ | ✓ | ✓ | text | grid | all | Playback health | D R T C L | Repeats on: overview. Player-side count of buffering interruptions this session, intentional pauses excluded; the total is the reading. The web adds, as a note, how many were supply, decode or presentation waits ("1 supply · 1 decode"); Apple and Android draw the total only. For Live TV only Apple counts them; the web and Android Live TV players list them under Data availability. |
 | `Playback finding` | – | ✓ | ✓ | ✓ | text | grid | web · apple · android | Playback health | D R T C | Repeats on: overview. One sentence when frames keep dropping, or on Apple when the picture keeps falling behind, drawn above the first group with its own warning glyph, and a suggestion when a lower quality can be chosen. No sentence means only that nothing was found. Rule and wording: PLAYBACK-INFO-FINDING-AMENDMENT.md. |
 | `Subtitles` | – | ✓ | ✓ | ✓ | text | grid | all | Audio and subtitles | all | Repeats on: overview. Track name; the delivery clause (native · burned · overlay) is a note under the same label. |
@@ -891,6 +894,9 @@ Session kinds: **D** Direct play: the file is sent as stored. **R** Direct strea
 - **Not the offline reader, the lightbox, or the connect dialog.** They
   have their own key maps; the audit lists their gaps (§3.3 items 9–10)
   and the plan's M5 picks them up after the players agree.
+- **Not seeking in a Setup check clip.** Android's Settings → Help → Setup
+  check routes its clips by these tables, but a clip has no timeline and only
+  a whole one can be answered, so `skip` is taken and does nothing.
 - **Not a spatial-navigation engine for the web.** TV browsers get the
   `ten-foot` table applied to the *focused* timeline and the existing
   Tab order; arrows moving focus between buttons on a TV browser is a

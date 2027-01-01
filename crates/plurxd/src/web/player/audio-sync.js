@@ -108,7 +108,8 @@ async function setSub(index){
   // here is the text path, which stays local and free.
   const want=(me.subs||[]).find(x=>x.index===index);
   const burnAction=PlaybackPolicy.subtitleBurnAction({
-    requiresBurn:index>=0&&subNeedsBurn(want), deliveredRange:me.deliveredRange
+    requiresBurn:index>=0&&subNeedsBurn(want), deliveredRange:me.deliveredRange,
+    burnKeepsHdr10:!!me.burnKeepsHdr10&&me.method==='transcode'&&!me.copyHls
   });
   if(burnAction==="keep_hdr"){
     raisePlaybackSurface("degraded_notice",

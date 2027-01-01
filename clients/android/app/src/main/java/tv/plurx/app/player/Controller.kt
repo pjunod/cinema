@@ -390,6 +390,7 @@ class Controller internal constructor(
     val selectedVideoCodecMime: String? get() = videoDecodersByPlayer[player]?.codecMimeType
     /** The decoder component the current player configured, for Playback info. */
     val selectedVideoDecoderName: String? get() = videoDecodersByPlayer[player]?.name
+    val selectedVideoDecoderHardware: Boolean? get() = videoDecodersByPlayer[player]?.hardwareAccelerated
 
     private val autoTransfersByPlayer = java.util.WeakHashMap<ExoPlayer, AutoTransferEvidence>().apply {
         put(builtPlayer.player, builtPlayer.autoTransfers)
@@ -434,7 +435,7 @@ class Controller internal constructor(
         }
         val track = plan.subtitles.firstOrNull { it.index == selected }
         selected.takeUnless {
-            subtitleBurnWouldDiscardHdr(track, plan.deliveredDynamicRange)
+            subtitleBurnWouldDiscardHdr(track, plan.deliveredDynamicRange, plan.burnKeepsHdr10Encode)
         }
     }
         private set
@@ -524,6 +525,7 @@ class Controller internal constructor(
     private var continuousAttempt: ContinuousEnrollment? = null
     private var continuousUsed = false
     private var continuousFailedRequest: String? = null
+    private val ordinaryInstead = OrdinaryInstead()
     private var continuousAttachment: ContinuousAttachment? = null
 
     /** A replaced continuous session's End, held while its commit is outstanding. */
@@ -539,13 +541,22 @@ class Controller internal constructor(
         if (body.request_id != null && body.request_id == continuousFailedRequest) {
             throw java.io.IOException("Controlled parent failed after admission; a new request identity is required")
         }
+        ordinaryInstead.of(body)?.let {
+            return vm.createHlsSession(plan.fileId, it, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(it))
+        }
         if (continuousUsed || player !== continuousPlayer || predecessorAttached() || plan.isAudioOnly) {
             Log.i("PlurxPlayback", "continuous enrollment not offered: used=$continuousUsed ownPlayer=${player === continuousPlayer} " +
                 "predecessor=${predecessorAttached()} audioOnly=${plan.isAudioOnly}")
             return vm.createHlsSession(plan.fileId, body, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(body))
         }
         val enrollment = continuousAttempt ?: ContinuousEnrollment(Session.origin, Session.token.orEmpty()).also { continuousAttempt = it }
-        val started = enrollment.open(plan.fileId, body)
+        val started = try { enrollment.open(plan.fileId, body) } catch (givenUp: FamilyGivenUp) {
+            enrollment.close()
+            continuousAttempt = null
+            Log.i("PlurxPlayback", "continuous enrollment declined: ${givenUp.cause?.message ?: "no longer offered"}")
+            val ordinary = ordinaryInstead.move(body)
+            return vm.createHlsSession(plan.fileId, ordinary, fileContext = fileContext, linkReceipt = recoveryLinkReceipt(ordinary))
+        }
         if (started == null) {
             enrollment.close()
             continuousAttempt = null
@@ -807,11 +818,13 @@ class Controller internal constructor(
         if (transport == PlaybackMediaTransport.Direct || transport == PlaybackMediaTransport.ProgressiveRemux) {
             localAudioRevision = ++localAudioCounter
             sessionAudioClaim = decisionCaps.audio_sinks
-            // A notification during bootstrap may have preceded this attachment.
-            noteAudioRouteChange()
         } else {
             localAudioRevision = null
         }
+        // A notification before this attachment had nothing to compare: a
+        // display mode switched for the start drops HDMI while the session is
+        // still being created. An unchanged route gives an equal claim.
+        noteAudioRouteChange()
         sinkRetryUsed = false
         selectionRecipe = recipe
         textSelectionArmed = true
@@ -944,6 +957,21 @@ class Controller internal constructor(
             }
         }
 
+    /**
+     * Whether the picture now playing is an HDR10 encode that keeps its grade
+     * when a subtitle is drawn into it. The plan describes the first session;
+     * Original, or a prepared switch, can have put a copy in its place.
+     */
+    private val attachedBurnKeepsHdr10: Boolean
+        get() = burnKeepsHdr10Now(
+            planKeeps = plan.burnKeepsHdr10Encode,
+            deliveryMode = deliveryMode,
+            quality = playbackIntent.desiredQuality,
+            videoAction = sessionId?.let { id ->
+                tv.plurx.app.data.SentStream.fromJson(sessionStatus?.sent_stream)?.forSession("hls", id)
+            }?.video?.action?.value,
+        )
+
     val pgsOverlayIsActive: Boolean
         get() = pgsOverlayStatus != PGSOverlayStatus.Off
 
@@ -994,6 +1022,13 @@ class Controller internal constructor(
     private val audioTrackOutputs = AudioTrackOutputs<ExoPlayer>()
     private var activeRouteSummary by mutableStateOf(tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context)))
     val currentDeviceAudio: String? get() = audioTrackOutputs.summary(player, activeRouteSummary)
+
+    /**
+     * Whether playback is tunnelled now, from the sound track the player has
+     * open rather than the request or the selector's prediction
+     * ([tunnelingInEffect]). Null while no sound track is open.
+     */
+    val currentTunneling: Boolean? get() = audioTrackOutputs.tunneled(player)
 
     /** What this app decided about that output; the device did not report it. */
     val currentDeviceAudioNote: String?
@@ -1196,6 +1231,14 @@ class Controller internal constructor(
     // Its own id: moving from one video to the next composes the next
     // player before the last is disposed, and two sessions with Media3's
     // default empty id cannot coexist ("Session ID must be unique").
+    /** The film as the system session presents it: the same clock, length
+     * and seek entry points the player screen uses. */
+    private val sessionFilm = object : FilmTransport {
+        override fun positionMs(): Long = positionForPlaybackIntent()
+        override fun durationMs(): Long = plan.durationMs.takeIf { it > 0 } ?: knownDurationMs() ?: 0L
+        override fun seekTo(filmMs: Long) = this@Controller.seekTo(filmMs)
+        override fun seekBy(deltaMs: Long) = this@Controller.seekBy(deltaMs)
+    }
     private val mediaSession = MediaSession.Builder(context.applicationContext,
         mediaSessionTransport(player, null)).setId(playerMediaSessionId()).build()
     init {
@@ -1218,15 +1261,16 @@ class Controller internal constructor(
     private val audioRouteListener = AudioRouteListener(context) { noteAudioRouteChange() }
 
     /** Transport interception happens before Media3 mutates the delegate, so
-     * MediaSession Play/Pause reaches the same viewer writer as the UI. Other
-     * player commands still use ForwardingPlayer's ordinary forwarding and
-     * command availability. */
+     * MediaSession Play/Pause reaches the same viewer writer as the UI, and a
+     * MediaSession seek reaches the same film-time seek. Other player commands
+     * still use ForwardingPlayer's ordinary forwarding and command
+     * availability. */
     private fun mediaSessionTransport(delegate: ExoPlayer, capturedSession: String?): Player {
         lateinit var transport: Player
         transport = autoViewerTransport(delegate, {
             currentMediaSessionTransport === transport && player === delegate &&
                 sessionId == capturedSession && playbackControlBootstrapFence.isActive()
-        }, ::setViewerPlaybackRequested)
+        }, sessionFilm, ::setViewerPlaybackRequested)
         currentMediaSessionTransport = transport
         return transport
     }
@@ -1651,7 +1695,7 @@ class Controller internal constructor(
                 selected = session.selected, hasSource = session.source != null, support = session.support,
                 serverCaptions = progressiveCaptions.selected != null || progressiveCaptions.aiSelected,
                 storedAiTrack = progressiveCaptions.aiOptions?.existing_index != null,
-                tracks = plan.subtitles, deliveredRange = deliveredRange,
+                tracks = plan.subtitles, deliveredRange = deliveredRange, burnKeepsHdr10 = attachedBurnKeepsHdr10,
                 spoken = session.language, preferred = vm.subLang,
             )
         }
@@ -1833,6 +1877,11 @@ class Controller internal constructor(
             // Reopening an existing transcode with the same recipe is not a rescue.
             transcodeRescueAlreadyUsed = compatibilityTranscodeUsed || deliveryMode == "transcode",
             untunneledRetryAvailable = blame != SinkBlame.None,
+            // A failed route query names no output to remember a refusal for.
+            bitstreamRefused = {
+                currentRoute != null && tv.plurx.app.data.passthroughCodec(failedSoundFormat(error)?.sampleMimeType)
+                    ?.let { Caps.notePassthroughRefused(context, it) } == true
+            },
         )
         playbackTelemetry.report(
             event = "playback_audio_sink_failure",
@@ -1863,6 +1912,11 @@ class Controller internal constructor(
             AudioSinkRecovery.UntunneledRetry ->
                 if (blame == SinkBlame.Overtaken) reopenAfterOvertakenOpen(refusal)
                 else retryUntunneled(failedKind, TunnelingEvidence.SinkFailure, refusal)
+            AudioSinkRecovery.ConvertSound -> {
+                // The reload reads the claim again, now without this format.
+                replan(realPosition(), "audio-route", playbackIntent.desiredQuality)
+                raiseRecoveryStep(refusal, "Switching to compatible sound.")
+            }
             AudioSinkRecovery.TranscodeRescue -> retryAsCompatibilityTranscode(refusal)
             AudioSinkRecovery.FailDisconnected ->
                 stopAndRaisePlaybackFailure(null, "Audio output disconnected.")
@@ -1874,6 +1928,12 @@ class Controller internal constructor(
 
     /** Whether the failed sound track carried decoded samples or a bitstream, when the failure says. */
     private fun failedAudioPathKind(error: PlaybackException): AudioPathKind? {
+        val format = failedSoundFormat(error) ?: return null
+        return if (format.sampleMimeType == androidx.media3.common.MimeTypes.AUDIO_RAW) AudioPathKind.Decoded
+        else passthroughEncoding(format)?.let(AudioPathKind::passthrough)
+    }
+
+    private fun failedSoundFormat(error: PlaybackException): Format? {
         var cause: Throwable? = error
         repeat(8) {
             val format = when (val current = cause) {
@@ -1883,10 +1943,7 @@ class Controller internal constructor(
                 null -> return null
                 else -> null
             }
-            if (format != null) {
-                return if (format.sampleMimeType == androidx.media3.common.MimeTypes.AUDIO_RAW) AudioPathKind.Decoded
-                else passthroughEncoding(format)?.let(AudioPathKind::passthrough)
-            }
+            if (format != null) return format
             cause = cause?.cause
         }
         return null
@@ -3368,7 +3425,7 @@ class Controller internal constructor(
         // An index the decision never listed cannot be routed, and guessing
         // here means guessing "burn". Ignore it instead.
         if (index != null && track == null) return false
-        if (subtitleBurnWouldDiscardHdr(track, deliveredRange)) {
+        if (subtitleBurnWouldDiscardHdr(track, deliveredRange, attachedBurnKeepsHdr10)) {
             raiseDegradedNotice(HDR_SUBTITLE_NOTICE)
             return false
         }
@@ -4023,7 +4080,9 @@ class Controller internal constructor(
                         deliveredDynamicRange = plan.deliveredDynamicRange,
                         compatibilityTranscode = recipe.recipe.compatibilityTranscode,
                         delivery = recipe.recipe.subtitleDelivery,
+                        burnKeepsHdr10 = plan.burnKeepsHdr10Encode,
                     ),
+                    quality = recipe.recipe.quality,
                 ).let(::applyQualityIntent)
                 val hls = try {
                     sessionCreateCoordinator.reopenAfterStall(
@@ -4258,11 +4317,13 @@ class Controller internal constructor(
                 override val deliveredDynamicRange = d.delivered_dynamic_range
                 override val deliveredDolbyVisionProfile = d.delivered_dolby_vision_profile
                 override val deliveredHdr10Plus = d.delivered_hdr10plus
+                override val burnKeepsHdr10 = d.subtitle_burn_keeps_hdr10
                 override val audioOutputRoute = result.capabilities.audioOutputRoute
                 override val enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(d.enhancement)
             }
             val recipe = incumbent.forAudioRoute(mode, next.requiresHls, forceCompatibilityRemux,
-                trackFor(incumbent.subtitleIndex), subtitleReadiness, hasNativeSubtitleTrack, deliveredRange)
+                trackFor(incumbent.subtitleIndex), subtitleReadiness, hasNativeSubtitleTrack, deliveredRange,
+                next.burnKeepsHdr10Encode)
             if (recipe == null) {
                 settleAudioRouteReopen(false)
                 return@launch
@@ -4491,7 +4552,9 @@ class Controller internal constructor(
             deliveredDynamicRange = requestPlan.deliveredDynamicRange,
             compatibilityTranscode = recipe.compatibilityTranscode,
             delivery = recipe.subtitleDelivery,
+            burnKeepsHdr10 = requestPlan.burnKeepsHdr10Encode,
         ),
+        quality = recipe.quality,
     ).let { playbackIntent.applyRetention(bindQualityIntent(it, requestPlan, requestCaps, recipe.subtitleDelivery)) }
 
     private fun applyQualityIntent(body: CreateSessionReq): CreateSessionReq =
@@ -8231,6 +8294,9 @@ interface PlanLike {
      * Defaults to null so a plan that predates the field needs no change.
      */
     val deliveredHdr10Plus: String? get() = null
+
+    /** `decision.subtitle_burn_keeps_hdr10`: what the server can do, whatever this plan sends. */
+    val burnKeepsHdr10: Boolean get() = false
 }
 
 /**
@@ -9544,15 +9610,88 @@ internal class SharedPlayerController(private val context: android.content.Conte
 
 }
 
-/** Private-controller transport interception; unchanged commands remain the
- * SDK delegate's commands, while stale transport wrappers have no authority. */
-internal fun autoViewerTransport(delegate: Player, isCurrent: () -> Boolean,
+/**
+ * The film behind a system media session, in film time.
+ *
+ * The raw player's clock belongs to the current delivery. A server session
+ * opened mid-film starts its timeline at zero, and a playlist that is still
+ * growing reads as a live stream with no length. The system session must not
+ * present either: Media3 withholds the position, the duration and the seek
+ * action from a live item, which leaves a voice command such as "rewind 30
+ * seconds" with nothing to act on.
+ */
+internal interface FilmTransport {
+    /** Where the viewer is, or is going while a seek is pending. */
+    fun positionMs(): Long
+    /** The title's length, or 0 when it is not known. */
+    fun durationMs(): Long
+    fun seekTo(filmMs: Long)
+    fun seekBy(deltaMs: Long)
+}
+
+/**
+ * The player a film's media session controls and reports.
+ *
+ * Play, Pause and seeks go to the viewer's own writers, and the position,
+ * length and seekability are the film's. Everything else remains the SDK
+ * delegate's. A stale wrapper has no authority over transport.
+ */
+internal fun autoViewerTransport(delegate: Player, isCurrent: () -> Boolean, film: FilmTransport,
     request: (Boolean) -> Unit): Player = object : ForwardingPlayer(delegate) {
     override fun play() { if (isCurrent()) request(true) }
     override fun pause() { if (isCurrent()) request(false) }
     override fun setPlayWhenReady(playWhenReady: Boolean) {
         if (isCurrent()) request(playWhenReady)
     }
+
+    override fun seekTo(positionMs: Long) { if (isCurrent()) film.seekTo(positionMs) }
+    override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+        // An unset position asks for the item's default position. A film's
+        // is its start; a growing delivery's would be its newest edge.
+        if (isCurrent()) film.seekTo(if (positionMs == C.TIME_UNSET) 0L else positionMs)
+    }
+    override fun seekToDefaultPosition() { if (isCurrent()) film.seekTo(0L) }
+    override fun seekToDefaultPosition(mediaItemIndex: Int) { if (isCurrent()) film.seekTo(0L) }
+    override fun seekToPrevious() { if (isCurrent()) film.seekTo(0L) }
+    override fun seekToPreviousMediaItem() { if (isCurrent()) film.seekTo(0L) }
+    override fun seekBack() { if (isCurrent()) film.seekBy(-PlayerInputPolicy.SKIP_STEP_MS) }
+    override fun seekForward() { if (isCurrent()) film.seekBy(PlayerInputPolicy.SKIP_STEP_MS) }
+    override fun getSeekBackIncrement(): Long = PlayerInputPolicy.SKIP_STEP_MS
+    override fun getSeekForwardIncrement(): Long = PlayerInputPolicy.SKIP_STEP_MS
+
+    override fun getCurrentPosition(): Long = film.positionMs()
+    override fun getContentPosition(): Long = film.positionMs()
+    override fun getDuration(): Long = film.durationMs().takeIf { it > 0 } ?: C.TIME_UNSET
+    override fun getContentDuration(): Long = duration
+    override fun getBufferedPosition(): Long = filmBufferedPositionMs(
+        film.positionMs(), super.getTotalBufferedDuration(), film.durationMs())
+    override fun getContentBufferedPosition(): Long = bufferedPosition
+    override fun getBufferedPercentage(): Int {
+        val length = film.durationMs()
+        return if (length > 0) (bufferedPosition * 100 / length).toInt().coerceIn(0, 100) else 0
+    }
+    override fun isCurrentMediaItemLive(): Boolean = false
+    override fun isCurrentMediaItemDynamic(): Boolean = false
+    override fun isCurrentMediaItemSeekable(): Boolean = true
+    override fun getCurrentLiveOffset(): Long = C.TIME_UNSET
+
+    override fun isCommandAvailable(command: Int): Boolean =
+        command in FILM_SEEK_COMMANDS || super.isCommandAvailable(command)
+    override fun getAvailableCommands(): Player.Commands =
+        super.getAvailableCommands().buildUpon().addAll(*FILM_SEEK_COMMANDS).build()
+}
+
+/** A film can always be sought, whatever the current delivery's own timeline allows. */
+private val FILM_SEEK_COMMANDS = intArrayOf(
+    Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+    Player.COMMAND_SEEK_BACK,
+    Player.COMMAND_SEEK_FORWARD,
+)
+
+/** How far the film is buffered: the player's runway ahead of the viewer, within the title. */
+internal fun filmBufferedPositionMs(positionMs: Long, bufferedAheadMs: Long, durationMs: Long): Long {
+    val buffered = positionMs.coerceAtLeast(0L) + bufferedAheadMs.coerceAtLeast(0L)
+    return if (durationMs > 0) buffered.coerceAtMost(durationMs) else buffered
 }
 
 /** What one viewer Play/Pause edge does to the player right now. */

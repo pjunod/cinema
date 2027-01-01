@@ -5380,7 +5380,11 @@ impl LiveTvManager {
                     .as_ref()
                     .and_then(|window| window.object(role, &rendition, Some(sequence)))
                     .ok_or_else(unavailable_child)?;
+                let seconds = split
+                    .as_ref()
+                    .and_then(|window| window.seconds(role, sequence));
                 split_media_response(&session, role, bytes, false)
+                    .map(|response| with_playing_time(response, seconds))
             }
             LiveTvResourceRequest::Playlist { .. } => {
                 let bytes = session
@@ -5411,7 +5415,7 @@ impl LiveTvManager {
                             "too many concurrent live-TV segment responses; retry shortly".into(),
                         )
                     })?;
-                let (name, expected_len) = {
+                let ((name, expected_len), seconds) = {
                     let state = session
                         .state
                         .lock()
@@ -5419,8 +5423,10 @@ impl LiveTvManager {
                     state
                         .publication
                         .as_ref()
-                        .and_then(|publication| publication.segments.get(&sequence))
-                        .cloned()
+                        .and_then(|publication| {
+                            let segment = publication.segments.get(&sequence)?.clone();
+                            Some((segment, publication.seconds(sequence)))
+                        })
                         .ok_or_else(|| {
                             LiveTvError::CapabilityExpired(
                                 "the requested live segment is outside the current window".into(),
@@ -5466,7 +5472,7 @@ impl LiveTvManager {
                     .header(header::CONTENT_LENGTH, expected_len)
                     .body(body)
                     .map_err(|error| LiveTvError::StreamFailed(error.to_string()))?;
-                Ok(lifetime.protect(response))
+                Ok(with_playing_time(lifetime.protect(response), Some(seconds)))
             }
             LiveTvResourceRequest::Init { .. } => {
                 let permit = Arc::clone(&session.resource_admission)
@@ -10556,6 +10562,18 @@ fn scan_scratch_directory(directory: &Path) -> Result<Option<ScratchScan>, LiveT
     }))
 }
 
+/// Say how long a segment plays for, so that the node a device is connected
+/// to can tell when it arrives slower than that.
+fn with_playing_time(mut response: Response<Body>, seconds: Option<f64>) -> Response<Body> {
+    if let Some(seconds) = seconds {
+        response.headers_mut().insert(
+            crate::media_sessions::PLAYING_TIME_HEADER,
+            ((seconds * 1_000.0).round() as u64).into(),
+        );
+    }
+    response
+}
+
 fn split_media_response(
     session: &LiveTvSession,
     role: split::Role,
@@ -10666,6 +10684,22 @@ async fn inspect_scratch(directory: &Path) -> Result<Option<ScratchInventory>, L
         segments: final_segments,
         listed_segment_bytes,
     }))
+}
+
+impl ScratchInventory {
+    /// How long one segment plays for: what the playlist lists, or its target
+    /// for a segment that has just left the list.
+    fn seconds(&self, sequence: u64) -> f64 {
+        let mut listed = None;
+        for line in String::from_utf8_lossy(&self.playlist).lines() {
+            if let Some(value) = line.trim().strip_prefix("#EXTINF:") {
+                listed = value.split(',').next().and_then(|v| v.trim().parse().ok());
+            } else if parse_segment_name(line.trim(), false) == Some(sequence) {
+                return listed.unwrap_or(self.target_duration as f64);
+            }
+        }
+        self.target_duration as f64
+    }
 }
 
 struct ParsedPlaylist<'a> {

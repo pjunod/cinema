@@ -478,6 +478,45 @@ class SubtitlePolicyTest {
     }
 
     @Test
+    fun aBurnIntoAnHdr10EncodeKeepsHdr10WhenTheServerCan() {
+        assertFalse(subtitleBurnWouldDiscardHdr(pgs(0), "hdr10", burnKeepsHdr10 = true))
+        assertTrue(subtitleBurnWouldDiscardHdr(pgs(0), "dolby_vision", burnKeepsHdr10 = true))
+        fun asks(mode: String, rescue: Boolean = false) = sessionHDR10Request(
+            decisionMode = mode, deliveredDynamicRange = "hdr10", compatibilityTranscode = rescue,
+            delivery = SubtitleDelivery.Burn, burnKeepsHdr10 = true,
+        )
+        assertTrue(asks("transcode"))
+        assertFalse(asks("remux"))
+        assertFalse(asks("transcode", rescue = true))
+    }
+
+    @Test
+    fun aBurnIntoAnHdr10EncodeKeepsTheChosenRung() {
+        fun height(quality: PlaybackQuality, hdr10: Boolean) = bindDecisionPlan(
+            body = subtitleSessionBody(
+                playbackId = "pb", requestId = "burn", startSeconds = 0.0,
+                delivery = SubtitleDelivery.Burn, subtitleIndex = 1, copyableVideo = false,
+                aac = false, preserveDolbyVision = false, audioIndex = null, audioOffsetMs = 0,
+                quality = quality, sourceHeight = 2160,
+            ),
+            caps = decisionCaps, requestHDR10 = hdr10, quality = quality,
+        ).height
+        assertEquals(1080, height(PlaybackQuality.Q1080, hdr10 = true))
+        assertNull(height(PlaybackQuality.Auto, hdr10 = true))
+        assertEquals("an SDR burn keeps its promise", 2160, height(PlaybackQuality.Q1080, hdr10 = false))
+    }
+
+    @Test
+    fun aCopiedPictureStillRefusesABurnUnderAnHdr10Plan() {
+        fun keeps(mode: String, quality: PlaybackQuality, action: String?) =
+            burnKeepsHdr10Now(planKeeps = true, deliveryMode = mode, quality = quality, videoAction = action)
+        assertTrue(keeps("transcode", PlaybackQuality.Auto, "encode"))
+        assertFalse(keeps("remux", PlaybackQuality.Auto, null))
+        assertFalse(keeps("transcode", PlaybackQuality.Original, null))
+        assertFalse(keeps("transcode", PlaybackQuality.Auto, "copy"))
+    }
+
+    @Test
     fun theServersOwnPickIsAppliedWithoutRederivingPolicy() {
         // Two English tracks, the second flagged: policy is the server's, so
         // "first English" must not win over "the one it stamped".

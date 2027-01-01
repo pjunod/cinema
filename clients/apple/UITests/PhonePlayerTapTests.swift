@@ -62,8 +62,8 @@ final class PhonePlayerTapTests: XCTestCase {
             }
         }
         XCTAssertTrue(app.staticTexts["cinema"].waitForExistence(timeout: 20), app.debugDescription)
-        let live = app.viewerTab("Live TV")
-        XCTAssertTrue(live.waitForExistence(timeout: 20), app.debugDescription)
+        let live = app.viewerTab("Live TV", waiting: 20)
+        XCTAssertTrue(live.exists, app.debugDescription)
         // Live TV reopens on the view it was left on; start from On now.
         let onNow = app.buttons["live-view-on-now"]
         for _ in 0..<3 where !(onNow.exists && onNow.isHittable) {
@@ -309,8 +309,8 @@ final class PhonePlayerTapTests: XCTestCase {
         if notNow.waitForExistence(timeout: 8) { notNow.tap() }
         let phone = UIDevice.current.userInterfaceIdiom == .phone
         if !phone { XCUIDevice.shared.orientation = .landscapeLeft }
-        let live = app.viewerTab("Live TV"), onNow = app.buttons["live-view-on-now"]
-        XCTAssertTrue(live.waitForExistence(timeout: 20), app.debugDescription)
+        let live = app.viewerTab("Live TV", waiting: 20), onNow = app.buttons["live-view-on-now"]
+        XCTAssertTrue(live.exists, app.debugDescription)
         for _ in 0..<3 where !(onNow.exists && onNow.isHittable) {
             live.tap()
             _ = onNow.waitForExistence(timeout: 8)
@@ -630,8 +630,8 @@ final class PhonePlayerTapTests: XCTestCase {
                 _ = notNow.waitForNonExistence(timeout: 3)
             }
         }
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 20)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         expect("The password sheet leaves", app) { !notNow.exists && libraries.isHittable }
         Thread.sleep(forTimeInterval: 1.5)
         libraries.tap()
@@ -667,6 +667,35 @@ final class PhonePlayerTapTests: XCTestCase {
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
             expect("\(name) closes", app) { !row.exists }
         }
+        // The bar under the controls brings up the other server's words.
+        let about = app.buttons["player-about"], startOver = app.buttons["player-about-start-over"]
+        if !about.exists { app.tap() }
+        XCTAssertTrue(about.waitForExistence(timeout: 5) && about.isHittable, app.debugDescription)
+        XCTAssertFalse(startOver.exists, "Nothing about the title shows until it is asked for")
+        let resting = pause.frame.midY
+        about.tap()
+        XCTAssertTrue(startOver.waitForExistence(timeout: 5) && startOver.isHittable, app.debugDescription)
+        Thread.sleep(forTimeInterval: 1)
+        keepScreenshot(app, "encore-shared-about")
+        XCTAssertLessThan(pause.frame.midY, resting, "The controls rise with the words")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Shared synopsis part 1")).firstMatch.exists, app.debugDescription)
+        XCTAssertTrue(pause.isHittable, "The controls stay live above About")
+        about.tap()
+        expect("About closes", app) { !startOver.exists }
+        // A tap on the picture puts it away too, and a panel takes its place.
+        about.tap()
+        XCTAssertTrue(startOver.waitForExistence(timeout: 5), app.debugDescription)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
+        expect("A tap on the picture closes About", app) { !startOver.exists }
+        if !about.exists { app.tap() }
+        about.tap()
+        XCTAssertTrue(startOver.waitForExistence(timeout: 5), app.debugDescription)
+        app.buttons["player-more"].tap()
+        let moreRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'choice:'")).firstMatch
+        XCTAssertTrue(moreRow.waitForExistence(timeout: 10), app.debugDescription)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+        expect("More closes with About put away", app) { !moreRow.exists && !startOver.exists }
+        if !pause.exists { app.tap() }
         // Turning the phone keeps the player and its place.
         XCUIDevice.shared.orientation = .landscapeLeft
         Thread.sleep(forTimeInterval: 2)
@@ -686,6 +715,72 @@ final class PhonePlayerTapTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [met], timeout: 10), .completed, "\(what): \(app.debugDescription)")
     }
 
+    /// Home's Shortcuts tiles are 16:9 cards as wide as a Continue watching
+    /// card, in both layouts a phone offers and in the light appearance
+    /// (docs/features/HOME-LIBRARY-PLACEMENT.md §2.1).
+    func testShortcutTilesAreTheSizeOfContinueWatchingCards() throws {
+        continueAfterFailure = false
+        let server = try TVNavigationServer(shortcutTiles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        XCUIDevice.shared.orientation = .portrait
+        var signedIn = false
+        for (layout, appearance) in [("standard", "dark"), ("standard", "light"), ("encore", "dark")] {
+            let app = XCUIApplication()
+            app.launchArguments = ["-plurx.layout", layout, "-plurx.appearance", appearance]
+            app.launch()
+            defer { app.terminate() }
+            if !signedIn {
+                signIn(app, origin: origin)
+                signedIn = true
+                // A device with password saving on offers to keep the fixture's
+                // password over the whole app. Decline, as a person would.
+                let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+                for offer in [system.buttons["Not Now"], app.buttons["Not Now"]] where offer.waitForExistence(timeout: 6) {
+                    offer.tap()
+                    break
+                }
+            }
+            let name = "phone-\(layout)-\(appearance)"
+            let tiles = ["library:1", "library:3", "dest:live_tv", "row:7"].map { app.buttons["home-shortcut-" + $0] }
+            for tile in tiles { XCTAssertTrue(tile.waitForExistence(timeout: 20), "\(name): \(app.debugDescription)") }
+            // Encore lifts the first title out of the row into its banner.
+            let card = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Winter Radio")).firstMatch
+            XCTAssertTrue(card.waitForExistence(timeout: 15), app.debugDescription)
+            // Let the previews and their artwork land.
+            RunLoop.main.run(until: Date().addingTimeInterval(3))
+            let size = tiles[0].frame.size
+            for tile in tiles {
+                XCTAssertEqual(tile.frame.height, tile.frame.width * 9 / 16, accuracy: 2, "\(name) 16:9: \(tile.frame)")
+                XCTAssertEqual(tile.frame.width, size.width, accuracy: 1, "\(name) width: \(tile.frame)")
+                XCTAssertEqual(tile.frame.height, size.height, accuracy: 1, "\(name) height: \(tile.frame)")
+            }
+            XCTAssertEqual(size.width, card.frame.width, accuracy: 2, "\(name): tile \(size), card \(card.frame)")
+            keepScreenshot(app, name)
+            // A slow, held drag moves the icon tile to the leading margin.
+            let from = app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: app.frame.maxX - 20, dy: tiles[0].frame.midY))
+            let margin = tiles[0].frame.minX
+            for _ in 0..<4 where !app.frame.contains(tiles[2].frame) {
+                let travel = min(tiles[2].frame.minX - margin, app.frame.width - 40)
+                from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: -travel, dy: 0)),
+                           withVelocity: .slow, thenHoldForDuration: 0.3)
+                RunLoop.main.run(until: Date().addingTimeInterval(1))
+            }
+            XCTAssertTrue(app.frame.contains(tiles[2].frame), "\(name): the icon tile scrolls into view \(tiles[2].frame)")
+            keepScreenshot(app, name + "-icon")
+            for _ in 0..<3 where !app.frame.contains(tiles[3].frame) {
+                let row = tiles[0].frame.midY
+                let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: app.frame.maxX - 30, dy: row))
+                let end = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 30, dy: row))
+                start.press(forDuration: 0.05, thenDragTo: end)
+                RunLoop.main.run(until: Date().addingTimeInterval(1))
+            }
+            XCTAssertTrue(app.frame.contains(tiles[3].frame), "\(name): the last tile scrolls into view \(tiles[3].frame)")
+            keepScreenshot(app, name + "-scrolled")
+        }
+    }
+
     private func launchEncore() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments += ["-plurx.layout", "encore", "-plurx.theme", "marquee"]
@@ -701,8 +796,8 @@ final class PhonePlayerTapTests: XCTestCase {
     }
 
     private func reachPlayableMovie(_ app: XCUIApplication) -> XCUIElement {
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 20)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         let notNow = app.buttons["Not Now"]
         if notNow.waitForExistence(timeout: 3) { notNow.tap() }
         // Fixture item 1 carries the playable file. A tab tap can land while
@@ -722,11 +817,10 @@ final class PhonePlayerTapTests: XCTestCase {
     private func signIn(_ app: XCUIApplication, origin: String) {
         let manual = app.buttons["Add server manually"]
         let changeServer = app.buttons["Use a different server"]
-        let libraries = app.viewerTab("Libraries")
         // A previous fixture's closed port may hold the app on its saved
         // server; leave it through the ordinary controls, as the library tests do.
         let initial = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            manual.exists || changeServer.exists || libraries.exists
+            manual.exists || changeServer.exists || app.viewerTab("Libraries").exists
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [initial], timeout: 45), .completed, app.debugDescription)
         if !manual.exists {

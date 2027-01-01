@@ -195,6 +195,11 @@ fn millisecond_clock(input_tolerance_samples: i64) -> bool {
     input_tolerance_samples >= 33
 }
 
+/// How far sound may be moved, in 16 kHz samples, where a soundtrack changes its
+/// sample rate or channels: the 10 ms a window's clock may be off anyway.
+#[cfg(unix)]
+const MAX_FORMAT_CHANGE_SAMPLES: i64 = RATE / 100;
+
 /// The clock of one decoded window, read from the decoder's log one line at a
 /// time. A codec with short frames logs far more than is worth keeping
 /// (TrueHD's 40-sample frames make 1,200 records per second of audio at each
@@ -207,6 +212,12 @@ struct ClockObserver {
     raw_first: Option<i64>,
     raw_previous: Option<(i64, i64, i64)>,
     raw_samples: i128,
+    /// The first timestamp in the current sound format, which the sample count
+    /// starts from, and that format as logged.
+    format_first: i64,
+    format: String,
+    /// The next output frame is the first after a change of format.
+    format_changed: bool,
     anchor: Option<i64>,
     next: Option<i64>,
     samples: i64,
@@ -225,6 +236,9 @@ impl ClockObserver {
             raw_first: None,
             raw_previous: None,
             raw_samples: 0,
+            format_first: 0,
+            format: String::new(),
+            format_changed: false,
             anchor: None,
             next: None,
             samples: 0,
@@ -274,13 +288,37 @@ impl ClockObserver {
             if !(-14_400_000 * 16..=14_400_000 * 16).contains(&pts) {
                 return Err(UNSUPPORTED.into());
             }
-            let first = *self.raw_first.get_or_insert(pts);
+            self.raw_first.get_or_insert(pts);
+            let format = line
+                .split_once(" fmt:")
+                .and_then(|(_, tail)| tail.split_once(" nb_samples:"))
+                .map_or("", |(format, _)| format);
+            if self.format != format {
+                // FFmpeg builds the filters anew here, so the count starts over.
+                // The sound itself has to run on.
+                if let Some((previous, count, rate)) = self.raw_previous {
+                    let off = pts - previous - count * RATE / rate;
+                    if off.abs() > MAX_FORMAT_CHANGE_SAMPLES {
+                        return Err(format!(
+                            "source audio at sample {pts} is {off} off where its format \
+                             changes, limit {MAX_FORMAT_CHANGE_SAMPLES}: source_clock_unsupported"
+                        ));
+                    }
+                    self.format_changed = true;
+                }
+                self.format = format.to_owned();
+                self.raw_previous = None;
+                self.raw_samples = 0;
+            }
+            if self.raw_previous.is_none() {
+                self.format_first = pts;
+            }
             if let Some((previous, previous_count, previous_rate)) = self.raw_previous {
                 let rate_scale = i128::from(rate);
                 let tolerance = self.raw_tolerance(count.max(previous_count), rate_scale);
                 let step = i128::from(pts - previous) * rate_scale;
                 let expected_step = i128::from(previous_count) * i128::from(RATE);
-                let elapsed = i128::from(pts - first) * rate_scale;
+                let elapsed = i128::from(pts - self.format_first) * rate_scale;
                 let expected_elapsed = self.raw_samples * i128::from(RATE);
                 // Bound both the jump and its cumulative error so a run of
                 // individually small gaps cannot drift away from the audio.
@@ -310,10 +348,18 @@ impl ClockObserver {
         let count = log_integer(line, " nb_samples:")
             .filter(|n| *n > 0)
             .ok_or(UNSUPPORTED)?;
+        // The old filters keep back a last few samples where the format changes.
+        // The sound is written without that hole, so however often it happens,
+        // what follows may not leave its place by more than the limit.
+        let changed = std::mem::take(&mut self.format_changed);
+        let place = self.anchor.unwrap_or(pts) + self.samples;
         if log_integer(line, " rate:") != Some(RATE)
             || pts < self.begin
             || pts >= self.end
-            || self.next.is_some_and(|expected| pts != expected)
+            || self
+                .next
+                .is_some_and(|expected| pts != expected && !changed)
+            || (pts - place).abs() > MAX_FORMAT_CHANGE_SAMPLES
         {
             return Err(format!(
                 "decoded audio at sample {pts}, expected {:?} in {}..{}: source_clock_unsupported",
@@ -1396,16 +1442,22 @@ struct DecodedPcm {
 /// The window's samples at 16 kHz, with its source clock logged before
 /// (`ashowinfo_1`) and after (`ashowinfo_6`) resampling. With a millisecond
 /// input clock the samples are counted, not placed by their rounded timestamps;
-/// the observer bounds how far the two may differ.
+/// the observer bounds how far the two may differ. `delayed_start` says that the
+/// soundtrack starts inside the window, after silence.
 #[cfg(unix)]
-fn clock_filter(begin_sample: i64, end_sample: i64, input_tolerance_samples: i64) -> String {
+fn clock_filter(
+    begin_sample: i64,
+    end_sample: i64,
+    input_tolerance_samples: i64,
+    delayed_start: bool,
+) -> String {
     let resample = if millisecond_clock(input_tolerance_samples) {
-        crate::audio_window::resample_counted_from(begin_sample)
+        crate::audio_window::resample_counted_from(begin_sample, delayed_start)
     } else {
-        crate::audio_window::resample_from(begin_sample)
+        crate::audio_window::resample_from(begin_sample, delayed_start)
     };
     format!(
-        "asettb=1/16000,ashowinfo,{resample},atrim=start_pts={begin_sample}:end_pts={end_sample},ashowinfo,asetpts=PTS-STARTPTS"
+        "asettb=1/16000,ashowinfo,{resample},atrim=start_pts={begin_sample}:end_pts={end_sample},ashowinfo,asetpts=PTS-({begin_sample})"
     )
 }
 
@@ -1461,7 +1513,12 @@ async fn decode_window_once(
         None
     };
     let mut decode = tokio::process::Command::new(decoder);
-    let filter = clock_filter(begin_sample, end_sample, window.input_tolerance_samples);
+    let filter = clock_filter(
+        begin_sample,
+        end_sample,
+        window.input_tolerance_samples,
+        begin_sample < window.audio_start_samples,
+    );
     decode.args([
         "-nostdin",
         // Progress uses carriage returns and can prefix the next clock
@@ -1519,7 +1576,7 @@ async fn decode_window_once(
             "-fs",
             &(MAX_PCM_BYTES + 1).to_string(),
             // atrim alone is not a demux/decode termination bound. The
-            // filter resets retained PTS to zero, so output -t safely
+            // filter counts retained PTS from zero, so output -t safely
             // terminates after precisely this window while the observed
             // source anchor remains captured before asetpts.
             "-t",
@@ -1932,7 +1989,13 @@ pub(crate) async fn detect_spoken_language(
     let scratch = crate::subtitle_transcription::private_attempt(&root)
         .map_err(|_| failure("output_invalid"))?;
     let invocation =
-        crate::subtitle_transcription::engine_invocation(engine, scratch.path(), cancel).await?;
+        crate::subtitle_transcription::engine_invocation(engine, scratch.path(), cancel)
+            .await
+            .map_err(|error| {
+                execution
+                    .translation
+                    .attempt_error(engine, &spec.id, &job_id, error)
+            })?;
     let shader_cache = recognizer_child::shader_cache(execution.cache_root, engine).await;
     if let Some(span) = playhead_ms.and_then(|playhead| {
         head_window(clock.audio_start_samples / 16, clock.duration_ms, playhead)
@@ -2008,7 +2071,13 @@ pub(crate) async fn detect_spoken_language(
             continue;
         }
         phase(fence, SubtitlePhase::Transcribing, cancel).await?;
-        crate::subtitle_transcription::managed_artifacts_unchanged(engine, &model)?;
+        crate::subtitle_transcription::managed_artifacts_unchanged(engine, &model).map_err(
+            |error| {
+                execution
+                    .translation
+                    .attempt_error(engine, &spec.id, &job_id, error)
+            },
+        )?;
         rewind(&decoded.file)?;
         rewind(&model.handle)?;
         let mut command = tokio::process::Command::new(&invocation.program);
@@ -2079,7 +2148,13 @@ pub(crate) async fn detect_spoken_language(
         {
             return Err(failure("artifact_changed"));
         }
-        crate::subtitle_transcription::managed_artifacts_unchanged(engine, &model)?;
+        crate::subtitle_transcription::managed_artifacts_unchanged(engine, &model).map_err(
+            |error| {
+                execution
+                    .translation
+                    .attempt_error(engine, &spec.id, &job_id, error)
+            },
+        )?;
         source.recheck(execution.store, file, cancel).await?;
         let Some(output) = output else {
             interrupted(cancel)?;
@@ -2896,6 +2971,35 @@ mod tests {
     }
 
     #[test]
+    fn observed_clock_follows_a_new_sound_format_only_without_a_gap() {
+        let log = |raw_at: i64, kept_at: i64| {
+            [
+                "[Parsed_ashowinfo_1 @0] n:0 pts:0 pts_time:0 fmt:fltp channels:2 rate:48000 nb_samples:48000\n".to_owned(),
+                frame(6, 0, 15_984),
+                format!("[Parsed_ashowinfo_1 @1] n:0 pts:{raw_at} pts_time:1 fmt:fltp channels:6 rate:44100 nb_samples:44100\n"),
+                frame(6, kept_at, 32_000 - kept_at),
+            ]
+            .concat()
+        };
+        let clock = observe_clock(log(16_000, 16_000).as_bytes(), 0, 32_000).expect("runs on");
+        assert_eq!((clock.anchor_sample, clock.samples), (0, 31_984));
+        for (raw_at, kept_at) in [(16_161, 16_161), (15_839, 15_839), (16_000, 16_145)] {
+            assert!(
+                observe_clock(log(raw_at, kept_at).as_bytes(), 0, 32_000).is_err(),
+                "{raw_at} {kept_at}"
+            );
+        }
+        // Without a new format, not one sample may be missing.
+        let hole = [
+            frame(1, 0, 32_000),
+            frame(6, 0, 15_984),
+            frame(6, 16_000, 16_000),
+        ]
+        .concat();
+        assert!(observe_clock(hole.as_bytes(), 0, 32_000).is_err());
+    }
+
+    #[test]
     fn observed_clock_accepts_coarse_timestamp_rounding_without_losing_its_sample_anchor() {
         // Decoded 48 kHz DTS frames from a source with a 1 ms container clock.
         // The timestamp correction at frame 24 jumps by more than 16 samples
@@ -2989,7 +3093,7 @@ mod tests {
                 fine.raw_tolerance(4_096, 48_000),
                 i128::from(samples) * 48_000
             );
-            assert!(!clock_filter(0, 1, tolerance).contains("STARTPTS+round"));
+            assert!(!clock_filter(0, 1, tolerance, false).contains("STARTPTS+round"));
         }
     }
 
@@ -3747,7 +3851,7 @@ mod tests {
             .args(["-nostdin", "-nostats", "-v", "info", "-y", "-copyts"])
             .args(["-threads", "1", "-filter_threads", "1", "-f", "lavfi", "-i"])
             .arg(input)
-            .args(["-af", &clock_filter(begin, end, 33)])
+            .args(["-af", &clock_filter(begin, end, 33, false)])
             .args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
             .args(["-t", &seconds, "-f", "s16le"])
             .arg(&pcm);
@@ -3805,6 +3909,54 @@ mod tests {
         assert!(sound.iter().any(|sample| *sample > 8_000.0));
     }
 
+    /// Recorded television goes from stereo to surround partway. A window with
+    /// that in it used to be refused.
+    #[tokio::test]
+    async fn a_window_is_heard_across_a_change_of_sound_format() {
+        let root = tempfile::tempdir().expect("owned fixture");
+        let root = root.path().canonicalize().expect("canonical fixture root");
+        let path = root.join("both.ts");
+        crate::audio_window::tests::write_changing_soundtrack(&root, &path).await;
+        let source = plurx_core::fs_secure::open_read_nofollow(&path)
+            .await
+            .expect("held fixture")
+            .into_std()
+            .await;
+        let scratch = root.join("decode");
+        std::fs::create_dir(&scratch).expect("owned decode directory");
+        let window = Window {
+            purpose: Purpose::Range,
+            begin_ms: 3_000,
+            end_ms: 7_000,
+            core_begin_ms: 3_500,
+            core_end_ms: 6_500,
+            audio_index: 0,
+            audio_start_samples: 0,
+            input_tolerance_samples: 1,
+            source_end_ms: None,
+        };
+        let decoded = decode_window(
+            &source,
+            window,
+            &scratch,
+            &test_decoder(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("the window is decoded");
+        assert!(decoded.clock.samples.abs_diff(64_000) <= 160);
+        let bytes = std::fs::read(scratch.join("audio.wav")).expect("decoded sound");
+        let sound: Vec<f64> = bytes[bytes.len() - decoded.clock.samples as usize * 2..]
+            .chunks_exact(2)
+            .map(|sample| f64::from(i16::from_le_bytes([sample[0], sample[1]])))
+            .collect();
+        let heard = crate::audio_window::tests::heard(&sound);
+        // Stereo to 5 s, silence to 6 s, then surround.
+        assert_eq!(&heard[..20], "#".repeat(20), "{heard}");
+        assert_eq!(&heard[22..29], ".......", "{heard}");
+        assert_eq!(&heard[31..39], "#".repeat(8), "{heard}");
+    }
+
     async fn decode_surround_window(
         codec: &str,
         layout: &str,
@@ -3842,7 +3994,8 @@ mod tests {
                 "matroska",
             ])
             .arg(&source_path);
-        child_output(&mut generate, Duration::from_secs(20), 8192, false)
+        // Two seconds on an idle machine, more than twenty beside a full test run.
+        child_output(&mut generate, Duration::from_secs(120), 8192, false)
             .await
             .expect("actual surround fixture encoder");
         let source = plurx_core::fs_secure::open_read_nofollow(&source_path)

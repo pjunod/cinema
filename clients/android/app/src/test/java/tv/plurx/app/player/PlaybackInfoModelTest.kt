@@ -138,6 +138,19 @@ class PlaybackInfoModelTest {
     }
 
     @Test
+    fun theRangeRowDoesNotClaimWhatTheScreenRenders() {
+        val rows = buildPlaybackInfo(rich).page(InfoPage.Picture)!!.groups.single { it.title == "Player" }.lines.filterIsInstance<InfoLine.Pair>()
+        assertTrue(rows.any { it.label == "Dynamic range" })
+    }
+
+    @Test
+    fun aCodecAloneIsNotADecoder() {
+        assertNull(decoderReading(null, null, "hvc1.2.4.L153"))
+        assertEquals("c2.qti.hevc.decoder · hvc1.2.4.L153", decoderReading("c2.qti.hevc.decoder", null, "hvc1.2.4.L153"))
+        assertEquals("c2.qti.hevc.decoder", decoderReading("c2.qti.hevc.decoder", null, null))
+    }
+
+    @Test
     fun theTextExportKeepsOneLineARow() {
         val details = rich.copy(surfaceKind = "Banner", surfaceHistory = "newest fault\nolder fault")
         val report = playbackInfoReport(details, playbackInfoRows(details), emptyList())

@@ -1006,7 +1006,7 @@ fn the_metrics_layer_is_outside_the_capacity_gate_and_the_id_layer_is_outermost(
         .find("http_store_attribution,")
         .expect("attribution layer");
     let metrics = router
-        .find("from_fn(http_request_metrics)")
+        .find("            http_request_metrics,\n")
         .expect("metrics layer");
     let id = router.find("from_fn(http_request_id)").expect("id layer");
     assert!(gate < attribution, "gate then attribution");
@@ -4334,6 +4334,55 @@ async fn encoder_capacity_is_settable_and_the_admission_path_reads_what_was_save
     }
     assert_eq!(state.transcode.max_hw_sessions().await, 0);
     assert_eq!(state.transcode.software_budget().await, 0);
+
+    // Automatic leaves the saved numbers in the store for older releases.
+    // Admission must not go on using them.
+    let (_, saved) = call(&app, get("/api/v1/settings", Some(&admin))).await;
+    let (status, automatic) = call(
+        &app,
+        put(
+            "/api/v1/settings/transcode-capacity",
+            Some(&admin),
+            json!({ "expected_revision": saved["transcode_capacity_revision"],
+                    "hardware_sessions": { "mode": "automatic" },
+                    "software_pool_threads": { "mode": "automatic" } }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{automatic}");
+    assert_eq!(
+        state.transcode.max_hw_sessions().await,
+        crate::admission::DEFAULT_MAX_HW_SESSIONS
+    );
+    assert_eq!(
+        state.transcode.software_budget().await,
+        crate::admission::software_budget()
+    );
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({ "transcode_max_hw_sessions": 1 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state.transcode.max_hw_sessions().await,
+        1,
+        "a new limit binds"
+    );
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({ "transcode_max_hw_sessions": 0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     for (field, value) in [
         ("transcode_max_hw_sessions", -1),
@@ -25373,6 +25422,35 @@ async fn hls_create_refuses_hdr_downgrades_and_preserves_an_existing_sdr_plan() 
     );
     assert_eq!(preflight["reasons"], json!([]), "{preflight}");
 
+    // mpv draws the same track from the original file, so nothing burns. With
+    // another delivery there is no image track left for it to draw.
+    for (force, method, burns) in [
+        ("auto", "direct_play", false),
+        ("transcode", "transcode", true),
+    ] {
+        let (status, mpv) = call(
+            &app,
+            get(
+                &format!(
+                    "/api/v1/files/{file}/decision?vcodec=h264&acodec=aac&container=mp4&hdr=1&subtitle=2&transport=mpv&force={force}"
+                ),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{mpv}");
+        assert_eq!(mpv["method"], method, "{mpv}");
+        assert_eq!(
+            mpv["selection"]["subtitle_requires_burn_in"], burns,
+            "{mpv}"
+        );
+        assert_eq!(
+            mpv["selection"]["subtitle_route"],
+            if burns { "burn" } else { "native" },
+            "{mpv}"
+        );
+    }
+
     // The HDR delivery: a copy of the source, which is what the preflight
     // above says this client is getting. There is no encode to burn into,
     // so keeping the grade and honouring the request are exclusive.
@@ -29117,7 +29195,9 @@ async fn source_readers_per_root_setting_round_trips_and_rejects_only_bad_input(
                     source_generation: "source:1".into(),
                     source_size: 100,
                     source_mtime: 1,
-                    source_sha256: "d".repeat(64),
+                    // Different bytes each: one process at a time builds
+                    // the indexes of the same bytes.
+                    source_sha256: format!("{index:064}"),
                     cache_key: format!("{index:064}"),
                     pipeline_digest: "a".repeat(64),
                 },
@@ -29734,6 +29814,54 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         format!("row:{row_id}"),
         "{home}"
     );
+
+    // A row that is only a Shortcuts tile still sends its first page: the
+    // tile is drawn from its newest titles.
+    let row_key = format!("row:{row_id}");
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts"}, {"key": row_key, "hidden": true}], "shortcuts": [row_key]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert_eq!(home["shortcuts"][0]["key"], row_key, "{home}");
+    assert_eq!(home["rows"][row_id.to_string()]["total"], 1, "{home}");
+    assert_eq!(
+        home["rows"][row_id.to_string()]["items"]
+            .as_array()
+            .expect("items")
+            .len(),
+        1,
+        "{home}"
+    );
+    assert!(
+        home["layout"]
+            .as_array()
+            .expect("layout")
+            .iter()
+            .all(|e| e["key"] != row_key),
+        "{home}"
+    );
+    // With the Shortcuts row hidden no tile is drawn, so the row is not read.
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts", "hidden": true}, {"key": row_key, "hidden": true}], "shortcuts": [row_key]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert!(home["rows"].get(row_id.to_string()).is_none(), "{home}");
+    let (status, _) = call(&app, delete("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Customize Home says which listed rows are empty and why; Home leaves
     // them out. A row on a tag nobody has applied names that tag.

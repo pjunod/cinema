@@ -4,9 +4,10 @@
 use super::video_splice::{check_track_boxes, unsupported, write_single_track_fragment};
 use super::{
     aac_lc_sample_entry_facts, be_u32, children, eac3_48khz_sample_entry_facts,
-    flac_48khz_sample_entry_channels, malformed, mp4_box, parse_moof, peek_box_before,
-    replace_dolby_file_type_brand, track_id_in_trak, DolbyAudioSampleEntryFacts, Fmp4Error,
-    Fragment, FragmentReader, Init, Plan, TrackFragment, TrackKind, Unit, MAX_BOX_BYTES,
+    flac_48khz_sample_entry_channels, malformed, mp4_box, parse_moof,
+    pcm_s24le_48khz_sample_entry_channels, peek_box_before, replace_dolby_file_type_brand,
+    track_id_in_trak, DolbyAudioSampleEntryFacts, Fmp4Error, Fragment, FragmentReader, Init, Plan,
+    TrackFragment, TrackKind, Unit, MAX_BOX_BYTES,
 };
 
 pub struct CopyTrackProjection {
@@ -70,6 +71,17 @@ impl CopyTrackProjection {
         if flac_48khz_sample_entry_channels(projection.audio_init())? != channels {
             return Err(unsupported(
                 "split FLAC init differs from the selected encode",
+            ));
+        }
+        Ok(projection)
+    }
+
+    /// Preserve the object render's PCM selected before the native FEL writer started.
+    pub fn new_with_pcm(multiplexed: Init, channels: u16) -> Result<Self, Fmp4Error> {
+        let projection = Self::project(multiplexed)?;
+        if pcm_s24le_48khz_sample_entry_channels(projection.audio_init())? != channels {
+            return Err(unsupported(
+                "split PCM init differs from the selected render",
             ));
         }
         Ok(projection)

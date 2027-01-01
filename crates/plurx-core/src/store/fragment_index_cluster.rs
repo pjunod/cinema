@@ -220,21 +220,96 @@ pub(crate) fn analysis_film_being_read_sql(now: &str) -> String {
            WHERE reading.state = 'running' AND +reading.component = 'fragment_index'
              AND reading.lease_expires_ms > {now}
              AND reading.pipeline_version NOT LIKE 'coordination-contract:%')
-        AND EXISTS (SELECT 1 FROM files film WHERE film.id = analysis_requests.file_id
+        AND {unread})",
+        unread = analysis_film_digest_unknown_sql(),
+    )
+}
+
+/// The film's digest is a whole-file read that no node has recorded yet.
+fn analysis_film_digest_unknown_sql() -> &'static str {
+    "EXISTS (SELECT 1 FROM files film WHERE film.id = analysis_requests.file_id
           AND film.video_codec IN ('hevc', 'h265'))
         AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_sources known
           WHERE known.file_id = analysis_requests.file_id
             AND known.source_size = analysis_requests.source_size
             AND known.source_mtime = analysis_requests.source_mtime
-            AND known.object_version LIKE 'hevc-full-v1:%'))"
+            AND known.object_version LIKE 'hevc-full-v1:%')"
+}
+
+/// How long a part-read film waits for the node that read it. A re-read
+/// costs every byte again on a disk with one background reader, so this spans
+/// an evening of playback; it is finite because that node may be down, full
+/// or running another engine.
+pub const ANALYSIS_PART_READ_HOLD_MS: i64 = 6 * 60 * 60 * 1_000;
+
+/// The least a node must have read of a film to have it kept: some ten
+/// seconds of a disk. A reading saves its place however early it is stopped,
+/// and repeating less than this costs less than waiting.
+pub const ANALYSIS_PART_READ_MIN_BYTES: i64 = 1 << 30;
+
+/// Whether the place being saved (`excluded`, in the upsert that records it)
+/// leaves the recorded one standing: another node read further, recently
+/// enough that the film still waits for it. A viewer's claim can take a film
+/// from the node that read most of it, and must not take its place too.
+pub(crate) fn analysis_recorded_place_stands_sql(now: &str) -> String {
+    format!(
+        "(analysis_source_checkpoints.owner_node_id <> excluded.owner_node_id
+        AND json_extract(analysis_source_checkpoints.artifact_json, '$.read_at_ms')
+          > {now} - {ANALYSIS_PART_READ_HOLD_MS}
+        AND json_extract(analysis_source_checkpoints.artifact_json, '$.source_attestation.offset')
+          > json_extract(excluded.artifact_json, '$.source_attestation.offset'))"
     )
 }
 
-/// The claim's half of [`analysis_film_being_read_sql`]. Both Store backends
-/// place it in candidate selection and in the fenced claim mutation, where it
-/// settles two nodes claiming one film at once.
-pub(crate) fn analysis_file_turn_clause(now: &str) -> String {
-    format!("NOT {}", analysis_film_being_read_sql(now))
+/// Whether a queued request leaves its film to a node that has read part of
+/// it, when `node` would claim it.
+///
+/// A whole-file digest is read in turns, and the place it stopped at is a file
+/// on the node that read it (`analysis_source_checkpoints` names that node).
+/// Between turns nobody is reading, so without this any node could take the
+/// next turn and start from its own earlier place, or from byte 0. Only the
+/// node that got furthest reads on, so two part reads never wait for each
+/// other. The wait ends [`ANALYSIS_PART_READ_HOLD_MS`] after the holder last
+/// read, with the holder's removal, and for the reasons [`analysis_film_being_read_sql`] ends its own.
+pub(crate) fn analysis_film_part_read_elsewhere_sql(now: &str, node: &str) -> String {
+    let viewer = analysis_live_viewer_clause(now);
+    format!(
+        "(analysis_requests.component = 'fragment_index' AND NOT {viewer}
+        AND (analysis_requests.file_id, analysis_requests.source_size, analysis_requests.source_mtime) IN (
+          SELECT part.file_id, part.source_size, part.source_mtime FROM analysis_source_checkpoints place
+            JOIN analysis_requests part ON part.request_id = place.request_id
+           WHERE part.state = 'queued' AND part.cancel_requested = 0
+             AND part.component = 'fragment_index'
+             AND part.pipeline_version NOT LIKE 'coordination-contract:%'
+             AND json_extract(place.artifact_json, '$.read_at_ms')
+               > {now} - {ANALYSIS_PART_READ_HOLD_MS}
+             AND json_extract(place.artifact_json, '$.source_attestation.offset')
+               >= {ANALYSIS_PART_READ_MIN_BYTES}
+             AND place.owner_node_id <> {node}
+             AND NOT EXISTS (SELECT 1 FROM settings
+               WHERE key = 'internal.cluster_job_owner_removed.' || place.owner_node_id)
+             AND NOT EXISTS (SELECT 1 FROM analysis_source_checkpoints own
+               JOIN analysis_requests mine ON mine.request_id = own.request_id
+               WHERE own.owner_node_id = {node} AND mine.file_id = part.file_id
+                 AND mine.source_size = part.source_size
+                 AND mine.source_mtime = part.source_mtime
+                 AND json_extract(own.artifact_json, '$.source_attestation.offset')
+                   >= json_extract(place.artifact_json, '$.source_attestation.offset')))
+        AND {unread})",
+        unread = analysis_film_digest_unknown_sql(),
+    )
+}
+
+/// The claim's half of [`analysis_film_being_read_sql`], and its rule for a
+/// film another node has read part of. Both Store backends place it in
+/// candidate selection and in the fenced claim mutation, where it settles two
+/// nodes claiming one film at once.
+pub(crate) fn analysis_file_turn_clause(now: &str, node: &str) -> String {
+    format!(
+        "(NOT {} AND NOT {})",
+        analysis_film_being_read_sql(now),
+        analysis_film_part_read_elsewhere_sql(now, node)
+    )
 }
 
 /// The cross-node arm of the analysis claim (`cross_node`): a fragment-index
@@ -269,7 +344,8 @@ pub(crate) fn analysis_executor_exclusion_clause(node: &str, excluded: &str) -> 
 
 /// The claim's order: work a viewer is waiting on first, wherever it is
 /// targeted (a foreign row with a live playback waiter outranks this node's
-/// own background rows), then this node's own and untargeted rows, then age
+/// own background rows), then a film this node has read part of, whose place
+/// only it can resume, then this node's own and untargeted rows, then age
 /// (forced work boosted). `node`, `now` and `boost` are the claim's
 /// placeholders.
 pub(crate) fn analysis_claim_order(node: &str, now: &str, boost: &str) -> String {
@@ -280,6 +356,10 @@ pub(crate) fn analysis_claim_order(node: &str, now: &str, boost: &str) -> String
                 WHERE waiter.request_scope = 'playback-analysis'
                   AND waiter.job_id = analysis_requests.request_id
                   AND waiter.state = 'pending' AND waiter.deadline_ms > {now}))
+            THEN 0 ELSE 1 END,
+         CASE WHEN EXISTS (SELECT 1 FROM analysis_source_checkpoints place
+                WHERE place.request_id = analysis_requests.request_id
+                  AND place.owner_node_id = {node})
             THEN 0 ELSE 1 END,
          CASE WHEN target_node_id IN ({node}, '') THEN 0 ELSE 1 END,
          created_at_ms - CASE WHEN priority = 'forced' THEN {boost} ELSE 0 END,
@@ -2363,16 +2443,36 @@ fn fragment_request_unclaimable_sql(row: &str, engine_gone: &str) -> String {
     )
 }
 
+/// One settings row per node: the index engine digest it last ran.
+const LAST_ENGINE_PREFIX: &str = "internal.analysis_engine.";
+
+/// The settings key under which `node_id` records the index engine digest it
+/// runs. Each node writes its own, when it changes, so the record outlives
+/// both the node's silence and the serving node's in-memory inventory.
+#[must_use]
+pub fn last_analysis_engine_key(node_id: &str) -> String {
+    format!("{LAST_ENGINE_PREFIX}{node_id}")
+}
+
 /// The evidence that the engine a request names is retired, over the
-/// `analysis_requests` row aliased `row`: its own target reports, fresh, a
-/// different digest, and no reporting node runs the one it names. `live` is
-/// the JSON object of node id to digest, NULL when the inventory is unknown;
-/// then, and for a target that reports nothing, there is no evidence.
+/// `analysis_requests` row aliased `row`: its own target runs a different
+/// digest, and no reporting node runs the one it names. `live` is the JSON
+/// object of node id to digest, NULL when the inventory is unknown.
+///
+/// A target missing from `live` is judged by what it last recorded
+/// ([`last_analysis_engine_key`]), so a server that is off does not bring back
+/// the failures of engines it had already left. A target that neither reports
+/// nor ever recorded an engine is no evidence. The record speaks for its own
+/// node's failures only: it keeps no engine alive for the others, or a server
+/// that slept through an upgrade would bring theirs back. A node that returns
+/// on an old engine reports it, and the failures that can run there return.
 fn analysis_engine_retired_sql(row: &str, live: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM json_each({live}) reported \
-          WHERE reported.key = {row}.target_node_id \
-            AND reported.value <> {row}.pipeline_version) \
+        "COALESCE(COALESCE((SELECT reported.value FROM json_each({live}) reported \
+            WHERE reported.key = {row}.target_node_id LIMIT 1), \
+          (SELECT recorded.value FROM settings recorded \
+            WHERE recorded.key = '{LAST_ENGINE_PREFIX}' || {row}.target_node_id)) \
+            <> {row}.pipeline_version, 0) \
           AND NOT EXISTS (SELECT 1 FROM json_each({live}) runner \
             WHERE runner.value = {row}.pipeline_version)"
     )
@@ -2390,9 +2490,9 @@ pub(crate) fn analysis_request_unclaimable_sql(row: &str, live: &str) -> String 
 
 /// The engine an administrator's retry of the request aliased `row` names: the
 /// digest the request's own target reports now, as a request that node files
-/// for itself would carry. A target that reports nothing is no evidence of
-/// anything, so the retry of its request names what the request named and
-/// waits for it, as the request did. Only a fragment-index build names an
+/// for itself would carry. For a target that reports nothing the retry names
+/// what the request named, and waits for it, as the request did: another
+/// reporting node may run that engine, and none may run the recorded one. Only a fragment-index build names an
 /// engine digest; every other pipeline version is kept.
 pub(crate) fn analysis_retry_pipeline_sql(row: &str, live: &str) -> String {
     let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
@@ -2408,7 +2508,8 @@ pub(crate) fn analysis_retry_pipeline_sql(row: &str, live: &str) -> String {
 /// The administrator retry's settlement of a failed fragment-index request
 /// whose engine is retired ([`analysis_engine_retired_sql`]): nothing can run
 /// it again, so it ends `pipeline_superseded`, the code every rule already
-/// reads as replaced by newer demand. Binds the clock, the request id and
+/// reads as replaced by newer demand. That is for good, so only a fresh
+/// report of the target settles it, never its record. Binds the clock, the request id and
 /// the live engines by node as `$1`, `$2`, `$3`, as
 /// [`release_terminal_coordinator_sql`] does.
 pub(crate) fn settle_retired_engine_request_sql() -> String {
@@ -2421,6 +2522,8 @@ pub(crate) fn settle_retired_engine_request_sql() -> String {
             AND component = 'fragment_index' \
             AND pipeline_version NOT GLOB '{coordinator}*' \
             AND COALESCE(last_error_code, '') NOT IN ({SUPERSEDED_ANALYSIS_CODES_SQL}) \
+            AND EXISTS (SELECT 1 FROM json_each($3) reported \
+              WHERE reported.key = target_node_id) \
             AND {retired}"
     )
 }
@@ -2479,10 +2582,11 @@ fn analysis_file_verdict_sql(row: &str) -> String {
 /// retry or reopen offers and creates, and what the history calls `expected`.
 ///
 /// Absence of evidence retires nothing: an engine is retired only when the
-/// request's own target reports, fresh, a different digest and no reporting
-/// node runs the one it names. An idle node with that exact digest may claim
-/// another node's row ([`analysis_cross_node_clause`]), so a retry could still
-/// run there. Digests are per host, so nobody else speaks for a silent target. A
+/// request's own target runs a different digest, by its fresh report or else
+/// by the one it last recorded, and no reporting node runs the one it names
+/// ([`analysis_engine_retired_sql`]). An idle node with that exact digest may
+/// claim another node's row ([`analysis_cross_node_clause`]), so a retry could
+/// still run there. Digests are per host, so nobody else speaks for a target. A
 /// request naming no target is never retired this way: the inventory does not
 /// say whether it covers every member. `live` is the placeholder (or
 /// expression) for the JSON object of node id to digest

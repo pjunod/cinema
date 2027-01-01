@@ -238,6 +238,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     SIZED_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
                             (".forgejo/workflows/lint.yml", "lint"),
                             (".forgejo/workflows/effort-ci.yml", "rust_compile"),
+                            (".forgejo/workflows/ci.yml", "rust_compile"),
                             (".forgejo/workflows/rust-gate-image.yml", "probe"),
                             (".forgejo/workflows/rust-units.yml", "rust_units_archive"),
                             (".forgejo/workflows/rust-units.yml", "rust_units_baseline")})
@@ -248,14 +249,19 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                  "pids.max": "4096"}
     # The fast Rust gate, its image probe and the jobs below take a smaller container, so that
     # their VM fits more workers (docs/ci/RUST-GATE-IMAGE.md). Only the memory bound differs.
-    GATE_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
-                           (".forgejo/workflows/rust-gate-image.yml", "probe"),
-                           (".forgejo/workflows/main-fast-lane.yml", "worker_control_proof"),
-                           (".forgejo/workflows/ci.yml", "check"),
-                           (".forgejo/workflows/ci.yml", "cluster_daemon"),
-                           (".forgejo/workflows/ci.yml", "web_layout")})
-    GATE_CAPS = {**CAPS, "--memory": "16g", "--memory-swap": "16g"}
-    GATE_EFFECTIVE = {**EFFECTIVE, "memory.max": "17179869184"}
+    GATE_JOBS = {(".forgejo/workflows/main-fast-lane.yml", "rust_compile"): 14,
+                 (".forgejo/workflows/rust-gate-image.yml", "probe"): 14,
+                 (".forgejo/workflows/main-fast-lane.yml", "worker_control_proof"): 4,
+                 (".forgejo/workflows/ci.yml", "check"): 14,
+                 (".forgejo/workflows/ci.yml", "cluster_daemon"): 10,
+                 (".forgejo/workflows/ci.yml", "web_layout"): 10}
+
+    def gate_caps(self, gib):
+        return {**self.CAPS, "--memory": f"{gib}g", "--memory-swap": f"{gib}g"}
+
+    def gate_effective(self, gib):
+        return {**self.EFFECTIVE, "memory.max": str(gib * 1024**3)}
+
     # The manual lint run takes one Clippy driver at a time: the largest needs about 7 GiB, so
     # 10 GiB holds it. CI Fleet's catalog gives its VM 2 GiB more (docs/ci/GENERAL-LANE-IMAGE.md).
     LINT_JOB = (".forgejo/workflows/lint.yml", "lint")
@@ -369,12 +375,12 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         return jobs
 
     def caps_of(self, path, name):
-        return (self.GATE_CAPS if (path, name) in self.GATE_JOBS
+        return (self.gate_caps(self.GATE_JOBS[path, name]) if (path, name) in self.GATE_JOBS
                 else self.LINT_CAPS if (path, name) == self.LINT_JOB
                 else self.POOL_ARCHIVE_CAPS if (path, name) == self.ARCHIVE_JOB else self.CAPS)
 
     def effective_of(self, path, name):
-        return (self.GATE_EFFECTIVE if (path, name) in self.GATE_JOBS
+        return (self.gate_effective(self.GATE_JOBS[path, name]) if (path, name) in self.GATE_JOBS
                 else self.LINT_EFFECTIVE if (path, name) == self.LINT_JOB
                 else self.POOL_ARCHIVE_EFFECTIVE if (path, name) == self.ARCHIVE_JOB else self.EFFECTIVE)
 
@@ -509,13 +515,15 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                 script = self.verifier(job, name in {"package_smoke", "image", "platform"})
                 if (path, name) in self.GATE_JOBS:
                     # The same check with the gate's own memory bound, and no other difference.
-                    self.assertEqual(script.count("memory.max=17179869184 "), 1)
-                    result, started = self.run_verifier(script, values=self.GATE_EFFECTIVE)
+                    effective = self.effective_of(path, name)
+                    bound = f"memory.max={effective['memory.max']} "
+                    self.assertEqual(script.count(bound), 1)
+                    result, started = self.run_verifier(script, values=effective)
                     self.assertEqual((result.returncode, started), (0, True), result.stderr)
                     result, started = self.run_verifier(script)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(started)
-                    script = script.replace("memory.max=17179869184 ", "memory.max=21474836480 ")
+                    script = script.replace(bound, "memory.max=21474836480 ")
                 if (path, name) == self.LINT_JOB:
                     # The same check with lint's own memory and CPU bounds, and no other difference.
                     result, started = self.run_verifier(script, values=self.LINT_EFFECTIVE)
@@ -552,7 +560,9 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         differing = [(a, b) for a, b in zip(home.splitlines(), job.splitlines(), strict=True) if a != b]
         self.assertEqual([a.split()[0] for a, _ in differing], ["runs-on:", "options:", "for", "want=none"])
         # Each route's checked values are its container's options, not a second set of numbers.
-        for caps, effective in ((self.CAPS, self.EFFECTIVE), (self.GATE_CAPS, self.GATE_EFFECTIVE),
+        for caps, effective in ((self.CAPS, self.EFFECTIVE),
+                                *((self.gate_caps(gib), self.gate_effective(gib))
+                                  for gib in sorted(set(self.GATE_JOBS.values()))),
                                 (self.LINT_CAPS, self.LINT_EFFECTIVE),
                                 (self.ARCHIVE_CAPS, self.ARCHIVE_EFFECTIVE)):
             self.assertEqual(effective, {
@@ -637,8 +647,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         for path, name, job in self.guarded_jobs():
             script = self.verifier(job, name in {"package_smoke", "image", "platform"})
             effective = self.effective_of(path, name)
-            # The other size of the pool's two containers is refused as well.
-            other = (self.EFFECTIVE if effective is self.GATE_EFFECTIVE else self.GATE_EFFECTIVE)["memory.max"]
+            # Another size of the pool's containers is refused as well.
+            other = (self.EFFECTIVE if (path, name) in self.GATE_JOBS else self.gate_effective(14))["memory.max"]
             for values in [{**effective, **change} for change in (*changes, {"memory.max": other})
                            if change.keys() <= effective.keys()]:
                 with self.subTest(workflow=path, job=name, effective=values):

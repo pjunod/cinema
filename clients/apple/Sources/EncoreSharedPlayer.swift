@@ -42,6 +42,9 @@ struct EncoreSharedHeading: Equatable {
     var year: Int?
     var isEpisode = false
     var server: String
+    /// What About reads out. The list this device has seen may not carry it.
+    var overview: String?
+    var airDate: String?
 
     /// An episode leads with its show: `Harbor Lights`, then `S2 · E4 · The Crossing`.
     var heading: String { showTitle ?? title }
@@ -58,23 +61,42 @@ struct EncoreSharedHeading: Equatable {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
+    /// About's words: the episode's own name with its show in the facts, or
+    /// the film's, as an own title has them.
+    func about(durationMs: Int) -> EncorePlayerAbout.Words {
+        var parts: [String] = []
+        if isEpisode {
+            if let showTitle { parts.append(showTitle) }
+            if let season, let episode { parts.append("S\(season) · E\(episode)") }
+        }
+        if let date = PlayerView.playbackDateLabel(airDate: airDate, year: year) { parts.append(date) }
+        if let runtime = EncorePlayerAbout.runtime(durationMs) { parts.append(runtime) }
+        let synopsis = overview?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return .init(title: title, facts: parts.isEmpty ? nil : parts.joined(separator: " · "),
+                     synopsis: synopsis.isEmpty ? EncorePlayerAbout.missing : synopsis)
+    }
+
     /// What this device already knows, without asking anyone.
     static func known(_ plan: SharedPlaybackPlan) -> EncoreSharedHeading {
         let reference = plan.subject.context.reference
         let card = reference.flatMap { SharedItems.shared.card(for: $0) }
         let library = reference.flatMap { SharedItems.shared.library(containing: $0) }
         return EncoreSharedHeading(title: plan.subject.title, season: card?.seasonNumber, episode: card?.episodeNumber, year: card?.year,
-                                   isEpisode: card?.kind == "episode", server: SharedLibraryCopy.sourceName(library?.sourceName ?? ""))
+                                   isEpisode: card?.kind == "episode", server: SharedLibraryCopy.sourceName(library?.sourceName ?? ""),
+                                   overview: card?.overview, airDate: card?.airDate)
     }
 
     /// Adds what only the other server's own pages say: the show an episode
     /// belongs to, and the facts of a title this device has no card for.
     @MainActor func completed(for reference: SharedPlaybackReference) async -> EncoreSharedHeading {
         var facts = self
-        guard isEpisode || year == nil, let client = try? SharedLibraryClient(),
+        guard isEpisode || year == nil || overview == nil, let client = try? SharedLibraryClient(),
               let item = try? await client.detail(reference).item else { return facts }
         facts.isEpisode = item.kind == "episode"
         facts.year = item.year ?? year
+        // An empty answer is no synopsis: what the card had stays.
+        facts.overview = item.overview.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? overview
+        facts.airDate = item.presentation?.airDate ?? airDate
         facts.season = item.seasonNumber ?? season
         facts.episode = item.episodeNumber ?? episode
         guard facts.isEpisode, let parent = item.parent, let above = try? await client.detail(parent).item else { return facts }
@@ -394,6 +416,14 @@ struct EncoreSharedPlayerScreen: View {
     @State private var chromeVisible = true
     @State private var hideGeneration = 0
     @State private var encoreBottomStrip: CGFloat = 0
+    #if os(iOS)
+    /// Encore's About sheet is pulled up, and how much of it shows.
+    @State private var aboutOpen = false
+    @State private var aboutRevealed = EncoreAboutRevealed.Value()
+    @State private var playerFrame = PlayerFrame()
+    @State private var videoAspect: CGFloat?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #endif
     @State private var panel: Panel?
     @State private var afterPanel: (() -> Void)?
     @State private var notice: String?
@@ -436,7 +466,13 @@ struct EncoreSharedPlayerScreen: View {
             PlayerSurface(player: controller.player, pictureInPicture: pictureInPicture,
                           pgsOverlay: nil, captionWindow: captions.window,
                           captionHint: controller.captionHintSource, allowsPictureInPicture: false,
-                          bottomChromeHeight: pictureInPicture.isActive ? 0 : encoreBottomStrip).ignoresSafeArea()
+                          bottomChromeHeight: pictureInPicture.isActive ? 0 : max(0, encoreBottomStrip - aboutLift)).ignoresSafeArea()
+                #if os(iOS)
+                // About's words push the controls up; the picture goes with
+                // them where there is room, as in an own title.
+                .offset(y: -aboutLift)
+                .animation(aboutRevealed.dragging || reduceMotion ? nil : EncoreAboutSheetMetrics.settle, value: aboutLift)
+                #endif
             switch phase {
             case .playing: playingLayer
             case .over: overLayer
@@ -447,6 +483,10 @@ struct EncoreSharedPlayerScreen: View {
         .diagnosticReportHost(owner: "shared-player")
         #if os(iOS)
         .onPreferenceChange(EncoreBottomStripHeight.self) { encoreBottomStrip = $0 }
+        .onPreferenceChange(EncoreAboutRevealed.self) { aboutRevealed = $0 }
+        .reportsPlayerFrame { playerFrame = $0 }
+        .onChange(of: chromeVisible) { _, visible in if !visible { aboutOpen = false } }
+        .onChange(of: aboutBusy) { _, _ in hideGeneration &+= 1 }
         .modifier(EncoreSubtitlePresentation(presented: compactSubtitles, scope: scope + ":panel",
                                              trackCount: (plan.decision.presentation.subtitles ?? []).filter(\.isNativeHLS).count + captions.eligibleAssets.count,
                                              choices: { choices(.subtitles) }, onDismiss: panelClosed))
@@ -498,7 +538,11 @@ struct EncoreSharedPlayerScreen: View {
                              // Chrome that hid in mid-press would take the pressed button, and the hold with it.
                              selectHoldBegan: { if chromeVisible { hideGeneration &+= 1 } })
         .defaultFocus($focused, phase == .playing ? .playPause : .retry, priority: .userInitiated)
-        .onChange(of: focused) { _, control in
+        .onChange(of: focused) { old, control in
+            if let opener = EncorePlayerAbout.returning(from: old, to: control, opener: lastControl) {
+                focused = opener
+                return
+            }
             if let control, control.isChromeControl { lastControl = control }
             hideGeneration &+= 1
         }
@@ -506,6 +550,24 @@ struct EncoreSharedPlayerScreen: View {
         #else
         .modifier(PlayerSystemOverlayModifier(preferences: .resolve(controlsVisible: chromeVisible,
                                                                     persistentContentVisible: phase != .playing || panel != nil)))
+        #endif
+    }
+
+    /// About is up, or under the hand: the controls stay, and Back closes it.
+    private var aboutBusy: Bool {
+        #if os(iOS)
+        aboutOpen || aboutRevealed.dragging
+        #else
+        focused?.isAboutControl == true
+        #endif
+    }
+
+    private var aboutLift: CGFloat {
+        #if os(iOS)
+        EncoreAboutSheetMetrics.lift(revealed: chromeVisible && phase == .playing ? aboutRevealed.height : 0, bounds: playerFrame.size,
+                                     videoAspect: videoAspect, top: playerFrame.safeTop + EncoreAboutSheetMetrics.heading)
+        #else
+        0
         #endif
     }
 
@@ -687,10 +749,13 @@ struct EncoreSharedPlayerScreen: View {
                     }
                 }
                 .padding(.top, 10)
+                EncoreAboutShelf(text: facts.about(durationMs: durationMs), focus: $focused, back: focusTransport,
+                                 startOver: durationMs > 0 ? { seek(to: 0) } : nil)
             }
             .font(.body)
             .foregroundStyle(.white)
             .frame(maxWidth: .infinity)
+            .modifier(EncoreAboutShade(open: aboutBusy))
             .padding(.trailing, panel != nil ? EncorePlayerMetrics.panelInset : 0)
         }
         .background(alignment: .top) { MarqueePlayerHeaderScrim(headerBottom: headerBottom) }
@@ -718,7 +783,9 @@ struct EncoreSharedPlayerScreen: View {
             sourceFormat: plan.decision.presentation.source?.hdrFormat,
             method: EncoreSharedWords.method(plan), onMethod: nil, from: facts.server,
             time: durationMs > 0 ? (formatTime(position), EncorePlayerText.remaining(positionMs: position, durationMs: durationMs)) : nil,
-            subtitles: AnyView(EncoreSubtitleButton(value: encoreSubtitleValue) { open(.subtitles) })
+            subtitles: AnyView(EncoreSubtitleButton(value: encoreSubtitleValue) { open(.subtitles) }),
+            about: AnyView(EncoreAboutSheet(text: facts.about(durationMs: durationMs), open: $aboutOpen,
+                                            startOver: durationMs > 0 ? { seek(to: 0) } : nil, touched: reveal))
         ) {
             Button { navigation.performPhysicalAction(close) } label: { Image(systemName: "xmark") }
                 .buttonStyle(EncoreTouchRoundStyle(size: 44))
@@ -871,6 +938,10 @@ struct EncoreSharedPlayerScreen: View {
         navigation.physicalInput()
         if kind == .subtitles { captions.refresh() }
         navigation.openModal(scope: scope + ":panel", opener: "player:" + kind.rawValue) { panel = nil }
+        #if os(iOS)
+        // A panel takes About's place, so the picture is back where it was.
+        aboutOpen = false
+        #endif
         panel = kind
         reveal()
     }
@@ -923,6 +994,11 @@ struct EncoreSharedPlayerScreen: View {
                     positionMs = controller.currentPositionMs()
                 }
                 let item = controller.player.currentItem?.duration.seconds ?? .nan
+                #if os(iOS)
+                if let size = controller.player.currentItem?.presentationSize, size.width > 0, size.height > 0 {
+                    videoAspect = size.width / size.height
+                }
+                #endif
                 if let length = controller.playback?.durationMs { durationMs = Int(clamping: length) }
                 else if item.isFinite, item > 0 { durationMs = Int(item * 1000) }
                 let stalled = starved || controller.player.timeControlStatus == .waitingToPlayAtSpecifiedRate || intents.seekTarget != nil
@@ -966,7 +1042,7 @@ struct EncoreSharedPlayerScreen: View {
             let previewing = false
             #endif
             return PlayerView.shouldAutoHideControls(visible: chromeVisible, playing: playing, scrubbing: scrubbing,
-                                                     changingStream: intents.changing != nil, optionMenuOpen: panel != nil,
+                                                     changingStream: intents.changing != nil, optionMenuOpen: panel != nil || aboutBusy,
                                                      failed: phase != .playing, infoOpen: false, previewPending: previewing)
         }
         guard idle() else { return }
@@ -981,6 +1057,9 @@ struct EncoreSharedPlayerScreen: View {
             scrubbing = false
             afterPanel = nil
             if panel != nil { navigation.closeModal(); panel = nil }
+            #if os(iOS)
+            aboutOpen = false
+            #endif
             #if os(tvOS)
             pendingMs = nil
             timelineHold.cancel()
@@ -1016,7 +1095,7 @@ struct EncoreSharedPlayerScreen: View {
         #if os(tvOS)
         if focused == .progress && pendingMs != nil { return .scrub }
         #endif
-        if panel != nil { return .menu }
+        if panel != nil || aboutBusy { return .menu }
         if !chromeVisible { return .hidden }
         #if os(tvOS)
         if focused == .progress { return .timeline }
@@ -1056,6 +1135,12 @@ struct EncoreSharedPlayerScreen: View {
         case .closeMenu, .closeInfo:
             if navigation.hasOwnedModal { navigation.closeModal() }
             panel = nil
+            #if os(iOS)
+            aboutOpen = false
+            #else
+            // The About shelf is left for the control the viewer came from.
+            if aboutBusy { focusTransport(); return true }
+            #endif
             reveal()
         case .hide: hide()
         case .exit, .returnBrowser: navigation.performPhysicalAction(close)
