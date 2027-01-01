@@ -201,6 +201,7 @@ mod tests {
             "start_ms": 0,
         });
         let recipe = |source_request_id: Uuid| RemoteSourceRecipe {
+            receiver_limits: None,
             kind: ReceiverProducerKind::RemoteSource,
             version: 1,
             reference: serde_json::from_value(context["reference"].clone())

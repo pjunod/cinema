@@ -15827,6 +15827,187 @@ async fn sharing_http_isolates_peer_routes_and_saves_without_readiness() {
 }
 
 #[tokio::test]
+async fn shared_limits_http_defaults_cas_and_grant_negotiation() {
+    use plurx_core::{secrets::SharingSecretPurpose, sharing::*};
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let identity = state.store.sharing_identity(1000).await.expect("identity");
+    let id = uuid::Uuid::new_v4();
+    let source = SharingIdentity {
+        server_id: uuid::Uuid::new_v4(),
+        catalogue_epoch: uuid::Uuid::new_v4(),
+        created_at_ms: 1000,
+    };
+    let envelope = state
+        .sharing
+        .key
+        .seal_sharing(
+            SharingSecretPurpose::Credential,
+            identity.server_id,
+            id,
+            "assignment fixture secret",
+        )
+        .expect("sealed");
+    state
+        .store
+        .create_share_import(NewImport {
+            id,
+            source: source.clone(),
+            source_name: "Assignment Source".into(),
+            claim_id: uuid::Uuid::new_v4(),
+            credential: envelope.clone(),
+            claim_secret: state
+                .sharing
+                .key
+                .seal_sharing(
+                    SharingSecretPurpose::Claim,
+                    identity.server_id,
+                    id,
+                    "assignment fixture invitation",
+                )
+                .expect("sealed claim"),
+            endpoints: vec![Endpoint {
+                ipv4: "100.101.102.103".parse().expect("address"),
+                ipv6: None,
+                ts_fqdn: "source.fixture.ts.net".into(),
+                port: 32443,
+                spki_sha256: "a".repeat(64),
+            }],
+            now_ms: 1000,
+        })
+        .await
+        .expect("import");
+
+    let defaults = "/api/v1/sharing/limits";
+    let imports = format!("/api/v1/sharing/imports/{id}/limits");
+    assert_eq!(
+        call(&app, get(defaults, None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, get(&imports, None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, get(defaults, Some(&admin))).await.1,
+        json!({"source_default":{},"receiver_default":{}})
+    );
+    let policy = json!({"source_default":{"max_height":1080,"max_streams":2},"receiver_default":{"allow_hdr":false}});
+    assert_eq!(
+        call(&app, put(defaults, Some(&admin), policy.clone())).await,
+        (StatusCode::OK, policy.clone())
+    );
+    let mut bad = policy.clone();
+    bad["receiver_default"]["max_streams"] = json!(3);
+    assert_eq!(
+        call(&app, put(defaults, Some(&admin), bad)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let local = call(&app, get(&imports, Some(&admin))).await.1;
+    assert_eq!(local["source_limits"], "unknown");
+    assert_eq!(local["effective"], policy["receiver_default"]);
+    assert_eq!(local["link"]["samples"], 0);
+    let save = json!({"generation":local["generation"],"limits":{"max_bitrate_kbps":12000}});
+    let updated = call(&app, put(&imports, Some(&admin), save.clone())).await;
+    assert_eq!(updated.0, StatusCode::OK);
+    assert_eq!(
+        updated.1["effective"],
+        json!({"max_bitrate_kbps":12000,"allow_hdr":false})
+    );
+    assert_eq!(
+        call(&app, put(&imports, Some(&admin), save)).await.0,
+        StatusCode::CONFLICT
+    );
+
+    let seeded = seed_content(&state).await;
+    let now = crate::state::clock_ms();
+    let invitation = uuid::Uuid::new_v4();
+    let grant = uuid::Uuid::new_v4();
+    let secret = new_secret().expect("grant");
+    let hash = "a".repeat(64);
+    assert_eq!(
+        state
+            .store
+            .create_share_invitation(InvitationRecord {
+                id: invitation,
+                token_hash: hash.clone(),
+                library_ids: vec![seeded.lib],
+                created_at_ms: now,
+                expires_at_ms: now + 60000
+            })
+            .await
+            .expect("invite"),
+        MutationOutcome::Applied
+    );
+    assert!(matches!(
+        state
+            .store
+            .claim_share(ShareClaim {
+                invitation_id: invitation,
+                invitation_hash: hash,
+                claim_id: uuid::Uuid::new_v4(),
+                grant_id: grant,
+                recipient_server_id: uuid::Uuid::new_v4(),
+                recipient_name: "Fixture".into(),
+                credential_hash: secret_hash(SecretDomain::Grant, &secret),
+                now_ms: now + 1
+            })
+            .await
+            .expect("grant"),
+        ClaimOutcome::Created(_)
+    ));
+    let exports = format!("/api/v1/sharing/exports/{grant}/limits");
+    let source = call(&app, get(&exports, Some(&admin))).await.1;
+    assert_eq!(source["effective"], policy["source_default"]);
+    let save =
+        json!({"generation":source["generation"],"limits":{"max_height":2160,"max_streams":null}});
+    let updated = call(&app, put(&exports, Some(&admin), save.clone())).await;
+    assert_eq!(updated.0, StatusCode::OK);
+    assert_eq!(
+        call(&app, put(&exports, Some(&admin), save)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call(
+            &app,
+            put(
+                "/api/v1/sharing/settings",
+                Some(&admin),
+                json!({"enabled":true})
+            )
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let peer = sharing::peer_router(state);
+    assert!(
+        call(&peer, get("/sharing/v1/identity", None)).await.1["features"]
+            .as_array()
+            .expect("features")
+            .contains(&json!("playback_limits_v1"))
+    );
+    for affirm in [false, true] {
+        let mut request = Request::builder()
+            .uri("/sharing/v1/grant")
+            .header("authorization", format!("CinemaShare {}", secret.expose()));
+        if affirm {
+            request = request.header("x-plurx-receiver-limits", "v1");
+        }
+        let response = call(&peer, request.body(Body::empty()).expect("grant request")).await;
+        assert_eq!(response.0, StatusCode::OK);
+        if affirm {
+            assert_eq!(
+                response.1["limits"],
+                json!({"max_height":2160,"max_streams":2})
+            );
+        } else {
+            assert!(response.1.get("limits").is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn sharing_http_assignment_snapshot_is_complete_private_and_admin_only() {
     use plurx_core::{secrets::SharingSecretPurpose, sharing::*};
     let (app, state) = test_app_with_state();

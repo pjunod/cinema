@@ -915,6 +915,7 @@ async fn actual_pinned_playback(
         user_id: fixture.viewer_id,
         login_hash: login_hash.clone(),
         recipe: plurx_core::sharing_receiver_sessions::RemoteSourceRecipe {
+            receiver_limits: None,
             kind: plurx_core::sharing_receiver_sessions::ReceiverProducerKind::RemoteSource,
             version: 1,
             reference: reference.item,

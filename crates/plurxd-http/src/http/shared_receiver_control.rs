@@ -362,7 +362,9 @@ async fn finish_accepted(
                 Err(_) => false,
             };
             if let Some(dispatch) = actor.observe_ask(state, request, enabled) {
-                actor.stage_successor(state, request, tuple.duration_ms, dispatch);
+                actor
+                    .stage_successor(state, request, tuple.duration_ms, dispatch)
+                    .await;
             }
         }
     }
@@ -1189,6 +1191,7 @@ mod tests {
         let envelope = &fixture["shared_status"]["accepted"];
         let text = |value: &serde_json::Value| value.as_str().expect("fixture text").to_owned();
         let recipe = RemoteSourceRecipe {
+            receiver_limits: None,
             kind: ReceiverProducerKind::RemoteSource,
             version: 1,
             reference: serde_json::from_value(context["reference"].clone())

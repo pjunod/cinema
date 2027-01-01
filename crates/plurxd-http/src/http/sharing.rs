@@ -1,4 +1,5 @@
 //! Closed sharing management and peer surfaces. Never mount peers on the local API.
+pub(crate) mod limits;
 use super::{error::ApiError, extract::AdminUser};
 use crate::state::{clock_ms, AppState};
 use axum::{
@@ -112,6 +113,18 @@ fn mutation(result: MutationOutcome) -> Result<Json<Value>, ApiError> {
 }
 pub(crate) fn admin_router(state: AppState) -> Router<AppState> {
     Router::new()
+        .route(
+            "/sharing/limits",
+            get(limits::defaults).put(limits::save_defaults),
+        )
+        .route(
+            "/sharing/exports/{id}/limits",
+            get(limits::export).put(limits::save_export),
+        )
+        .route(
+            "/sharing/imports/{id}/limits",
+            get(limits::import).put(limits::save_import),
+        )
         .route("/sharing/settings", get(settings).put(save_settings))
         .route("/sharing/status", get(status))
         .route(
@@ -375,6 +388,21 @@ async fn grant(State(state): State<AppState>, headers: HeaderMap) -> Result<Json
     value["protocol_max"] = json!(1);
     // Media capabilities are advertised only once S4/S5 implement them.
     value["supported_media"] = json!([]);
+    if limits::affirmed(&headers)
+        && !expired
+        && matches!(
+            summary.grant.state,
+            GrantState::Pending | GrantState::Active
+        )
+    {
+        let policy = state
+            .store
+            .share_export_limits(summary.grant.id)
+            .await
+            .map_err(authority)?
+            .ok_or_else(invalid)?;
+        value["limits"] = json!(policy.effective);
+    }
     Ok(Json(value))
 }
 /// The recipient ended its import. Idempotent: an already ended grant answers

@@ -897,6 +897,7 @@ mod tests {
             user_id: 7,
             login_hash: "b".repeat(64),
             recipe: RemoteSourceRecipe {
+                receiver_limits: None,
                 kind: ReceiverProducerKind::RemoteSource,
                 version: 1,
                 reference: reference.item.clone(),

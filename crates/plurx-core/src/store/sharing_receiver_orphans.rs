@@ -524,6 +524,7 @@ mod tests {
 
     async fn route(store: &SqliteStore, env: &Env, label: &str) -> Route {
         let recipe = RemoteSourceRecipe {
+            receiver_limits: None,
             kind: ReceiverProducerKind::RemoteSource,
             version: 1,
             reference: SharedReference {

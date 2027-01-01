@@ -3161,6 +3161,7 @@ mod tests {
             login_hash: "a".repeat(64),
             source_position_ms: 0,
             recipe: RemoteSourceRecipe {
+                receiver_limits: None,
                 kind: ReceiverProducerKind::RemoteSource,
                 version: 1,
                 reference,

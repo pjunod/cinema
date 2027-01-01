@@ -1099,7 +1099,7 @@ pub(crate) fn receiver_source_request(
 }
 
 /// The canonical private Source Start wrapper for a retained recipe: the
-/// original complete client request with only `request_id` and `playback_id`
+/// original client request narrowed by the frozen Receiver policy, with `request_id` and `playback_id`
 /// replaced by B's private identities for this session. Ingress and crash recovery share it, so the
 /// End a recovered owner sends names exactly the Start that was dispatched.
 pub(crate) fn receiver_source_wrapper(
@@ -1141,6 +1141,9 @@ fn receiver_private_session(
     use crate::sharing_client::PeerError;
     let mut session: serde_json::Value =
         serde_json::from_str(&recipe.request_json).map_err(|_| PeerError::InvalidResponse)?;
+    if let Some(limits) = recipe.receiver_limits {
+        crate::http::sharing::limits::narrow_session(&mut session, limits)?;
+    }
     let object = session.as_object_mut().ok_or(PeerError::InvalidResponse)?;
     object.insert(
         "request_id".into(),
@@ -1239,6 +1242,9 @@ struct ClaimResponse {
 }
 #[derive(serde::Deserialize)]
 struct GrantResponse {
+    // Decode the optional observation only after the existing identity and
+    // state checks. A malformed hint must never hide a revoked grant.
+    limits: Option<serde_json::Value>,
     #[serde(deserialize_with = "plurx_core::sharing::canonical_uuid")]
     id: uuid::Uuid,
     #[serde(deserialize_with = "plurx_core::sharing::canonical_uuid")]
@@ -1248,6 +1254,17 @@ struct GrantResponse {
     credential_generation: i64,
     protocol_min: u8,
     protocol_max: u8,
+}
+impl GrantResponse {
+    fn observed_limits(
+        &self,
+        identity: &crate::sharing_client::Identity,
+    ) -> Option<plurx_core::sharing_limits::SharedPlaybackLimits> {
+        if !identity.supports(crate::sharing_client::PLAYBACK_LIMITS_FEATURE) {
+            return None;
+        }
+        serde_json::from_value(self.limits.clone()?).ok()
+    }
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1384,7 +1401,7 @@ impl SharingManager {
             catalogue_epoch: import.summary.catalogue_epoch,
             created_at_ms: 0,
         };
-        let (mut peer, _) =
+        let (mut peer, identity) =
             PeerConnection::verified(self, &import.summary.endpoints, &source).await?;
         self.ensure_current(state, &import.summary).await?;
         let grant: GrantResponse = peer.grant(&credentials.credential).await?;
@@ -1426,6 +1443,12 @@ impl SharingManager {
         if grant.state != "active" {
             return Err(PeerError::Unavailable);
         }
+        let limits = grant.observed_limits(&identity);
+        state
+            .store
+            .observe_source_limits(import.summary.id, import.summary.claim_id, grant.id, limits)
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
         // Retried on the next refresh; the connection itself is fine.
         if let Err(error) = crate::sharing_first_viewer::assign(
             state,
@@ -1572,9 +1595,10 @@ impl SharingManager {
                 .map_err(authority_error)?;
             return Ok(());
         }
-        let (mut peer, _) =
+        let (mut peer, identity) =
             PeerConnection::verified(self, &import.summary.endpoints, &source).await?;
         self.ensure_current(state, &import.summary).await?;
+        let mut source_limits = None;
         let (grant_id, grant_state, expires, min, max) = if let Some(envelope) = &import.claim {
             let secret = self
                 .key
@@ -1641,6 +1665,7 @@ impl SharingManager {
             {
                 return Err(PeerError::IdentityMismatch);
             }
+            source_limits = response.observed_limits(&identity);
             (
                 response.id,
                 response.state,
@@ -1699,6 +1724,18 @@ impl SharingManager {
                     .map_err(authority_error)?;
                 if result != MutationOutcome::Applied {
                     return Err(PeerError::Unavailable);
+                }
+                if grant_state == "active" && source_limits.is_some() {
+                    state
+                        .store
+                        .observe_source_limits(
+                            import.summary.id,
+                            import.summary.claim_id,
+                            grant_id,
+                            source_limits,
+                        )
+                        .await
+                        .map_err(authority_error)?;
                 }
             }
             "pending" | "expired" | "revoked" | "disabled" => {
@@ -3455,6 +3492,7 @@ mod tests {
             login_hash: "a".repeat(64),
             source_position_ms: 0,
             recipe: RemoteSourceRecipe {
+                receiver_limits: None,
                 kind: ReceiverProducerKind::RemoteSource,
                 version: 1,
                 reference,

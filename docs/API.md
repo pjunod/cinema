@@ -5521,6 +5521,9 @@ including errors, carries `Cache-Control: no-store`.
 
 | Method | Absolute path | Operation |
 |---|---|---|
+| GET / PUT | `/api/v1/sharing/limits` | Admin. Read or replace both `source_default` and `receiver_default`. Empty objects impose no limits. |
+| GET / PUT | `/api/v1/sharing/exports/{id}/limits` | Admin. Read `limits`, `effective`, and `generation`. Send `generation` and `limits` to replace the override. A null override or field inherits the default. Stale writes return 409. |
+| GET / PUT | `/api/v1/sharing/imports/{id}/limits` | Same update and local values as exports, plus the last authenticated `source_limits` or `"unknown"` and the link estimate. |
 | GET / PUT | `/api/v1/sharing/settings` | Read or save the sharing enabled choice. Saving either choice succeeds independently of readiness. |
 | GET | `/api/v1/sharing/status` | Read this serving node's timestamped listener, certificate, egress and import observations. Unobserved host Serve and node-key state are `unknown`. |
 | GET / PUT | `/api/v1/sharing/endpoints` | Read or replace approved source endpoints with `expected_revision` CAS. |

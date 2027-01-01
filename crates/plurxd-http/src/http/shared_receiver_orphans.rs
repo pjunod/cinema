@@ -584,6 +584,7 @@ mod tests {
             login_hash: hash.to_owned(),
             source_position_ms: 0,
             recipe: RemoteSourceRecipe {
+                receiver_limits: None,
                 kind: ReceiverProducerKind::RemoteSource,
                 version: 1,
                 reference,

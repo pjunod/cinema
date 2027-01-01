@@ -468,6 +468,7 @@ impl ReceiverStartRegistry {
         &self,
         predecessor: &ReceiverStartActor,
         request_json: String,
+        limits: plurx_core::sharing_limits::SharedPlaybackLimits,
         digest: &str,
         deadline_ms: i64,
     ) -> Result<(Arc<ReceiverStartInner>, String), ReceiverStartError> {
@@ -485,6 +486,7 @@ impl ReceiverStartRegistry {
         let mut intent = previous.intent.clone();
         intent.recipe.source_request_id = Uuid::new_v4();
         intent.recipe.request_json = request_json;
+        intent.recipe.receiver_limits = (limits != Default::default()).then_some(limits);
         intent.source_position_ms = 0;
         let wrapper = crate::sharing::receiver_source_wrapper(&intent.recipe)
             .map_err(|_| ReceiverStartError::Conflict)?;
@@ -512,11 +514,12 @@ impl ReceiverStartRegistry {
         state: Arc<AppState>,
         predecessor: &ReceiverStartActor,
         request_json: String,
+        limits: plurx_core::sharing_limits::SharedPlaybackLimits,
         digest: &str,
         deadline_ms: i64,
     ) -> Result<ReceiverStartActor, ReceiverStartError> {
         let (entry, wrapper) =
-            self.register_successor(predecessor, request_json, digest, deadline_ms)?;
+            self.register_successor(predecessor, request_json, limits, digest, deadline_ms)?;
         Ok(self.spawn_owner(state, entry, wrapper))
     }
 }
@@ -693,7 +696,7 @@ impl ReceiverStartActor {
     /// exchange accepted. Any refusal (a selection a shared Start cannot
     /// carry, a full registry, or a Source that later refuses the Start) is a
     /// typed decline: no slot, the answer is `none`, the client reopens.
-    pub(super) fn stage_successor(
+    pub(super) async fn stage_successor(
         &self,
         state: &Arc<AppState>,
         request: &ControlRequestV1,
@@ -723,6 +726,20 @@ impl ReceiverStartActor {
         {
             return;
         }
+        let Ok(Some(policy)) = state
+            .store
+            .share_import_limits(self.0.intent.scope.import_id)
+            .await
+        else {
+            return;
+        };
+        let limits = policy.local.effective;
+        if processed_upgrade && limits.allow_dv_processing == Some(false) {
+            self.record_processed_skip(
+                "This server does not allow Dolby Vision processing on this share.",
+            );
+            return;
+        }
         let Some(request_json) = successor_request(
             &self.0.intent.recipe.request_json,
             &request.selection,
@@ -742,6 +759,7 @@ impl ReceiverStartActor {
             state.clone(),
             self,
             request_json,
+            limits,
             &digest,
             deadline_ms,
         ) else {

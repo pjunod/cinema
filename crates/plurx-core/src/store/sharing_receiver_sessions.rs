@@ -832,6 +832,7 @@ mod tests {
                         ("INSERT INTO sharing_assignments VALUES($1,'0',$2,1)".into(),vec![scope.import_id.into(),user.id.into()]),
                     ]).await.expect("configured B fixture");
                     let recipe = RemoteSourceRecipe {
+                        receiver_limits: None,
                         kind: ReceiverProducerKind::RemoteSource,
                         version: 1,
                         reference: SharedReference {
@@ -1192,6 +1193,7 @@ mod tests {
                         ("INSERT INTO sharing_assignments VALUES($1,'0',$2,1)".into(),vec![scope.import_id.into(),user.id.into()]),
                     ]).await.expect("configured B fixture");
                 let recipe = RemoteSourceRecipe {
+                    receiver_limits: None,
                     kind: ReceiverProducerKind::RemoteSource,
                     version: 1,
                     reference: SharedReference {

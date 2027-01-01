@@ -310,6 +310,7 @@ fn prepare(
     }
     let source_request_id = Uuid::new_v4();
     let recipe = RemoteSourceRecipe {
+        receiver_limits: None,
         kind: ReceiverProducerKind::RemoteSource,
         version: 1,
         reference: reference.item.clone(),
@@ -396,7 +397,7 @@ async fn start(
             .ok_or_else(|| refuse_unadmitted("grant_absent"))?,
         libraries: vec![reference.item.library_id.clone()],
     };
-    let (intent, wrapper) = prepare(
+    let (mut intent, mut wrapper) = prepare(
         scope,
         reference,
         user.id,
@@ -404,6 +405,21 @@ async fn start(
         &request,
     )
     .map_err(|answer| refuse_request(answer, "recipe"))?;
+    let limits = state
+        .store
+        .share_import_limits(import_id)
+        .await
+        .map_err(store_failed)?
+        .ok_or_else(|| refuse_unadmitted("authority_absent"))?
+        .local
+        .effective;
+    if limits != Default::default() {
+        intent.recipe.receiver_limits = Some(limits);
+        wrapper = crate::sharing::receiver_source_wrapper(&intent.recipe)
+            .map_err(|_| refuse_request(invalid(), "recipe"))?;
+        crate::sharing::receiver_source_request(&intent, &wrapper)
+            .map_err(|_| refuse_request(invalid(), "recipe"))?;
+    }
     // AuthUser can be revoked while the body is being read. This fresh opaque
     // proof is B metadata authority only; Source checks revision before work.
     let _authority = state
@@ -770,6 +786,45 @@ mod tests {
         assert_eq!(
             source["session"]["caps"]["video"][0]["dv_profiles"],
             serde_json::json!([8])
+        );
+    }
+    #[test]
+    fn shared_limits_preserve_replay_identity_and_exact_crash_cleanup() {
+        let mut value = request();
+        for key in [
+            "previous_session_id",
+            "control_sequence",
+            "reopen_reason",
+            "intent",
+        ] {
+            value[key] = Value::Null;
+        }
+        let request = parse_request(&serde_json::to_vec(&value).expect("encode")).expect("start");
+        let (scope, reference) = context();
+        let (mut intent, original) =
+            prepare(scope, reference, 7, "b".repeat(64), &request).expect("recipe");
+        let fingerprint = intent.recipe.request_fingerprint().expect("fingerprint");
+        intent.recipe.receiver_limits = Some(plurx_core::sharing_limits::SharedPlaybackLimits {
+            max_height: Some(720),
+            ..Default::default()
+        });
+        assert_eq!(
+            intent.recipe.request_fingerprint().expect("retry"),
+            fingerprint
+        );
+        let limited =
+            crate::sharing::receiver_source_wrapper(&intent.recipe).expect("private start");
+        assert_ne!(limited, original);
+        let wire: Value = serde_json::from_str(&limited).expect("wire");
+        assert_eq!(wire["session"]["caps"]["video"][0]["max_height"], 720);
+        assert_eq!(wire["session"]["height"], 720);
+        assert!(wire["session"].get("receiver_limits").is_none());
+        crate::sharing::receiver_source_request(&intent, &limited).expect("valid legacy wire");
+        let persisted = serde_json::to_string(&intent.recipe).expect("persist");
+        let recovered = serde_json::from_str(&persisted).expect("recover");
+        assert_eq!(
+            crate::sharing::receiver_source_wrapper(&recovered).expect("end"),
+            limited
         );
     }
     #[test]

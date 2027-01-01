@@ -164,6 +164,7 @@ fn successor_of(
         .register_successor(
             &ReceiverStartActor(predecessor.clone()),
             json,
+            Default::default(),
             &selection.desired().digest(),
             deadline_ms,
         )
@@ -819,6 +820,7 @@ async fn sharing_receiver_viewer_cap_declines_typed() {
         registry.register_successor(
             &ReceiverStartActor(predecessor.clone()),
             json,
+            Default::default(),
             &ask.desired().digest(),
             clock_ms() + SUCCESSOR_DEADLINE_MS,
         ),
@@ -1181,7 +1183,7 @@ async fn processed_successor_decline_reports_only_on_its_live_b_generation() {
         )
         .expect("same-selection processed successor");
         let (successor, _) = registry
-            .register_successor(&actor, request_json, &digest, deadline)
+            .register_successor(&actor, request_json, Default::default(), &digest, deadline)
             .expect("B-owned prepared successor");
         assert!(actor.install_successor(
             &ReceiverStartActor(successor.clone()),

@@ -320,7 +320,7 @@ async fn viewer_decision(
         .map_err(|_| invalid())?;
     let bytes = to_bytes(body, 128 * 1024).await.map_err(|_| invalid())?;
     let body: stream::DecisionBody = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-    let input = SourceDecisionRequest {
+    let mut input = SourceDecisionRequest {
         reference: SourcePlaybackTarget {
             server_id: reference.item.server_id,
             catalogue_epoch: reference.item.catalogue_epoch,
@@ -339,6 +339,14 @@ async fn viewer_decision(
     if input.caps.v != plurx_core::playback::DeviceCaps::VERSION || input.caps.is_empty() {
         return Err(invalid());
     }
+    let receiver_limits = state
+        .store
+        .share_import_limits(import_id)
+        .await?
+        .ok_or_else(refused)?
+        .local
+        .effective;
+    super::sharing::limits::narrow_receiver(&mut input.caps, receiver_limits, &mut input.force);
     let (summary, reply) = state
         .sharing
         .read_file_decision(&state, user.id, &reference, &input)

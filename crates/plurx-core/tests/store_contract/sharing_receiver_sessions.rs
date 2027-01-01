@@ -168,6 +168,7 @@ async fn sharing_receiver_three_voters_atomic_admission_replay_scope_and_unresol
             .await
             .expect("assignment");
         let recipe = RemoteSourceRecipe {
+            receiver_limits: None,
             kind: ReceiverProducerKind::RemoteSource,
             version: 1,
             reference: SharedReference {
@@ -1315,6 +1316,7 @@ async fn sharing_receiver_pending_retirement_three_voters_refuses_takeover_and_i
             libraries: vec![SourceId::parse("0").expect("zero")],
         };
         let recipe = RemoteSourceRecipe {
+            receiver_limits: None,
             kind: ReceiverProducerKind::RemoteSource,
             version: 1,
             reference: SharedReference {
@@ -1564,6 +1566,7 @@ async fn sharing_receiver_orphan_three_voters_exclusive_claim_fence_and_confirme
         .await
         .expect("assignment");
     let recipe = RemoteSourceRecipe {
+        receiver_limits: None,
         kind: ReceiverProducerKind::RemoteSource,
         version: 1,
         reference: SharedReference {

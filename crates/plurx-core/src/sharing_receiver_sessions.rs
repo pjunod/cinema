@@ -27,6 +27,10 @@ pub struct RemoteSourceRecipe {
     pub parent_login_hash: String,
     /// Canonical bounded actual playback request, including capability/selection.
     pub request_json: String,
+    /// Receiver policy frozen for the exact private Start and End. An old
+    /// recipe or a server with no limits serializes exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_limits: Option<crate::sharing_limits::SharedPlaybackLimits>,
 }
 
 #[derive(Clone)]
@@ -188,10 +192,11 @@ impl RemoteSourceRecipe {
     pub fn request_fingerprint(&self) -> Result<String, crate::error::StoreError> {
         use sha2::{Digest, Sha256};
         let mut value = serde_json::to_value(self).map_err(|_| crate::sharing::invalid())?;
-        value
-            .as_object_mut()
-            .ok_or_else(crate::sharing::invalid)?
-            .remove("source_request_id");
+        let object = value.as_object_mut().ok_or_else(crate::sharing::invalid)?;
+        object.remove("source_request_id");
+        // Policy is not part of the viewer's request. A retry after an edit
+        // must rejoin the original owner and its frozen policy.
+        object.remove("receiver_limits");
         let mut hash = Sha256::new();
         hash.update(b"plurx.receiver.remote-source-request.v1\0");
         hash.update(serde_json::to_vec(&value).map_err(|_| crate::sharing::invalid())?);
