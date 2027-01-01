@@ -190,6 +190,10 @@ final class LiveTvPlayerController: ObservableObject {
         } catch {
             guard serial == expected else { return }
             message = error.localizedDescription
+            // The start is over, as in `stopChecked`: the release below can take
+            // a while, and a new press on this channel must start it again meanwhile.
+            busy = false; retuning = false; tuning = nil
+            release = .pending
             // A URL/attachment failure after acquiring a capability must also
             // release it. The lease retains ownership if cleanup cannot finish.
             do {

@@ -579,6 +579,30 @@ fn a_failed_media_tool_never_shows_the_viewer_its_log_or_a_server_path() {
     }
 }
 
+/// Reading a source's mastering frames fails with FFprobe's own stderr, which a
+/// damaged file fills. The viewer reads what failed; the stderr stays in the
+/// recorded reason, for the log.
+#[test]
+fn a_failed_source_frame_probe_never_shows_the_viewer_its_stderr() {
+    use crate::decode_facts::DecodeFactError;
+    let stderr = "[matroska,webm @ 0x55d0a1] EBML header parsing failed";
+    let error = DecodeFactError::Failed(Some(1), stderr.into());
+    for (file, range) in [(5_101, "SDR"), (5_102, "HDR10")] {
+        let failed = format!("targeted {range} held source frame probe failed");
+        let (_, session, generation) = waiting(file);
+        let (_, run) = take_on_first_frame(file, &session).expect("first frame");
+        run.skipped(&format!("processed window refused: {failed}: {error}"));
+        drop(run);
+        let shown = format!("processed window refused: {failed}: bound FFprobe failed (Some(1))");
+        let status = enhancement_status(&session, &generation).expect("declined status");
+        assert_eq!(status.reason.as_deref(), Some(shown.as_str()));
+        let skip = processing_skip(&session, &generation).expect("skip reason");
+        assert_eq!(skip.reason, shown);
+        let recorded = recorded_skip(&session, &generation).expect("recorded reason");
+        assert!(recorded.reason.contains(stderr), "{}", recorded.reason);
+    }
+}
+
 #[test]
 fn an_unreadable_link_memory_lets_the_trial_run_but_never_grants_after_it() {
     use super::{link_admission, Admission, AdmissionStage};

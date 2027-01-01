@@ -165,7 +165,10 @@ struct HomeView: View {
         let new = EncoreNavigation.place(old, tabs: model.encoreTabs, collection: model.collection(kind:))
         if let view = new.liveView { remoteNavigation.requestedLiveView = view }
         if new.paths != old.paths { remoteNavigation.paths = new.paths }
-        if new.tab != selectedTab { selectedTab = new.tab }
+        if new.tab != remoteNavigation.selectedTab { remoteNavigation.selectedTab = new.tab }
+        // Also for the same tab: its first page may have changed, and the side
+        // panel asks for focus on the page right after this.
+        remoteNavigation.synchronizeRoute()
     }
 
     #if os(tvOS)

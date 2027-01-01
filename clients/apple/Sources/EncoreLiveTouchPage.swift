@@ -616,6 +616,7 @@ private struct EncoreLeavesFullScreen: ViewModifier {
                 // Asked as the swipe begins: one that closes the guide ends with it closed.
                 if swipe?.start != drag.startLocation { swipe = (drag.startLocation, allowed) }
             }.onEnded { drag in
+                defer { swipe = nil }
                 guard swipe?.allowed == true, drag.translation.height > 120, drag.translation.height > 2 * abs(drag.translation.width) else { return }
                 leave()
             },
