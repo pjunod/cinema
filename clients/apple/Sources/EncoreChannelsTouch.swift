@@ -116,6 +116,8 @@ struct EncoreChannelsTouchPage: View {
     @ObservedObject var pictureInPicture: PictureInPictureController
     @Binding var fullscreen: Bool
     let player: EncoreChannelTouchPlayer
+    /// Inside Live TV, whose own views already say On now and Guide.
+    let embedded: Bool
     /// Live TV's views, on a phone, where they go under the picture.
     let switcher: AnyView?
     let newChannel: () -> Void
@@ -132,9 +134,8 @@ struct EncoreChannelsTouchPage: View {
         EncoreChannelsState.phase(loaded: state.loaded, channels: controller.channels.count, message: controller.message)
     }
     private var guideOpen: Bool { state.showing == .guide }
-    /// Inside Live TV on a phone, whose own views already say On now and Guide,
-    /// the channel guide is under More.
-    private var guideInMore: Bool { switcher != nil && !wide }
+    /// Inside Live TV the channel guide is under More.
+    private var guideInMore: Bool { embedded }
     private var failure: EncoreChannelsState.Failure? { state.failure(controller: controller) }
 
     /// The channel the picture and its buttons are about.
@@ -214,8 +215,9 @@ struct EncoreChannelsTouchPage: View {
         let beside = EncoreLiveTouchMetrics.split(width: width)
         return VStack(spacing: 16) {
             HStack(spacing: 12) {
-                views
+                if guideInMore { count } else { views }
                 Spacer(minLength: 0)
+                moreWithoutControls
                 Button { state.favouritesOnly.toggle() } label: {
                     Image(systemName: state.favouritesOnly ? "star.fill" : "star").font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(state.favouritesOnly ? Palette.tint : Palette.onBg)
@@ -442,28 +444,35 @@ struct EncoreChannelsTouchPage: View {
     private var countRow: some View {
         HStack(spacing: 8) {
             if !guideInMore { views }
-            ViewThatFits(in: .horizontal) {
-                Text(EncoreChannelText.status(message: controller.message, busy: controller.busy, channels: channels.count))
-                    .font(.system(size: wide ? 14 : 13)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
-                    .accessibilityIdentifier("channels-count")
-                Color.clear.frame(width: 0, height: 0)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            // A channel that cannot play has no More among its buttons; the
-            // guide still has to be within reach.
-            if guideInMore, failure != nil, let channel = shown {
-                Button { openMore(channel) } label: {
-                    Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.onBg)
-                        .frame(width: 44, height: 44)
-                        .background(Palette.surface, in: Circle())
-                        .overlay { Circle().stroke(Palette.outline, lineWidth: 1) }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("More")
-                .accessibilityIdentifier("channel-more")
-                .remoteControl("channels:channel-more", label: "More", managesFocus: false) { openMore(channel) }
-            }
+            count.frame(maxWidth: .infinity, alignment: .leading)
+            moreWithoutControls
             newChannelButton
+        }
+    }
+
+    private var count: some View {
+        ViewThatFits(in: .horizontal) {
+            Text(EncoreChannelText.status(message: controller.message, busy: controller.busy, channels: channels.count))
+                .font(.system(size: wide ? 14 : 13)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
+                .accessibilityIdentifier("channels-count")
+            Color.clear.frame(width: 0, height: 0)
+        }
+    }
+
+    /// A channel that cannot play has no More among its buttons; the guide
+    /// still has to be within reach.
+    @ViewBuilder private var moreWithoutControls: some View {
+        if guideInMore, failure != nil, let channel = shown {
+            Button { openMore(channel) } label: {
+                Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.onBg)
+                    .frame(width: 44, height: 44)
+                    .background(Palette.surface, in: Circle())
+                    .overlay { Circle().stroke(Palette.outline, lineWidth: 1) }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("More")
+            .accessibilityIdentifier("channel-more")
+            .remoteControl("channels:channel-more", label: "More", managesFocus: false) { openMore(channel) }
         }
     }
 
