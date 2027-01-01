@@ -128,7 +128,7 @@ Fixes F17, F18, F19.
 
 ### P7. Shared playback limits
 One type, `SharedPlaybackLimits`, every field optional (absent = no limit):
-`max_height`, `max_bitrate_bps`, `allow_hdr`, `allow_dolby_vision`, `allow_dv_processing`
+`max_height`, `max_bitrate_kbps`, `allow_hdr`, `allow_dolby_vision`, `allow_dv_processing`
 (the FEL/RPU/DYN processed upgrades, which is what "enhancements" means in this product),
 and Source-side only: `when_over_limit` = `convert` | `dont_offer`, and `max_streams`.
 
@@ -178,52 +178,50 @@ against it. Fixes F21.
 
 ## 3. Tasks for Codex
 
-One effort per row. Each effort is one batched PR unless noted, reviewed by E-1E90EAFB6C before
-merge (`effort review request E-… --to claude`). Each PR description carries `Effort: E-…`.
-Order: T1 and T9 first and in parallel; T2 after T1; T3 after T2; T4 and T5 any time; T6 after T3;
-T7 after T6 (may start its store and API work earlier); T8 after T7 (mockups approved as drawn, 2027-01-01).
+Fifteen tasks, one effort and one session each, **all startable now and in parallel**. What makes
+that possible is `CONTRACTS.md` beside this file: it fixes the interfaces between tasks, which files
+each task owns, the branch everything targets (`effort/shared-playback-refine`) and the CI budget.
+Read it before writing code. Nothing waits on another task merging: build against the contract and
+rebase when the other side lands. The coordinator (E-1E90EAFB6C) reviews every PR, gates reviewed
+PRs in batches, and promotes the branch to `main` in two waves.
 
-| Task | Effort | Scope | Proposal | Depends on |
+The visual spec is binding for T5, T8, T12, T13, T14 and T15: `mockups.html` and `screens/*.png`
+beside this file, and the same files in the repo at `docs/mockups/shared-playback-refinement/`.
+The owner approved them as drawn on 2027-01-01.
+
+| Task | Effort | Delivers | Proposal | Wave |
 |---|---|---|---|---|
-| T1 | Shared sessions survive temporary Source faults | P1, P2 | F1, F2, F4 | none |
-| T2 | Segment body rule and resume on the shared relay | P3 bullet 2 | F3, F7 | T1 |
-| T3 | Persistent Source connections and nested deadlines | P3 bullets 1 and 3 | F8, F9, F10, F12 | T2 |
-| T4 | Shared production demand and rate-sized start window | P4 | F5 (server), F11, F14, F15, F16 | none |
-| T5 | Native shared players behind the local controller (Apple, Android: two PRs) | P5 | F5 (Apple), F6, F13 | none |
-| T6 | Link measurement and link-aware shared quality | P6 | F17, F18, F19 | T3 |
-| T7 | Shared playback limits: model, stores, API, enforcement, preview decision | P7, P8 server | F20 | T6 for link verdict |
-| T8 | Limits and "how this will play" UI on web, Apple and Android (three PRs) | P7, P8 UI | mockups | T7 |
-| T9 | Constrained-link test rig and acceptance matrix | P9 | F21 | none |
+| T1 | E-C86C2A1044 | Shared sessions survive temporary Source faults | P1, P2 | A |
+| T2 | E-87E14535DE | Segment body rule and resume on the shared relay | P3 | A |
+| T3 | E-493A388F7C | Persistent Source channel and request budget | P3 | A |
+| T4 | E-578D67B43A | Production follows delivery; rate-sized start window | P4 | A |
+| T5 | E-C8926FE5FE | Apple shared player through the local controller | P5, C7 | A |
+| T6 | E-BE01EC494C | Link-aware planning on the Source, added ladder steps | P6 | B |
+| T7 | E-EF20446D37 | Limits model, storage, API, Receiver narrowing | P7 | B |
+| T8 | E-BD90AFF0D6 | Limits and How this will play UI: web | P7, P8 | B |
+| T9 | E-F8BE5A28D5 | Shaped-link test rig and acceptance matrix | P9 | A |
+| T10 | E-BC68BFA217 | Link measurement per share on the Receiver | P6 | B |
+| T11 | E-272CCC95AD | Limits enforcement and pre-play decision on the Source | P7, P8 | B |
+| T12 | E-8D1F5A65D1 | Android shared player through the local controller | P5, C7 | A |
+| T13 | E-7FFEB592E0 | Web shared player: reconnecting, staged step-down, nested bounds | P1, P3, P6 | A |
+| T14 | E-F840DA1B95 | Limits and How this will play UI: Apple | P7, P8 | B |
+| T15 | E-EC51C056F1 | Limits and How this will play UI: Android | P7, P8 | B |
 
-Acceptance criteria for each task are recorded in its effort. Common rules for all of them:
-reproduce the fault first; fix the cause in the existing architecture; no watchdog, retry loop or
-timer added to cover a symptom; no feature gate; protocol fixtures in `tests/sharing/protocol-cases.json`
-updated for any wire change with old-peer cases in both directions; start-path changes pass the
-shared-start qualifier; compile and run only the affected crates and tests during development.
+To start a task: `effort resume <effort>`; clone plurx into your own workspace and check out
+`effort/shared-playback-refine`; `effort bind <effort> --workspace <your clone>`; unbind the
+coordinator's clone from that effort; cut `codex/spr-t<N>-<slug>`.
 
-## 4. Open decisions for the owner
+Acceptance criteria for each task are in its effort. Test resources are limited: sessions dispatch
+no workflow and request no lane (CONTRACTS.md section 2).
+
+## 4. Decisions
 
 1. Mockups: approved as drawn by the owner on 2027-01-01.
-2. "When a title is over the limit": default `convert`. A sharer with a weak server may prefer
-   `dont_offer`. Confirm the default.
-3. Whether the viewer's server admin limits apply to every user, or admins can exempt users. The
-   plan assumes every user, with the per-device quality preference below it.
+2. Over-limit titles are converted by default; `dont_offer` is a per-share choice (coordinator decision A-64F28FF4, open to the owner's review).
+3. Viewer-server limits cover every user; each device keeps its own Quality setting (coordinator decision A-A2F129F7, open to the owner's review).
+4. Bitrates on the wire and in the API are in kbps (`max_bitrate_kbps`), following `prior_kbps`.
 
 ## 5. Registry
 
-Group G-83FCF880. Coordinator E-1E90EAFB6C.
-
-| Task | Effort |
-|---|---|
-| T1 | E-C86C2A1044 |
-| T2 | E-87E14535DE |
-| T3 | E-493A388F7C |
-| T4 | E-578D67B43A |
-| T5 | E-C8926FE5FE |
-| T6 | E-BE01EC494C |
-| T7 | E-EF20446D37 |
-| T8 | E-BD90AFF0D6 (mockups approved as drawn by the owner, 2027-01-01; starts after T7) |
-| T9 | E-F8BE5A28D5 |
-
-To start a task: `effort resume <effort>`, clone plurx into your own workspace, `effort bind <effort> --workspace <your clone>`,
-then unbind the coordinator's clone from that effort.
+Group G-83FCF880. Coordinator E-1E90EAFB6C. Task efforts are in the table in section 3.
+Status page: /Volumes/Untitled/agent/claude/STATUS-shared-playback-refine.md
