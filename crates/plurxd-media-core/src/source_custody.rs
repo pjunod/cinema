@@ -132,6 +132,7 @@ pub fn launch_prometheus() -> String {
 }
 
 const LEASE_MS: i64 = 30_000;
+const SHARED_DIRECT: &str = "shared-direct";
 pub(crate) const SERVICE_EPOCH_MS: i64 = 5_000;
 pub(crate) const BACKGROUND_QUANTUM: u64 = 1_048_576;
 /// Bytes a new transfer input may read before its epoch grant paces it,
@@ -147,8 +148,8 @@ pub(crate) const BACKGROUND_QUANTUM: u64 = 1_048_576;
 /// windows is charged a whole window per seek, so it covers fewer opens.
 ///
 /// It is granted per opened input, including an input reopened in a loop.
-/// Direct and shared transfers register once per range request, so they must
-/// keep ignoring it: repeated ranges would escape pacing.
+/// Direct transfers ignore it. All shared ranges of a session spend
+/// one foreground epoch budget, including concurrent opens.
 const CONTAINER_OPEN_BYTES: u64 = 16 * 1024 * 1024;
 
 pub use plurxd_admission::source_budget::source_pressure_changed;
@@ -383,6 +384,8 @@ impl SourceObserver {
 
 #[derive(Default)]
 struct ReadActivity {
+    // Zero for readers that do not use the shared direct lease policy.
+    direct_until: std::sync::atomic::AtomicI64,
     known: std::sync::atomic::AtomicBool,
     active: std::sync::atomic::AtomicUsize,
     rolling: std::sync::atomic::AtomicBool,
@@ -548,6 +551,12 @@ impl SourceRequest {
         source_pressure_changed().notify_waiters();
         let (commands, receiver) = mpsc::unbounded_channel();
         let reads = Arc::new(ReadActivity::default());
+        if token.owner.producer_attempt == SHARED_DIRECT {
+            reads.direct_until.store(
+                token.lease_expires_at_ms,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         reads.foreground_bytes.store(
             self.foreground_epoch_bytes(),
             std::sync::atomic::Ordering::SeqCst,
@@ -609,10 +618,11 @@ impl SourceObserver {
     }
     pub(crate) fn try_active_read(&self) -> Option<SourceReadActivity> {
         let _gate = self.reads.gate.lock().expect("source read gate");
-        if self
-            .reads
-            .reads_held
-            .load(std::sync::atomic::Ordering::SeqCst)
+        if !self.has_authority()
+            || self
+                .reads
+                .reads_held
+                .load(std::sync::atomic::Ordering::SeqCst)
         {
             return None;
         }
@@ -741,7 +751,11 @@ impl SourceObserver {
         }
     }
     pub(crate) fn has_authority(&self) -> bool {
-        !self.reads.authority_lost.is_cancelled()
+        let until = self
+            .reads
+            .direct_until
+            .load(std::sync::atomic::Ordering::Acquire);
+        !self.reads.authority_lost.is_cancelled() && (until == 0 || source_fence::unix_ms() < until)
     }
     pub(crate) fn mark_cleanup_pending(&self) {
         let _ = self.commands.send(Command::CleanupPending);
@@ -864,6 +878,14 @@ async fn release_settled(
         }
     }
 }
+fn refresh_still_owned(
+    token: &ForegroundSourceToken,
+    resolved: Option<&ForegroundSourceToken>,
+    now: i64,
+) -> bool {
+    now < token.lease_expires_at_ms && resolved == Some(token)
+}
+
 async fn run_owner(
     store: Arc<dyn Store>,
     mut token: ForegroundSourceToken,
@@ -974,6 +996,12 @@ async fn run_owner(
         match result {
             Ok(Some(next)) => {
                 token = next;
+                if token.owner.producer_attempt == SHARED_DIRECT {
+                    reads.direct_until.store(
+                        token.lease_expires_at_ms,
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
                 published_projection = projection.clone();
                 last_publication_ms = now;
                 source_pressure_changed().notify_waiters();
@@ -985,9 +1013,29 @@ async fn run_owner(
                 // A committed write may have lost its acknowledgement. Resolve
                 // the exact immutable owner before retrying a newer CAS; never
                 // abandon the receiver while its physical custody survives.
+                let refresh = !cleanup_pending
+                    && reply.is_none()
+                    && outcome.is_err()
+                    && token.owner.producer_attempt == SHARED_DIRECT;
+                if !refresh {
+                    reads.authority_lost.cancel();
+                }
+                let resolved = store.resolve_foreground_source(token.clone()).await;
+                // Only a failed periodic refresh can borrow the remainder
+                // of an existing lease. A failed phase change, CAS rejection,
+                // missing owner or expired fence still stops reads.
+                if refresh
+                    && refresh_still_owned(
+                        &token,
+                        resolved.as_ref().ok().and_then(Option::as_ref),
+                        source_fence::unix_ms(),
+                    )
+                {
+                    continue;
+                }
                 reads.authority_lost.cancel();
                 cleanup_pending = true;
-                match store.resolve_foreground_source(token.clone()).await {
+                match resolved {
                     Ok(Some(current)) => token = current,
                     Ok(None) => {}
                     Err(error) => {
@@ -1013,8 +1061,45 @@ struct DirectReader {
     source: std::sync::Mutex<SourceFence>,
     _custody: SourceCustody,
 }
+/// Owned by a single frozen direct file in a single Source incarnation.
+/// Every range spends the same epoch allowance. An outstanding physical read
+/// retains its own custody reference independently of the HTTP waiter.
+pub struct SharedDirectSession {
+    request: SourceRequest,
+    transfer: tokio::sync::OnceCell<tokio::sync::Mutex<DirectTransfer>>,
+}
+impl SharedDirectSession {
+    pub(crate) fn new(request: SourceRequest) -> Self {
+        Self {
+            request,
+            transfer: Default::default(),
+        }
+    }
+
+    pub async fn ready(&self) -> Result<(), String> {
+        self.transfer
+            .get_or_try_init(|| async {
+                let custody = self.request.register(SHARED_DIRECT).await?;
+                DirectTransfer::from_custody(Arc::new(custody))
+                    .await
+                    .map(tokio::sync::Mutex::new)
+            })
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn reserve_read(&self, max: usize) -> std::io::Result<(usize, DirectTransferRead)> {
+        self.transfer
+            .get()
+            .ok_or_else(|| std::io::Error::other("direct session not registered"))?
+            .lock()
+            .await
+            .reserve_read(max)
+            .await
+    }
+}
+
 /// The existing transfer lease for an already-admitted direct reader.
-#[cfg(target_os = "linux")]
 pub struct DirectTransfer {
     custody: Arc<SourceCustody>,
     observer: SourceObserver,
@@ -1022,14 +1107,19 @@ pub struct DirectTransfer {
     used: u64,
 }
 
-#[cfg(target_os = "linux")]
 pub struct DirectTransferRead {
     _activity: SourceReadActivity,
     _custody: Arc<SourceCustody>,
 }
 
-#[cfg(target_os = "linux")]
+impl DirectTransferRead {
+    pub fn completed(&self) {
+        self._activity.completed();
+    }
+}
+
 impl DirectTransfer {
+    #[cfg(target_os = "linux")]
     pub async fn start(
         request: SourceRequest,
         version: &str,
@@ -1042,6 +1132,9 @@ impl DirectTransfer {
                 .register(format!("range-{offset}-{length}"))
                 .await?,
         );
+        Self::from_custody(custody).await
+    }
+    async fn from_custody(custody: Arc<SourceCustody>) -> Result<Self, String> {
         let observer = custody.observer();
         observer.mediate_reads();
         let grant = observer.transfer_epoch().await?;
@@ -1059,7 +1152,17 @@ impl DirectTransfer {
     ) -> std::io::Result<(usize, DirectTransferRead)> {
         let now = source_fence::unix_ms();
         if self.used >= self.grant.foreground_bytes && now < self.grant.expires_at_ms {
-            self.observer.idle().await.map_err(std::io::Error::other)?;
+            // Parallel bodies share this budget. Running out of credit is
+            // not proof that the preceding physical read has joined.
+            if self
+                .observer
+                .reads
+                .active
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+            {
+                self.observer.idle().await.map_err(std::io::Error::other)?;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(
                 (self.grant.expires_at_ms - now) as u64,
             ))
@@ -1314,4 +1417,31 @@ mod access_roots_tests {
             plurx_core::process::source_lifetime::daemon_roots_configured()
         );
     }
+}
+
+#[test]
+fn shared_direct_refresh_tolerates_only_the_same_unexpired_lease() {
+    let token = ForegroundSourceToken {
+        owner: ForegroundSourceOwner {
+            owner_id: "owner".into(),
+            lifetime_id: "session".into(),
+            session_incarnation: "one".into(),
+            producer_attempt: "shared-direct".into(),
+            node_id: "node".into(),
+            boot_id: "boot".into(),
+            file_id: 1,
+            source_size: 20,
+            source_mtime: 1,
+            source_generation: "current".into(),
+            policy: ForegroundSourcePolicy::Transfer,
+        },
+        fence: 3,
+        lease_expires_at_ms: 100,
+    };
+    assert!(refresh_still_owned(&token, Some(&token), 99));
+    assert!(!refresh_still_owned(&token, Some(&token), 100));
+    assert!(!refresh_still_owned(&token, None, 99));
+    let mut changed = token.clone();
+    changed.fence += 1;
+    assert!(!refresh_still_owned(&token, Some(&changed), 99));
 }
