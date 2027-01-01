@@ -3848,6 +3848,7 @@ internal fun PlayerScreen(vm: AppViewModel, plan: tv.plurx.app.data.SharedPlayba
     val failure by controller.owner.failure.collectAsStateWithLifecycle()
     val reconnecting by controller.owner.reconnecting.collectAsStateWithLifecycle()
     val exhausted by controller.owner.exhausted.collectAsStateWithLifecycle()
+    val retiredWhilePlaying by controller.owner.retiredWhilePlaying.collectAsStateWithLifecycle()
     val revoked by controller.owner.revoked.collectAsStateWithLifecycle()
     val statusSummary by controller.owner.statusSummary.collectAsStateWithLifecycle()
     val selection by controller.owner.selection.collectAsStateWithLifecycle()
@@ -3884,7 +3885,7 @@ internal fun PlayerScreen(vm: AppViewModel, plan: tv.plurx.app.data.SharedPlayba
         }
         if (starting) Text("Starting Shared playback")
         statusSummary?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-        if (exhausted || revoked) {
+        if (exhausted || retiredWhilePlaying || revoked) {
             Text(sharedStoppedMessage(serverName, revoked))
             androidx.compose.material3.TextButton(onClick = { controller.owner.launch { retry() } }) { Text("Try again") }
         } else failure?.let { Text(it) }

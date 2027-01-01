@@ -245,12 +245,16 @@ class SharedPlaybackOwnerTest {
             owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(410, "session_ended"))
             assertFalse(renderer.active)
             assertFalse(owner.revoked.value)
+            assertTrue(owner.retiredWhilePlaying.value)
+            assertNotNull(owner.failure.value)
             assertNull(owner.rendererFailed(410, "late error"))
             owner.tickNow(true)
             assertEquals(1, f.starts)
             owner.setPlaying(true)
             assertEquals(2, f.starts)
             assertTrue(renderer.active)
+            assertFalse(owner.retiredWhilePlaying.value)
+            assertNull(owner.failure.value)
         } finally { owner.stop() }
     }
 
@@ -355,6 +359,7 @@ class SharedPlaybackOwnerTest {
         owner.setPlaying(false)
         f.control = { _, _ -> 410 to "{\"code\":\"session_ended\"}" }
         owner.tickNow(progress = false)
+        assertFalse(owner.retiredWhilePlaying.value)
         val before = f.log.size
         owner.setPlaying(true)
         assertEquals(listOf("start", "attach hls https://b.test/api/v1/hls/${f.session(2)}/master.m3u8 @30000", "delete ${f.session(1)}"), f.log.drop(before))

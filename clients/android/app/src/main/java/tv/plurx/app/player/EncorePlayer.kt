@@ -617,6 +617,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     val selection by owner.selection.collectAsStateWithLifecycle()
     val reconnecting by owner.reconnecting.collectAsStateWithLifecycle()
     val exhausted by owner.exhausted.collectAsStateWithLifecycle()
+    val retiredWhilePlaying by owner.retiredWhilePlaying.collectAsStateWithLifecycle()
     val revoked by owner.revoked.collectAsStateWithLifecycle()
     val direct by owner.direct.collectAsStateWithLifecycle()
     val reading by owner.captionReadBinding.collectAsStateWithLifecycle()
@@ -647,7 +648,8 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
         onDispose { surface.removeListener(listener) }
     }
     var retrying by remember { mutableStateOf(false) }
-    val dropped = !retrying && !ended && failure != null && (exhausted || revoked || fault != null || !shown && !starting && owner.currentSession == null)
+    val needsFreshStart = exhausted || retiredWhilePlaying || revoked
+    val dropped = !retrying && !ended && failure != null && (needsFreshStart || fault != null || !shown && !starting && owner.currentSession == null)
     val opening = !dropped && !ended && (retrying || !shown)
     // Nothing to control: the start, or what went wrong, stands in the controls' place.
     val covered = dropped || opening
@@ -703,7 +705,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
         remoteClient?.physicalInput()
         poke(); focusOn(PlayerControlId.PlayPause)
         retried = true
-        if (owner.currentSession != null && direct && !resumed && !exhausted && !revoked) {
+        if (owner.currentSession != null && direct && !resumed && !needsFreshStart) {
             // What went wrong is over; left standing it would read as a change refused.
             resumed = true; owner.failure.value = null; surface.prepare(); return
         }
@@ -828,7 +830,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
                 PlaybackQuality.Q2160 -> "4K"
                 else -> version.label
             }
-            val words = if (dropped && (revoked || exhausted)) sharedStoppedMessage(serverName, revoked) to ""
+            val words = if (dropped && needsFreshStart) sharedStoppedMessage(serverName, revoked) to ""
                 else if (dropped) sharedStopWords(serverName, fault?.errorCode, shown, clock.positionMs, stillFailing = retried)
                 else "Starting on $serverName" to sharedStartWords(serverName, named, attached = !retrying && !starting && owner.currentSession != null, direct = plan.direct)
             SharedPlayerCover(

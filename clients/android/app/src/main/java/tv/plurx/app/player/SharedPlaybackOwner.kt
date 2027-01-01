@@ -141,6 +141,9 @@ internal class SharedPlaybackOwner(
     private val client by lazy(LazyThreadSafetyMode.NONE, clientFactory)
     val failure = MutableStateFlow<String?>(null)
     val reconnecting = MutableStateFlow(false)
+    // Retirement while playing needs a visible route to a fresh Start.
+    // A viewer who was already paused still has the ordinary Play control.
+    val retiredWhilePlaying = MutableStateFlow(false)
     val exhausted = MutableStateFlow(false)
     val revoked = MutableStateFlow(false)
     private val stopped get() = exhausted.value || revoked.value
@@ -728,6 +731,10 @@ internal class SharedPlaybackOwner(
         controlWaiting = false; mediaWaiting = false
         recoveryPending = false; reconnecting.value = false
         renderer.setPlaying(false)
+        if (intent.playbackRequested) {
+            retiredWhilePlaying.value = true
+            failure.value = "Shared playback stopped responding."
+        }
     }
 
     fun mediaAnswer(reply: SharedDeliveryAnswer) {
@@ -947,6 +954,7 @@ internal class SharedPlaybackOwner(
         delivery.budget.seed((started as? SharedStartedPlayback)?.start?.response?.height)
         controlWaiting = false; mediaWaiting = false; retryAtMs = 0; mediaRetryAtMs = 0
         recoveryPending = false; reconnecting.value = false; revoked.value = false; exhausted.value = false
+        retiredWhilePlaying.value = false
         sessionEnded = false; directRestartEarned = false
         intent.pendingSeek?.let { intent.markExecuted(it.sequence) }
         selection.value = next.selection; direct.value = started is SharedStartedDirect

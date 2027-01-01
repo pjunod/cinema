@@ -482,6 +482,20 @@ class EncoreSharedPlayerTest {
         assertTrue(stopped)
     }
 
+    @Test fun retiredPlaybackOffersTryAgainAtTheSavedPosition() {
+        open()
+        val starts = f.starts
+        compose.runOnIdle { controller.owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(410, "session_ended")) }
+        until("retired session offers retry") { rig.shows("Juniper stopped responding.") && rig.focused == "Try again" }
+        assertFalse(requested)
+        assertEquals(starts, f.starts)
+        keep("retired-dark")
+        rig.press(Key.DirectionCenter)
+        until("retry authorizes a fresh session") { f.starts == starts + 1 && !controller.owner.retiredWhilePlaying.value }
+        assertEquals(PLACE / 1000.0, f.body("start", starts).getValue("start").jsonPrimitive.double, 0.0)
+        assertTrue(requested)
+    }
+
     @Test fun tvShowsExhaustedAndEndedCovers() = stoppedCovers(Appearance.Dark)
 
     @Test @Config(qualifiers = "w800dp-h412dp-land-xhdpi")
