@@ -345,6 +345,7 @@ impl TranscodeManager {
             hooks: crate::seam_hooks::HookSlot::new(&NoopTranscodeManagerHooks),
             decode_facts: Arc::new(crate::decode_facts::DecodeFactCache::new()),
             decode_probe_identity: Default::default(),
+            source_scans: Default::default(),
             #[cfg(unix)]
             proven_packets: Default::default(),
             candidate_production_proofs: Arc::new(
