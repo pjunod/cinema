@@ -2,6 +2,7 @@ package tv.plurx.app.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -11,6 +12,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -64,11 +67,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -191,14 +198,43 @@ internal class TabletChrome {
     var barRoom by mutableFloatStateOf(0f)
     private var barOffset by mutableFloatStateOf(0f)
 
+    /** Whether the page has scrolled under the finger now down, which is what moves the bar. */
+    private var scrolled = false
+
     /** 1 with the bar in place, 0 with it tucked away. */
     val barShown: Float get() = if (barRoom > 0f) 1f + barOffset.coerceIn(-barRoom, 0f) / barRoom else 1f
 
     val scroll = object : NestedScrollConnection {
         override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+            scrolled = true
             val was = barOffset.coerceIn(-barRoom, 0f)
             barOffset = tuckedBy(was, available.y, barRoom)
             return Offset(0f, barOffset - was)
+        }
+
+        // A drag that ends with the bar part way goes on to the nearer end.
+        override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+            val at = barOffset.coerceIn(-barRoom, 0f)
+            if (at != 0f && at != -barRoom) animate(at, if (at < -barRoom / 2) -barRoom else 0f) { value, _ -> barOffset = value }
+            return Velocity.Zero
+        }
+    }
+
+    /**
+     * Watches the page's touches without taking them. A page with nothing to
+     * scroll (an empty search, an error) has no scroll to bring a tucked bar
+     * back with, so a pull down on it does.
+     */
+    val pull: suspend PointerInputScope.() -> Unit = {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            scrolled = false
+            var pulled = 0f
+            do {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                pulled += event.changes.firstOrNull()?.positionChange()?.y ?: 0f
+            } while (event.changes.any { it.pressed })
+            if (!scrolled && pulled > viewConfiguration.touchSlop) barOffset = 0f
         }
     }
 
@@ -231,11 +267,12 @@ internal fun MarqueeChrome(
         // A player is a page of the same NavHost and fades in over the whole
         // window, so the navigation fades with the page it belongs to instead
         // of vanishing under it. Full screen in place moves no page: a cut.
+        // While it fades it is a picture of itself: a touch there is the player's.
         AnimatedVisibility(enabled, enter = fadeIn(tween(PageFadeMillis)), exit = fadeOut(tween(PageFadeMillis))) {
             if (!immersive) when (navigation) {
-                TabletNavigation.Rail -> MarqueeRail(tabs, selected, icon, onSelect)
-                TabletNavigation.AutoHide -> MarqueeRailDrawer(tablet, tabs, selected, icon, onSelect)
-                TabletNavigation.TopBar -> MarqueeTopBar(tablet, tabs, selected, onSelect)
+                TabletNavigation.Rail -> MarqueeRail(tabs, selected, icon, live = enabled, onSelect = onSelect)
+                TabletNavigation.AutoHide -> if (enabled) MarqueeRailDrawer(tablet, tabs, selected, icon, onSelect)
+                TabletNavigation.TopBar -> MarqueeTopBar(tablet, tabs, selected, live = enabled, onSelect = onSelect)
             }
         }
         return
@@ -336,7 +373,7 @@ private fun MarqueeOverflowSheet(destinations: List<MeridianDestination>, select
 
 /* Tablet: a navigation rail (design reference §3, Tablet). */
 @Composable
-private fun MarqueeRail(tabs: MarqueeTabs, selected: String, icon: (String) -> ImageVector, onSelect: (MeridianDestination) -> Unit) {
+private fun MarqueeRail(tabs: MarqueeTabs, selected: String, icon: (String) -> ImageVector, live: Boolean = true, onSelect: (MeridianDestination) -> Unit) {
     Column(
         Modifier
             .width(MarqueeRailWidth)
@@ -344,7 +381,7 @@ private fun MarqueeRail(tabs: MarqueeTabs, selected: String, icon: (String) -> I
             .background(SurfaceColor)
             .statusBarsPadding()
             .navigationBarsPadding()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(rememberScrollState(), enabled = live)
             .padding(vertical = 12.dp)
             .testTag("marquee-rail"),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -358,7 +395,7 @@ private fun MarqueeRail(tabs: MarqueeTabs, selected: String, icon: (String) -> I
                 Modifier
                     .width(MarqueeRailWidth - 8.dp)
                     .heightIn(min = 56.dp)
-                    .selectable(selected = active, role = Role.Tab) { onSelect(destination) }
+                    .selectable(selected = active, enabled = live, role = Role.Tab) { onSelect(destination) }
                     .tvFocusRing(CircleShape)
                     .padding(vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -384,7 +421,8 @@ private fun MarqueeRail(tabs: MarqueeTabs, selected: String, icon: (String) -> I
 @Composable
 private fun MarqueeRailDrawer(tablet: TabletChrome, tabs: MarqueeTabs, selected: String, icon: (String) -> ImageVector, onSelect: (MeridianDestination) -> Unit) {
     val towardPage = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
-    BackHandler(tablet.railOpen) { tablet.railOpen = false }
+    // Registered as the rail comes out, so it is the newest Back and comes before the page's own.
+    if (tablet.railOpen) BackHandler { tablet.railOpen = false }
     Box(Modifier.fillMaxSize()) {
         AnimatedVisibility(tablet.railOpen, enter = fadeIn(), exit = fadeOut()) {
             Box(
@@ -398,7 +436,7 @@ private fun MarqueeRailDrawer(tablet: TabletChrome, tabs: MarqueeTabs, selected:
             enter = slideInHorizontally { -it * towardPage },
             exit = slideOutHorizontally { -it * towardPage },
         ) {
-            MarqueeRail(tabs, selected, icon) { tablet.railOpen = false; onSelect(it) }
+            MarqueeRail(tabs, selected, icon, onSelect = { tablet.railOpen = false; onSelect(it) })
         }
         if (!tablet.railOpen) Box(
             Modifier
@@ -424,7 +462,7 @@ private fun MarqueeRailDrawer(tablet: TabletChrome, tabs: MarqueeTabs, selected:
  * current destination in view.
  */
 @Composable
-private fun MarqueeTopBar(tablet: TabletChrome, tabs: MarqueeTabs, selected: String, onSelect: (MeridianDestination) -> Unit) {
+private fun MarqueeTopBar(tablet: TabletChrome, tabs: MarqueeTabs, selected: String, live: Boolean = true, onSelect: (MeridianDestination) -> Unit) {
     Box(
         Modifier
             .fillMaxWidth()
@@ -440,7 +478,7 @@ private fun MarqueeTopBar(tablet: TabletChrome, tabs: MarqueeTabs, selected: Str
                 .border(1.dp, Outline, CircleShape)
                 .padding(4.dp)
                 .height(MarqueeTopBarHeight - 8.dp)
-                .horizontalScroll(rememberScrollState())
+                .horizontalScroll(rememberScrollState(), enabled = live)
                 .testTag("marquee-topbar"),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
@@ -454,7 +492,7 @@ private fun MarqueeTopBar(tablet: TabletChrome, tabs: MarqueeTabs, selected: Str
                         .bringIntoViewRequester(inView)
                         .clip(CircleShape)
                         .background(if (active) SurfaceHi else Color.Transparent)
-                        .selectable(selected = active, role = Role.Tab) { onSelect(destination) }
+                        .selectable(selected = active, enabled = live, role = Role.Tab) { onSelect(destination) }
                         .tvFocusRing(CircleShape)
                         .padding(horizontal = 16.dp),
                     contentAlignment = Alignment.Center,

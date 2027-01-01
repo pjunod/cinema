@@ -84,6 +84,12 @@ class EncoreNavigationTest {
         compose.waitForIdle()
     }
 
+    @org.junit.After
+    fun restoreNavigation() {
+        compose.runOnIdle { vm.setTabletNavigation(TabletNavigation.Rail) }
+        settled { vm.preferences.value.tabletNavigation == TabletNavigation.Rail }
+    }
+
     private fun settled(condition: () -> Boolean) = compose.waitUntil(UI_WAIT_MS) {
         org.robolectric.shadows.ShadowLooper.idleMainLooper()
         condition()

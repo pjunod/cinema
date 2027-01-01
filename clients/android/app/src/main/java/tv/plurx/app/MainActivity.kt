@@ -79,6 +79,8 @@ import tv.plurx.app.librarychannels.LibraryChannelsScreen
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.offset
@@ -412,12 +414,12 @@ internal fun MainNav(
     CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope, tv.plurx.app.ui.LocalImmersiveChrome provides immersive) {
     val chromeVisible = tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, route, remoteNavigation.route)
     // The navigation belongs to the page on screen, whether or not that page has gone full screen where it stands.
-    val chromeOnPage = tv.plurx.app.ui.shellChromeVisible(primaryShell, false, route, remoteNavigation.route)
+    val chromeOnPage = tv.plurx.app.ui.shellChromeVisible(primaryShell, false, route, null)
     val marqueeInsets = if (marquee) marqueeContentInsets(container, preferences.tabletNavigation) else MarqueeInsets()
     val tabletChrome = remember { tv.plurx.app.ui.TabletChrome() }
-    val topBarRoom = if (marquee && container == FormFactor.Expanded) with(androidx.compose.ui.platform.LocalDensity.current) { marqueeInsets.top.toPx() } else 0f
+    val topBarRoom = if (marquee && chromeVisible && container == FormFactor.Expanded) with(androidx.compose.ui.platform.LocalDensity.current) { marqueeInsets.top.toPx() } else 0f
     androidx.compose.runtime.SideEffect { tabletChrome.barRoom = topBarRoom }
-    LaunchedEffect(route, preferences.tabletNavigation) { tabletChrome.rest() }
+    LaunchedEffect(route, preferences.tabletNavigation, chromeVisible) { tabletChrome.rest() }
     // What the navigation takes from a page it shows on. Encore's bar and pill
     // float over the pages, so each page steps around them itself
     // (ViewerPage); only its rail takes room.
@@ -450,6 +452,7 @@ internal fun MainNav(
     MaterialTheme(MaterialTheme.colorScheme, if (encore && television) tv.plurx.app.ui.encoreShapes(MaterialTheme.shapes) else MaterialTheme.shapes, if (encore && television) tv.plurx.app.ui.encoreType(MaterialTheme.typography) else MaterialTheme.typography) {
     // Unpadded: each page takes its own place beside the navigation (ViewerPage).
     NavHost(navController = nav, startDestination = "viewer", modifier = Modifier.nestedScroll(tabletChrome.scroll)
+        .then(if (topBarRoom > 0f) Modifier.pointerInput(tabletChrome, tabletChrome.pull) else Modifier)
         .then(if (encore && television) tv.plurx.app.ui.encorePageFocus(shellFocus) else Modifier)) {
         // A retained graph parent gives every primary root its own saved-state key.
         // Retaining Home itself would alias a popped foreign branch to Home.
@@ -875,9 +878,9 @@ internal fun MainNav(
         onSelect = ::selectPrimary, onLibrary = { selectSource(it.id.toString(), it.name) }, focus = shellFocus)
     if (encore) MarqueeChrome(chromeOnPage, container, selectedPrimary, destinations, onSelect = ::selectPrimary, focus = shellFocus,
         tabs = tv.plurx.app.ui.encoreTabs(destinations, container), icon = ::encoreIcon, fade = true,
-        immersive = immersive.active, navigation = preferences.tabletNavigation, tablet = tabletChrome)
-    else MarqueeChrome(chromeOnPage && marquee, formFactor, selectedPrimary, destinations, onSelect = ::selectPrimary, focus = shellFocus,
-        immersive = immersive.active, navigation = preferences.tabletNavigation, tablet = tabletChrome)
+        immersive = chromeOnPage && !chromeVisible, navigation = preferences.tabletNavigation, tablet = tabletChrome)
+    else if (marquee) MarqueeChrome(chromeOnPage, formFactor, selectedPrimary, destinations, onSelect = ::selectPrimary, focus = shellFocus,
+        immersive = chromeOnPage && !chromeVisible, navigation = preferences.tabletNavigation, tablet = tabletChrome)
     }
     val requestedInvitation by invitationId.collectAsStateWithLifecycle()
     requestedInvitation?.let { invitation ->
@@ -934,7 +937,7 @@ private fun ViewerPage(
                 .layout { measurable, constraints ->
                     val taken = ((room.top + top).toPx() * placement.topShown()).roundToInt()
                     val page = measurable.measure(constraints.offset(vertical = -taken))
-                    layout(page.width, page.height + taken) { page.place(0, taken) }
+                    layout(page.width, constraints.constrainHeight(page.height + taken)) { page.place(0, taken) }
                 },
         ) { content() }
     }
