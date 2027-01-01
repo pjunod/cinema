@@ -89,7 +89,7 @@ class SelectedApplePreflightTests(unittest.TestCase):
             'reader_resource_sha256': ['b' * 64, 'c' * 64],
         }}}}
         job = {'name': 'Apple iOS + tvOS tests', 'id': 14, 'run_id': 19, 'repo_id': 1,
-               'attempt': 1, 'status': 'success', 'runs_on': apple.native.RUNS_ON}
+               'attempt': 1, 'status': 'success', 'runs_on': apple.native.CI_RUNS_ON}
         api = Mock()
         api.pages.return_value = [job]
         with patch.object(apple.retention, 'git_bytes', return_value=b'reader source'):
