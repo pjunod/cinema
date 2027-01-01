@@ -115,15 +115,24 @@ a thread blocked in that run alone is not ruled out.
 
 - **The change:** the harness's processes keep an idle blocking thread for
   250 ms (`BLOCKING_THREAD_KEEP_ALIVE`), far less than the 3 s between the two
-  resource samples that must agree. The count is then the threads in use and
+  resource samples. The count is then the threads in use and
   the few that just finished. The value is in the evidence (schema version 4,
   role report 3) and is pinned like the allowances.
+- **Threads need not repeat exactly (run 23364).** The count is now the work in
+  flight, and in one cycle on a loaded host 20 samples in 60 s never read the
+  same twice running on all four nodes, though the last ten agreed on
+  everything else. Two identical samples still settle a cycle at once. So do
+  five in a row that differ only in threads (`RESOURCE_THREAD_FLOOR_SAMPLES`),
+  recorded at each node's lowest: a thread left blocked is in all five.
+  Sockets, tasks, streams and the leader must still repeat exactly. The five is
+  in the evidence (schema version 5, role report 4).
 - **Withdrawn:** the rule that passed a rise of up to four threads that stopped
   by cycle 10. A leak of three or four threads that stops now fails again.
 - **Differs from production:** plurxd keeps Tokio's 10 s. Only how often idle
   threads are replaced differs, and the campaign does not measure that.
 - **Still hidden:** a leak of one thread every fourth recovery or slower, inside
-  the allowance. Thread names are still not recorded; Tokio gives its workers
+  the allowance, and leaked work that uses a thread only now and then, when one
+  of the five samples misses it. Thread names are still not recorded; Tokio gives its workers
   and blocking threads the same one, so names would not tell them apart.
 
 These replace `THREAD_MARGIN` / `SOCKET_MARGIN` / `OWNED_ASYNC_TASK_MARGIN`
@@ -174,7 +183,7 @@ Two benign things fail this assertion, and both are visible in the log:
 
 | # | site (§3) | after |
 |---|---|---|
-| 1 | `wait_for_stable_idle_resources` | readiness is *idle and two identical samples*; the ceiling term is gone, so a high-side sample no longer burns the sixty-second horizon |
+| 1 | `wait_for_stable_idle_resources` | readiness is *idle and two identical samples, or five alike in all but threads*; the ceiling term is gone, so a high-side sample no longer burns the sixty-second horizon |
 | 2 | `collect_node_resource_evidence` | records `baseline` and `post_quiescence`; the `leaked resources` bail is gone |
 | new | `resource_envelopes` · `resource_envelopes_over_allowance` | computed at the end of `exercise_role_campaign` for the campaign and for every smoke, and printed; a rise past the allowance prints the per-node series with the source of each cycle, then fails the role |
 | 3 | `validate_cycle_resources` | shape only — four nodes, in order, correctly labelled |
@@ -671,8 +680,9 @@ has the detail.
 - **Raising `RESOURCE_CLEANUP_HORIZON` alone.** A leak does not drain, so
   more time buys nothing against the condition that matters. Run 546 stayed
   over baseline for the full sixty seconds.
-- **Relaxing the two-identical-samples rule.** The equality is not what
-  fails; the ceiling comparison is.
+- **Relaxing the two-identical-samples rule for sockets, tasks or streams.**
+  The equality is not what fails; the ceiling comparison is. Threads are the
+  exception since idle ones stopped being counted (run 23364, above).
 - **Baseline as the ceiling of two warmups.** Removes the socket and
   owned-task failures exactly as intended, then fails on thread jitter.
 - **That, plus a 180 s horizon.** Same thread failure. This is the pair of

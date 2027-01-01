@@ -6,7 +6,9 @@
 > **2026-11-29:** the resource sample now carries hiqlite's Raft stream
 > ledger (canonical artifact schema version 3, role report 2). **2026-12-30:**
 > both also record how long the harness keeps an idle thread (schema version
-> 4, role report 3). What the check asserts is in
+> 4, role report 3). **2026-12-31:** both also record how many samples settle
+> a cycle whose threads alone keep moving (schema version 5, role report 4).
+> What the check asserts is in
 > [TRANSPORT-RECOVERY-RESOURCE-CONTRACT-DECISION.md](TRANSPORT-RECOVERY-RESOURCE-CONTRACT-DECISION.md)
 > §0.8; the schema notes below describe the version this handoff built.
 
