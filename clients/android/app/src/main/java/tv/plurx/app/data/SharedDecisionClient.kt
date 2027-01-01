@@ -35,7 +35,9 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
         playlistUrl(playback)
         val request = Request.Builder().url("${auth.origin}/api/v1/hls/${playback.start.response.session_id}/status")
             .header("Authorization", "Bearer ${auth.token}").build()
-        val reply = readResponse(request, auth, transport, maxBytes = 65_536) { playlistUrl(playback) }
+        val reply = readResponse(request, auth, transport, statuses = setOf(200, 401, 403, 404, 410, 429, 503),
+            maxBytes = 65_536) { playlistUrl(playback) }
+        if (reply.status != 200) throw SharedStatusFailure(SharedDeliveryAnswer.decode(reply.status, reply.bytes))
         requireCurrent()
         return SharedPlaybackStatus.decode(reply.bytes, playback)
     }
@@ -52,7 +54,7 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
         require(path == "/api/v1/hls/${playback.sessionId}/control" && body.toByteArray().size <= 65_536)
         val request = Request.Builder().url(auth.origin + path).header("Authorization", "Bearer ${auth.token}")
             .post(body.toRequestBody("application/json".toMediaType())).build()
-        val reply = readResponse(request, auth, transport, statuses = setOf(200, 400, 409, 410, 422, 425, 429, 503), maxBytes = 16_384) { playlistUrl(playback) }
+        val reply = readResponse(request, auth, transport, statuses = setOf(200, 400, 401, 403, 404, 409, 410, 422, 425, 429, 503), maxBytes = 16_384) { playlistUrl(playback) }
         requireCurrent()
         return ControlReply(reply.status, strictUtf8(reply.bytes))
     }
@@ -276,6 +278,10 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
                             throw typedRefusal(response.code, response.body)
                         }
                         throw IllegalStateException("Server returned ${response.code}")
+                    }
+                    if (response.code == 401 || response.code == 403) {
+                        current(); ensureActive()
+                        return@withContext HTTPResponse(byteArrayOf(), response.code)
                     }
                     val body = requireNotNull(response.body); require(body.contentLength() <= maxBytes)
                     val source = body.source(); source.request(maxBytes.toLong() + 1)
