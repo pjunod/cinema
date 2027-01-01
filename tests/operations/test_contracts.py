@@ -5444,6 +5444,9 @@ assert.equal(context.ACT_TIMER, null);
         android = local("Linux", "X64", "lab", "android-kvm")
         android_tv = local("macOS", "ARM64", "lab", "apple", "primary")
         apple = local("macOS", "ARM64", "lab", "apple", "xcode-27.3")
+        full_apple = local(
+            "macOS", "ARM64", "lab", "apple", "xcode-27.3", "primary"
+        )
         ci_store = "    runs-on: [ci-nonvoter-store]"
         ci_topology = local("Linux", "X64", "lab", "ci-topology")
         release_high_cpu = (
@@ -5467,9 +5470,9 @@ assert.equal(context.ACT_TIMER, null);
                     self.assertIn("\n    uses:", block, f"{path}:{name} has no runner")
                     continue
                 expected = light if "\n    container:" in block else general
-                if (
-                    path == ".forgejo/workflows/ci.yml" and name == "apple"
-                ) or (
+                if path == ".forgejo/workflows/ci.yml" and name == "apple":
+                    expected = full_apple
+                elif (
                     path == ".forgejo/workflows/effort-ci.yml"
                     and name == "apple_compile"
                 ):
