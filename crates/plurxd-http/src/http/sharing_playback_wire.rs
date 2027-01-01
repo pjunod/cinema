@@ -448,6 +448,8 @@ mod tests {
             },
         };
         DecisionResponse {
+            shared_rung: None,
+            shared_peak_kbps: None,
             enhancement: None,
             measured_candidate_outputs: None,
             display_aware_auto_protocol: Some("route-v1".into()),

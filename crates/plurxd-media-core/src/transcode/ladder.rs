@@ -232,6 +232,47 @@ pub struct Rung {
     pub peak_kbps: u32,
 }
 
+/// Sharing uses a peak budget (kb/s) including the native audio allowance.
+/// Keep same-height alternatives out of the local, height-addressed menu.
+fn shared_rung(height: i64, video: u32) -> Rung {
+    let audio = plurx_core::transcode::AUDIO_BITRATE_KBPS_DEFAULT;
+    Rung {
+        height,
+        total_kbps: video + audio,
+        peak_kbps: video * 3 / 2 + audio,
+    }
+}
+
+pub fn shared_peak_kbps(height: i64) -> u32 {
+    shared_rung(height, bitrate_for_height(height)).peak_kbps
+}
+
+/// Highest available geometry, then best video target whose VBR peak fits.
+/// Intermediate source heights retain their own geometry like advertised_ladder.
+pub fn shared_encode_rung(max_height: i64, max_kbps: u32) -> Option<Rung> {
+    let ceiling = max_height.min(MAX_HEIGHT);
+    std::iter::once(ceiling)
+        .chain(LADDER_HEIGHTS.into_iter().rev().filter(|h| *h < ceiling))
+        .filter(|h| *h >= MIN_HEIGHT)
+        .find_map(|height| {
+            let steps: &[u32] = match height {
+                2160 => &[64_000, 56_000, 48_000, 40_000, 32_000, 28_000, 24_000],
+                1080.. => &[20_000, 16_000, 12_000, 10_000],
+                _ => &[],
+            };
+            steps
+                .iter()
+                .copied()
+                .chain(std::iter::once(bitrate_for_height(height)))
+                .map(|video| shared_rung(height, video))
+                .find(|rung| rung.peak_kbps <= max_kbps)
+        })
+}
+
+pub fn highest_shared_height(max_height: i64, max_kbps: u32) -> Option<i64> {
+    shared_encode_rung(max_height, max_kbps).map(|rung| rung.height)
+}
+
 /// The ladder as advertised to a client, top rung first, filtered to what
 /// the source can actually feed: rungs above the source height are dropped
 /// (a 720p file offers 720p and below — never an upscale), and an unprobed

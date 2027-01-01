@@ -976,6 +976,8 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
         file.dolby_vision.profile = Some(8);
         file.dolby_vision.rpu_present = Some(true);
         serde_json::to_value(DecisionResponse {
+            shared_rung: None,
+            shared_peak_kbps: None,
             enhancement: direct_enhancement(&file, &decision, &delivery, None),
             display_aware_auto_protocol: Some("route-v1".to_owned()),
             quality_candidate_id: None,

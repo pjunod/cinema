@@ -1744,6 +1744,7 @@ async fn sharing_receiver_pinned_decision_http1_http2_revalidates_file_assignmen
         let locator = key.issue(&reference).expect("signed locator");
         let caps:plurx_core::playback::DeviceCaps=serde_json::from_value(json!({"v":2,"video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],"audio":["aac"],"containers":["mp4"],"transports":["hls","progressive"]})).expect("caps");
         let input = super::super::shared_playback::SourceDecisionRequest {
+            link: None,
             reference: super::super::hls::SourcePlaybackTarget {
                 server_id: remote.server_id,
                 catalogue_epoch: remote.catalogue_epoch,
@@ -4041,6 +4042,7 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
         "an unbound preparation has no presentation to describe"
     );
     let decision_input = || super::super::shared_playback::SourceDecisionRequest {
+        link: None,
         reference: target.clone(),
         caps: caps.clone(),
         audio: None,

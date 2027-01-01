@@ -214,7 +214,10 @@ pub fn validate_source_start_request(bytes: &[u8], expected: &SourcePlaybackTarg
     let value = bounded_decision_value(&mut json).map_err(|_| SharingResourceUnsupported)?;
     json.end().map_err(|_| SharingResourceUnsupported)?;
     let wrapper = value.as_object().ok_or(SharingResourceUnsupported)?;
-    if wrapper.len() != 2
+    if wrapper.len() != 2 + usize::from(wrapper.contains_key("link"))
+        || wrapper.get("link").is_some_and(|link| {
+            serde_json::from_value::<super::decision_wire::LinkRate>(link.clone()).is_err()
+        })
         || wrapper.get("reference")
             != Some(&serde_json::to_value(expected).map_err(|_| SharingResourceUnsupported)?)
         || expected.server_id.is_nil()

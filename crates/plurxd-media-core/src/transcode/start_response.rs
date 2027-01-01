@@ -311,6 +311,12 @@ pub struct DecisionSelection {
 
 #[derive(Serialize)]
 pub struct DecisionResponse {
+    /// Source-only encode choice. The peer receives the negotiated fit summary.
+    #[serde(skip)]
+    pub shared_rung: Option<super::Rung>,
+    #[serde(skip)]
+    pub shared_peak_kbps: Option<u32>,
+
     /// Metadata preserved by original-file delivery. This is delivery evidence,
     /// not a claim of server processing or measured panel output; clients must
     /// reconcile it with their active playback format. HLS supplies its own.

@@ -1800,6 +1800,12 @@ pub(super) fn explicit_hls_hevc_claim(caps: &plurx_core::playback::DeviceCaps) -
 /// and orphan the first.
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct CreateSession {
+    /// Set only by the authenticated sharing path, never by a client body or query.
+    #[serde(skip)]
+    pub shared_link: Option<crate::sharing::decision_wire::LinkRate>,
+    #[serde(skip)]
+    pub shared_max_kbps: Option<u32>,
+
     /// Receiver-affirmed shared upgrade: false is ordinary support, true requests the prepared successor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processed_upgrade: Option<bool>,

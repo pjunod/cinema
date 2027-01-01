@@ -3,15 +3,44 @@ use plurxd_media_core::transcode::source_playback::SourcePlaybackTarget;
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Receiver-supplied end-to-end estimate. Never a Source-local network prior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkRate {
+    pub down_kbps: u32,
+    pub age_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkFit {
+    pub measured: bool,
+    pub link_kbps: Option<u32>,
+    pub delivered_kbps: u32,
+    pub original_kbps: Option<u32>,
+    pub link_bound: bool,
+    pub original_fits: Option<bool>,
+}
+
 #[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceDecisionRequest {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_link"
+    )]
+    pub link: Option<LinkRate>,
     pub reference: SourcePlaybackTarget,
     pub caps: plurx_core::playback::DeviceCaps,
     pub audio: Option<i64>,
     pub subtitle: Option<i64>,
     pub audio_offset_ms: Option<i64>,
     pub force: Option<String>,
+}
+
+fn present_link<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LinkRate>, D::Error> {
+    LinkRate::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -106,4 +135,49 @@ pub fn bounded_decision_value<'de, D: serde::Deserializer<'de>>(
         depth: 0,
     }
     .deserialize(deserializer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shared_link_rate_is_typed_on_decision_and_start() {
+        let reference = json!({
+            "server_id": uuid::Uuid::new_v4(), "catalogue_epoch": uuid::Uuid::new_v4(),
+            "library_id":"1","item_id":"2","file_id":"3","revision":"d".repeat(64),
+        });
+        let target = serde_json::from_value(reference.clone()).unwrap();
+        let mut decision = json!({"reference":reference,"caps":{"v":2}});
+        let mut start =
+            json!({"reference":reference,"session":{"request_id":uuid::Uuid::new_v4()}});
+        let check = |decision: &Value, start: &Value, expected: bool| {
+            assert_eq!(
+                super::super::start_decode::validate_source_start_request(
+                    &serde_json::to_vec(start).unwrap(),
+                    &target
+                )
+                .is_ok(),
+                expected,
+                "{start}"
+            );
+            assert_eq!(
+                serde_json::from_value::<SourceDecisionRequest>(decision.clone()).is_ok(),
+                expected,
+                "{decision}"
+            );
+        };
+        check(&decision, &start, true);
+        for (link, valid) in [
+            (json!({"down_kbps":20000,"age_ms":100}), true),
+            (json!({"down_kbps":20000}), false),
+            (json!({"down_kbps":-1,"age_ms":100}), false),
+            (json!({"down_kbps":1,"age_ms":100,"prior_kbps":1}), false),
+        ] {
+            decision["link"] = link.clone();
+            start["link"] = link;
+            check(&decision, &start, valid);
+        }
+    }
 }

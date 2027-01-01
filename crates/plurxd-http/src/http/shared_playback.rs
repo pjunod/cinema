@@ -321,6 +321,7 @@ async fn viewer_decision(
     let bytes = to_bytes(body, 128 * 1024).await.map_err(|_| invalid())?;
     let body: stream::DecisionBody = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     let input = SourceDecisionRequest {
+        link: None,
         reference: SourcePlaybackTarget {
             server_id: reference.item.server_id,
             catalogue_epoch: reference.item.catalogue_epoch,

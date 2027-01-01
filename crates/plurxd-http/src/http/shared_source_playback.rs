@@ -3020,12 +3020,19 @@ fn parse_start_request(bytes: &[u8], item: &str, file: &str) -> Result<SourceSta
         return Err(invalid());
     }
     let session_value = value.get("session").ok_or_else(invalid)?;
-    let session: CreateSession =
+    let mut session: CreateSession =
         serde_json::from_value(session_value.clone()).map_err(|_| invalid())?;
     let typed = serde_json::to_value(&session).map_err(|_| invalid())?;
     if !closed_provided_fields(session_value, &typed) {
         return Err(invalid());
     }
+    // The peer envelope, never an ordinary client session field, supplies the rate.
+    session.shared_link = value
+        .get("link")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| invalid())?;
     let request_id = Uuid::parse_str(session.request_id.as_deref().ok_or_else(invalid)?)
         .map_err(|_| invalid())?;
     Ok(SourceStartInput {

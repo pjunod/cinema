@@ -171,6 +171,12 @@ pub(super) async fn load_file(state: &AppState, id: i64) -> Result<MediaFile, Ap
 /// short names.
 #[derive(Deserialize, Default, Clone)]
 pub struct Caps {
+    /// Set only by the authenticated sharing path, never by a client body or query.
+    #[serde(skip)]
+    pub shared_link: Option<crate::sharing::decision_wire::LinkRate>,
+    #[serde(skip)]
+    pub shared_max_kbps: Option<u32>,
+
     /// Client family and device label, used only to correlate capability and
     /// delivery diagnostics. They never influence the playback decision.
     pub client: Option<String>,
@@ -2197,6 +2203,8 @@ async fn decision_for_file(
         )
     });
     Ok(DecisionResponse {
+        shared_rung: None,
+        shared_peak_kbps: None,
         enhancement: direct_enhancement(
             &file,
             &decision,

@@ -186,6 +186,9 @@ fn dial_delay(index: usize, count: usize) -> Duration {
 }
 /// C2. Byte ranges on immutable session resources.
 pub const RESOURCE_RANGE_FEATURE: &str = "resource_range_v1";
+/// C4: typed Receiver estimate on decision and Start, opt-in decision fit.
+pub const LINK_RATE_FEATURE: &str = "link_rate_v1";
+
 pub const SOURCE_FEATURES: &[&str] = &[
     RESOURCE_RANGE_FEATURE,
     START_BUDGET_FEATURE,
@@ -1235,6 +1238,7 @@ mod tests {
         use plurx_core::sharing_catalogue_details::FileRevision;
         use plurxd_media_core::transcode::source_playback::SourcePlaybackTarget;
         let input = SourceDecisionRequest {
+            link: None,
             reference: SourcePlaybackTarget {
                 server_id: Uuid::new_v4(), catalogue_epoch: Uuid::new_v4(),
                 library_id: SourceId::parse("9007199254740993").expect("library"),
