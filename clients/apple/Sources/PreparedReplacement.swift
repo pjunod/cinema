@@ -1235,6 +1235,18 @@ final class PreparedReplacementCoordinator {
         host?.preparedSuccessorOwesAnExchange()
     }
 
+    /// A shared offer already paid for the WAN crossing. Its remaining
+    /// lease governs metadata, runway and alignment, including while switching.
+    /// After exposure the commit can use the reserved part of that same lease.
+    /// A legacy peer without expires_in_ms retains the local stage limits.
+    func sharedRemainingMs(fallback: Int? = nil, exposed: Bool = false) -> Int {
+        guard let reversibleDeadline else { return fallback ?? readinessRemainingMs() ?? 0 }
+        let deadline = exposed
+            ? reversibleDeadline.advanced(by: .milliseconds(Int64(PreparedReversibleDeadline.commitReserveMs)))
+            : reversibleDeadline
+        return PreparedReversibleDeadline.remainingMs(until: deadline, now: deadlineNow())
+    }
+
     /// Has the live staging outlived one of its bounds?
     func readinessBoundElapsed() -> Bool {
         guard let openedAtMs, ledger.hasActivePreparation else { return false }

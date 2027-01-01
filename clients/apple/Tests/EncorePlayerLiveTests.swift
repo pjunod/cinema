@@ -241,8 +241,8 @@ final class EncoreSharedPlayerTests: XCTestCase {
     }
 
     private func phase(ended: Bool = false, retrying: Bool = false, failed: Bool = false, waits: Bool = false, planned: Bool = true,
-                       started: Bool = true, attached: Bool = true, lost: Bool = false, dry: Bool = false) -> EncoreSharedPhase {
-        .resolve(ended: ended, retrying: retrying, failed: failed, waitsForPlay: waits, planned: planned, started: started, attached: attached, lost: lost, dry: dry)
+                       started: Bool = true, attached: Bool = true, lost: Bool = false) -> EncoreSharedPhase {
+        .resolve(ended: ended, retrying: retrying, failed: failed, waitsForPlay: waits, planned: planned, started: started, attached: attached, lost: lost)
     }
 
     func testTheKeptPlaceIsNotReadFromAPlayerThatHoldsNothing() {
@@ -257,9 +257,9 @@ final class EncoreSharedPlayerTests: XCTestCase {
         XCTAssertFalse(EncoreSharedStall.starved(at: 400.5, loaded: [90...400]), "the edge is still on screen")
         XCTAssertTrue(EncoreSharedStall.starved(at: 4_041, loaded: [3_704...3_704]), "the clock runs on over a still picture")
         XCTAssertFalse(EncoreSharedStall.starved(at: 0, loaded: []), "nothing is known yet")
-        XCTAssertEqual(phase(dry: true), .failed)
-        XCTAssertEqual(phase(started: false, attached: false, dry: true), .starting)
-        XCTAssertEqual(phase(ended: true, dry: true), .over)
+        XCTAssertEqual(phase(), .playing)
+        XCTAssertEqual(phase(started: false, attached: false), .starting)
+        XCTAssertEqual(phase(ended: true), .over)
     }
 
     #if os(tvOS)
@@ -317,7 +317,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
         let direct = try await plan(method: "direct_play")
         XCTAssertEqual(EncoreSharedWords.starting(direct, server: "Juniper"), "Waiting for Juniper to send the picture")
         let lost = EncoreSharedWords.failure(server: "Juniper", started: true, stillFailing: false, positionMs: 1_684_000)
-        XCTAssertEqual(lost.title, "Juniper stopped answering")
+        XCTAssertEqual(lost.title, "Juniper stopped responding.")
         XCTAssertEqual(lost.detail, "Your place is saved at 28:04. You can carry on when it is back.")
         XCTAssertFalse(EncoreSharedWords.failure(server: "Juniper", started: false, stillFailing: false, positionMs: 0).detail.contains("0:00"))
     }
@@ -452,13 +452,14 @@ final class EncoreSharedPlayerTests: XCTestCase {
         return same
     }
 
-    // MARK: Half a minute without a picture
+    // MARK: Recovery owns failure presentation
 
     /// Where the playing session begins in the film: the place it keeps.
     private let placeMs = 1_684_000
 
     private struct Playing {
         let looks: Looks
+        let controller: SharedPlayerController
         let player: AVPlayer
         let plan: SharedPlaybackPlan
         let model: AppModel
@@ -468,7 +469,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
 
     /// The shipping player, attached to a session of audio 2, subtitle 4 and
     /// 720p, with a real picture running.
-    private func playing() async throws -> Playing {
+    private func playing(reconnecting: Bool = false) async throws -> Playing {
         let plan = try await plan(method: "transcode", quality: .p720, audio: 2, subtitle: 4, resumeMs: Int64(placeMs),
                                   asked: SharedPlaybackAsk(selection: PrePlaySelection(audioIndex: 2, subtitleIndex: 4), quality: .p720))
         let session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -482,7 +483,12 @@ final class EncoreSharedPlayerTests: XCTestCase {
         configuration.protocolClasses = [SharedPlayerHTTP.self]
         let client = try SharedDecisionClient(testConfiguration: configuration)
         let started = try await client.start(context: plan.subject.context, request: plan.request)
-        SharedPlayerHTTP.respond = { _ in (404, Data()) }
+        SharedPlayerHTTP.respond = { request in
+            if reconnecting, request.url?.path.hasSuffix("/control") == true {
+                return (503, Data(#"{"code":"sharing_source_reconnecting","retry_after_ms":1000}"#.utf8))
+            }
+            return (404, Data())
+        }
 
         let picture = AVPlayerItem(url: try await movie())
         let controller = SharedPlayerController(testConfiguration: configuration)
@@ -495,7 +501,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
         let looks = Looks()
         self.looks = looks
         var again: [SharedPlaybackPlan] = []
-        let view = SharedPlayerSessionView(plan: plan, serverName: "Juniper", controller: controller) { again.append($0) }
+        let view = SharedPlayerSessionView(plan: plan, serverName: reconnecting ? "Maya's Cinema" : "Juniper", controller: controller) { again.append($0) }
             .environment(\.encoreSharedProbe, looks.probe)
             .environmentObject(model)
             .environmentObject(RemoteNavigationCoordinator())
@@ -507,10 +513,44 @@ final class EncoreSharedPlayerTests: XCTestCase {
         window.makeKeyAndVisible()
         windows.append(window)
         try await looks.pass(1)
-        controller.player.play()
+        await controller.control(.play)
         try await until("the picture runs") { controller.player.timeControlStatus == .playing }
         try await until("the player shows it") { looks.shown.last == .playing }
-        return Playing(looks: looks, player: controller.player, plan: plan, model: model, picture: picture, again: { again })
+        return Playing(looks: looks, controller: controller, player: controller.player, plan: plan, model: model, picture: picture, again: { again })
+    }
+
+    func testSharedSeekAndPauseDoNotWaitForSourceRecovery() async throws {
+        let playing = try await playing(reconnecting: true)
+        try await until("the link is down") { playing.controller.reconnecting }
+        await playing.controller.control(.pause)
+        XCTAssertEqual(playing.player.rate, 0)
+        await playing.controller.control(.seek(targetMs: placeMs + 10_000))
+        try await until("native seek lands during a 503") { abs(playing.player.currentTime().seconds - 10) < 1 }
+        await playing.controller.control(.play)
+        try await until("play resumes before the link returns") { playing.player.rate > 0 }
+        XCTAssertTrue(playing.controller.reconnecting)
+        await playing.controller.stop()
+    }
+
+    func testSharedReconnectKeepsThePictureAndShowsBannerInBothAppearances() async throws {
+        let playing = try await playing(reconnecting: true)
+        try await until("the Receiver asked for a retry") { playing.controller.reconnecting }
+        let window = try XCTUnwrap(windows.last)
+        for style in [UIUserInterfaceStyle.dark, .light] {
+            window.overrideUserInterfaceStyle = style
+            try await playing.looks.pass(2)
+            try await noCard(playing, "temporary loss keeps the current picture")
+            XCTAssertTrue(playing.player.currentItem === playing.picture)
+            XCTAssertEqual(playing.player.timeControlStatus, .playing)
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let shot = XCTAttachment(image: image)
+            shot.name = style == .dark ? "06-player-dark" : "06-player-light"
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        await playing.controller.stop()
     }
 
     /// Two minutes of a plain small picture.
@@ -527,6 +567,20 @@ final class EncoreSharedPlayerTests: XCTestCase {
         var buffer: CVPixelBuffer?
         CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, nil, &buffer)
         let frame = try XCTUnwrap(buffer)
+        // A reproducible dark picture for both appearances. Never capture
+        // uninitialised buffer contents in a screenshot.
+        CVPixelBufferLockBaseAddress(frame, [])
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(frame))
+        for y in 0..<64 {
+            let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(frame)).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<64 {
+                row[4 * x] = UInt8(49 - y / 2)
+                row[4 * x + 1] = UInt8(34 - y / 3)
+                row[4 * x + 2] = UInt8(26 - y / 4)
+                row[4 * x + 3] = 255
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(frame, [])
         for second in 0..<120 {
             try await until("the movie takes a frame") { input.isReadyForMoreMediaData }
             XCTAssertTrue(frames.append(frame, withPresentationTime: CMTime(value: CMTimeValue(second), timescale: 1)))
@@ -566,14 +620,14 @@ final class EncoreSharedPlayerTests: XCTestCase {
         try await until("the card appears") { playing.looks.shown.last == .failed }
     }
 
-    func testTheCardAppearsAfterHalfAMinuteWithoutAPictureAndNotBefore() async throws {
+    func testThirtySecondsWithoutAPictureCannotEndPlaybackIndependentlyOfRecovery() async throws {
         let playing = try await playing()
         try await goQuiet(playing)
         let before = playing.looks.waited.count
         try await playing.looks.pass(59)
         try await noCard(playing, "29 and a half seconds is not half a minute")
         try await playing.looks.pass(1)
-        try await card(playing)
+        try await noCard(playing, "the controller still owns the recovery budget")
         XCTAssertEqual(playing.looks.waited.dropFirst(before).reduce(.zero, +), .seconds(30))
     }
 
@@ -589,7 +643,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
         try await playing.looks.pass(59)
         try await noCard(playing, "the half minute starts over")
         try await playing.looks.pass(1)
-        try await card(playing)
+        try await noCard(playing, "a view clock cannot exhaust recovery")
     }
 
     func testNoCardWhileThePictureRunsOrAfterItReturnsInTime() async throws {
@@ -607,7 +661,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
         try await playing.looks.pass(59)
         try await noCard(playing, "the earlier wait is not counted")
         try await playing.looks.pass(1)
-        try await card(playing)
+        try await noCard(playing, "a view clock cannot exhaust recovery")
     }
 
     /// The other server, answering again: each decision it is asked for is
@@ -648,6 +702,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
 
         try await goQuiet(playing)
         try await playing.looks.pass(60)
+        playing.controller.recoveryExhausted()
         try await card(playing)
         let shown = playing.looks.shown.count
         playing.looks.tryAgain()
@@ -676,6 +731,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
         try await goQuiet(playing, at: CMTime(value: CMTimeValue(watched), timescale: 1000))
         XCTAssertEqual(playing.player.currentTime().seconds, 60, accuracy: 1)
         try await playing.looks.pass(60)
+        playing.controller.recoveryExhausted()
         try await card(playing)
 
         let answers = try answerAgain(playing)

@@ -3,8 +3,8 @@ import Combine
 import Foundation
 import MediaPlayer
 
-/// Separate fixed Shared owner: no Local file/history/recovery dispatch is
-/// reachable from this controller. The server retains physical ownership.
+/// Shared delivery adapter. PlayerController owns the player, buffering and
+/// recovery. Only shared decision, Start, progress and tuple binding live here.
 ///
 /// One owned operation holds the player at a time — the Start, a control
 /// exchange, a reopen — so a viewer action never races the attachment it acts
@@ -20,11 +20,17 @@ final class SharedPlayerController: ObservableObject {
         case control(SharedControlIntent)
         case remoteControl(SharedControlIntent, () -> Bool, (CinemaRemoteOutcome) -> Void)
         case change(SharedDirectedChange)
-        case restartDirect(session: String)
-        case reopenRange(positionMs: Int)
+        case recover(AVPlayerItem, PlaybackStallKind)
         case caption(SharedCaptionAsset, Int)
     }
-    let player = AVPlayer()
+    private let delivery = PlayerController()
+    var player: AVPlayer { delivery.player }
+    private var source: SharedControlSource?
+    @Published private(set) var reconnecting = false
+    private weak var pressureItem: AVPlayerItem?
+    private var automatic = false
+    private var steppedDown = false
+    private weak var recoveryItem: AVPlayerItem?
     private var captionIntentSerial = 0
     let captions = SharedCaptionReadSession()
     /// Timelines read for this player's Source files, for its lifetime.
@@ -51,15 +57,18 @@ final class SharedPlayerController: ObservableObject {
     /// Inject only an already authenticated Start and its attached item. The
     /// caption/change operation and B control exchange remain production code.
     func seedCaptionPlaybackForTesting(plan: SharedPlaybackPlan, playback: SharedStartedPlayback,
-                                       client: SharedDecisionClient, item: AVPlayerItem) throws {
+                                       client: SharedDecisionClient, item: AVPlayerItem, observeItem: Bool = false) throws {
         self.plan=plan;self.playback = .hls(playback);self.client=client
         timeline = SharedPlaybackTimeline(vod: playback.start.response.vod,
             mediaOriginMs: playback.start.response.mediaOriginMs,
             startSeconds: playback.start.response.startSeconds, requestedStartMs: Int(plan.subject.resumeMs))
         var capabilities=Caps.controlCapabilities();capabilities.dualPlayerPreparation=false
         channel=try SharedControlChannel(playback:playback,clientInstanceId:clientInstanceId,capabilities:capabilities)
-        player.replaceCurrentItem(with:item)
+        lastPositionMs = Int(plan.subject.resumeMs)
+        if observeItem { install(item, at: lastPositionMs) }
+        else { player.replaceCurrentItem(with: item) }
         configureCaptions(plan,client:client)
+        try beginReporting()
     }
     #endif
     @Published private(set) var playback: SharedStartedMedia?
@@ -92,14 +101,6 @@ final class SharedPlayerController: ObservableObject {
     private var historyFrameObserved = false
     private var historyOutput: AVPlayerItemVideoOutput?
     private var authorizationObserver: UUID?
-    private var itemObservers: [NSObjectProtocol] = []
-    private var statusObservation: NSKeyValueObservation?
-    /// B answered 410 to a pause: the item stays paused and the next play or
-    /// seek starts fresh at its position.
-    private var sessionEnded = false
-    /// One fresh Start per attachment after B lost the session. A new
-    /// attachment earns it again when it reaches its own timeline.
-    private var restartAllowance = false
     private var closing = false
     /// Called once the title played to its natural end and its final watched
     /// beat and B release are done. The view decides whether a next Shared
@@ -125,7 +126,6 @@ final class SharedPlayerController: ObservableObject {
     private var preparedFallbackOwed = false
     private var preparedSwapped = false
     private var preparedAlignment: (generation: Int, landed: Bool?) = (0, nil)
-    private var lastExchangeMs = 0
 
     var isDirect: Bool { playback?.isDirect == true }
 
@@ -139,9 +139,14 @@ final class SharedPlayerController: ObservableObject {
         await run(.start)
     }
 
-    /// Seek, pause or play. On HLS B accepts it first; on direct play there is
-    /// no control route (Local or shared), so the renderer is the whole state.
+    /// Apply the command first. The reporter coalesces demand independently.
     func control(_ intent: SharedControlIntent) async {
+        if preparing || source?.waitingForChange == true && preparation == nil {
+            preemptRequested = true
+            source?.interruptChange()
+            _ = await performControl(intent)
+            return
+        }
         await retireNetworkBeforePhysicalOperation()
         await run(.control(intent))
     }
@@ -169,7 +174,7 @@ final class SharedPlayerController: ObservableObject {
         }
         return result
     }
-    var remoteTransportAvailable: Bool { !closing && playback != nil && !busy && !sessionEnded }
+    var remoteTransportAvailable: Bool { !closing && playback != nil && !busy && failure == nil }
     func cancelNetworkControl() {
         guard networkOperationSerial == operationSerial else { return }
         operation?.cancel()
@@ -245,6 +250,7 @@ final class SharedPlayerController: ObservableObject {
             // only to one waiting action: it settles `aborted` and returns.
             guard preparing, !preempting else { return }
             preempting = true; preemptRequested = true
+            source?.interruptChange()
             await current.value
             preempting = false
             guard operation == nil, !closing else { return }
@@ -274,8 +280,16 @@ final class SharedPlayerController: ObservableObject {
         case .control(let intent): _ = await performControl(intent)
         case .remoteControl(let intent, let permit, let complete): complete(await performControl(intent, permit: permit))
         case .change(let change): await performChange(change)
-        case .restartDirect(let session): await restartDirect(session)
-        case .reopenRange(let position): await reopen(at: position, change: nil, play: playing)
+        case .recover(let item, let kind):
+            guard player.currentItem === item, !closing else { return }
+            let position = lastPositionMs
+            switch delivery.deliveryRecovery(for: kind, at: position) {
+            case .reopen:
+                await reopen(at: position, change: nil, play: playing)
+                if player.currentItem === item, !closing { recoveryExhausted() }
+                else if !closing { delivery.resolvedSharedReopen(at: position) }
+            case .stop: recoveryExhausted()
+            }
         case .caption(let asset, let intent): await performCaptionSelection(asset, intent: intent)
         }
     }
@@ -296,14 +310,14 @@ final class SharedPlayerController: ObservableObject {
     /// predecessor attached and serving.
     private func attach(_ plan: SharedPlaybackPlan, client: SharedDecisionClient, play: Bool,
                         predecessor: SharedStartedMedia?, permit: (() -> Bool)? = nil) async throws {
-        if let permit, !permit() || closing || Task.isCancelled { throw CancellationError() }
+        if closing || Task.isCancelled || permit?() == false { throw CancellationError() }
         // The initial Start carries the viewer's start clock and re-posts the
         // same request on B's typed "not yet", as Local's create does. A
         // reopen or change keeps one attempt: its predecessor still plays.
         let media: SharedStartedMedia
         if predecessor == nil {
             media = try await SharedStartRetry.run {
-                if let permit, !permit() || closing || Task.isCancelled { throw CancellationError() }
+                if closing || Task.isCancelled || permit?() == false { throw CancellationError() }
                 return try await client.startMedia(context: plan.subject.context, request: plan.request)
             }
         } else {
@@ -351,8 +365,8 @@ final class SharedPlayerController: ObservableObject {
         historyFrameObserved = false
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
         item.add(output); historyOutput = output
-        observe(item)
-        player.replaceCurrentItem(with: item)
+        source?.stop()
+        source = nil
         self.plan = plan; playback = media; channel = nextChannel
         if case .hls(let started) = media {
             let response = started.start.response
@@ -361,8 +375,9 @@ final class SharedPlayerController: ObservableObject {
         } else {
             timeline = SharedPlaybackTimeline(vod: true, mediaOriginMs: 0, startSeconds: 0, requestedStartMs: 0)
         }
+        install(item, at: Int(plan.subject.resumeMs))
         configureCaptions(plan,client:client)
-        statusSummary = nil; sessionEnded = false; notice = nil
+        statusSummary = nil; reconnecting = false; notice = nil
         if let predecessor { unreleased.append(predecessor) }
         let resume = plan.subject.resumeMs
         lastPositionMs = Int(resume)
@@ -383,8 +398,9 @@ final class SharedPlayerController: ObservableObject {
             if player.currentItem === item { player.replaceCurrentItem(with: nil); playback = nil; channel = nil }
             throw CancellationError()
         }
-        if play { player.play() } else { player.pause() }
         playing = play
+        delivery.setSharedPlaying(play)
+        try beginReporting()
         installTimeObserver()
     }
 
@@ -405,62 +421,35 @@ final class SharedPlayerController: ObservableObject {
                                               in: group, of: item)
     }
 
+    private func beginReporting() throws {
+        source?.stop()
+        source = nil
+        guard case .hls(let started)? = playback, let channel, let client, let plan else { return }
+        source = try SharedControlSource(channel: channel, playback: started, client: client, plan: plan,
+            observe: { [weak self] in self?.sample() },
+            connection: { [weak self] reconnecting in self?.reconnecting = reconnecting },
+            terminal: { [weak self] in self?.recoveryExhausted() })
+    }
+
+    func recoveryExhausted() {
+        guard !closing else { return }
+        failure = "This Shared session ended."
+        reconnecting = false
+        _ = beginStop()
+    }
+
     private func performControl(_ intent: SharedControlIntent, permit: (() -> Bool)? = nil) async -> CinemaRemoteOutcome {
-        func allowed() -> Bool { !closing && !Task.isCancelled && (permit?() ?? true) }
-        guard allowed(), let media = playback, let client, let plan else { return .unavailable }
+        guard !closing, !Task.isCancelled, permit?() ?? true, playback != nil else { return .unavailable }
         notice = nil
-        switch media {
-        case .direct:
-            guard allowed() else { return .unavailable }
-            await applyRenderer(intent)
-            return allowed() ? .applied : .unavailable
-        case .hls(let started):
-            if sessionEnded {
-                if intent == .pause { return .applied }
-                guard permit == nil, allowed() else { return .unavailable }
-                await reopen(at: target(intent), change: nil, play: intent == .play)
-                return .applied
-            }
-            guard var channel else { return .unavailable }
-            do {
-                let request = try channel.request(intent, sample: sample(), selection: try plan.frozenControlSelection())
-                guard allowed() else { return .unavailable }
-                self.channel = channel
-                let outcome = try await exchange(request, playback: started, channel: channel, client: client, permit: permit)
-                // Settling an already-owned unwanted offer is resource cleanup,
-                // independent of the expired/cancelled semantic permission.
-                let cleanup: (() async -> Void)?
-                if case .offered(let offer, _) = outcome { cleanup = { await self.abortUnwanted(offer, playback: started, client: client) } }
-                else { cleanup = nil }
-                return await SharedRemoteControlCompletion.finish(cleanup: cleanup, permit: allowed) {
-                // Once B was contacted, cancellation/expiry cannot prove rollback.
-                switch SharedControlStep.after(intent, outcome: outcome, playing: playing, restartAllowed: restartAllowance) {
-                case .apply:
-                    guard allowed() else { return .unavailable }
-                    await applyRenderer(intent)
-                    return .applied
-                case .pauseEnded:
-                    guard allowed() else { return .unavailable }
-                    player.pause(); playing = false; sessionEnded = true
-                    return .applied
-                case .reopen(let play):
-                    guard permit == nil, allowed() else { return .unavailable }
-                    restartAllowance = false
-                    await reopen(at: target(intent), change: nil, play: play)
-                    return .applied
-                case .ended: failure = "This Shared session ended."; return .unavailable
-                case .refused: notice = "The Shared server did not accept this control. Try again."; return .unsupported
-                }
-                }
-            } catch {
-                if allowed() { notice = "The Shared server did not accept this control. Try again." }
-                return .unavailable
-            }
-        }
+        await applyRenderer(intent)
+        guard !closing, !Task.isCancelled, permit?() ?? true else { return .unavailable }
+        source?.transportChanged(intent)
+        return .applied
     }
 
     private func performChange(_ change: SharedDirectedChange) async {
         guard let media = playback, let client, let plan else { return }
+        if !automatic, change.quality != nil { steppedDown = false }
         let captionWasSelected = captions.selected != nil
         if change.subtitleIndex != nil || change.audioIndex != nil {
             captions.deselect(); player.allowsExternalPlayback = true
@@ -478,8 +467,7 @@ final class SharedPlayerController: ObservableObject {
             }
             await reopen(at: currentPositionMs(), change: change, play: playing)
         case .hls(let started):
-            if sessionEnded { await reopen(at: currentPositionMs(), change: change, play: false); return }
-            guard var channel else { return }
+            guard let channel, let source else { return }
             do {
                 let selection = try plan.directedSelection(change)
                 let frozen = try plan.frozenControlSelection()
@@ -491,9 +479,8 @@ final class SharedPlayerController: ObservableObject {
                     try await prepareChange(change, selection: selection, frozen: frozen, playback: started, client: client)
                     return
                 }
-                let request = try channel.request(nil, sample: sample(), selection: selection)
-                self.channel = channel
-                let outcome = try await exchange(request, playback: started, channel: channel, client: client)
+                defer { source.restore() }
+                let outcome = try await source.exchange(selection).outcome
                 // B never carries a Source successor, so an evaluated answer is
                 // a decline: reopen at once, at the position sampled when it
                 // arrived. Absence is never a decline.
@@ -510,33 +497,10 @@ final class SharedPlayerController: ObservableObject {
         }
     }
 
-    /// One exchange, replayed once with identical bytes when B asks for it.
-    private func exchange(_ request: SharedControlRequest, playback: SharedStartedPlayback,
-                          channel: SharedControlChannel, client: SharedDecisionClient, permit: (() -> Bool)? = nil) async throws -> SharedControlOutcome {
-        try await timedExchange(request, playback: playback, channel: channel, client: client, permit: permit).outcome
-    }
-
-    /// The same exchange, and the sleep-inclusive instant the send that was
-    /// answered went out: a `prepare`'s offer deadline is measured from it.
-    private func timedExchange(_ request: SharedControlRequest, playback: SharedStartedPlayback,
-                               channel: SharedControlChannel, client: SharedDecisionClient,
-                               permit: (() -> Bool)? = nil) async throws -> (outcome: SharedControlOutcome, sentAt: ContinuousClock.Instant) {
-        if let permit, !permit() || Task.isCancelled || closing { throw CancellationError() }
-        var sentAt = ContinuousClock.now
-        let first = try await client.control(playback: playback, channel: channel, request: request)
-        lastExchangeMs = PlaybackControlSession.monotonicMs()
-        guard case .retry(let delay) = first else { return (first, sentAt) }
-        try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
-        defer { lastExchangeMs = PlaybackControlSession.monotonicMs() }
-        if let permit, !permit() || Task.isCancelled || closing { throw CancellationError() }
-        sentAt = ContinuousClock.now
-        return (try await client.control(playback: playback, channel: channel, request: request), sentAt)
-    }
-
     private func applyRenderer(_ intent: SharedControlIntent) async {
         switch intent {
-        case .play: player.play(); playing = true
-        case .pause: player.pause(); playing = false; lastPositionMs = currentPositionMs()
+        case .play: delivery.setSharedPlaying(true); playing = true
+        case .pause: delivery.setSharedPlaying(false); playing = false; lastPositionMs = currentPositionMs()
         case .seek(let ms):
             captions.mediaChanged(seekTo: max(0,ms))
             let ranges = player.currentItem?.seekableTimeRanges.compactMap { value -> ClosedRange<Int>? in
@@ -549,8 +513,8 @@ final class SharedPlayerController: ObservableObject {
                 usesDirectTimeline: playback?.isDirect == true, isVOD: timeline.wholeTitle,
                 isChangingStream: false, seekableRangesMs: ranges) {
             case .native(let itemMs):
-                await player.seek(to: CMTime(seconds: Double(itemMs) / 1000, preferredTimescale: 1000),
-                                  toleranceBefore: .zero, toleranceAfter: .zero)
+                player.seek(to: CMTime(seconds: Double(itemMs) / 1000, preferredTimescale: 1000),
+                            toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
             case .reopen:
                 await reopen(at: max(0, ms), change: nil, play: playing)
             }
@@ -569,7 +533,7 @@ final class SharedPlayerController: ObservableObject {
         do {
             let quality = change?.quality ?? plan.rawQuality
             let audio = change?.audioIndex ?? plan.rawAudioIndex
-            let subtitle = change?.subtitleIndex ?? plan.rawSubtitleIndex
+            let subtitle = change?.subtitleIndex ?? plan.request.subtitleBurn ?? plan.rawSubtitleIndex
             let subject = SharedPlaybackSubject(context: plan.subject.context, title: plan.subject.title,
                                                 resumeMs: Int64(max(0, positionMs)), watchSequence: plan.subject.watchSequence)
             // A reopen always carries the admitted display, which supplies the peak
@@ -586,20 +550,50 @@ final class SharedPlayerController: ObservableObject {
         }
     }
 
-    private func restartDirect(_ session: String) async {
-        guard case .direct(let direct)? = playback, direct.start.sessionId == session, let client else { return }
-        let gone = (try? await client.directSessionGone(direct)) == true
-        guard gone, restartAllowance else {
-            failure = "Shared direct play stopped."
-            return
-        }
-        restartAllowance = false
-        await reopen(at: lastPositionMs, change: nil, play: true)
+    private var downloadBps: Int64? {
+        guard let event = player.currentItem?.accessLog()?.events.last else { return nil }
+        return PlayerController.observedDownloadBps(fromObservedBitrate: event.observedBitrate)
     }
 
-    private func target(_ intent: SharedControlIntent) -> Int {
-        if case .seek(let ms) = intent { return ms }
-        return currentPositionMs()
+    /// Only Auto can ask for a voluntary step. A failed preparation leaves
+    /// the incumbent playing. A manual change always supersedes this one.
+    private func considerStepDown() {
+        guard !busy, !closing, !reconnecting, playing, channel?.prepares == true,
+              let plan, plan.rawQuality == .auto || steppedDown,
+              case .hls(let started)? = playback, let item = player.currentItem,
+              pressureItem !== item, let event = item.accessLog()?.events.last else { return }
+        let start = started.start.response
+        let source = plan.decision.presentation.source
+        let current = [start.height, plan.request.height, source?.height].compactMap { $0 }.first { $0 > 0 }
+        guard let current else { return }
+        let ladder = start.ladder ?? plan.decision.presentation.ladder ?? []
+        let indicated = event.indicatedBitrate
+        let fallback = plan.request.copy == true ? Double(source?.bitrate ?? 0)
+            : Double(ladder.first { $0.height == current }?.totalKbps ?? 0) * 1_000
+        let rate = indicated > 0 ? indicated : fallback
+        let sample = sample()
+        guard let quality = Self.stepDown(height: current, streamBps: rate, downloadBps: sample.downloadBps,
+            runwayMs: sample.bufferedThroughMs - sample.positionMs, ladder: ladder) else { return }
+        pressureItem = item
+        Task { [weak self, weak item] in
+            guard let self, let item, self.player.currentItem === item, self.playing, !self.busy else { return }
+            self.automatic = true
+            defer { self.automatic = false }
+            await self.run(.change(SharedDirectedChange(quality: quality)))
+        }
+    }
+
+    static func stepDown(height: Int, streamBps: Double, downloadBps: Int64?,
+                         runwayMs: Int, ladder: [QualityRung]) -> PlaybackQuality? {
+        guard runwayMs > 0, streamBps.isFinite, let downloadBps, downloadBps > 0,
+              Double(downloadBps) < streamBps else { return nil }
+        let lower = ladder.filter { $0.height < height && $0.totalKbps > 0 &&
+            PlaybackQuality(rawValue: String($0.height)) != nil }.sorted { $0.height > $1.height }
+        if let rung = lower.first(where: { $0.totalKbps <= downloadBps / 1_000 }) ?? lower.last {
+            return PlaybackQuality(rawValue: String(rung.height))
+        }
+        guard ladder.isEmpty else { return nil }
+        return PlaybackQuality.allCases.first { ($0.rungHeight ?? .max) < height }
     }
 
     private func sample() -> SharedRendererSample {
@@ -615,47 +609,49 @@ final class SharedPlayerController: ObservableObject {
             }
         }
         return SharedRendererSample(positionMs: position, bufferedFromMs: from, bufferedThroughMs: through,
-                                    playing: player.timeControlStatus != .paused)
+                                    playing: playing, downloadBps: downloadBps)
     }
 
-    private func observe(_ item: AVPlayerItem) {
-        for observer in itemObservers { NotificationCenter.default.removeObserver(observer) }
-        itemObservers = [
-            NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self, weak item] _ in
-                Task { @MainActor in
-                    guard let self, let item, !self.closing, self.player.currentItem === item else { return }
-                    let duration = self.playback.flatMap { self.durationMs($0) }.map(Int.init)
-                    if self.timeline.reachedTitleEnd(filmPositionMs: self.currentPositionMs(), durationMs: duration) {
-                        await self.stop(watched: true)
-                        self.onNaturalEnd?()
-                    } else {
-                        await self.run(.reopenRange(positionMs: self.currentPositionMs()))
-                    }
-                }
-            },
-            NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self, weak item] _ in
-                Task { @MainActor in if let item { self?.rendererFailed(item) } }
-            },
-        ]
-        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            let status = item.status
-            Task { @MainActor in
-                guard let self, self.player.currentItem === item else { return }
-                // The attachment reached its own timeline: it earns one fresh
-                // Start for a session B later loses.
-                if status == .readyToPlay { self.restartAllowance = true }
-                if status == .failed { self.rendererFailed(item) }
+    private func install(_ item: AVPlayerItem, at position: Int) {
+        recoveryItem = nil
+        pressureItem = nil
+        delivery.attachShared(item, position: position, growing: !timeline.wholeTitle,
+                              poll: { [weak self] in self?.observeSupply() }, onEnd: { [weak self, weak item] in
+            guard let self, let item else { return }
+            let duration = self.playback.flatMap { self.durationMs($0) }.map(Int.init)
+            if self.timeline.reachedTitleEnd(filmPositionMs: self.currentPositionMs(), durationMs: duration) {
+                let cleanup = self.beginStop(watched: true)
+                Task { await cleanup.value; self.onNaturalEnd?() }
+            } else {
+                self.recover(item, kind: .delivery)
             }
+        }, onFailure: { [weak self, weak item] in
+            if let item { self?.recover(item, kind: .delivery) }
+        })
+    }
+
+    private func recover(_ item: AVPlayerItem, kind: PlaybackStallKind) {
+        guard !closing, player.currentItem === item, recoveryItem !== item else { return }
+        recoveryItem = item
+        if preparing || source?.waitingForChange == true && preparation == nil { preemptRequested = true; source?.interruptChange() }
+        Task { [weak self] in
+            guard let self else { return }
+            while let current = self.operation, !self.closing { await current.value }
+            guard !self.closing, self.player.currentItem === item else { return }
+            await self.run(.recover(item, kind))
         }
     }
 
-    private func rendererFailed(_ item: AVPlayerItem) {
-        guard !closing, player.currentItem === item else { return }
-        if case .direct(let direct)? = playback {
-            let session = direct.start.sessionId
-            Task { await self.run(.restartDirect(session: session)) }
-        } else {
-            failure = item.error?.localizedDescription ?? "Shared playback stopped."
+    private func observeSupply() {
+        guard !closing, let item = player.currentItem else { return }
+        let position = currentPositionMs()
+        if let event = delivery.sampleSharedSupply(position: position, playing: playing && (!busy || preparing),
+                                       status: player.timeControlStatus) {
+            switch event.action {
+            case .nudge: delivery.applyStallRecoveryNudge()
+            case .reopen: recover(item, kind: event.kind)
+            case .none: break
+            }
         }
     }
 
@@ -671,7 +667,10 @@ final class SharedPlayerController: ObservableObject {
                         self.historyFrameObserved = true
                     }
                 }
+                guard !self.closing, self.player.currentItem?.status != .failed else { return }
                 self.lastPositionMs = Int(position)
+                self.source?.publish()
+                self.considerStepDown()
                 self.captions.mediaChanged()
                 self.ticks += 1
                 if self.ticks % 10 == 0 { self.reportProgress() }
@@ -702,8 +701,13 @@ final class SharedPlayerController: ObservableObject {
             // Status belongs to the playback it was read for: a reopen in
             // between makes the answer stale, and direct play has none.
             if case .hls(let started) = media, self?.closing == false {
-                let status = try? await client.status(playback: started)
-                if self?.playback?.sessionId == started.start.response.sessionId { self?.statusSummary = status?.summary }
+                do {
+                    let status = try await client.status(playback: started)
+                    if self?.playback?.sessionId == started.start.response.sessionId { self?.statusSummary = status.summary }
+                } catch let error as ControlTransportError where self?.playback?.sessionId == started.start.response.sessionId {
+                    if case .ended = SharedControlChannel.classify(error) { self?.recoveryExhausted() }
+                    else if error.code == "sharing_source_reconnecting" { self?.reconnecting = true }
+                } catch {}
             }
             self?.progressTask = nil
         }
@@ -718,8 +722,9 @@ final class SharedPlayerController: ObservableObject {
         captions.retire()
         player.pause(); playing = false
         if let timeObserver { player.removeTimeObserver(timeObserver); self.timeObserver = nil }
-        for observer in itemObservers { NotificationCenter.default.removeObserver(observer) }
-        itemObservers = []; statusObservation = nil
+        source?.stop()
+        source = nil
+        delivery.detachShared()
         if let authorizationObserver { Session.shared.removeAuthorizationObserver(authorizationObserver); self.authorizationObserver = nil }
         operation?.cancel()
         let cleanup = Task { @MainActor in await self.finishStop(watched: watched) }
@@ -775,14 +780,16 @@ final class SharedPlayerController: ObservableObject {
 extension SharedPlayerController {
     func prepareChange(_ change: SharedDirectedChange, selection: SharedPlaybackJSON, frozen: SharedPlaybackJSON,
                        playback started: SharedStartedPlayback, client: SharedDecisionClient) async throws {
+        guard let source else { return }
         preparing = true
+        defer { source.restore() }
         defer { preparing = false; preparedFallbackOwed = false; preparedSwapped = false }
         // B records a session's first exchange as the ask it was started for
         // and stages only a different one, so a silent session states its own
         // ask before the change.
-        if channel?.sequence == 0 {
+        if !source.established {
             let (_, first, _) = try await send(selection: frozen, playback: started, client: client)
-            if case .ended = first { await reopen(at: currentPositionMs(), change: change, play: playing); return }
+            guard SharedPreparedHandoff.settled(first) else { return }
         }
         var (sequence, outcome, sentAt) = try await send(selection: selection, playback: started, client: client)
         var wait = PreparedOfferWait(tappedAtMs: PlaybackControlSession.monotonicMs(), floorSequence: sequence)
@@ -790,10 +797,11 @@ extension SharedPlayerController {
             // A newer viewer action carries the frozen ask, which withdraws
             // anything B staged for this one.
             if preemptRequested { return }
-            if case .ended = outcome { await reopen(at: currentPositionMs(), change: change, play: playing); return }
+            if case .ended = outcome { return }
             let answer = SharedPreparedHandoff.answer(outcome, sequence: sequence)
             switch wait.observe(answer: answer, nowMs: PlaybackControlSession.monotonicMs()) {
             case .reopen:
+                guard !automatic else { return }
                 await reopen(at: currentPositionMs(), change: change, play: playing)
                 return
             case .keepWaiting(let delay):
@@ -816,64 +824,23 @@ extension SharedPlayerController {
         }
     }
 
-    /// One ordinary exchange on the current channel with no viewer intent,
-    /// with the instant the answered send went out.
     private func send(selection: SharedPlaybackJSON, playback: SharedStartedPlayback,
-                      client: SharedDecisionClient) async throws -> (Int, SharedControlOutcome, ContinuousClock.Instant) {
-        guard var channel else { throw APIError.badURL }
-        await paceExchange()
-        let request = try channel.request(nil, sample: sample(), selection: selection)
-        self.channel = channel
-        let answered = try await timedExchange(request, playback: playback, channel: channel, client: client)
-        return (request.sequence, answered.outcome, answered.sentAt)
+                      client: SharedDecisionClient) async throws -> SharedControlSource.Answer {
+        guard let source, self.playback?.sessionId == playback.start.response.sessionId else { throw CancellationError() }
+        return try await source.exchange(selection)
     }
 
-    /// B refuses exchanges closer than 250 ms; a preparation's own sequence of
-    /// exchanges keeps clear of that rather than earning a 429.
-    private func paceExchange() async {
-        let wait = lastExchangeMs + 300 - PlaybackControlSession.monotonicMs()
-        if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000) }
-    }
-
-    /// One acknowledgement on the predecessor's channel, on its own ordered
-    /// sequence. B answers an acknowledgement exchange byte-identically on a
-    /// replay, so a lost or deferred answer resends the same bytes, at most
-    /// three sends in all.
     private func acknowledge(_ acknowledgement: ActionAcknowledgement, selection: SharedPlaybackJSON,
                              playback: SharedStartedPlayback, client: SharedDecisionClient) async throws -> SharedControlOutcome {
         try await timedAcknowledge(acknowledgement, selection: selection, playback: playback, client: client).outcome
     }
 
-    /// The same, with the instant the answered send went out. A progress
-    /// report's answer can carry the live staging's `prepare` again with a
-    /// freshly rendered `expires_in_ms`; the coordinator needs both to apply
-    /// the same-action shortening rule.
     private func timedAcknowledge(_ acknowledgement: ActionAcknowledgement, selection: SharedPlaybackJSON,
                                   playback: SharedStartedPlayback,
-                                  client: SharedDecisionClient) async throws -> (outcome: SharedControlOutcome, sentAt: ContinuousClock.Instant) {
-        var sentAt = ContinuousClock.now
-        guard var channel else { return (.refused, sentAt) }
-        await paceExchange()
-        let request = try channel.request(nil, sample: sample(), selection: selection, acknowledgement: acknowledgement)
-        self.channel = channel
-        var outcome = SharedControlOutcome.refused
-        for attempt in 0..<3 {
-            if attempt > 0, case .retry(let delay) = outcome { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
-            sentAt = ContinuousClock.now
-            outcome = try await client.control(playback: playback, channel: channel, request: request)
-            lastExchangeMs = PlaybackControlSession.monotonicMs()
-            guard case .retry = outcome else { break }
-        }
-        return (outcome, sentAt)
-    }
-
-    /// B offered a successor this player did not ask for. It is settled
-    /// `aborted` at once so B frees its slots instead of holding them to the
-    /// deadline.
-    func abortUnwanted(_ offer: SharedPreparedOffer, playback: SharedStartedPlayback, client: SharedDecisionClient) async {
-        guard let plan, let selection = try? plan.frozenControlSelection() else { return }
-        _ = try? await acknowledge(ActionAcknowledgement(actionId: offer.action.actionId, state: .aborted),
-                                   selection: selection, playback: playback, client: client)
+                                  client: SharedDecisionClient) async throws -> SharedControlSource.Answer {
+        guard let source, self.playback?.sessionId == playback.start.response.sessionId else { throw CancellationError() }
+        let remaining = preparation?.sharedRemainingMs(fallback: PreparedOfferWait.boundMs, exposed: acknowledgement.state.isTerminal)
+        return try await source.exchange(selection, ack: acknowledgement, boundMs: remaining ?? PreparedOfferWait.boundMs)
     }
 
     private func prime(_ offer: SharedPreparedOffer, sentAt: ContinuousClock.Instant, change: SharedDirectedChange,
@@ -888,7 +855,7 @@ extension SharedPlayerController {
         catch {
             _ = try await acknowledge(ActionAcknowledgement(actionId: offer.action.actionId, state: .failed),
                                       selection: selection, playback: started, client: client)
-            await reopen(at: currentPositionMs(), change: change, play: playing)
+            if !automatic { await reopen(at: currentPositionMs(), change: change, play: playing) }
             return
         }
         preparedAdoption = adoption
@@ -903,14 +870,13 @@ extension SharedPlayerController {
             // clock before it is dispatched, including the first after a wake.
             if coordinator.expireIfDeadlineElapsed() { break }
             guard let item = preparedItem else { coordinator.abandon(.failed); break }
-            if item.status == .failed || coordinator.readinessBoundElapsed() { coordinator.abandon(.failed); break }
+            if item.status == .failed || coordinator.sharedRemainingMs() == 0 { coordinator.abandon(.failed); break }
             if item.status == .readyToPlay {
                 coordinator.successorIsMetadataReady()
                 if preparedSeekPending {
                     // Issued once, and only once the item can honour it.
                     preparedSeekPending = false
-                    let remaining = min(PreparedReplacementBounds.alignmentMs, coordinator.readinessRemainingMs() ?? 0,
-                                        coordinator.reversibleDeadlineRemainingMs() ?? .max)
+                    let remaining = coordinator.sharedRemainingMs()
                     guard await alignPrepared(item, to: preparedTimeline.itemPositionMs(filmPositionMs: preparedFilmPositionMs), boundMs: remaining) else {
                         if preemptRequested || closing || Task.isCancelled {
                             coordinator.abandonWithoutFallback(.aborted)
@@ -929,8 +895,8 @@ extension SharedPlayerController {
                     break
                 }
             }
-            // Progress states are optional and each costs an exchange: at most
-            // one a second, and a lost one is not resent.
+            // Queue at most one progress state a second. The ordered
+            // reporter owns a lost exchange until it is answered.
             if let ack = coordinator.pendingAcknowledgement, !ack.state.isTerminal,
                PlaybackControlSession.monotonicMs() - lastProgressMs >= 1_000 {
                 let answered = try await timedAcknowledge(ack, selection: selection, playback: started, client: client)
@@ -960,7 +926,7 @@ extension SharedPlayerController {
             preparedFallbackOwed = true
         }
         preparedAdoption = nil
-        if preparedFallbackOwed { await reopen(at: currentPositionMs(), change: change, play: playing) }
+        if preparedFallbackOwed && (!automatic || preparedSwapped) { await reopen(at: currentPositionMs(), change: change, play: playing) }
     }
 
     /// The committed successor becomes this player's session: its own B tuple
@@ -979,7 +945,10 @@ extension SharedPlayerController {
         if let client { configureCaptions(adoption.plan,client:client) }
         // The prepared commit already proved its successor frame.
         historyFrameObserved = true; historyOutput = nil
-        statusSummary = nil; sessionEnded = false; restartAllowance = true
+        statusSummary = nil
+        reconnecting = false
+        steppedDown = automatic
+        do { try beginReporting() } catch { recoveryExhausted() }
     }
 
     private func preparedBufferedThroughMs(_ item: AVPlayerItem) -> Int? {
@@ -1027,9 +996,13 @@ extension SharedPlayerController {
         return landed ?? false
     }
 
+    private func sharedSwitchRemaining() -> Int {
+        preparation?.sharedRemainingMs(fallback: PreparedReplacementBounds.alignmentMs) ?? 0
+    }
+
     /// Wall clock at the successor's own first frame at or past the switch.
     private func awaitPreparedFirstFrame(_ output: AVPlayerItemVideoOutput, boundaryMs: Int, frameDurationSeconds: Double) async -> Int? {
-        let deadline = ProcessInfo.processInfo.systemUptime + Double(PreparedReplacementBounds.firstFrameMs) / 1_000
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(preparation?.sharedRemainingMs(fallback: PreparedReplacementBounds.firstFrameMs, exposed: true) ?? 0) / 1_000
         while ProcessInfo.processInfo.systemUptime < deadline {
             if Task.isCancelled || closing { return nil }
             let itemTime = output.itemTime(forHostTime: ProcessInfo.processInfo.systemUptime)
@@ -1057,6 +1030,7 @@ extension SharedPlayerController: PreparedSuccessorHost {
               adoption.playback.start.response.sessionId == action.sessionId,
               let url = try? client.playlistURL(playback: adoption.playback) else { return false }
         let item = ServerTrust.playerItem(url: url)
+        PlayerController.configureBuffering(item, growingHLS: adoption.playback.start.response.vod != true)
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
         item.add(output)
         let successor = AVPlayer(playerItem: item)
@@ -1098,7 +1072,7 @@ extension SharedPlayerController: PreparedSuccessorHost {
         let rendezvous = PreparedCommitRendezvous.plan(stagedFilmPositionMs: preparedFilmPositionMs,
                                                        incumbentFilmPositionMs: currentPositionMs(), mediaOriginMs: preparedTimeline.mediaOriginMs,
                                                        leadMs: Int(min(16, rate) * Double(leadWallMs)))
-        guard let cadence = await preparedDecodedFrameDuration(of: item, boundMs: PreparedReplacementBounds.alignmentMs,
+        guard let cadence = await preparedDecodedFrameDuration(of: item, boundMs: sharedSwitchRemaining(),
                 targetItemSeconds: Double(rendezvous.itemPositionMs) / 1000),
               !closing, playing, preparedItem === item, preparedPlayer === successor else { return .refused }
         guard cadence.covers(itemPositionMs: rendezvous.itemPositionMs) else { return .refused }
@@ -1109,8 +1083,8 @@ extension SharedPlayerController: PreparedSuccessorHost {
         // than each taking a full `alignmentMs`: a third suspension would
         // routinely carry the incumbent past the point (review 3 S5).
         let alignmentDeadlineMs = Int(ProcessInfo.processInfo.systemUptime * 1_000)
-            + PreparedReplacementBounds.alignmentMs
-        guard await alignPrepared(item, to: rendezvous.itemPositionMs), !closing,
+            + sharedSwitchRemaining()
+        guard await alignPrepared(item, to: rendezvous.itemPositionMs, boundMs: sharedSwitchRemaining()), !closing,
               preparedItem === item, preparedPlayer === successor else {
             discardPreparedSuccessor()
             return PreparedCommitRendezvous.outcomeWhenAlignmentCannotLand
@@ -1132,7 +1106,7 @@ extension SharedPlayerController: PreparedSuccessorHost {
         // The parked successor waits at the switch point for the incumbent,
         // so the swap neither skips nor repeats film.
         guard await awaitSharedRendezvous(rendezvous, frameDurationSeconds: frameDurationSeconds,
-                                          boundMs: leadWallMs + PreparedReplacementBounds.alignmentMs),
+                                          boundMs: min(leadWallMs + PreparedReplacementBounds.alignmentMs, sharedSwitchRemaining())),
               !closing, playing, preparedItem === item, preparedPlayer === successor else {
             discardPreparedSuccessor()
             return PreparedCommitRendezvous.outcomeWhenAlignmentCannotLand
@@ -1147,9 +1121,8 @@ extension SharedPlayerController: PreparedSuccessorHost {
         successor.replaceCurrentItem(with: nil)
         guard successor.currentItem == nil else { discardPreparedSuccessor(); return .refused }
         preparedPlayer = nil; preparedItem = nil; preparedOutput = nil
-        observe(item)
-        player.replaceCurrentItem(with: item)
         timeline = preparedTimeline
+        install(item, at: rendezvous.filmPositionMs)
         // Cue times are source times: the window maps them by the new origin.
         captions.mediaChanged()
         preparedSwapped = true

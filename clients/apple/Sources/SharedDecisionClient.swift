@@ -150,6 +150,17 @@ struct SharedDecisionClient {
     /// classified from B's closed body; nothing here adopts another owner.
     func control(playback: SharedStartedPlayback, channel: SharedControlChannel,
                  request control: SharedControlRequest) async throws -> SharedControlOutcome {
+        do {
+            return try await report(playback: playback, channel: channel, request: control).outcome
+        } catch let failure as ControlTransportError {
+            return SharedControlChannel.classify(failure)
+        }
+    }
+
+    /// Keep both the normal reporter's validated response and the shared
+    /// successor bootstrap from the same bytes. B never changes owner.
+    func report(playback: SharedStartedPlayback, channel: SharedControlChannel,
+                request control: SharedControlRequest) async throws -> (response: ControlResponse, outcome: SharedControlOutcome) {
         _ = try playlistURL(playback: playback)
         guard channel.sessionId == playback.start.response.sessionId, control.generation == channel.generation,
               control.controlEpoch == channel.controlEpoch, control.clientInstanceId == channel.clientInstanceId,
@@ -159,17 +170,19 @@ struct SharedDecisionClient {
         let response: SharedDecisionHTTPResponse
         do {
             response = try await SharedDecisionReadOperation(request: request, configuration: configuration,
-                statuses: [200, 400, 409, 410, 422, 425, 429, 503], maxBytes: 16_384, allowEmpty: true) {
+                statuses: [200, 400, 404, 409, 410, 422, 425, 429, 503], maxBytes: 16_384, allowEmpty: true) {
                 _ = try playlistURL(playback: playback)
             }.readResponse()
+        } catch APIError.http(let status) {
+            throw ControlTransportError(status: status, code: nil)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError {
-            return SharedControlChannel.classify(ControlTransportError(status: nil, code: nil, canceled: error.code == .cancelled))
+            throw ControlTransportError(status: nil, code: nil, canceled: error.code == .cancelled)
         }
         try requireCurrent(); try Task.checkCancellation()
         guard response.status == 200 else {
-            return SharedControlChannel.classify(PlaybackControlTransport.failure(status: response.status, body: response.data))
+            throw response.controlFailure
         }
         let answer: ControlResponse
         do { answer = try PlaybackControl.decoder.decode(ControlResponse.self, from: response.data) }
@@ -178,7 +191,7 @@ struct SharedDecisionClient {
         // successor's control bootstrap the Local action type does not model.
         let offer = answer.action.type == PlaybackControl.prepareActionType && channel.prepares
             ? try SharedPreparedOffer.decode(answer.action, raw: response.data, predecessor: channel.sessionId) : nil
-        return try channel.accept(answer, offer: offer, for: control)
+        return (answer, try channel.accept(answer, offer: offer, for: control))
     }
     func playlistURL(playback: SharedStartedPlayback) throws -> URL {
         try requireCurrent(); _ = try playback.start.validated(playback.context)
@@ -193,11 +206,18 @@ struct SharedDecisionClient {
         guard let url = URL(string: origin + "/api/v1/hls/\(playback.start.response.sessionId)/status") else { throw APIError.badURL }
         var request = URLRequest(url: url); request.timeoutInterval = 10
         try authorize(&request)
-        let data = try await SharedDecisionReadOperation(request: request, configuration: configuration, maxBytes: 65_536) {
-            _ = try playlistURL(playback: playback)
-        }.read()
+        let response: SharedDecisionHTTPResponse
+        do {
+            response = try await SharedDecisionReadOperation(request: request, configuration: configuration,
+                statuses: [200, 404, 410, 429, 503], maxBytes: 65_536, allowEmpty: true) {
+                _ = try playlistURL(playback: playback)
+            }.readResponse()
+        } catch APIError.http(let status) {
+            throw ControlTransportError(status: status, code: nil)
+        }
         try requireCurrent()
-        return try SharedPlaybackStatus.decode(data, playback: playback)
+        guard response.status == 200 else { throw response.controlFailure }
+        return try SharedPlaybackStatus.decode(response.data, playback: playback)
     }
     /// Best-effort B End. A successful HTTP reply is never physical settlement
     /// evidence; the server's actual owner retains that obligation.
@@ -343,7 +363,15 @@ struct SharedDecisionClient {
     }
 }
 
-private struct SharedDecisionHTTPResponse { let data: Data; let status: Int }
+private struct SharedDecisionHTTPResponse {
+    let data: Data
+    let status: Int
+    let retryAfter: String?
+
+    var controlFailure: ControlTransportError {
+        PlaybackControlTransport.failure(status: status, body: data, retryAfterHeader: retryAfter)
+    }
+}
 
 /// B's typed refusal on a shared decision or Start, kept instead of being
 /// reduced to "Server returned N". B writes these sentences itself (a
@@ -442,6 +470,7 @@ private final class SharedDecisionReadOperation: NSObject, URLSessionDataDelegat
     private var refusalStatus: Int?
     /// The answer's status, accepted or not; 0 until one arrives.
     private var responseStatus = 0
+    private var retryAfter: String?
     /// Records a decision or Start, whose transport this is. The answer itself
     /// is recorded, so one this client cannot use never reads as no answer.
     private let observed: DiagnosticRequest?
@@ -503,7 +532,12 @@ private final class SharedDecisionReadOperation: NSObject, URLSessionDataDelegat
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        if let status = (response as? HTTPURLResponse)?.statusCode { lock.lock(); responseStatus = status; lock.unlock() }
+        if let http = response as? HTTPURLResponse {
+            lock.lock()
+            responseStatus = http.statusCode
+            retryAfter = http.value(forHTTPHeaderField: "Retry-After")
+            lock.unlock()
+        }
         do {
             try current()
             guard let response = response as? HTTPURLResponse, response.url == request.url else { throw APIError.badURL }
@@ -536,7 +570,7 @@ private final class SharedDecisionReadOperation: NSObject, URLSessionDataDelegat
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error { finish(.failure(error)); return }
         do { try current() } catch { finish(.failure(error)); return }
-        lock.lock(); let result = SharedDecisionHTTPResponse(data: data, status: responseStatus); let valid = allowEmpty || !data.isEmpty
+        lock.lock(); let result = SharedDecisionHTTPResponse(data: data, status: responseStatus, retryAfter: retryAfter); let valid = allowEmpty || !data.isEmpty
         let refused = refusalStatus; lock.unlock()
         if let refused { finish(.failure(SharedRefusal.error(status: refused, body: result.data))); return }
         if valid { finish(.success(result)) } else { finish(.failure(APIError.badURL)) }

@@ -1,7 +1,7 @@
 import Foundation
+import os
 
-/// A viewer action on a shared HLS session's current rendition. B accepts it
-/// first; the renderer changes only after that acceptance.
+/// A local transport command. HLS reports its effect to B afterwards.
 enum SharedControlIntent: Equatable {
     case play
     case pause
@@ -14,6 +14,7 @@ struct SharedRendererSample: Equatable {
     var bufferedFromMs: Int?
     var bufferedThroughMs: Int
     var playing: Bool
+    var downloadBps: Int64? = nil
 }
 
 /// The exact control body. `selection` is the frozen raw ask the session was
@@ -92,7 +93,6 @@ struct SharedControlChannel {
     let clientInstanceId: String
     let capabilities: DynamicCapabilities
     let durationMs: Int?
-    private(set) var sequence = 0
 
     init(playback: SharedStartedPlayback, clientInstanceId: String, capabilities: DynamicCapabilities) throws {
         let start = playback.start.response
@@ -112,14 +112,14 @@ struct SharedControlChannel {
     /// Whether this channel takes B's prepared successor.
     var prepares: Bool { capabilities.dualPlayerPreparation }
 
-    /// The next ordered request. `intent` nil is a directed change that keeps
-    /// the current demand. Capabilities ride the first sequence only.
-    mutating func request(_ intent: SharedControlIntent?, sample: SharedRendererSample,
-                          selection: SharedPlaybackJSON,
-                          acknowledgement: ActionAcknowledgement? = nil) throws -> SharedControlRequest {
+    /// The reporter owns sequencing and replay. B's wire format keeps the
+    /// exact raw selection and the narrower list of supported actions.
+    func request(_ intent: SharedControlIntent?, sample: SharedRendererSample,
+                 selection: SharedPlaybackJSON, sequence: Int = 1, advertise: Bool? = nil,
+                 acknowledgement: ActionAcknowledgement? = nil) throws -> SharedControlRequest {
         try SharedPlaybackPlan.validateControlSelection(selection)
         if let acknowledgement { guard prepares, acknowledgement.isValid else { throw APIError.badURL } }
-        guard sequence < 9_007_199_254_740_991 else { throw APIError.badURL }
+        guard (1...9_007_199_254_740_991).contains(sequence) else { throw APIError.badURL }
         let ceiling = durationMs.map { max(0, min($0, PlaybackControl.maximumMediaMs)) } ?? PlaybackControl.maximumMediaMs
         let position = max(0, min(sample.positionMs, ceiling))
         let through = max(position, min(sample.bufferedThroughMs, ceiling))
@@ -133,13 +133,12 @@ struct SharedControlChannel {
         case .seek(let ms)?: render = .seeking; target = max(0, min(ms, ceiling))
         case nil: break
         }
-        sequence += 1
         return SharedControlRequest(
             proto: PlaybackControl.protocolName, generation: generation, controlEpoch: controlEpoch,
             clientInstanceId: clientInstanceId, sequence: sequence, demand: demand,
             positionMs: position, bufferedFromMs: from, bufferedThroughMs: through,
             playbackRate: demand == .active ? 1 : 0, renderState: render, seekTargetMs: target,
-            selection: selection, capabilities: sequence == 1 ? capabilities : nil,
+            selection: selection, capabilities: (advertise ?? (sequence == 1)) ? capabilities : nil,
             acknowledgement: acknowledgement,
             supportedActions: prepares ? Self.preparedActions : Self.supportedActions)
     }
@@ -172,7 +171,10 @@ struct SharedControlChannel {
     static func classify(_ failure: ControlTransportError) -> SharedControlOutcome {
         let delay = max(250, min(failure.retryAfterMs ?? 500, 5_000))
         switch (failure.status, failure.code) {
-        case (410?, _): return .ended
+        case (401?, _), (403?, _), (410?, _): return .ended
+        case (503?, "sharing_source_reconnecting"?):
+            return .retry(afterMs: max(PlaybackControl.minimumExchangeMs,
+                min(failure.retryAfterMs ?? 500, PlaybackControl.maximumExchangeMs)))
         case (425?, "owner_transition"?), (429?, "control_rate_limited"?), (503?, "control_unavailable"?): return .retry(afterMs: delay)
         case (nil, _): return failure.canceled ? .refused : .retry(afterMs: 500)
         default: return .refused
@@ -333,39 +335,18 @@ extension SharedPlaybackPlan {
     }
 }
 
-/// What the player does after one exchange. Pure, so the ordering rule —
-/// the renderer moves only after B accepted — is testable without AVPlayer.
+/// Only changes to the delivered recipe need a Receiver answer.
 enum SharedControlStep: Equatable {
-    /// Apply the viewer's action to the renderer now.
-    case apply
-    /// B lost the session during a pause: pause locally; the next play or
-    /// seek starts fresh at its position.
-    case pauseEnded
-    /// Start a fresh shared session at the action's position.
     case reopen(play: Bool)
-    /// B lost the session and this attachment already used its fresh Start.
-    case ended
-    /// Nothing changes; tell the viewer.
     case refused
 
-    static func after(_ intent: SharedControlIntent, outcome: SharedControlOutcome,
-                      playing: Bool, restartAllowed: Bool) -> Self {
-        switch outcome {
-        case .accepted, .offered: return .apply
-        case .ended:
-            if intent == .pause { return .pauseEnded }
-            return restartAllowed ? .reopen(play: intent == .play || playing) : .ended
-        case .retry, .refused: return .refused
-        }
-    }
-
     /// A directed change never moves the renderer in place: an evaluated
-    /// `none` (or a lost session) reopens; absence or a refusal changes nothing.
+    /// `none` reopens; absence or a refusal changes nothing.
     static func afterChange(_ outcome: SharedControlOutcome, playing: Bool) -> Self {
         switch outcome {
         case .accepted(let preparation): return preparation == "none" ? .reopen(play: playing) : .refused
         case .offered: return .refused
-        case .ended: return .reopen(play: playing)
+        case .ended: return .refused
         case .retry, .refused: return .refused
         }
     }
@@ -513,5 +494,222 @@ extension SharedPlaybackPlan {
               request.playbackId == predecessor.request.playbackId, subject.context == predecessor.subject.context
         else { throw APIError.transport("This Shared successor does not match its player.") }
         self.subject = subject; decision = predecessor.decision; caps = predecessor.caps; self.request = request
+    }
+}
+
+/// The receiver's control channel is an adapter for the same ordered reporter
+/// that drives local titles. Regular snapshots, directed changes and settlement
+/// all occupy one sequence space. Only B can supply the signed successor tuple.
+@MainActor
+final class SharedControlSource {
+    typealias Answer = (sequence: Int, outcome: SharedControlOutcome, sentAt: ContinuousClock.Instant)
+
+    private let channel: SharedControlChannel
+    private let playback: SharedStartedPlayback
+    private let client: SharedDecisionClient
+    private let frozen: SharedPlaybackJSON
+    private let frozenTyped: ClientSelection
+    private let owner: PlaybackControlCaptureOwner
+    private let latest = OSAllocatedUnfairLock<PlaybackControlCapture?>(initialState: nil)
+    private var reporter: PlaybackControlReporter?
+    private var revision = 0
+    private var intent = 0
+    private var selection: SharedPlaybackJSON
+    private var acknowledgement: ActionAcknowledgement?
+    private var sent: SharedControlRequest?
+    private var answer: (Int, SharedControlOutcome)?
+    private var awaiting: AsyncStream<Answer>.Continuation?
+    var waitingForChange: Bool { awaiting != nil }
+    private var seekTarget: Int?
+    private let observe: () -> SharedRendererSample?
+    private let connection: (Bool) -> Void
+    private let terminal: () -> Void
+    private(set) var established = false
+
+    init(channel: SharedControlChannel, playback: SharedStartedPlayback, client: SharedDecisionClient,
+         plan: SharedPlaybackPlan, observe: @escaping () -> SharedRendererSample?,
+         connection: @escaping (Bool) -> Void, terminal: @escaping () -> Void) throws {
+        self.channel = channel
+        self.playback = playback
+        self.client = client
+        self.observe = observe
+        self.connection = connection
+        self.terminal = terminal
+        frozen = try plan.frozenControlSelection()
+        selection = frozen
+        frozenTyped = try PlaybackControl.decoder.decode(ClientSelection.self, from: JSONEncoder().encode(frozen))
+        owner = PlaybackControlCaptureOwner(lifecycleId: channel.clientInstanceId, attachmentGeneration: 1)
+        guard let bootstrap = playback.start.response.control,
+              let reporter = PlaybackControlReporter(
+                bootstrap: bootstrap, clientInstanceId: channel.clientInstanceId, owner: owner,
+                capture: { [latest] in latest.withLock { $0 } },
+                send: { [weak self] path, request in
+                    guard let self else { throw CancellationError() }
+                    return try await self.send(path, request)
+                },
+                sleep: { ms, _ in try await Task.sleep(for: .milliseconds(ms)) },
+                now: { Int(ProcessInfo.processInfo.systemUptime * 1_000) },
+                onExchange: { [weak self] exchange in
+                    Task { @MainActor in self?.received(exchange) }
+                }) else { throw APIError.badURL }
+        self.reporter = reporter
+        publish()
+        Task { await reporter.start() }
+    }
+
+    func stop() {
+        awaiting?.finish()
+        awaiting = nil
+        latest.withLock { $0 = nil }
+        if let reporter { Task { await reporter.stop() } }
+        reporter = nil
+    }
+
+    func transportChanged(_ command: SharedControlIntent) {
+        if case .seek(let target) = command { seekTarget = max(0, target) }
+        else { seekTarget = nil }
+        intent += 1
+        publish(urgent: true)
+    }
+
+    func publish(urgent: Bool = false) {
+        guard let reporter, let sample = observe() else { return }
+        let typed: ClientSelection
+        if selection == frozen { typed = frozenTyped }
+        else {
+            guard let changed = try? PlaybackControl.decoder.decode(ClientSelection.self, from: JSONEncoder().encode(selection))
+            else { return }
+            typed = changed
+        }
+        let ceiling = channel.durationMs ?? PlaybackControl.maximumMediaMs
+        let position = min(ceiling, max(0, sample.positionMs))
+        let snapshot = PlaybackControlSnapshot(
+            demand: sample.playing ? .active : .hold, positionMs: position,
+            bufferedFromMs: sample.bufferedFromMs.map { min(position, $0) },
+            bufferedThroughMs: max(position, min(ceiling, sample.bufferedThroughMs)),
+            playbackRate: sample.playing ? 1 : 0, renderState: seekTarget == nil ? .rendering : .seeking,
+            seekTargetMs: seekTarget.map { min(ceiling, $0) }, observedDownloadBps: sample.downloadBps,
+            selection: typed, capabilities: channel.capabilities, observation: nil, acknowledgement: acknowledgement)
+        guard snapshot.isValid else { awaiting?.finish(); return }
+        revision += 1
+        let capture = PlaybackControlCapture(snapshot: snapshot, intentGeneration: intent, owner: owner, sourceRevision: revision)
+        latest.withLock { $0 = capture }
+        if urgent { Task { await reporter.notifyUrgently(capture) } }
+    }
+
+    /// The one operation owner waits for its own answer, never a heartbeat
+    /// already in flight or the replay of an earlier request.
+    func exchange(_ selection: SharedPlaybackJSON, ack: ActionAcknowledgement? = nil,
+                  boundMs: Int = PreparedOfferWait.boundMs) async throws -> Answer {
+        guard let reporter, !(await reporter.stopped), self.reporter === reporter, awaiting == nil else { throw CancellationError() }
+        try SharedPlaybackPlan.validateControlSelection(selection)
+        self.selection = selection
+        acknowledgement = ack
+        intent += 1
+        let (answers, continuation) = AsyncStream<Answer>.makeStream()
+        awaiting = continuation
+        // Bound only the viewer's wait. The reporter retains its immutable
+        // replay and pacing if the connection outlives this preparation.
+        let expiry = Task {
+            do { try await Task.sleep(for: .milliseconds(max(0, boundMs))) }
+            catch { return }
+            continuation.finish()
+        }
+        defer {
+            expiry.cancel()
+            continuation.finish()
+            awaiting = nil
+            acknowledgement = nil
+            publish()
+        }
+        publish(urgent: true)
+        for await answer in answers { return answer }
+        if !Task.isCancelled, self.reporter != nil, self.selection == selection {
+            throw URLError(.timedOut)
+        }
+        throw CancellationError()
+    }
+
+    func interruptChange() {
+        awaiting?.finish()
+        selection = frozen
+        acknowledgement = nil
+    }
+
+    func restore() {
+        selection = frozen
+        acknowledgement = nil
+        intent += 1
+        publish(urgent: true)
+    }
+
+    /// Use the captured ask, including when an older command reaches the
+    /// sender after a newer viewer action. Never relabel a queued snapshot.
+    private func wireSelection(_ captured: ClientSelection) throws -> SharedPlaybackJSON {
+        if captured == frozenTyped { return frozen }
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        var fields = try JSONDecoder().decode(SharedPlaybackJSON.self, from: encoder.encode(captured)).object ?? [:]
+        if captured.audioTrack == nil { fields["audio_track"] = .null }
+        if captured.quality == frozenTyped.quality { fields["quality"] = frozen.object?["quality"] }
+        let value = SharedPlaybackJSON.object(fields)
+        try SharedPlaybackPlan.validateControlSelection(value)
+        return value
+    }
+
+    private func send(_ path: String, _ request: ControlRequest) async throws -> ControlResponse {
+        guard reporter != nil, path == channel.path else { throw CancellationError() }
+        let wire: SharedControlRequest
+        if let sent, sent.sequence == request.sequence {
+            wire = sent
+        } else {
+            // Auto may carry a raw height, and audio_track:null is significant.
+            // Local's typed selection alone cannot round-trip those two fields.
+            let sample = SharedRendererSample(positionMs: request.positionMs,
+                bufferedFromMs: request.bufferedFromMs, bufferedThroughMs: request.bufferedThroughMs,
+                playing: request.demand == .active, downloadBps: request.observedDownloadBps)
+            wire = try channel.request(request.seekTargetMs.map { .seek(targetMs: $0) }, sample: sample,
+                selection: wireSelection(request.selection), sequence: request.sequence,
+                advertise: request.capabilities != nil, acknowledgement: request.acknowledgement)
+            sent = wire
+        }
+        do {
+            let result = try await client.report(playback: playback, channel: channel, request: wire)
+            guard reporter != nil else { throw CancellationError() }
+            answer = (request.sequence, result.outcome)
+            return result.response
+        } catch let failure as ControlTransportError {
+            guard reporter != nil else { throw CancellationError() }
+            let outcome = SharedControlChannel.classify(failure)
+            answer = (request.sequence, outcome)
+            if case .ended = outcome { terminal(); throw failure }
+            if failure.code == "sharing_source_reconnecting" { connection(true) }
+            // B owns the tuple permanently. Never let the local reporter
+            // adopt a Source owner or retire the cadence on a refused change.
+            if case .retry(let delay) = outcome {
+                throw ControlTransportError(status: 503, code: "control_unavailable", retryAfterMs: delay)
+            }
+            // A refusal is definitive for this particular ask, not for
+            // the media. Surface it to the caller, never adopt another B.
+            throw ControlAskDeclined()
+        }
+    }
+
+    private func received(_ exchange: PlaybackControlReporter.Exchange) {
+        guard reporter != nil else { return }
+        let seq = exchange.request.sequence
+        let outcome = answer.flatMap { $0.0 == seq ? $0.1 : nil } ?? .refused
+        if exchange.response != nil {
+            established = true
+            connection(false)
+            if case .ended = outcome { terminal(); return }
+        }
+        if exchange.failure?.hasPrefix("protocol:") == true { awaiting?.finish(); return }
+        // A lost reply belongs to the reporter. It replays the exact bytes
+        // and honours Retry-After before signalling completion to this ask.
+        if exchange.response == nil, exchange.failure != "declined" { return }
+        guard exchange.intentGeneration == intent else { return }
+        if exchange.response != nil, seekTarget != nil { seekTarget = nil; publish() }
+        awaiting?.yield((seq, outcome, exchange.sentAt))
     }
 }

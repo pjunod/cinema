@@ -6478,7 +6478,7 @@ final class PlayerController: ObservableObject {
     /// both kinds reconnect the exact delivery. Actual item failures remain
     /// the sole owner of the codec/HDR compatibility ladder. This restores the
     /// in-player equivalent of closing and reopening a title.
-    private func startPlaybackRecoveryMonitor() {
+    private func startPlaybackRecoveryMonitor(sampleShared: (() -> Void)? = nil) {
         recoveryTask?.cancel()
         recoveryTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -6497,6 +6497,10 @@ final class PlayerController: ObservableObject {
                     try? await Task.sleep(for: .milliseconds(sleepMs))
                 }
                 guard !Task.isCancelled, let self else { return }
+                if let sampleShared {
+                    sampleShared()
+                    continue
+                }
                 let shouldMonitor = self.started
                     && self.wantsPlayback
                     && !self.systemPaused
@@ -6636,21 +6640,13 @@ final class PlayerController: ObservableObject {
         }
         await selectAutoStallRecoveryCandidate(attempt: stallAttempt, deadline: deferralDeadline)
         guard attemptStillCurrent(stallAttempt, fence: .stallCandidateReturn), started, stallRecoveryStillEligible else { return }
-        var decision = sameDeliveryStallRecovery.next(for: event.kind)
         #if os(iOS)
         let hasOfflineAsset = offlineAssetURL != nil
         #else
         let hasOfflineAsset = false
         #endif
         let transport = Self.recoveryTransport(hasOfflineAsset: hasOfflineAsset)
-        stallReopenBudget.observedStall(at: event.positionMs)
-        decision = Self.boundedStallRecoveryDecision(
-            decision,
-            transport: transport,
-            budgetAllowsAnotherAttempt: stallReopenBudget.allowsAnotherAttempt,
-            kind: event.kind,
-            reopenStorm: &recoveryReopenBudget
-        )
+        let decision = deliveryRecovery(for: event.kind, at: event.positionMs, transport: transport)
         reportPlaybackStall(event, outcome: decision.outcome)
         switch decision {
         case .reopen:
@@ -8553,8 +8549,8 @@ final class PlayerController: ObservableObject {
         lastItemFailureDetail = nil
     }
 
-    func installItemObserver(for item: AVPlayerItem) {
-        installAutoTransferMetrics(for: item)
+    func installItemObserver(for item: AVPlayerItem, sharedEvent: ((PlayerItemEvent) -> Void)? = nil) {
+        if sharedEvent == nil { installAutoTransferMetrics(for: item) }
         let observer = AVPlayerItemObserver(item: item, player: player)
         itemObserver = observer
         itemEventTask = Task { @MainActor [weak self, weak observer] in
@@ -8562,6 +8558,10 @@ final class PlayerController: ObservableObject {
             for await event in observer.events {
                 guard let self, self.itemObserver === observer,
                       self.player.currentItem === item else { return }
+                if let sharedEvent {
+                    sharedEvent(event)
+                    continue
+                }
                 switch event {
                 case .status(.failed):
                     await self.runItemRecovery { await self.handleItemFailure(item) }
@@ -13377,5 +13377,63 @@ extension PlayerController: PreparedSuccessorHost {
                                                   detail: seam.outcome, session_id: session,
                                                   prepared_seam: seam))
         }
+    }
+}
+
+// MARK: - Shared media on the local renderer
+
+extension PlayerController {
+    /// The source supplies film positions, title-end semantics and the
+    /// authenticated reopen. The player retains the same observer, watchdog
+    /// and bounded recovery state across item replacements as a local title.
+    func attachShared(_ item: AVPlayerItem, position: Int, growing: Bool,
+                      poll: @escaping () -> Void, onEnd: @escaping () -> Void, onFailure: @escaping () -> Void) {
+        detachShared()
+        Self.configureBuffering(item, growingHLS: growing)
+        attachmentRecovery.opened(at: position)
+        installItemObserver(for: item) { event in
+            switch event {
+            case .playedToEnd: onEnd()
+            case .status(.failed), .failedToPlayToEnd: onFailure()
+            default: break
+            }
+        }
+        player.replaceCurrentItem(with: item)
+        startPlaybackRecoveryMonitor(sampleShared: poll)
+    }
+
+    func detachShared() {
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        retireItemObserver()
+        playbackRecoveryMonitor.reset()
+    }
+
+    func setSharedPlaying(_ playing: Bool) {
+        if playing { applyStallRecoveryNudge() }
+        else { player.pause(); playbackRecoveryMonitor.reset() }
+    }
+
+    func sampleSharedSupply(position: Int, playing: Bool, status: AVPlayer.TimeControlStatus,
+                            now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> PlaybackStallEvent? {
+        if status == .playing {
+            observeAttachmentPlayback(positionMs: position, playing: playing)
+            if attachmentRecovery.establishedPlayback { sameDeliveryStallRecovery.reset() }
+        }
+        return playbackRecoveryMonitor.sample(positionMs: position, timeControlStatus: status, shouldMonitor: playing,
+                                              establishedPlayback: attachmentRecovery.establishedPlayback, observedAt: now)
+    }
+
+    func deliveryRecovery(for kind: PlaybackStallKind, at position: Int,
+                          transport: SameDeliveryRecoveryTransport = .serverSession) -> SameDeliveryStallRecoveryDecision {
+        stallReopenBudget.observedStall(at: position)
+        return Self.boundedStallRecoveryDecision(
+            sameDeliveryStallRecovery.next(for: kind), transport: transport,
+            budgetAllowsAnotherAttempt: stallReopenBudget.allowsAnotherAttempt,
+            kind: kind, reopenStorm: &recoveryReopenBudget)
+    }
+
+    func resolvedSharedReopen(at position: Int) {
+        stallReopenBudget.resolved(height: nil, previousHeight: nil, at: position)
     }
 }

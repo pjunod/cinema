@@ -117,7 +117,7 @@ enum EncoreSharedPhase: Equatable {
     case over
 
     static func resolve(ended: Bool, retrying: Bool, failed: Bool, waitsForPlay: Bool, planned: Bool,
-                        started: Bool, attached: Bool, lost: Bool, dry: Bool = false) -> EncoreSharedPhase {
+                        started: Bool, attached: Bool, lost: Bool) -> EncoreSharedPhase {
         if ended { return .over }
         if retrying { return .starting }
         if failed { return .failed }
@@ -126,8 +126,8 @@ enum EncoreSharedPhase: Equatable {
         // A sign-out or another owner released the session: nothing plays, and
         // the viewer is told so instead of being left on a black picture.
         // A natural end releases it too, a moment before it says so.
-        // The player itself waits for ever for a server that has gone.
-        return attached ? (dry ? .failed : .playing) : lost ? .failed : .over
+        // Only the controller can exhaust the local recovery budget.
+        return attached ? .playing : lost ? .failed : .over
     }
 }
 
@@ -197,7 +197,7 @@ enum EncoreSharedWords {
     }
 
     static func failure(server: String, started: Bool, stillFailing: Bool, positionMs: Int) -> (title: String, detail: String) {
-        let title = stillFailing ? "\(server) is still not answering" : started ? "\(server) stopped answering" : "\(server) did not start this title"
+        let title = stillFailing ? "\(server) is still not answering" : started ? "\(server) stopped responding." : "\(server) did not start this title"
         guard positionMs >= 1000 else { return (title, "You can try again, or close and pick something else.") }
         return (title, "Your place is saved at \(formatTime(positionMs)). You can carry on when it is back.")
     }
@@ -375,6 +375,26 @@ final class EncoreSharedIntents: ObservableObject {
     }
 }
 
+/// Also used above the classic shared controls.
+struct EncoreSharedReconnectBanner: View {
+    let server: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.small).tint(.white)
+            Text("Reconnecting to \(server). Playing from your buffer.")
+                .font(.subheadline).foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 11)
+        .background(Palette.playerChrome.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.16)))
+        .padding(.horizontal, 16).padding(.top, 22)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 /// The shared player on Encore: Apple TV, iPhone and iPad.
 struct EncoreSharedPlayerScreen: View {
     enum Panel: String { case audio, subtitles, quality, more }
@@ -407,9 +427,6 @@ struct EncoreSharedPlayerScreen: View {
     @State private var durationMs = 0
     /// Half seconds in which no picture has come.
     @State private var stalledTicks = 0
-    /// Half a minute without a picture: the viewer is offered a way out. The
-    /// player goes on trying, and the picture takes over again if it comes.
-    private static let dryTicks = 60
     @State private var chromeVisible = true
     @State private var hideGeneration = 0
     @State private var encoreBottomStrip: CGFloat = 0
@@ -448,7 +465,7 @@ struct EncoreSharedPlayerScreen: View {
     }
     private var phase: EncoreSharedPhase {
         .resolve(ended: ended, retrying: retrying, failed: controller.failure != nil && !controller.starting, waitsForPlay: waitsForPlay,
-                 planned: controller.plan != nil, started: started, attached: controller.playback != nil, lost: lost, dry: stalledTicks >= Self.dryTicks)
+                 planned: controller.plan != nil, started: started, attached: controller.playback != nil, lost: lost)
     }
     private var playing: Bool { intents.playTarget ?? controller.playing }
     private var shownMs: Int { intents.seekTarget ?? positionMs }
@@ -576,8 +593,16 @@ struct EncoreSharedPlayerScreen: View {
             .onTapGesture { _ = apply(PlayerInputRouting.route(surface: .touch, state: inputState(), input: .tapSurface), .tapSurface) }
             .accessibilityLabel("Show or hide playback controls")
         #endif
-        if chromeVisible { chrome.transition(.opacity) }
-        if let message = passingMessage { EncorePlayerCapsule(text: message.text, busy: message.busy) }
+        // Give the reconnecting notice its own row. The Close button and
+        // title must remain visible when the viewer brings the controls up.
+        VStack(spacing: 0) {
+            if controller.reconnecting { EncoreSharedReconnectBanner(server: facts.server) }
+            if chromeVisible { chrome.transition(.opacity) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        if !controller.reconnecting, let message = passingMessage {
+            EncorePlayerCapsule(text: message.text, busy: message.busy)
+        }
     }
 
     /// One thing at a time, beside the picture: what was refused, what is
