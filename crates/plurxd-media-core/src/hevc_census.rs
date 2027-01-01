@@ -186,6 +186,88 @@ pub async fn probe_json_for_copy_from(
     answer
 }
 
+/// The detail of the `vod_index_pending` refusal a start gives instead of
+/// waiting for the census. The rolling start that takes over measures the
+/// revision once its first playlist is out.
+pub(crate) const UNMEASURED_AT_START: &str =
+    "the source's HEVC parameter sets are not measured yet; no index exists to wait for";
+
+/// Whether a start goes ahead without a census of this revision: it has no
+/// record, and this node holds no index whose recipe the record would name.
+///
+/// Index work measures before it builds, so an index without a record means
+/// the record was lost; that start measures, to find the index again.
+pub async fn starts_unmeasured(
+    store: &dyn Store,
+    file: &MediaFile,
+    probe_json: Option<&str>,
+) -> Result<bool, StoreError> {
+    if !hevc_census::needs_census(file, probe_json) || transient_at_start(file) {
+        return Ok(false);
+    }
+    Ok(!store
+        .holds_fragment_index_for_source(file.id, file.size, file.mtime)
+        .await?)
+}
+
+/// The stored probe for a playback decision. Only the index lookup reads the
+/// census there, so it is measured only when an index is held.
+pub async fn probe_json_for_decision(
+    store: &dyn Store,
+    file: &MediaFile,
+) -> Result<Option<String>, StoreError> {
+    let probe_json = store.get_file_probe_json(file.id).await?;
+    if starts_unmeasured(store, file, probe_json.as_deref()).await? {
+        return Ok(probe_json);
+    }
+    probe_json_for_copy_from(store, file, probe_json).await
+}
+
+/// Record the census of a revision nobody is waiting on: behind a start that
+/// went ahead without it, or before background work that copies the opening.
+/// One sample at a time, as background work, so it does not compete with the
+/// copy a viewer is watching. Answers whether the revision has a record now.
+///
+/// A run the moment stopped records and remembers nothing: no start waited on
+/// it, and the next one behind a start measures again.
+pub(crate) async fn record_in_background(
+    store: &dyn Store,
+    file: &MediaFile,
+) -> Result<bool, StoreError> {
+    let probe = store.get_file_probe_json(file.id).await?;
+    if !hevc_census::needs_census(file, probe.as_deref()) {
+        return Ok(true);
+    }
+    let lock = {
+        let mut in_flight = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Arc::clone(in_flight.entry(file.id).or_default())
+    };
+    let answer = async {
+        let _measuring = lock.lock().await;
+        let probe = store.get_file_probe_json(file.id).await?;
+        if !hevc_census::needs_census(file, probe.as_deref()) {
+            return Ok(true);
+        }
+        let started = Instant::now();
+        let recorded = match measure_for_index(file).await {
+            Ok(Some(run)) if run.durable() => {
+                record_census(store, file, probe, run.census, started).await?
+            }
+            Ok(_) => probe,
+            Err(reason) => {
+                tracing::debug!(file_id = file.id, %reason, "background census source unavailable");
+                probe
+            }
+        };
+        Ok(!hevc_census::needs_census(file, recorded.as_deref()))
+    }
+    .await;
+    forget_census_lock(file.id, &lock);
+    answer
+}
+
 fn forget_census_lock(file_id: i64, lock: &Arc<tokio::sync::Mutex<()>>) {
     let mut in_flight = IN_FLIGHT
         .lock()
@@ -1859,6 +1941,98 @@ mod tests {
         let mut replaced = file.clone();
         replaced.mtime += 1;
         assert!(hevc_census::needs_census(&replaced, probe.as_deref()));
+    }
+
+    /// A decision for a film nobody indexed does not open it for a census.
+    /// With an index held and the record lost, it measures: the verdict names
+    /// the index to look for.
+    #[tokio::test]
+    async fn a_decision_measures_only_to_find_a_held_index() {
+        use plurx_core::store::{FragmentIndexStore, MediaStore};
+
+        let temp = crate::test_tempdir().expect("tempdir");
+        let (_, changing) = changing_pps_fixture(temp.path());
+        // A revision no other test shares.
+        let mtime = 1_700_000_789_i64;
+        std::fs::File::options()
+            .write(true)
+            .open(&changing)
+            .expect("fixture")
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mtime as u64))
+            .expect("unique mtime");
+        let size = std::fs::metadata(&changing)
+            .expect("fixture metadata")
+            .len() as i64;
+        let (store, file) = census_store(&changing, size, mtime).await;
+
+        let probe = probe_json_for_decision(&store, &file).await.expect("probe");
+        assert!(starts_unmeasured(&store, &file, probe.as_deref())
+            .await
+            .expect("lookup"));
+        let stored = store.get_file_probe_json(file.id).await.expect("probe");
+        assert_eq!(probe, stored);
+        assert!(hevc_census::stored(&file, stored.as_deref()).is_none());
+
+        let index = plurx_core::segplan::FragmentIndex::new(
+            16_000,
+            vec![plurx_core::segplan::IndexRow {
+                dts: 0,
+                first_cto: None,
+                duration: 28_016,
+                bytes: 104_452,
+                video_bytes: 103_836,
+                class: plurx_core::fmp4::CutClass::CleanIdr,
+            }],
+            "abc123",
+            plurx_core::segplan::SourceIdentity::new(size as u64, mtime, "fingerprint"),
+        );
+        store
+            .put_fragment_index(file.id, &index)
+            .await
+            .expect("local index");
+        let probe = probe_json_for_decision(&store, &file).await.expect("probe");
+        assert!(hevc_census::in_band_parameter_sets_vary(
+            &file,
+            probe.as_deref()
+        ));
+        assert!(!starts_unmeasured(&store, &file, probe.as_deref())
+            .await
+            .expect("lookup"));
+    }
+
+    /// The measurement behind a start says whether it left a record, so the
+    /// start's index demand is not filed with an unmeasured recipe.
+    #[tokio::test]
+    async fn a_background_census_answers_whether_it_left_a_record() {
+        use plurx_core::store::MediaStore;
+
+        let temp = crate::test_tempdir().expect("tempdir");
+        let (_, changing) = changing_pps_fixture(temp.path());
+        let mtime = 1_700_000_987_i64;
+        std::fs::File::options()
+            .write(true)
+            .open(&changing)
+            .expect("fixture")
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mtime as u64))
+            .expect("unique mtime");
+        let size = std::fs::metadata(&changing)
+            .expect("fixture metadata")
+            .len() as i64;
+        let (store, file) = census_store(&changing, size, mtime).await;
+
+        let away = temp.path().join("away.mkv");
+        std::fs::rename(&changing, &away).expect("unmount the source");
+        assert!(!record_in_background(&store, &file).await.expect("store"));
+        let probe = store.get_file_probe_json(file.id).await.expect("probe");
+        assert!(hevc_census::stored(&file, probe.as_deref()).is_none());
+
+        std::fs::rename(&away, &changing).expect("the source returns");
+        assert!(record_in_background(&store, &file).await.expect("store"));
+        let probe = store.get_file_probe_json(file.id).await.expect("probe");
+        assert!(hevc_census::in_band_parameter_sets_vary(
+            &file,
+            probe.as_deref()
+        ));
     }
 
     /// A start whose run the moment stopped (an overrun sample, a spent run
