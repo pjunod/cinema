@@ -1,0 +1,8 @@
+# Safari's MSE quality switches were all refused: WebKit's display times differ by seconds between two players.
+[[fixes]]
+id = "web.prepared-switch-display-clock"
+commits = ["8688dfd82e95396707942dbe82df7c12c96be407"]
+source = "crates/plurxd/src/web/player/prepared-replacement.js"
+source_anchor = "const clock=preparedFramesShareDisplayClock(incumbent,target)?\"displayMs\":\"callbackMs\";"
+test = "tests/playback/prepared-frame-rendezvous.test.js"
+test_anchor = "players whose display times are on different clocks still meet and switch"
