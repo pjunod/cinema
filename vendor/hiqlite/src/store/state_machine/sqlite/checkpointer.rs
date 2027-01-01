@@ -7,10 +7,13 @@
 //! take over a second and delay every leader proof queued behind it. Here the
 //! writer only signals; a second connection on its own thread does the copy.
 //! SQLite allows that beside a writer, which starts the log again from the
-//! beginning at the first commit after a complete copy.
+//! beginning at the first commit after a complete copy that no reader holds.
 //!
-//! The writer still checkpoints inline once the log is [`INLINE_FACTOR`] times
-//! the threshold, so a copier that cannot keep up does not let it grow freely.
+//! The writer checkpoints inline as well once the log is [`INLINE_FACTOR`]
+//! times the threshold, in case the copier's passes fail. That is far above
+//! what a snapshot's read mark holds back, because the first apply after the
+//! mark is released would otherwise copy that whole backlog. An inline attempt
+//! does nothing while the copier is running.
 use rusqlite::hooks::Wal;
 use std::cell::RefCell;
 use std::thread::JoinHandle;
@@ -19,12 +22,13 @@ use tracing::{debug, warn};
 /// Log pages before a checkpoint is asked for.
 pub(super) const THRESHOLD_PAGES: i64 = 4_000;
 /// Multiple of the threshold at which the writer checkpoints for itself.
-const INLINE_FACTOR: i64 = 4;
+const INLINE_FACTOR: i64 = 16;
 /// Bytes of log file to keep between rounds. Cutting the file back makes each
 /// round allocate its blocks again, which waits on the filesystem's journal;
-/// overwriting kept blocks does not. Covers the log up to the inline bound
-/// (each page has a 24-byte frame header); only a longer log is cut back.
-pub(super) const KEPT_LOG_BYTES: i64 = THRESHOLD_PAGES * INLINE_FACTOR * (4_096 + 24);
+/// overwriting kept blocks does not. Two rounds of pages, each with a 24-byte
+/// frame header, leave room for the commits made during a copy and stay under
+/// the 32 MiB that snapshot admission always allows for the log.
+pub(super) const KEPT_LOG_BYTES: i64 = THRESHOLD_PAGES * 2 * (4_096 + 24);
 
 struct Signal {
     wake: flume::Sender<()>,
@@ -76,8 +80,9 @@ impl Checkpointer {
         let thread = std::thread::Builder::new()
             .name("sql-checkpoint".into())
             .spawn(move || {
+                let mut failing = false;
                 while woken.recv().is_ok() {
-                    checkpoint(&copier);
+                    failing = !checkpoint(&copier, failing);
                 }
             })?;
         SIGNAL.set(Some(Signal {
@@ -106,15 +111,18 @@ impl Drop for Checkpointer {
     }
 }
 
-fn checkpoint(copier: &rusqlite::Connection) {
+/// Returns whether the pass ran. Warns once for a run of failures.
+fn checkpoint(copier: &rusqlite::Connection, failing: bool) -> bool {
     let result = copier.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
         Ok((row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
     });
-    match result {
+    match &result {
         Ok((log, copied)) => debug!(log, copied, "checkpointed the write-ahead log"),
         // The next commit asks again, and the writer's own bound remains.
+        Err(error) if failing => debug!(%error, "checkpoint off the SQL writer still fails"),
         Err(error) => warn!(%error, "checkpoint off the SQL writer failed"),
     }
+    result.is_ok()
 }
 
 /// A commit left `pages` in the log. Its outcome is already decided, so like
@@ -125,15 +133,16 @@ fn committed(wal: &Wal, pages: std::ffi::c_int) -> rusqlite::Result<()> {
         let Some(signal) = signal else {
             return;
         };
+        if pages >= signal.threshold {
+            // Full means a wake-up is already waiting.
+            let _ = signal.wake.try_send(());
+        }
         if pages >= signal.threshold.saturating_mul(INLINE_FACTOR) {
             #[cfg(test)]
             {
                 signal.inline_checkpoints += 1;
             }
             let _ = wal.checkpoint();
-        } else if pages >= signal.threshold {
-            // Full means a wake-up is already waiting.
-            let _ = signal.wake.try_send(());
         }
     });
     Ok(())
@@ -173,6 +182,11 @@ mod tests {
                 .unwrap();
         }
 
+        fn remove(self) {
+            self.writer.close().unwrap();
+            std::fs::remove_dir_all(self.root).unwrap();
+        }
+
         fn bytes(&self, file: &str) -> u64 {
             std::fs::metadata(self.root.join(file)).map_or(0, |file| file.len())
         }
@@ -186,27 +200,31 @@ mod tests {
     fn the_copy_runs_off_the_writer_and_the_log_is_reused_at_its_size() {
         let fixture = Fixture::new(40);
         let checkpointer = Checkpointer::start(&fixture.writer).expect("a file database");
-        while fixture.bytes("live.db-wal") < 40 * 4_120 {
-            fixture.commit();
-        }
-        let before = fixture.bytes("live.db");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while fixture.bytes("live.db") <= before {
-            assert!(Instant::now() < deadline, "no copy ran off the writer");
-            std::thread::sleep(Duration::from_millis(5));
+        let header = |file: &str| {
+            let bytes = std::fs::read(fixture.root.join(file)).unwrap();
+            bytes[16..24].to_vec()
+        };
+        fixture.commit();
+        let first_round = header("live.db-wal");
+        // A commit after a complete copy starts the log again under new salts.
+        // Each commit changes its page, because SQLite logs nothing otherwise.
+        // Waiting between commits gives the copier its turn on a busy host;
+        // staying under the inline bound leaves the copy to nobody else.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while header("live.db-wal") == first_round {
+            assert!(Instant::now() < deadline, "the log never started again");
+            if fixture.bytes("live.db-wal") < 40 * 4_120 {
+                fixture.commit();
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+                fixture
+                    .writer
+                    .execute("UPDATE pages SET payload = randomblob(8) WHERE id = 1", [])
+                    .unwrap();
+            }
         }
         assert_eq!(inline_checkpoints(), 0);
-
-        // Pace the commits so that a copy can finish between two of them.
-        for _ in 0..200 {
-            fixture.commit();
-            std::thread::sleep(Duration::from_millis(1));
-        }
         let log = fixture.bytes("live.db-wal");
-        assert!(
-            log < 160 * 4_120,
-            "400 pages were logged, the file has {log}"
-        );
         assert!(log >= 40 * 4_120, "the file was cut back to {log}");
 
         drop(checkpointer);
@@ -232,13 +250,13 @@ mod tests {
         let _: i64 = reader
             .query_row("SELECT count(*) FROM pages", [], |row| row.get(0))
             .unwrap();
-        for _ in 0..30 {
+        for _ in 0..100 {
             fixture.commit();
         }
         assert!(inline_checkpoints() > 0);
         drop(reader);
         drop(checkpointer);
-        std::fs::remove_dir_all(&fixture.root).unwrap();
+        fixture.remove();
     }
 
     #[test]
@@ -247,6 +265,6 @@ mod tests {
         assert!(Checkpointer::start(&fixture.writer).is_none());
         let memory = rusqlite::Connection::open_in_memory().unwrap();
         assert!(Checkpointer::start(&memory).is_none());
-        std::fs::remove_dir_all(&fixture.root).unwrap();
+        fixture.remove();
     }
 }

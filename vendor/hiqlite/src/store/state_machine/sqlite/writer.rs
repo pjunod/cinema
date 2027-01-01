@@ -312,7 +312,7 @@ CREATE TABLE IF NOT EXISTS _metadata
         .expect("the writer owns its connection, so installing the update hook succeeds");
         mark.prime_schema_version(schema_version(&conn));
 
-        // Plurx patch 49: no apply waits for a checkpoint.
+        // Plurx patch 49: checkpoints run on their own thread.
         let checkpointer = Checkpointer::start(&conn);
 
         // Set once this image can no longer be trusted (Plurx patch 43).
