@@ -170,6 +170,13 @@ impl StorageRegistry {
                         }
                         let metadata = match tokio::fs::symlink_metadata(entry.path()).await {
                             Ok(metadata) if metadata.is_file() => metadata,
+                            // Names are read in batches, and playback renames and
+                            // evicts its own files meanwhile. A file that is gone
+                            // holds no bytes to charge.
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                inventory.current = Some((directory, entries));
+                                continue;
+                            }
                             _ => {
                                 inventory.blocked = true;
                                 break;
@@ -227,6 +234,8 @@ impl StorageRegistry {
                     // Namespace shape selects what to inventory, never what to delete.
                     let metadata = match tokio::fs::symlink_metadata(entry.path()).await {
                         Ok(metadata) if metadata.is_dir() => metadata,
+                        // Removed since its name was read, as above.
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                         _ => {
                             inventory.blocked = true;
                             break;
@@ -249,6 +258,7 @@ impl StorageRegistry {
                                 entries,
                             ))
                         }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(_) => {
                             inventory.blocked = true;
                             break;

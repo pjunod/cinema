@@ -201,6 +201,37 @@ async fn cancelled_inventory_waiter_cannot_drop_legacy_or_marked_directory_owner
     }
 }
 
+/// The startup inventory runs beside playback, which renames and evicts its own
+/// files. One that goes after its name was read must not close preparation for
+/// the life of the process.
+#[tokio::test]
+async fn a_file_evicted_during_the_startup_inventory_does_not_close_preparation() {
+    let base = crate::test_tempdir().expect("evicted entry");
+    let path = base.path().join("4".repeat(64));
+    tokio::fs::create_dir(&path).await.expect("live dir");
+    for index in 0..2 {
+        tokio::fs::write(path.join(segment_name(index)), vec![0u8; 10]).await.expect("live bytes");
+    }
+    let serve = bare_serve(base.path());
+    let hooks = serve.shared.test_hooks();
+    let first = hooks.inventory_entry.arm("first entry");
+    let inventory = { let serve = Arc::clone(&serve); tokio::spawn(async move {
+        serve.shared.preparation_storage.reconcile(&serve.shared).await;
+    }) };
+    let held = first.reached().await;
+    let second = hooks.inventory_entry.arm("second entry");
+    held.release();
+    // Both names are read by now, and only one file has been looked at.
+    let held = second.reached().await;
+    for index in 0..2 {
+        tokio::fs::remove_file(path.join(segment_name(index))).await.expect("eviction");
+    }
+    held.release();
+    inventory.await.expect("inventory");
+    assert!(serve.shared.retained_artifacts.cold_ready(), "a file that is gone blocks nothing");
+    assert!(super::retained::RetainedArtifactRegistry::reserve_preparation(&serve.shared, 1, 8192).await.is_some());
+}
+
 #[tokio::test]
 async fn malformed_private_marker_blocks_new_preparation_without_synthetic_viewer_pressure() {
     let base = crate::test_tempdir().expect("bad marker");

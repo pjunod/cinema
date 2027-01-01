@@ -1,0 +1,8 @@
+# A save reported back late undid the viewer's last Live TV choice.
+[[fixes]]
+id = "android.live-tv-late-save"
+commits = ["23db8ba8e48f773865908f889b0ce71280036706"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "private class SavedChoice"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/EncoreTouchTest.kt"
+test_anchor = "fun aSaveReportedLateDoesNotUndoTheLastChoice()"
