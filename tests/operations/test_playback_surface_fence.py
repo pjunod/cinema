@@ -382,7 +382,12 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
             # playback menu control and its inline feedback.
             "retainOutput", "retainOutputFailed",
             "selectedAudio", "selectedHeight", "selectedQualityIsOriginal",
-            "selectedSubtitle", "sessionStatus", "stagedSurfacePlayer", "surface",
+            "selectedSubtitle", "sessionStatus", "stagedSurfacePlayer",
+            # Not a surface: the "What was that?" replay in progress (#3378),
+            # behind the pill and the marked span. It names no fault; a stop or
+            # a new session clears it.
+            "subtitleReplay",
+            "surface",
             # Not a second surface: the live wait sentence the view draws
             # INSIDE the one surface, for a wait only (#444). It raises,
             # retires and routes nothing; `PlaybackWaitPresentation.detail`

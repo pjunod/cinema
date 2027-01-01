@@ -30,7 +30,7 @@ test("every surface routes every state and every input to a defined outcome", ()
   const states = Object.keys(contract.states);
   const outcomes = new Set(Object.keys(contract.outcomes));
   assert.ok(states.length >= 7, "the state list lost a state");
-  assert.ok(contract.inputs.length >= 11, "the input list lost an input");
+  assert.ok(contract.inputs.length >= 12, "the input list lost an input");
   for (const surface of Object.keys(contract.surfaces)) {
     const routing = contract.routing[surface];
     assert.ok(routing, `surface ${surface} has no routing table`);
@@ -73,6 +73,27 @@ test("the rulings of 2026-09-02 are encoded, not just narrated", () => {
   for (const state of ["scrub", "menu", "info", "failed"]) {
     for (const surface of Object.keys(contract.routing)) {
       assert.equal(contract.routing[surface][state].idle, "ignore", `${surface}/${state} auto-hides`);
+    }
+  }
+});
+
+test("a held Select replays on ten-foot and nothing else reaches replay", () => {
+  for (const state of ["hidden", "transport", "timeline"]) {
+    assert.equal(contract.routing["ten-foot"][state].select_hold, "replay", `ten-foot/${state}`);
+  }
+  for (const surface of ["desktop", "touch"]) {
+    for (const state of Object.keys(contract.states)) {
+      assert.equal(contract.routing[surface][state].select_hold, "ignore", `${surface}/${state}`);
+    }
+  }
+  const tables = [contract.routing, ...Object.values(contract.watch.routing).flatMap((chromes) => Object.values(chromes))];
+  for (const table of tables) {
+    for (const [surface, states] of Object.entries(table)) {
+      for (const [state, row] of Object.entries(states)) {
+        for (const [input, outcome] of Object.entries(row)) {
+          if (input !== "select_hold") assert.notEqual(outcome, "replay", `${surface}/${state}/${input} replays`);
+        }
+      }
     }
   }
 });

@@ -147,7 +147,10 @@ BUILD_SPECS = {
     # TVShortcutTilesNavigationTests to the navigation scheme's selected tests
     # and the physical scheme's skipped ones. No script, flag, package or
     # outside path changes.
-    'clients/apple/project.yml': '51b0faaed5afa9587c68bc2d84261f2023efdf7b567a7242637ddeeb7fb920e5',
+    # Subtitle replay: both unit-test targets bundle the in-tree case file
+    # tests/playback/subtitle-replay-cases.json as a resource, beside the
+    # other playback case files. No script, flag, package or outside path changes.
+    'clients/apple/project.yml': 'e7f8c11f4f28b1c63f7bf84d0072b37b8c44bc113eb249722a327cb828597aa0',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -196,7 +199,9 @@ def ci_producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "ad54070db8867cbd7573a23511844e41404985c230100e3b4c44b69945c354e1"
+# Subtitle replay: the shape now includes the replay case file bundled into
+# both unit-test targets (see BUILD_SPECS above); nothing else moved.
+APPLE_PROJECT_SHAPE = "885d82b29a1931e7280dc9efe521ef905e9f2d0c290d3c333d24be8866246464"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 

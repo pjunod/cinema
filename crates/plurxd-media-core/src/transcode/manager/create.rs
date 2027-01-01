@@ -8526,7 +8526,7 @@ impl TranscodeManager {
             .as_ref()
             .and_then(|session| session.rolling_collection.as_ref())
         {
-            collection.abandon();
+            collection.abandon("the viewer turned output retention off");
         }
         if let Some(job_id) = queued {
             self.cancel_output_job(session_id, job_id).await;

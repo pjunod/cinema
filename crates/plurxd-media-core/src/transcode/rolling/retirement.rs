@@ -1199,7 +1199,7 @@ async fn own_rolling_retirement(
     // when the last reference to the session finally drops. A no-op once
     // the collection published.
     if let Some(collection) = &session.rolling_collection {
-        collection.abandon();
+        collection.abandon("its session ended before the output was complete");
     }
 
     let transition = match deadline {

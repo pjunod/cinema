@@ -5081,6 +5081,16 @@ final class AppleClientTests: XCTestCase {
             XCTAssertFalse(playerView.contains(property), "\(property) belongs to PlayerChrome")
             XCTAssertTrue(chrome.contains(property), "\(property) belongs to PlayerChrome")
         }
+        // "What was that?" leads the ten-foot row, and only that row.
+        XCTAssertTrue(chrome.contains("""
+                HStack(spacing: 8) {
+                    #if os(tvOS)
+                    SubtitleReplayButton(replay: startReplay, focus: $focusedControl)
+                    #endif
+                    skipBack30Button
+        """))
+        XCTAssertTrue(PlayerControl.replay.isTransportControl)
+        XCTAssertTrue(PlayerControl.replay.isChromeControl, "focus returns to it when the chrome does")
         XCTAssertTrue(chrome.contains("@ObservedObject var controller: PlayerController"))
         XCTAssertTrue(chrome.contains("@ObservedObject var model: AppModel"))
         XCTAssertTrue(chrome.contains("@FocusState.Binding var focusedControl: PlayerControl?"))

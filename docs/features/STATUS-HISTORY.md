@@ -11,6 +11,34 @@ describes the state on the day it was written, and
 `tests/operations/test_status_pr_claims.py` keeps holding it to the same
 merged-pull-request rule it held in `STATUS.md`.
 
+## 2026-12-31 · Shared claims no longer stay held after a crash
+
+- **2026-12-31 · Shared claims no longer stay held after a crash:** Claude (E-FCDC77BA96). A server process that died between claiming a shared Start and assigning its owner left the slot taken for good; two of those blocked a share. The next process now releases them, and also bindings whose request row an older build deleted. How often this happened on deployed servers was not measured. Next: review, lane, land. [Contract](../features/SHARED-LIBRARIES-INGRESS-CUSTODY.md#amendment-2026-12-31-claims-no-owner-was-assigned).
+
+## 2026-12-30 · Shared Starts no longer run out
+
+- **2026-12-30 · Shared Starts no longer run out:** Claude (E-8174C7D8CF). A server that shares titles refused every new shared Start after 4,096 of them, for good. The limit is now a daily one per share, a late End is always answered, and a held playback keeps the rows its release needs. Real row counts on deployed servers were not measured. Next: review, lane, land. [Contract](../features/SHARED-LIBRARIES-INGRESS-CUSTODY.md#amendment-2026-12-30-what-the-source-keeps).
+
+## 2026-12-25 · Upgrades through SQLite v158 and v175
+
+- **2026-12-25 · Upgrades through SQLite v158 and v175:** Claude (E-D07FD2B7C4). The one-time history trims ran with foreign keys off and orphaned the deleted requests' rows, so the server refused to start. They now run with foreign keys on. Next: land, then reinstall on the affected Mac.
+
+## 2026-12-23 · Shared playback in Activity
+
+- **2026-12-23 · Shared playback in Activity:** Owner Claude, effort `E-7EC9AA5091`, branch `claude/shared-playback-activity`. Activity lists every stream served over a share with its title, the server it is shared with and a viewer code, and an admin can stop it. Direct plays and growing copies were in no list; the rest had placeholder names. Reviewed by Fable; checks and landing are tracked on [#2961](http://forge.lan:3000/noirr/plurx/pulls/2961). [API](../API.md).
+
+## 2026-12-23 · Tagging from the web UI
+
+- **2026-12-23 · Tagging from the web UI:** Claude session, in review on `claude/web-tag-picker`. Adding a tag to a title did nothing, and Create left the dialog open. Two faults: the web page rounded 64-bit title ids through `Number()`, so the write went to a title that does not exist (404); and on a cluster follower `create_tag` read its new tag back before the replica had applied it and answered 409 for a tag it had saved. Ids stay text in the page, and a curation write waits up to 2 s for this node to apply it (past that it answers anyway, so a badly lagging node can still show the old state briefly). Merging tags and setting a title's tags are now one transaction each. Next: review, one lane, land, deploy.
+
+## 2026-12-03 · Cinema Fix Match save
+
+- **2026-12-03 · Cinema Fix Match save.** Codex updated the match SQL to use the replicated database’s parameter syntax. The backend regression checks that applying a match updates the existing movie and rejects stale confirmations.
+
+## 2026-11-30 · Shared library posters
+
+- **2026-11-30 · Shared library posters:** Codex added verified thumbnail reuse on web, Apple and Android.
+
 ## 2026-11-11 · Scan removed paths
 
 - **2026-11-11 · Scan removed paths:** Owner Claude (Opus 5.5 build, Sonnet 5.5 review fixes). Cinema side of the contract amendment `removed_paths` on branch `claude/scan-removed-paths`: probe-only `POST /api/v1/scan` reports each removed path `gone`/`unknown`/`present`/`retained`, deletes an item whose last file went, never `path_unreadable` for absence, and the connection test advertises `features`. [Wire](../INTEGRATION.md). plurx-core focused tests pass. plurxd (including its HTTP tests) could not be compiled on the 4 GB host (rustc is killed in type-check), so its changes still need a build and test run on a larger host. Not pushed; no PR yet.
