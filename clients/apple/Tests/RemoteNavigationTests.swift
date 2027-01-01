@@ -243,7 +243,7 @@ final class RemoteNavigationTests: XCTestCase {
         navigation.selectedTab = .libraryChannels
         navigation.synchronizeRoute()
         let channels = UUID()
-        navigation.attachPresentation(channels, scope: "library-channels", controllers: [])
+        navigation.attachPresentation(channels, scope: "library-channels", controllers: [], isTabPage: true)
         navigation.selectedTab = .libraries
         navigation.synchronizeRoute()
         return (navigation, channels)
@@ -261,6 +261,22 @@ final class RemoteNavigationTests: XCTestCase {
         navigation.realizeSelectedDestination()
         navigation.detachPresentation(channels)
         XCTAssertEqual(navigation.requestedFocus, "collection")
+    }
+    /// "Leave Live TV" in the full-screen player selects Home under the cover.
+    @MainActor
+    func testACoverClosingAfterATabChangeStillRestoresFocus() {
+        let navigation = RemoteNavigationCoordinator()
+        navigation.presentationBlocked = { false }
+        navigation.setOrder(scope: "home", keys: ["card"], columns: 1)
+        navigation.physicalFocus(scope: "home", key: "card")
+        navigation.selectedTab = .liveTv
+        navigation.synchronizeRoute()
+        let player = UUID()
+        navigation.attachPresentation(player, scope: "live-tv:player", controllers: [])
+        navigation.selectedTab = .home
+        navigation.synchronizeRoute()
+        navigation.detachPresentation(player)
+        XCTAssertEqual(navigation.requestedFocus, "card")
     }
     @MainActor
     func testACoverClosingOnItsOwnTabStillRestoresFocus() {
