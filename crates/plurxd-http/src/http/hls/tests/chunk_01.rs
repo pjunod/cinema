@@ -1183,6 +1183,7 @@ async fn active_durable_route_without_local_worker_maps_to_owner_transition() {
         typeless_playlist: true,
         library_channel: None,
         request: crate::transcode::SessionRequest {
+            subtitle_burn_pq: false,
             split_audio: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,
@@ -2482,6 +2483,7 @@ async fn terminal_control_cancellation_and_reaper_preserve_one_durable_reply() {
         typeless_playlist: true,
         library_channel: None,
         request: crate::transcode::SessionRequest {
+            subtitle_burn_pq: false,
             split_audio: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,
@@ -2779,6 +2781,7 @@ async fn settled_rolling_and_vod_routes_replay_the_durable_terminal_ack() {
             typeless_playlist: true,
             library_channel: None,
             request: crate::transcode::SessionRequest {
+                subtitle_burn_pq: false,
                 split_audio: false,
                 vod_copy_layout: None,
                 rolling_hls_layout: None,

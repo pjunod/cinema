@@ -2096,6 +2096,7 @@ fn actual_audio_delivery_changes_manifest_codec_and_rung_budget() {
 fn audio_intent_fingerprint_keys_the_claim_not_a_refreshed_server_answer() {
     use plurx_core::playback::audio::{AudioAction, AudioClaim, AudioDelivery, AudioSink};
     let mut request = SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
@@ -2256,6 +2257,7 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
         }],
     };
     let mut request = SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
@@ -2574,6 +2576,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
         reason: "retained actual producer".into(),
     };
     let mut request = SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,

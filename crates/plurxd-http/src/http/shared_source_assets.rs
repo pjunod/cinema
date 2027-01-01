@@ -837,14 +837,26 @@ pub(crate) mod tests {
             .expect("overlay on");
         let file = fixture.file().await;
         let hash = "b".repeat(64);
-        let manifest = crate::pgs_overlay::manifest_path(&fixture.state.subs_dir, &file, 1);
-        let object = crate::pgs_overlay::object_path(&fixture.state.subs_dir, &file, 1, &hash)
-            .expect("object path");
+        let manifest = crate::pgs_overlay::manifest_path(
+            &fixture.state.subs_dir,
+            &file,
+            1,
+            crate::pgs_overlay::PaletteColors::Sdr,
+        );
+        let object = crate::pgs_overlay::object_path(
+            &fixture.state.subs_dir,
+            &file,
+            1,
+            crate::pgs_overlay::PaletteColors::Sdr,
+            &hash,
+        )
+        .expect("object path");
         std::fs::create_dir_all(object.parent().expect("objects")).expect("generation");
         std::fs::write(&manifest, b"{}").expect("published manifest");
         std::fs::write(&object, PNG).expect("published object");
-        let own = crate::pgs_overlay::generation(&file, 1);
-        let other = crate::pgs_overlay::generation(&file, 2);
+        let own = crate::pgs_overlay::generation(&file, 1, crate::pgs_overlay::PaletteColors::Sdr);
+        let other =
+            crate::pgs_overlay::generation(&file, 2, crate::pgs_overlay::PaletteColors::Sdr);
         assert_ne!(own, other);
         let response = guarded(
             &fixture,

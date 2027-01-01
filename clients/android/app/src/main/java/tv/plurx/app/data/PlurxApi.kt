@@ -446,9 +446,11 @@ interface PlurxApi {
         context.localId()
         return decisionV2Path(context.apiPath("decision"), request, body, linkReceipt)
     }
-    suspend fun pgsOverlayManifestForContext(context: PlaybackFileContext, track: Long): Response<ResponseBody> {
+    suspend fun pgsOverlayManifestForContext(
+        context: PlaybackFileContext, track: Long, hdrColors: Boolean = false,
+    ): Response<ResponseBody> {
         context.localId()
-        return pgsOverlayManifestPath(context.apiPath("subs/$track/overlay.json"))
+        return pgsOverlayManifestPath(context.apiPath("subs/$track/overlay.json"), "pq".takeIf { hdrColors })
     }
     suspend fun pgsOverlayObjectForContext(context: PlaybackFileContext, track: Long, generation: String, hash: String): Response<ResponseBody> {
         context.localId()
@@ -465,7 +467,7 @@ interface PlurxApi {
     @POST
     suspend fun decisionV2Path(@Url path: String, @QueryMap request: Map<String, String>, @Body body: DecisionCapsReq, @Header("X-Plurx-Link-Receipt") linkReceipt: String? = null): Decision
     @GET
-    suspend fun pgsOverlayManifestPath(@Url path: String): Response<ResponseBody>
+    suspend fun pgsOverlayManifestPath(@Url path: String, @Query("colors") colors: String? = null): Response<ResponseBody>
     @GET
     suspend fun pgsOverlayObjectPath(@Url path: String): Response<ResponseBody>
     @POST

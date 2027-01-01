@@ -551,6 +551,7 @@ include!("../../vodencode_tests.rs");
 
 fn request(playback_id: &str, start_seconds: f64) -> SessionRequest {
     SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,

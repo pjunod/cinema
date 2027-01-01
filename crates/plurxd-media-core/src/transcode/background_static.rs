@@ -919,7 +919,7 @@ impl TranscodeManager {
                         file_id: request.file_id,
                         audio_index: request.audio_index,
                         audio_offset_ms: request.audio_offset_ms,
-                        subtitle_burn: request.subtitle_burn,
+                        subtitle_burn: request.burn_identity(),
                         grade: context.grade,
                         route: plurx_core::playback::candidate::CandidateRoute::Encode,
                     }

@@ -1094,6 +1094,8 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
     body.intent=qualityMediaIntent(player,selection);
   }
   delete body.candidate_id;
+  // Said on every session: a subtitle burned later in this playback inherits it.
+  if(typeof imageSubtitlesForHdr==="function"&&imageSubtitlesForHdr()) body.subtitle_burn_pq=true;
   const natives=(player&&player.subs||[]).filter(s=>s.native===true);
   if(natives.length){
     body.native_subtitles=true;

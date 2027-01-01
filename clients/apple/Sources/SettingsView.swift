@@ -769,6 +769,7 @@ struct PGSAppearanceSettings: View {
     @AppStorage(PGSAppearance.liftKey) private var lift = 0
     @AppStorage(PGSAppearance.brightnessKey) private var brightness = 100
     @AppStorage(PGSAppearance.saturationKey) private var saturation = 100
+    @AppStorage(PGSAppearance.hdrColorsKey) private var hdrColors = false
 
     private func positionLabel(_ value: Int) -> String {
         if value == 0 { return "Original" }
@@ -777,6 +778,11 @@ struct PGSAppearanceSettings: View {
 
     var body: some View {
         Form {
+            Section {
+                Toggle("Made for HDR", isOn: $hdrColors)
+            } footer: {
+                Text("Turn on if picture subtitles look dim or gray on HDR titles. Leave it off otherwise: normal subtitles would look wrong.")
+            }
             Section {
                 SettingsPicker("Brightness", value: "\(brightness)%", selection: $brightness) {
                     ForEach(PGSAppearance.brightnessOptions, id: \.self) { Text("\($0)%").tag($0) }

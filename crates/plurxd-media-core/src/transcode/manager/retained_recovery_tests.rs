@@ -736,6 +736,7 @@ pub async fn assert_cached_output_attachment_enqueue_for_test(
         sustainable: true,
     };
     let mut request = SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,

@@ -1775,6 +1775,7 @@ class Controller internal constructor(
         scope = scope,
         fileId = plan.fileId,
         fileContext = fileContext,
+        hdrColors = { vm.preferences.value.pgsHdrColors },
         sourcePositionMs = ::realPosition,
         isPlaying = { player.isPlaying },
         playbackSpeed = { player.playbackParameters.speed },
@@ -4471,7 +4472,7 @@ class Controller internal constructor(
         delivery: SubtitleDelivery = subtitleDelivery,
     ): CreateSessionReq {
         val bound = playbackIntent.bindSessionIntent(
-            body = body,
+            body = body.withSubtitleColors(vm.preferences.value.pgsHdrColors),
             caps = requestCaps,
             serverProtocol = Session.displayAwareAutoProtocol,
             planProtocol = requestPlan.displayAwareAutoProtocol,

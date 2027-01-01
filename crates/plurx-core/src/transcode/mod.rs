@@ -938,6 +938,10 @@ pub struct SubtitleBurn {
     pub subtitle_index: i64,
     /// Whether the sub is a bitmap format (PGS/VobSub/DVB) → overlay, vs text.
     pub bitmap: bool,
+    /// The viewer says a PGS track's palette is BT.2020/PQ; nothing in the
+    /// stream does. It changes the graph, so a stream is never reused across
+    /// it, but not the plan: a quality candidate stays the same candidate.
+    pub pq_palette: bool,
 }
 
 /// A burn was asked for a subtitle no filter graph can draw.
@@ -979,7 +983,21 @@ impl SubtitleBurn {
         Ok(Self {
             subtitle_index,
             bitmap,
+            pq_palette: false,
         })
+    }
+
+    /// Only PGS beside an HDR picture is ever authored for HDR; any other
+    /// track keeps its colours, so the viewer's switch may stay on.
+    #[must_use]
+    pub fn with_pq_palette(mut self, file: &MediaFile, pq: bool) -> Self {
+        self.pq_palette = pq
+            && file.hdr.is_some()
+            && usize::try_from(self.subtitle_index)
+                .ok()
+                .and_then(|index| file.subtitle_streams.get(index))
+                .is_some_and(|stream| crate::tracks::is_pgs_subtitle(&stream.codec));
+        self
     }
 }
 
@@ -1299,6 +1317,31 @@ fn bitmap_overlay_for_size(
     let burn = opts.subtitle_burn.as_ref().filter(|b| b.bitmap)?;
     let (w, h) = output_size?;
     let idx = burn.subtitle_index;
+    if burn.pq_palette {
+        // FFmpeg's decoder has already read the palette as limited-range
+        // BT.709. Undoing that gives back the disc's own code values, which
+        // only then are named for what they are.
+        let plane = format!(
+            "[0:s:{idx}]format=rgba,split[scolor][salpha];[salpha]alphaextract[smask];\
+             [scolor]format=gbrp,zscale=rin=full:min=gbr:tin=bt709:pin=bt709:\
+             t=bt709:p=bt709:m=bt709:r=limited,format=yuv444p10le,\
+             setparams=range=tv:colorspace=bt2020nc:color_primaries=bt2020:\
+             color_trc=smpte2084"
+        );
+        return Some(if opts.pipeline.output_grade() == OutputGrade::Hdr10 {
+            format!(
+                "{plane}[spq];[spq][smask]alphamerge,scale={w}:{h}:flags=bicubic,\
+                 format=yuva420p10le[sburn]"
+            )
+        } else {
+            format!(
+                "{plane},zscale=t=linear:npl={white},format=gbrpf32le,\
+                 zscale=min=gbr:p=bt709:m=gbr:t=iec61966-2-1:r=full,format=gbrp[ssdr];\
+                 [ssdr][smask]alphamerge,scale={w}:{h}[sburn]",
+                white = burn_color::REFERENCE_WHITE_NITS,
+            )
+        });
+    }
     if opts.pipeline.output_grade() == OutputGrade::Hdr10 {
         // sRGB to PQ/BT.2020 at the subtitle's own canvas size, before the
         // resize. The alpha plane goes round the conversion: zscale scales

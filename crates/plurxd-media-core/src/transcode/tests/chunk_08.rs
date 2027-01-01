@@ -15,6 +15,7 @@ async fn a_repeated_create_returns_the_same_session() {
         Pipeline::Cpu,
     );
     let request = SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
@@ -208,6 +209,7 @@ async fn concurrent_creates_with_one_request_id_share_one_session() {
         Pipeline::Cpu,
     );
     let request = SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
@@ -300,6 +302,7 @@ async fn a_failed_create_does_not_poison_its_request_id() {
         Pipeline::Cpu,
     );
     let request = SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
@@ -379,6 +382,7 @@ async fn transport_replay_of_a_stall_reopen_returns_one_session_and_one_target()
         Pipeline::Cpu,
     );
     let original = SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
@@ -3011,6 +3015,7 @@ async fn plan_under(
 #[test]
 fn continuous_media_roles_have_strict_wire_and_distinct_request_identity() {
     let mut request = SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,

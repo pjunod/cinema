@@ -57,6 +57,18 @@ function remuxUrl(context, audioIndex, startSec){
 // Open a stream. POST, not GET: this spawns a process and supersedes the
 // previous one, and a GET that does that can be replayed by anything that
 // believes GETs are safe.
+// Saved in this browser: a disc's image subtitles carry no field that says
+// they were authored for HDR, so only the viewer can.
+function imageSubtitlesForHdr(){
+  try{return localStorage.getItem("plurx.pgsHdrColors")==="1";}catch(e){return false;}
+}
+function setImageSubtitlesForHdr(on){
+  try{
+    if(on)localStorage.setItem("plurx.pgsHdrColors","1");
+    else localStorage.removeItem("plurx.pgsHdrColors");
+    toast("Saved for the next playback");
+  }catch(e){toast("This browser could not save the setting");}
+}
 // The options every transcode session open shares.
 //
 // A helper because there are four of them — first play, the error fallback, a

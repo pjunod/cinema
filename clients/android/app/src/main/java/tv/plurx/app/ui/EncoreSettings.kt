@@ -202,7 +202,9 @@ internal fun SettingsPane(state: SettingsState, category: SettingsCategory, pane
                 Choice(pane, "Download over", "The networks a download may use", preferences.offlineNetwork, OfflineNetwork.entries, { it.label }, vm::setOfflineNetwork)
             }
         }
-        SettingsCategory.Subtitles -> SubtitlesPane(pane, subtitles, preferences.subtitleReadiness, vm::setSubtitleReadiness)
+        SettingsCategory.Subtitles -> SubtitlesPane(
+            pane, subtitles, preferences.subtitleReadiness, vm::setSubtitleReadiness, preferences.pgsHdrColors, vm::setPgsHdrColors,
+        )
         SettingsCategory.Appearance -> {
             SettingsGroup("Look") {
                 Choice(pane, "Layout", "How Cinema is arranged on $device", preferences.layout, ViewerLayout.entries, { it.label }, vm::setLayout)
@@ -259,7 +261,10 @@ private fun SettingsGroup(title: String?, rows: @Composable ColumnScope.() -> Un
 }
 
 @Composable
-private fun SubtitlesPane(pane: PaneFocus, state: SubtitleDefaults, readiness: SubtitleReadiness, onReadiness: (SubtitleReadiness) -> Unit) {
+private fun SubtitlesPane(
+    pane: PaneFocus, state: SubtitleDefaults, readiness: SubtitleReadiness, onReadiness: (SubtitleReadiness) -> Unit,
+    hdrColors: Boolean, onHdrColors: (Boolean) -> Unit,
+) {
     SettingsGroup("Your account and this device") {
         state.prefs?.let { value ->
             Choice(pane, "Show subtitles", "On your account, on every device", SubtitleModes.firstOrNull { it.first == value.mode } ?: SubtitleModes.first(), SubtitleModes, { it.second }, { state.choose(value.copy(mode = it.first)) }, short = { it.second.substringBefore(" \u00B7") })
@@ -267,6 +272,7 @@ private fun SubtitlesPane(pane: PaneFocus, state: SubtitleDefaults, readiness: S
             Choice(pane, "Subtitle language", "On your account, on every device", languages.first { it.first == value.language }, languages, { it.second }, { state.choose(value.copy(language = it.first)) })
         }
         Choice(pane, "Subtitle switching", "Instant prepares subtitles from the first frame", readiness, SubtitleReadiness.entries, { it.label }, onReadiness)
+        Toggle(pane, "Image subtitles are made for HDR", "Only if they look dim or grey on HDR titles", hdrColors, onHdrColors)
     }
     state.settings?.let { value ->
         val missing = "When a title has no English subtitles"

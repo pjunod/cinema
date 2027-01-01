@@ -413,6 +413,7 @@ fn macos_processing_cannot_be_selected_without_context_or_for_burns() {
     );
     let mut media = options(Pipeline::Cpu);
     media.subtitle_burn = Some(SubtitleBurn {
+        pq_palette: false,
         subtitle_index: 0,
         bitmap: false,
     });
@@ -1775,6 +1776,7 @@ fn cuda_tone_map_keeps_hardware_frames_until_a_subtitle_composite() {
     for burn in [None, Some(false), Some(true)] {
         let mut media = options(Pipeline::TonemapCuda);
         media.subtitle_burn = burn.map(|bitmap| SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 0,
             bitmap,
         });
@@ -2552,6 +2554,7 @@ fn presentation_contract_records_color_tracks_subtitle_and_av_correction() {
     media.audio_index = Some(2);
     media.audio_offset_ms = -250;
     media.subtitle_burn = Some(plurx_core::transcode::SubtitleBurn {
+        pq_palette: false,
         subtitle_index: 3,
         bitmap: true,
     });
@@ -3260,6 +3263,7 @@ fn vulkan_vaapi_plan_preserves_hardware_frames_and_subtitle_boundaries() {
     for burn in [None, Some(false), Some(true)] {
         let mut media = options(Pipeline::LibplaceboVaapi);
         media.subtitle_burn = burn.map(|bitmap| SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 0,
             bitmap,
         });
@@ -3344,6 +3348,7 @@ fn vaapi_vulkan_graph_scales_sdr_on_vaapi_alone_into_qsv() {
     for burn in [None, Some(false), Some(true)] {
         let mut media = options(Pipeline::LibplaceboVaapi);
         media.subtitle_burn = burn.map(|bitmap| SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 0,
             bitmap,
         });
@@ -3410,6 +3415,7 @@ fn vaapi_vulkan_graph_maps_into_the_qsv_encoder_without_a_copy() {
     for burn in [None, Some(false), Some(true)] {
         let mut media = options(Pipeline::LibplaceboVaapi);
         media.subtitle_burn = burn.map(|bitmap| SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 0,
             bitmap,
         });
@@ -3496,6 +3502,7 @@ fn planned_command_uses_actual_decoder_and_absolute_video_stream() {
     ));
     let mut media = options(Pipeline::Cpu);
     media.subtitle_burn = Some(SubtitleBurn {
+        pq_palette: false,
         subtitle_index: 1,
         bitmap: true,
     });
@@ -4797,6 +4804,7 @@ fn macos_burn_graphs_require_independent_observation_and_process_before_composit
             };
             let mut media = options(Pipeline::Cpu);
             media.subtitle_burn = Some(SubtitleBurn {
+                pq_palette: false,
                 subtitle_index: 0,
                 bitmap,
             });
@@ -5418,6 +5426,7 @@ fn macos_normalized_burn_keeps_captured_canvas_cadence_and_gpu_compositor() {
             media.target_height = 1440;
             media.video_bitrate_kbps = 12_000;
             media.subtitle_burn = Some(SubtitleBurn {
+                pq_palette: false,
                 subtitle_index: 2,
                 bitmap,
             });
@@ -5825,6 +5834,7 @@ fn macos_text_font_binding_changes_only_text_output_identity() {
         for burn in [None, Some(false), Some(true)] {
             let mut media = options(Pipeline::Cpu);
             media.subtitle_burn = burn.map(|bitmap| SubtitleBurn {
+                pq_palette: false,
                 subtitle_index: 0,
                 bitmap,
             });

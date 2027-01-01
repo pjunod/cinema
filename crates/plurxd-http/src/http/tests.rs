@@ -17889,6 +17889,7 @@ async fn pgs_overlay_contract_is_authenticated_typed_and_immutable() {
         duration_ms: Some(10_000),
         container: Some("mkv".into()),
         video_codec: Some("hevc".into()),
+        hdr: Some("hdr10".into()),
         subtitle_streams: vec![
             SubtitleStream {
                 index: 0,
@@ -17920,8 +17921,14 @@ async fn pgs_overlay_contract_is_authenticated_typed_and_immutable() {
         .expect("read file")
         .expect("file exists");
 
-    let generation = crate::pgs_overlay::generation(&file, 0);
-    let generation_dir = crate::pgs_overlay::generation_dir(&state.subs_dir, &file, 0);
+    let generation =
+        crate::pgs_overlay::generation(&file, 0, crate::pgs_overlay::PaletteColors::Sdr);
+    let generation_dir = crate::pgs_overlay::generation_dir(
+        &state.subs_dir,
+        &file,
+        0,
+        crate::pgs_overlay::PaletteColors::Sdr,
+    );
     let objects_dir = generation_dir.join("objects");
     std::fs::create_dir_all(&objects_dir).expect("objects");
     let png = b"content-addressed-png-fixture";
@@ -17956,6 +17963,21 @@ async fn pgs_overlay_contract_is_authenticated_typed_and_immutable() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["cache-control"], "private, no-cache");
     assert!(response.headers().get("etag").is_some());
+    // The other reading of the colours is another generation, not this one.
+    let (status, body) = call(
+        &app,
+        get(&format!("{manifest_uri}?colors=pq"), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        status_of(
+            &app,
+            get(&format!("{manifest_uri}?colors=hlg"), Some(&admin))
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
 
     let object_uri =
         format!("/api/v1/files/{file_id}/subs/0/overlay/{generation}/objects/{object_hash}.png");

@@ -207,6 +207,7 @@ fun SettingsScreen(
                     { it.label },
                     vm::setSubtitleReadiness,
                 )
+                PreferenceSwitch("Image subtitles are made for HDR", preferences.pgsHdrColors, vm::setPgsHdrColors)
                 PreferenceSwitch("Autoplay next episode", preferences.autoplayNext, vm::setAutoplayNext)
                 PreferenceSwitch("Skip intros and credits", preferences.autoSkip, vm::setAutoSkip)
                 // A foldable only: Stop keeps what closing always did.

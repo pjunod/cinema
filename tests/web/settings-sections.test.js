@@ -1193,7 +1193,7 @@ function developerPanels(){
       shippedSource("searchSettingsCard"), shippedSource("presetOpts"),
       "const SERVER={cluster_enabled:true}, RETRY_EVERY=[], ART_EVERY=[], CLEAN_EVERY=[];",
       shippedSource("settingsClusterEnabled"),
-      "const hdrDisplayPeakCard=()=>'',openInCard=()=>'',langOpts=()=>'',autoNextOn=()=>true,decodeLimitsSummary=()=>'',keyBackfillHtml=()=>'',togSelect=()=>'',analysisSummaryCard=()=>'';",
+      "const hdrDisplayPeakCard=()=>'',imageSubtitlesForHdr=()=>false,openInCard=()=>'',langOpts=()=>'',autoNextOn=()=>true,decodeLimitsSummary=()=>'',keyBackfillHtml=()=>'',togSelect=()=>'',analysisSummaryCard=()=>'';",
       // `directedChangeRows` reads the live player and returns ""
       // when there is none, which is exactly the state a settings page is in.
       shippedSource("directedChangeRows"),

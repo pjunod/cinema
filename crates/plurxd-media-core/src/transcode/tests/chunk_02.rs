@@ -13,6 +13,7 @@
 #[test]
 fn a_converting_copy_fingerprints_apart_from_the_copy_it_replaces() {
     let copy = |convert: bool| SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,

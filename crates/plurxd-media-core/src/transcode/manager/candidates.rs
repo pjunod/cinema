@@ -1819,6 +1819,9 @@ impl TranscodeManager {
                 candidate.route == CandidateRoute::Remux || audio.muxed_fmp4_copy_codec().is_none()
             });
             let request = SessionRequest {
+                // A catalog ask does not say the palette choice. A session
+                // with the other one never takes the output measured here.
+                subtitle_burn_pq: false,
                 split_audio: false,
                 vod_copy_layout: None,
                 rolling_hls_layout: None,
@@ -6069,6 +6072,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             .await
             .candidates;
         let request = |kind| SessionRequest {
+            subtitle_burn_pq: false,
             split_audio: matches!(kind, SessionKind::Copy { .. }),
             vod_copy_layout: None,
             rolling_hls_layout: None,
@@ -6428,6 +6432,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             assert!(!TranscodeManager::vod_reorder_from_snapshot(&snapshot));
         }
         let request = SessionRequest {
+            subtitle_burn_pq: false,
             split_audio: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,
@@ -7457,6 +7462,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
         context.planning_binding =
             Some(crate::media_pool::PlanningBinding::from_snapshot(&planning));
         let mut request = SessionRequest {
+            subtitle_burn_pq: false,
             split_audio: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,

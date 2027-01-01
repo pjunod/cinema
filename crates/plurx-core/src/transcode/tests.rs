@@ -225,6 +225,7 @@ fn vulkan_playback_returns_frames_to_the_vaapi_encoder() {
     // The encoder upload must stay after a software subtitle composite.
     let options = TranscodeOptions {
         subtitle_burn: Some(SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 0,
             bitmap: true,
         }),
@@ -260,6 +261,7 @@ fn vulkan_playback_returns_frames_to_the_qsv_encoder() {
             pipeline: Pipeline::Libplacebo,
             target_height: 1080,
             subtitle_burn: burn.map(|bitmap| SubtitleBurn {
+                pq_palette: false,
                 subtitle_index: 0,
                 bitmap,
             }),
@@ -300,6 +302,7 @@ fn vulkan_vaapi_playback_transfers_only_for_subtitle_burns() {
             pipeline: Pipeline::LibplaceboVaapi,
             target_height: 1080,
             subtitle_burn: burn.map(|bitmap| SubtitleBurn {
+                pq_palette: false,
                 subtitle_index: 0,
                 bitmap,
             }),
@@ -666,6 +669,7 @@ fn a_bitmap_burn_scales_the_subtitle_to_the_output_frame() {
         strict_dolby: None,
         target_height: 1080,
         subtitle_burn: Some(SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 2,
             bitmap: true,
         }),
@@ -706,6 +710,7 @@ fn a_bitmap_burn_scales_the_subtitle_to_the_output_frame() {
         auto_quality_rate_profile: None,
         normalized_geometry: false,
         subtitle_burn: Some(SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 0,
             bitmap: false,
         }),
@@ -733,6 +738,7 @@ fn a_bitmap_burn_keeps_the_gpu_tonemap_and_downloads_once() {
         target_height: 2160,
         pipeline: Pipeline::VppQsv,
         subtitle_burn: Some(SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 5,
             bitmap: true,
         }),
@@ -782,6 +788,7 @@ fn the_upload_suffix_follows_the_composite_on_the_cpu_chain_too() {
         strict_dolby: None,
         target_height: 1080,
         subtitle_burn: Some(SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 0,
             bitmap: true,
         }),
@@ -1450,6 +1457,7 @@ fn text_subtitle_burn_uses_libass() {
         auto_quality_rate_profile: None,
         normalized_geometry: false,
         subtitle_burn: Some(SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 2,
             bitmap: false,
         }),
@@ -1479,6 +1487,7 @@ fn cached_text_burn_keeps_gpu_tonemap_and_round_trips_once() {
         target_height: 1080,
         pipeline: Pipeline::VppQsv,
         subtitle_burn: Some(SubtitleBurn {
+            pq_palette: false,
             subtitle_index: 2,
             bitmap: false,
         }),
@@ -3469,6 +3478,7 @@ fn an_hdr10_vaapi_burn_is_drawn_before_the_upload() {
                 pipeline: Pipeline::Hdr10Passthrough,
                 target_height: 1080,
                 subtitle_burn: Some(SubtitleBurn {
+                    pq_palette: false,
                     subtitle_index: 0,
                     bitmap,
                 }),
@@ -3503,6 +3513,7 @@ fn an_hdr10_burn_draws_subtitle_white_at_the_reference_level() {
         {\\an7\\pos(100,100)\\p1}m 0 0 l 200 0 200 100 0 100\n";
     std::fs::write(&script, burn_color::ass_script_to_pq(authored)).expect("script");
     let text = SubtitleBurn {
+        pq_palette: false,
         subtitle_index: 0,
         bitmap: false,
     };
@@ -3517,5 +3528,78 @@ fn an_hdr10_burn_draws_subtitle_white_at_the_reference_level() {
     if let Some(luma) = hdr10_burn_luma(&input, image, None) {
         let white = luma.iter().copied().max().expect("samples");
         assert!((540..=580).contains(&white), "image white {white}");
+    }
+}
+
+/// The palette is drawn as FFmpeg's PGS decoder hands it over: PQ code values
+/// already read as BT.709. Colour comes back out as the disc wrote it.
+#[test]
+fn a_pq_palette_is_burned_in_its_own_colours() {
+    let mut source = file(Some("hdr10"));
+    source.subtitle_streams = vec![crate::domain::SubtitleStream {
+        codec: "hdmv_pgs_subtitle".into(),
+        ..Default::default()
+    }];
+    let burn = SubtitleBurn {
+        subtitle_index: 0,
+        bitmap: true,
+        pq_palette: false,
+    };
+    assert!(burn.clone().with_pq_palette(&source, true).pq_palette);
+    assert!(!burn.clone().with_pq_palette(&source, false).pq_palette);
+    assert!(!burn.clone().with_pq_palette(&file(None), true).pq_palette);
+
+    // What BT.709 decoding makes of two BT.2020/PQ palette entries: white at
+    // 203 nits, and a red authored as 8-bit Y 110, Cb 120, Cr 140.
+    let (white, red) = ("0x949494", "0x83695d");
+    for (pipeline, pixels, colour, expected) in [
+        (
+            Pipeline::Hdr10Passthrough,
+            "yuv444p10le",
+            white,
+            [573, 512, 512],
+        ),
+        (Pipeline::Cpu, "rgb24", white, [254, 254, 254]),
+        (
+            Pipeline::Hdr10Passthrough,
+            "yuv444p10le",
+            red,
+            [440, 480, 560],
+        ),
+        (Pipeline::Cpu, "rgb24", red, [220, 100, 85]),
+    ] {
+        let input = format!("color=c={colour}:s=64x64,format=rgba");
+        let opts = TranscodeOptions {
+            pipeline,
+            subtitle_burn: Some(burn.clone().with_pq_palette(&source, true)),
+            ..Default::default()
+        };
+        let graph = bitmap_overlay_for_size(Some((64, 64)), &opts).expect("a graph");
+        let graph = graph.replace("[0:s:0]", "[0:v]");
+        let mut command = std::process::Command::new(crate::testfixtures::ffmpeg());
+        command.args(["-v", "error", "-nostdin", "-f", "lavfi", "-i", &input]);
+        command.args(["-filter_complex", &graph, "-map", "[sburn]"]);
+        command.args([
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            pixels,
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]);
+        let frame = crate::testfixtures::run(&mut command);
+        for (plane, want) in expected.into_iter().enumerate() {
+            let got = if pixels == "rgb24" {
+                i32::from(frame[plane])
+            } else {
+                let at = plane * 64 * 64 * 2;
+                i32::from(u16::from_le_bytes([frame[at], frame[at + 1]]))
+            };
+            assert!(
+                (got - want).abs() <= 6,
+                "{pixels} {colour} {plane}: {got}, not {want}"
+            );
+        }
     }
 }

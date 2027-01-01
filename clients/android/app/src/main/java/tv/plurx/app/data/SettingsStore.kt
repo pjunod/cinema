@@ -69,6 +69,7 @@ class SettingsStore(private val context: Context) {
         val PLAYBACK_QUALITY = stringPreferencesKey("playback_quality")
         val HDR_DISPLAY_PEAK = stringPreferencesKey("hdr_display_peak")
         val SUBTITLE_READINESS = stringPreferencesKey("subtitle_readiness")
+        val PGS_HDR_COLORS = booleanPreferencesKey("pgs_hdr_colors")
         val AUTO_SKIP = booleanPreferencesKey("auto_skip")
         val AUTOPLAY_NEXT = booleanPreferencesKey("autoplay_next")
         val PLAYBACK_INFO_MODE = stringPreferencesKey("playback_info_mode")
@@ -119,6 +120,7 @@ class SettingsStore(private val context: Context) {
                 playbackQuality = PlaybackQuality.fromStorage(p[Keys.PLAYBACK_QUALITY]),
                 hdrDisplayPeak = HdrDisplayPeak.fromStorage(p[Keys.HDR_DISPLAY_PEAK]),
                 subtitleReadiness = SubtitleReadiness.fromStorage(p[Keys.SUBTITLE_READINESS]),
+                pgsHdrColors = p[Keys.PGS_HDR_COLORS] ?: false,
                 autoSkip = p[Keys.AUTO_SKIP] ?: false,
                 autoplayNext = p[Keys.AUTOPLAY_NEXT] ?: true,
                 playbackInfoMode = p[Keys.PLAYBACK_INFO_MODE] ?: "standard",
@@ -309,6 +311,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.PLAYBACK_QUALITY] = value.playbackQuality.storageValue
             p[Keys.HDR_DISPLAY_PEAK] = value.hdrDisplayPeak.storageValue
             p[Keys.SUBTITLE_READINESS] = value.subtitleReadiness.storageValue
+            p[Keys.PGS_HDR_COLORS] = value.pgsHdrColors
             p[Keys.AUTO_SKIP] = value.autoSkip
             p[Keys.AUTOPLAY_NEXT] = value.autoplayNext
             p[Keys.PLAYBACK_INFO_MODE] = value.playbackInfoMode

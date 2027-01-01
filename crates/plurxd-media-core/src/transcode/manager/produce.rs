@@ -393,6 +393,16 @@ impl TranscodeManager {
         encoding: &crate::vodencode::Encoding,
     ) -> Result<Option<(String, bool)>, String> {
         use plurx_core::store::background_jobs::JobPayload;
+        // The stored intent has no place for the palette choice, so the job
+        // would prepare the other colours, which this viewer never matches.
+        if encoding
+            .options
+            .subtitle_burn
+            .as_ref()
+            .is_some_and(|burn| burn.pq_palette)
+        {
+            return Ok(None);
+        }
         // As for a copy: a reservation larger than the whole budget can never
         // be admitted, so queuing it only leaves an unclaimable job behind.
         if !crate::vodserve::retained::encoded_fits_output_budget(
@@ -591,6 +601,7 @@ impl TranscodeManager {
         };
         let file = &resolved_file;
         let mut request = SessionRequest {
+            subtitle_burn_pq: false,
             split_audio: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,
@@ -748,7 +759,7 @@ impl TranscodeManager {
                             file_id,
                             audio_index: request.audio_index,
                             audio_offset_ms: request.audio_offset_ms,
-                            subtitle_burn: request.subtitle_burn,
+                            subtitle_burn: request.burn_identity(),
                             grade: binding.grade,
                             route: plurx_core::playback::candidate::CandidateRoute::Encode,
                         }
@@ -1101,6 +1112,7 @@ impl TranscodeManager {
             Some(&audio),
         );
         let mut request = SessionRequest {
+            subtitle_burn_pq: false,
             split_audio: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,

@@ -236,10 +236,23 @@ type Palette = [PaletteColor; 256];
 enum ColorMatrix {
     Bt601,
     Bt709,
+    Bt2020Pq,
+}
+
+/// What a track's palette was authored in. PGS has no field that says, so a
+/// viewer who sees the wrong colours chooses it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PaletteColors {
+    /// BT.601 or BT.709 SDR, by canvas height.
+    #[default]
+    Sdr,
+    /// BT.2020 and PQ, brought to SDR with white at 203 nits.
+    Pq,
 }
 
 #[derive(Default)]
 struct NormalizerState {
+    colors: PaletteColors,
     palettes: HashMap<u8, Palette>,
     objects: HashMap<u16, StoredObject>,
     cached_pixel_bytes: usize,
@@ -293,10 +306,19 @@ pub fn normalize_sup_cancellable(
 pub fn normalize_sup_cancellable_into(
     path: impl AsRef<Path>,
     limits: &ParserLimits,
+    colors: PaletteColors,
     cancelled: &AtomicBool,
     emit: &mut dyn FnMut(NormalizedComposition) -> Result<(), AdapterError>,
 ) -> Result<InspectionReport, AdapterError> {
-    Ok(process_sup_with_sink(File::open(path)?, limits, Some(cancelled), emit)?.report)
+    Ok(process_sup_impl(
+        File::open(path)?,
+        limits,
+        true,
+        colors,
+        Some(cancelled),
+        Some(emit),
+    )?
+    .report)
 }
 
 // Test-only seam for the one window a regression cannot otherwise reach: the
@@ -323,22 +345,21 @@ fn process_sup(
     retain_rgba: bool,
     cancelled: Option<&AtomicBool>,
 ) -> Result<NormalizedTrack, AdapterError> {
-    process_sup_impl(source, limits, retain_rgba, cancelled, None)
-}
-
-fn process_sup_with_sink(
-    source: File,
-    limits: &ParserLimits,
-    cancelled: Option<&AtomicBool>,
-    emit: &mut dyn FnMut(NormalizedComposition) -> Result<(), AdapterError>,
-) -> Result<NormalizedTrack, AdapterError> {
-    process_sup_impl(source, limits, true, cancelled, Some(emit))
+    process_sup_impl(
+        source,
+        limits,
+        retain_rgba,
+        PaletteColors::Sdr,
+        cancelled,
+        None,
+    )
 }
 
 fn process_sup_impl(
     source: File,
     limits: &ParserLimits,
     retain_rgba: bool,
+    colors: PaletteColors,
     cancelled: Option<&AtomicBool>,
     emit: Option<&mut dyn FnMut(NormalizedComposition) -> Result<(), AdapterError>>,
 ) -> Result<NormalizedTrack, AdapterError> {
@@ -378,7 +399,10 @@ fn process_sup_impl(
         peak_cached_pixel_bytes: 0,
         compositions: Vec::new(),
     };
-    let mut state = NormalizerState::default();
+    let mut state = NormalizerState {
+        colors,
+        ..NormalizerState::default()
+    };
     let mut compositions = Vec::new();
     let mut normalized_rgba_bytes = 0usize;
     let parser_sha256 = parse_display_sets(
@@ -975,7 +999,7 @@ fn normalize_display_set(
                 pcs.palette_id
             ))
         })?;
-        let matrix = color_matrix(pcs.video_height);
+        let matrix = color_matrix(pcs.video_height, state.colors);
 
         let (crop_x, crop_y, width, height) = match &placement.crop {
             Some(crop) => {
@@ -1454,19 +1478,21 @@ fn rgba_crop(
     height: u16,
 ) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    let colors = palette.map(|color| ycrcb_to_rgba(color, matrix));
     let stride = object.width as usize;
     for y in crop_y as usize..(crop_y + height) as usize {
         let start = y * stride + crop_x as usize;
         for index in &object.pixels[start..start + width as usize] {
-            let color = palette[*index as usize];
-            rgba.extend_from_slice(&ycrcb_to_rgba(color, matrix));
+            rgba.extend_from_slice(&colors[*index as usize]);
         }
     }
     rgba
 }
 
-fn color_matrix(canvas_height: u16) -> ColorMatrix {
-    if canvas_height >= 720 {
+fn color_matrix(canvas_height: u16, colors: PaletteColors) -> ColorMatrix {
+    if colors == PaletteColors::Pq {
+        ColorMatrix::Bt2020Pq
+    } else if canvas_height >= 720 {
         ColorMatrix::Bt709
     } else {
         ColorMatrix::Bt601
@@ -1480,10 +1506,51 @@ fn ycrcb_to_rgba(color: PaletteColor, matrix: ColorMatrix) -> [u8; 4] {
     let (red_e, green_d, green_e, blue_d) = match matrix {
         ColorMatrix::Bt601 => (409, 100, 208, 516),
         ColorMatrix::Bt709 => (459, 55, 136, 541),
+        ColorMatrix::Bt2020Pq => return pq_to_rgba(color),
     };
     let red = ((298 * c + red_e * e + 128) >> 8).clamp(0, 255) as u8;
     let green = ((298 * c - green_d * d - green_e * e + 128) >> 8).clamp(0, 255) as u8;
     let blue = ((298 * c + blue_d * d + 128) >> 8).clamp(0, 255) as u8;
+    [red, green, blue, color.alpha]
+}
+
+/// Where SDR white sits on a PQ picture (ITU-R BT.2408).
+const REFERENCE_WHITE_NITS: f64 = 203.0;
+
+/// A limited-range BT.2020 non-constant-luminance PQ colour, as sRGB.
+fn pq_to_rgba(color: PaletteColor) -> [u8; 4] {
+    // SMPTE ST 2084, as a multiple of reference white.
+    let light = |signal: f64| {
+        let root = signal.clamp(0.0, 1.0).powf(32.0 / 2523.0);
+        let ratio = (root - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * root);
+        ratio.powf(16384.0 / 2610.0) * 10_000.0 / REFERENCE_WHITE_NITS
+    };
+    let y = (f64::from(color.y) - 16.0) / 219.0;
+    let cb = (f64::from(color.cb) - 128.0) / 224.0;
+    let cr = (f64::from(color.cr) - 128.0) / 224.0;
+    let (red, green, blue) = (
+        light(y + 1.4746 * cr),
+        light(y - 0.164_553 * cb - 0.571_353 * cr),
+        light(y + 1.8814 * cb),
+    );
+    // BT.2020 to BT.709 primaries (ITU-R BT.2087).
+    let linear = [
+        1.660_491 * red - 0.587_641 * green - 0.072_850 * blue,
+        -0.124_550 * red + 1.132_900 * green - 0.008_349 * blue,
+        -0.018_151 * red - 0.100_579 * green + 1.118_730 * blue,
+    ];
+    // Brighter than white has nowhere to go on an SDR plane. Scaling all three
+    // keeps the hue, where clipping each would bleach it.
+    let peak = linear.iter().copied().fold(1.0, f64::max);
+    let [red, green, blue] = linear.map(|value| {
+        let value = (value / peak).clamp(0.0, 1.0);
+        let encoded = if value <= 0.003_130_8 {
+            value * 12.92
+        } else {
+            1.055 * value.powf(1.0 / 2.4) - 0.055
+        };
+        (encoded * 255.0).round() as u8
+    });
     [red, green, blue, color.alpha]
 }
 
@@ -1519,10 +1586,38 @@ mod tests {
             alpha: 255,
         };
         assert_eq!(
-            ycrcb_to_rgba(color, color_matrix(1080)),
+            ycrcb_to_rgba(color, color_matrix(1080, PaletteColors::Sdr)),
             expected.as_slice()
         );
-        assert_eq!(ycrcb_to_rgba(color, color_matrix(480)), [255, 0, 0, 255]);
+        assert_eq!(
+            ycrcb_to_rgba(color, color_matrix(480, PaletteColors::Sdr)),
+            [255, 0, 0, 255]
+        );
+    }
+
+    #[test]
+    fn a_pq_palette_keeps_its_own_white_grey_and_hue() {
+        let rgba = |y, cr, cb| {
+            let color = PaletteColor {
+                y,
+                cr,
+                cb,
+                alpha: 77,
+            };
+            ycrcb_to_rgba(color, color_matrix(1080, PaletteColors::Pq))
+        };
+        // Limited-range luma of 203 nits, 0.5807 on the PQ curve, is 143.
+        let [red, green, blue, alpha] = rgba(143, 128, 128);
+        assert!(red >= 253 && red == green && green == blue, "{red}");
+        assert_eq!(alpha, 77);
+        assert_eq!(rgba(16, 128, 128), [0, 0, 0, 77]);
+        // 1,000 nits is still only white, and 40 nits is a grey.
+        assert_eq!(rgba(181, 128, 128), [255, 255, 255, 77]);
+        let [grey, ..] = rgba(109, 128, 128);
+        assert!((115..=135).contains(&grey), "{grey}");
+        // Bright BT.2020 red stays red.
+        let [red, green, blue, _] = rgba(81, 200, 110);
+        assert!(red > 200 && green < 60 && blue < 60, "{red} {green} {blue}");
     }
 
     fn pcs(pts_ms: u64, state: CompositionState, objects: Vec<CompositionObject>) -> PgsSegment {
@@ -1739,6 +1834,7 @@ mod tests {
         let report = normalize_sup_cancellable_into(
             file.path(),
             &limits,
+            PaletteColors::Sdr,
             &AtomicBool::new(false),
             &mut |composition| {
                 sizes.push(composition.objects[0].rgba.len());
@@ -1756,6 +1852,7 @@ mod tests {
         let error = normalize_sup_cancellable_into(
             file.path(),
             &small_limit,
+            PaletteColors::Sdr,
             &AtomicBool::new(false),
             &mut |_| Ok(()),
         )

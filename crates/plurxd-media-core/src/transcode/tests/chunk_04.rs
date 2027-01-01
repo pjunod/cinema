@@ -1309,6 +1309,7 @@ fn reopen_request(
     previous_session_id: &str,
 ) -> SessionRequest {
     SessionRequest {
+        subtitle_burn_pq: false,
         split_audio: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,

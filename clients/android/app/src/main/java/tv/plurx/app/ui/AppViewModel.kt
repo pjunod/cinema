@@ -1118,6 +1118,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setSubtitleReadiness(readiness: SubtitleReadiness) =
         updatePreferences { copy(subtitleReadiness = readiness) }
 
+    fun setPgsHdrColors(enabled: Boolean) = updatePreferences { copy(pgsHdrColors = enabled) }
+
     fun setAutoSkip(enabled: Boolean) = updatePreferences { copy(autoSkip = enabled) }
 
     fun setAutoplayNext(enabled: Boolean) = updatePreferences { copy(autoplayNext = enabled) }

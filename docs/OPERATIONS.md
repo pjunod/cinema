@@ -3389,12 +3389,14 @@ one, even after rollback.
 
 Record strict envelope changes here and bump `PROTOCOL_VERSION`.
 
-- 2026-12-17 · protocol 28 keeps sub-threshold audio in the last muxed copy segment.
-- 2026-12-16 · protocol 27 ranks measured JOC ahead of a channel bed for placement and replay.
-- 2026-12-16 · protocol 26 verifies programme substitution apart from the paired AAC selection.
-- 2026-12-16 · protocol 25 binds profile-specific audio paths and encoded VOD companion identities.
+- 2026-12-31 · protocol 31 adds SessionRequest `subtitle_burn_pq`;
+  30 refuses it, so drain before rolling back.
+- 2026-12-17: 28 keeps sub-threshold audio in the last muxed copy segment.
+- 2026-12-16: 27 ranks measured JOC ahead of a channel bed for placement and replay.
+- 2026-12-16: 26 verifies programme substitution apart from the paired AAC selection.
+- 2026-12-16: 25 binds profile-specific audio paths and encoded VOD companion identities.
   Drain companions before either rollback.
-- 2026-12-10: protocol 24 reads claim `decode_max_channels`.
+- 2026-12-10: 24 reads claim `decode_max_channels`.
 - 2026-12-09: 23 adds SessionRequest `speaker_atmos_source`.
 - 2026-12-07: 22 names a delivery's companion audio; 21 adds `route` reopens.
 - 2026-12-06: 20 — bounded planning: `bounded_planning` offers,
@@ -3405,21 +3407,21 @@ Record strict envelope changes here and bump `PROTOCOL_VERSION`.
 - 2026-11-30: 17 binds prepared TrueHD proof to split VOD track IDs.
 - 2026-11-28: 16 adds rolling HLS layout, child IDs and takeover epochs.
   Drain by cohort.
-- 2026-11-28: protocol 15 — sealed encoded VOD layout and projected child IDs.
+- 2026-11-28: 15 — sealed encoded VOD layout and projected child IDs.
   [Contract](streaming/SPLIT-HLS-RENDITION-CONTRACT.md).
-- 2026-11-27: protocol 14 — sealed VOD copy layout and soundtrack URLs.
-- 2026-11-27: protocol 13 — the `hls-split-fmp4-v1` copy offer omits its
+- 2026-11-27: 14 — sealed VOD copy layout and soundtrack URLs.
+- 2026-11-27: 13 — the `hls-split-fmp4-v1` copy offer omits its
   soundtrack so languages reuse video. [Detail](streaming/SPLIT-HLS-RENDITION-CONTRACT.md#4-the-offer-names-its-artifact-protocol-13).
-- 2026-11-22: protocol 12 — `split_audio` on the strict `SessionRequest`
+- 2026-11-22: 12 — `split_audio` on the strict `SessionRequest`
   (one shared video, alternate soundtracks); 11 refuses it, so drain
   by cohort. [Detail](streaming/SHARED-VIDEO-MULTILINGUAL-VOD.md).
-- 2026-11-13: protocol 11 — a server-selected F+ curve digest on the strict
+- 2026-11-13: 11 — a server-selected F+ curve digest on the strict
   `SessionRequest`, with 10's catalog provenance; drain by cohort.
   [Detail](streaming/FEL-RPU-REFIT-BUILD.md).
-- 2026-11-13: protocol 10 — validated source, track and catalog-query
+- 2026-11-13: 10 — validated source, track and catalog-query
   provenance in `CandidateCatalogContext` (no execution authority). Old
   processed rows without it cannot commit; retain or reopen ordinary playback.
-- 2026-11-07 (recorded): protocol 9 — resolved audio claim and delivery on
+- 2026-11-07 (recorded): 9 — resolved audio claim and delivery on
   `SessionRequest`, `QualityCatalogRequest` and `RemoteStartResponse`.
 
 ## Configuration surface

@@ -4592,6 +4592,7 @@ final class PlayerController: ObservableObject {
             start: Double(startMs) / 1000.0,
             audio: chosenAudio,
             subtitleBurn: route.burn,
+            subtitleBurnPq: PGSAppearance.hdrColors() ? true : nil,
             nativeSubtitles: true,
             subtitle: route.native,
             copy: route.copy ? true : nil,

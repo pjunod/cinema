@@ -75,7 +75,9 @@ pub const OFFERS_PATH: &str = "/internal/v1/media/offers";
 /// lossless bed for a sink that declares `object_render_layouts`. A protocol
 /// 29 worker has neither the rung nor the render stage that feeds its PCM
 /// input, so it must never take a session planned with it.
-pub const PROTOCOL_VERSION: i64 = 30;
+/// Protocol 31 adds `subtitle_burn_pq` to the strict SessionRequest; an older
+/// worker would reject the recipe.
+pub const PROTOCOL_VERSION: i64 = 31;
 /// The offer contract of every placement except a predicted split copy.
 pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";
 /// A predicted split copy: one shared video-only rendition, with every

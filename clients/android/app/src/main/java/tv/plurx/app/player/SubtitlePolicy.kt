@@ -467,6 +467,10 @@ internal fun sessionHDR10Request(
         decisionMode.lowercase(Locale.ROOT) == "transcode" &&
         deliveredDynamicRange?.lowercase(Locale.ROOT) == "hdr10"
 
+/** Every session carries the viewer's word on image colours: a later burn inherits it. */
+internal fun CreateSessionReq.withSubtitleColors(madeForHdr: Boolean): CreateSessionReq =
+    copy(subtitle_burn_pq = true.takeIf { madeForHdr })
+
 /**
  * Repeat the immutable decision facts and its already-classified HDR10 ask.
  *

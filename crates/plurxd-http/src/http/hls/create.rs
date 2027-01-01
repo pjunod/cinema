@@ -1849,6 +1849,10 @@ pub struct CreateSession {
     /// cannot render itself — a bitmap track (PGS/VobSub) has no text to send,
     /// so the only way to show it is to draw it into the frames.
     pub subtitle_burn: Option<i64>,
+    /// The viewer says image tracks are authored for HDR (BT.2020 and PQ).
+    /// Used by any PGS burn in this playback, this session's or a later one's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subtitle_burn_pq: bool,
     /// Explicit acknowledgement that the already-selected playback plan
     /// delivers SDR. This distinguishes a forced bitmap subtitle added to an
     /// existing HDR-to-SDR transcode from a subtitle that would silently
@@ -2441,6 +2445,8 @@ impl CreateSession {
             audio_delivery: None,
             audio_claim: None,
             subtitle_burn: self.subtitle_burn.filter(|s| *s >= 0),
+            // Kept without a burn: a later switch to one has no other source.
+            subtitle_burn_pq: self.subtitle_burn_pq,
             audio_offset_ms: self.audio_offset_ms.unwrap_or(0).clamp(-15_000, 15_000),
             hdr10: self.hdr10 == Some(true),
             presentation: crate::transcode::Presentation::Vod,
@@ -10402,6 +10408,7 @@ mod funded_origin_response_tests {
             typeless_playlist: true,
             library_channel: None,
             request: crate::transcode::SessionRequest {
+                subtitle_burn_pq: false,
                 split_audio: false,
                 vod_copy_layout: None,
                 rolling_hls_layout: None,

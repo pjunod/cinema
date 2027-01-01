@@ -1523,7 +1523,11 @@ mod tests {
                     &stage,
                     &file,
                     0,
-                    &crate::pgs_overlay::generation(&file, 0),
+                    &crate::pgs_overlay::generation(
+                        &file,
+                        0,
+                        crate::pgs_overlay::PaletteColors::Sdr,
+                    ),
                 )
                 .await
                 .expect("the overlay producer prepares the track");

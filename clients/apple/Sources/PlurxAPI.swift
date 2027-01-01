@@ -680,10 +680,12 @@ struct PlurxAPI {
     func pgsOverlayManifest(
         fileId: Int,
         trackIndex: Int,
+        hdrColors: Bool = false,
         fileContext: PlaybackFileContext? = nil
     ) async throws -> PGSOverlayManifestFetch {
         let context = try PlaybackFileContext.localCall(fileId, context: fileContext)
-        guard let url = makeURL(try context.apiPath("subs/\(trackIndex)/overlay.json")) else {
+        guard let url = makeURL(try context.apiPath("subs/\(trackIndex)/overlay.json"),
+                                query: hdrColors ? [URLQueryItem(name: "colors", value: "pq")] : []) else {
             throw APIError.badURL
         }
         var request = URLRequest(url: url)

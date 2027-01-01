@@ -2082,6 +2082,7 @@ async fn plan_preparation_with_candidate(
         )
         .then_some(selection.subtitle.track)
         .flatten(),
+        subtitle_burn_pq: predecessor.request.subtitle_burn_pq,
         // No acknowledgement. This path calls `resolve_plan` directly, so the
         // create handler's guard never ran on it and `Some(!requested_hdr10)`
         // had no reader at all — it was an answer to a question nobody asked.
