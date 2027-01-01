@@ -3848,8 +3848,8 @@ pub struct ArtifactViewerInterest {
 pub struct AnalysisPreparationObservation {
     pub has_live_viewer: bool,
     pub shared_io_eligible: bool,
-    /// Another node is reading this film in full and this queued request
-    /// will reuse its digest. Not meaningful once the request runs.
+    /// Another node is reading this film in full, or keeps it between two
+    /// turns at it, and this queued request will reuse its digest. Not meaningful once the request runs.
     pub film_being_read: bool,
     pub artifact_job_id: Option<String>,
     pub artifact_state: Option<String>,
@@ -5928,8 +5928,17 @@ impl<T: QueueSql> BackgroundJobStore for T {
         let viewer = super::fragment_index_cluster::analysis_live_viewer_clause(
             "json_extract($1, '$.now_ms')",
         );
-        let film_being_read = super::fragment_index_cluster::analysis_film_being_read_sql(
-            "json_extract($1, '$.now_ms')",
+        // The target's view: another node is reading the film, or keeps it
+        // between two turns at it.
+        let film_being_read = format!(
+            "({} OR {})",
+            super::fragment_index_cluster::analysis_film_being_read_sql(
+                "json_extract($1, '$.now_ms')",
+            ),
+            super::fragment_index_cluster::analysis_film_part_read_elsewhere_sql(
+                "json_extract($1, '$.now_ms')",
+                "analysis_requests.target_node_id",
+            )
         );
         let statement = format!(
             r#"
@@ -7637,18 +7646,24 @@ LIMIT 1
         {
             return Err(invalid("invalid analysis source checkpoint"));
         }
+        let stands = super::fragment_index_cluster::analysis_recorded_place_stands_sql(
+            "json_extract($1, '$.now_ms')",
+        );
         let rows = self.queue_sql(
-            r#"INSERT INTO analysis_source_checkpoints(request_id, fence, owner_node_id, artifact_json)
-            SELECT request_id, fence, owner_node_id, json_extract($1, '$.checkpoint')
+            format!(r#"INSERT INTO analysis_source_checkpoints(request_id, fence, owner_node_id, artifact_json)
+            SELECT request_id, fence, owner_node_id,
+                json_set(json_extract($1, '$.checkpoint'), '$.read_at_ms', json_extract($1, '$.now_ms'))
             FROM analysis_requests WHERE request_id = json_extract($1, '$.request.request_id')
                 AND state = 'running' AND cancel_requested = 0
                 AND fence = json_extract($1, '$.request.fence')
                 AND owner_node_id = json_extract($1, '$.request.owner_node_id')
                 AND requested_generation = json_extract($1, '$.request.requested_generation')
                 AND lease_expires_ms > json_extract($1, '$.now_ms')
-            ON CONFLICT(request_id) DO UPDATE SET fence=excluded.fence,
-                owner_node_id=excluded.owner_node_id, artifact_json=excluded.artifact_json
-            RETURNING 'true' AS result_json"#.into(),
+            ON CONFLICT(request_id) DO UPDATE SET
+                fence=CASE WHEN {stands} THEN analysis_source_checkpoints.fence ELSE excluded.fence END,
+                owner_node_id=CASE WHEN {stands} THEN analysis_source_checkpoints.owner_node_id ELSE excluded.owner_node_id END,
+                artifact_json=CASE WHEN {stands} THEN analysis_source_checkpoints.artifact_json ELSE excluded.artifact_json END
+            RETURNING 'true' AS result_json"#),
             encode(&serde_json::json!({"request":request,"checkpoint":checkpoint,"now_ms":now_ms}))?,
             true, true,
         ).await?;
