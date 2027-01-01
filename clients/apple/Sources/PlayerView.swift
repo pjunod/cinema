@@ -1378,12 +1378,7 @@ struct PlayerView: View {
             focusedControl = Self.failureFocusTarget(for: controller.surface.surface)
         }
         .onChange(of: focusedControl) { oldControl, newControl in
-            // Up from the About handle is the focus engine's own move, and it
-            // lands on whichever control is nearest. The shelf is left for
-            // the control the viewer came from, as Back leaves it.
-            let opener = lastFocusedControl
-            if oldControl?.isAboutControl == true, let newControl, newControl.isTransportControl,
-               opener.isTransportControl, newControl != opener {
+            if let opener = EncorePlayerAbout.returning(from: oldControl, to: newControl, opener: lastFocusedControl) {
                 focusedControl = opener
                 return
             }
@@ -3365,7 +3360,6 @@ private struct PlayerChrome: View {
     #if os(iOS)
     private let passedByAddress = PassedByAddress()
     #endif
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         playerChrome
@@ -3593,17 +3587,7 @@ private struct PlayerChrome: View {
         .focusEffectDisabled()
         .foregroundStyle(.white)
         .frame(maxWidth: .infinity)
-        // The controls rise to make room for the shelf, over a deeper shade.
-        .background(alignment: .bottom) {
-            if aboutOpen {
-                LinearGradient(colors: [.clear, .black.opacity(0.6), .black.opacity(0.78)], startPoint: .top, endPoint: .bottom)
-                    .padding(.horizontal, -200).padding(.top, -120).padding(.bottom, -200)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                    .transition(.opacity)
-            }
-        }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: aboutOpen)
+        .modifier(EncoreAboutShade(open: aboutOpen))
         #else
         .font(.body)
         .buttonStyle(IOSPlayerControlButtonStyle())
@@ -3966,47 +3950,13 @@ private struct PlayerChrome: View {
 
     private var aboutOpen: Bool { focusedControl?.isAboutControl == true }
 
-    /// Encore's About shelf (rendering `atv-player-about`). Its handle is the
-    /// one thing under the transport, so Down from any control reaches it,
-    /// and focus on it is what opens the shelf. Up, Select or Back returns to
-    /// the control the viewer came from, which closes it.
-    private var aboutText: EncorePlayerAbout.Words {
-        EncorePlayerAbout.text(title: title, subtitle: subtitle, airDate: airDate, year: year,
-                               durationMs: controller.knownDurationMs, overview: overview)
-    }
-
-    /// The words take no focus, so the handle speaks them.
-    private var aboutSpoken: String {
-        [aboutText.title, aboutText.facts, aboutText.synopsis].compactMap { $0 }.joined(separator: ". ")
-    }
-
     private var aboutShelf: some View {
-        let back = { _ = applyPlayerInputOutcome(.focusTransport, .up) }
-        return VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 8) {
-                Button(action: back) {
-                    Label("About", systemImage: aboutOpen ? "chevron.compact.up" : "chevron.compact.down")
-                }
-                .focused($focusedControl, equals: .about)
-                .accessibilityValue(aboutOpen ? aboutSpoken : "")
-                .accessibilityIdentifier("player-about")
-                .accessibilityHint(aboutOpen ? "Hides what this title is about" : "Shows what this title is about")
-                if aboutOpen && controller.knownDurationMs > 0 {
-                    Button("Start over") { controller.seek(toMs: 0); revealControls() }
-                        .focused($focusedControl, equals: .aboutStartOver)
-                        .accessibilityIdentifier("player-about-start-over")
-                }
-            }
-            .buttonStyle(EncoreAboutHandleStyle())
-            .padding(.leading, -24)
-            if aboutOpen {
-                EncoreAboutShelfText(text: aboutText)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .focusSection()
-        .padding(.top, 6)
+        EncoreAboutShelf(
+            text: EncorePlayerAbout.text(title: title, subtitle: subtitle, airDate: airDate, year: year,
+                                         durationMs: controller.knownDurationMs, overview: overview),
+            focus: $focusedControl,
+            back: { _ = applyPlayerInputOutcome(.focusTransport, .up) },
+            startOver: controller.knownDurationMs > 0 ? { controller.seek(toMs: 0); revealControls() } : nil)
     }
     #endif
 

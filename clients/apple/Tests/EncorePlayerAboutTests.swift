@@ -65,6 +65,16 @@ final class EncorePlayerAboutTests: XCTestCase {
     }
     #endif
 
+    func testUpFromAboutGoesBackToTheControlItWasOpenedFrom() {
+        XCTAssertEqual(EncorePlayerAbout.returning(from: .about, to: .playPause, opener: .settings), .settings)
+        XCTAssertEqual(EncorePlayerAbout.returning(from: .aboutStartOver, to: .skipBack, opener: .playPause), .playPause)
+        XCTAssertNil(EncorePlayerAbout.returning(from: .about, to: .settings, opener: .settings), "The engine already chose it")
+        XCTAssertNil(EncorePlayerAbout.returning(from: .about, to: .aboutStartOver, opener: .settings), "Still inside About")
+        XCTAssertNil(EncorePlayerAbout.returning(from: .playPause, to: .settings, opener: .playPause), "Not leaving About")
+        XCTAssertNil(EncorePlayerAbout.returning(from: .about, to: nil, opener: .settings))
+        XCTAssertNil(EncorePlayerAbout.returning(from: .about, to: .playPause, opener: .progress), "Only a control under the timeline opens it")
+    }
+
     func testTheAboutControlsAreNotPlacesFocusReturnsTo() {
         for control in [PlayerControl.about, .aboutStartOver] {
             XCTAssertTrue(control.isAboutControl)
