@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -27,6 +28,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import tv.plurx.app.data.AudioTrack
+import tv.plurx.app.data.Caps
 import tv.plurx.app.data.ClientInfo
 import tv.plurx.app.data.DeviceCaps
 import tv.plurx.app.data.DisplayCaps
@@ -34,6 +36,7 @@ import tv.plurx.app.data.HlsStart
 import tv.plurx.app.data.PlaybackQuality
 import tv.plurx.app.data.PlurxApi
 import tv.plurx.app.data.SubTrack
+import tv.plurx.app.data.withAudioClaim
 import tv.plurx.app.data.offline.OfflineBooks
 import tv.plurx.app.data.offline.OfflineDownloads
 import tv.plurx.app.ui.AppViewModel
@@ -123,7 +126,9 @@ class SubtitleReplayPlaybackTest {
                 v = 2, client = ClientInfo("android", "test", "test"), video = emptyList(),
                 audio = emptyList(), containers = emptyList(), transports = emptyList(),
                 display = DisplayCaps(hdr = false, dolby_vision = false),
-            ),
+                // The device's own sound outputs, as a real start sends them:
+                // a claim that differs from the route's reopens the stream.
+            ).withAudioClaim(runBlocking { Caps.currentAudioSinkClaims(context) }),
             playbackIntent = intent,
             vm = vm,
             scope = scope,
