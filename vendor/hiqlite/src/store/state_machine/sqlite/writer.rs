@@ -3,6 +3,7 @@ use crate::helpers::{deserialize, serialize};
 use crate::migration::Migration;
 use crate::query::rows::{ColumnOwned, RowOwned, ValueOwned};
 use crate::store::logs;
+use crate::store::state_machine::sqlite::checkpointer::Checkpointer;
 use crate::store::state_machine::sqlite::state_machine;
 use crate::store::state_machine::sqlite::state_machine::{
     Params, StateMachineData, StateMachineSqlite, StoredSnapshot,
@@ -310,6 +311,9 @@ CREATE TABLE IF NOT EXISTS _metadata
         ))
         .expect("the writer owns its connection, so installing the update hook succeeds");
         mark.prime_schema_version(schema_version(&conn));
+
+        // Plurx patch 49: no apply waits for a checkpoint.
+        let checkpointer = Checkpointer::start(&conn);
 
         // Set once this image can no longer be trusted (Plurx patch 43).
         let mut needs_rebuild = RebuildFlag::new(&path_lock_file);
@@ -1255,6 +1259,9 @@ CREATE TABLE IF NOT EXISTS _metadata
         if let Err(err) = conn.execute("PRAGMA optimize", []) {
             error!("Error during 'PRAGMA optimize': {}", err);
         }
+
+        // Its connection must be gone for the close below to be the last one.
+        drop(checkpointer);
 
         // A positive shutdown reply is a physical terminal receipt: close
         // SQLite (including its final checkpoint), then disconnect requests.

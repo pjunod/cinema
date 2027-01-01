@@ -59,6 +59,7 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 46 | A sharing membership outcome is judged on metrics that show it applied | plurx policy | — | Never; the outcome check belongs to Plurx's sharing membership intents. Retire it with them. |
 | 47 | A retried promotion finishes one that stopped between its two entries | generic bug | pending M6 | Upstream release completes an applied joint configuration when `become_member` is asked again for a node that already votes in it. |
 | 48 | A promotion proposes only the node it adds | generic bug | pending M6 | Upstream release adds a voter as a delta, or refuses while another node's removal is half done. |
+| 49 | The write-ahead log is checkpointed off the apply path and its file is kept | plurx policy | — | Never; Plurx bounds the wait of a leader proof behind one apply. Retire it once upstream checkpoints outside the writer and keeps the log file. |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -762,6 +763,19 @@ patch description remains the historical/local contract; row 19 stays
   Files: `src/store/state_machine/sqlite/apply_stages.rs`,
   `src/store/state_machine/sqlite/mod.rs`, `writer.rs`, `state_machine.rs` and
   `state_machine/apply_diagnostics.rs` beside it, and `src/applied_mark.rs`.
+- SQLite's automatic checkpoint no longer runs inside an apply, and the log
+  file is no longer cut back to 16 KiB after each one. On a disk kept busy by
+  other processes the kernel made those writes wait, so statements of a few
+  hundred steps took 1.1 to 1.5 seconds and every leader proof behind them
+  timed out. The writer's commit hook now wakes a second connection on its own
+  thread at the same 4,000 pages, and the kept file is overwritten instead of
+  allocated again. At 16,000 pages the writer still checkpoints inline, and a
+  log that grew past that is still cut back. Either change alone left stalls
+  over 100 ms in all four runs of a loaded benchmark; both together left none.
+  The tests in `checkpointer.rs` cover the handover, the reuse, the inline
+  bound and the close.
+  Files: `src/store/state_machine/sqlite/checkpointer.rs`, and `mod.rs`,
+  `state_machine.rs` and `writer.rs` beside it.
 - A leader change no longer fails the requests the old leader has not answered
   yet. One refused request used to close the client's stream and fail every
   other request on it with `LeaderChange`, although the old leader was up and a

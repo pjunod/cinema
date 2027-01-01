@@ -199,6 +199,7 @@ use uuid::Uuid;
 mod apply_diagnostics;
 
 use super::apply_stages::ApplyStages;
+use super::checkpointer;
 
 fn warn_slow_apply(
     diagnostic: &apply_diagnostics::ApplyDiagnostic,
@@ -729,8 +730,10 @@ impl StateMachineSqlite {
         conn.pragma_update(None, "synchronous", "OFF")?;
 
         conn.pragma_update(None, "page_size", 4096)?;
-        conn.pragma_update(None, "journal_size_limit", 16384)?;
-        conn.pragma_update(None, "wal_autocheckpoint", 4_000)?;
+        // Plurx patch 49: keep the log file's blocks for the next round. The
+        // writer hands this threshold to its checkpoint thread.
+        conn.pragma_update(None, "journal_size_limit", checkpointer::KEPT_LOG_BYTES)?;
+        conn.pragma_update(None, "wal_autocheckpoint", checkpointer::THRESHOLD_PAGES)?;
 
         // setting in-memory temp_store actually slows down SELECTs a little bit
         // conn.pragma_update(None, "temp_store", "memory")?;
