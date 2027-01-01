@@ -970,9 +970,15 @@ impl ReceiverStartRegistry {
             }
             return Ok((entry.clone(), false));
         }
-        // Every retirement owner is bounded and retires its entry on every
-        // exit, so this counts live attempts, never stuck settlements.
-        if entries.len() >= 8 {
+        // The Source viewer key is scoped to the import and account.
+        // Keep a physical bound for predecessor/successor overlap too.
+        let viewers = entries
+            .iter()
+            .map(|entry| (entry.intent.scope.import_id, entry.intent.user_id))
+            .collect::<std::collections::HashSet<_>>();
+        if entries.len() >= 16
+            || (viewers.len() >= 8 && !viewers.contains(&(intent.scope.import_id, intent.user_id)))
+        {
             return Err(ReceiverStartError::Capacity);
         }
         let direct = peer_session.is_direct();
@@ -2177,7 +2183,8 @@ async fn run_owner(
             // The Source keeps its entry for this request alive; so does B.
             // The waiters present now take this answer, typed, and the owner
             // re-posts an ordinary Start unless stopped. A processed
-            // successor spends its Source offer on this first typed answer.
+            // successor returns this answer to the predecessor's capacity
+            // wait, so its next trial uses the viewer's current position.
             let mut owned = retry_entry.state.lock().expect("receiver owner");
             let count = owned.source_retry.map_or(0, |(count, _)| count) + 1;
             owned.source_retry = Some((count, retry));
@@ -3725,6 +3732,17 @@ mod tests {
             registry.register(ninth.clone(), "ninth".into(), "player", &wrapper(&ninth)),
             Err(ReceiverStartError::Capacity)
         ));
+        let mut replacement = intent("replacement");
+        replacement.scope = owners[1].1.scope.clone();
+        replacement.recipe.reference = owners[1].1.recipe.reference.clone();
+        assert!(registry
+            .register(
+                replacement.clone(),
+                "replacement".into(),
+                "player",
+                &wrapper(&replacement)
+            )
+            .is_ok());
         // The Start task was cancelled, so no join receipt and therefore no
         // retirement witness can exist. The owner still ends.
         let (entry, first) = owners.swap_remove(0);
