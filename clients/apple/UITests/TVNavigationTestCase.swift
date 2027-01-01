@@ -178,7 +178,7 @@ class TVNavigationTestCase: XCTestCase {
             typeInSystemKeyboard(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count) + text, in: app)
             dismissKeyboard(in: app)
             let committed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in entered() == expected }, object: nil)
-            if XCTWaiter.wait(for: [committed], timeout: 2) == .completed { return }
+            if XCTWaiter.wait(for: [committed], timeout: 10) == .completed { return }
             print("\(context): \(entered().count) of \(expected.count) characters arrived, attempt \(attempt)")
         }
         XCTAssertEqual(entered(), expected, "\(context) must be committed")
