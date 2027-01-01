@@ -98,6 +98,25 @@ Not in it: cargo-audit and cargo-fuzz. Each audit job in `rust-audit.yml` downlo
 pinned cargo-audit release binary and checks its SHA-256; the nightly fuzz
 jobs' existing step compiles cargo-fuzz per run.
 
+### Rust jobs use what is installed
+
+A job that compiles calls `./.github/actions/rust-toolchain`. It reads the
+version and components from `rust-toolchain.toml`, adds the ones the job asks
+for, and checks them against the local rustup. When all are present it
+downloads nothing. Otherwise it installs them, in at most four attempts, and
+it first installs a checksummed `rustup-init` where rustup itself is missing.
+The jobs that run outside this image use it too.
+
+It replaced `dtolnay/rust-toolchain`, which contacts `static.rust-lang.org`
+even when nothing is missing: on 2027-01-01 one dropped proxy connection there
+failed a full run whose image held the whole toolchain.
+
+- `compile.yml` and `uncapped-lane.yml` build a submitted commit that can be
+  older than the action, so they call its script only if that commit has it.
+- `cluster-wal-backstop.yml` still uses the old action. It runs on a VM, not in
+  this image, and earlier fleet policies trusted that file by its SHA-256.
+  Check the live policy before changing it.
+
 ## Publishing a new digest
 
 The `ci` stage is the image's only definition and
