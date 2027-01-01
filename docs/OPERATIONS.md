@@ -2448,11 +2448,10 @@ post-quiescence OS-thread, socket, and Hiqlite-owned async-task counts for
 persistent voters 1–3 and restarted node 4. Before taking the fixed baseline,
 the target must apply and hash the seeded image exactly, then complete one
 unmeasured recovery warmup cycle so lazy transport and database resources are
-already present. Baseline and post-cycle counts are each accepted only after
-two identical idle samples separated by a three-second sample interval, or five
-that differ only in threads, recorded at each node's lowest; active snapshot
-work resets that proof. Every post-cycle sample must return to the
-fixed warmed baseline within one absolute 60-second cleanup horizon.
+already present. Baseline and post-cycle counts each need two identical idle
+samples three seconds apart, or five that differ only in threads, recorded at
+each node's lowest; active snapshot work resets it. Every post-cycle sample
+must return to the fixed warmed baseline within an absolute 60-second horizon.
 The summary records the worst recovery, transfer, and install duration for each
 role. Do not accept an artifact if its build SHA differs from the candidate,
 either role has fewer than 20 cycles, recovery exceeds 1,500 seconds, the
