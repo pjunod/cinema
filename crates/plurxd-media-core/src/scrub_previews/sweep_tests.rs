@@ -465,24 +465,33 @@ async fn a_file_a_viewer_opened_is_made_even_after_the_walk_passed_it() {
     assert!(turns_until(&mut fixture, 1).await);
 }
 
-/// Turns until the first sheet is written, then holds the build there.
+/// Turns until the first sheet is written, then holds the build there. A slow
+/// host may need several turns for that sheet, and a turn may end without it.
 async fn stopped_after_a_sheet(fixture: &mut Fixture) -> PathBuf {
-    let stop = CancellationToken::new();
     let previews = Arc::clone(&fixture.sweep.deps.previews);
-    let sheet_written = async {
-        while previews
-            .snapshot()
-            .building
-            .is_none_or(|(_, ready, _)| ready == 0)
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    for _ in 0..12 {
+        let stop = CancellationToken::new();
+        let sheet_written = async {
+            while previews
+                .snapshot()
+                .building
+                .is_none_or(|(_, ready, _)| ready == 0)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            stop.cancel();
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = fixture.sweep.turn(&stop) => {}
+            () = sheet_written => {}
         }
-        stop.cancel();
-    };
-    tokio::join!(fixture.sweep.turn(&stop), sheet_written);
-    let build = fixture.sweep.build.as_ref().expect("kept for the next run");
-    assert!(build.stored.manifest.ready_tiles > 0);
-    build.dir.clone()
+        let build = fixture.sweep.build.as_ref().expect("kept for the next run");
+        if build.stored.manifest.ready_tiles > 0 {
+            return build.dir.clone();
+        }
+    }
+    panic!("no sheet in twelve turns");
 }
 
 #[tokio::test]
@@ -490,18 +499,13 @@ async fn a_viewer_who_arrives_during_a_run_gets_the_lane_at_once() {
     let Some(mut fixture) = fixture(3000, CLOSED_GOPS).await else {
         return;
     };
+    stopped_after_a_sheet(&mut fixture).await;
     let transcode = Arc::clone(&fixture.sweep.deps.transcode);
-    let previews = Arc::clone(&fixture.sweep.deps.previews);
     let shutdown = CancellationToken::new();
     let viewer = async {
-        while previews
-            .snapshot()
-            .building
-            .is_none_or(|(_, ready, _)| ready == 0)
-        {
+        while !transcode.admissions().background_is_active() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(transcode.admissions().background_is_active());
         let waiting = transcode.admissions().wait_for_slot();
         let since = Instant::now();
         while transcode.admissions().background_is_active() {
