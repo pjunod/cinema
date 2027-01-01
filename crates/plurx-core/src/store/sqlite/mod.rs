@@ -325,6 +325,11 @@ const _: () = assert!(migration_is(
     super::dv_lost_conversions::SCHEMA
 ));
 
+const _: () = assert!(migration_is(
+    super::sharing::limits::SQLITE_INTRODUCED_SCHEMA,
+    super::sharing::limits::SCHEMA
+));
+
 /// Ordered, append-only migration list. `PRAGMA user_version` tracks the last
 /// applied index + 1. Never edit an entry that has shipped — append instead.
 /// Visible to the import inventory guard, which needs to know which migration
@@ -1665,6 +1670,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v182: what the deletion of a film leaves of its unfinished Dolby Vision
     // conversion, so that a film which is away from its path is put back.
     super::dv_lost_conversions::SCHEMA,
+    // v183: per-share playback preferences and authenticated Source observations.
+    super::sharing::limits::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2736,6 +2743,7 @@ impl SqliteStore {
         super::dv_active_area::verify_sqlite(conn)?;
         super::reader_turns::verify_sqlite(conn)?;
         super::dv_lost_conversions::verify_sqlite(conn)?;
+        super::sharing::limits::verify_sqlite(conn)?;
         if !Self::native_authority_schema_exists(conn)? {
             return Err(StoreError::Migration(
                 "missing native storage identity schema".into(),

@@ -4,7 +4,10 @@ use crate::{
     secrets::{SealedRowCensus, SealedSecret},
     sharing::*,
 };
+pub(crate) mod limits;
+use crate::sharing_limits::SharedPlaybackLimits;
 use async_trait::async_trait;
+pub use limits::{ImportLimits, LimitsDefaults, ShareLimits};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
@@ -239,6 +242,36 @@ const GRANT_JSON: &str =
 /// Consistent authority reads and atomic mutations; no foreign account identity.
 #[async_trait]
 pub trait SharingStore: Send + Sync {
+    async fn sharing_limits_defaults(&self) -> Result<LimitsDefaults, StoreError>;
+    async fn save_sharing_limits_defaults(
+        &self,
+        defaults: LimitsDefaults,
+    ) -> Result<(), StoreError>;
+    async fn share_export_limits(&self, grant_id: Uuid) -> Result<Option<ShareLimits>, StoreError>;
+    async fn share_import_limits(
+        &self,
+        import_id: Uuid,
+    ) -> Result<Option<ImportLimits>, StoreError>;
+    async fn save_share_export_limits(
+        &self,
+        id: Uuid,
+        generation: u64,
+        limits: Option<SharedPlaybackLimits>,
+    ) -> Result<MutationOutcome, StoreError>;
+    async fn save_share_import_limits(
+        &self,
+        id: Uuid,
+        generation: u64,
+        limits: Option<SharedPlaybackLimits>,
+    ) -> Result<MutationOutcome, StoreError>;
+    async fn observe_source_limits(
+        &self,
+        id: Uuid,
+        claim: Uuid,
+        grant: Uuid,
+        limits: Option<SharedPlaybackLimits>,
+    ) -> Result<(), StoreError>;
+
     /// Retain external connectivity while this invitation or its grant can be used.
     async fn sharing_network_retained(
         &self,
@@ -432,6 +465,50 @@ pub trait SharingStore: Send + Sync {
 
 #[async_trait]
 impl<T: Backend> SharingStore for T {
+    async fn sharing_limits_defaults(&self) -> Result<LimitsDefaults, StoreError> {
+        limits::defaults(self).await
+    }
+    async fn save_sharing_limits_defaults(
+        &self,
+        defaults: LimitsDefaults,
+    ) -> Result<(), StoreError> {
+        limits::save_defaults(self, defaults).await
+    }
+    async fn share_export_limits(&self, grant_id: Uuid) -> Result<Option<ShareLimits>, StoreError> {
+        limits::export(self, grant_id).await
+    }
+    async fn share_import_limits(
+        &self,
+        import_id: Uuid,
+    ) -> Result<Option<ImportLimits>, StoreError> {
+        limits::import(self, import_id).await
+    }
+    async fn save_share_export_limits(
+        &self,
+        id: Uuid,
+        generation: u64,
+        limits: Option<SharedPlaybackLimits>,
+    ) -> Result<MutationOutcome, StoreError> {
+        limits::save_export(self, id, generation, limits).await
+    }
+    async fn save_share_import_limits(
+        &self,
+        id: Uuid,
+        generation: u64,
+        limits: Option<SharedPlaybackLimits>,
+    ) -> Result<MutationOutcome, StoreError> {
+        limits::save_import(self, id, generation, limits).await
+    }
+    async fn observe_source_limits(
+        &self,
+        id: Uuid,
+        claim: Uuid,
+        grant: Uuid,
+        limits: Option<SharedPlaybackLimits>,
+    ) -> Result<(), StoreError> {
+        limits::observe(self, id, claim, grant, limits).await
+    }
+
     async fn sharing_network_retained(
         &self,
         invitation: Uuid,

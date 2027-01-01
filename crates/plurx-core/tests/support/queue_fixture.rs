@@ -1475,6 +1475,9 @@ pub(crate) fn remove_common_queue_schema(connection: &rusqlite::Connection) {
 #[allow(dead_code)]
 pub(crate) fn remove_sharing_schema(connection: &rusqlite::Connection) {
     for table in [
+        "sharing_observed_limits",
+        "sharing_import_limits",
+        "sharing_export_limits",
         "sharing_ingress_custody",
         "sharing_delivery_grants",
         "sharing_relay_upstream",

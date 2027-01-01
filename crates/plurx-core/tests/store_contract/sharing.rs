@@ -1812,3 +1812,201 @@ async fn sharing_ended_shares_leave_every_list_and_keep_their_hidden_record() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn shared_limits_are_inherited_and_fenced_on_both_backends() {
+    use plurx_core::{
+        sharing_limits::SharedPlaybackLimits as Limits, store::sharing::LimitsDefaults,
+    };
+    for_each_backend(|s, backend| async move {
+        let local = s.sharing_identity(1000).await.expect("identity");
+        let id = Uuid::new_v4();
+        let key = plurx_core::secrets::CredentialKey::generate();
+        let import = NewImport {
+            id,
+            source: SharingIdentity {
+                server_id: Uuid::new_v4(),
+                catalogue_epoch: Uuid::new_v4(),
+                created_at_ms: 1000,
+            },
+            source_name: "Remote Cinema".into(),
+            claim_id: Uuid::new_v4(),
+            credential: key
+                .seal_sharing(
+                    SharingSecretPurpose::Credential,
+                    local.server_id,
+                    id,
+                    "credential",
+                )
+                .expect("credential"),
+            claim_secret: key
+                .seal_sharing(
+                    SharingSecretPurpose::Claim,
+                    local.server_id,
+                    id,
+                    "invitation",
+                )
+                .expect("claim"),
+            endpoints: vec![Endpoint {
+                ipv4: "100.101.102.103".parse().expect("address"),
+                ipv6: None,
+                ts_fqdn: "source.fixture.ts.net".into(),
+                port: 32443,
+                spki_sha256: hash(7),
+            }],
+            now_ms: 1000,
+        };
+        assert_eq!(
+            s.create_share_import(import.clone()).await.expect("create"),
+            ImportOutcome::Created
+        );
+
+        let movie = library(s.as_ref(), "Limits films").await;
+        let invite = invitation(s.as_ref(), vec![movie], 2000).await;
+        let request = claim(&invite);
+        let grant = request.grant_id;
+        assert!(matches!(
+            s.claim_share(request).await.expect("claim"),
+            ClaimOutcome::Created(_)
+        ));
+        assert_eq!(
+            s.sharing_limits_defaults().await.expect("defaults"),
+            LimitsDefaults::default(),
+            "{backend}"
+        );
+        let defaults = LimitsDefaults {
+            source_default: Limits {
+                max_height: Some(1080),
+                max_streams: Some(2),
+                ..Limits::default()
+            },
+            receiver_default: Limits {
+                max_bitrate_kbps: Some(40000),
+                ..Limits::default()
+            },
+        };
+        s.save_sharing_limits_defaults(defaults)
+            .await
+            .expect("defaults");
+        assert_eq!(
+            s.sharing_limits_defaults().await.expect("defaults"),
+            defaults
+        );
+        let source = s
+            .share_export_limits(grant)
+            .await
+            .expect("read")
+            .expect("grant");
+        assert_eq!(source.effective, defaults.source_default);
+        let high = Limits {
+            max_height: Some(2160),
+            ..Limits::default()
+        };
+        let gen = source.generation;
+        assert_eq!(
+            s.save_share_export_limits(grant, gen, Some(high))
+                .await
+                .expect("override"),
+            MutationOutcome::Applied
+        );
+        assert_eq!(
+            s.save_share_export_limits(grant, gen, None)
+                .await
+                .expect("stale"),
+            MutationOutcome::Conflict
+        );
+        let source = s
+            .share_export_limits(grant)
+            .await
+            .expect("read")
+            .expect("grant");
+        assert_eq!(source.effective.max_streams, Some(2));
+        assert_eq!(source.effective.max_height, Some(2160));
+        assert_eq!(
+            s.save_share_export_limits(grant, gen + 1, None)
+                .await
+                .expect("clear"),
+            MutationOutcome::Applied
+        );
+        assert_eq!(
+            s.share_export_limits(grant)
+                .await
+                .expect("read")
+                .expect("grant")
+                .effective,
+            defaults.source_default
+        );
+
+        let remote = Uuid::new_v4();
+        s.settle_share_claim(id, remote, true, 1002)
+            .await
+            .expect("active");
+        let before = s
+            .sharing_import(id)
+            .await
+            .expect("read")
+            .expect("import")
+            .summary;
+        let receiver = s
+            .share_import_limits(id)
+            .await
+            .expect("read")
+            .expect("import");
+        assert_eq!(receiver.local.effective, defaults.receiver_default);
+        assert_eq!(receiver.source_limits, None);
+        let revision = receiver.local.generation;
+        assert!(s
+            .save_share_import_limits(id, revision, Some(defaults.source_default))
+            .await
+            .is_err());
+        assert_eq!(
+            s.save_share_import_limits(id, revision, Some(high))
+                .await
+                .expect("override"),
+            MutationOutcome::Applied
+        );
+        assert_eq!(
+            s.save_share_import_limits(id, revision, None)
+                .await
+                .expect("stale"),
+            MutationOutcome::Conflict
+        );
+        s.observe_source_limits(id, import.claim_id, remote, Some(source.effective))
+            .await
+            .expect("authenticated grant");
+        s.observe_source_limits(id, Uuid::new_v4(), remote, None)
+            .await
+            .expect("stale claim");
+        let receiver = s
+            .share_import_limits(id)
+            .await
+            .expect("read")
+            .expect("import");
+        assert_eq!(receiver.source_limits, Some(source.effective));
+        assert_eq!(receiver.local.effective.max_height, Some(2160));
+        assert_eq!(receiver.local.effective.max_bitrate_kbps, Some(40000));
+        assert_eq!(
+            s.save_share_import_limits(id, revision + 1, None)
+                .await
+                .expect("clear"),
+            MutationOutcome::Applied
+        );
+        let receiver = s
+            .share_import_limits(id)
+            .await
+            .expect("read")
+            .expect("import");
+        assert_eq!(receiver.local.generation, revision + 2);
+        assert_eq!(receiver.local.limits, None);
+        assert_eq!(receiver.local.effective, defaults.receiver_default);
+        let after = s
+            .sharing_import(id)
+            .await
+            .expect("read")
+            .expect("import")
+            .summary;
+        assert_eq!(before.lifecycle_generation, after.lifecycle_generation);
+        assert_eq!(before.assignment_generation, after.assignment_generation);
+    })
+    .await;
+}

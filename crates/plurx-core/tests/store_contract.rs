@@ -13322,6 +13322,9 @@ async fn drop_baseline_sharing_schema(client: &Client) {
         ))
         .expect("published Sharing custody shape");
     witness
+        .execute_batch(include_str!("../src/store/sharing_limits_schema.sql"))
+        .expect("published Sharing limits shape");
+    witness
         .execute_batch(hiqlite::Error::SOURCE_LAYOUT_GUARD_DDL)
         .expect("published Local dispatch assertion shape");
     let expected = witness
@@ -13391,6 +13394,7 @@ async fn drop_baseline_sharing_schema(client: &Client) {
     let tables = [
         include_str!("../src/store/sharing_schema.sql"),
         include_str!("../src/store/sharing_ingress_custody_schema.sql"),
+        include_str!("../src/store/sharing_limits_schema.sql"),
     ]
     .into_iter()
     .flat_map(str::lines)
@@ -22558,6 +22562,7 @@ async fn populated_current_sqlite_import_preserves_new_durable_rows_only() {
     for table in [
         include_str!("../src/store/sharing_schema.sql"),
         include_str!("../src/store/sharing_ingress_custody_schema.sql"),
+        include_str!("../src/store/sharing_limits_schema.sql"),
     ]
     .into_iter()
     .flat_map(str::lines)

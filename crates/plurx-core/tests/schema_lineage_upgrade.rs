@@ -301,6 +301,7 @@ async fn rewind_empty_baseline_sharing(client: &Client) {
     let tables = [
         include_str!("../src/store/sharing_schema.sql"),
         include_str!("../src/store/sharing_ingress_custody_schema.sql"),
+        include_str!("../src/store/sharing_limits_schema.sql"),
     ]
     .into_iter()
     .flat_map(str::lines)

@@ -2214,6 +2214,22 @@ fn rewind_reader_turns_to_v178(conn: &rusqlite::Connection) {
 /// Step v175 (terminal history sweep version 3) back to the version-2
 /// trigger and marker. Requests and the cursor stay.
 fn rewind_history_sweep_v3_to_v174(conn: &rusqlite::Connection) {
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .expect("sharing limits ordinal");
+    if version == 183 {
+        for table in [
+            "sharing_export_limits",
+            "sharing_import_limits",
+            "sharing_observed_limits",
+        ] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .expect("limits inventory");
+            assert_eq!(count, 0, "populated limits cannot be rewound");
+        }
+        conn.execute_batch("DROP TABLE sharing_export_limits; DROP TABLE sharing_import_limits; DROP TABLE sharing_observed_limits; PRAGMA user_version=182;").expect("rewind empty limits");
+    }
     rewind_empty_dv_lost_conversions_to_v181(conn);
     rewind_queue_upkeep_to_v179(conn);
     rewind_reader_turns_to_v178(conn);

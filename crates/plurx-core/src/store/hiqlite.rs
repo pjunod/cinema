@@ -2883,6 +2883,7 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_reader_turn_schema(admission)),
         // After dispatch, whose publication trigger marks the requests ready.
         |store, admission, _| Box::pin(store.install_analysis_ready_interest(admission)),
+        |store, admission, _| Box::pin(store.install_sharing_limits(admission)),
     ];
 
     /// `fresh` is true only while bootstrapping a new cluster.
@@ -6912,6 +6913,44 @@ impl HiqliteAuthStore {
         ))
     }
 
+    async fn has_sharing_limits(&self) -> Result<bool, StoreError> {
+        // authority: verify the committed tables before admitting policy writes.
+        let rows = self
+            .client()
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "sharing_limits_schema",
+                super::sharing::limits::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        super::sharing::limits::has_schema(&rows.into_iter().map(|row| row.sql).collect::<Vec<_>>())
+    }
+
+    async fn install_sharing_limits(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_sharing_limits().await? {
+            return Ok(());
+        }
+        let statements = super::hiqlite_library_channels::split_schema_statements(
+            super::sharing::limits::SCHEMA,
+        )
+        .into_iter()
+        .map(|s| (s, params!()))
+        .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.has_sharing_limits().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "shared playback limits install did not settle".into(),
+        ))
+    }
+
     async fn has_dv_lost_conversions_schema(&self) -> Result<bool, StoreError> {
         let rows = self
             .client()
@@ -9085,6 +9124,18 @@ impl HiqliteAuthStore {
             ),
             ("DELETE FROM sharing_viewers WHERE true".into(), params!()),
             ("DELETE FROM sharing_import_rotations".into(), params!()),
+            (
+                "DELETE FROM sharing_observed_limits WHERE true".into(),
+                params!(),
+            ),
+            (
+                "DELETE FROM sharing_import_limits WHERE true".into(),
+                params!(),
+            ),
+            (
+                "DELETE FROM sharing_export_limits WHERE true".into(),
+                params!(),
+            ),
             ("DELETE FROM sharing_imports WHERE true".into(), params!()),
             ("DELETE FROM sharing_rotations".into(), params!()),
             (
