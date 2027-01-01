@@ -115,6 +115,15 @@ deliberately have no session capability and cannot be stopped through this read
 surface. SQLite and peerless responses omit the clustered-only fields, so
 existing native decoders retain their original wire shape and behavior.
 
+**AI subtitles** — the server makes them and every client shows them like any
+other text track. Which node and engine did the work is the server's business
+([speech on the GPU](server/SUBTITLE-GENERATION-OPERATIONS.md#speech-on-the-gpu)).
+Separately, iPhone, iPad and Apple TV (iOS and tvOS 26) and Android 14 or newer
+can caption a film on the device when no stored track fits. Those captions are
+never uploaded or kept, only cover the spoken language, and have not yet been
+run on a real device. The web player has no such path
+([captions on the device](features/DEVICE-CAPTIONS.md)).
+
 ## 2. Per-platform notes
 
 Notes on what each platform's player can and cannot do, and why the server delivers what it does. Platforms marked *not built* have no code here; their notes are the constraints a port would meet.
