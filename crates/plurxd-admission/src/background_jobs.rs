@@ -4321,7 +4321,9 @@ pub(crate) mod tests {
                     source_generation: format!("source:{n}"),
                     source_size: 4_096,
                     source_mtime: 100,
-                    source_sha256: "d".repeat(64),
+                    // The running build reads other bytes: builds of the same
+                    // ones would wait for it, not for a reader.
+                    source_sha256: if n == 0 { "c" } else { "d" }.repeat(64),
                     cache_key: format!("{n:064x}"),
                     pipeline_digest: digest.repeat(16),
                 },

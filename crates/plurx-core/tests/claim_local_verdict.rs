@@ -904,9 +904,14 @@ async fn one_reader_per_file(root: &Path) {
     let last = pair.enqueue(index_variant(film, 'c', 'd')).await;
     let replaced = pair.enqueue(index_variant(film, 'a', 'e')).await;
 
+    let boots = ["boot-a", "boot-b", "boot-c"].map(|name| (name, uuid::Uuid::new_v4().to_string()));
     let from = |job: &str, node: &str, boot: &str| ClaimJob {
         node_id: node.into(),
-        boot_id: boot.into(),
+        boot_id: boots
+            .iter()
+            .find(|(name, _)| *name == boot)
+            .map(|(_, id)| id.clone())
+            .expect("a named boot"),
         ..claim(job, 0, fragment)
     };
     assert_eq!(

@@ -15,7 +15,8 @@ fn job(index: usize, live: bool, file_id: i64, now_ms: i64) -> EnqueueJob {
             source_generation: format!("source:{file_id}"),
             source_size: 100,
             source_mtime: 1,
-            source_sha256: "d".repeat(64),
+            // Content of its own: builds of the same bytes wait for one read.
+            source_sha256: format!("{index:064}"),
             cache_key: format!("{index:064}"),
             pipeline_digest: "a".repeat(64),
         },
