@@ -651,7 +651,8 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // start intents (SQLite v173), 138 with device sign-ins (SQLite v176),
     // 139 with their nearby-prompt opt-ins (SQLite v177),
     // 140 with the lost Dolby Vision conversions (SQLite v182).
-    assert_eq!(names.len(), 140, "review every imported durable table");
+    // 143 with share limits on both sides and the last Source observation (SQLite v183).
+    assert_eq!(names.len(), 143, "review every imported durable table");
     assert!(names.contains(&"watched_seq"));
     // The watch-signal object-set marker is installed by the target itself.
     assert!(!names.contains(&"watch_signal_schema"));
