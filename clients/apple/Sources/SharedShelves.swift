@@ -203,9 +203,10 @@ extension AppModel {
 
     /// A library's newest titles. A server that does not know `sort` answers
     /// without it, in title order.
-    static func newest(_ row: SharedLibraryRow, client: SharedLibraryClient) async throws -> SharedLibraryPage {
-        do { return try await client.page(row.identity, sort: .added, limit: 24) }
-        catch APIError.refused(400, _, _, _), APIError.http(400) { return try await client.page(row.identity, limit: 24) }
+    static func newest(_ row: SharedLibraryRow, client: SharedLibraryClient,
+                       limit: Int = 24) async throws -> SharedLibraryPage {
+        do { return try await client.page(row.identity, sort: .added, limit: limit) }
+        catch APIError.refused(400, _, _, _), APIError.http(400) { return try await client.page(row.identity, limit: limit) }
     }
 
     private func showOffline(_ id: String) {
