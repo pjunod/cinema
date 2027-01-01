@@ -1554,6 +1554,11 @@ async fn restore_archive_observation_fixture_with_sharing(sharing: bool) {
             .put_setting("sharing_enabled", "1")
             .await
             .expect("actual enabled setting");
+        source
+            .store
+            .put_setting("sharing.network.device.old-node", r#"{"device":"n33"}"#)
+            .await
+            .expect("another server's device");
         assert!(source
             .prepare_source_schema_before_serving()
             .await
@@ -1704,7 +1709,25 @@ async fn restore_archive_observation_fixture_with_sharing(sharing: bool) {
     );
     assert!(status.nodes[0].is_voter);
     assert!(status.nodes[0].is_leader);
+    assert!(
+        restored
+            .membership_manager()
+            .roster_snapshot(None)
+            .await
+            .expect("restored roster")
+            .is_sole_member(),
+        "the applied membership of a real sole voter"
+    );
     if sharing {
+        assert_eq!(
+            restored
+                .store
+                .get_setting("sharing.network.device.old-node")
+                .await
+                .expect("device record"),
+            None,
+            "the other server may still run"
+        );
         assert_eq!(
             restored
                 .store
