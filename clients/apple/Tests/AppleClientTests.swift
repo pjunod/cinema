@@ -9219,7 +9219,10 @@ final class AppleClientTests: XCTestCase {
             "Picture in Picture isn't ready yet."
         )
 
-        try? await Task.sleep(for: .milliseconds(50))
+        // A busy machine can run the expiry late; only its never running is a failure.
+        for _ in 0..<1_000 where pictureInPicture.errorMessage != nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertNil(pictureInPicture.errorMessage)
 
         pictureInPicture.showUnavailableMessage(

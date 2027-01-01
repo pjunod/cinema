@@ -1,10 +1,13 @@
 package tv.plurx.app.player
 
 import tv.plurx.app.data.PlaybackQuality
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -1735,6 +1738,26 @@ class PlaybackControlSettleTest {
         // all, which is the one thing it existed to carry.
         assertEquals(2L, last.sequence)
         assertFalse(subject.status().retrying)
+        subject.stop()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `a pump that runs at once still sends what the teardown handed over`() = runTest {
+        // On a dispatcher with more than one thread the new pump can run
+        // before the hand-off returns. Launched ahead of the value it was to
+        // send, it found an empty slot and slept out the whole final exchange.
+        val harness = Harness(this)
+        val subject = assertNotNull(reporter(harness))
+        subject.start(backgroundScope)
+        advanceTimeBy(1)
+        runCurrent()
+        harness.sourceIsGone = true
+        val eager = CoroutineScope(backgroundScope.coroutineContext + UnconfinedTestDispatcher(testScheduler))
+        assertTrue(subject.settle(eager, settling(AcknowledgementState.ABORTED)))
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertEquals(AcknowledgementState.ABORTED, harness.requests.last().acknowledgement?.state)
         subject.stop()
     }
 
