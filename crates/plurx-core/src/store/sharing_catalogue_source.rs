@@ -198,8 +198,8 @@ impl<T: Backend> SharingSourceCatalogueStore for T {
             "(SELECT CASE WHEN f.hdr='dolby_vision' THEN 'dv' WHEN f.hdr='hlg' THEN 'hlg' ",
             "WHEN f.hdr IN ('hdr10','hdr10plus') THEN 'hdr10' ELSE 'sdr' END ",
             "FROM files f WHERE f.item_id=i.id AND f.height BETWEEN 1 AND 65535 ORDER BY ",
-            standard_height_sql!("f."),
-            " DESC,f.id LIMIT 1)"
+            crate::mediafacts::best_file_order_sql!(),
+            " LIMIT 1)"
         );
         let sort_key = if r.parent_id.is_none() {
             match r.sort {
