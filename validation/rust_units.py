@@ -2342,11 +2342,14 @@ def command_classify(args):
 def command_recheck(args):
     """Say which of the shards' failures fail again at the head, on a second machine of a shard's size.
 
-    Diagnostics, like `classify`: the shard's failure stands and this command
-    fails whatever the second run says. Only when every failing test passed
-    does it emit `reproduced=false`, and then the merge-base is not built:
-    a test that passes at the head on a second try needs no other commit to
-    show that the machine, the load or a race decides it.
+    Diagnostics, like `classify`: the shard's failure stands whatever the
+    second run says, because the gate reads the verdict's `failures`, never
+    this. Only when every failing test passed does it emit `reproduced=false`,
+    and then the merge-base is not built: a test that passes at the head on a
+    second try needs no other commit to show that the machine, the load or a
+    race decides it. That answer must exit 0, because the Forgejo runner sends
+    a job's outputs only when the job succeeds. Every other answer exits 1, so
+    without a clear "no" the merge-base check runs.
     """
     failures = read_json(args.failures)
     outcomes, seconds = {}, {}
@@ -2370,7 +2373,7 @@ def command_recheck(args):
                      "pass: each test still needs one on a shard.")
     summarize(lines)
     emit("reproduced", "true" if reproduced else "false")
-    return 1
+    return 1 if reproduced else 0
 
 
 def command_check_graph(args):

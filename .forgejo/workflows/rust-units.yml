@@ -800,8 +800,9 @@ jobs:
         run: |
           python3 -m validation.rust_units head-rerun \
             --archive target/rust-units/archive.tar.zst --log target/rust-units/head-nextest.log
-      # Fails like the merge-base check: the shard's failure stands. Without
-      # the output, as when an earlier step failed, the merge-base check runs.
+      # Succeeds only when every failure passed: the runner drops a failed
+      # job's outputs, and without this one the merge-base check runs. Green
+      # here clears nothing: the gate reads the verdict's failures.
       - name: Say which failures a second run reproduces
         id: recheck
         run: python3 -m validation.rust_units recheck --log target/rust-units/head-nextest.log
