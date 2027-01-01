@@ -1694,9 +1694,12 @@ impl TranscodeManager {
                 )
                 .audio_index;
                 if audio_index == head.audio_index {
-                    if let Some(start) =
-                        self.reserve_prepared_native_fel_start(source, Some(head), false)
-                    {
+                    if let Some(start) = self.reserve_prepared_native_fel_start(
+                        source,
+                        req.audio_delivery.as_ref(),
+                        Some(head),
+                        false,
+                    ) {
                         return Some(start);
                     }
                 }
@@ -1715,6 +1718,7 @@ impl TranscodeManager {
         let preference = native_fel_start_preference(req, self.native_fel_start_verdict(source))?;
         self.reserve_prepared_native_fel_start(
             source,
+            req.audio_delivery.as_ref(),
             None,
             preference == NativeFelStartPreference::ProveResume,
         )
@@ -3135,32 +3139,17 @@ impl TranscodeManager {
         processed_trial: bool,
         deadline: std::time::Instant,
     ) -> Result<crate::admission::TranscodePermit, String> {
-        let hardware_limit = self.max_hw_sessions().await;
-        let software_budget = self.software_budget().await;
+        let limits = self.capacity_limits().await;
         crate::vodencode::admit_processed_trial(
             &self.admissions,
-            hardware_limit,
-            software_budget,
+            limits.hardware,
+            limits.software,
             resources,
             deadline,
         )
         .await
-        .map_err(|unadmittable| {
-            let threads = resources.cpu_threads;
-            let message = if unadmittable && resources.hardware_slot && hardware_limit == 0 {
-                "DV processing needs a GPU slot and this server's hardware transcode limit is 0"
-                    .to_owned()
-            } else if unadmittable {
-                format!(
-                    "DV processing needs {threads} CPU threads ({renderer_threads} renderer, {} \
-                     encoder) and this server's software encoder budget is {software_budget}",
-                    threads.saturating_sub(renderer_threads)
-                )
-            } else {
-                format!(
-                    "DV processing needs a GPU slot and {threads} CPU threads that other work holds"
-                )
-            };
+        .map_err(|refusal| {
+            let message = refusal.processed_message(resources, renderer_threads, limits);
             if processed_trial {
                 vod_refusal_error("processed_worker_capacity", message)
             } else {
@@ -3185,13 +3174,12 @@ impl TranscodeManager {
                 decoder_threads: None,
             },
         );
-        let hardware_limit = self.max_hw_sessions().await;
-        let software_budget = self.software_budget().await;
+        let limits = self.capacity_limits().await;
         // Background work yields to a trial, so what it holds is not a no.
         self.admissions.background_is_active()
             || self.admissions.live_fits_after_release(
-                hardware_limit,
-                software_budget,
+                limits.hardware,
+                limits.software,
                 wanted,
                 &own,
             )

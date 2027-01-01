@@ -19,7 +19,9 @@ use super::background_jobs_delivery::{DELIVERIES_SQL, WAITERS_SQL};
 pub use super::background_jobs_domain::BindLibraryJob;
 use super::background_jobs_fragment::PUBLISH_FRAGMENT_SQL;
 pub use super::background_jobs_fragment::{FragmentJobFailure, PublishFragmentJob};
-pub use super::background_jobs_fragment_admission::EnqueueFragmentJob;
+pub use super::background_jobs_fragment_admission::{
+    EnqueueFragmentJob, FRAGMENT_REPAIR_WINDOW_MS,
+};
 pub use super::background_jobs_library::{
     CompleteLibraryWork, LibraryWorkQuery, LibraryWorkRecord, NewLibraryWork,
 };
@@ -928,7 +930,17 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
         WHERE cache_key = json_extract(body, '$.fragment_domain.cache_key')
           AND target_node_id = json_extract(body, '$.fragment_domain.target_node_id')
           AND state IN ('failed','cancelled')
-          AND (COALESCE(last_error_code, '') != 'queue_expired' OR index_retry_deadline_ms != 0)) THEN 'domain_terminal'
+          AND (COALESCE(last_error_code, '') != 'queue_expired' OR index_retry_deadline_ms != 0)
+          -- A repair nobody cancelled only ran out of time in the queue, and
+          -- the copy that needs it still waits: its next window may ask
+          -- again. A cancelled one keeps its receipt, ended before its
+          -- deadline.
+          AND NOT (state = 'cancelled' AND json_extract(body, '$.fragment_repair') = 1
+            AND NOT EXISTS (SELECT 1 FROM background_job_waiters ended
+              WHERE ended.request_scope = json_extract(body, '$.request.scope')
+                AND ended.request_id > json_extract(body, '$.fragment_domain.cache_key') || ':'
+                AND ended.request_id < json_extract(body, '$.fragment_domain.cache_key') || ';'
+                AND ended.state = 'cancelled' AND ended.updated_at_ms < ended.deadline_ms))) THEN 'domain_terminal'
     WHEN active_state = 'cancelling' THEN 'job_cancelling'
     -- A draining group takes no new work. Joining live work is not new work,
     -- nor is what continues work already accepted: a legacy import, a

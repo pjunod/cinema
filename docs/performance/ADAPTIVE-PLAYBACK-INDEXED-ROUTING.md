@@ -88,7 +88,9 @@ Compose deployment in with the
 unproven on real hardware; that turns this route on. A default for any
 supported deployment is open work of the adaptive playback programme, not of
 this route. The daemon logs one startup line, `no delegated native root;
-finite producers run uncontained`, with the reason it has none.
+finite producers run uncontained`, with the reason it has none. The System
+page and `resource_ownership.producer_containment` in `/api/v1/system` repeat
+that reason.
 
 ## What an indexed build holds
 

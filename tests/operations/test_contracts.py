@@ -2221,18 +2221,14 @@ assert.equal(context.ACT_TIMER, null);
         ):
             compiler_header = compiler_job.split("    steps:", 1)[0]
             self.assertIn(compiler_pool, compiler_header)
-        for compiler_job in (
-            fast_rust,
-            metadata_jobs["cluster_wal"],
-        ):
-            compiler_header = compiler_job.split("    steps:", 1)[0]
-            self.assertRegex(
-                compiler_header,
-                r'(?m)^      CARGO_BUILD_JOBS: "1"$',
-            )
-        # The effort and main-fast Rust compiles size Cargo from their
-        # verified container instead (docs/ci/RUST-GATE-IMAGE.md).
-        for path in (".forgejo/workflows/effort-ci.yml", ".forgejo/workflows/main-fast-lane.yml"):
+        self.assertRegex(
+            metadata_jobs["cluster_wal"].split("    steps:", 1)[0],
+            r'(?m)^      CARGO_BUILD_JOBS: "1"$',
+        )
+        # The Rust compiles size Cargo from their verified container instead
+        # (docs/ci/RUST-GATE-IMAGE.md).
+        for path in (".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml",
+                     ".forgejo/workflows/main-fast-lane.yml"):
             sized = workflow_job_blocks(path)["rust_compile"]
             self.assertNotIn("CARGO_BUILD_JOBS:", sized)
             self.assertIn('run: python3 scripts/ci-cargo-jobs --profile check >> "$GITHUB_ENV"', sized)
@@ -3052,18 +3048,7 @@ assert.equal(context.ACT_TIMER, null);
         # unchanged all-target compile and vendored denied-warning Clippy.
         full_jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         self.assertRegex(effort_jobs["rust_compile"], r"(?m)^    timeout-minutes: 60$")
-        for lane, rust_job, minutes in (
-            ("full compiler", full_jobs["rust_compile"], 60),
-        ):
-            with self.subTest(lane=lane):
-                self.assertRegex(rust_job, rf"(?m)^    timeout-minutes: {minutes}$")
-                rust_env = re.search(r"(?ms)^    env:\n(.*?)(?=^    \S)", rust_job)
-                self.assertIsNotNone(rust_env, "bound Cargo concurrency at job scope")
-                self.assertEqual(
-                    [line.strip() for line in rust_env.group(1).splitlines()
-                     if line.strip() and not line.strip().startswith("#")],
-                    ['CARGO_BUILD_JOBS: "1"'],
-                )
+        self.assertRegex(full_jobs["rust_compile"], r"(?m)^    timeout-minutes: 60$")
         full_compile_steps = workflow_step_blocks(full_jobs["rust_compile"])
         self.assertEqual(workflow_step_scalar(
             full_compile_steps["Compile every Rust target without executing tests"], "run"
@@ -3768,7 +3753,7 @@ assert.equal(context.ACT_TIMER, null);
             "--mount type=bind,src=/proc/sys/kernel/random/boot_id,dst=/run/plurx-host-boot-id,readonly",
             options,
         )
-        self.assertIn("--memory 16g --memory-swap 16g --cpus 4", options)
+        self.assertIn("--memory 10g --memory-swap 10g --cpus 4", options)
         self.assertIn("--cpuset-cpus 0-3 --pids-limit 4096", options)
         self.assertIn("      PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe", job)
         steps = workflow_step_blocks(job)
@@ -3848,7 +3833,7 @@ assert.equal(context.ACT_TIMER, null);
         # It runs in a one-job VM of the heavy label class.
         self.assertEqual(runner_fleet_module.workflow_label_sets(header), [("ci-fleet-plurx-heavy-v1",)])
         self.assertIn(
-            "      options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096\n",
+            "      options: --memory 14g --memory-swap 14g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096\n",
             header,
         )
         self.assertIn('    env:\n      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "2"\n', header)

@@ -1,6 +1,6 @@
 # The hiqlite fork and what it drags in — decide the ownership, then cut the graph
 
-**Status:** implementation in progress (M1-M3 merged, M4 merged as far as candle allows; M0 measured and M5 (d) in [#558](http://forge.lan:3000/noirr/plurx/pulls/558), M5 (b)-(c) declined on M0's numbers); M6 two accepted mechanisms, sixteen generic rows pending as of 2026-12-27 · **Executes:** §4.3 / F-sc-11 / F-hist-12 /
+**Status:** implementation in progress (M1-M3 merged, M4 merged as far as candle allows; M0 measured and M5 (d) in [#558](http://forge.lan:3000/noirr/plurx/pulls/558), M5 (b)-(c) declined on M0's numbers); M6 two accepted mechanisms, eighteen generic rows pending as of 2026-12-31 · **Executes:** §4.3 / F-sc-11 / F-hist-12 /
 F-build-ops-codehealth-5, -6, -7 from
 [ARCHITECTURE-REVIEW-2026-09-20.md](../reviews/ARCHITECTURE-REVIEW-2026-09-20.md)
 · **Written:** 2026-09-20 against `main` @ `0f02b7ea`
@@ -1193,11 +1193,17 @@ caller-owned listeners through startup without releasing and rebinding their
 reserved addresses. Both are pending M6. The ledgers then contained
 sixteen generic rows, with fourteen pending and two accepted.
 
-**Rows 41 and 43 added, 2026-12-27.** The ledgers now contain
+**Rows 41 and 43 added, 2026-12-27.** The ledgers then contained
 eighteen generic rows, with sixteen pending and two accepted. Hiqlite 41 keeps the old leader's client
 stream until it has answered what it accepted, instead of failing those
 requests when another one is forwarded. Hiqlite 43 holds a committed entry that
 a node's own storage refuses, instead of recording it as applied.
+
+**Rows 47 and 48 added, 2026-12-31.** The ledgers now contain twenty generic rows,
+with eighteen pending and two accepted. Hiqlite 47 lets a retried promotion
+finish one that stopped between its joint and uniform entries. Hiqlite 48
+proposes only the node being promoted, so a removal that stopped half way does
+not get its node's vote back.
 
 [Upstream PR 374](https://github.com/sebadob/hiqlite/pull/374) merged on
 2026-10-05 as

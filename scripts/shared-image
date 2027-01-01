@@ -59,6 +59,19 @@ Sharing applies only when it is safe to name the image by its commit:
   host override's `image:`) is a different image from the shared one, so it is
   neither replaced by a pulled image nor published as one.
 
+Each shared commit leaves an image on every host that ran it, so `settle` ends by
+removing old ones, only after it has seen this host's plurxd container healthy
+(a cluster member after the wait above, any other after one look). A build is an
+image whose tags are all `build-<commit>-<arch>-<variant>`, under the configured
+repository's path at any registry address (the address changes, the path does
+not), and whose revision and variant labels agree with each tag. Kept: every
+image a container uses, running or stopped, and the KEEP_BUILDS newest others,
+by when this host last tagged them (`Created` is the commit's time in these
+reproducible builds, not the host's). An image with any other tag is left alone,
+so tag one to keep it. Removal is `docker image rm`, unforced, one tag at a
+time, within CLEANUP_BUDGET seconds; what is left waits for the next deploy.
+The registry may no longer hold a removed build, so that copy can be the last.
+
 `build-` tags are a host's own build of a commit. No subcommand can fail
 a deploy: an unreachable or unauthenticated registry, a refused push or any
 unexpected error is reported in one line on stderr and the deploy carries on
@@ -74,6 +87,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import json
 import os
 import random
 import re
@@ -83,6 +97,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -126,6 +141,15 @@ TURN_ERRORS = 3          # consecutive registry failures before deploying alone
 HEALTH_MARGIN = 900      # past the start period the container itself allows
 EMPTY_TAR = bytes(10240)
 
+# A host keeps what its containers use and this many other builds to roll back
+# to. Each is about 1.7 GB of its own, so five cost under 10 GB; anything older
+# is a build from source away.
+KEEP_BUILDS = 5
+BUILD_TAG_PATTERN = re.compile(r"^build-([0-9a-f]{40})-(?:amd64|arm64)-(standalone|cluster)$")
+REMOVE_TIMEOUT = 30      # one Docker command of the cleanup
+HEALTH_LOOK = 10         # each of the two commands of its one look at the server
+CLEANUP_BUDGET = 60      # all of it: the deploy, and a cluster's turn, wait on this
+
 
 class Skip(Exception):
     """Sharing does not apply; the deploy continues with a local build."""
@@ -135,7 +159,7 @@ def note(message: str) -> None:
     print(f"shared-image: {message}", file=sys.stderr)
 
 
-def run(*args: str, cwd: Path = ROOT, timeout: int = 60,
+def run(*args: str, cwd: Path = ROOT, timeout: float = 60,
         env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(args, cwd=cwd, capture_output=True, text=True,
                           errors="replace", timeout=timeout, env=env)
@@ -730,22 +754,20 @@ def turn(pid: int) -> None:
             signal.signal(number, handler)
 
 
-def settle(sleep=time.sleep, clock=time.monotonic) -> None:
-    """Keep a cluster member's turn until its new container is healthy."""
-    try:
-        repository()
-    except Skip:
-        return  # `pull` reported it
-    if variant() != "cluster":
-        return
+def health(timeout: float = 60) -> list[str]:
+    """plurxd's `[state, start period in ns]` as Docker reports them; [] when unknown."""
+    container = run("docker", "compose", "ps", "--quiet", "plurxd", cwd=DEPLOY, timeout=timeout).stdout.strip()
+    return run("docker", "inspect", "--format",
+               "{{if .State.Health}}{{.State.Health.Status}}{{end}} "
+               "{{with .Config.Healthcheck}}{{printf \"%d\" .StartPeriod}}{{end}}",
+               container, timeout=timeout).stdout.split()
+
+
+def wait_until_healthy(sleep, clock) -> None:
     started, limit = clock(), HEALTH_MARGIN
     while True:
         try:
-            container = run("docker", "compose", "ps", "--quiet", "plurxd", cwd=DEPLOY).stdout.strip()
-            seen = run("docker", "inspect", "--format",
-                       "{{if .State.Health}}{{.State.Health.Status}}{{end}} "
-                       "{{with .Config.Healthcheck}}{{printf \"%d\" .StartPeriod}}{{end}}",
-                       container).stdout.split()
+            seen = health()
         except subprocess.TimeoutExpired:
             seen = ["starting"]  # a busy Docker says nothing about the container
         state = seen[0] if seen else ""
@@ -759,6 +781,123 @@ def settle(sleep=time.sleep, clock=time.monotonic) -> None:
         if clock() - started >= limit:
             raise Skip(f"plurxd is not healthy after {limit / 60:.0f} minutes; check this host")
         sleep(5)
+
+
+def repository_path(name: str) -> str:
+    """The repository without its registry address, as Docker tells the two apart."""
+    first, slash, rest = name.partition("/")
+    return rest if slash and (first == "localhost" or any(c in first for c in ".:[")) else name
+
+
+def is_build(ref: str, path: str, labels: dict) -> bool:
+    """Whether this helper made the tag: its shape, repository path and the image's labels."""
+    name, _, tag = ref.rpartition(":")
+    match = BUILD_TAG_PATTERN.match(tag)
+    return (match is not None and repository_path(name) == path
+            and labels.get(REVISION_LABEL) == match[1] and labels.get(VARIANT_LABEL) == match[2])
+
+
+def timestamp(value: str | None) -> float:
+    """Docker's RFC 3339 time as seconds; 0 when absent, unset or unreadable."""
+    # Docker writes nanoseconds and `Z`, which older Pythons do not parse.
+    text = re.sub(r"(\.[0-9]{1,6})[0-9]*", lambda m: m[1].ljust(7, "0"), value or "")
+    try:
+        return max(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp(), 0.0)
+    except (ValueError, OverflowError):
+        return 0.0
+
+
+def docker_output(left, *args: str) -> str:
+    """What Docker prints, within the seconds `left()` says the cleanup still has."""
+    seconds = left()
+    if seconds <= 0:
+        raise Skip("out of time; the next deploy tries again")
+    result = run("docker", *args, timeout=min(REMOVE_TIMEOUT, seconds))
+    if result.returncode != 0:
+        raise Skip(f"docker {args[0]} {args[1]} failed: {' '.join(result.stderr.split())}")
+    return result.stdout
+
+
+def old_builds(name: str, left) -> list[tuple[str, str]]:
+    """(tag, image ID) for every tag that can go, the oldest image first."""
+    path = repository_path(name)
+    listed = docker_output(left, "image", "ls", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}")
+    ids = []
+    for line in listed.splitlines():
+        ref, _, image_id = line.partition(" ")
+        repo, _, tag = ref.rpartition(":")
+        if BUILD_TAG_PATTERN.match(tag) and repository_path(repo) == path and image_id not in ids:
+            ids.append(image_id)
+    if len(ids) <= KEEP_BUILDS:
+        return []
+    containers = docker_output(left, "container", "ls", "--all", "--quiet", "--no-trunc").split()
+    used = set(docker_output(left, "container", "inspect", "--format", "{{.Image}}", *containers).split()
+               if containers else ())
+    spare = []
+    for image in json.loads(docker_output(left, "image", "inspect", *ids)):
+        refs = image.get("RepoTags") or []
+        labels = (image.get("Config") or {}).get("Labels") or {}
+        if image["Id"] in used or not all(is_build(ref, path, labels) for ref in refs):
+            continue
+        # When this host last tagged it: `pull` and `push` both run `docker tag`.
+        arrived = max(timestamp((image.get("Metadata") or {}).get("LastTagTime")),
+                      timestamp(image.get("Created")))
+        spare.append((arrived, image["Id"], refs))
+    spare.sort(reverse=True)
+    return [(ref, image_id) for _, image_id, refs in reversed(spare[KEEP_BUILDS:]) for ref in refs]
+
+
+def remove_old_builds(name: str, deadline: float, clock=time.monotonic) -> None:
+    planned = old_builds(name, lambda: deadline - clock())
+    removed = 0
+    for index, (ref, image_id) in enumerate(planned):
+        left = deadline - clock()
+        if left <= 0:
+            note(f"{len(planned) - index} old build tags are left for the next deploy")
+            break
+        try:
+            # A tag that has moved since it was listed names a build nobody judged.
+            now = run("docker", "image", "inspect", "--format", "{{.Id}}", ref,
+                      timeout=min(REMOVE_TIMEOUT, left))
+            if now.returncode != 0 or now.stdout.strip() != image_id:
+                continue
+            result = run("docker", "image", "rm", ref,
+                         timeout=min(REMOVE_TIMEOUT, max(deadline - clock(), 1)))
+        except subprocess.TimeoutExpired:
+            note(f"removing {ref} took too long; leaving the rest for the next deploy")
+            break
+        if result.returncode != 0:
+            note(f"cannot remove {ref}: {' '.join(result.stderr.split())}")
+        else:
+            removed += 1
+    if removed:
+        note(f"removed {removed} old build tags; kept what containers use and the "
+             f"{KEEP_BUILDS} newest others")
+
+
+def settle(sleep=time.sleep, clock=time.monotonic) -> None:
+    """Keep a cluster member's turn until its new container is healthy, then drop old builds."""
+    try:
+        name = repository()
+    except Skip:
+        return  # `pull` reported it
+    if variant() == "cluster":
+        wait_until_healthy(sleep, clock)
+        deadline = clock() + CLEANUP_BUDGET
+    else:
+        deadline = clock() + CLEANUP_BUDGET
+        # `replace-server` has already waited; one look, never a second wait.
+        try:
+            state = health(HEALTH_LOOK)[:1]
+        except subprocess.TimeoutExpired:
+            state = []
+        if state != ["healthy"]:
+            note("plurxd is not confirmed healthy; keeping old build images")
+            return
+    try:
+        remove_old_builds(name, deadline, clock)
+    except Exception as error:  # noqa: BLE001 - tidying never fails a deploy
+        note(f"keeping old build images ({' '.join(str(error).split())})")
 
 
 def main(argv: list[str] | None = None) -> int:

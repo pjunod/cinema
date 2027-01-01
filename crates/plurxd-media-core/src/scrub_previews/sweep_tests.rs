@@ -465,33 +465,33 @@ async fn a_file_a_viewer_opened_is_made_even_after_the_walk_passed_it() {
     assert!(turns_until(&mut fixture, 1).await);
 }
 
-/// Turns until the first sheet is written, then holds the build there. A slow
-/// host may need several turns for that sheet, and a turn may end without it.
+/// Turns until the first sheet is written, then holds the build there.
 async fn stopped_after_a_sheet(fixture: &mut Fixture) -> PathBuf {
+    let stop = CancellationToken::new();
     let previews = Arc::clone(&fixture.sweep.deps.previews);
-    for _ in 0..12 {
-        let stop = CancellationToken::new();
-        let sheet_written = async {
-            while previews
-                .snapshot()
-                .building
-                .is_none_or(|(_, ready, _)| ready == 0)
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            stop.cancel();
-            std::future::pending::<()>().await;
-        };
-        tokio::select! {
-            _ = fixture.sweep.turn(&stop) => {}
-            () = sheet_written => {}
+    let sheet_written = async {
+        while previews
+            .snapshot()
+            .building
+            .is_none_or(|(_, ready, _)| ready == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let build = fixture.sweep.build.as_ref().expect("kept for the next run");
-        if build.stored.manifest.ready_tiles > 0 {
-            return build.dir.clone();
+        stop.cancel();
+        std::future::pending::<()>().await
+    };
+    let turns = async {
+        while !stop.is_cancelled() {
+            fixture.sweep.turn(&stop).await;
         }
+    };
+    tokio::select! {
+        () = turns => {}
+        () = sheet_written => {}
     }
-    panic!("no sheet in twelve turns");
+    let build = fixture.sweep.build.as_ref().expect("kept for the next run");
+    assert!(build.stored.manifest.ready_tiles > 0);
+    build.dir.clone()
 }
 
 #[tokio::test]
@@ -553,9 +553,15 @@ async fn sheets_removed_between_runs_are_never_counted_again() {
     assert!(fixture.sweep.build.is_none(), "put aside");
     let previews = Arc::clone(&fixture.sweep.deps.previews);
     assert!(previews.held(&fixture.file).await.is_none());
-    // Made again from the start when it comes up next.
+    // Made again from the start when it comes up next. A run ends after a
+    // while, so a slow machine needs more than one.
     previews.want(fixture.file.id);
-    assert!(turns_until(&mut fixture, 1).await);
+    for _ in 0..20 {
+        fixture.sweep.turn(&shutdown).await;
+        if fixture.sweep.build.is_none() {
+            break;
+        }
+    }
     let held = previews.held(&fixture.file).await.expect("set").manifest;
     assert!(held.complete());
     let sheets = held.tile_count.div_ceil(TILES_PER_SHEET);

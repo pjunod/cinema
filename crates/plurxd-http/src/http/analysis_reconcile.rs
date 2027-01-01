@@ -1165,6 +1165,40 @@ mod background_pass_tests {
         assert!(!engines.is_stranded(&after));
     }
 
+    /// A pass keeps this node's own engine on record, and only its own: a
+    /// silent node is judged by what it last wrote itself.
+    #[tokio::test]
+    async fn a_pass_records_the_engine_this_node_runs() {
+        use crate::background_jobs::analysis_reconcile::record_own_engine;
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let key = plurx_core::store::last_analysis_engine_key(&state.node_id);
+        let recorded = || async { state.store.get_setting(&key).await.expect("read") };
+        assert_eq!(recorded().await, None);
+        for engine in ["engine-1", "engine-1", "engine-2", "engine-1"] {
+            record_own_engine(state.reconcile_context(), engine)
+                .await
+                .expect("record");
+            assert_eq!(recorded().await.as_deref(), Some(engine));
+        }
+
+        // The pass itself does it, when this node knows its engine; without
+        // a usable FFmpeg it has none to record and leaves the row alone.
+        let expected = if crate::ffmpeg::fragment_index_engine_is_current().await {
+            crate::ffmpeg::fragment_index_engine_digest().await
+        } else {
+            "engine-1".to_owned()
+        };
+        crate::background_jobs::analysis_reconcile::reconcile_retired(
+            state.reconcile_context(),
+            &mut String::new(),
+            10,
+            true,
+        )
+        .await
+        .expect("pass");
+        assert_eq!(recorded().await, Some(expected));
+    }
+
     /// A stranded row whose target is not a committed member is re-homed
     /// here through the reassign path, source checked on this node; a
     /// silent member's row stays; a removed target's row is never touched —

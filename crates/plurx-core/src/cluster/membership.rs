@@ -301,6 +301,8 @@ const PROMOTION_TARGET_SQL: &str = "SELECT node.raft_id, node.role, node.last_se
 /// A promotion barrier waits for the target's own heartbeat to prove that its
 /// local state machine applied through the quorum-confirmed barrier index.
 const PROMOTION_BARRIER_WAIT: Duration = Duration::from_secs(20);
+/// Pause between requests that a leader release a leftover membership intent.
+const MEMBERSHIP_INTENT_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Re-probe durable voter storage at least once inside the readiness window.
 /// The fsync work runs on Tokio's blocking pool, never on an async worker.
 const STORAGE_DURABILITY_PROBE_INTERVAL: Duration =
@@ -11553,6 +11555,133 @@ impl MembershipManager {
         }
     }
 
+    /// Have the leader release `raft_id`'s membership intent once the change
+    /// it covers is applied here.
+    ///
+    /// The leader writes the intent before it changes the Raft membership and
+    /// deletes it after proving the outcome. If it stops in between, or its
+    /// caller goes away, the change stands and the intent keeps that member's
+    /// roster rows frozen: no heartbeat, no activation. Repeating the request
+    /// is the retry the intent exists for. The leader finds the membership
+    /// already in place, so it grants nothing new. It finishes a vote that
+    /// stopped at its joint entry, proves the outcome and deletes the intent.
+    /// Nothing here releases it.
+    ///
+    /// An intent whose change is not applied is left to the join or promotion
+    /// that owns it.
+    async fn settle_membership_intent(&self, raft_id: u64) -> Result<(), MembershipError> {
+        let inner = self.replicated_inner()?;
+        let applied = inner.local_metrics.membership_snapshot();
+        if !applied.committed || !applied.members.contains(&raft_id) {
+            return Ok(());
+        }
+        // The intent precedes the membership entry in the log, so a replica
+        // that applied the entry holds the intent unless it was deleted.
+        let installed = inner
+            .client
+            .query_map::<CountRow, _>(
+                "settle_membership_intent",
+                "SELECT COUNT(*) AS count FROM sqlite_master \
+                 WHERE type='table' AND name='cluster_sharing_membership_intents'",
+                params!(),
+            )
+            .await?;
+        if installed.first().is_none_or(|row| row.count == 0) {
+            return Ok(());
+        }
+        let target = i64::try_from(raft_id).unwrap_or(i64::MAX);
+        let local = inner
+            .client
+            .query_map::<CountRow, _>(
+                "settle_membership_intent",
+                "SELECT COUNT(*) AS count FROM cluster_sharing_membership_intents \
+                 WHERE raft_id = $1",
+                params!(target),
+            )
+            .await?;
+        if local.first().is_none_or(|row| row.count == 0) {
+            return Ok(());
+        }
+        // This replica may trail a leader that released the intent or is
+        // removing the member, so the leader's own rows decide.
+        let Some(intent) = inner
+            .client
+            .query_consistent_map::<MembershipIntentRow, _>(
+                "settle_membership_intent",
+                "SELECT operation FROM cluster_sharing_membership_intents intent \
+                 WHERE intent.raft_id = $1 AND NOT EXISTS \
+                 (SELECT 1 FROM cluster_node_removals removal \
+                  WHERE removal.node_id = intent.node_id)",
+                params!(target),
+            )
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return Ok(());
+        };
+        let route = match intent.operation.as_str() {
+            "learner" => "add_learner",
+            _ if applied.voters.contains(&raft_id) => "become_member",
+            _ => return Ok(()),
+        };
+        let metrics = inner.client.metrics_db().await?;
+        let leader_id = metrics
+            .current_leader
+            .ok_or(MembershipError::LeaderUnavailable)?;
+        let membership = metrics.membership_config.membership();
+        let (Some(leader), Some(node)) = (
+            membership.get_node(&leader_id),
+            membership.get_node(&raft_id),
+        ) else {
+            return Err(MembershipError::LeaderUnavailable);
+        };
+        match request_member_admission(&leader.addr_api, &inner.secrets.api, route, node, true)
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(
+                    raft_id,
+                    operation = %intent.operation,
+                    "the leader released a leftover membership intent"
+                );
+                Ok(())
+            }
+            Err(
+                MembershipChangeFailure::Rejected(error)
+                | MembershipChangeFailure::Ambiguous(error),
+            ) => Err(error),
+        }
+    }
+
+    /// Settle this node's own leftover intent before startup needs its roster
+    /// row, asking again while the cluster has no leader to answer.
+    pub(crate) async fn settle_own_membership_intent(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), MembershipError> {
+        let inner = self.replicated_inner()?;
+        let raft_id = inner.identity.raft_id;
+        loop {
+            // The membership may be replicated here and not yet applied.
+            let settled = if inner.local_metrics.membership_snapshot().committed {
+                self.settle_membership_intent(raft_id).await
+            } else {
+                Err(MembershipError::Internal(
+                    "this node has not applied its cluster membership".into(),
+                ))
+            };
+            let Err(error) = settled else {
+                return Ok(());
+            };
+            let retry = tokio::time::Instant::now() + MEMBERSHIP_INTENT_RETRY_INTERVAL;
+            if retry >= deadline {
+                return Err(error);
+            }
+            tokio::time::sleep_until(retry).await;
+        }
+    }
+
     async fn wait_for_promoted_voter_reconciliation(
         &self,
         node_id: &str,
@@ -11560,6 +11689,13 @@ impl MembershipManager {
         let deadline = tokio::time::Instant::now() + PROMOTION_BARRIER_WAIT;
         loop {
             let target = self.promotion_target(node_id).await?;
+            // The heartbeat awaited below cannot land while the intent of
+            // this promotion still freezes the target's roster row.
+            if let Ok(raft_id) = u64::try_from(target.raft_id) {
+                if let Err(error) = self.settle_membership_intent(raft_id).await {
+                    tracing::debug!(%error, %node_id, "promotion intent is not released yet");
+                }
+            }
             let now = unix_ms()?;
             if target.voter_role_persisted
                 && node_is_reachable(now, target.last_seen_at)
@@ -12681,7 +12817,9 @@ impl MembershipManager {
         Ok(())
     }
 
-    /// Local advisory signal for Source recovery. A boot-set change only
+    /// Local advisory signal for Source recovery: each live member's boot, and
+    /// each removed member, whose unassigned claims any member may release.
+    /// A change only
     /// schedules work; the existing quorum observations and exact Store
     /// writes still prove the owner boot and every superseded ingress slot.
     pub async fn observed_local_ingress_boots(
@@ -12714,7 +12852,9 @@ impl MembershipManager {
              WHERE n.removed_at IS NULL AND n.last_seen_at>0
                AND n.last_seen_at BETWEEN $1 AND $2
                AND c.capability GLOB 'sharing_ingress_boot_v1:*'
-             ORDER BY n.node_id,c.capability",
+             UNION ALL SELECT node_id,'removed' AS capability
+             FROM cluster_nodes WHERE removed_at IS NOT NULL
+             ORDER BY node_id,capability",
                 params!(cutoff, now),
             )
             .await?;
@@ -14131,7 +14271,8 @@ enum MembershipChangeOutcome {
     Indeterminate,
 }
 
-enum MembershipChangeFailure {
+#[derive(Debug)]
+pub(super) enum MembershipChangeFailure {
     /// The request could not be constructed before any proposal was sent, so
     /// the caller can roll its pending removal fence back.
     Rejected(MembershipError),
@@ -14598,6 +14739,18 @@ async fn request_learner_promotion(
     api_secret: &str,
     node: &Node,
 ) -> Result<(), MembershipChangeFailure> {
+    request_member_admission(leader_api, api_secret, "become_member", node, false).await
+}
+
+/// `reconcile` asks the leader to prove a membership that is already in place
+/// and to propose nothing if it is not.
+pub(super) async fn request_member_admission(
+    leader_api: &str,
+    api_secret: &str,
+    route: &str,
+    node: &Node,
+    reconcile: bool,
+) -> Result<(), MembershipChangeFailure> {
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .connect_timeout(Duration::from_millis(500))
@@ -14606,8 +14759,11 @@ async fn request_learner_promotion(
         .map_err(|error| {
             MembershipChangeFailure::Rejected(MembershipError::Internal(error.to_string()))
         })?;
-    let response = client
-        .post(format!("https://{leader_api}/cluster/become_member/sqlite"))
+    let mut request = client.post(format!("https://{leader_api}/cluster/{route}/sqlite"));
+    if reconcile {
+        request = request.header(hiqlite::HEADER_NAME_RECONCILE_MEMBERSHIP, "1");
+    }
+    let response = request
         .header("X-API-SECRET", api_secret)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .json(&PromoteLearnerRequest {
@@ -15057,6 +15213,18 @@ impl AppliedRemovalFence {
 
 struct PromotionAttemptRow {
     attempt_id: String,
+}
+
+struct MembershipIntentRow {
+    operation: String,
+}
+
+impl From<&mut Row<'_>> for MembershipIntentRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self {
+            operation: row.get("operation"),
+        }
+    }
 }
 
 struct MembershipNodeRow {

@@ -880,7 +880,7 @@ impl TranscodeManager {
                     None,
                 )
                 .await
-                .map_err(PreparationError::Retry)?;
+                .map_err(Self::unresolved_preparation)?;
             if request.candidate_context.as_ref().is_some_and(|context| {
                 context.canonical_caps.as_ref().is_none_or(|caps| {
                     !super::manager_candidates::encoded_client_compatible(

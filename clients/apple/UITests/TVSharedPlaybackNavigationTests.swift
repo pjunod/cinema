@@ -83,11 +83,13 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
     private static let decision = "/api/v1/shared/imports/11111111-1111-4111-8111-111111111111/files/" + String(repeating: "L", count: 236) + "/decision"
 
     /// Encore's Libraries, on the first card of the shared library's shelf.
+    /// The server's own library has no titles: one with titles is a row on
+    /// the standard Home, and this arrives on an empty one.
     private func openEncoreShelf(_ server: TVNavigationServer) throws -> (app: XCUIApplication, first: XCUIElement) {
         let app = openSignIn(origin: try server.start(), layout: .encore, posterSize: "m", theme: "marquee")
         signInToFixture(in: app)
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 20)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         // An empty Home takes focus once it has loaded; leave after that.
         assertFocus(app.buttons["home:retry"], in: app, context: "Encore empty Home arrival", timeout: 15, captureOnSuccess: false)
         remote.press(.up)
@@ -103,7 +105,7 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
 
     func testEncoreSharedTitleFollowsTheRemoteAndReturnsToItsCard() throws {
         executionTimeAllowance = 240
-        let server = try TVNavigationServer(sharedFilms: true)
+        let server = try TVNavigationServer(itemCount: 0, sharedFilms: true)
         defer { server.stop() }
         let (app, first) = try openEncoreShelf(server)
         defer { app.terminate() }
@@ -158,7 +160,7 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
 
     func testEncoreSharedChoiceReachesTheStart() throws {
         executionTimeAllowance = 240
-        let server = try TVNavigationServer(sharedFilms: true)
+        let server = try TVNavigationServer(itemCount: 0, sharedFilms: true)
         defer { server.stop() }
         let (app, _) = try openEncoreShelf(server)
         defer { app.terminate() }

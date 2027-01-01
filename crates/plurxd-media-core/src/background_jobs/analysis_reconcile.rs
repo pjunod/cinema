@@ -566,11 +566,26 @@ pub async fn reconcile_retired(
     own_targets_only: bool,
 ) -> Result<ReconcileReport, ApiError> {
     let (engines, builds) = inventory_in(ctx).await?;
+    if let Some(engine) = engines.get(ctx.node_id) {
+        record_own_engine(ctx, engine).await?;
+    }
     let live = LiveAnalysisEngines {
         engines,
         members: read_members(ctx).await,
     };
     reconcile_retired_against(ctx, &live, &builds, cursor, limit, own_targets_only).await
+}
+
+/// Keep this node's engine on record, for the time it does not answer: its
+/// failed requests under engines it has left must not become live failures
+/// again because it is off. Only this node writes the row, and only when its
+/// engine changed, which takes a restart.
+pub async fn record_own_engine(ctx: ReconcileContext<'_>, engine: &str) -> Result<(), ApiError> {
+    let key = plurx_core::store::last_analysis_engine_key(ctx.node_id);
+    if ctx.store.get_setting(&key).await?.as_deref() != Some(engine) {
+        ctx.store.put_setting(&key, engine).await?;
+    }
+    Ok(())
 }
 
 /// [`reconcile_retired`] against an inventory already read.

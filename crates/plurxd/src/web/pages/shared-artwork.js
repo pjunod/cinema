@@ -202,7 +202,7 @@ const SHARED_ARTWORK=(()=>{
     finally{credit?.release();if(!job.bitmap&&job.bitmapLease){job.bitmapLease.release();job.bitmapLease=null;}if(credit)schedule();}
   }
   function visible(canvas){if(!canvas.isConnected)return false;const r=canvas.getBoundingClientRect();return r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth;}
-  function schedule(){if(rescan)return;rescan=true;Promise.resolve().then(()=>{rescan=false;hydrate(document.getElementById("shared-catalogue"));});}
+  function schedule(){if(rescan)return;rescan=true;Promise.resolve().then(()=>{rescan=false;hydrate(document.getElementById("shared-catalogue")||document.getElementById("main"));});}
   function hydrate(root){
     if(!observer&&typeof IntersectionObserver!=="undefined")observer=new IntersectionObserver(entries=>{for(const entry of entries){
       const canvas=/** @type {HTMLCanvasElement} */(entry.target);
