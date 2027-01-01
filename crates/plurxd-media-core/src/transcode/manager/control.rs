@@ -117,7 +117,7 @@ impl TranscodeManager {
         match self.vod.copy_index_usable(file, copy).await {
             Ok(usable) => usable,
             Err(reason) => {
-                tracing::debug!(file_id = file.id, %reason, "copy index question unanswered");
+                tracing::debug!(target: "plurxd::transcode", file_id = file.id, %reason, "copy index question unanswered");
                 false
             }
         }
