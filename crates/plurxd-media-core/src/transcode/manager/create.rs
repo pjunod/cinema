@@ -1694,9 +1694,12 @@ impl TranscodeManager {
                 )
                 .audio_index;
                 if audio_index == head.audio_index {
-                    if let Some(start) =
-                        self.reserve_prepared_native_fel_start(source, Some(head), false)
-                    {
+                    if let Some(start) = self.reserve_prepared_native_fel_start(
+                        source,
+                        req.audio_delivery.as_ref(),
+                        Some(head),
+                        false,
+                    ) {
                         return Some(start);
                     }
                 }
@@ -1715,6 +1718,7 @@ impl TranscodeManager {
         let preference = native_fel_start_preference(req, self.native_fel_start_verdict(source))?;
         self.reserve_prepared_native_fel_start(
             source,
+            req.audio_delivery.as_ref(),
             None,
             preference == NativeFelStartPreference::ProveResume,
         )
