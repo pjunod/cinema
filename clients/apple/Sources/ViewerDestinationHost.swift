@@ -994,12 +994,16 @@ private final class TabPageEntry: NSObject, UIGestureRecognizerDelegate {
         guard let tabs, let tab = focusedTab(in: tabs) else { return }
         looking = Task { [weak self] in
             // Two seconds: a page with nothing to focus keeps the tab.
-            for _ in 0..<20 {
+            let end = Date().addingTimeInterval(2)
+            while true {
                 do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                guard Date() < end else { return }
                 // Focus is in the page, or the viewer went to another tab.
                 guard let self, let tabs = self.tabs, self.focusedTab(in: tabs) === tab else { return }
                 tabs.setNeedsFocusUpdate()
                 tabs.updateFocusIfNeeded()
+                // It is in: a Back right after belongs to the viewer.
+                guard self.focusedTab(in: tabs) === tab else { return }
             }
         }
     }
