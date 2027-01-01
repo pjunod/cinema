@@ -2650,6 +2650,76 @@ async fn rolling_capacity_uses_frozen_verified_modes_without_a_second_store_read
     );
 }
 
+/// Every start-path reader of a planning snapshot (the offer probe, a planned
+/// create, adaptive planning, a rolling start) resolves its limits here. The
+/// zeros are what an older release would fall back on, so a reader that used
+/// them would close this node.
+#[tokio::test]
+async fn automatic_limits_ignore_the_number_kept_for_older_releases() {
+    use crate::transcode::CapacityLimits;
+    use plurx_core::resource_settings::{CapacityUpdate, LimitChoice};
+    use plurx_core::store::SqliteStore;
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let file_id = seed_file(&store).await;
+    store
+        .put_settings(&[(keys::MAX_HW_SESSIONS, "0"), (keys::SW_POOL_THREADS, "0")])
+        .await
+        .expect("legacy zeros");
+    let node_defaults = CapacityLimits {
+        hardware: DEFAULT_MAX_HW_SESSIONS,
+        software: crate::admission::software_budget(),
+        hardware_saved: false,
+        software_saved: false,
+    };
+    for (hardware, software, expected) in [
+        (LimitChoice::Automatic, LimitChoice::Automatic, node_defaults),
+        (
+            LimitChoice::Explicit { value: 0 },
+            LimitChoice::Automatic,
+            CapacityLimits {
+                hardware: 0,
+                hardware_saved: true,
+                ..node_defaults
+            },
+        ),
+        (
+            LimitChoice::Automatic,
+            LimitChoice::Explicit { value: 3 },
+            CapacityLimits {
+                software: 3,
+                software_saved: true,
+                ..node_defaults
+            },
+        ),
+    ] {
+        let revision = store
+            .resource_capacity_snapshot()
+            .await
+            .expect("capacity")
+            .expect("installed")
+            .revision;
+        assert!(store
+            .put_resource_capacity(&CapacityUpdate {
+                expected_revision: revision,
+                hardware_sessions: Some(hardware),
+                software_pool_threads: Some(software),
+            })
+            .await
+            .expect("chosen modes"));
+        let snapshot = store
+            .playback_planning_snapshot(file_id, &crate::transcode::QUALITY_PLANNING_KEYS)
+            .await
+            .expect("snapshot")
+            .expect("file");
+        assert!(snapshot.settings.contains_key(keys::MAX_HW_SESSIONS));
+        assert_eq!(
+            CapacityLimits::of_snapshot(&snapshot.capacity, &snapshot.settings),
+            expected
+        );
+        assert_eq!(CapacityLimits::read(&*store).await, expected);
+    }
+}
+
 /// An unfinished run keeps its claim and its bytes — and is never
 /// serveable.
 ///

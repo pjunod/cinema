@@ -310,7 +310,8 @@ function theaterItemBody(p){
     .concat(NAV_ORIGIN?[{href:NAV_ORIGIN.href,label:NAV_ORIGIN.label}]:[])
     .concat((p.ancestors||[]).map(a=>({href:`#/item/${exactWireId(a)}`,label:a.title})))
     .concat([{label:it.title}]);
-  const crumbs=pageHead(trail,"",itemManageMenu(p));
+  const crumbs=pageHead(trail);
+  const manage=itemManageSlot(p), mg=()=>manage.take();
 
   // The kicker: kind above the title, the way a cinema detail page labels
   // itself, with the item's span beside it: a season's air dates, otherwise
@@ -346,11 +347,11 @@ function theaterItemBody(p){
     // A photo is a picture, not a playback session: show it, and let a click
     // open the same full-screen view the grid uses.
     PHOTO_SET=[{id:it.id,title:it.title,recorded_at:it.recorded_at}];
-    acts=`<div class="actions"><button class="btnplay" onclick="openLightbox(${it.id})">View full size</button></div>`;
+    acts=`<div class="actions"><button class="btnplay" onclick="openLightbox(${it.id})">View full size</button>${mg()}</div>`;
     rest=`<img class="art th-photo" style="aspect-ratio:auto;max-height:64vh;width:auto;border-radius:var(--radius);cursor:zoom-in"
            src="${esc(photoUrl(it.id,'thumb'))}" alt="" onclick="openLightbox(${it.id})">`;
   } else if(p.shape==="book"){
-    acts=bookActions(p);
+    acts=bookActions(p,mg);
     rest=bookVersions(p);
   } else if(p.shape==="versions"){
     // Movie / episode / clip: play the best AVAILABLE version, plus labelled
@@ -360,18 +361,18 @@ function theaterItemBody(p){
     const resume=p.resume, playable=p.playable, pmeta=playbackMetaFor(p,playable);
     const watchBtn=watchControls(it);
     if(it.offloaded){
-      acts=offloadActions(it); watchOffload(exactWireId(it));
+      acts=offloadActions(it,mg); watchOffload(exactWireId(it));
     } else if(playable){
       acts=`<div class="actions">
         <button class="btnplay" onclick='play(${playable.id},${esc(JSON.stringify(it.title))},${resume},${playable.duration_ms||0},${esc(JSON.stringify(pmeta))})'>▶ ${resume?`Resume · ${fmtDur(resume)}`:'Play'}</button>
         ${resume?`<button class="ghost" onclick='play(${playable.id},${esc(JSON.stringify(it.title))},0,${playable.duration_ms||0},${esc(JSON.stringify(pmeta))})'>Start over</button>`:''}
-        ${watchBtn}</div>`;
+        ${watchBtn}${mg()}</div>`;
       acts+=playInfo;
     } else {
       // `mp`, not `p`: classic can shadow its page argument here because it
       // never uses it again. This function's `p` is still live.
       const mp=p.best?p.best.missing_path:null;
-      acts=`<div class="filemissing">⚠ This file is missing on the server, so it can’t be played — its library path may be unmounted, moved, or renamed${ME.is_admin&&mp?`:<br><code>${esc(mp)}</code>`:'.'}</div><div class="actions">${watchBtn}</div>`;
+      acts=`<div class="filemissing">⚠ This file is missing on the server, so it can’t be played — its library path may be unmounted, moved, or renamed${ME.is_admin&&mp?`:<br><code>${esc(mp)}</code>`:'.'}</div><div class="actions">${watchBtn}${mg()}</div>`;
     }
     rest=p.files.map(v=>{
       const miss=!v.available;
@@ -386,12 +387,12 @@ function theaterItemBody(p){
     }).join("");
   } else if(p.shape==="episodes"){
     const a=watchControls(it);
-    acts=bingeStripSlot(it)+(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="${a?"actions":manage.alone}">${a}${mg()}</div>`:'')+offloadContainerActions(it);
     rest=`<h2 class="section">${p.children.length} episode${p.children.length>1?'s':''}</h2>
       <div class="eplist">${p.children.map(episodeRow).join("")}</div>`;
   } else if(p.shape==="children"){
     const a=watchControls(it);
-    acts=bingeStripSlot(it)+(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+((a||manage.pending)?`<div class="${a?"actions":manage.alone}">${a}${mg()}</div>`:'')+offloadContainerActions(it);
     // `p.childLabel` straight, with no folder re-test on top of it: the model
     // already answers 'Contents' for a folder, 'Seasons' for a show and
     // 'Episodes' otherwise. classic and catalog both wrap it in a ternary that
@@ -418,8 +419,8 @@ function theaterItemBody(p){
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips th-tags">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}
         ${heroBadges?`<div class="vbadges">${heroBadges}</div>`:''}
-        ${it.overview?`<p class="overview">${esc(it.overview)}</p>`:''}
-        ${acts}</div>
+        ${it.overview?itemOverviewHtml(it):''}
+        ${acts}${manage.row()}</div>
     </div></div>${rest?`<div class="th-rest">${rest}</div>`:''}`;
 }
 

@@ -352,6 +352,14 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  network::management::interrupted_promotion_tests::a_retry_finishes_a_promotion_that_stopped_between_its_two_entries \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  network::management::interrupted_promotion_tests::a_promotion_does_not_return_the_vote_an_interrupted_removal_took \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::raft_server::tests::only_the_exact_header_value_advertises_pre_vote \
 	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
@@ -1672,7 +1680,7 @@ cinema-remote-browser-check: # Run Cinema browser contracts with provisioned Pla
 	@export PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}"; \
 		node="$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}"; \
 		if [ "$$(uname -s)" = Linux ]; then set -- xvfb-run -a "$$node"; else set -- "$$node"; fi; \
-		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs tests/web/title-logo.browser.cjs
+		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs tests/web/title-logo.browser.cjs tests/web/item-actions.browser.cjs
 
 .PHONY: library-rows-browser-check
 library-rows-browser-check: # Test grouped library rows and the duplicate-show finder with provisioned Playwright
@@ -2035,9 +2043,10 @@ docker-startup-budget-check: # Prove the resolved Compose startup budget before 
 # checkout is dirty, or an overlay pins its own image (the Pi runtime).
 # `shared-image turn` first makes hosts started together go one after another,
 # so the later ones find that image, and `settle` holds a cluster member's turn
-# until it is healthy. `turn` gets the build's variables because the preferred
-# builder compiles in there while its claim settles; the build below then finds
-# every layer cached. No step can fail the deploy.
+# until it is healthy, then removes this host's old `build-` images. `turn` gets
+# the build's variables because the preferred builder compiles in there while its
+# claim settles; the build below then finds every layer cached. No step can fail
+# the deploy.
 #
 # A signal exits the recipe's shell, not only the command it reached: Ctrl-C
 # during the push, whose own failure is ignored, must not go on to replace the

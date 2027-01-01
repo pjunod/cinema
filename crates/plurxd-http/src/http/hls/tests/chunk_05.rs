@@ -1119,6 +1119,41 @@ async fn vod_fetched_segment(fixture: &HlsDeliveryFixture, session_id: &str) -> 
     status.fetched_segment
 }
 
+/// The status a viewer polls carries the recorded failure too.
+#[tokio::test]
+async fn a_failed_streams_status_keeps_the_tool_log_and_server_paths_private() {
+    let dir = crate::test_tempdir().expect("VOD HTTP directory");
+    let fixture = HlsDeliveryFixture::publish(dir.path(), "rolling-unused").await;
+    let session_id = "vod-failed-status";
+    let _owner = install_vod_http_session(&fixture, dir.path(), session_id).await;
+    let status = fixture
+        .state
+        .transcode
+        .hls_session_status(session_id)
+        .await
+        .expect("VOD fixture status");
+    let shown = |cause: &str| {
+        let mut status = status.clone();
+        let crate::transcode::HlsSessionInfo::Vod(vod) = &mut status else {
+            panic!("fixture was not VOD");
+        };
+        vod.producer_failed = Some(cause.to_owned());
+        let body = serde_json::to_value(super::status::viewer_status(status)).expect("status");
+        body["producer_failed"].as_str().expect("a cause").to_owned()
+    };
+
+    assert_eq!(shown("source changed"), "source changed");
+    assert_eq!(
+        shown(&crate::transcode::with_helper_log(
+            "DV encoder failed: exit status: 1",
+            Some("[hevc_nvenc @ 0x55d0a1] Cannot load libcuda.so.1"),
+        )),
+        "DV encoder failed: exit status: 1"
+    );
+    let withheld = shown("sink refused: writing /var/cache/plurx/seg00004.m4s: disk full");
+    assert!(!withheld.is_empty() && !withheld.contains('/'), "{withheld}");
+}
+
 #[tokio::test]
 async fn vod_stream_finalizer_commits_only_exact_live_response_bodies() {
     use futures_util::StreamExt;

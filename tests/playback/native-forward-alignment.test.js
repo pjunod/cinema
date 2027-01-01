@@ -213,10 +213,10 @@ test("warming cannot refresh the absolute forward alignment deadline",async()=>{
 });
 
 // The second seek aims ahead by half the 97ms the first lost, capped at half a
-// 24 fps frame; at 92ms it still lands 71ms behind, more than a frame, and is
-// refused.
+// 24 fps frame; at 300ms it still lands 279ms behind, more than the
+// decoded-frame step may correct, and is refused.
 test("MSE retains its two corrective seeks and residual-drift refusal",async()=>{
-  const h=harness({mse:true,latency:[97,92],warmAfter:0});h.start();await h.advance(300);
+  const h=harness({mse:true,latency:[97,300],warmAfter:0});h.start();await h.advance(500);
   assert.equal(h.seeks.length,2);assert.equal(h.seeks[0].wanted,1911.813);
   assert.ok(Math.abs(h.seeks[1].wanted-(1911.813+0.097+1/48))<1e-9);
   assert.equal(h.seeks.every(seek=>seek.paused===false),true);

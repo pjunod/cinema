@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -970,6 +971,272 @@ class DeployTurnCase(unittest.TestCase):
                         process.kill()
                         process.wait()
                     wait_for(lambda: written(tag) == "free", "the claim was left behind")
+
+
+def build_tag(commit: str, repository: str = REPOSITORY, kind: str = "standalone") -> str:
+    return f"{repository}:build-{(commit * 40)[:40]}-amd64-{kind}"
+
+
+class FakeDaemon:
+    """This host's images and containers, answering the commands cleanup sends."""
+
+    def __init__(self) -> None:
+        self.images: dict[str, dict] = {}
+        self.containers: dict[str, str] = {}  # name -> image ID
+        self.health = "healthy"
+        self.calls: list[tuple[str, ...]] = []
+        self.refused: set[str] = set()
+        self.slow: set[str] = set()
+        self.broken = ""  # this command fails
+        self.after_listing = lambda: None
+
+    def add(self, commit: str, day: int, *tags: str, kind: str = "standalone", **labels: str) -> str:
+        image_id = "sha256:" + (commit * 64)[:64]
+        self.images[image_id] = {
+            "Id": image_id, "RepoTags": list(tags) or [build_tag(commit, kind=kind)],
+            # Reproducible builds carry the commit's time, so order here is by tag time.
+            "Created": "2020-01-01T00:00:00Z",
+            "Metadata": {"LastTagTime": f"2026-12-{day:02d}T10:00:00.123456789+01:00"},
+            "Config": {"Labels": {"org.opencontainers.image.revision": (commit * 40)[:40],
+                                  "tv.plurx.plurxd-variant": kind, **labels}},
+        }
+        return image_id
+
+    def tags(self) -> set[str]:
+        return {tag for image in self.images.values() for tag in image["RepoTags"]}
+
+    def removed(self) -> list[str]:
+        return [call[-1] for call in self.calls if call[1:3] == ("image", "rm")]
+
+    def find(self, ref: str) -> dict | None:
+        return next((image for key, image in self.images.items()
+                     if ref == key or ref in image["RepoTags"]), None)
+
+    def __call__(self, *args: str, **kwargs) -> subprocess.CompletedProcess[str]:
+        self.calls.append(args)
+        def done(out: str = "", code: int = 0, err: str = "") -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, code, out, err)
+        command = " ".join(args[1:3])
+        if command == self.broken:
+            return done(code=1, err="Cannot connect to the\nDocker daemon")
+        if command == "compose ps":
+            return done("server\n")
+        if args[1] == "inspect":
+            return done(f"{self.health} {25 * 60 * 10 ** 9}\n")
+        if command == "image ls":
+            rows = [f"{tag} {key}" for key, image in self.images.items() for tag in image["RepoTags"]]
+            self.after_listing()
+            return done("\n".join(rows + ["<none>:<none> sha256:" + "0" * 64]) + "\n")
+        if command == "container ls":
+            return done("".join(name + "\n" for name in self.containers))
+        if command == "container inspect":
+            return done("".join(self.containers[name] + "\n" for name in args[5:]))
+        if command == "image inspect" and "--format" in args:
+            image = self.find(args[-1])
+            return done(image["Id"] + "\n") if image else done(code=1, err="No such image")
+        if command == "image inspect":
+            return done(json.dumps([self.images[key] for key in args[3:]]))
+        if command == "image rm":
+            ref = args[3]
+            assert len(args) == 4, f"forced or batched removal: {args}"
+            if ref in self.slow:
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            if ref in self.refused:
+                return done(code=1, err="Error response from daemon:\nconflict")
+            image = self.find(ref)
+            image["RepoTags"].remove(ref)
+            if not image["RepoTags"]:
+                del self.images[image["Id"]]
+            return done(f"Untagged: {ref}\n")
+        raise AssertionError(f"unexpected {args}")
+
+
+class OldBuildCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.script = load_script()
+        self.daemon = FakeDaemon()
+        self.notes: list[str] = []
+        for patch in (
+            mock.patch.object(self.script, "run", self.daemon),
+            mock.patch.object(self.script, "note", self.notes.append),
+            mock.patch.dict(os.environ, PLURX_IMAGE_REPOSITORY=REPOSITORY, PLURXD_VARIANT="standalone"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def settle(self, variant: str = "standalone", clock=lambda: 0.0) -> None:
+        with mock.patch.dict(os.environ, PLURXD_VARIANT=variant):
+            self.script.settle(lambda _seconds: None, clock)
+
+    def history(self, count: int = 9) -> list[str]:
+        """Builds a, b, c... oldest first; the newest one is deployed."""
+        ids = [self.daemon.add("abcdef123"[n], n + 1) for n in range(count)]
+        self.daemon.containers["plurxd"] = ids[-1]
+        return ids
+
+    def test_old_builds_go_oldest_first_and_what_containers_use_stays(self):
+        ids = self.history()
+        self.daemon.containers["plurx-discovery"] = ids[-1]
+        self.daemon.containers["stopped"] = ids[0]
+        self.settle()
+        # Deployed (i) and the stopped container's (a), then five newest others (d-h).
+        self.assertEqual(self.daemon.removed(), [build_tag("b"), build_tag("c")])
+        self.assertEqual(set(self.daemon.images), {ids[0], *ids[3:]})
+        self.assertEqual(len(self.notes), 1, self.notes)
+        self.assertIn("removed 2 old build tags", self.notes[0])
+
+    def test_few_builds_are_left_alone(self):
+        self.history(6)
+        self.settle()
+        self.assertEqual((self.daemon.removed(), self.notes), ([], []))
+
+    def test_a_rollback_is_new_again_because_it_was_just_tagged(self):
+        ids = self.history()
+        self.daemon.images[ids[0]]["Metadata"]["LastTagTime"] = "2026-12-30T00:00:00Z"
+        self.daemon.containers.clear()
+        self.settle()
+        self.assertEqual(self.daemon.removed(), [build_tag(c) for c in "bcde"])
+
+    def test_an_unset_tag_time_falls_back_to_the_creation_time(self):
+        ids = self.history(8)
+        self.daemon.images[ids[5]]["Metadata"]["LastTagTime"] = "0001-01-01T00:00:00Z"
+        self.settle()
+        self.assertEqual(self.daemon.removed(), [build_tag("f"), build_tag("a")])
+
+    def test_an_old_registry_address_is_the_same_repository(self):
+        old = "192.0.2.6:3000/you/plurxd"
+        self.history()
+        self.daemon.add("a", 1, build_tag("a", old), build_tag("a"))
+        self.daemon.add("b", 2, build_tag("b", old))
+        self.settle()
+        # One image under two addresses counts once and is untagged one at a time.
+        self.assertEqual(self.daemon.removed(), [build_tag("a", old), build_tag("a"), build_tag("b", old), build_tag("c")])
+        self.assertNotIn("sha256:" + "a" * 64, self.daemon.images)
+
+    def test_the_repository_path_ignores_only_the_registry_address(self):
+        for name, path in (
+            ("192.0.2.6:3000/noirr/plurxd", "noirr/plurxd"), ("localhost/noirr/plurxd", "noirr/plurxd"),
+            ("[fd00::1]:5000/noirr/plurxd", "noirr/plurxd"), ("ghcr.io/noirr/plurxd", "noirr/plurxd"),
+            ("noirr/plurxd", "noirr/plurxd"), ("plurxd", "plurxd"),
+        ):
+            self.assertEqual(self.script.repository_path(name), path, name)
+
+    def test_only_this_helpers_build_tags_are_ever_touched(self):
+        self.history()
+        kept = [
+            self.daemon.add("4", 1, build_tag("4", "registry.example:5000/you/other")),
+            self.daemon.add("5", 1, build_tag("5", "registry.example:5000/plurxd")),
+            # Any other name on an image keeps the whole image.
+            *(self.daemon.add(commit, 1, build_tag(commit), other) for commit, other in (
+                ("6", f"{REPOSITORY}:main"), ("7", f"{REPOSITORY}:sha-{'7' * 12}"),
+                ("8", "plurx/plurxd:latest"), ("9", f"{REPOSITORY}:deploy-turn"))),
+            self.daemon.add("0", 1, f"{REPOSITORY}:build-{'0' * 39}-amd64-standalone"),
+        ]
+        # The shape alone proves nothing: the image must agree with its tag.
+        for commit, label in (("d0", "org.opencontainers.image.revision"), ("e0", "tv.plurx.plurxd-variant")):
+            image_id = self.daemon.add(commit, 1, build_tag(commit, "other.example:1/you/plurxd"))
+            self.daemon.images[image_id]["Config"]["Labels"][label] = ""
+            kept.append(image_id)
+        unlabelled = self.daemon.add("10", 1, build_tag("10", "other.example:2/you/plurxd"))
+        self.daemon.images[unlabelled]["Config"]["Labels"] = None
+        before = {key: list(self.daemon.images[key]["RepoTags"]) for key in [*kept, unlabelled]}
+        self.settle()
+        self.assertEqual({key: self.daemon.images[key]["RepoTags"] for key in before}, before)
+        self.assertEqual(self.daemon.removed(), [build_tag(c) for c in "abc"])
+
+    def test_a_tag_that_moved_since_it_was_listed_is_not_removed(self):
+        ids = self.history()
+
+        def rebuild() -> None:
+            self.daemon.after_listing = lambda: None
+            original = self.daemon.find
+
+            def moved(ref):
+                if ref == build_tag("a"):
+                    return {"Id": "sha256:" + "f" * 64}
+                return original(ref)
+            self.daemon.find = moved
+        self.daemon.after_listing = rebuild
+        self.settle()
+        self.assertEqual(self.daemon.removed(), [build_tag("b"), build_tag("c")])
+        self.assertIn(ids[0], self.daemon.images)
+
+    def test_a_refused_removal_is_one_line_and_the_rest_still_go(self):
+        self.history()
+        self.daemon.refused.add(build_tag("a"))
+        self.settle()
+        self.assertEqual(self.daemon.removed(), [build_tag(c) for c in "abc"])
+        self.assertEqual(self.notes[0], f"cannot remove {build_tag('a')}: Error response from daemon: conflict")
+        self.assertIn("removed 2", self.notes[1])
+
+    def test_a_slow_removal_ends_the_cleanup(self):
+        self.history()
+        self.daemon.slow.add(build_tag("a"))
+        self.settle()
+        self.assertEqual(self.daemon.removed(), [build_tag("a")])
+        self.assertEqual(len(self.notes), 1)
+
+    def test_cleanup_stops_at_its_time_budget(self):
+        self.history()
+        # The start, four looks at Docker, then one image removed in time.
+        ticks = iter([0.0] * 7 + [self.script.CLEANUP_BUDGET + 1.0])
+        self.settle(clock=lambda: next(ticks))
+        self.assertEqual(self.daemon.removed(), [build_tag("a")])
+        self.assertIn("2 old build tags are left", self.notes[0])
+
+    def test_a_slow_docker_uses_up_the_budget_before_anything_is_removed(self):
+        for variant in ("standalone", "cluster"):
+            with self.subTest(variant=variant):
+                self.daemon.images.clear()
+                self.history()
+                self.daemon.calls, self.notes[:] = [], []
+                now, seconds, answer = [0.0], [], self.script.run
+
+                def slow(*args, timeout=60, **kwargs):
+                    if args[:2] in (("docker", "image"), ("docker", "container")):
+                        seconds.append(timeout)
+                        now[0] += timeout
+                    return answer(*args, timeout=timeout, **kwargs)
+
+                with mock.patch.object(self.script, "run", slow):
+                    self.settle(variant, clock=lambda: now[0])
+                self.assertEqual(seconds, [30, 30])
+                self.assertLessEqual(now[0], self.script.CLEANUP_BUDGET)
+                self.assertEqual(self.daemon.removed(), [])
+
+    def test_a_docker_that_cannot_answer_removes_nothing(self):
+        for command in ("image ls", "container ls", "container inspect", "image inspect"):
+            with self.subTest(command=command):
+                self.daemon.images.clear()
+                self.history()
+                self.daemon.broken, self.daemon.calls, self.notes[:] = command, [], []
+                self.settle()
+                self.assertEqual(self.daemon.removed(), [])
+                self.assertEqual(len(self.notes), 1)
+                self.assertNotIn("\n", self.notes[0])
+
+    def test_nothing_is_removed_until_the_server_is_healthy(self):
+        self.history()
+        for variant, health in (("standalone", "starting"), ("standalone", "unhealthy"),
+                                ("standalone", ""), ("cluster", "unhealthy"), ("cluster", "")):
+            with self.subTest(variant=variant, health=health):
+                self.daemon.health, self.daemon.calls = health, []
+                if variant == "cluster":
+                    with self.assertRaises(self.script.Skip):
+                        self.settle(variant)
+                else:
+                    self.settle(variant)
+                self.assertFalse([call for call in self.daemon.calls if call[1] == "image"])
+        self.daemon.health = "healthy"
+        self.settle("cluster")
+        self.assertEqual(self.daemon.removed(), [build_tag(c) for c in "abc"])
+
+    def test_docker_times_are_read_with_nanoseconds_and_offsets(self):
+        read = self.script.timestamp
+        self.assertEqual(read("2026-12-01T11:00:00.5+01:00"), read("2026-12-01T10:00:00.500000000Z"))
+        self.assertLess(read("2026-12-01T10:00:00Z"), read("2026-12-01T10:00:00.000001999Z"))
+        for unset in (None, "", "0001-01-01T00:00:00Z", "soon"):
+            self.assertEqual(read(unset), 0.0, unset)
 
 
 class HostSettingsCase(unittest.TestCase):
