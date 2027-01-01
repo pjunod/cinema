@@ -44,8 +44,8 @@ use crate::transport_recovery_diagnostics::{
 /// report version 2 carries the same campaign). Version 4 (role report 3)
 /// records [`BLOCKING_THREAD_KEEP_ALIVE`]: thread counts taken under another
 /// keep-alive mean something else and cannot be judged by the same rule.
-pub const TRANSPORT_RECOVERY_ARTIFACT_SCHEMA_VERSION: u32 = 4;
-pub const TRANSPORT_RECOVERY_ROLE_REPORT_SCHEMA_VERSION: u32 = 3;
+pub const TRANSPORT_RECOVERY_ARTIFACT_SCHEMA_VERSION: u32 = 5;
+pub const TRANSPORT_RECOVERY_ROLE_REPORT_SCHEMA_VERSION: u32 = 4;
 pub const TRANSPORT_RECOVERY_CYCLES_PER_ROLE: u32 = 20;
 pub const TRANSPORT_RECOVERY_SMALL_IMAGE_BYTES: u64 = 88_559_616;
 pub const TRANSPORT_RECOVERY_LARGE_IMAGE_BYTES: u64 = 177_119_232;
@@ -70,6 +70,9 @@ const RECOVERY_DEADLINE: Duration = Duration::from_secs(1_500);
 const RESOURCE_CLEANUP_HORIZON: Duration = Duration::from_secs(60);
 const RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
 const RESOURCE_STABLE_SAMPLES: usize = 2;
+/// Consecutive samples, alike in all but threads, that also settle a cycle.
+/// See [`SettlingResources`].
+const RESOURCE_THREAD_FLOOR_SAMPLES: usize = 5;
 // Transport event ages are sampled independently in the source and target
 // processes and rounded to whole milliseconds before the parent compares
 // them. Preserve causal ordering while allowing only that quantization edge.
@@ -101,8 +104,9 @@ const THREAD_ENVELOPE_ALLOWANCE: u64 = 2;
 /// keeps the count up for the rest of the campaign. That fits CI runs 19856,
 /// 19982 and 22800, which recorded counts but not what the threads were doing.
 /// At 250 ms, idle threads are gone between two resource samples, which must
-/// agree. The count is then the threads in use and the few that just finished,
-/// and a thread a recovery leaves blocked is not hidden among idle ones.
+/// agree or settle on a floor ([`SettlingResources`]). The count is then the
+/// threads in use and the few that just finished, and a thread a recovery
+/// leaves blocked is not hidden among idle ones.
 /// plurxd keeps the default; only how often idle threads are replaced differs.
 const BLOCKING_THREAD_KEEP_ALIVE: Duration = Duration::from_millis(250);
 
@@ -258,6 +262,7 @@ pub struct TransportRecoveryRoleReport {
     pub resource_owned_async_task_envelope_allowance: u64,
     pub resource_cleanup_horizon_millis: u64,
     pub resource_stable_samples: usize,
+    pub resource_thread_floor_samples: usize,
     pub campaign: RecoveryRoleCampaign,
 }
 
@@ -529,6 +534,7 @@ pub struct ClusterTransportRecoveryArtifact {
     pub resource_owned_async_task_envelope_allowance: u64,
     pub resource_cleanup_horizon_millis: u64,
     pub resource_stable_samples: usize,
+    pub resource_thread_floor_samples: usize,
     pub learner: RecoveryRoleCampaign,
     pub voter: RecoveryRoleCampaign,
 }
@@ -1142,6 +1148,7 @@ async fn run_transport_recovery_role_monitored(
                 resource_owned_async_task_envelope_allowance: OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE,
                 resource_cleanup_horizon_millis: duration_millis(RESOURCE_CLEANUP_HORIZON),
                 resource_stable_samples: RESOURCE_STABLE_SAMPLES,
+                resource_thread_floor_samples: RESOURCE_THREAD_FLOOR_SAMPLES,
                 campaign,
             };
             validate_transport_recovery_role_report(&report)?;
@@ -1422,6 +1429,7 @@ fn diagnostic_contracts(role: RecoveryRole) -> DiagnosticContracts {
         resource_cleanup_horizon_millis: duration_millis(RESOURCE_CLEANUP_HORIZON),
         resource_sample_interval_millis: duration_millis(RESOURCE_SAMPLE_INTERVAL),
         resource_stable_samples: RESOURCE_STABLE_SAMPLES,
+        resource_thread_floor_samples: RESOURCE_THREAD_FLOOR_SAMPLES,
         thread_envelope_allowance: THREAD_ENVELOPE_ALLOWANCE,
         socket_envelope_allowance: SOCKET_ENVELOPE_ALLOWANCE,
         owned_async_task_envelope_allowance: OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE,
@@ -2755,7 +2763,7 @@ async fn wait_for_applied_index(
 }
 
 /// Sample every node once the recovery's transports are released and the
-/// counts have held still for [`RESOURCE_STABLE_SAMPLES`] consecutive samples.
+/// counts have settled, as [`SettlingResources`] defines it.
 ///
 /// Released means two facts hiqlite reports: no snapshot transport
 /// observation owns work, and every Raft stream is accounted for on both
@@ -2779,8 +2787,7 @@ async fn wait_for_stable_idle_resources(
 ) -> Result<(Vec<(u64, ProcessResourceCount)>, u64)> {
     const PHASE: &str = "stable idle resource sampling";
     let mut previous = None;
-    let mut previous_leader = None;
-    let mut stable_samples = 0_usize;
+    let mut settling = SettlingResources::default();
     let mut waiting_on: Option<String> = None;
     loop {
         let remaining = match remaining_before(deadline, PHASE) {
@@ -2825,22 +2832,18 @@ async fn wait_for_stable_idle_resources(
             .map(|(node_id, sample)| (node_id, sample.counts))
             .collect::<Vec<_>>();
         let idle = busy_nodes.is_empty() && unpaired_streams.is_empty() && leader.is_some();
-        if idle && previous.as_ref() == Some(&current) && previous_leader == leader {
-            stable_samples = stable_samples.saturating_add(1);
-        } else if idle {
-            stable_samples = 1;
-        } else {
-            stable_samples = 0;
-        }
+        let settled = settling.observe(leader.filter(|_| idle), &current);
         diagnostics.record_resource_sample(
             cycle,
             &busy_nodes,
             &current,
-            stable_samples,
-            RESOURCE_STABLE_SAMPLES,
+            [
+                (settling.repeated, RESOURCE_STABLE_SAMPLES),
+                (settling.alike, RESOURCE_THREAD_FLOOR_SAMPLES),
+            ],
         )?;
-        if let (true, Some(leader)) = (stable_samples >= RESOURCE_STABLE_SAMPLES, leader) {
-            return Ok((current, leader));
+        if let Some(settled) = settled {
+            return Ok(settled);
         }
         waiting_on = Some(describe_resource_wait(
             &busy_nodes,
@@ -2848,16 +2851,93 @@ async fn wait_for_stable_idle_resources(
             leader.is_none(),
             &current,
             previous.as_deref(),
-            stable_samples,
+            &settling,
         ));
         previous = Some(current);
-        previous_leader = leader;
         let remaining = match remaining_before(deadline, PHASE) {
             Ok(remaining) => remaining,
             Err(error) => return Err(annotate_resource_wait(error, waiting_on.as_deref())),
         };
         tokio::time::sleep(RESOURCE_SAMPLE_INTERVAL.min(remaining)).await;
     }
+}
+
+/// Decides when consecutive idle samples have settled, and on what.
+///
+/// Settled is [`RESOURCE_STABLE_SAMPLES`] identical samples, or
+/// [`RESOURCE_THREAD_FLOOR_SAMPLES`] alike in all but threads. The second is
+/// for a loaded host: [`BLOCKING_THREAD_KEEP_ALIVE`] makes the thread count the
+/// blocking work in flight at that instant, which need not read the same twice
+/// on every node at once (CI run 23364: 20 samples in 60 s, the last ten alike
+/// in all but threads). Each node is recorded at its lowest thread count in the
+/// run of alike samples: a thread a recovery leaves blocked is in all of them.
+#[derive(Default)]
+struct SettlingResources {
+    /// The samples so far, all idle, under one leader and alike in all but
+    /// threads: the leader and each node's counts, threads at their lowest.
+    run: Option<(u64, Vec<(u64, ProcessResourceCount)>)>,
+    last: Vec<(u64, ProcessResourceCount)>,
+    alike: usize,
+    /// How many of the latest samples were identical, threads included.
+    repeated: usize,
+}
+
+impl SettlingResources {
+    /// Take the next sample; `leader` is `None` while the cluster is not idle
+    /// under one leader, which starts the count again.
+    fn observe(
+        &mut self,
+        leader: Option<u64>,
+        current: &[(u64, ProcessResourceCount)],
+    ) -> Option<(Vec<(u64, ProcessResourceCount)>, u64)> {
+        let Some(leader) = leader else {
+            *self = Self::default();
+            return None;
+        };
+        let continues = self.run.as_ref().is_some_and(|(led_by, lowest)| {
+            *led_by == leader && same_but_for_threads(lowest, current)
+        });
+        if let (true, Some((_, lowest))) = (continues, self.run.as_mut()) {
+            for ((_, kept), (_, count)) in lowest.iter_mut().zip(current) {
+                kept.threads = kept.threads.min(count.threads);
+            }
+            self.alike += 1;
+            self.repeated = if self.last == current {
+                self.repeated + 1
+            } else {
+                1
+            };
+        } else {
+            self.run = Some((leader, current.to_vec()));
+            self.alike = 1;
+            self.repeated = 1;
+        }
+        self.last = current.to_vec();
+        let settled =
+            self.repeated >= RESOURCE_STABLE_SAMPLES || self.alike >= RESOURCE_THREAD_FLOOR_SAMPLES;
+        self.run
+            .as_ref()
+            .filter(|_| settled)
+            .map(|(leader, lowest)| (lowest.clone(), *leader))
+    }
+}
+
+/// Whether two samples hold the same nodes and differ in nothing but threads.
+fn same_but_for_threads(
+    before: &[(u64, ProcessResourceCount)],
+    after: &[(u64, ProcessResourceCount)],
+) -> bool {
+    let without_threads = |sample: &[(u64, ProcessResourceCount)]| {
+        sample
+            .iter()
+            .map(|(node_id, counts)| {
+                let mut counts = counts.clone();
+                counts.threads = 0;
+                (*node_id, counts)
+            })
+            .collect::<Vec<_>>()
+    };
+    without_threads(before) == without_threads(after)
 }
 
 /// Say what the sampler was still waiting for when its horizon ran out.
@@ -2924,7 +3004,7 @@ fn describe_resource_wait(
     no_agreed_leader: bool,
     current: &[(u64, ProcessResourceCount)],
     previous: Option<&[(u64, ProcessResourceCount)]>,
-    stable_samples: usize,
+    settling: &SettlingResources,
 ) -> String {
     if !busy_nodes.is_empty() {
         return format!(
@@ -2957,8 +3037,9 @@ fn describe_resource_wait(
         None => String::new(),
     };
     format!(
-        "every node idle, with {stable_samples} of {RESOURCE_STABLE_SAMPLES} consecutive \
-         repeated samples{movement}"
+        "every node idle, with {} of {RESOURCE_STABLE_SAMPLES} consecutive repeated samples \
+         and {} of {RESOURCE_THREAD_FLOOR_SAMPLES} alike in all but threads{movement}",
+        settling.repeated, settling.alike
     )
 }
 
@@ -4574,6 +4655,7 @@ pub fn validate_transport_recovery_artifact(
             != OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE
         || artifact.resource_cleanup_horizon_millis != duration_millis(RESOURCE_CLEANUP_HORIZON)
         || artifact.resource_stable_samples != RESOURCE_STABLE_SAMPLES
+        || artifact.resource_thread_floor_samples != RESOURCE_THREAD_FLOOR_SAMPLES
     {
         bail!("transport-recovery artifact identity or execution contract drifted");
     }
@@ -4652,6 +4734,7 @@ pub fn validate_transport_recovery_role_report(report: &TransportRecoveryRoleRep
             != OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE
         || report.resource_cleanup_horizon_millis != duration_millis(RESOURCE_CLEANUP_HORIZON)
         || report.resource_stable_samples != RESOURCE_STABLE_SAMPLES
+        || report.resource_thread_floor_samples != RESOURCE_THREAD_FLOOR_SAMPLES
     {
         bail!("transport-recovery role report identity or execution contract drifted");
     }
@@ -4720,6 +4803,7 @@ pub fn assemble_transport_recovery_reports(plan: RecoveryAssemblePlan) -> Result
             != learner.resource_owned_async_task_envelope_allowance
         || voter.resource_cleanup_horizon_millis != learner.resource_cleanup_horizon_millis
         || voter.resource_stable_samples != learner.resource_stable_samples
+        || voter.resource_thread_floor_samples != learner.resource_thread_floor_samples
     {
         bail!("transport-recovery role reports do not form one qualified execution");
     }
@@ -4740,6 +4824,7 @@ pub fn assemble_transport_recovery_reports(plan: RecoveryAssemblePlan) -> Result
             .resource_owned_async_task_envelope_allowance,
         resource_cleanup_horizon_millis: voter.resource_cleanup_horizon_millis,
         resource_stable_samples: voter.resource_stable_samples,
+        resource_thread_floor_samples: voter.resource_thread_floor_samples,
         learner: learner.campaign,
         voter: voter.campaign,
     };
