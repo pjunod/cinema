@@ -234,8 +234,12 @@ async fn prepare(
 }
 
 /// Where the viewer of this request is now, unless they left.
-async fn watched_position(state: &AppState, user: &User, intent: &Intent) -> Option<i64> {
-    state
+async fn watched_position(
+    state: &AppState,
+    user: &User,
+    intent: &Intent,
+) -> Result<Option<i64>, String> {
+    Ok(state
         .store
         .ai_subtitle_intent(
             user.id,
@@ -245,10 +249,9 @@ async fn watched_position(state: &AppState, user: &User, intent: &Intent) -> Opt
             },
         )
         .await
-        .ok()
-        .flatten()
+        .map_err(|error| error.to_string())?
         .filter(|latest| !latest.viewer_released)
-        .map(|latest| latest.position_ms)
+        .map(|latest| latest.position_ms))
 }
 
 /// [`link`], waiting out a busy extractor and brief store trouble. With no

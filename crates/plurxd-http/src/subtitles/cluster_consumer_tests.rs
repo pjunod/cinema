@@ -322,6 +322,11 @@ async fn a_job_still_queued_for_a_reader_is_pending_and_not_remembered_as_a_fail
         );
     }
     assert_eq!(remembered_failure(&vtt_path(&cache, &file, 0)).await, None);
+    assert_eq!(
+        plurxd_media_core::subtitles::whole_track_progress(&cache, &file, 0).await,
+        plurxd_media::subtitle_sidecars::WholeTrackProgress::Stalled,
+        "meanwhile a viewer late in the film may have windows"
+    );
     let rows = store.analysis_requests(10).await.expect("requests");
     assert_eq!(rows.len(), 1, "asking again joins the same job");
     assert_eq!(rows[0].state, "queued");

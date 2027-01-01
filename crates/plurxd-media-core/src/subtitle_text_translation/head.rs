@@ -27,6 +27,9 @@ const SPAN_SECONDS: i64 = 60;
 const AHEAD_MS: i64 = 180_000;
 const SLICE: usize = 8;
 const PAUSE: Duration = Duration::from_secs(2);
+/// How long one read waits for a CPU thread.
+const CPU_WAIT: Duration = Duration::from_secs(5);
+const NO_CAPACITY: &str = "waiting_for_playback_capacity";
 /// Failures in a row after which the viewer simply waits for the track.
 const ATTEMPTS: usize = 3;
 /// A track that is already extracted links at once and needs no head.
@@ -37,7 +40,8 @@ type Line = (i64, i64, String);
 
 /// Keep translated lines ready from the playhead onwards until dropped.
 /// `playhead` answers where the viewer is, or `None` once they left.
-/// Returns whether it gave up on a viewer who is still there.
+/// Returns whether it gave up on a viewer who is still there. Only a track
+/// with an index can be read a little at a time; others wait for the whole.
 pub async fn fill<P, F>(
     state: &TextWorker<'_>,
     file: &MediaFile,
@@ -47,8 +51,11 @@ pub async fn fill<P, F>(
 ) -> bool
 where
     P: Fn() -> F,
-    F: Future<Output = Option<i64>>,
+    F: Future<Output = Result<Option<i64>, String>>,
 {
+    if !crate::subtitle_ranges::indexed_text(file, index) {
+        return true;
+    }
     tokio::time::sleep(SETTLE).await;
     let started = Instant::now();
     // Dropping this future stops an inference already on its own thread.
@@ -98,7 +105,7 @@ async fn run<P, PF, R, RF, T, TF>(
 ) -> bool
 where
     P: Fn() -> PF,
-    PF: Future<Output = Option<i64>>,
+    PF: Future<Output = Result<Option<i64>, String>>,
     R: Fn(i64) -> RF,
     RF: Future<Output = Result<Vec<TextCue>, String>>,
     T: Fn(Vec<TextCue>) -> TF,
@@ -109,8 +116,15 @@ where
     let (mut from, mut to) = (0, 0);
     let mut failures = 0;
     while failures < ATTEMPTS {
-        let Some(at) = playhead().await else {
-            return false;
+        let at = match playhead().await {
+            Ok(Some(at)) => at,
+            Ok(None) => return false,
+            Err(why) => {
+                failures += 1;
+                tracing::info!(why, failures, "the viewer's position could not be read");
+                tokio::time::sleep(PAUSE).await;
+                continue;
+            }
         };
         if at < from || at >= to {
             // Whole seconds: that is what a window is read from.
@@ -166,6 +180,10 @@ where
         };
         match step {
             Ok(()) => failures = 0,
+            // A busy server is a wait: nothing is wrong with the track.
+            Err(why) if why == NO_CAPACITY || crate::subtitles::is_sidecar_pending_error(&why) => {
+                tokio::time::sleep(PAUSE).await;
+            }
             Err(why) => {
                 failures += 1;
                 tracing::info!(why, failures, "no provisional subtitle lines this time");
@@ -200,15 +218,17 @@ async fn read(
             .subs_dir
             .join(format!(".tmp-{}.vtt", uuid::Uuid::new_v4())),
     );
-    let request = state
-        .source
-        .open_access()
-        .foreground_source_request(file, "subtitle-text-head");
-    crate::source_custody::with_request(
-        request,
+    let access = state.source.open_access();
+    let window = crate::source_custody::with_request(
+        access.foreground_source_request(file, "subtitle-text-head"),
         crate::subtitles::extract_vtt_window(&scratch.0, file, index, anchor_seconds, span_seconds),
-    )
-    .await?;
+    );
+    match access.flight_admission().cloned() {
+        Some(admission) => {
+            crate::subtitles::with_companion_steps(admission, CPU_WAIT, window).await?;
+        }
+        None => window.await?,
+    }
     let bytes = plurx_core::fs_secure::read_bounded_regular(&scratch.0, text::MAX_BYTES as u64)
         .await
         .map_err(|error| error.to_string())?;
@@ -237,7 +257,7 @@ async fn translate(
     } else {
         transcode.admit_speech().await
     };
-    let admission = Arc::new(admission.ok_or("waiting_for_playback_capacity")?);
+    let admission = Arc::new(admission.ok_or(NO_CAPACITY)?);
     let stop = cancel.child_token();
     let expected = cues.len();
     let inference = engine::translate_with_progress(
@@ -253,7 +273,7 @@ async fn translate(
         () = crate::subtitle_transcription::watch_speech_capacity(transcode, &admission) => {
             stop.cancel();
             let _ = inference.await;
-            return Err("waiting_for_playback_capacity".into());
+            return Err(NO_CAPACITY.into());
         }
     };
     if output.len() != expected {
@@ -291,12 +311,21 @@ mod tests {
 
     /// Runs the head with the viewer at each position in turn, then gone.
     async fn watch(positions: Vec<i64>, failing_reads: usize) -> Seen {
+        let positions = positions.into_iter().map(|at| Ok(Some(at))).collect();
+        watch_store(positions, failing_reads, "disk").await
+    }
+
+    async fn watch_store(
+        positions: Vec<Result<Option<i64>, String>>,
+        failing_reads: usize,
+        why: &str,
+    ) -> Seen {
         let mut seen = Seen::default();
         let turn = AtomicUsize::new(0);
         let failing = AtomicUsize::new(failing_reads);
         let next = || turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let gave_up = run(
-            || std::future::ready(positions.get(next()).copied()),
+            || std::future::ready(positions.get(next()).cloned().unwrap_or(Ok(None))),
             |anchor| {
                 seen.reads.lock().expect("reads").push(anchor);
                 let refuse = failing
@@ -307,7 +336,7 @@ mod tests {
                     )
                     .is_ok();
                 std::future::ready(if refuse {
-                    Err("disk".to_owned())
+                    Err(why.to_owned())
                 } else {
                     Ok(window(anchor, 60))
                 })
@@ -366,5 +395,23 @@ mod tests {
         let recovered = watch(vec![0; 30], ATTEMPTS - 1).await;
         assert!(!recovered.gave_up, "the viewer left");
         assert!(!recovered.published.lock().expect("published").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_server_is_waited_out_however_long_it_lasts() {
+        let pending = format!("{}no thread", crate::subtitles::SIDECAR_PENDING_PREFIX);
+        for why in [NO_CAPACITY, pending.as_str()] {
+            let seen = watch_store(vec![Ok(Some(0)); 30], 4 * ATTEMPTS, why).await;
+            assert!(!seen.gave_up, "{why}");
+            assert!(!seen.published.lock().expect("published").is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_position_that_cannot_be_read_is_not_a_viewer_who_left() {
+        let error = || Err("store".to_owned());
+        let once = watch_store([vec![error()], vec![Ok(Some(0)); 9]].concat(), 0, "").await;
+        assert!(!once.published.lock().expect("published").is_empty());
+        assert!(watch_store(vec![error(); 9], 0, "").await.gave_up);
     }
 }
