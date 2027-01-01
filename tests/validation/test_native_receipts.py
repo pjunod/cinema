@@ -48,6 +48,8 @@ class NativeReceiptTests(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / '.forgejo/workflows/main-fast-lane.yml').read_text()
         block = native.native_block(workflow)
         self.assertIn(f"runs-on: [{', '.join(native.RUNS_ON)}]", block)
+        full = (Path(__file__).resolve().parents[2] / '.forgejo/workflows/ci.yml').read_text()
+        self.assertIn(f"runs-on: [{', '.join(native.CI_RUNS_ON)}]", native.native_block(full, job='apple'))
         for line in native.XCODE.splitlines():
             self.assertIn(f'grep -Fxq "{line}"', block)
 
@@ -674,7 +676,7 @@ class Forge:
                      'head': {'sha': HEAD, 'ref': 'effort/example', 'repo': {'id': 1}},
                      'base': {'repo': {'id': 1}, 'ref': 'main'}}
         self.job = {'id': 8, 'run_id': 10, 'repo_id': 1, 'attempt': 1, 'status': 'success',
-                    'name': native.CI_JOB, 'runs_on': native.RUNS_ON}
+                    'name': native.CI_JOB, 'runs_on': native.CI_RUNS_ON}
         self.log = ('T1 [command]/usr/bin/git log -1 --format=%H\nT2 ' + HEAD + '\n'
                     'Artifact tv-navigation-10-1 has been successfully uploaded!\n' + native.XCODE + '\n')
 
@@ -761,6 +763,13 @@ class QualificationReceiptTests(unittest.TestCase):
         forge.job['status'] = 'cancelled'
         with self.assertRaises(ReceiptError):
             self.origin(forge, tv_cases=True)
+
+    def test_a_pass_from_before_the_primary_label_still_counts_and_keeps_its_labels(self):
+        for labels in (native.RUNS_ON, native.CI_RUNS_ON):
+            forge = Forge()
+            forge.job['runs_on'] = labels
+            with self.subTest(labels=labels):
+                self.assertEqual(self.origin(forge)['environment_contract']['runs_on'], labels)
 
     def test_the_log_must_show_the_checkout_of_this_source(self):
         for old, new in ((HEAD, 'e' * 40), ('git log -1 --format=%H', 'git status'),

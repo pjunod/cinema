@@ -51,17 +51,22 @@ from validation.python_unit_receipts import (
 JOB = 'Apple compile and native TV navigation'
 WORKFLOW = '.github/workflows/main-fast-lane.yml'
 RUNS_ON = ['self-hosted', 'macOS', 'ARM64', 'lab', 'apple', 'xcode-27.3']
+# ci.yml's job also asks for the Mac it is timed for; before 2027-01-01 it did not.
+CI_RUNS_ON = [*RUNS_ON, 'primary']
 XCODE = 'Xcode 27.3\nBuild version 27C47'
 RUNTIME = runtime_identifier('tvOS', XCODE.split()[1])
 # Reviewed digests of earlier versions of the fast lane's Apple job, whose passes
-# still count beside the candidate's own version. Moving the toolchain pin empties
+# still count beside the candidate's own version. Moving the toolchain pin emptied
 # this and CI_JOB_SHA256: every earlier version checked the retired Xcode.
 JOB_SHA256 = ()
 # The qualification's Apple job: ci.yml, dispatched for one promotion.
 CI_JOB = 'Apple iOS + tvOS tests'
 CI_WORKFLOW = '.github/workflows/ci.yml'
-# The same list for that job.
-CI_JOB_SHA256 = ()
+# The same list for that job: its text before it asked for `primary`, whose steps
+# are the same.
+CI_JOB_SHA256 = (
+    'ebcbb93b0315749a9efa52d4404c28a09841d68aeca4cc628ef278cfe225cdf9',
+)
 # That job prints every unit test twice over: a passing log is 5 MB, more than
 # the API client reads. This bound is for that one log only.
 MAX_CI_LOG = 32 * 1024 * 1024
@@ -516,7 +521,8 @@ def origin(api, artifact, scope, current, current_run, *, tv_cases=False):
             and job['attempt'] == 1 and (terminal_status(job) == 'success'
                 or (tv_cases and artifact['name'].startswith('tv-navigation-')
                     and terminal_status(job) == 'failure'))
-            and job['runs_on'] == RUNS_ON, 'Original native job did not pass its environment contract')
+            and job['runs_on'] in ((RUNS_ON, CI_RUNS_ON) if qualification else (RUNS_ON,)),
+            'Original native job did not pass its environment contract')
     name = artifact['name']
     require(name in (f'tv-navigation-{rid}-1', f'desktop-macos-check-{rid}-1'), 'Misnamed original artifact')
     log = (qualification_log(api, job['id']) if qualification
@@ -531,7 +537,7 @@ def origin(api, artifact, scope, current, current_run, *, tv_cases=False):
     return {'repository': scope['repository'], 'pr': old_scope['pr'], 'run': rid,
             'workflow': 'ci.yml' if qualification else 'main-fast-lane.yml',
             'job': job['id'], 'attempt': 1, 'commit': commit, 'artifact': artifact['id'],
-            'artifact_name': name, 'environment_contract': {'runs_on': RUNS_ON, 'xcode': XCODE}}
+            'artifact_name': name, 'environment_contract': {'runs_on': job['runs_on'], 'xcode': XCODE}}
 
 
 def native_artifacts(api, current_run):
