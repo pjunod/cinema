@@ -1,8 +1,8 @@
 # Moving from Channels to Libraries on the Apple TV tab bar could drop focus into the page.
 [[fixes]]
 id = "apple.late-page-close-keeps-tab-focus"
-commits = ["ebb2757085d8b94f424501f125e4c319635ede1c"]
+commits = ["ebb2757085d8b94f424501f125e4c319635ede1c", "6eb1eccdbfe09bbd161ba6aa747017547d43e1b5"]
 source = "clients/apple/Sources/RemoteNavigationCoordinator.swift"
-source_anchor = "if Self.nativeTabBarKeepsFocus, tab != selectedTab, !destinationFocusChosen"
+source_anchor = "if Self.nativeTabBarKeepsFocus, let page, page != selectedTab, !destinationFocusChosen"
 test = "clients/apple/Tests/RemoteNavigationTests.swift"
 test_anchor = "func testAPageClosingAfterATabChangeLeavesFocusOnTheTabBar()"
