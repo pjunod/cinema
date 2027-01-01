@@ -125,6 +125,15 @@ internal fun encoreContainer(): FormFactor {
     return if (form == FormFactor.Expanded && LocalConfiguration.current.smallestScreenWidthDp < 600) FormFactor.Compact else form
 }
 
+/** Whether this layout draws a tablet's navigation here, which the viewer may then place ([tv.plurx.app.data.TabletNavigation]). */
+@Composable
+@ReadOnlyComposable
+internal fun tabletNavigationOffered(layout: tv.plurx.app.data.ViewerLayout): Boolean = when (layout) {
+    tv.plurx.app.data.ViewerLayout.Encore -> encoreContainer() == FormFactor.Expanded
+    tv.plurx.app.data.ViewerLayout.Marquee -> currentFormFactor() == FormFactor.Expanded
+    else -> false
+}
+
 /**
  * How much of a page the shell's navigation covers. Zero unless the page asked
  * to run behind it (`ViewerPage`); such a page keeps its last row clear by

@@ -67,7 +67,7 @@ white and never amber. Each screen has one primary action.
 | Google TV, Apple TV | Top tab pill, centred, floating over artwork; Settings as a round control at the trailing edge | Home · Movies · Shows · Live TV · Search |
 | Android phone | Floating bottom pill, fixed | Home · Libraries · Live TV · Search · More |
 | iPhone | Floating bottom pill, fixed; a profile button on tab roots opens Recordings, Downloads and Settings | Home · Libraries · Live TV · Search |
-| Android tablet | Navigation rail with a distinct icon per destination | Home · Libraries · Live TV · Recordings · Channels · Search · Downloads · Settings |
+| Android tablet | Navigation rail with a distinct icon per destination. Settings → Appearance → Navigation can instead keep the rail off the page until its edge handle is swiped or tapped, or trade it for a floating top bar that tucks away as the page scrolls | Home · Libraries · Live TV · Recordings · Channels · Search · Downloads · Settings |
 | iPad | Top tab pill that converts to a sidebar listing destinations, each library by name, Recordings and Downloads, with Settings pinned at the bottom | Home · Libraries · Live TV |
 
 TV tab rule: `Movies` and `Shows` are the server's one movie library and one
@@ -84,6 +84,11 @@ tab. Only a server that has them and no Live TV gives them a `Channels` tab.
 The phone tab bar never changes its tabs and stays visible on pushed pages
 (IOS-09, IOS-13). It floats over content, which scrolls behind it (AND-08, IOS-14). A phone in landscape keeps the
 bar; it does not swap to a rail (AND-17).
+
+A player takes the whole window from its first frame on every container. Each
+page is placed beside the navigation by its own route, so the page a player
+opens from stays where it is while the player fades in over it, and a
+tablet's navigation fades with that page.
 
 ### 4.2 Back
 
