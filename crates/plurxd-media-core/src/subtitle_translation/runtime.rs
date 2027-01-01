@@ -2071,7 +2071,13 @@ pub(crate) async fn detect_spoken_language(
             continue;
         }
         phase(fence, SubtitlePhase::Transcribing, cancel).await?;
-        crate::subtitle_transcription::managed_artifacts_unchanged(engine, &model)?;
+        crate::subtitle_transcription::managed_artifacts_unchanged(engine, &model).map_err(
+            |error| {
+                execution
+                    .translation
+                    .attempt_error(engine, &spec.id, &job_id, error)
+            },
+        )?;
         rewind(&decoded.file)?;
         rewind(&model.handle)?;
         let mut command = tokio::process::Command::new(&invocation.program);

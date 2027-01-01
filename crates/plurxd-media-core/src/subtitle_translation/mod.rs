@@ -75,7 +75,7 @@ const ENGINE_FILE_CODES: [&str; 2] = ["packaged_engine_changed", "engine_staging
 
 /// For each demoted GPU engine and model: the job and failure code that would
 /// clear it if the CPU engine reproduced them, when the failure could have
-/// been the content's.
+/// been the content's or the node's.
 type FailedAccelerators = std::collections::BTreeMap<(String, String), Option<(String, String)>>;
 
 /// Mark what a recognizer stage returned: on a GPU engine, anything that went
@@ -154,8 +154,8 @@ impl Runtime {
     /// engine's recognizer stage marked ([`recognizer_stage_error`]), or a GPU
     /// engine whose file cannot be run ([`ENGINE_FILE_CODES`]), takes the
     /// engine out of use for the model; the job is retried, not failed. When
-    /// the retry on the CPU engine returns the same code, the content caused
-    /// it and the engine is back in use.
+    /// the retry on the CPU engine returns the same code, the content or the
+    /// node caused it and the engine is back in use.
     pub(crate) fn attempt_error(
         &self,
         engine: &crate::subtitle_models::artifacts::Engine,
@@ -215,7 +215,11 @@ impl Runtime {
             "GPU speech engine failed; retrying on the CPU engine"
         );
         let key = (engine_sha256.to_owned(), model_id.to_owned());
-        if matches!(code, "output_invalid" | "output_too_large") {
+        // A copy of the engine that could not be staged may be a full disk.
+        if matches!(
+            code,
+            "output_invalid" | "output_too_large" | "engine_staging_failed"
+        ) {
             // A crash or timeout already recorded stays the engine's.
             self.failed_accelerators()
                 .entry(key)
@@ -1157,7 +1161,11 @@ mod accelerator_tests {
             drop(runtime.gpu_attempt_error("gpu", "metal", "base.en", job, error));
         };
         let failed = || runtime.accelerator_failed("gpu", "base.en");
-        for code in ["output_invalid", "output_too_large"] {
+        for code in [
+            "output_invalid",
+            "output_too_large",
+            "engine_staging_failed",
+        ] {
             gpu("job", code);
             // Another job's failure, or a different one, proves nothing.
             runtime.cpu_attempt_error("base.en", "other", &task(code));
@@ -1168,7 +1176,11 @@ mod accelerator_tests {
         }
         // A crash, a backend that would not start and a timeout stay the
         // accelerator's, whatever the CPU engine then does.
-        for code in ["inference_failed", "inference_timeout"] {
+        for code in [
+            "inference_failed",
+            "inference_timeout",
+            "packaged_engine_changed",
+        ] {
             gpu("job", code);
             gpu("job", "output_invalid");
             runtime.cpu_attempt_error("base.en", "job", &task(code));
