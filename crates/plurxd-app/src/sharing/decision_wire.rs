@@ -17,10 +17,30 @@ pub struct SourceDecisionRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceDecisionReply {
+    #[serde(default, deserialize_with = "present_limits")]
+    pub limits: Option<plurx_core::sharing_limits::LimitsBlock>,
     pub protocol: u8,
     pub reference: SourcePlaybackTarget,
     #[serde(deserialize_with = "bounded_decision_value")]
     pub decision: serde_json::Value,
+}
+
+fn present_limits<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<plurx_core::sharing_limits::LimitsBlock>, D::Error> {
+    use serde::de::Error;
+    let limits: plurx_core::sharing_limits::LimitsBlock =
+        serde_json::from_value(bounded_decision_value(d)?).map_err(D::Error::custom)?;
+    if limits.reduced.len() > 5
+        || limits
+            .reduced
+            .iter()
+            .enumerate()
+            .any(|(i, r)| limits.reduced[..i].contains(r))
+    {
+        return Err(D::Error::custom("invalid limit reductions"));
+    }
+    Ok(Some(limits))
 }
 
 /// Bound JSON heap shape while parsing the peer body, before a generic Value

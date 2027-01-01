@@ -45,6 +45,11 @@ fn decision_upstream_failure(error: crate::sharing_client::PeerError) -> ApiErro
                 .into(),
             retry_after_seconds: retry_after_secs,
         },
+        crate::sharing_client::PeerError::SourceRefused { code, .. } => ApiError::typed(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            code,
+            super::shared_receiver_ingress::viewer_sentence(code),
+        ),
         _ => refused(),
     }
 }
@@ -220,7 +225,7 @@ pub(super) async fn source_decision(
     let authority = source_file_authority(state, headers, &target).await?;
     // Only a current grant-authorized complete witness admits the ordinary
     // planning store; no B file identifier is ever treated as a Local ID.
-    let snapshot = state
+    let mut snapshot = state
         .store
         .playback_planning_snapshot(
             target
@@ -232,7 +237,13 @@ pub(super) async fn source_decision(
         )
         .await?
         .ok_or_else(refused)?;
+    let policy =
+        super::shared_source_limits::SourcePolicy::load(state, authority.grant, &snapshot.file)
+            .await?;
+    policy.narrow(&mut input.caps, &mut input.force, &mut snapshot.file);
     let q = stream::Caps {
+        shared_no_dv_processing: policy.block.effective.allow_dv_processing == Some(false),
+        shared_max_kbps: policy.block.effective.max_bitrate_kbps,
         caps_v2: Some(input.caps),
         audio: input.audio,
         subtitle: input.subtitle,
@@ -240,7 +251,7 @@ pub(super) async fn source_decision(
         force: input.force,
         ..Default::default()
     };
-    let decision = stream::decision_for_source_file(state, snapshot.file, q)
+    let mut decision = stream::decision_for_source_file(state, snapshot.file, q)
         .await
         .inspect_err(|error| {
             tracing::warn!(
@@ -250,12 +261,14 @@ pub(super) async fn source_decision(
                 "shared playback decision failed"
             );
         })?;
+    policy.decision(&mut decision)?;
     authority.still_current(state, headers, &target).await?;
-    shared_library::source_file_json(
-        authority.grant,
-        &target,
-        json!({"protocol":1,"reference":target,"decision":source_decision_payload(decision)}),
-    )
+    let payload = source_decision_payload(decision);
+    let mut reply = json!({"protocol":1,"reference":target,"decision":payload});
+    if super::shared_source_limits::affirmed(headers) {
+        reply["limits"] = json!(policy.block);
+    }
+    shared_library::source_file_json(authority.grant, &target, reply)
 }
 
 pub(super) fn source_decision_payload(mut decision: stream::DecisionResponse) -> serde_json::Value {
@@ -320,6 +333,14 @@ async fn viewer_decision(
         .map_err(|_| invalid())?;
     let bytes = to_bytes(body, 128 * 1024).await.map_err(|_| invalid())?;
     let body: stream::DecisionBody = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let original_caps = body.caps.clone();
+    let receiver_limits = state
+        .store
+        .share_import_limits(import_id)
+        .await?
+        .ok_or_else(refused)?
+        .local
+        .effective;
     let input = SourceDecisionRequest {
         reference: SourcePlaybackTarget {
             server_id: reference.item.server_id,
@@ -363,15 +384,16 @@ async fn viewer_decision(
                 tracing::warn!(phase = "project", %import_id, file_id = reference.file_id.as_str(), code = "sharing_decision_projection_failed", "shared playback decision failed");
                 refused()
             })?;
-    shared_library::receiver_file_json(
-        &state,
-        &token,
-        user.id,
-        &summary,
-        &reference,
-        serde_json::to_value(projected).map_err(|_| refused())?,
-    )
-    .await
+    let mut payload = serde_json::to_value(projected).map_err(|_| refused())?;
+    if let Some(limits) = super::shared_source_limits::viewer_limits(
+        reply.limits,
+        receiver_limits,
+        &original_caps,
+        &payload,
+    ) {
+        payload["limits"] = json!(limits);
+    }
+    shared_library::receiver_file_json(&state, &token, user.id, &summary, &reference, payload).await
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ use super::*;
 pub(crate) async fn plan_source_start_rehearsal(
     state: &AppState,
     file_id: i64,
-    caps: plurx_core::playback::DeviceCaps,
+    mut caps: plurx_core::playback::DeviceCaps,
     body: CreateSession,
 ) -> Result<PreparedSourcePlayback, ApiError> {
     if caps.v != plurx_core::playback::DeviceCaps::VERSION || caps.is_empty() {
@@ -49,7 +49,15 @@ pub(crate) async fn plan_source_start_rehearsal(
         processed_upgrade_ask,
         processed_upgrade_requested,
         processed_upgrade_offered,
-    } = plan_source_playback(state, &principal, file_id, &caps, body).await?;
+    } = plan_source_playback(
+        state,
+        &principal,
+        file_id,
+        &mut caps,
+        body,
+        Default::default(),
+    )
+    .await?;
     let source_fingerprint = source_playback_fingerprint(
         &resolved.intent_fingerprint,
         resolved.native_subtitles,

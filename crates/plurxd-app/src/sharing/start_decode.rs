@@ -24,6 +24,10 @@ pub const SOURCE_START_REFUSAL_CODES: &[&str] = &[
     "source_declaration_unsupported",
     "copy_recipe_disagrees",
     "sharing_start_unsupported",
+    // T11: grant limits.
+    "sharing_limits_unsatisfiable",
+    "sharing_limits_not_offered",
+    "sharing_share_streams_full",
 ];
 
 /// Every other code a Source answers a Start with: a refusal of this attempt,

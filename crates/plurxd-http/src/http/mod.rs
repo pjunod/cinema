@@ -114,6 +114,7 @@ pub(crate) mod shared_receiver_ingress;
 pub(crate) mod shared_receiver_playback;
 pub(crate) mod shared_receiver_refusal;
 pub(crate) mod shared_source_assets;
+mod shared_source_limits;
 pub(crate) mod shared_source_playback;
 pub(crate) mod shared_start_qualifier;
 pub(crate) mod transcode_deps;

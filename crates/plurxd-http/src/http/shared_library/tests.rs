@@ -4077,6 +4077,82 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
         "Source's own direct-play decision describes the sent stream"
     );
     assert_eq!(peer_payload["decision"], expected_decision);
+    assert!(
+        peer_payload.get("limits").is_none(),
+        "legacy peer stays closed"
+    );
+    // The title decision and a hostile Original copy/quality successor
+    // must reduce the same way, without invalidating the original witness.
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../../../tests/sharing/limits-fixtures.json"
+    ))
+    .expect("limits fixtures");
+    let mut policy = fixtures["exports"]["dana"]["effective"].clone();
+    policy["max_height"] = json!(720);
+    let set_limits = |limits: &Value| {
+        writer.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('sharing.limits.source_default',?1)", [limits.to_string()]).expect("policy");
+    };
+    set_limits(&policy);
+    let mut affirmed = headers.clone();
+    affirmed.insert("x-plurx-receiver-limits", "v1".parse().expect("affirm"));
+    let mut input = decision_input();
+    input.force = Some("original".into());
+    let response = super::super::shared_playback::source_decision(&fixture.state, &affirmed, input)
+        .await
+        .expect("preview");
+    let preview: Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("body"),
+    )
+    .expect("JSON");
+    assert_eq!(preview["limits"]["reduced"], json!(["resolution"]));
+    assert_eq!(preview["limits"]["bound_by"]["max_height"], "source");
+    let original = || {
+        let mut b = body();
+        b.overrides = Some(serde_json::from_value(json!({"force":"original"})).expect("force"));
+        b.processed_upgrade = Some(false);
+        b
+    };
+    let limited = prepare_source_playback(&fixture.state, &headers, target.clone(), original())
+        .await
+        .expect("clamp unaffirmed copy");
+    assert!(!limited.processed_upgrade_offered);
+    assert!(matches!(
+        limited.request().kind,
+        crate::transcode::SessionKind::Transcode { height: 720 }
+    ));
+    assert_eq!(
+        preview["decision"]["method"],
+        json!(limited.decision().decision.method)
+    );
+    assert_eq!(
+        preview["decision"]["ladder"][0]["height"],
+        limited.resolved_height()
+    );
+    assert_eq!(
+        preview["decision"]["ladder"][0]["peak_kbps"],
+        limited.decision().shared_rung.expect("peak").peak_kbps
+    );
+    let mut upgrade = original();
+    upgrade.processed_upgrade = Some(true);
+    assert!(matches!(
+        prepare_source_playback(&fixture.state, &headers, target.clone(), upgrade).await,
+        Err(ApiError::Typed {
+            code: "sharing_limits_unsatisfiable",
+            ..
+        })
+    ));
+    policy["when_over_limit"] = json!("dont_offer");
+    set_limits(&policy);
+    assert!(matches!(
+        prepare_source_playback(&fixture.state, &headers, target.clone(), original()).await,
+        Err(ApiError::Typed {
+            code: "sharing_limits_not_offered",
+            ..
+        })
+    ));
+    set_limits(&json!({}));
     let mut wrong = decision_input();
     wrong.reference.server_id = uuid::Uuid::new_v4();
     assert!(

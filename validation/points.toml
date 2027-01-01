@@ -2372,6 +2372,7 @@ title = "Cinema sharing authority and sealed peer credentials"
 contract = "Invitation consumption, export scope, credential rotation, receiver assignment and restore fences commit atomically on SQLite and replicated storage. Peer credentials remain sealed at rest; unreadable credentials refuse startup."
 paths = [
   "crates/plurxd-http/src/http/shared_library/tests.rs",
+  "crates/plurxd-http/src/http/shared_source_limits.rs",
   "crates/plurxd-http/src/http/shared_source_playback/tests.rs",
   "crates/plurx-core/src/sharing.rs",
   "crates/plurx-core/src/sharing_invitation_pack.rs",

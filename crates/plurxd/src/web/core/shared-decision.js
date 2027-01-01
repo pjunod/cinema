@@ -25,6 +25,9 @@ const SHARED_DECISION=(()=>{
       sharing_start_deadline:"The sharing host took too long to prepare playback.",
       sharing_start_capacity:"This server is busy with other shared playback. Try again shortly.",
       sharing_start_conflict:"This shared playback request changed. Reopen the item and try again.",
+      sharing_limits_unsatisfiable:"The sharing host cannot prepare this title within the playback limits.",
+      sharing_limits_not_offered:"The sharer does not offer this title at its original quality or allow conversion.",
+      sharing_share_streams_full:"This share has reached its simultaneous stream limit. Try again when another stream ends.",
       sharing_start_unsupported:"This shared playback change is not available yet.",
       // An older sharing host, or a Profile 5 title it would have to
       // re-encode, still answers this; every other Dolby Vision title plays.

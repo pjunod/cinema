@@ -2577,6 +2577,66 @@ async fn intent_hash(
     }
 }
 #[tokio::test]
+async fn sharing_source_limit_is_atomic_and_scoped_to_the_grant() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let (grant, credential) = setup(&store).await;
+    store.sharing_txn(vec![(
+        r#"INSERT INTO settings(key,value) VALUES('sharing.limits.source_default','{"max_streams":1}')"#.into(),
+        vec![],
+    )]).await.expect("source default");
+    let first = intent(&store, grant, &credential, "viewer-a").await;
+    let mut second = intent(&store, grant, &credential, "viewer-b").await;
+    second.request.principal = PlaybackPrincipal::sharing(grant, &"e".repeat(64)).expect("viewer");
+    let members = proof();
+    let (a, b) = tokio::join!(
+        store.claim_source_media_session(&first, &members),
+        store.claim_source_media_session(&second, &members)
+    );
+    use SourceClaimOutcome::{Acquired, Capacity};
+    assert!(matches!(
+        (a.expect("claim"), b.expect("claim")),
+        (Acquired(_), Capacity(SourceCapacity::GrantSlots))
+            | (Capacity(SourceCapacity::GrantSlots), Acquired(_))
+    ));
+    let other = more_grant(&store, grant, 1).await;
+    store.sharing_txn(vec![(
+        r#"INSERT INTO sharing_export_limits(grant_id,limits_json) VALUES($1,'{"max_streams":2}')"#.into(),
+        vec![other.into()],
+    )]).await.expect("override the default for another grant");
+    let third = intent_hash(
+        &store,
+        other,
+        &credential,
+        "other-viewer",
+        format!("{:064x}", 101),
+    )
+    .await;
+    assert!(matches!(
+        store
+            .claim_source_media_session(&third, &proof())
+            .await
+            .expect("another grant"),
+        Acquired(_)
+    ));
+    let mut fourth = intent_hash(
+        &store,
+        other,
+        &credential,
+        "other-second",
+        format!("{:064x}", 101),
+    )
+    .await;
+    fourth.request.principal = PlaybackPrincipal::sharing(other, &"f".repeat(64)).expect("viewer");
+    assert!(matches!(
+        store
+            .claim_source_media_session(&fourth, &proof())
+            .await
+            .expect("override"),
+        Acquired(_)
+    ));
+}
+
+#[tokio::test]
 async fn sharing_source_capacity_keeps_expired_and_resolved_starts_until_proven_release() {
     let dir = tempfile::tempdir().expect("Source candidate fixture operation");
     for store in [

@@ -90,6 +90,21 @@ fn direct_fingerprint(session: &CreateSession) -> Result<String, SourceStartFail
     Ok(format!("{:x}", digest.finalize()))
 }
 
+fn preparation_failure(error: ApiError) -> SourceStartFailure {
+    match error {
+        ApiError::Typed {
+            code: "sharing_limits_not_offered",
+            ..
+        } => SourceStartFailure::LimitsNotOffered,
+        ApiError::Typed {
+            code: "sharing_limits_unsatisfiable",
+            ..
+        } => SourceStartFailure::LimitsUnsatisfiable,
+        ApiError::Unprocessable(_) => SourceStartFailure::Unsupported,
+        _ => SourceStartFailure::Unavailable,
+    }
+}
+
 /// A never trusts B: recompute the decision with the player's real caps and
 /// refuse unless it is direct play of this exact current file.
 pub(super) async fn prepare_source_direct(
@@ -128,7 +143,7 @@ pub(super) async fn prepare_source_direct(
     if session.subtitle_burn.is_some() || session.native_subtitles == Some(true) {
         return Err(SourceStartFailure::Unsupported);
     }
-    let caps = session
+    let mut caps = session
         .caps
         .as_ref()
         .filter(|caps| caps.v == plurx_core::playback::DeviceCaps::VERSION && !caps.is_empty())
@@ -193,17 +208,30 @@ pub(super) async fn prepare_source_direct(
         .map_err(|_| refused)?
         .ok_or(refused)?;
     let file = snapshot.file.clone();
+    let policy = super::super::shared_source_limits::SourcePolicy::load(state, grant, &file)
+        .await
+        .map_err(preparation_failure)?;
+    let mut force = session.overrides.as_ref().and_then(|o| o.force.clone());
+    let mut planning = file.clone();
+    policy.narrow(&mut caps, &mut force, &mut planning);
     let q = super::super::stream::Caps {
+        shared_no_dv_processing: policy.block.effective.allow_dv_processing == Some(false),
+        shared_max_kbps: policy.block.effective.max_bitrate_kbps,
         caps_v2: Some(caps),
         audio: session.audio,
         subtitle: session.subtitle,
         audio_offset_ms: session.audio_offset_ms,
-        force: session.overrides.as_ref().and_then(|o| o.force.clone()),
+        force,
         ..Default::default()
     };
-    let decision = super::super::stream::decision_for_source_file(state, file.clone(), q)
+    let mut decision = super::super::stream::decision_for_source_file(state, planning, q)
         .await
-        .map_err(|_| refused)?;
+        .map_err(preparation_failure)?;
+    // Even a permitted remux (e.g. DV stripped) cannot authorize a raw file.
+    policy.direct().map_err(preparation_failure)?;
+    policy
+        .decision(&mut decision)
+        .map_err(preparation_failure)?;
     if decision.decision.method != plurx_core::playback::PlaybackMethod::DirectPlay {
         return Err(SourceStartFailure::Unsupported);
     }
@@ -333,12 +361,7 @@ pub(super) async fn prepare_source_start(
     .map_err(|error| {
         #[cfg(test)]
         eprintln!("Source Start diagnostic stage=hls_preparation error={error:?}");
-        match error {
-            // The shared planner's own refusal of a burn that would cost this
-            // session its HDR grade: a definite answer, not an outage.
-            ApiError::Unprocessable(_) => SourceStartFailure::Unsupported,
-            _ => SourceStartFailure::Unavailable,
-        }
+        preparation_failure(error)
     })?;
     if dolby_vision_withheld && plurx_core::playback::is_dolby_vision(prepared.file()) {
         prepared.add_plan_note(super::receiver_presentation::DOLBY_VISION_WITHHELD_NOTE);

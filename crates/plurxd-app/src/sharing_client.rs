@@ -661,6 +661,11 @@ impl PeerConnection {
                 return Err(PeerError::ProtocolUnsupported);
             }
             if !status.is_success() {
+                if matches!(budget, ResponseBudget::Decision)
+                    && status == StatusCode::UNPROCESSABLE_ENTITY
+                {
+                    return Err(source_start_refusal(status, &bytes, None));
+                }
                 // A typed wait (429 or 503 with Retry-After) stays a wait.
                 return Err(peer_status_refusal(status, retry_after.as_ref()));
             }
@@ -946,7 +951,10 @@ impl PeerConnection {
                 ResponseBudget::Decision,
             )
             .await?;
-        if reply.protocol != 1 || reply.reference != input.reference {
+        if reply.protocol != 1
+            || reply.reference != input.reference
+            || (reply.limits.is_some() && !self.playback_limits)
+        {
             return Err(PeerError::InvalidResponse);
         }
         Ok(reply)
@@ -1246,7 +1254,7 @@ mod tests {
             audio: Some(2), subtitle: Some(3), audio_offset_ms: Some(-100), force: None,
         };
         let credential = plurx_core::sharing::new_secret().expect("credential");
-        for case in 0..10 {
+        for case in 0..13 {
             let mut payload =
                 serde_json::json!({"protocol":1,"reference":input.reference,"decision":{}});
             match case {
@@ -1261,6 +1269,13 @@ mod tests {
                 9 => {
                     payload["decision"] = serde_json::json!(["x".repeat(CATALOGUE_RESPONSE_BYTES)])
                 }
+                10..=12 => {
+                    let mut limits = plurx_core::sharing_limits::LimitsBlock::default();
+                    if case == 12 {
+                        limits.reduced = vec![plurx_core::sharing_limits::Reduction::Resolution; 6];
+                    }
+                    payload["limits"] = serde_json::json!(limits);
+                }
                 _ => (),
             }
             let status = if case == 8 {
@@ -1269,9 +1284,10 @@ mod tests {
                 StatusCode::OK
             };
             let (mut peer, requests, server) = fixture(status, payload).await;
+            peer.playback_limits = case >= 11;
             assert_eq!(
                 peer.file_decision(&credential, &input).await.is_ok(),
-                case == 0,
+                matches!(case, 0 | 11),
                 "closed envelope {case}"
             );
             {

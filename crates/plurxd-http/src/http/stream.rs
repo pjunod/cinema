@@ -171,6 +171,10 @@ pub(super) async fn load_file(state: &AppState, id: i64) -> Result<MediaFile, Ap
 /// short names.
 #[derive(Deserialize, Default, Clone)]
 pub struct Caps {
+    /// Source grant policy. A public request cannot enable processing.
+    #[serde(skip)]
+    pub shared_no_dv_processing: bool,
+
     /// Client family and device label, used only to correlate capability and
     /// delivery diagnostics. They never influence the playback decision.
     pub client: Option<String>,
@@ -1800,14 +1804,15 @@ async fn decision_for_file(
         container_default_audio,
         whole_file_only,
     );
-    let dv_hdr_processing = plurx_core::store::stored_switch(
-        state
-            .applied
-            .setting(plurx_core::store::keys::DV_HDR_PROCESSING)
-            .await?
-            .as_deref(),
-        false,
-    );
+    let dv_hdr_processing = !q.shared_no_dv_processing
+        && plurx_core::store::stored_switch(
+            state
+                .applied
+                .setting(plurx_core::store::keys::DV_HDR_PROCESSING)
+                .await?
+                .as_deref(),
+            false,
+        );
     // A viewer who asked for the HDR10 base asked for the title's own
     // pictures, which the processed (re-encoded) route would replace.
     let processed_hdr10 = !q.compatible_hdr_base
@@ -2803,6 +2808,7 @@ fn set_selected_audio_default(
 impl StreamQuery {
     fn caps(&self) -> Caps {
         Caps {
+            shared_no_dv_processing: false,
             client: self.client.clone(),
             device: self.device.clone(),
             profile: self.profile.clone(),

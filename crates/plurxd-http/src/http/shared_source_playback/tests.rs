@@ -286,6 +286,59 @@ async fn sharing_source_finished_responses_leave_a_keep_alive_connection_usable(
         fixture.shutdown().await;
     }
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_limits_direct_refuses_original_and_policy_edits_preserve_request_identity() {
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
+    let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("Start");
+    recipe["session"]["overrides"] = json!({"force":"original"});
+    let bytes = serde_json::to_vec(&recipe).expect("wire");
+    let parse = || {
+        parse_start_request(
+            &bytes,
+            fixture.reference.item_id.as_str(),
+            fixture.reference.file_id.as_str(),
+        )
+        .expect("direct recipe")
+    };
+    let before = ingress::fingerprint(&parse());
+    let client = fixture.selected.local_client().expect("fixture store");
+    client
+        .execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('sharing.limits.source_default',$1)",
+            hiqlite::params!(r#"{"max_bitrate_kbps":1}"#),
+        )
+        .await
+        .expect("tighten");
+    assert!(matches!(
+        direct::prepare_source_direct(
+            &fixture.state,
+            &fixture.headers,
+            fixture.reference.clone(),
+            parse().session
+        )
+        .await,
+        Err(SourceStartFailure::LimitsUnsatisfiable)
+    ));
+    assert_eq!(fixture.held_source_bindings().await, 0);
+    client
+        .execute(
+            "DELETE FROM settings WHERE key=$1",
+            hiqlite::params!("sharing.limits.source_default"),
+        )
+        .await
+        .expect("relax");
+    assert_eq!(before, ingress::fingerprint(&parse()));
+    direct::prepare_source_direct(
+        &fixture.state,
+        &fixture.headers,
+        fixture.reference.clone(),
+        parse().session,
+    )
+    .await
+    .expect("next Start reads the new policy");
+    fixture.shutdown().await;
+}
+
 /// Planning may wait on actual filesystem/Store work longer than the five-
 /// second member-proof lifetime. This ages the old placement of that proof,
 /// not the intent or the actual singleton's continuously running heartbeat.
@@ -315,6 +368,18 @@ async fn sharing_source_http_direct_claim_observes_members_after_slow_preparatio
         .await
     });
     let held = pause.reached().await;
+    // The recipe and worker plan are already accepted. A policy edit here
+    // must neither change this invocation's identity nor veto its replay.
+    fixture
+        .selected
+        .local_client()
+        .expect("fixture store")
+        .execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('sharing.limits.source_default',$1)",
+            hiqlite::params!(r#"{"max_bitrate_kbps":1}"#),
+        )
+        .await
+        .expect("tighten while Start is in flight");
     // The old observation necessarily precedes this rendezvous. Wait for the
     // actual Store wall clock to exceed its 5,000ms limit; virtual Tokio time
     // cannot expire that proof. Every sleep is derived from this wall target.
@@ -362,6 +427,27 @@ async fn sharing_source_http_direct_claim_observes_members_after_slow_preparatio
         .expect("actual Direct factory");
     let binding = owned.assignment.binding();
     assert_eq!(binding.incarnation_id(), decoded.incarnation_id());
+    assert_eq!(binding.request_fingerprint(), ingress::fingerprint(&input));
+    let replay = fixture_start(
+        axum::extract::State((*fixture.state).clone()),
+        fixture.headers.clone(),
+        axum::extract::Path((
+            fixture.reference.item_id.as_str().to_owned(),
+            fixture.reference.file_id.as_str().to_owned(),
+        )),
+        axum::body::Body::from(fixture.request.clone()),
+    )
+    .await
+    .expect("unchanged recipe rejoins even after policy edit");
+    let replay = axum::body::to_bytes(replay.into_body(), 64 * 1024)
+        .await
+        .expect("replay");
+    let same = crate::http::sharing_direct_wire::DecodedSourceDirectStart::parse(
+        &replay,
+        &fixture.reference,
+    )
+    .expect("same accepted invocation");
+    assert_eq!(same.incarnation_id(), decoded.incarnation_id());
     assert_eq!(binding.request_id(), input.request_id.to_string());
     assert_eq!(binding.playback_id(), input.session.playback_id);
     let source_headers: SourceHeaders = fixture.headers.clone().into();
@@ -7724,7 +7810,7 @@ async fn actual_source_unclocked_start() {
 #[test]
 fn every_typed_source_start_refusal_is_relayable() {
     use SourceStartFailure as F;
-    fn every() -> [F; 19] {
+    fn every() -> [F; 22] {
         // Compile-time completeness: adding a variant breaks this match.
         let _ = |failure: F| match failure {
             F::Unavailable
@@ -7743,6 +7829,9 @@ fn every_typed_source_start_refusal_is_relayable() {
             | F::Capacity
             | F::Conflict
             | F::Unresolved
+            | F::LimitsUnsatisfiable
+            | F::LimitsNotOffered
+            | F::ShareStreamsFull
             | F::Unsupported
             | F::Deadline
             | F::RetargetUnassigned => (),
@@ -7764,6 +7853,9 @@ fn every_typed_source_start_refusal_is_relayable() {
             F::Capacity,
             F::Conflict,
             F::Unresolved,
+            F::LimitsUnsatisfiable,
+            F::LimitsNotOffered,
+            F::ShareStreamsFull,
             F::Unsupported,
             F::Deadline,
             F::RetargetUnassigned,

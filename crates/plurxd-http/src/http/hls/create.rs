@@ -10056,7 +10056,7 @@ pub(crate) async fn prepare_source_playback<
             .validate()
             .map_err(|error| ApiError::BadRequest(format!("intent: {error}")))?;
     }
-    let caps = body
+    let mut caps = body
         .caps
         .as_ref()
         .filter(|caps| caps.v == plurx_core::playback::DeviceCaps::VERSION && !caps.is_empty())
@@ -10111,6 +10111,7 @@ pub(crate) async fn prepare_source_playback<
         .as_str()
         .parse::<i64>()
         .map_err(|_| refused("file_id"))?;
+    let limits = super::super::shared_source_limits::SourcePolicy::read(state, grant).await?;
     let SourcePlan {
         file,
         resolved,
@@ -10119,7 +10120,7 @@ pub(crate) async fn prepare_source_playback<
         processed_upgrade_requested,
         processed_upgrade_offered,
     } = Box::pin(plan_source_playback(
-        state, &principal, file_id, &caps, body,
+        state, &principal, file_id, &mut caps, body, limits,
     ))
     .await?;
     let SourceDetailsRead::Authorized(current) = read_witness().await? else {
@@ -10184,35 +10185,55 @@ async fn plan_source_playback(
     state: &AppState,
     principal: &plurx_core::playback_principal::PlaybackPrincipal,
     file_id: i64,
-    caps: &plurx_core::playback::DeviceCaps,
-    body: CreateSession,
+    caps: &mut plurx_core::playback::DeviceCaps,
+    mut body: CreateSession,
+    limits: plurx_core::sharing_limits::SharedPlaybackLimits,
 ) -> Result<SourcePlan, ApiError> {
-    let snapshot = state
+    let mut snapshot = state
         .store
         .playback_planning_snapshot(file_id, &crate::transcode::QUALITY_PLANNING_KEYS)
         .await?
         .ok_or_else(|| source_preparation_refused("planning_snapshot"))?;
     let file = snapshot.file.clone();
+    // Keep the witnessed file unchanged for assignment and publication.
+    let policy = super::super::shared_source_limits::SourcePolicy::plan(state, limits, &file)?;
+    if policy.block.effective.allow_dv_processing == Some(false) {
+        snapshot
+            .settings
+            .remove(plurx_core::store::keys::DV_HDR_PROCESSING);
+    }
+    let mut planning = file.clone();
+    let mut force = body.overrides.as_ref().and_then(|o| o.force.clone());
+    policy.narrow(caps, &mut force, &mut planning);
+    body.caps = Some(caps.clone());
+    if let Some(overrides) = body.overrides.as_mut() {
+        overrides.force = force.clone();
+    }
+    body.shared_max_kbps = policy.block.effective.max_bitrate_kbps;
     let q = super::super::stream::Caps {
+        shared_max_kbps: body.shared_max_kbps,
+        shared_no_dv_processing: policy.block.effective.allow_dv_processing == Some(false),
         caps_v2: Some(caps.clone()),
         audio: body.audio,
         subtitle: body.subtitle_burn.or(body.subtitle),
         audio_offset_ms: body.audio_offset_ms,
-        force: body.overrides.as_ref().and_then(|o| o.force.clone()),
+        force,
         ..Default::default()
     };
     // Boxed, as the plan below is: see `decision_for_file`.
-    let decision = Box::pin(super::super::stream::decision_for_source_file(
+    let mut decision = Box::pin(super::super::stream::decision_for_source_file(
         state,
-        file.clone(),
+        planning.clone(),
         q,
     ))
     .await?;
+    policy.decision(&mut decision)?;
+    policy.prepare(&mut body, &mut decision)?;
     let node = super::super::stream::render_caps_from_snapshot(state, &snapshot);
     let review = review_client_plan(
         caps,
         body.overrides.as_ref(),
-        &file,
+        &planning,
         &node,
         body.preserve_dolby_vision == Some(true),
         body.hdr10 == Some(true),
@@ -10303,6 +10324,10 @@ async fn plan_source_playback(
             "processed upgrades require a processing Source".into(),
         ));
     }
+    if policy.block.effective.allow_dv_processing == Some(false) {
+        resolved.request.accepted_processed_ask = None;
+    }
+    policy.check_request(&file, &resolved.request, decision.shared_rung)?;
     // Source preparation must not run the local census, which starts
     // children outside any owner. The Source actor measures it under its own
     // preparation authority (`hevc_census::ensure_source_census`) before it

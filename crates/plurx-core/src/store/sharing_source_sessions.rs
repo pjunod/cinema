@@ -608,6 +608,13 @@ async fn superseded_incarnations<T: Backend>(
     Ok(found)
 }
 
+// Both the atomic INSERT and its refusal diagnostic use this expression.
+// A share override inherits only an absent field. The existing four-slot
+// bound is an independent guard, even for a malformed stored policy.
+const GRANT_STREAM_LIMIT: &str = "min(4, coalesce(
+ (SELECT json_extract(limits_json,'$.max_streams') FROM sharing_export_limits WHERE grant_id=$5),
+ (SELECT json_extract(value,'$.max_streams') FROM settings WHERE key='sharing.limits.source_default'),4))";
+
 fn occupancy(local: bool) -> String {
     // Restore retains the old identity's bindings and custody. They remain
     // retained but cannot consume this identity's live slots. The complete binding still witnesses each obligation.
@@ -631,7 +638,7 @@ fn occupancy(local: bool) -> String {
  viewers AS(SELECT obligations.grant_id, binding.share_viewer_key, binding.file_id, count(*) AS owners
  FROM obligations JOIN sharing_source_session_bindings binding ON binding.incarnation_id=obligations.incarnation_id
  WHERE {active_obligation} GROUP BY obligations.grant_id, binding.share_viewer_key, binding.file_id),
- counts AS(SELECT count(*) AS source_slots,coalesce(sum(grant_id=$5),0) AS grant_slots,
+ counts AS(SELECT count(*) AS source_slots,coalesce(sum(grant_id=$5),0) AS grant_slots,{GRANT_STREAM_LIMIT} AS stream_limit,
  (SELECT count(*) FROM viewers WHERE grant_id=$5 AND share_viewer_key=$6 AND file_id=$15 AND owners>=2) AS pair_full
  FROM viewers WHERE NOT (grant_id=$5 AND share_viewer_key=$6 AND file_id=$15)),
  pending AS(SELECT count(*) AS grant_starts FROM sharing_source_session_bindings WHERE share_grant_id=$5 AND reservation_state='held' AND start_resolved_at_ms IS NULL AND {active_binding})")
@@ -775,7 +782,7 @@ fn fresh_statements(
       (format!("INSERT INTO copy_source_owner_designations(server_id,catalogue_epoch,file_id,file_revision,owner_node_id,anchor_owner_key,anchor_request_id,anchor_incarnation_id,designation_epoch) SELECT $11,$12,$15,$16,{node},$4,$7,$10,1 WHERE ({claim_guard}) AND $19>$3 ON CONFLICT(server_id,catalogue_epoch,file_id,file_revision) DO UPDATE SET owner_node_id=excluded.owner_node_id,anchor_owner_key=excluded.anchor_owner_key,anchor_request_id=excluded.anchor_request_id,anchor_incarnation_id=excluded.anchor_incarnation_id,designation_epoch=copy_source_owner_designations.designation_epoch+1 WHERE (copy_source_owner_designations.anchor_owner_key<>$4 OR copy_source_owner_designations.anchor_request_id<>$7) AND ({})",designation_retirable("copy_source_owner_designations")),values.clone()),
       (format!("{occupancy} INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms)
  SELECT $10,$4,$5,$6,$7,$8,$9,$11,$12,$13,$14,$15,$16,'held',NULL,0,$3 FROM counts,pending
- WHERE {guard} AND $19>$3 AND source_slots<8 AND grant_slots<4 AND grant_starts<2 AND pair_full=0
+ WHERE {guard} AND $19>$3 AND source_slots<8 AND grant_slots<stream_limit AND grant_starts<2 AND pair_full=0
  AND {window}<{MAX_GRANT_WINDOW_STARTS}
  AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings WHERE incarnation_id=$10 OR(owner_key=$4 AND request_id=$7))
  AND NOT EXISTS(SELECT 1 FROM media_session_requests WHERE owner_key=$4 AND request_id=$7)
@@ -967,6 +974,7 @@ struct OccupancyRow {
     pair_full: i64,
     source_slots: i64,
     grant_slots: i64,
+    stream_limit: i64,
     grant_starts: i64,
     window_starts: i64,
 }
@@ -981,14 +989,14 @@ async fn capacity<T: Backend>(
         .replace("$6", "$2")
         .replace("$15", "$3");
     let window = window_starts("$1", &now_ms()?.to_string());
-    let rows=backend.sharing_read(&format!("{sql} SELECT json_object('pair_full',pair_full,'source_slots',source_slots,'grant_slots',grant_slots,'grant_starts',grant_starts,'window_starts',{window}) AS payload FROM counts,pending"),vec![grant.into(),viewer.to_owned().into(),file.to_owned().into()]).await?;
+    let rows=backend.sharing_read(&format!("{sql} SELECT json_object('pair_full',pair_full,'source_slots',source_slots,'grant_slots',grant_slots,'stream_limit',stream_limit,'grant_starts',grant_starts,'window_starts',{window}) AS payload FROM counts,pending"),vec![grant.into(),viewer.to_owned().into(),file.to_owned().into()]).await?;
     let [row] = rows.as_slice() else {
         return Err(invalid());
     };
     let row: OccupancyRow = serde_json::from_str(row).map_err(|_| invalid())?;
     Ok(if row.source_slots >= 8 {
         Some(SourceCapacity::SourceSlots)
-    } else if row.grant_slots >= 4 {
+    } else if row.grant_slots >= row.stream_limit {
         Some(SourceCapacity::GrantSlots)
     } else if row.grant_starts >= 2 {
         Some(SourceCapacity::PendingStarts)

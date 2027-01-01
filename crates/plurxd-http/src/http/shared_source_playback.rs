@@ -341,6 +341,9 @@ enum SourceStartFailure {
     Conflict,
     Unresolved,
     Unsupported,
+    LimitsUnsatisfiable,
+    LimitsNotOffered,
+    ShareStreamsFull,
     Deadline,
     /// Only the Store's exact atomic no-claim proof constructs this result.
     RetargetUnassigned,
@@ -1644,6 +1647,18 @@ impl SourceStartFailure {
             }
             Self::RetargetUnassigned => (StatusCode::CONFLICT, "sharing_start_relocate_unassigned"),
             Self::Capacity => (StatusCode::TOO_MANY_REQUESTS, "sharing_start_capacity"),
+            Self::LimitsUnsatisfiable => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "sharing_limits_unsatisfiable",
+            ),
+            Self::LimitsNotOffered => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "sharing_limits_not_offered",
+            ),
+            Self::ShareStreamsFull => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "sharing_share_streams_full",
+            ),
             Self::Unsupported => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "sharing_start_unsupported",
@@ -2817,6 +2832,9 @@ async fn own_start(
             });
             return Err(match outcome {
                 SourceClaimOutcome::Conflict => SourceStartFailure::Conflict,
+                SourceClaimOutcome::Capacity(
+                    plurx_core::sharing_source_sessions::SourceCapacity::GrantSlots,
+                ) => SourceStartFailure::ShareStreamsFull,
                 SourceClaimOutcome::Capacity(_) => SourceStartFailure::Capacity,
                 _ => SourceStartFailure::Unavailable,
             });
