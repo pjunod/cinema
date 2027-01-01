@@ -1092,17 +1092,29 @@
     // each create for a minute cannot stretch the sequence past this, which is
     // the whole reason the review asked for a deadline rather than a count.
     deadline_ms: 60_000,
-    // The fixture's `create_503_not_yet` row, and only it (§3.3 row 6). A
-    // refusal the server did not explain, or explained with any other code, is
-    // not a "still building" answer and is not retried.
+    // The fixture's `create_503_not_yet` row (§3.3 row 6), and the refusal
+    // `createRefusalSource` reads as one. A refusal the server did not explain,
+    // or explained with any other code, is not a "still building" answer and is
+    // not retried.
     source: "create_503_not_yet",
   });
+
+  // Which source row a refused CREATE is, for the ladder below. The table
+  // answers first. The one refusal it does not hold is a start the server has
+  // made but not handed over: it names a session this same request owns, and
+  // repeating the request is how the server returns it. In a change, row 7 has
+  // already claimed the refusal, so nothing is asked again there.
+  function createRefusalSource(failure, context) {
+    if (!failure) return null;
+    return classifyStreamFailure({ status: failure.status, code: failure.code, context })
+      || (context === "start" && failure.pending_session_id ? CREATE_RETRY.source : null);
+  }
 
   // What the create owner does after a refusal it has already classified.
   //
   // `attempt` counts retries already made (0 before the first one), `elapsedMs`
   // is measured from the FIRST attempt, and `source` is what
-  // `classifyStreamFailure` answered. Returns one of:
+  // `createRefusalSource` answered. Returns one of:
   //
   //   {action: "fail"}                — not a "not yet" answer; the caller's
   //                                     existing handling stands, unchanged.
@@ -2562,6 +2574,7 @@ function decideCandidateTransition({state, sample, candidates, currentId, target
     parseStreamFailure,
     classifyStreamFailure,
     CREATE_RETRY,
+    createRefusalSource,
     createRetryStep,
     HLS_RETRY,
     hlsRetryAllowed,
