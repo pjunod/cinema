@@ -1188,8 +1188,8 @@ impl JobFence {
         permitted
     }
 
-    /// Caller must hold a verified whole-group stop acknowledgement.
-    #[cfg(target_os = "linux")]
+    /// Caller must hold a verified whole-group stop acknowledgement, or have
+    /// seen its reader finish.
     pub async fn pause_source(&self) -> Result<bool, StoreError> {
         let Some(token) = self.source_token().filter(|_| self.may_publish()) else {
             return Ok(false);
@@ -3276,7 +3276,10 @@ async fn fragment_candidate_compatible(
 }
 
 /// The boot every index claim of this process carries. The store lets a pass
-/// claim its siblings beside its own running build by this identity.
+/// claim its siblings beside its own running build by this identity, and
+/// does not count that build's reader against them. It cannot see whether that
+/// build's read is over: `claim_fragment` must take the node's one background lane before it claims,
+/// so that one process never has two index reads.
 fn fragment_boot() -> &'static str {
     static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string())

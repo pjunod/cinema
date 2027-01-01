@@ -83,10 +83,10 @@ fn exec(db: &rusqlite::Connection, state: &mut String, sql: String) {
         .unwrap_or_else(|error| panic!("state statement failed: {error}\n{state}"));
 }
 
-fn claim_body(job: &str, kind: &str, revision: i64, now: i64) -> String {
+fn claim_body(job: &str, kind: &str, revision: i64, now: i64, boot: &str) -> String {
     serde_json::json!({
         "job_id": job, "expected_revision": revision, "node_id": "node-a",
-        "boot_id": uuid::Uuid::new_v4().to_string(),
+        "boot_id": boot,
         "claim_id": uuid::Uuid::new_v4().to_string(),
         "kind": kind, "payload_version": 1, "now_ms": now, "dispatched_at_ms": now,
     })
@@ -267,16 +267,37 @@ async fn the_verdict_and_the_admissible_listing_agree_with_the_claim_statement()
                 ),
             );
         }
-        // The file's other build: running elsewhere, or expired.
-        let builder_expires = match *rng.pick(&["queued", "queued", "queued", "live", "expired"]) {
-            "live" => Some(now + 10_000),
+        // The file's other build: running elsewhere, expired, or run by the
+        // claiming process, which then holds a reader for it.
+        let own_boot = uuid::Uuid::new_v4().to_string();
+        let builder = *rng.pick(&[
+            "queued", "queued", "queued", "live", "expired", "own", "own",
+        ]);
+        let builder_expires = match builder {
+            "live" | "own" => Some(now + 10_000),
             "expired" => Some(now - 1),
             _ => None,
         };
+        let (builder_node, builder_boot) = match builder {
+            "own" => ("node-a", own_boot.as_str()),
+            _ => ("node-b", "boot-b"),
+        };
         if let Some(expires) = builder_expires {
             exec(&db, &mut state, format!(
-                "UPDATE background_jobs SET state='running', owner_node_id='node-b', owner_boot_id='boot-b', \
+                "UPDATE background_jobs SET state='running', owner_node_id='{builder_node}', owner_boot_id='{builder_boot}', \
                  claim_id='claim-other', fence=fence+1, revision=revision+1, lease_expires_ms={expires} WHERE id='{builder_id}'"));
+        }
+        if builder == "own" {
+            let expires = now + 10_000;
+            exec(
+                &db,
+                &mut state,
+                format!(
+                    r#"INSERT OR REPLACE INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,
+                 started_at_ms,renewed_at_ms,expires_at_ms) VALUES('job:{builder_id}:1','job','{builder_id}',1,'node-a',
+                 '{{"kind":"job","job_kind":"fragment_index_build"}}','["source_io"]','active',{now},{now},{expires})"#
+                ),
+            );
         }
         // A foreground owner.
         match *rng.pick(&[
@@ -316,7 +337,7 @@ async fn the_verdict_and_the_admissible_listing_agree_with_the_claim_statement()
             )
             .expect("revision");
         let stale = rng.chance(5);
-        let body = claim_body(&target, kind, revision + i64::from(stale), now);
+        let body = claim_body(&target, kind, revision + i64::from(stale), now, &own_boot);
         let admitted = statement_admits(&db, &body);
         assert!(admitted <= 1, "case {case}: {admitted} rows\n{state}");
         match verdict(&db, &body) {
@@ -327,6 +348,9 @@ async fn the_verdict_and_the_admissible_listing_agree_with_the_claim_statement()
                     admitted == 1,
                     "case {case}: verdict {verdict} vs statement {admitted}\nbody {body}\n{state}"
                 );
+                if admit && builder == "own" && kind == "fragment_index_build" {
+                    *tally.entry("admit_beside_own".into()).or_default() += 1;
+                }
                 *tally
                     .entry(verdict["block"].as_str().unwrap_or("admit").to_owned())
                     .or_default() += 1;
@@ -339,7 +363,9 @@ async fn the_verdict_and_the_admissible_listing_agree_with_the_claim_statement()
                 *tally.entry("no_verdict".into()).or_default() += 1;
             }
         }
-        let current = claim_body(&target, kind, revision, now);
+        // A listing names no boot, so it offers what a new process could claim.
+        let stranger = uuid::Uuid::new_v4().to_string();
+        let current = claim_body(&target, kind, revision, now, &stranger);
         assert_eq!(
             listed(&db, &target, kind, now),
             statement_admits(&db, &current) == 1,
@@ -351,6 +377,7 @@ async fn the_verdict_and_the_admissible_listing_agree_with_the_claim_statement()
     eprintln!("verdict tally over {cases} cases: {tally:?}");
     for outcome in [
         "admit",
+        "admit_beside_own",
         "state",
         "kind_demand",
         "foreground_window",

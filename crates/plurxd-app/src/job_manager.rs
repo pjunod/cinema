@@ -12894,7 +12894,7 @@ impl JobManager {
                 .collect(),
         };
         let first = self
-            .claim_next_sibling(transcode.as_ref(), &mut siblings)
+            .claim_next_sibling(transcode.as_ref(), &mut siblings, &fence)
             .await;
         let completed = self
             .settle_cluster_fragment_index_outcome(
@@ -12974,10 +12974,15 @@ impl JobManager {
 
     /// Claim the next sibling the pass built an index for, under a fence of
     /// its own. One that is no longer queued is left to whoever settled it.
+    ///
+    /// `running` is the build this pass still has to settle. Its read is over,
+    /// so once the next one is claimed it gives its source reader back: the
+    /// two never keep the reader a viewer's work is owed while they publish.
     async fn claim_next_sibling(
         &self,
         transcode: &TranscodeManager,
         siblings: &mut SiblingPublication<'_>,
+        running: &crate::background_jobs::JobFence,
     ) -> Option<ClaimedSibling> {
         while let Some((pipeline, video, outcome)) = siblings.built.pop_front() {
             // A foreground viewer arrived: the rest keep their own turn.
@@ -12999,6 +13004,11 @@ impl JobManager {
             {
                 Ok(claimed) => {
                     if let Some((job, Some(active))) = claimed.into_iter().next() {
+                        // Unacknowledged, the reader goes back when `running`
+                        // settles.
+                        if let Err(error) = running.pause_source().await {
+                            tracing::debug!(%error, "giving back a finished read's source reader");
+                        }
                         return Some(ClaimedSibling {
                             job,
                             active,
@@ -13034,7 +13044,10 @@ impl JobManager {
             outcome,
         }) = next
         {
-            next = self.claim_next_sibling(transcode, &mut siblings).await;
+            let fence = active.fence();
+            next = self
+                .claim_next_sibling(transcode, &mut siblings, &fence)
+                .await;
             let SiblingPublication {
                 worker,
                 admission,
@@ -13042,7 +13055,6 @@ impl JobManager {
                 attested,
                 ..
             } = siblings;
-            let fence = active.fence();
             let retry_ms = worker.retry_policy.backoff_ms(
                 &format!("{}:{}", job.cache_key, job.target_node_id),
                 job.attempts.max(1),

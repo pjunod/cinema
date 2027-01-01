@@ -11,7 +11,7 @@
 use hiqlite::{params, Client, Node, NodeConfig};
 use plurx_core::store::background_jobs::{
     BackgroundJobStore, CandidateQuery, ClaimBlock, ClaimJob, ClaimOutcome, ClaimPath, EnqueueJob,
-    JobKind, JobPayload, JobRequest, JobSettlement, SettleJob, MAX_PAGE_SIZE,
+    JobKind, JobPayload, JobRequest, JobSettlement, JobToken, SettleJob, MAX_PAGE_SIZE,
 };
 use plurx_core::store::background_jobs_resources::SUBTITLE_PROMOTION_SLOT;
 use plurx_core::store::{HiqliteAuthStore, SqliteStore};
@@ -895,6 +895,37 @@ async fn claimed_on_both(pair: &Pair, request: &ClaimJob) -> Vec<bool> {
     claimed
 }
 
+async fn running_token(store: &dyn BackgroundJobStore, job: &str) -> JobToken {
+    store
+        .background_job(job)
+        .await
+        .expect("read")
+        .expect("job")
+        .token
+        .expect("running job")
+}
+
+/// Put running `job` back in the queue on both stores, an hour from now.
+async fn yield_on_both(pair: &Pair, job: &str) {
+    for store in [
+        &pair.sqlite as &dyn BackgroundJobStore,
+        &pair.replica as &dyn BackgroundJobStore,
+    ] {
+        store
+            .settle_job(SettleJob {
+                token: running_token(store, job).await,
+                settlement: JobSettlement::Yield {
+                    error_code: None,
+                    checkpoint: None,
+                    not_before_ms: NOW + 3_600_000,
+                },
+                now_ms: NOW,
+            })
+            .await
+            .expect("yield");
+    }
+}
+
 async fn one_reader_per_file(root: &Path) {
     let pair = pair(root).await;
     let fragment = JobKind::FragmentIndexBuild;
@@ -902,6 +933,7 @@ async fn one_reader_per_file(root: &Path) {
     let lead = pair.enqueue(index_variant(film, 'a', 'd')).await;
     let sibling = pair.enqueue(index_variant(film, 'b', 'd')).await;
     let last = pair.enqueue(index_variant(film, 'c', 'd')).await;
+    let spare = pair.enqueue(index_variant(film, 'f', 'd')).await;
     let replaced = pair.enqueue(index_variant(film, 'a', 'e')).await;
 
     let boots = ["boot-a", "boot-b", "boot-c"].map(|name| (name, uuid::Uuid::new_v4().to_string()));
@@ -987,30 +1019,27 @@ async fn one_reader_per_file(root: &Path) {
         claimed_on_both(&pair, &from(&sibling, "node-b", "boot-b")).await,
         [true, true]
     );
+    // Both are charged until the lead, whose read is over, gives its reader
+    // back. Then a viewer's build of another read has the spare one again.
+    pair.raw(&format!(
+        "UPDATE background_job_waiters SET consumer_kind='playback_fragment', deadline_ms=NULL WHERE job_id='{replaced}'"
+    ))
+    .await;
+    let viewer = from(&replaced, "node-a", "boot-a");
+    pair.assert_blocked(&viewer, ClaimBlock::SourceHolders)
+        .await;
     for store in [
         &pair.sqlite as &dyn BackgroundJobStore,
         &pair.replica as &dyn BackgroundJobStore,
     ] {
-        let token = store
-            .background_job(&lead)
+        assert!(store
+            .pause_background_source(running_token(store, &lead).await, NOW)
             .await
-            .expect("read")
-            .expect("lead")
-            .token
-            .expect("running lead");
-        store
-            .settle_job(SettleJob {
-                token,
-                settlement: JobSettlement::Yield {
-                    error_code: None,
-                    checkpoint: None,
-                    not_before_ms: NOW + 3_600_000,
-                },
-                now_ms: NOW,
-            })
-            .await
-            .expect("settle the lead");
+            .expect("give the lead's reader back"));
     }
+    assert_eq!(claimed_on_both(&pair, &viewer).await, [true, true]);
+    yield_on_both(&pair, &replaced).await;
+    yield_on_both(&pair, &lead).await;
     // The lead is gone and its sibling still holds the file.
     pair.assert_blocked(&from(&last, "node-a", "boot-a"), ClaimBlock::SameFile)
         .await;
@@ -1035,6 +1064,21 @@ async fn one_reader_per_file(root: &Path) {
     .await;
     assert_eq!(
         claimed_on_both(&pair, &from(&last, "node-a", "boot-a")).await,
+        [true, true]
+    );
+
+    // Past every lease and its grace, any node may read the file again.
+    let free = NOW + 90_001;
+    assert_eq!(
+        claimed_on_both(
+            &pair,
+            &ClaimJob {
+                now_ms: free,
+                dispatched_at_ms: free,
+                ..from(&spare, "node-c", "boot-c")
+            }
+        )
+        .await,
         [true, true]
     );
     shutdown(pair).await;

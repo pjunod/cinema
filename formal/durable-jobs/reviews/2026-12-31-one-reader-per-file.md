@@ -18,8 +18,9 @@ at settlement or expiry and adds no state.
 The relaxed terms do add a behaviour the model does not have. `ApplyClaim`
 refuses at two live holders of a key whoever owns them. `CLAIM_SQL` now admits a
 claim beside two holders when one of them is the claimant's own build of the
-same bytes, whose read is over. The holder limit is a guard of `ApplyClaim` and
-`ResumeSource`; no checked invariant or property counts holders, and the claim's
+same bytes, whose read is over. The claimant then pauses that build's source, a
+step the model has (`PauseSource`), so the excess lasts one command. The holder
+limit is a guard of `ApplyClaim` and `ResumeSource`; no checked invariant or property counts holders, and the claim's
 compare-and-swap identity, fence, lease, attempt and reservation rows are written
 as before. The earlier exclusions from the same count (scrub reads and the
 subtitle promotion hash, `HISTORY.md`) are scoped the same way. The model's
