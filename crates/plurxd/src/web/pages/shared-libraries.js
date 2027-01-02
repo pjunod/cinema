@@ -188,7 +188,7 @@ async function sharedCatalogueEach(entries,capture,work){
   }));
 }
 // The shared libraries Home shows: a Row's name and first page, a Shortcut's
-// name and link. `found(key,library)` is called as each becomes known; a Row
+// name, link and the newest titles its tile pictures. `found(key,library)` is called as each becomes known; a Row
 // whose Source does not answer is never reported, so nothing stale is drawn.
 async function sharedCatalogueHome(home,capture,found){
   const imports=new Map();
@@ -208,13 +208,15 @@ async function sharedCatalogueHome(home,capture,found){
     // The receiver admits one catalogue read per import at a time.
     for(const w of wanted){
       const name=names.get(w.entry.library_id)||"";
-      if(!w.row){found(w.entry.key,{ref:w.ref,name});continue;}
+      if(!w.row) found(w.entry.key,{ref:w.ref,name});
       if(!sharedCatalogueCurrent(capture)) return;
+      // A row's first page; a tile is drawn from the same newest titles.
+      const limit=12;
       try{
-        const page=await sharedCatalogueRead(`/shared/imports/${importId}/libraries/${w.ref.library_id}/items?limit=12`,capture);
+        const page=await sharedCatalogueRead(`/shared/imports/${importId}/libraries/${w.ref.library_id}/items?limit=${limit}`,capture);
         if(Array.isArray(page.items)&&page.items.length)
-          found(w.entry.key,{ref:w.ref,name,items:page.items.slice(0,12),total:Number.isSafeInteger(page.total)?page.total:null});
-      }catch(_){/* That Source is away: its row waits until it answers. */}
+          found(w.entry.key,{ref:w.ref,name,items:page.items.slice(0,limit),total:Number.isSafeInteger(page.total)?page.total:null});
+      }catch(_){/* That Source is away: its row waits, and its tile stays plain, until it answers. */}
     }
   });
 }

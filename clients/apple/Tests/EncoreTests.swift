@@ -80,12 +80,27 @@ final class EncoreTests: XCTestCase {
     }
 
     func testPhoneAndTabletTabsFollowOnlyWhatTheServerHas() {
-        XCTAssertEqual(EncoreNavigation.phoneTabs(everything), [.home, .libraries, .liveTv, .libraryChannels, .search])
-        XCTAssertEqual(EncoreNavigation.tabletTabs(everything), [.home, .libraries, .liveTv, .libraryChannels])
+        XCTAssertEqual(EncoreNavigation.phoneTabs(everything), [.home, .libraries, .liveTv, .search])
+        XCTAssertEqual(EncoreNavigation.tabletTabs(everything), [.home, .libraries, .liveTv])
         XCTAssertEqual(EncoreNavigation.profileTabs(everything), [.recordings, .downloads, .settings])
         let plain = ServerFeatures(liveTv: false, recordings: false, sharedLibraries: false, libraryChannels: false)
         XCTAssertEqual(EncoreNavigation.phoneTabs(plain), [.home, .libraries, .search])
         XCTAssertEqual(EncoreNavigation.profileTabs(plain), [.downloads, .settings])
+    }
+
+    func testChannelsHasATabOnPhoneAndTabletOnlyWithoutLiveTV() {
+        let channelsOnly = ServerFeatures(liveTv: false, recordings: false, sharedLibraries: false, libraryChannels: true)
+        XCTAssertEqual(EncoreNavigation.phoneTabs(channelsOnly), [.home, .libraries, .libraryChannels, .search])
+        XCTAssertEqual(EncoreNavigation.tabletTabs(channelsOnly), [.home, .libraries, .libraryChannels])
+        func place(_ tab: HomeTab, _ features: ServerFeatures) -> EncoreNavigation.Placement {
+            EncoreNavigation.place(.init(tab: tab, paths: [:]), tabs: EncoreNavigation.touchTabs(features), collection: library)
+        }
+        XCTAssertEqual(place(.libraryChannels, everything), .init(tab: .liveTv, paths: [:], liveView: .channels))
+        XCTAssertEqual(place(.libraryChannels, channelsOnly), .init(tab: .libraryChannels, paths: [:]))
+        XCTAssertEqual(place(.recordings, everything), .init(tab: .recordings, paths: [:]), "Behind the profile button, with a page of its own")
+        XCTAssertEqual(LiveTvBrowseView.offered(everything), [.list, .guide, .recordings, .channels], "The only way to Channels")
+        XCTAssertEqual(LiveTvBrowseView.offered(ServerFeatures(liveTv: true, recordings: false, sharedLibraries: true, libraryChannels: false)),
+                       [.list, .guide])
     }
 
     private func library(_ kind: String) -> LibraryCollection {

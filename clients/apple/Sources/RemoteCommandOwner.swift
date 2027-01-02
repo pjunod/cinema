@@ -38,6 +38,22 @@ final class RemoteCommandOwner: @unchecked Sendable {
     }
 }
 
+/// How far one system skip command moves a film.
+enum RemoteSkipInterval {
+    /// What a skip button sends, and what the player's own skip moves.
+    static let buttonSeconds: Double = 10
+    static let longestSeconds: Double = 86_400
+
+    /// The distance the command asked for. A spoken "skip ahead two minutes"
+    /// carries 120; a command without a usable interval is a button press.
+    /// No title is longer than a day, so a larger request is held to one
+    /// and the film's own bounds place the target.
+    static func seconds(requested: TimeInterval?) -> Double {
+        guard let requested, requested.isFinite, requested > 0 else { return buttonSeconds }
+        return min(requested, longestSeconds)
+    }
+}
+
 /// Play and Pause for the two live stacks. They intentionally publish no
 /// elapsed position: both follow a moving live boundary, not a seekable film.
 @MainActor

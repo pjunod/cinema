@@ -16,8 +16,8 @@ final class TVFocusNavigationTests: TVNavigationTestCase {
         defer { app.terminate() }
         signInToFixture(in: app)
         let name = layout.rawValue
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 15), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 15)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         reachForSetup(libraries, in: app, limit: 10)
         // The page is behind the bar while its tab has focus, and stays there.
         assertFocus(libraries, in: app, context: "\(name) Libraries tab keeps focus")
@@ -143,8 +143,8 @@ final class TVFocusNavigationTests: TVNavigationTestCase {
         let app = openSignIn(origin: origin, layout: layout)
         defer { app.terminate() }
         signInToFixture(in: app)
-        let settings = app.viewerTab("Settings")
-        XCTAssertTrue(settings.waitForExistence(timeout: 15), app.debugDescription)
+        let settings = app.viewerTab("Settings", waiting: 15)
+        XCTAssertTrue(settings.exists, app.debugDescription)
         reachForSetup(settings, in: app, limit: 12)
         remote.press(.select)
         let playback = app.buttons["settings-category-Playback"]

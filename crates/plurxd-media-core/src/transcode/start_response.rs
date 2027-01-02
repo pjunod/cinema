@@ -328,6 +328,11 @@ pub struct DecisionResponse {
     /// Whether this node has a fragment index matching the current file and
     /// the copy-video identity selected by this decision.
     pub vod_indexed: bool,
+    /// A subtitle burned into an HDR10 encode on this server keeps HDR10. It
+    /// says nothing about a copied or original picture, which a burn would
+    /// replace. Absent otherwise, which is also how an older server answers.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub subtitle_burn_keeps_hdr10: bool,
     #[serde(flatten)]
     pub decision: Decision,
     /// The URL the client should use to play, given the verdict.

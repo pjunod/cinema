@@ -3140,6 +3140,67 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
 }
 
 #[test]
+fn a_verified_peer_fel_may_change_the_incumbents_audio_and_an_unbuilt_fallback_may_not() {
+    use crate::transcode::VodCopyLayout;
+    use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+    let mut source = staged_source_file();
+    source.audio_streams = vec![plurx_core::domain::AudioStream {
+        index: 0,
+        codec: "eac3".into(),
+        channels: Some(6),
+        sample_rate: Some(48_000),
+        ..Default::default()
+    }];
+    let mut incumbent = staged_candidate_request();
+    incumbent.presentation = crate::transcode::Presentation::Vod;
+    incumbent.audio_index = Some(0);
+    incumbent.audio_delivery = Some(AudioDelivery {
+        source_index: None,
+        action: AudioAction::Copy {
+            codec: "eac3".into(),
+            channels: 6,
+        },
+        downmix: None,
+        reason: "copied".into(),
+    });
+    let encoded = AudioDelivery {
+        source_index: None,
+        action: AudioAction::Encode {
+            codec: "aac".into(),
+            channels: 6,
+            layout: Some("5.1".into()),
+            bitrate_kbps: 320,
+            sample_rate: 48_000,
+        },
+        downmix: None,
+        reason: "encoded".into(),
+    };
+    let mut pending = incumbent.clone();
+    pending.kind = crate::transcode::SessionKind::Transcode { height: 2160 };
+    pending.split_audio = true;
+    pending.audio_delivery = Some(encoded.clone());
+    pending.prepare_vod_copy_layout();
+    assert_eq!(pending.vod_copy_layout, Some(VodCopyLayout::PendingEncodedV1));
+
+    let mut unbuilt = pending.clone();
+    assert_eq!(
+        super::preparation::settle_uncaptured_layout(&incumbent, &mut unbuilt, &source, false),
+        Err(super::preparation::PreparationStageRefusal::AudioConfigurationChanged)
+    );
+    assert_eq!(unbuilt.vod_copy_layout, Some(VodCopyLayout::PendingEncodedV1));
+
+    super::preparation::settle_uncaptured_layout(&incumbent, &mut pending, &source, true)
+        .expect("the peer rendered this soundtrack and the response names it");
+    assert_eq!(pending.vod_copy_layout, None);
+    assert!(!pending.split_audio);
+    assert_eq!(
+        pending.prepared_audio_delivery(&source),
+        Some(encoded),
+        "the response states the muxed soundtrack the peer verified"
+    );
+}
+
+#[test]
 fn create_cannot_accept_a_client_authored_audio_delivery() {
     let body: CreateSession = serde_json::from_value(serde_json::json!({"playback_id":"audio-authority", "audio_delivery":{"action":{"kind":"copy","codec":"eac3","channels":6},"reason":"forged"}})).expect("legacy-compatible unknown field handling");
     let request = body.into_request(1, 720);
@@ -3442,6 +3503,140 @@ async fn expired_materialize_verdicts_answer_capacity_producer_and_publication_a
     .await;
     assert_eq!(publication_status, StatusCode::BAD_GATEWAY);
     assert_eq!(publication["code"], "segment_publication_failed");
+}
+
+/// A failure while a stream plays, as the producer records it, with what a
+/// client may not read: a media tool's own log, or one of the server's files.
+fn private_playback_failures() -> [(String, &'static str); 3] {
+    [
+        (
+            crate::transcode::with_helper_log(
+                "DV window refused before publication: DV encoder failed: exit status: 1",
+                Some("[hevc_nvenc @ 0x55d0a1] Cannot load libcuda.so.1"),
+            ),
+            "DV encoder failed: exit status: 1",
+        ),
+        (
+            "sink refused: writing /var/cache/plurx/vod/ab12/seg00004.m4s: disk full".to_owned(),
+            "",
+        ),
+        (
+            crate::transcode::with_helper_log(
+                "opening /srv/media/Film.mkv failed",
+                Some("[matroska] EBML header parsing failed"),
+            ),
+            "",
+        ),
+    ]
+}
+
+fn assert_public_failure(answer: &str, kept: &str) {
+    for private in ["libcuda", "0x55d0a1", "helper log", "/var", "/srv", "Film.mkv", "EBML"] {
+        assert!(!answer.contains(private), "{private}: {answer}");
+    }
+    assert!(!answer.trim().is_empty(), "a refusal still says something");
+    assert!(answer.contains(kept), "{kept}: {answer}");
+}
+
+/// A stream that fails while it plays answers its client's next request with
+/// the recorded cause. The tool's log and the server's paths stay in the log.
+#[tokio::test]
+async fn a_failed_stream_never_shows_the_client_a_tool_log_or_a_server_path() {
+    use crate::vodserve::VodError;
+
+    for (reason, kept) in private_playback_failures() {
+        let retry_after = std::time::Duration::from_secs(2);
+        for (error, http, code) in [
+            (
+                vod_error("sess-a", VodError::ProducerFailed(reason.clone())),
+                StatusCode::BAD_GATEWAY,
+                "producer_failed",
+            ),
+            (
+                vod_error("sess-a", VodError::PublicationFailed(reason.clone())),
+                StatusCode::BAD_GATEWAY,
+                "segment_publication_failed",
+            ),
+            (
+                vod_error(
+                    "sess-a",
+                    VodError::CapacityUnavailable {
+                        reason: reason.clone(),
+                        retry_after,
+                    },
+                ),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "segment_pending",
+            ),
+            (
+                playlist_error("sess-a", PlaylistError::SessionFailed(reason.clone())),
+                StatusCode::BAD_GATEWAY,
+                "session_failed",
+            ),
+            (
+                response_publication_rejection(
+                    crate::transcode::MediaResponsePublicationRejection::ProducerEnded(
+                        reason.clone(),
+                    ),
+                ),
+                StatusCode::BAD_GATEWAY,
+                "producer_ended",
+            ),
+        ] {
+            let (status, body) = error_body(error).await;
+            assert_eq!(status, http, "{body}");
+            assert_eq!(body["code"], code);
+            let message = body["message"].as_str().expect("a message");
+            assert_public_failure(message, kept);
+            if code == "producer_ended" && !kept.is_empty() {
+                assert!(
+                    message.ends_with("media already listed remains available"),
+                    "{message}"
+                );
+            }
+        }
+    }
+}
+
+/// A finite failure's body is serialized before the edge sees it. One a client
+/// may read is sent as it is; any other keeps its status, code and cause.
+#[tokio::test]
+async fn a_finite_failure_with_private_words_is_answered_without_them() {
+    use super::segment::public_finite_failure;
+
+    let bad_gateway = StatusCode::BAD_GATEWAY;
+    assert!(public_finite_failure(
+        bad_gateway,
+        "producer_failed",
+        "producer_failed",
+        "the producer started at entry 3 and delivered nothing",
+    )
+    .is_none());
+
+    for (reason, kept) in private_playback_failures() {
+        let answer =
+            public_finite_failure(bad_gateway, "producer_failed", "producer_failed", &reason)
+                .expect("private words are not sent");
+        let (status, body) = error_body(answer).await;
+        assert_eq!((status, &body["code"]), (bad_gateway, &"producer_failed".into()));
+        assert!(body.get("cause").is_none(), "{body}");
+        assert_public_failure(body["message"].as_str().expect("a message"), kept);
+
+        let answer = public_finite_failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "segment_pending",
+            "transcode_capacity_pending",
+            &reason,
+        )
+        .expect("private words are not sent");
+        let (status, body) = error_body(answer).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], "segment_pending");
+        assert_eq!(body["cause"], "transcode_capacity_pending");
+        let message = body["message"].as_str().expect("a message");
+        assert_public_failure(message, kept);
+        assert!(message.ends_with("; retry shortly"), "{message}");
+    }
 }
 
 /// The detail object is data. A route that somehow carried a `code` field

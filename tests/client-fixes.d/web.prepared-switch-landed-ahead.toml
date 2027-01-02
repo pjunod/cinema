@@ -1,8 +1,0 @@
-# A prepared switch was dropped when the hidden player landed more than a frame ahead of the visible one.
-[[fixes]]
-id = "web.prepared-switch-landed-ahead"
-commits = ["f067d5a9194f459fd5df821998a5595fdc29a41c"]
-source = "crates/plurxd/src/web/player/prepared-replacement.js"
-source_anchor = "const behind=offset<0,adjusted=behind?Math.min(4,rate*1.5):rate/2;"
-test = "tests/playback/prepared-frame-rendezvous.test.js"
-test_anchor = "a successor that landed ahead of the incumbent waits for it and switches"

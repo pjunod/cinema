@@ -16,7 +16,10 @@ use plurx_core::{
 };
 use std::{
     collections::HashSet,
-    sync::{LazyLock, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        LazyLock, Mutex, MutexGuard,
+    },
     time::Duration,
 };
 
@@ -183,15 +186,33 @@ async fn prepare(
     if !held {
         return Ok(());
     }
-    let work = submit(state, user, file, intent);
+    let no_head = AtomicBool::new(false);
+    let work = submit(state, user, file, intent, &no_head);
     tokio::pin!(work);
+    // Until the track is read, the lines around the viewer come from here.
+    let worker = crate::subtitle_translation_app::text_worker(state);
+    let head = crate::subtitle_text_translation::head::fill(
+        &worker,
+        file,
+        intent.track_index,
+        &intent.id,
+        || watched_position(state, user, intent),
+    );
+    tokio::pin!(head);
+    let mut head_running = true;
+    let mut renew_at = tokio::time::Instant::now() + RENEW;
     let error = loop {
         tokio::select! {
             result = &mut work => match result {
                 Ok(_) => return Ok(()),
                 Err(error) => break error,
             },
-            () = tokio::time::sleep(RENEW) => {
+            gave_up = &mut head, if head_running => {
+                head_running = false;
+                no_head.store(gave_up, Ordering::Relaxed);
+            },
+            () = tokio::time::sleep_until(renew_at) => {
+                renew_at = tokio::time::Instant::now() + RENEW;
                 // A missed renewal is harmless: submitting is idempotent.
                 if let Err(error) = claim().await {
                     tracing::debug!(%error, "renewing an AI subtitle preparation");
@@ -212,22 +233,50 @@ async fn prepare(
     Ok(())
 }
 
-/// [`link`], waiting out a busy extractor and brief store trouble.
+/// Where the viewer of this request is now, unless they left.
+async fn watched_position(
+    state: &AppState,
+    user: &User,
+    intent: &Intent,
+) -> Result<Option<i64>, String> {
+    Ok(state
+        .store
+        .ai_subtitle_intent(
+            user.id,
+            crate::clock::clock_ms(),
+            IntentAccess::Operation {
+                id: intent.id.clone(),
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .filter(|latest| !latest.viewer_released)
+        .map(|latest| latest.position_ms))
+}
+
+/// [`link`], waiting out a busy extractor and brief store trouble. With no
+/// lines to show meanwhile (`no_head`), a request that may use the audio
+/// instead does not wait for the extractor.
 async fn submit(
     state: &AppState,
     user: &User,
     file: &MediaFile,
     intent: &Intent,
+    no_head: &AtomicBool,
 ) -> Result<Intent, ApiError> {
     let mut interruptions = 0;
     loop {
         let wait = match link(state, user, file, intent).await {
-            // The track is fine, but no CPU thread came free to read it.
+            // The track is fine, but no CPU thread or disk reader came free.
             Err(ApiError::TypedRetry {
                 code: "subtitle_pending",
                 retry_after_seconds,
                 ..
-            }) if !expired(intent.issued_at_ms) => Duration::from_secs(retry_after_seconds),
+            }) if !expired(intent.issued_at_ms)
+                && !(no_head.load(Ordering::Relaxed) && intent.audio_fallback.is_some()) =>
+            {
+                Duration::from_secs(retry_after_seconds)
+            }
             Err(error) if error.code().is_none() && interruptions < 3 => {
                 interruptions += 1;
                 Duration::from_secs(2)

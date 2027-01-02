@@ -90,6 +90,8 @@ pub(crate) struct NetworkFixture {
     pub member_reply: Option<fn(&str, MemberReply) -> Option<MemberReply>>,
     /// The other cluster members, answering in this process.
     pub members: Vec<crate::state::AppState>,
+    /// Raft lists this node and no other.
+    pub alone: bool,
 }
 pub(crate) struct SharingManager {
     pub(crate) accepted_drivers: crate::sharing_connection_custody::AcceptedDriverRegistry,

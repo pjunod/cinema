@@ -10,8 +10,8 @@ class TVNavigationTestCase: XCTestCase {
     func openLibrary(origin: String, presentation: String = "grid", collectionID: String = "movie", layout: ViewerLayoutChoice = .standard, posterSize: String? = nil, liveTvView: String? = nil) -> XCUIApplication {
         let app = openSignIn(origin: origin, layout: layout, posterSize: posterSize, liveTvView: liveTvView)
         signInToFixture(in: app)
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 15), app.debugDescription)
+        let libraries = app.viewerTab("Libraries", waiting: 15)
+        XCTAssertTrue(libraries.exists, app.debugDescription)
         reachForSetup(libraries, in: app, limit: 8)
         assertFocus(libraries, in: app, context: "Libraries tab")
         remote.press(.select)
@@ -47,9 +47,8 @@ class TVNavigationTestCase: XCTestCase {
         app.launchArguments.removeLast(forget.count)
         let manual = app.buttons["Add server manually"]
         let change = app.buttons["Use a different server"]
-        let libraries = app.viewerTab("Libraries")
         let screen = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            manual.exists || change.exists || libraries.exists
+            manual.exists || change.exists || app.viewerTab("Libraries").exists
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [screen], timeout: 45), .completed, app.debugDescription)
         if !manual.exists {
@@ -87,16 +86,7 @@ class TVNavigationTestCase: XCTestCase {
         let address = app.textFields.firstMatch
         reachForSetup(address, in: app, limit: 8)
         assertFocus(address, in: app, context: "Fixture server address")
-        // An empty tvOS text field exposes its placeholder as its value. Delete
-        // only real text before entering the fixture address.
-        let value = address.value as? String ?? ""
-        let previous = value == address.placeholderValue ? "" : value
-        remote.press(.select)
-        typeInSystemKeyboard(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count) + origin, in: app)
-        dismissKeyboard(in: app)
-        waitUntil("The fixture address must be committed", app: app, timeout: 10) {
-            app.textFields.firstMatch.value as? String == origin
-        }
+        enterForSetup(origin, in: address, app: app, context: "Fixture server address")
         let connect = app.buttons["Connect"]
         reachForSetup(connect, in: app, limit: 8)
         assertFocus(connect, in: app, context: "Connect to fixture server")
@@ -108,15 +98,11 @@ class TVNavigationTestCase: XCTestCase {
         let username = app.textFields["Username"]
         reachForSetup(username, in: app, limit: 4)
         assertFocus(username, in: app, context: "Username setup")
-        let previous = username.value as? String ?? ""
-        remote.press(.select)
-        typeInSystemKeyboard(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count) + "fixture", in: app)
-        dismissKeyboard(in: app)
-        reachForSetup(app.secureTextFields["Password"], in: app, limit: 4)
-        assertFocus(app.secureTextFields["Password"], in: app, context: "Password setup")
-        remote.press(.select)
-        typeInSystemKeyboard("fixture", in: app)
-        dismissKeyboard(in: app)
+        enterForSetup("fixture", in: username, app: app, context: "Username setup")
+        let password = app.secureTextFields["Password"]
+        reachForSetup(password, in: app, limit: 4)
+        assertFocus(password, in: app, context: "Password setup")
+        enterForSetup("fixture", in: password, app: app, context: "Password setup")
         let signIn = app.buttons["Sign in"]
         reachForSetup(signIn, in: app, limit: 4)
         assertFocus(signIn, in: app, context: "Sign in setup")
@@ -167,6 +153,35 @@ class TVNavigationTestCase: XCTestCase {
         // tvOS may replace the labeled setup field with an unlabeled system
         // input when the keyboard opens. Type through the focused application.
         app.typeText(text)
+    }
+
+    /// Fills the focused field through the system keyboard, for setup only. A
+    /// busy simulator can lose typed characters ("ht" was all that arrived of an
+    /// address), so what the field holds afterwards decides: anything else is
+    /// deleted and typed again, at most twice.
+    func enterForSetup(_ text: String, in field: XCUIElement, app: XCUIApplication, context: String) {
+        // An empty tvOS text field exposes its placeholder as its value, and a
+        // password only as many bullets as it has characters.
+        func entered() -> String {
+            let value = field.value as? String ?? ""
+            return value == field.placeholderValue ? "" : value
+        }
+        let secure = field.elementType == .secureTextField
+        let expected = secure ? String(repeating: "•", count: text.count) : text
+        for attempt in 1...3 {
+            if attempt > 1 {
+                reachForSetup(field, in: app, limit: 4)
+                assertFocus(field, in: app, context: "\(context), typed again")
+            }
+            let previous = entered()
+            remote.press(.select)
+            typeInSystemKeyboard(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count) + text, in: app)
+            dismissKeyboard(in: app)
+            let committed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in entered() == expected }, object: nil)
+            if XCTWaiter.wait(for: [committed], timeout: 10) == .completed { return }
+            print("\(context): \(entered().count) of \(expected.count) characters arrived, attempt \(attempt)")
+        }
+        XCTAssertEqual(entered(), expected, "\(context) must be committed")
     }
 
     func dismissKeyboard(in app: XCUIApplication) {

@@ -76,8 +76,14 @@ const SOURCE_FAULTS: &[&str] = &[
     "Error during demuxing",
     "Error retrieving a packet from demuxer",
     "Invalid data found when processing input",
-    "Input/output error",
+    READ_FAILED,
 ];
+/// The system's own text for a read the storage failed (`EIO`). It says
+/// nothing about the file: another run can read the same bytes.
+const READ_FAILED: &str = "Input/output error";
+/// What the Matroska demuxer logs before it answers `EIO` for a file that
+/// simply stops: no read failed, and every run ends the same way.
+const FILE_ENDED_EARLY: &str = "File ended prematurely";
 /// What `filter_units` logs, at error level, for a NAL unit whose own header
 /// does not parse, and which it then leaves out. The packet arrived, so this
 /// is the video's content: every read of the same bytes says it again. The
@@ -135,6 +141,8 @@ pub struct SourceFaults {
     line: Vec<u8>,
     fault: Option<&'static str>,
     content: Option<&'static str>,
+    read_failed: bool,
+    ended_early: bool,
     markers: &'static [&'static str],
 }
 
@@ -144,6 +152,8 @@ impl Default for SourceFaults {
             line: Vec::new(),
             fault: None,
             content: None,
+            read_failed: false,
+            ended_early: false,
             markers: SOURCE_FAULTS,
         }
     }
@@ -171,6 +181,18 @@ impl SourceFaults {
         self.content.filter(|_| self.fault.is_none())
     }
 
+    /// Whether the storage failed a read of this pass, so the fault is the
+    /// run's and another run can end differently. Not for a file that ends
+    /// early, which FFmpeg reports with the same error text.
+    pub fn read_failed(&self) -> bool {
+        self.read_failed && !self.ended_early
+    }
+
+    /// Nothing later in the log can change what this scan answers.
+    fn settled(&self) -> bool {
+        self.fault.is_some() && (self.ended_early || !self.markers.contains(&READ_FAILED))
+    }
+
     /// Take every whole content message out of the buffer, so the reason it
     /// quotes is not read as a read error and any other occurrence of that
     /// text still is. One that gives another reason, or is broken by another
@@ -195,7 +217,7 @@ impl SourceFaults {
                 from = at + 1;
             } else {
                 if end || rest.len() >= CONTENT_REASON_MAX {
-                    self.fault = Some(CONTENT_FAULT);
+                    self.fault.get_or_insert(CONTENT_FAULT);
                 }
                 from = at + marker.len();
             }
@@ -212,10 +234,12 @@ impl SourceFaults {
         self.fault = self
             .fault
             .or_else(|| self.markers.iter().copied().find(|m| text.contains(m)));
+        self.read_failed |= text.contains(READ_FAILED);
+        self.ended_early |= text.contains(FILE_ENDED_EARLY);
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        if self.fault.is_some() {
+        if self.settled() {
             return;
         }
         for &byte in bytes {
@@ -230,7 +254,7 @@ impl SourceFaults {
                     self.line.drain(..keep);
                 }
             }
-            if self.fault.is_some() {
+            if self.settled() {
                 return;
             }
         }
@@ -428,6 +452,38 @@ mod tests {
         );
         assert!(faults.fault().is_none());
         assert!(faults.content_fault().is_none());
+    }
+
+    /// The storage failing a read is the run's fault, wherever it stands in
+    /// the log. A file that stops early gives the same error text and is not.
+    #[test]
+    fn a_failed_read_is_told_from_a_file_that_ends_early() {
+        const FAILED: &str = "[in#0/matroska,webm @ 0x1] Read error at pos. 71872790562 (0x10bbf3c022)\n[in#0/matroska,webm @ 0x2] Error during demuxing: Input/output error\n";
+        const EARLY: &str = "[matroska,webm @ 0x1] File ended prematurely at pos. 4096 (0x1000)\n";
+        const CORRUPT: &str = "[in#0/mov,mp4 @ 0x1] corrupt input packet in stream 0\n";
+        let failed = |mut faults: SourceFaults, text: &str| {
+            for part in text.as_bytes().chunks(7) {
+                faults.feed(part);
+            }
+            assert!(faults.fault().is_some(), "{text}");
+            assert!(faults.content_fault().is_none(), "{text}");
+            faults.read_failed()
+        };
+        for (text, read_failed) in [
+            (FAILED.to_owned(), true),
+            ("in.mkv: Input/output error\n".to_owned(), true),
+            (format!("{CORRUPT}{FAILED}"), true),
+            (format!("{}{FAILED}", "x".repeat(5 * FAULT_CHUNK)), true),
+            (CORRUPT.to_owned(), false),
+            (format!("{EARLY}{FAILED}"), false),
+            (format!("{FAILED}{EARLY}"), false),
+        ] {
+            assert_eq!(
+                failed(SourceFaults::default(), &text),
+                read_failed,
+                "{text}"
+            );
+        }
     }
 
     /// Content the video filter could not parse is told from a damaged read,

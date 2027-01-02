@@ -484,6 +484,28 @@ class EncoreLibraryChannelsTest {
         assertNull(state.watching); assertFocus("Northfield Day"); assertTrue(rig.shows("Watch"))
     }
 
+    @Test fun theTelevisionsPictureIsLeftAsItWas() {
+        open(playing)
+        val found = mutableListOf<androidx.media3.ui.PlayerView>()
+        fun walk(view: android.view.View) {
+            if (view is androidx.media3.ui.PlayerView) found += view
+            if (view is android.view.ViewGroup) (0 until view.childCount).forEach { walk(view.getChildAt(it)) }
+        }
+        walk(compose.activity.window.decorView)
+        assertEquals(false, found.single().let { it.javaClass.getDeclaredField("enableComposeSurfaceSyncWorkaround").apply { isAccessible = true }.getBoolean(it) })
+    }
+
+    /** Its join ended without a picture because it was stopped, not because it could not play. */
+    @Test fun stoppingAJoinIsNotReportedAsAFailure() {
+        open(playing, server = true)
+        rig.press(Key.DirectionCenter); rig.pressBack(); rig.press(Key.DirectionDown)
+        assertEquals(listOf("c"), tuned)
+        rig.press(Key.DirectionCenter); rig.press(Key.DirectionRight, 3); assertFocus("More"); rig.press(Key.DirectionCenter)
+        rig.press(Key.DirectionDown, 3); assertFocus("Stop"); rig.press(Key.DirectionCenter)
+        assertNull(state.watching); assertEquals(false, state.busy)
+        assertTrue(nothingSays("Couldn't play", exact = false)); assertTrue(nothingSays("Try again")); assertTrue(rig.shows("Watch"))
+    }
+
     private val favorites = mutableListOf<Pair<String, Boolean>>()
 
     /** A server that keeps favorites and lists them back; a start on it never answers. */

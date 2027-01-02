@@ -1130,6 +1130,15 @@ struct Decision: Codable {
     /// `deliveredHdr10Plus` because `.convertFromSnakeCase` reads
     /// `delivered_hdr10plus` as that, not `deliveredHdr10plus`.
     var deliveredHdr10Plus: String?
+    /// A subtitle burned into an HDR10 **encode** on this server keeps HDR10.
+    /// Absent (an older server too) means a burn costs HDR.
+    var subtitleBurnKeepsHdr10: Bool?
+    /// Whether that holds for this plan: a copied or original picture is not
+    /// an encode, and a burn would replace it.
+    var burnKeepsHDR10: Bool {
+        subtitleBurnKeepsHdr10 == true && method == "transcode"
+            && deliveredDynamicRange?.lowercased() == "hdr10"
+    }
     /// Direct play only: `packaging: file`, keyed `direct_file` / the file id (§9.7).
     var sentStream: SentStream?
 }

@@ -12,8 +12,9 @@ final class TVEncoreNavigationTests: TVNavigationTestCase {
         let app = openSignIn(origin: origin, layout: .encore, defaults: ["plurx.liveTvView": "list", "plurx.channelsView": "on_now"])
         defer { app.terminate() }
         signInToFixture(in: app)
-        let home = app.viewerTab("Home"), live = app.viewerTab("Live TV")
-        XCTAssertTrue(home.waitForExistence(timeout: 20), app.debugDescription)
+        let home = app.viewerTab("Home", waiting: 20)
+        XCTAssertTrue(home.exists, app.debugDescription)
+        let live = app.viewerTab("Live TV")
         // The fixture shares a library, so the two library tabs are one.
         XCTAssertTrue(app.viewerTab("Libraries").exists)
         for gone in ["Movies", "Shows", "Recordings", "Channels"] { XCTAssertFalse(app.viewerTab(gone).exists, gone) }

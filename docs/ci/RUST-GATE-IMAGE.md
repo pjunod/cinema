@@ -10,7 +10,7 @@ registry.
 ## What the job does now
 
 1. **Verifies its container limits** before any tool runs: no swap, 4 CPUs on
-   `0-3`, 4096 PIDs, and 16 GiB memory for the fast gate and the image probe,
+   `0-3`, 4096 PIDs, and 14 GiB memory for the fast gate and the image probe,
    20 GiB for the effort and full CI lanes ([Memory](#memory)).
 2. **Runs in a pinned image**, `noirr/plurx-rust-gate@sha256:…` from the fleet
    registry. The image already holds the Ubuntu 24.04 build packages,
@@ -21,25 +21,52 @@ registry.
    in the checkout and fails with the bump instructions when they differ.
 4. **Sizes Cargo from the container.** `scripts/ci-cargo-jobs --profile check`
    reads the job's own `cpu.max` and `memory.max` and sets
-   `CARGO_BUILD_JOBS`. Where the container has at least 90% of the machine's
+   `CARGO_BUILD_JOBS`. Where the container has at least 88% of the machine's
    memory, as in a leased VM, that is up to 4 jobs in 20 GiB: the gates'
    four jobs peaked at 13.7 to 18.1 GiB with page cache and never reclaimed
    at the limit. The unit archive build of the same workspace gets 2 there,
    because it also builds the test binaries
    ([RUST-UNIT-ARCHIVE-VM.md](RUST-UNIT-ARCHIVE-VM.md)). The fast gate's
-   16 GiB container gets up to 2. On a runner that
+   14 GiB container gets up to 2. On a runner that
    shares its machine or slice it stays at one job per 12 GiB, so one:
    concurrent Clippy drivers have exhausted a shared carrier's memory. A step
    after the build, failed or not, prints its jobs, peak memory (page cache
-   included), OOM kills and memory stall time. Full CI (`ci.yml`) pins one job.
+   included), OOM kills and memory stall time.
 5. **Type-checks once.** The fast gate runs `make fast-rust-gate`: format and
-   spike-lock checks, one all-target Clippy pass with `-D warnings`, and the
+   spike-lock checks, the standalone Clippy pass beside the macOS type-check
+   (6), the all-target workspace Clippy pass with `-D warnings`, and the
    vendored hiqlite Clippy. It used to run `cargo check --all-targets` first
    and then Clippy over the same targets; Clippy's driver is rustc plus lints,
    so the check pass compiled the workspace a second time for nothing. The
    effort and full CI lanes keep `make effort-rust-check` for their compile stage.
 6. **Type-checks the macOS binaries** with `scripts/check-macos-cross`
    ([MACOS-CROSS-CHECK.md](MACOS-CROSS-CHECK.md)), main fast lane only.
+
+## Two builds at once
+
+The standalone Clippy pass and the macOS type-check each compile the same chain
+of three large crates (`plurx-core`, `plurxd-media-core`, `plurxd-http`), one
+after another on one thread. Over ten gates on 2026-12-30 they took 308 s and
+302 s at the median, in turn, with two Cargo jobs and mostly one CPU busy.
+`scripts/run-together` runs them at the same time.
+
+- **Same memory rule.** The two share `CARGO_BUILD_JOBS`, so in the 14 GiB
+  container each gets one job: still two compilers at once. Where the budget is
+  one job, or is not a positive number, they run in turn.
+- **Both finish and report.** Each one's output is printed whole when it ends.
+  Until then a line each minute names what still runs. Either failure ends the gate before the workspace pass, as a failure of the
+  first pass already did.
+- **Separate target directories.** Cargo locks the host half of a target
+  directory even for another platform's build. `scripts/check-macos-cross`
+  therefore builds in `macos-cross/` inside the lane's target, where the cache
+  keeps, counts and prunes it with the rest. The link `macos-cross-units`
+  shows its fingerprints to `scripts/ci-source-times` at the depth that script
+  already reads, so heads from before and after this change can share a cache
+  disk without voiding each other's source times. The macOS dependencies were already separate from the
+  Linux ones; only proc macros and build scripts now exist twice.
+- **One cold build per cache disk.** The first gate on a disk builds the macOS
+  dependencies again in the new directory. The old `aarch64-apple-darwin/` stays
+  until the lane's target is pruned, and heads from before this change use it.
 
 ## Reusing a pass
 
@@ -55,7 +82,7 @@ unit stage's keys and receipt checks
   `clippy.toml`, `rust-toolchain.toml`, `.cargo/config.toml`, the Cargo cache
   action, and `main-fast-lane.yml` with the image digest) plus `GATE_INPUTS`:
   `Makefile`, `scripts/check-standalone-graph`, `scripts/check-macos-cross`,
-  `docker/Dockerfile.rust-gate`,
+  `scripts/run-together`, `docker/Dockerfile.rust-gate`,
   `tests/workspaces/**`, `tests/support/**`, `vendor/**` and the module itself.
 - **Lookup.** `fast Rust gate: reuse` runs in a light one-job VM before a compile
   VM is asked for. On a proved pass it checks formatting, names the earlier run in
@@ -106,8 +133,9 @@ per-run apt and toolchain provisioning whether the cache is warm or cold.
 ## Memory
 
 CI Fleet gives a VM job its container's memory plus 2 GiB, so the fast gate's
-16 GiB container asks a worker for 18 GiB. At 20 GiB it asked for 22, which a
-worker offering about 20 GiB cannot hold. "Used" below is the whole guest's
+14 GiB container asks a worker for 16 GiB. Of the two hosts that
+fit such VMs, one offers about 49 GiB, which holds two at 18 GiB and three at 16; the
+other about 97, which holds five and six when it runs nothing else. "Used" below is the whole guest's
 MemTotal − MemAvailable, sampled every 0.5 s, so a shorter spike can be
 missed; "container" is the job's `memory.peak`, page cache included.
 
@@ -115,24 +143,33 @@ missed; "container" is the job's `memory.peak`, page cache included.
 |---|---|---|---|---|
 | 1 | about 160 in 48 h to 2026-12-21 | 7.3 GiB p50, 7.4 p95 | not reported | about 21 min |
 | 2 (16 GiB container) | 1, 2026-12-22, fresh Cargo target, 18 GiB VM | 11.1 GiB | 13.5 GiB | 14.1 min |
+| 2 (16 GiB container) | 341, 2026-12-27 to -31, 18 GiB VM | 11.5 GiB p50, 13.1 p90, 13.5 max | not collected | not collected |
 | 4 (20 GiB container) | 6, 2026-12-21 and 22 | 13.0–15.9 GiB | 14.0–18.0 GiB | 11.5–12.9 min |
 
-- **Four jobs do not fit 16 GiB.** One of the six guests above used
+- **Four jobs do not fit.** One of the six guests above used
   15.9 GiB, page cache not counted, and the highest of 93 later gates, whose job
   counts were not separated, used 16.6. The container has no swap.
-- **Two jobs should fit.** The one measured run used 11.1 GiB. As an estimate for
-  the rest, one job's guest peak covers the largest single
-  compiler plus the system, so two together stay under 2 × 7.4 = 14.8 GiB.
-  This rests on the p95 of one-job gates and assumes a compiler does not grow
-  when it runs beside another, so it is an estimate and not a limit.
-- **Three jobs have neither** a bound under 16 GiB nor a measurement.
+- **Two jobs fit 14 GiB.** The highest of the 341 guests used 13.5 GiB, its own system
+  included, so the container used less. The margin is small: when the crates grow, look at
+  the kills and stalls that the report below prints.
+- **Three jobs have no measurement.**
+
+The other heavy jobs, by the same guest measure (2026-12-27 to -31), and the container each
+now takes:
+
+| Job | Runs | Guest used, highest | Container |
+|---|---|---|---|
+| `check`, each partition of full CI | 45 | 11.2 GiB | 14 GiB |
+| `web_layout` | 21 | 8.4 GiB | 10 GiB |
+| `cluster_daemon` | 21, 5 with coverage | 8.0 GiB | 10 GiB |
+| `worker_control_proof` | 26 | 2.0 GiB | 4 GiB |
 
 `Report the build's memory use` prints the container peak and any OOM kill of
-every lane gate; the image probe in `rust-gate-image.yml` has no such step. An OOM kill there means that this size is wrong: go back to 20 GiB.
+every lane gate; the image probe in `rust-gate-image.yml` has no such step. An OOM kill there means that this size is wrong: go back to 16 GiB.
 
-CI Fleet shrinks a gate's VM to 18 GiB by itself, from the container size that the
+CI Fleet shrinks a gate's VM to 16 GiB by itself, from the container size that the
 head declares. Keep its catalog profile for this gate at 22 GiB until no open head
-still asks for 20 GiB: a VM can be made smaller than the profile, never larger.
+still asks for 16 or 20 GiB: a VM can be made smaller than the profile, never larger.
 
 ## Bumping the image (one command per step)
 

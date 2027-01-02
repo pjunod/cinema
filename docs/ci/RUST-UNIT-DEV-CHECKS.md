@@ -77,8 +77,10 @@ unchanged) takes the `units` branch instead of running a command:
    with nothing adopted, narrowed to the matching tests, in one shard, and
    states the archive's size and SHA-256 as the lane's plan does;
 3. runs it with `rust_units shard` in the lane shard's harness: the same image,
-   pinned nextest, `--profile ci`, on at most three CPUs with two test threads
-   (a lane shard runs three), an
+   pinned nextest, `--profile ci`, on at most three CPUs with four test threads
+   (a lane shard runs three; two here used about one CPU). The CPUs are the
+   shard's on purpose: `plurxd_admission::software_budget` follows them, so a
+   check on four could pass a test that a shard fails. It also has an
    8 MiB stack, D-Bus, the FFmpeg action and frames with checkpoints. The
    job's tokens and the Cargo target directory are withheld from the tests;
 4. in workspace scope, `devcheck-receipts` publishes one receipt per crate, named
@@ -117,8 +119,8 @@ log. An adopted pass prints as `adopted N passes from development check
 
 Everything the job runs from the snapshot is in the workspace key, which must
 equal the head's: the crates, the manifests and lockfile, and the harness.
-The harness includes `compile.yml`, the FFmpeg, native-deps and Cargo cache
-actions, the scripts the cache action and the build run
+The harness includes `compile.yml`, the FFmpeg, native-deps, Rust toolchain
+and Cargo cache actions, the scripts the cache action and the build run
 (`scripts/ci-cargo-jobs`, `ci-require-disk`, `ci-runner-cache-audit`,
 `ci-cache-prune`, `ci-cargo-cache-prepare`, `ci-cargo-cache-refresh`), and
 the Python the tools import (`validation/__init__.py`, `runner.py`,

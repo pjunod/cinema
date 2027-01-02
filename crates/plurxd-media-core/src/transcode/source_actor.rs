@@ -67,10 +67,10 @@ pub(crate) struct SourceProducerAuthority {
     /// Renewal ticks begun, for a test that waits on the tick itself.
     #[cfg(any(test, feature = "test-support"))]
     ticks: tokio::sync::watch::Sender<u64>,
-    /// Taken by each direct renewal tick while it runs, so a test can hold
-    /// them off.
+    /// Taken by each renewal tick while it runs, so a test can hold off the
+    /// ticks and what else would end the owner over its source file.
     #[cfg(any(test, feature = "test-support"))]
-    pub(super) direct_tick: Arc<tokio::sync::Mutex<()>>,
+    pub(super) tick_hold: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// What a renewal tick does after re-proving its source.
@@ -184,12 +184,20 @@ impl SourceProducerAuthority {
             #[cfg(any(test, feature = "test-support"))]
             ticks: tokio::sync::watch::Sender::new(0),
             #[cfg(any(test, feature = "test-support"))]
-            direct_tick: Arc::default(),
+            tick_hold: Arc::default(),
         }
     }
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn ticked(&self) {
         self.ticks.send_modify(|ticks| *ticks += 1);
+    }
+    /// Whether a test is holding the renewal ticks, and with them any other
+    /// check that would end the owner over its source file. Only a test can.
+    pub(super) fn ticks_held(&self) -> bool {
+        let held = false;
+        #[cfg(any(test, feature = "test-support"))]
+        let held = held || self.tick_hold.try_lock().is_err();
+        held
     }
     pub(crate) fn retained_ingress(
         &self,
@@ -1232,6 +1240,17 @@ impl SourceViewerActor {
             .expect("Source worker state")
             .startup_failure_stage
     }
+    /// The error this owner's start ended with, if it did not publish. It is
+    /// recorded before the owner retires, so it outlives the retirement.
+    pub fn startup_error(&self) -> Option<SourceWorkerError> {
+        let state = self.0.state.lock().expect("Source worker state");
+        let hls = state.start.as_ref().and_then(|start| start.as_ref().err());
+        let direct = state
+            .direct_start
+            .as_ref()
+            .and_then(|start| start.as_ref().err());
+        hls.or(direct).copied()
+    }
     /// The underlying error this owner's start failed with, as it was logged.
     pub fn startup_failure_reason(&self) -> Option<String> {
         self.0
@@ -1424,12 +1443,14 @@ impl SourceViewerActor {
             changed.await;
         }
     }
-    /// Hold off a direct owner's renewal ticks until the guard drops, once any
+    /// Hold off this owner's renewal ticks until the guard drops, once any
     /// tick already running has ended: what the test does next to the source
-    /// file is then seen by the request it makes, never by a tick first.
+    /// file is then seen by the request it makes, never by a tick first. A
+    /// growing copy's owner also re-proves its source on every other wake;
+    /// that is held too. A held tick still counts for `ticks_for_test`.
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn hold_direct_ticks_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        Arc::clone(&self.0.gate.direct_tick).lock_owned().await
+    pub async fn hold_ticks_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.0.gate.tick_hold).lock_owned().await
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn retirement_requested_for_test(&self) -> bool {
@@ -3543,6 +3564,12 @@ impl TranscodeManager {
                     () = shutdown.cancelled() => break,
                     _ = reservation.failed() => break,
                     _ = renewal.tick() => {
+                        #[cfg(any(test, feature = "test-support"))]
+                        owner.gate.ticked();
+                        #[cfg(any(test, feature = "test-support"))]
+                        let Ok(_tick) = owner.gate.tick_hold.try_lock() else {
+                            continue;
+                        };
                         let session_id = owner.state.lock().expect("Source worker state").start.as_ref().and_then(|start| start.as_ref().ok()).map(|response| response.session_id.clone());
                         if let Some(session_id) = session_id {
                             if self.vod.recovered_start(&session_id).await.is_none() { break; }

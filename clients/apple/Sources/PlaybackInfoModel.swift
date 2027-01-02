@@ -623,7 +623,7 @@ enum PlaybackInfoModel {
         // Under the Player heading the page uses design §2.2's short names; the
         // field labels stay for the report and Data availability.
         let pictureRows = [row("decode_resolution", label: "Display size"),
-                           row("dynamic_range", label: "Rendered as")].compactMap { $0 }
+                           row("dynamic_range")].compactMap { $0 }
         if !pictureRows.isEmpty { pictureGroups.append(PlaybackInfoGroup(id: "picture.player", title: "Player", rows: pictureRows)) }
         let hdrRows = [row("enhancement"), row("dv_metadata"), row("display_target"), row("hdr10plus_metadata"), row("dv_refit")]
             .compactMap { $0 }

@@ -2236,6 +2236,65 @@
         assert!(clock.has_published, "clearing the producer must retain session publication history");
     }
 
+    /// What a start leaves for later (the HEVC census it did not wait for)
+    /// must not read the source before the first playlist is out, survives a
+    /// producer replaced before then, and runs once.
+    #[tokio::test]
+    async fn work_left_by_a_start_runs_once_its_first_playlist_is_out() {
+        let directory = crate::test_tempdir().expect("deferred start work");
+        let session = test_session(directory.path().to_path_buf());
+        let (ran, mut runs) = tokio::sync::mpsc::unbounded_channel();
+        let first = ran.clone();
+        session
+            .after_first_publication(Box::pin(async move {
+                first.send("first").expect("report");
+            }))
+            .await;
+        {
+            let mut clock = session.publication.lock().await;
+            clock.clear_attempt();
+            clock.reset_for_attempt(7);
+            assert!(clock.after_first_publication.is_some());
+        }
+        tokio::task::yield_now().await;
+        assert!(runs.try_recv().is_err(), "nothing is published yet");
+
+        accept_rolling_publication_demand(
+            &session,
+            1,
+            0,
+            1.0,
+            crate::playback_control::PlaybackDemand::Active,
+            crate::playback_control::RenderState::Rendering,
+        )
+        .await;
+        tokio::fs::write(
+            directory.path().join("index.m3u8"),
+            rolling_playlist(&[16.0; 4], false),
+        )
+        .await
+        .expect("writer playlist");
+        session
+            .publication_cycle_at("deferred_start_work", Instant::now())
+            .await
+            .expect("first publication");
+        {
+            let clock = session.publication.lock().await;
+            assert!(clock.has_published);
+            assert!(clock.after_first_publication.is_none());
+        }
+        assert_eq!(runs.recv().await, Some("first"));
+
+        // Left after the playlist is out, it runs at once.
+        session
+            .after_first_publication(Box::pin(async move {
+                ran.send("second").expect("report");
+            }))
+            .await;
+        assert_eq!(runs.recv().await, Some("second"));
+        assert_eq!(runs.recv().await, None, "each runs once");
+    }
+
     #[tokio::test]
     async fn rolling_publication_budget_eof_keeps_the_slow_viewers_protected_tail() {
         let directory = crate::test_tempdir().expect("EOF publication budget");

@@ -2542,6 +2542,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "chrono",
+ "crc32fast",
  "dolby_vision",
  "flate2",
  "futures-util",

@@ -80,7 +80,9 @@ impl TranscodeManager {
             self.dv_strippable(),
             false,
             true,
-        );
+        )
+        // The live copy this head is compared with applies the same rule.
+        .with_rolling_census(file, Some(probe));
         let start = plurx_core::transcode::copy_pipe_args_with_audio_delivery(
             file,
             0.0,
@@ -475,6 +477,12 @@ impl TranscodeManager {
         {
             return Ok(());
         }
+        // The rolling copy writes parameter sets by the census, and this head
+        // must match its bytes: measure before observing, so a later start
+        // reads the same answer.
+        crate::hevc_census::record_in_background(self.store.as_ref(), file)
+            .await
+            .map_err(|error| error.to_string())?;
         let Some(planning) = self
             .store
             .playback_planning_snapshot(file.id, &QUALITY_PLANNING_KEYS)

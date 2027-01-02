@@ -123,7 +123,7 @@ test("every item layout offers Get it back and the status line", () => {
   const fs = require("node:fs");
   for (const f of ["theater", "catalog"]) {
     const src = fs.readFileSync(`crates/plurxd/src/web/layouts/${f}.js`, "utf8");
-    assert.match(src, /if\(it\.offloaded\)\{\s*acts=offloadActions\(it\); watchOffload\(exactWireId\(it\)\);/, f);
+    assert.match(src, /if\(it\.offloaded\)\{\s*acts=offloadActions\(it,mg\); watchOffload\(exactWireId\(it\)\);/, f);
     assert.equal((src.match(/offloadContainerActions\(it\)/g) || []).length, 2, f);
   }
 });

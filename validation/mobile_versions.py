@@ -51,6 +51,14 @@ BUNDLED_RELEASE_FILES = {
     "crates/plurxd/src/web/offline-reader.js": ("ios", "android"),
     "crates/plurxd/src/web/offline-reader.html": ("ios", "android"),
     "crates/plurxd-media-core/src/subtitle_models/self-test.wav": ("ios", "tvos", "android"),
+    "clients/linux-player/plurx_player/checks/stereo.flac": ("android",),
+    "clients/linux-player/plurx_player/checks/surround.m4a": ("android",),
+    "clients/linux-player/plurx_player/checks/six.flac": ("android",),
+    "clients/linux-player/plurx_player/checks/eight.flac": ("android",),
+    "clients/linux-player/plurx_player/checks/levels.mp4": ("android",),
+    "clients/linux-player/plurx_player/checks/alignment.mp4": ("android",),
+    "clients/linux-player/plurx_player/checks/peak.mp4": ("android",),
+    "clients/linux-player/plurx_player/checks/residual.mp4": ("android",),
 }
 
 

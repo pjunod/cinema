@@ -88,9 +88,11 @@ class SettingsStore(private val context: Context) {
         val LIVE_TV_GUIDE_EXPANDED = booleanPreferencesKey("live_tv_guide_expanded")
         val PREPARED_REPLACEMENT = booleanPreferencesKey("prepared_replacement")
         val CLOSE_BEHAVIOUR = stringPreferencesKey("close_behaviour")
+        val TABLET_NAVIGATION = stringPreferencesKey("tablet_navigation")
         val BEDSIDE_ON_TENT = booleanPreferencesKey("bedside_on_tent")
         val NEARBY_SIGN_IN = booleanPreferencesKey("nearby_sign_in")
         val NEARBY_SIGN_IN_MUTED_UNTIL = longPreferencesKey("nearby_sign_in_muted_until")
+        val SETUP_CHECK_RESULTS = stringPreferencesKey("setup_check_results")
     }
 
     /** DataStore runs an edit on its caller's dispatcher, and every later edit in
@@ -128,6 +130,7 @@ class SettingsStore(private val context: Context) {
                 offlineNetwork = OfflineNetwork.fromStorage(p[Keys.OFFLINE_NETWORK]),
                 preparedReplacement = p[Keys.PREPARED_REPLACEMENT] ?: true,
                 closeBehaviour = CloseBehaviour.fromStorage(p[Keys.CLOSE_BEHAVIOUR]),
+                tabletNavigation = TabletNavigation.fromStorage(p[Keys.TABLET_NAVIGATION]),
                 bedsideOnTent = p[Keys.BEDSIDE_ON_TENT] ?: false,
                 nearbySignIn = p[Keys.NEARBY_SIGN_IN] ?: true,
             ),
@@ -265,6 +268,13 @@ class SettingsStore(private val context: Context) {
         edit { it[Keys.LIVE_TV_LAYOUT] = storage }
     }
 
+    /** The answers given to Setup check. They describe this device and its room, so no profile owns them and they are sent nowhere. */
+    val setupCheckResults: Flow<String?> = context.dataStore.data.map { it[Keys.SETUP_CHECK_RESULTS] }
+
+    suspend fun changeSetupCheckResults(change: (String?) -> String) {
+        context.dataStore.edit { it[Keys.SETUP_CHECK_RESULTS] = change(it[Keys.SETUP_CHECK_RESULTS]) }
+    }
+
     /** What [profile] searched for and found on this device, the latest first. A query is one line. */
     fun recentSearches(profile: String): Flow<List<String>> =
         context.dataStore.data.map { p -> p[stringPreferencesKey(RECENT_SEARCHES_KEY + profile)].orEmpty().lines().filter { it.isNotBlank() } }
@@ -288,7 +298,7 @@ class SettingsStore(private val context: Context) {
     val liveTvGuideExpanded: Flow<Boolean> = context.dataStore.data.map { it[Keys.LIVE_TV_GUIDE_EXPANDED] ?: false }
 
     suspend fun saveLiveTvGuideExpanded(expanded: Boolean) {
-        context.dataStore.edit { it[Keys.LIVE_TV_GUIDE_EXPANDED] = expanded }
+        edit { it[Keys.LIVE_TV_GUIDE_EXPANDED] = expanded }
     }
 
     /** When "Not me" on the nearby sign-in card stops hiding it. */
@@ -318,6 +328,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.OFFLINE_NETWORK] = value.offlineNetwork.storageValue
             p[Keys.PREPARED_REPLACEMENT] = value.preparedReplacement
             p[Keys.CLOSE_BEHAVIOUR] = value.closeBehaviour.storageValue
+            p[Keys.TABLET_NAVIGATION] = value.tabletNavigation.storageValue
             p[Keys.BEDSIDE_ON_TENT] = value.bedsideOnTent
             p[Keys.NEARBY_SIGN_IN] = value.nearbySignIn
         }

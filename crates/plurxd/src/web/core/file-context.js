@@ -207,6 +207,12 @@ function playbackFileContextForPlayer(player){
   if(player.source_ref||player.file_base) playbackFileReject();
   return localPlaybackFileContext(player.fileId);
 }
+// Whether this film's 7.1.4 render already failed. The output check and every
+// create must agree, or each reopen looks like another output and starts the
+// next. So both name the film by its context, never by its bare number.
+function heightRenderFailed(p,file){
+  return p?.heightRenderFailedFile!=null&&p.heightRenderFailedFile===playbackFileContext(file).file_base;
+}
 function playbackFileContextForFile(file){
   if(!file) playbackFileReject();
   if(file.fileContext!=null){

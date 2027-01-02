@@ -4,6 +4,7 @@ pub mod api;
 pub(crate) mod artifacts;
 pub(crate) mod config;
 pub(crate) mod engine;
+pub mod head;
 pub mod manager;
 pub mod text;
 mod tokenizer;

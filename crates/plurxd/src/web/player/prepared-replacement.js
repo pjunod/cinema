@@ -65,6 +65,9 @@ const PREPARED_MONOTONIC_FRAME_STEPS=3;
 // A proven successor frame must still be recent when the incumbent advances.
 // At 24/30 fps this spans one frame, leaving room under the 100 ms visible gap.
 const PREPARED_HANDOFF_FRAME_AGE_MS=50;
+// A frame is shown within a few refreshes of its callback. A display time
+// further off than this is not on the page's clock.
+const PREPARED_DISPLAY_CLOCK_MS=1000;
 // Four increasing frames need roughly one eighth of a second at 30 fps;
 // leave a bounded margin for callback jitter without holding two audio clocks.
 const PREPARED_FRAME_PROOF_MS=800;
@@ -1280,9 +1283,9 @@ async function alignPreparedReplacement(p,state,v,spare){
   // next seek's latency is unknown: anywhere from none to the last one's, it
   // then lands within half the loss either way, where a full lead overshoots a
   // fast second seek by the whole loss. The lead never exceeds half the clock
-  // slack (half a frame once cadence is known): the decoded-frame proof can
-  // trim a successor that lags but has nothing that pulls back one that leads,
-  // so an instant seek may land at most half a frame ahead, inside that proof.
+  // slack (half a frame once cadence is known), so an instant seek lands at most
+  // half a frame ahead: already inside the decoded-frame proof, with nothing
+  // left for that step to pull together by rate.
   let lastAlignment="",lastFailure="alignment_seek",lastDriftMs,leadMs=0;
   for(let attempt=0;attempt<PREPARED_ALIGN_ATTEMPTS;attempt++){
     if(!live()) return false;
@@ -1318,6 +1321,13 @@ async function alignPreparedReplacement(p,state,v,spare){
     }
   }
   if(!live()) return false;
+  // Out of seeks, but buffered and near enough for the decoded-frame step to
+  // pull together by rate. It proves the same picture under its own deadline,
+  // so a miss of a few milliseconds past one frame is its to judge. Without
+  // both pictures' callbacks nothing there corrects it.
+  if(lastFailure==="alignment_drift"&&Math.abs(lastDriftMs)<=PREPARED_ALIGN_SLACK_MS&&streamHasVideo(p,spare)
+    &&typeof v.requestVideoFrameCallback==="function"&&typeof spare.requestVideoFrameCallback==="function")
+    return exposePreparedReplacementAtFrame(p,state,v,spare);
   // The incumbent is untouched and still playing. `failPreparedReplacement`
   // settles the staging with the server and hands the directed change its one
   // reopen.
@@ -1668,12 +1678,26 @@ function preparedFrameCadence(previous,current){
   return Number.isInteger(frames)&&frames>0&&Number.isFinite(interval)
     &&interval>0&&interval<=1?interval:null;
 }
+// WebKit stamps an MSE frame's display time on a clock of that element's own,
+// so two players' stamps differ by seconds for the same picture. Without a
+// shared display clock, measure twice: by when each frame was delivered, which
+// can be a refresh late, and by when its player's clock reached it, which
+// cannot see a picture lagging that clock. The worse of the two counts.
+function preparedFramesShareDisplayClock(...frames){
+  return frames.every(frame=>Number.isFinite(frame?.displayMs)
+    &&Math.abs(frame.displayMs-frame.callbackMs)<=PREPARED_DISPLAY_CLOCK_MS);
+}
+// When, on the page's clock, the player's own clock reached this frame.
+function preparedFrameDueMs(element,mediaTime){
+  return performance.now()-(Number(element.currentTime)-mediaTime)*1000/Number(element.playbackRate);
+}
 function preparedFrameOffsetSeconds(incumbent,target,rate){
   if(!incumbent||!target||!Number.isFinite(rate)||rate<=0) return NaN;
-  const values=[incumbent.filmSeconds,target.filmSeconds,incumbent.displayMs,target.displayMs];
-  if(!values.every(Number.isFinite)) return NaN;
-  const projected=target.filmSeconds+(incumbent.displayMs-target.displayMs)*rate/1000;
-  return projected-incumbent.filmSeconds;
+  const offset=clock=>target.filmSeconds+(incumbent[clock]-target[clock])*rate/1000-incumbent.filmSeconds;
+  if(preparedFramesShareDisplayClock(incumbent,target)) return offset("displayMs");
+  const delivered=offset("callbackMs"),due=offset("dueMs");
+  if(!Number.isFinite(delivered)||!Number.isFinite(due)) return NaN;
+  return Math.abs(delivered)>Math.abs(due)?delivered:due;
 }
 function preparedFramesMeet(incumbent,target,frameSeconds,rate){
   return Number.isFinite(frameSeconds)&&frameSeconds>0
@@ -1861,7 +1885,8 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
         if(!Number.isFinite(meta?.mediaTime)){ finish(false,"lost-alignment"); return; }
         incumbentFrame={
           filmSeconds:realMediaPositionMs(Number(meta?.mediaTime)*1000,(p.offset||0)*1000)/1000,
-          displayMs:Number.isFinite(meta?.expectedDisplayTime)?meta.expectedDisplayTime:now
+          displayMs:meta?.expectedDisplayTime,callbackMs:now,
+          dueMs:preparedFrameDueMs(v,Number(meta.mediaTime))
         };
         lastIncumbentFrameAt=performance.now();
         if(!tryExposeAtFrames()) requestIncumbentFrame();
@@ -1880,7 +1905,8 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     // visible until each proof frame is also on its current film second.
     const frame={mediaTime,presentedFrames:Number(meta?.presentedFrames),
       filmSeconds:mediaTime+state.mediaOriginMs/1000,
-      displayMs:Number.isFinite(meta?.expectedDisplayTime)?meta.expectedDisplayTime:now};
+      displayMs:meta?.expectedDisplayTime,callbackMs:now,
+      dueMs:preparedFrameDueMs(spare,mediaTime)};
     if(Number.isFinite(mediaTime)&&mediaTime>=0){
       frameSeconds=preparedFrameCadence(priorFrame,frame);
       priorFrame=frame;

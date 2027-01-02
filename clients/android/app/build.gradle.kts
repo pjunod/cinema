@@ -49,6 +49,13 @@ val generateCaptionAssets = tasks.register<GenerateReaderAssets>("generateCaptio
     outputDirectory.set(layout.buildDirectory.dir("generated/caption-assets"))
 }
 
+// The clips Settings → Help → Setup check plays, the Linux player's own.
+val generateSetupCheckAssets = tasks.register<GenerateReaderAssets>("generateSetupCheckAssets") {
+    sourceDirectory.set(layout.projectDirectory.dir("../../../clients/linux-player/plurx_player/checks"))
+    assetNames.set(listOf("stereo.flac", "surround.m4a", "six.flac", "eight.flac", "levels.mp4", "alignment.mp4", "peak.mp4", "residual.mp4"))
+    outputDirectory.set(layout.buildDirectory.dir("generated/setup-check-assets"))
+}
+
 /**
  * True when this invocation asked for release or signed profile capture.
  *
@@ -266,6 +273,10 @@ androidComponents {
         )
         variant.sources.assets?.addGeneratedSourceDirectory(
             generateCaptionAssets,
+            GenerateReaderAssets::outputDirectory,
+        )
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            generateSetupCheckAssets,
             GenerateReaderAssets::outputDirectory,
         )
     }

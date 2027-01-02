@@ -206,23 +206,46 @@ async fn sibling_builds_of_the_same_source_are_found_and_claimed_by_their_own_fe
         [keys[0][2].0.clone()],
         "only the lead file's asked-for sibling"
     );
-    // While that claim holds the node's background source
-    // slot, the preserved sibling cannot be claimed beside it — the
-    // second slot is the store's for live demand. That is why the worker
-    // claims and settles siblings one at a time.
+    // While that build runs, another node is refused the preserved sibling,
+    // and this process may claim it beside its own: the read is over, so the
+    // worker claims each sibling before it settles the one before.
+    let preserved = [keys[0][1].1.clone()];
+    let elsewhere = fragment_siblings(
+        Arc::clone(&store),
+        Arc::clone(&authority),
+        "node-b",
+        &lead,
+        &preserved,
+        &[],
+        &worker,
+        true,
+    )
+    .await
+    .expect("claim elsewhere");
+    assert!(
+        elsewhere.is_empty(),
+        "another node was let in to read the file again"
+    );
     let beside = fragment_siblings(
         Arc::clone(&store),
         Arc::clone(&authority),
         "node-a",
         &lead,
-        &[keys[0][1].1.clone()],
+        &preserved,
         &[],
         &worker,
         true,
     )
     .await
     .expect("claim beside");
-    assert!(beside.is_empty(), "a second background reader was admitted");
+    assert_eq!(
+        beside
+            .iter()
+            .map(|(job, _)| job.cache_key.clone())
+            .collect::<Vec<_>>(),
+        [keys[0][1].0.clone()],
+        "the pass keeps the file until its last sibling is published"
+    );
     // Claimed once: a second walk finds nothing left to take.
     let again = fragment_siblings(
         Arc::clone(&store),
@@ -237,7 +260,7 @@ async fn sibling_builds_of_the_same_source_are_found_and_claimed_by_their_own_fe
     .await
     .expect("co-claim again");
     assert!(again.is_empty());
-    for (_, active) in claimed {
+    for (_, active) in claimed.into_iter().chain(beside) {
         active.expect("claimed").finish().await;
     }
 }

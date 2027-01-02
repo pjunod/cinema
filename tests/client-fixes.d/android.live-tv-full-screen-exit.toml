@@ -1,8 +1,0 @@
-# Full screen showed no way back to the page, and Stop was in a menu.
-[[fixes]]
-id = "android.live-tv-full-screen-exit"
-commits = ["e8671e60a64abd2eeac4d557b61fcf5ee113d63f"]
-source = "clients/android/app/src/main/java/tv/plurx/app/livetv/EncoreLiveTv.kt"
-source_anchor = '"Exit full screen"'
-test = "clients/android/app/src/test/java/tv/plurx/app/livetv/EncoreTouchTest.kt"
-test_anchor = "fun fullScreenNamesItsWayOutAndBackIsTheSame()"

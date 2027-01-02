@@ -33,6 +33,15 @@ fn enqueue(now_ms: i64) -> EnqueueJob {
     }
 }
 
+/// Give `request` content of its own. Builds of the same bytes wait for one
+/// read; a test of the reader limits wants unrelated ones.
+fn reads_other_bytes(request: &mut EnqueueJob, source: &str) {
+    let JobPayload::FragmentIndexBuild { source_sha256, .. } = &mut request.payload else {
+        unreachable!("enqueue builds an index");
+    };
+    *source_sha256 = source.repeat(64);
+}
+
 fn claim(job_id: &str, revision: i64, now_ms: i64) -> ClaimJob {
     ClaimJob {
         job_id: job_id.to_owned(),
@@ -769,6 +778,7 @@ async fn background_jobs_reservations_bound_distinct_jobs_and_yield_releases_cap
     for index in 0..3 {
         let mut request = enqueue(1_000);
         request.dedupe_key = format!("fragment:{index}");
+        reads_other_bytes(&mut request, &index.to_string());
         if index == 1 {
             request.request.scope = "playback-artifact".to_owned();
             request.request.consumer_kind = "playback_fragment".to_owned();
@@ -2483,6 +2493,7 @@ async fn advertised_manual_scan_wins_cross_type_claim_and_expiry_releases_the_tu
     ));
     // A real playback consumer keeps the protected lane while the manual scan waits.
     let mut viewer = enqueue(1000);
+    reads_other_bytes(&mut viewer, "e");
     viewer.dedupe_key = "viewer".into();
     viewer.request.scope = "playback-artifact".into();
     viewer.request.consumer_kind = "playback_fragment".into();

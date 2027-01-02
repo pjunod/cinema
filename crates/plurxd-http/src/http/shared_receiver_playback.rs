@@ -2640,6 +2640,15 @@ pub(crate) async fn receiver_media(
     if session_id.to_string() != session {
         return next.run(request).await;
     }
+    // The same pieces `hls::segment` marks, answered here for a shared title.
+    let piece = [".m4s", ".mp4", ".ts"]
+        .iter()
+        .any(|kind| suffix.ends_with(kind))
+        .then(|| suffix.rsplit('/').next().unwrap_or(suffix));
+    let marked = |response| match piece {
+        Some(object) => super::slow_delivery::mark(response, session, object),
+        None => response,
+    };
     let actor = state.sharing.receiver_starts.by_session(session_id);
     if actor.is_none()
         && suffix == "control"
@@ -2688,7 +2697,7 @@ pub(crate) async fn receiver_media(
                         value.get("kind").and_then(|kind| kind.as_str()) == Some("remote_source")
                     });
                 if remote {
-                    return forwarding::relay_public(state, route, request).await;
+                    return marked(forwarding::relay_public(state, route, request).await);
                 }
             }
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -2696,13 +2705,15 @@ pub(crate) async fn receiver_media(
         }
         return next.run(request).await;
     }
-    receiver_media_actor(
-        state,
-        actor.expect("actual receiver actor"),
-        suffix,
-        request,
+    marked(
+        receiver_media_actor(
+            state,
+            actor.expect("actual receiver actor"),
+            suffix,
+            request,
+        )
+        .await,
     )
-    .await
 }
 /// The Source HLS resource a viewer's public B request names.
 ///

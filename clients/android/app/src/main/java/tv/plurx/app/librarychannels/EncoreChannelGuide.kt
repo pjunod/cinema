@@ -19,13 +19,13 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.text.style.TextOverflow
@@ -36,6 +36,9 @@ import kotlinx.coroutines.delay
 import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.LibraryChannel
 import tv.plurx.app.data.LibraryChannelProgramme
+import tv.plurx.app.data.LibraryChannelResolved
+import tv.plurx.app.livetv.EncoreInlineProgramme
+import tv.plurx.app.livetv.LiveTvAiring
 import tv.plurx.app.livetv.LiveTvChannel
 import tv.plurx.app.livetv.LiveTvGridDimensions
 import tv.plurx.app.livetv.LiveTvGridLayout
@@ -75,6 +78,16 @@ private const val GUIDE_REACH = 24 * 3600L
 private const val LOOKED_UP_FROM_MS = 10 * 60_000L
 
 private const val ASK_AGAIN_MS = 30_000L
+
+/** What is said of a programme over and under its picture; [joined] is what the picture was started with. */
+internal fun channelAiring(state: LibraryChannelPlayerState, channel: LibraryChannel, schedule: ChannelSchedule, joined: LibraryChannelResolved?): LiveTvAiring {
+    // A paused picture can be behind the schedule, so it is named by what was joined.
+    val on = joined?.let { LiveTvProgramme(it.starts_at_ms / 1000, it.ends_at_ms / 1000, state.title ?: channel.name) } ?: schedule.onNow(channel.id)?.asAiring()
+    // By then what followed has started too.
+    val movedOn = joined != null && state.problem?.kind == ChannelProblem.Kind.MovedOnWhilePaused
+    val next = if (movedOn) null else joined?.let { schedule.from(channel.id, it.ends_at_ms) } ?: schedule.next(channel.id)
+    return LiveTvAiring(on, next?.asAiring(), on?.let { (schedule.now / 1000 - it.start).toFloat() / it.seconds.coerceAtLeast(1) })
+}
 
 internal fun LibraryChannelProgramme.asAiring(title: String = this.title) = LiveTvProgramme(starts_at_ms / 1000, ends_at_ms / 1000, title)
 
@@ -162,8 +175,12 @@ internal fun EncoreChannelGuide(
     onChannel: (LibraryChannel) -> Unit,
     onProgramme: (LibraryChannel, LibraryChannelProgramme) -> Unit,
     modifier: Modifier = Modifier,
-    /** A remote walks the guide; a finger scrolls it. */
-    dpad: Boolean = true,
+    /** The programme being read, which the guide marks. */
+    inspected: LiveTvGuideFocusTarget? = null,
+    /** Draws the guide's own bar around its paging, where it stands under or over a picture. */
+    bar: (@Composable (@Composable () -> Unit) -> Unit)? = null,
+    /** The control on [bar] that Up from the paging goes to. */
+    abovePaging: FocusRequester? = null,
     /** The rows' sizes for a guide this wide. */
     sizes: (Dp) -> LiveTvGridDimensions = ::encoreGuideDimensions,
 ) {
@@ -207,7 +224,10 @@ internal fun EncoreChannelGuide(
                 val programme = programmes.firstOrNull { it.channel_id == row.id && it.starts_at_ms / 1000 == tile.start }
                 if (channel != null && programme != null) onProgramme(channel, programme)
             },
-            dpadNavigation = dpad,
+            dpadNavigation = true,
+            inspected = inspected,
+            bar = bar,
+            abovePaging = abovePaging,
             navigationTarget = times.at,
             navigationAnchorTime = times.anchor,
             onNavigationState = { at, anchor -> times.at = at; times.anchor = anchor },
@@ -219,8 +239,8 @@ internal fun EncoreChannelGuide(
 
 /** "Short Docs · 9:02 to 9:38 PM", the title's own facts, and what the title is about. */
 @Composable
-private fun ProgrammeFacts(channel: LibraryChannel, programme: LibraryChannelProgramme, detail: ItemDetail?, now: Long) {
-    Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+private fun ProgrammeFacts(channel: LibraryChannel, programme: LibraryChannelProgramme, detail: ItemDetail?, now: Long, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         val item = detail?.item
         val place = Modifier.size(48.dp, 72.dp).clip(RoundedCornerShape(6.dp))
         (item?.poster ?: item?.backdrop)?.let { NetworkImage(imageUrl(it), place) } ?: Box(place.background(SurfaceHi))
@@ -255,6 +275,8 @@ internal fun EncoreChannelProgrammePanel(
     onPlay: () -> Unit,
     onWatch: () -> Unit,
     onOpen: (() -> Unit)?,
+    /** Read in the place of what is on, beside a picture that plays on. */
+    inline: Boolean = false,
     onClose: () -> Unit,
 ) {
     val now = schedule.now
@@ -269,5 +291,9 @@ internal fun EncoreChannelProgrammePanel(
         if (!airing) watch()
         onOpen?.let { add("open", "Open ${programme.title}", "Its page in ${library ?: "your library"}", it) }
     }
-    EncorePanel(programme.title, listOf(EncorePanelTab(programme.title, choices, header = { ProgrammeFacts(channel, programme, detail, now) })), onClose)
+    if (inline) EncoreInlineProgramme(programme.asAiring(), channel.id, choices, onClose) { ProgrammeFacts(channel, programme, detail, now, Modifier.padding(top = 6.dp)) }
+    else EncorePanel(
+        programme.title,
+        listOf(EncorePanelTab(programme.title, choices, header = { ProgrammeFacts(channel, programme, detail, now, Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp)) })), onClose,
+    )
 }

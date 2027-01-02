@@ -23,6 +23,25 @@ where
         + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    launch_reading(slot, releases, None, writer)
+}
+
+fn launch_reading<F, Fut>(
+    slot: &ProducerSlot,
+    releases: &Arc<AtomicUsize>,
+    source_input: Option<crate::source_input::SourceInput>,
+    writer: F,
+) -> (ProducerRegistration, Option<u32>)
+where
+    F: FnOnce(
+            ProducerRegistration,
+            tokio::process::ChildStdout,
+            tokio::process::ChildStderr,
+        ) -> Fut
+        + Send
+        + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let cache = crate::test_tempdir().expect("owned cache");
     slot.try_reserve_empty()
         .expect("reserve BEFORE launch")
@@ -42,7 +61,7 @@ where
             },
             0,
             Some(Box::new(Capacity(Arc::clone(releases)))),
-            None,
+            source_input,
             writer,
         )
         .expect("real launch")
@@ -172,4 +191,51 @@ async fn failed_launch_releases_unacquired_slot_without_invoking_writer() {
     assert!(result.is_err());
     assert_eq!(releases.load(SeqCst), 1);
     assert!(slot.try_reserve_empty().is_ok());
+}
+
+/// Another process's connection to the source input: it asked for the whole
+/// source and stopped reading, as a demuxer blocked on its own output does.
+struct BlockedReader(#[allow(dead_code)] std::net::TcpStream);
+
+impl BlockedReader {
+    fn connect(url: &str) -> Self {
+        use std::io::{Read as _, Write as _};
+        let (address, route) = url
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split_once('/'))
+            .expect("loopback source url");
+        let mut stream = std::net::TcpStream::connect(address).expect("source connection");
+        write!(stream, "GET /{route} HTTP/1.1\r\nHost: {address}\r\n\r\n").expect("request");
+        stream.read_exact(&mut [0; 1]).expect("response started");
+        Self(stream)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retirement_stops_a_blocked_second_reader_of_the_source() {
+    // Far more than the loopback socket buffers hold, so the response is
+    // still in flight when the producer retires.
+    let source = vec![7_u8; 64 * 1024 * 1024];
+    let (input, _file) = crate::source_input::SourceInput::qualification_fixture(&source).await;
+    let url = input.url().to_owned();
+    let reader = tokio::task::spawn_blocking(move || BlockedReader::connect(&url))
+        .await
+        .expect("second reader");
+    input.own_reader(Box::new(reader));
+
+    let slot = ProducerSlot::new();
+    let releases = Arc::new(AtomicUsize::new(0));
+    let (registration, _) = launch_reading(
+        &slot,
+        &releases,
+        Some(input),
+        |_, stdout, stderr| async move {
+            drop((stdout, stderr));
+        },
+    );
+    slot.request_registered_retirement(&registration)
+        .await
+        .expect("retire installed child");
+    receipt(&registration).await;
+    assert_eq!(releases.load(SeqCst), 1);
 }

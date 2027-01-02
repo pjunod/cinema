@@ -930,7 +930,17 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
         WHERE cache_key = json_extract(body, '$.fragment_domain.cache_key')
           AND target_node_id = json_extract(body, '$.fragment_domain.target_node_id')
           AND state IN ('failed','cancelled')
-          AND (COALESCE(last_error_code, '') != 'queue_expired' OR index_retry_deadline_ms != 0)) THEN 'domain_terminal'
+          AND (COALESCE(last_error_code, '') != 'queue_expired' OR index_retry_deadline_ms != 0)
+          -- A repair nobody cancelled only ran out of time in the queue, and
+          -- the copy that needs it still waits: its next window may ask
+          -- again. A cancelled one keeps its receipt, ended before its
+          -- deadline.
+          AND NOT (state = 'cancelled' AND json_extract(body, '$.fragment_repair') = 1
+            AND NOT EXISTS (SELECT 1 FROM background_job_waiters ended
+              WHERE ended.request_scope = json_extract(body, '$.request.scope')
+                AND ended.request_id > json_extract(body, '$.fragment_domain.cache_key') || ':'
+                AND ended.request_id < json_extract(body, '$.fragment_domain.cache_key') || ';'
+                AND ended.state = 'cancelled' AND ended.updated_at_ms < ended.deadline_ms))) THEN 'domain_terminal'
     WHEN active_state = 'cancelling' THEN 'job_cancelling'
     -- A draining group takes no new work. Joining live work is not new work,
     -- nor is what continues work already accepted: a legacy import, a
@@ -1182,6 +1192,50 @@ macro_rules! claim_foreground_admission {
         claim_foreground_window!("required.resource_key", "json_extract($1,'$.now_ms')"), ")") };
 }
 
+/// `builder` is another index build of the very bytes `background_jobs` is to
+/// index, running under a live lease. The file terms are spelled as
+/// `background_jobs_file_source` indexes them.
+macro_rules! builds_same_file {
+    () => {
+        r#"background_jobs.kind='fragment_index_build' AND builder.kind='fragment_index_build'
+    AND json_extract(builder.payload_json, '$.file_id')=json_extract(background_jobs.payload_json, '$.file_id')
+    AND json_extract(builder.payload_json, '$.source_size')=json_extract(background_jobs.payload_json, '$.source_size')
+    AND json_extract(builder.payload_json, '$.source_mtime')=json_extract(background_jobs.payload_json, '$.source_mtime')
+    AND json_extract(builder.payload_json, '$.source_sha256')=json_extract(background_jobs.payload_json, '$.source_sha256')
+    AND builder.id!=background_jobs.id AND builder.state IN ('running','cancelling')
+    AND builder.lease_expires_ms>json_extract($1,'$.now_ms')"#
+    };
+}
+
+/// `builder` belongs to the claiming process. A listing names no boot, so it
+/// owns none.
+macro_rules! builder_is_claimants {
+    () => {
+        "builder.owner_node_id IS json_extract($1,'$.node_id') AND builder.owner_boot_id IS json_extract($1,'$.boot_id')"
+    };
+}
+
+/// One process reads a file for all its index builds: while one runs, the
+/// file's other builds stay queued for that pass to build from its one read
+/// (shared-read §5.5) instead of starting another whole-file read elsewhere.
+/// The process running it may claim them, which it does to publish what the
+/// pass built. The hold is the running build's own lease, so it ends with it.
+/// A build a viewer waits for is never held.
+macro_rules! claim_file_admission {
+    ($job:literal) => { concat!(
+        "(background_jobs.kind!='fragment_index_build' OR NOT EXISTS (SELECT 1 FROM background_jobs builder WHERE ",
+        builds_same_file!(), " AND NOT (", builder_is_claimants!(), ")) OR ",
+        live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")") };
+}
+
+/// Lease `held` is this process's finished read of the same file: the claimed
+/// build is published from that read and adds no reader of its own.
+macro_rules! held_by_claimants_read {
+    () => { concat!(
+        "(held.owner_kind='job' AND EXISTS (SELECT 1 FROM background_jobs builder WHERE builder.id=held.work_id AND ",
+        builds_same_file!(), " AND ", builder_is_claimants!(), "))") };
+}
+
 /// Per-root and explicit-domain holder caps, plus the unchanged provider
 /// slots. A claimant excludes its own job's prior fences; other jobs
 /// still count those leases through expiry plus grace, so a reader that may
@@ -1195,7 +1249,7 @@ macro_rules! claim_holder_admission {
         "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key LIKE 'source_io%' AND ",
         claim_source_holders!("required.resource_key", "json_extract($1,'$.node_id')", "json_extract($1,'$.now_ms')",
-            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ") AND NOT (held.owner_kind='lease' AND (held.work_id LIKE 'scrub-read:%' OR held.work_id LIKE 'subtitle-read-attest:%:63') AND ",
+            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ") AND NOT ", held_by_claimants_read!(), " AND NOT (held.owner_kind='lease' AND (held.work_id LIKE 'scrub-read:%' OR held.work_id LIKE 'subtitle-read-attest:%:63') AND ",
                 live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")")),
         ") AND NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key NOT LIKE 'source_io%' AND (SELECT COUNT(*) FROM background_job_reservations held WHERE held.resource_key=required.resource_key AND held.expires_at_ms>json_extract($1,'$.now_ms') AND held.job_id!=background_jobs.id)>=2)") };
@@ -1209,12 +1263,13 @@ macro_rules! claim_maintenance_admission {
         live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current),
         " AND ",
         claim_maintenance_reader!("required.resource_key", "json_extract($1,'$.node_id')", "json_extract($1,'$.now_ms')", current,
-            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ")")), ")") };
+            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ") AND NOT ", held_by_claimants_read!())), ")") };
 }
 
 /// Kinds of background work take turns at a full root or domain
 /// (`reader_turns`), and output preparation gives way to a read a viewer's
-/// start waits for. Work with live demand ignores both.
+/// start waits for. Work with live demand ignores both, and so does a build
+/// published from a read its process already had a turn for.
 macro_rules! claim_turn_admission {
     ($job:literal) => { concat!(
         "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
@@ -1224,7 +1279,8 @@ macro_rules! claim_turn_admission {
         " OR ",
         super::reader_turns::output_waits_for_start!("background_jobs.kind", "required.resource_key", "json_extract($1,'$.now_ms')"),
         ") AND NOT ",
-        live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")") };
+        live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current),
+        " AND NOT EXISTS (SELECT 1 FROM background_jobs builder WHERE ", builds_same_file!(), " AND ", builder_is_claimants!(), "))") };
 }
 
 pub(super) const CLAIM_SQL: &str = concat!(
@@ -1255,6 +1311,8 @@ WHERE "#,
   -- Lease capacity counts until expiry plus grace, without waiting for a sweep.
   AND "#,
     claim_foreground_admission!("json_extract($1,'$.job_id')"),
+    "\n  AND ",
+    claim_file_admission!("json_extract($1, '$.job_id')"),
     "\n  AND ",
     claim_holder_admission!("json_extract($1, '$.job_id')"),
     r#"
@@ -1392,6 +1450,9 @@ pub enum ClaimBlock {
     KindDemand,
     /// Playback does not permit background reads, including its expiry grace.
     ForegroundWindow,
+    /// Another process is building an index of the same file, and its pass
+    /// builds this one from the same read.
+    SameFile,
     /// The root/domain holder cap or provider slots are full.
     SourceHolders,
     /// The last node/domain reader is reserved for live demand.
@@ -1403,10 +1464,11 @@ pub enum ClaimBlock {
 }
 
 impl ClaimBlock {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::State,
         Self::KindDemand,
         Self::ForegroundWindow,
+        Self::SameFile,
         Self::SourceHolders,
         Self::MaintenanceReader,
         Self::Turn,
@@ -1418,6 +1480,7 @@ impl ClaimBlock {
             Self::State => "state",
             Self::KindDemand => "kind_demand",
             Self::ForegroundWindow => "foreground_window",
+            Self::SameFile => "same_file",
             Self::SourceHolders => "source_holders",
             Self::MaintenanceReader => "maintenance_reader",
             Self::Turn => "turn",
@@ -1459,6 +1522,9 @@ const CLAIM_VERDICT_SQL: &str = concat!(
     claim_foreground_admission!("json_extract($1,'$.job_id')"),
     r#"), 0) AS foreground_ok,
   COALESCE(("#,
+    claim_file_admission!("json_extract($1, '$.job_id')"),
+    r#"), 0) AS file_ok,
+  COALESCE(("#,
     claim_holder_admission!("json_extract($1, '$.job_id')"),
     r#"), 0) AS holders_ok,
   COALESCE(("#,
@@ -1475,7 +1541,7 @@ WHERE id = json_extract($1, '$.job_id')
   AND (owner_node_id IS NULL OR claim_id IS NOT json_extract($1, '$.claim_id'))
   AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'internal.cluster_job_owner_removed.' || json_extract($1, '$.node_id')))
 SELECT json_object('block', CASE WHEN NOT state_ok THEN 'state' WHEN NOT kind_ok THEN 'kind_demand'
-    WHEN NOT foreground_ok THEN 'foreground_window' WHEN NOT holders_ok THEN 'source_holders'
+    WHEN NOT foreground_ok THEN 'foreground_window' WHEN NOT file_ok THEN 'same_file' WHEN NOT holders_ok THEN 'source_holders'
     WHEN NOT reader_ok THEN 'maintenance_reader' WHEN NOT turn_ok THEN 'turn' END,
   'kind_demand', json(CASE WHEN kind_ok THEN 'true' ELSE 'false' END)) AS result_json
 FROM groups"#
@@ -1497,6 +1563,8 @@ const CANDIDATE_ADMISSION_SQL: &str = concat!(
     claim_state!(),
     "\n  AND ",
     claim_foreground_admission!("background_jobs.id"),
+    "\n  AND ",
+    claim_file_admission!("background_jobs.id"),
     "\n  AND ",
     claim_holder_admission!("background_jobs.id"),
     "\n  AND ",
@@ -1531,7 +1599,9 @@ fn wanted_job_keys_sql() -> String {
             "\n  AND ",
             claim_state!(),
             "\n  AND ",
-            claim_foreground_admission!("background_jobs.id")
+            claim_foreground_admission!("background_jobs.id"),
+            "\n  AND ",
+            claim_file_admission!("background_jobs.id")
         ),
     )
 }
@@ -1568,7 +1638,9 @@ fn waiting_jobs_sql() -> String {
             "\n  AND ",
             claim_state!(),
             "\n  AND ",
-            claim_foreground_admission!("background_jobs.id")
+            claim_foreground_admission!("background_jobs.id"),
+            "\n  AND ",
+            claim_file_admission!("background_jobs.id")
         ),
     )
 }
@@ -3776,8 +3848,8 @@ pub struct ArtifactViewerInterest {
 pub struct AnalysisPreparationObservation {
     pub has_live_viewer: bool,
     pub shared_io_eligible: bool,
-    /// Another node is reading this film in full and this queued request
-    /// will reuse its digest. Not meaningful once the request runs.
+    /// Another node is reading this film in full, or keeps it between two
+    /// turns at it, and this queued request will reuse its digest. Not meaningful once the request runs.
     pub film_being_read: bool,
     pub artifact_job_id: Option<String>,
     pub artifact_state: Option<String>,
@@ -5856,8 +5928,17 @@ impl<T: QueueSql> BackgroundJobStore for T {
         let viewer = super::fragment_index_cluster::analysis_live_viewer_clause(
             "json_extract($1, '$.now_ms')",
         );
-        let film_being_read = super::fragment_index_cluster::analysis_film_being_read_sql(
-            "json_extract($1, '$.now_ms')",
+        // The target's view: another node is reading the film, or keeps it
+        // between two turns at it.
+        let film_being_read = format!(
+            "({} OR {})",
+            super::fragment_index_cluster::analysis_film_being_read_sql(
+                "json_extract($1, '$.now_ms')",
+            ),
+            super::fragment_index_cluster::analysis_film_part_read_elsewhere_sql(
+                "json_extract($1, '$.now_ms')",
+                "analysis_requests.target_node_id",
+            )
         );
         let statement = format!(
             r#"
@@ -7565,18 +7646,24 @@ LIMIT 1
         {
             return Err(invalid("invalid analysis source checkpoint"));
         }
+        let stands = super::fragment_index_cluster::analysis_recorded_place_stands_sql(
+            "json_extract($1, '$.now_ms')",
+        );
         let rows = self.queue_sql(
-            r#"INSERT INTO analysis_source_checkpoints(request_id, fence, owner_node_id, artifact_json)
-            SELECT request_id, fence, owner_node_id, json_extract($1, '$.checkpoint')
+            format!(r#"INSERT INTO analysis_source_checkpoints(request_id, fence, owner_node_id, artifact_json)
+            SELECT request_id, fence, owner_node_id,
+                json_set(json_extract($1, '$.checkpoint'), '$.read_at_ms', json_extract($1, '$.now_ms'))
             FROM analysis_requests WHERE request_id = json_extract($1, '$.request.request_id')
                 AND state = 'running' AND cancel_requested = 0
                 AND fence = json_extract($1, '$.request.fence')
                 AND owner_node_id = json_extract($1, '$.request.owner_node_id')
                 AND requested_generation = json_extract($1, '$.request.requested_generation')
                 AND lease_expires_ms > json_extract($1, '$.now_ms')
-            ON CONFLICT(request_id) DO UPDATE SET fence=excluded.fence,
-                owner_node_id=excluded.owner_node_id, artifact_json=excluded.artifact_json
-            RETURNING 'true' AS result_json"#.into(),
+            ON CONFLICT(request_id) DO UPDATE SET
+                fence=CASE WHEN {stands} THEN analysis_source_checkpoints.fence ELSE excluded.fence END,
+                owner_node_id=CASE WHEN {stands} THEN analysis_source_checkpoints.owner_node_id ELSE excluded.owner_node_id END,
+                artifact_json=CASE WHEN {stands} THEN analysis_source_checkpoints.artifact_json ELSE excluded.artifact_json END
+            RETURNING 'true' AS result_json"#),
             encode(&serde_json::json!({"request":request,"checkpoint":checkpoint,"now_ms":now_ms}))?,
             true, true,
         ).await?;

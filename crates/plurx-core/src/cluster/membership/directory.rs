@@ -297,6 +297,16 @@ impl RosterSnapshot {
             })
     }
 
+    /// Whether the applied Raft membership lists this node, as a voter, and
+    /// no other: the last one of a cluster the others left. A member that
+    /// is only down is still listed, and a node that was removed is not
+    /// alone; an unclustered process has no membership to be alone in.
+    #[must_use]
+    pub fn is_sole_member(&self) -> bool {
+        let local = BTreeSet::from([self.local_raft_id]);
+        self.clustered && self.members == local && self.voters == local
+    }
+
     /// Whether this node is a committed voter
     /// (`local_node_is_committed_voter`); an unclustered process has no
     /// membership to be one of.

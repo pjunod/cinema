@@ -345,6 +345,7 @@ impl TranscodeManager {
             hooks: crate::seam_hooks::HookSlot::new(&NoopTranscodeManagerHooks),
             decode_facts: Arc::new(crate::decode_facts::DecodeFactCache::new()),
             decode_probe_identity: Default::default(),
+            source_scans: Default::default(),
             #[cfg(unix)]
             proven_packets: Default::default(),
             candidate_production_proofs: Arc::new(
@@ -551,6 +552,32 @@ impl TranscodeManager {
             Encoder::Qsv | Encoder::Software => HDR10_HEIGHT,
             _ => 0,
         }
+    }
+
+    /// Whether an HDR10 encode here can carry a burned subtitle. The Mac's
+    /// HDR10 graphs are proved without one.
+    pub async fn hdr10_burn_with_preference(&self, preference: &str) -> bool {
+        self.encoder_for_preference(preference) != Encoder::VideoToolbox
+            && crate::pipeprobe::burn_filters().await.hdr10
+    }
+
+    /// [`Self::hdr10_burn_with_preference`] without waiting for the filter
+    /// probe: false until it has run once in this process.
+    pub fn hdr10_burn_in_snapshot(&self, preference: &str) -> bool {
+        self.encoder_for_preference(preference) != Encoder::VideoToolbox
+            && crate::pipeprobe::burn_filters_if_probed().is_some_and(|filters| filters.hdr10)
+    }
+
+    /// [`Self::hdr10_burn_with_preference`] under the stored preference.
+    pub async fn hdr10_burn(&self) -> bool {
+        let preference = self
+            .store
+            .get_setting(keys::HWACCEL)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        self.hdr10_burn_with_preference(&preference).await
     }
 
     /// The boot probe's CPU-parity finding for the Metal tone-map. The macOS
@@ -1310,6 +1337,11 @@ impl TranscodeManager {
             }
             None => self.grade_preview(file, hdr10, target_height, None).await,
         };
+        let burn_costs_hdr = base_grade == OutputGrade::Hdr10
+            && !match preference {
+                Some(preference) => self.hdr10_burn_with_preference(preference).await,
+                None => self.hdr10_burn().await,
+            };
         let Tracks {
             audio_index,
             subtitle_burn,
@@ -1319,16 +1351,11 @@ impl TranscodeManager {
                 audio_override,
                 subtitle_override,
                 &Self::lang_prefs_from(&snapshot.settings),
-                base_grade == OutputGrade::Hdr10,
+                burn_costs_hdr,
             ),
             None => {
-                self.select_tracks(
-                    file,
-                    audio_override,
-                    subtitle_override,
-                    base_grade == OutputGrade::Hdr10,
-                )
-                .await
+                self.select_tracks(file, audio_override, subtitle_override, burn_costs_hdr)
+                    .await
             }
         };
         let (encoder, grade) = self
@@ -1386,19 +1413,11 @@ impl TranscodeManager {
             }
         };
         let (hardware_used, hardware_max, software_max) = match snapshot {
-            Some(snapshot) => (
-                self.admissions.in_use(),
-                Self::num_from(
-                    &snapshot.settings,
-                    keys::MAX_HW_SESSIONS,
-                    DEFAULT_MAX_HW_SESSIONS,
-                ),
-                Self::num_from(
-                    &snapshot.settings,
-                    keys::SW_POOL_THREADS,
-                    crate::admission::software_budget(),
-                ),
-            ),
+            Some(snapshot) => {
+                let limits =
+                    super::CapacityLimits::of_snapshot(&snapshot.capacity, &snapshot.settings);
+                (self.admissions.in_use(), limits.hardware, limits.software)
+            }
             None => {
                 let (used, max) = self.hardware_slots().await;
                 (used, max, self.software_budget().await)

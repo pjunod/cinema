@@ -34,7 +34,7 @@ campaign asserts exactly, at every cycle and in a node's own leader or
 follower role, that sockets and tasks outside Raft streams, stream tasks
 beyond three per stream, and the streams in use do not rise; streams must
 pair up across nodes before a sample is taken. Threads keep the envelope
-below. The artifact is schema version 4. Decision:
+below. The artifact is schema version 5. Decision:
 [TRANSPORT-RECOVERY-RESOURCE-CONTRACT-DECISION.md](TRANSPORT-RECOVERY-RESOURCE-CONTRACT-DECISION.md)
 §0.8. The rest of this section is the 2026-09-08 record it replaces for
 sockets and tasks.

@@ -275,8 +275,8 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let app = openSignIn(origin: origin, layout: .marquee, liveTvView: "list")
         defer { app.terminate() }
         signInToFixture(in: app)
-        let tab = app.viewerTab("Live TV")
-        XCTAssertTrue(tab.waitForExistence(timeout: 45), app.debugDescription)
+        let tab = app.viewerTab("Live TV", waiting: 45)
+        XCTAssertTrue(tab.exists, app.debugDescription)
         reachForSetup(tab, in: app, limit: 8)
         remote.press(.select)
         let row = app.buttons["live-tv-channel-12.1"]
@@ -304,8 +304,8 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let onNow = page.buttons["On now"], recordings = page.buttons["Recordings"]
         let channel = app.buttons["live-tv-channel-12.1"], rules = app.buttons["chip:rules"]
         func enterLiveTv() {
-            let tab = app.viewerTab("Live TV")
-            XCTAssertTrue(tab.waitForExistence(timeout: 45), app.debugDescription)
+            let tab = app.viewerTab("Live TV", waiting: 45)
+            XCTAssertTrue(tab.exists, app.debugDescription)
             reachForSetup(tab, in: app, limit: 8)
             remote.press(.select)
             XCTAssertTrue(onNow.waitForExistence(timeout: 15), app.debugDescription)

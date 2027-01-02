@@ -160,6 +160,8 @@ class SharedLibraryGridTest {
         val rest = path.removePrefix("$imports/")
         val query = exchange.requestURI.query.orEmpty().split("&").filter { "=" in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
         val list = rest == "libraries/7/items"
+        // Read before the request is seen to have been asked: a test that then expires the cursors means the next one.
+        val cursors = cursors
         asked += "${exchange.requestMethod} " + if (list) "list " + query.filterKeys { it != "limit" }.filterValues { it.isNotEmpty() }.toSortedMap().entries.joinToString("&") { "${it.key}=${it.value.substringBefore('@')}" } else rest
         if (list) held?.await()
         refusal?.let { (status, code) -> return exchange.reply(status, """{"code":"$code","message":"No"}""".toByteArray()) }

@@ -712,8 +712,14 @@ struct MarqueeTVShortcutsShelf: View {
                 HStack(spacing: MarqueeTVMetrics.cardSpacing) {
                     ForEach(Array(tiles.enumerated()), id: \.element.id) { index, tile in
                         let open = { openHomeTile(tile, navigation: navigation, encore: false, compact: false) }
-                        Button(action: open) { HomeTileLabel(tile: tile) }
-                            .buttonStyle(MarqueeTVPillButtonStyle(height: 112, cornerRadius: 14, restingFill: true))
+                        let width = MarqueeTVMetrics.landscapeWidth
+                        Button(action: open) {
+                            MarqueeTVArtwork(width: width, height: HomeTileCard.height(width: width), radius: 12) {
+                                HomeTileCard(tile: tile, width: width)
+                            }
+                        }
+                            .buttonStyle(MarqueeTVCardButtonStyle())
+                            .focusEffectDisabled()
                             .focused(focus, equals: MarqueeCardFocus(shelf: Self.shelf, item: index))
                             .id(index)
                             .accessibilityIdentifier("home-shortcut-" + tile.key)

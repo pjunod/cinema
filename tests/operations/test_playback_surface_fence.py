@@ -326,7 +326,12 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
         # `notice` is a refused control or change, never a playback fault.
         # `preparing` only lets a viewer action interrupt a prepared change
         # that has not reached its switch; it draws no surface.
-        self.assertEqual(shared, ["busy", "failure", "notice", "plan", "playback", "playing", "preparing", "starting", "statusSummary"])
+        # `subtitleReplay` is the "What was that?" replay in progress (#3378),
+        # behind the pill and the marked span, and `subtitleReplaySeekMs` is
+        # where its rewind is going until the player has moved. Neither names a
+        # fault.
+        self.assertEqual(shared, ["busy", "failure", "notice", "plan", "playback", "playing", "preparing", "starting",
+                                  "statusSummary", "subtitleReplay", "subtitleReplaySeekMs"])
         self.assertEqual(published, [
             # Caption placement refreshes the Level 5 diagnostic in Playback Info.
             "captionPlacement",
@@ -382,7 +387,12 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
             # playback menu control and its inline feedback.
             "retainOutput", "retainOutputFailed",
             "selectedAudio", "selectedHeight", "selectedQualityIsOriginal",
-            "selectedSubtitle", "sessionStatus", "stagedSurfacePlayer", "surface",
+            "selectedSubtitle", "sessionStatus", "stagedSurfacePlayer",
+            # Not a surface: the "What was that?" replay in progress (#3378),
+            # behind the pill and the marked span. It names no fault; a stop or
+            # a new session clears it.
+            "subtitleReplay",
+            "surface",
             # Not a second surface: the live wait sentence the view draws
             # INSIDE the one surface, for a wait only (#444). It raises,
             # retires and routes nothing; `PlaybackWaitPresentation.detail`

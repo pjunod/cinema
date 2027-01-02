@@ -1097,8 +1097,9 @@ impl RuntimeRecipe {
         )>,
         String,
     > {
-        let source_input =
-            crate::dv_segment::SourceInputLease::new(source_input.without_prefetch());
+        let source_input = crate::dv_segment::SourceInputLease::new(
+            source_input.share_between_sequential_readers(),
+        );
         let mut graph_closed = false;
         let result = self
             .execute_policy_until_with_source(
@@ -1171,8 +1172,9 @@ impl RuntimeRecipe {
         )>,
         String,
     > {
-        let source_input =
-            crate::dv_segment::SourceInputLease::new(source_input.without_prefetch());
+        let source_input = crate::dv_segment::SourceInputLease::new(
+            source_input.share_between_sequential_readers(),
+        );
         let result = self
             .execute_policy_until_with_source(
                 file,

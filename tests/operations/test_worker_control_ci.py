@@ -89,7 +89,7 @@ class WorkerControlCiTests(unittest.TestCase):
                       "0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc", header)
         self.assertIn("        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}\n", header)
         self.assertIn("        shell: bash\n", header)
-        self.assertNotIn("dtolnay/rust-toolchain", self.proof)
+        self.assertNotIn("actions/rust-toolchain", self.proof)
         self.assertNotIn("python-build-standalone", self.proof)
         prerequisites = step_block(self.proof, "Require the pinned image's proof prerequisites")
         self.assertIn("sys.version_info[:3] == (3, 12, 15)", prerequisites)

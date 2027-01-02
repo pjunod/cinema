@@ -139,7 +139,30 @@ sealed interface ShortcutTarget {
     data class Row(val id: Long, val title: String) : ShortcutTarget
 }
 
-data class ShortcutTile(val key: String, val title: String, val line: String?, val target: ShortcutTarget)
+data class ShortcutTile(
+    val key: String,
+    val title: String,
+    val line: String?,
+    val target: ShortcutTarget,
+    /** The titles the card pictures ([shortcutArtwork]); none draws the icon card. */
+    val artwork: List<Item> = emptyList(),
+)
+
+/** Whether a tile pictures this title as a poster, beside others; anything else stands alone, wide. */
+val Item.picturedAsPoster: Boolean get() = kind == "movie" || kind == "show" || kind == "book" || kind == "audiobook"
+
+/**
+ * The titles a tile pictures, from [newest]: up to three posters when the first
+ * title with artwork is a movie, show, book or audiobook, otherwise that one.
+ */
+fun shortcutArtwork(
+    newest: List<Item>,
+    hasArtwork: (Item) -> Boolean = { it.poster != null || it.backdrop != null },
+): List<Item> {
+    val pictured = newest.filter(hasArtwork)
+    val first = pictured.firstOrNull() ?: return emptyList()
+    return if (first.picturedAsPoster) pictured.filter { it.picturedAsPoster }.take(3) else listOf(first)
+}
 
 private fun destinationName(key: String): String? = when (key) {
     "dest:live_tv" -> "Live TV"
@@ -160,27 +183,35 @@ fun fromSource(sourceName: String): String = "From " + sourceName.trim().ifEmpty
 /**
  * The tiles to draw, in the server's order. A tile is left out when this app
  * has no screen for it, the viewer cannot use it, or (a library) it has not
- * been listed yet.
+ * been listed yet. Each tile pictures its titles in [libraryItems], [rows] or
+ * [sharedItems], whichever it opens.
  */
 fun shortcutTiles(
     shortcuts: List<HomeShortcut>,
     libraries: List<Library>,
     shared: Map<String, SharedName>,
     features: Features,
+    libraryItems: Map<Long, List<Item>> = emptyMap(),
+    rows: Map<String, HomeRow> = emptyMap(),
+    sharedItems: Map<String, List<Item>> = emptyMap(),
+    hasArtwork: (Item) -> Boolean = { it.poster != null || it.backdrop != null },
 ): List<ShortcutTile> = shortcuts.mapNotNull { shortcut ->
     val key = shortcut.key
     when {
         key.startsWith("library:") -> libraries.firstOrNull { it.id == localLibraryId(key) }?.let {
-            ShortcutTile(key, it.name, "On this server", ShortcutTarget.LocalLibrary(it))
+            val art = shortcutArtwork(libraryItems[it.id].orEmpty(), hasArtwork)
+            ShortcutTile(key, it.name, "On this server", ShortcutTarget.LocalLibrary(it), art)
         }
         isSharedKey(key) -> shared[key]?.takeIf { features.shared_libraries }?.let {
             val from = fromSource(it.sourceName)
             if (it.name.isBlank()) ShortcutTile(key, from.removePrefix("From "), null, ShortcutTarget.Shared(key))
-            else ShortcutTile(key, it.name, from, ShortcutTarget.Shared(key))
+            else ShortcutTile(key, it.name, from, ShortcutTarget.Shared(key), shortcutArtwork(sharedItems[key].orEmpty(), hasArtwork))
         }
         key.startsWith("row:") -> (shortcut.row_id ?: rowKeyId(key))?.let { id ->
             val title = shortcut.title.orEmpty()
-            ShortcutTile(key, title, null, ShortcutTarget.Row(id, title))
+            val row = rows[id.toString()]
+            val count = row?.let { if (it.total == 1) "1 title" else "${java.text.NumberFormat.getIntegerInstance().format(it.total)} titles" }
+            ShortcutTile(key, title, count, ShortcutTarget.Row(id, title), shortcutArtwork(row?.items.orEmpty(), hasArtwork))
         }
         destinationEnabled(key, features) -> destinationName(key)?.let { name ->
             val target = when (key) {

@@ -1698,7 +1698,34 @@ impl VodServe {
             }
             probe
         } else if prepared.encoding.is_none() {
-            crate::hevc_census::probe_json_for_copy(self.shared.store.as_ref(), file)
+            let probe = self
+                .shared
+                .store
+                .get_file_probe_json(file.id)
+                .await
+                .map_err(|error| format!("reading the file probe: {error}"))?;
+            // A viewer's start with no index to find has nothing to wait for:
+            // the rolling copy it falls back to needs no verdict, and measures
+            // once it plays. Any other caller needs the recipe itself.
+            let may_start_rolling = viewer.is_some()
+                && settings.live_recovery
+                && !req.vod_only
+                && !matches!(req.vod_copy_layout, Some(VodCopyLayout::SplitV1 { .. }));
+            if may_start_rolling
+                && crate::hevc_census::starts_unmeasured(
+                    self.shared.store.as_ref(),
+                    file,
+                    probe.as_deref(),
+                )
+                .await
+                .map_err(|error| format!("looking for a held index: {error}"))?
+            {
+                return Err(crate::transcode::vod_refusal_error(
+                    "vod_index_pending",
+                    crate::hevc_census::UNMEASURED_AT_START,
+                ));
+            }
+            crate::hevc_census::probe_json_for_copy_from(self.shared.store.as_ref(), file, probe)
                 .await
                 .map_err(|error| format!("reading the file probe: {error}"))?
         } else {
@@ -4881,7 +4908,7 @@ pub(super) fn issued_split_allows_generated_video(
 /// own index is already built on this node; otherwise the plain strip copy,
 /// so a session never waits on the carrying index (the indexer builds it in
 /// the background, `hdr10plus_copy_serving::index_digest`).
-async fn generated_copy_video(
+pub(super) async fn generated_copy_video(
     store: &dyn plurx_core::store::Store,
     file: &plurx_core::domain::MediaFile,
     video: plurx_core::transcode::CopyVideoOptions,

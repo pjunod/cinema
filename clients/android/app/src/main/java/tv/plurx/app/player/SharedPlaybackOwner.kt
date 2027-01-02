@@ -183,6 +183,12 @@ internal class SharedPlaybackOwner(
     }
     private var handoff: Handoff? = null
 
+    /**
+     * Something asked for is still being carried out or handed over. Until it
+     * is over, [selection] is not yet what the last ask will leave.
+     */
+    val settling: Boolean get() = handoff != null || commands.isLocked
+
     val currentSession: SharedBoundSession? get() = session
     val currentPlan: SharedPlaybackPlan? get() = plan
 

@@ -8,6 +8,7 @@ package tv.plurx.app.player
 
 import android.content.Context
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import java.nio.ByteBuffer
@@ -254,7 +255,12 @@ private class PreparedFrameVideoRenderer(
 
     override fun onCodecInitialized(name: String, configuration: MediaCodecAdapter.Configuration, initializedTimestampMs: Long, initializationDurationMs: Long) {
         super.onCodecInitialized(name, configuration, initializedTimestampMs, initializationDurationMs)
-        decoderClaim = videoDecoderEvidence?.initialized(name, configuration.codecInfo.codecMimeType)
+        // Before Android 10 Media3 guesses this from the component's name.
+        decoderClaim = videoDecoderEvidence?.initialized(
+            name,
+            configuration.codecInfo.codecMimeType,
+            configuration.codecInfo.hardwareAccelerated.takeIf { Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q },
+        )
         actualFrames.reset()
         installActualFrameObserver()
     }

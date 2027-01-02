@@ -135,11 +135,47 @@ What Home draws. `layout` lists visible, non-empty entries in order:
   library → its shared browse screen; `dest:live_tv` / `dest:recordings` /
   `dest:channels` → that screen; a row → the row's "see all" listing. A tile
   whose destination the client lacks or the viewer cannot use is not drawn.
+- `rows` also holds the first page of a custom row that is only a Shortcuts
+  tile, so its tile can be drawn (§2.1). A row is drawn as a row only where
+  `layout` names it.
 - `{"key": "libraries", "kind": "builtin"}` is a **compatibility entry** for
   app builds that predate this document: it is emitted once, where the first
   visible local library row stands, when at least one local library is a Row.
   Those builds draw every library there, as they always did. **A client that
   implements this document ignores the key `libraries`.**
+
+### 2.1 Shortcut tiles
+
+A tile is a picture of what it opens, not a button. On every client:
+
+- **Size.** A 16:9 card as wide as that client's landscape cards (the
+  Continue watching card), in a row that scrolls sideways like any other.
+- **Artwork.** The newest titles of what the tile opens, newest first, taken
+  from what Home already loads:
+
+  | Tile | Titles |
+  |---|---|
+  | A library on this server | that library's page in `GET /api/v1/home/previews` |
+  | A shared library | the first page of `GET /api/v1/shared/imports/{import}/libraries/{library}/items`, as for its row |
+  | A custom row | `rows[<id>].items` |
+  | A destination | none |
+
+  Titles without artwork are skipped. When the first with artwork is a movie,
+  show, book or audiobook, the tile shows up to three posters side by side in
+  equal columns, each cropped to fill. Otherwise (a video, photo or folder)
+  it shows that one picture, cropped to fill. A poster column uses the
+  title's poster and the single picture its wide artwork, each falling back
+  to the other. Artwork is decoration: it has no
+  accessible name and is never a separate target.
+- **Label.** Over a dark gradient along the bottom edge: the tile's title,
+  and under it one muted line, "On this server", "From {source}" or, for a
+  custom row, its count ("12 titles"). A destination has no second line.
+- **No artwork.** A destination, an empty library or row, or a shared library
+  whose Source has not answered: the same card on the raised surface colour
+  with the destination's or library kind's icon large in the upper left, and
+  the same label. It is never smaller than a tile with artwork.
+- **Focus.** On television the tile takes the client's card focus treatment,
+  and Up, Down, Left and Right move as they do on a poster row.
 
 ## 3. What an existing layout becomes
 

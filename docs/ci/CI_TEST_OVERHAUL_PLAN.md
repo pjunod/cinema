@@ -307,9 +307,10 @@ broad command's `--list` output. One assertion should produce one set of
 runner-minutes.
 
 For Apple changes, T1 begins on the private-repository lab runner selected by
-`[self-hosted, macOS, ARM64, lab, apple, xcode-27.3]`. The M4 MacBook Air is
-primary and the M3 Max MacBook Pro is standby; each gets that label with its
-upgrade to Xcode 27.3, and until then the M5 workstation is the only carrier.
+`[self-hosted, macOS, ARM64, lab, apple, xcode-27.3]`. The M4 MacBook Air
+carries it, and the M5 workstation does while its CI account is switched on.
+The full `ci.yml` job also asks for `primary`, so only the Air takes it: under
+the M5's CI account its caption tests miss their time limits.
 See [APPLE-RUNNER-FAILOVER.md](APPLE-RUNNER-FAILOVER.md).
 Every Apple job verifies Xcode 27.3 build 27C47 and XcodeGen 2.49.0 before it
 builds. The full `ci.yml` lane also verifies the iOS 27.3 and tvOS 27.3 SDKs,

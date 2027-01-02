@@ -131,6 +131,7 @@ async fn native_restore_fences_sharing_credentials_a_backup_predates_revoking() 
         .expect("live writer");
     live.execute_batch(
         "INSERT INTO settings(key,value,updated_at) VALUES('sharing_enabled','true',1);
+         INSERT INTO settings(key,value,updated_at) VALUES('sharing.network.device.old-node','{\"device\":\"n33\"}',1);
          INSERT INTO sharing_invitations(id,token_hash,library_ids_json,created_at_ms,expires_at_ms,state) VALUES('restore-invitation','invitation-hash','[]',1,9223372036854775807,'open');
          INSERT INTO sharing_exports VALUES('restore-grant','restore-invitation','recipient','Recipient','old-credential-hash',1,1,1,1,'active',2,1,1);",
     )
@@ -165,6 +166,14 @@ async fn native_restore_fences_sharing_credentials_a_backup_predates_revoking() 
             "SELECT value FROM settings WHERE key='sharing_enabled'"
         ),
         "false"
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &restored,
+            "SELECT count(*) FROM settings WHERE key LIKE 'sharing.network.device.%'"
+        ),
+        0,
+        "the devices of servers that may still run are not the copy's to delete"
     );
     assert_eq!(
         scalar::<String>(

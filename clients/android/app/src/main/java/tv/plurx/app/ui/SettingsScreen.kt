@@ -79,6 +79,7 @@ fun SettingsScreen(
     onOpenSharing: () -> Unit = {},
     onOpenRemotes: () -> Unit = {},
     onOpenDiagnostics: () -> Unit = {},
+    onOpenSetupCheck: () -> Unit = {},
 ) {
     val encoreTv = LocalEncoreTv.current
     val encore = encoreTv || LocalEncoreTouch.current
@@ -149,7 +150,7 @@ fun SettingsScreen(
             onLiveTvLayout = { selected -> settingsScope.launch { deviceSettings.saveLiveTvLayout(selected.storageValue) } },
             profileStatus = profileStatus,
             onOpenLiveTvSettings = onOpenLiveTvSettings, onOpenSharing = onOpenSharing, onOpenRemotes = onOpenRemotes,
-            onOpenDiagnostics = onOpenDiagnostics, onApproveDevice = { approvingDevice = true }, onSignOut = signOut,
+            onOpenDiagnostics = onOpenDiagnostics, onOpenSetupCheck = onOpenSetupCheck, onApproveDevice = { approvingDevice = true }, onSignOut = signOut,
         )
         if (encoreTv) EncoreSettings(state) else EncoreTouchSettings(state, onBack.takeUnless { LocalTabRoot.current })
         if (diagnosticSignOutConfirmation) EncoreQuestion(
@@ -226,6 +227,7 @@ fun SettingsScreen(
         val appearance: @Composable () -> Unit = {
             SettingsSection("Appearance", "Theme and room brightness are independent, matching the web viewer.") {
                 ChoicePicker("Layout", preferences.layout, tv.plurx.app.data.ViewerLayout.entries, { it.label }, vm::setLayout)
+                if (tabletNavigationOffered(preferences.layout)) ChoicePicker("Navigation", preferences.tabletNavigation, tv.plurx.app.data.TabletNavigation.entries, { it.label }, vm::setTabletNavigation)
                 ChoicePicker("Theme", preferences.theme, ThemeId.entries, { it.label }, vm::setTheme)
                 ChoicePicker("Appearance", preferences.appearance, Appearance.entries, { it.label }, vm::setAppearance)
                 ChoicePicker("Poster size", preferences.posterSize, PosterSize.entries, { it.label }, vm::setPosterSize)
@@ -324,6 +326,7 @@ fun SettingsScreen(
 
             SettingsSection("Help", "Save a bounded private incident, send it to support, or finish on a phone.") {
                 tv.plurx.app.diagnostics.DiagnosticReportButton()
+                PreferenceAction("Check the picture and the speakers", onClick = onOpenSetupCheck)
             }
             SettingsSection("Remotes & devices", "Cinema remotes, paired screens and background invitations.") {
                 PreferenceAction("Remotes & devices", onClick = onOpenRemotes)

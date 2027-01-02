@@ -136,7 +136,8 @@ private fun offlineShelves(source: String, assigned: List<SharedLibraryAssignmen
 
 /**
  * What Home holds of other servers, by layout key: each wanted library as far
- * as its server has named it, and the first page of those Home draws as rows.
+ * as its server has named it, and the first page of those Home draws, as rows
+ * or pictured on a tile. Only the layout says which are rows.
  */
 class HomeShared internal constructor(
     internal val libraries: Map<String, SharedLibraryRow> = emptyMap(),
@@ -150,15 +151,15 @@ class HomeShared internal constructor(
 
 /**
  * The [wanted] shared libraries (all of them when null) with the first page of
- * each of [rows], published as each server answers. A library whose server has
- * not said its name has a blank one; a row whose page cannot be read has no
- * titles, so Home leaves it out. Throws when this server cannot say which
+ * each of [titled], published as each server answers. A library whose server has
+ * not said its name has a blank one; a library whose page cannot be read has no
+ * titles, so Home leaves its row out. Throws when this server cannot say which
  * libraries are shared with the viewer, after publishing no titles.
  */
 internal suspend fun readHomeShared(
     client: SharedLibraryClient,
     wanted: Set<String>?,
-    rows: Set<String>,
+    titled: Set<String>,
     previous: HomeShared,
     publish: (HomeShared) -> Unit,
 ) = coroutineScope {
@@ -181,7 +182,7 @@ internal suspend fun readHomeShared(
         val held = previous.libraries[key]?.takeIf { it.identity == assignment.identity }
         libraries[key] = held ?: SharedLibraryRow(assignment.identity, "", assignment.source_name, "")
         // Titles stay only while this refresh is in flight; its server's failure takes them.
-        if (held != null && key in rows) previous.items[key]?.let { items[key] = it }
+        if (held != null && key in titled) previous.items[key]?.let { items[key] = it }
     }
     fun send() {
         client.requireCurrent()
@@ -202,7 +203,7 @@ internal suspend fun readHomeShared(
                     return@forEach
                 }
                 libraries[key] = row
-                if (key !in rows) return@forEach
+                if (key !in titled) return@forEach
                 val page = catchingUnlessCancelled { client.page(row.identity).items.map { it.asItem(row.sourceName) } }.getOrNull()
                 if (page == null) items.remove(key) else items[key] = page
                 send()

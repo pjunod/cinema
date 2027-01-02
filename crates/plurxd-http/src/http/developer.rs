@@ -1689,7 +1689,7 @@ fn subtitle_speech_engine_item(
                     }
                     if !engine.failed.is_empty() {
                         evidence.push(format!(
-                            "It failed, so the CPU engine runs, for: {}. Verifying the model again retries it",
+                            "It failed, so the CPU engine runs, for: {}. Verifying the model again retries it; one that was killed is retried by itself 10 minutes later, until the third time",
                             engine.failed.join(", ")
                         ));
                     }

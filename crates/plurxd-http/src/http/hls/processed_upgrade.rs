@@ -81,15 +81,24 @@ fn peer_request_expiry(claimed: std::time::Instant) -> std::time::Instant {
 const PEER_TRIAL_LATEST_START: std::time::Duration = std::time::Duration::from_secs(2);
 /// Peers asked for one upgrade trial.
 const PEERS_PER_TRIAL: usize = 3;
-/// How long an upgrade whose viewer left its switch waits for them to play on.
+/// How long an upgrade whose viewer left its switch, or reached it before the
+/// picture was rendered, waits for them to play on.
 /// Its first frame was shown long ago. An explicit end of the session removes
 /// it sooner; an abandoned one is dropped at a registration after this.
 const MOVED_VIEWER_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
-fn waiting_window(capacity: &Option<CapacityWait>, viewer_moves: u8) -> std::time::Duration {
+fn waiting_window(
+    capacity: &Option<CapacityWait>,
+    viewer_moves: u8,
+    memory: &SharedCapacityMemory,
+) -> std::time::Duration {
+    let late_runways = memory
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .late_runways;
     if capacity.is_some() {
         CAPACITY_WAIT_RETENTION
-    } else if viewer_moves == 0 {
+    } else if viewer_moves == 0 && late_runways == 0 {
         FIRST_FRAME_WINDOW
     } else {
         MOVED_VIEWER_WINDOW
@@ -289,6 +298,9 @@ struct CapacityMemory {
     workers: Vec<WorkerRefusals>,
     /// The last peer request, until every attempt of it is closed.
     open_request: Option<PeerRequest>,
+    /// Switches this session's viewer reached before their runway was
+    /// rendered. Each gives the next attempt a longer head start.
+    late_runways: u8,
 }
 
 type SharedCapacityMemory = Arc<std::sync::Mutex<CapacityMemory>>;
@@ -752,8 +764,9 @@ fn register_waiting(intent: UpgradeIntent, remote_owner_epoch: Option<i64>) {
             registered,
             capacity,
             viewer_moves,
+            memory,
             ..
-        } => now.duration_since(*registered) < waiting_window(capacity, *viewer_moves),
+        } => now.duration_since(*registered) < waiting_window(capacity, *viewer_moves, memory),
         Entry::AwaitingQualification(_) => true,
         Entry::Skipped { recorded, .. } => {
             now.duration_since(*recorded) < std::time::Duration::from_secs(86_400)
@@ -833,6 +846,7 @@ fn take_waiting(
         remote_owner_epoch,
         capacity,
         viewer_moves,
+        memory,
         ..
     }) = entries.get(session_id)
     else {
@@ -844,7 +858,8 @@ fn take_waiting(
     {
         return None;
     }
-    if capacity.is_none() && registered.elapsed() >= waiting_window(capacity, *viewer_moves) {
+    if capacity.is_none() && registered.elapsed() >= waiting_window(capacity, *viewer_moves, memory)
+    {
         entries.remove(session_id);
         return None;
     }
@@ -924,13 +939,18 @@ impl UpgradeRun {
 
     /// Whether `outcome` only lost the playback's preparation slot to another
     /// preparation, found the store not answering, found this node's capacity
-    /// held by other work, or was left behind by the viewer: no verdict on
-    /// this session. The run itself (its session's release or supersession)
+    /// held by other work, was left behind by the viewer, or may still succeed
+    /// with a longer head start: no verdict on this session. The run itself (its session's release or supersession)
     /// was not cancelled, so the session may still be upgraded.
     fn displaced(&self, outcome: &str) -> bool {
         matches!(
             outcome,
-            "cancelled" | SLOT_HELD | STORE_UNAVAILABLE | CAPACITY_BUSY | VIEWER_MOVED
+            "cancelled"
+                | SLOT_HELD
+                | STORE_UNAVAILABLE
+                | CAPACITY_BUSY
+                | VIEWER_MOVED
+                | RUNWAY_LATE
         ) && !self.cancelled.is_cancelled()
     }
 
@@ -945,6 +965,27 @@ impl UpgradeRun {
         "not_staged"
     }
 
+    /// The viewer reached the switch before its runway was rendered. The next
+    /// attempt starts further ahead of them, up to [`MAX_LATE_RUNWAYS`] times;
+    /// a renderer that is late even then cannot keep this viewer supplied.
+    fn runway_late(&self) -> &'static str {
+        let late = {
+            let mut memory = self.memory();
+            memory.late_runways = memory.late_runways.saturating_add(1);
+            memory.late_runways
+        };
+        if late <= MAX_LATE_RUNWAYS {
+            return RUNWAY_LATE;
+        }
+        self.skipped("the server could not render the enhanced picture ahead of playback");
+        "not_staged"
+    }
+
+    /// How far ahead of the viewer this run renders a private runway.
+    fn private_runway_lead_ms(&self) -> i64 {
+        private_runway_lead_ms(self.memory().late_runways)
+    }
+
     /// Only displacement is retryable. A real staging refusal remains a
     /// terminal skip even if another task cancels the token after that refusal.
     pub(super) fn finish_staging(
@@ -957,6 +998,9 @@ impl UpgradeRun {
             PreparationStageOutcome::Cancelled => "cancelled",
             PreparationStageOutcome::Refused(PreparationStageRefusal::FelViewerMoved) => {
                 self.viewer_moved()
+            }
+            PreparationStageOutcome::Refused(PreparationStageRefusal::FelRunwayLate) => {
+                self.runway_late()
             }
             PreparationStageOutcome::Refused(_) => {
                 self.skipped(
@@ -1518,6 +1562,14 @@ const CAPACITY_BUSY: &str = "capacity_busy";
 pub(super) const VIEWER_MOVED: &str = "viewer_moved";
 const MAX_VIEWER_MOVES: u8 = 3;
 
+/// The viewer reached the prepared switch before enough of it was rendered.
+/// Rendering was late, not impossible: a busy node renders near playback speed
+/// and only needs to begin sooner.
+const RUNWAY_LATE: &str = "runway_late";
+/// How often a late runway is tried again. The last head start, with the trial
+/// and the switch itself, still fits `PREPARATION_PRIME_BUDGET`.
+const MAX_LATE_RUNWAYS: u8 = 2;
+
 /// What the trial step answers; see [`run_upgrade_with`].
 pub(in crate::http) type TrialOutcome =
     Result<Option<crate::transcode::ProcessedUpgradeTrial>, String>;
@@ -1707,10 +1759,12 @@ pub(super) fn leaves_private_runway_lead(
     }
 }
 
-/// How far ahead of the viewer a private runway starts to be rendered.
-fn private_runway_lead_ms() -> i64 {
+/// How far ahead of the viewer a private runway starts to be rendered, after
+/// `late` earlier ones were not ready in time. Each adds a trial's budget.
+fn private_runway_lead_ms(late: u8) -> i64 {
     i64::try_from(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET.as_millis())
         .unwrap_or(i64::MAX)
+        .saturating_mul(1 + i64::from(late))
         .saturating_add(SUCCESSOR_MAX_HEAD_START_MS)
 }
 
@@ -1807,8 +1861,8 @@ pub(super) async fn await_named_runway_client(
     intent: &UpgradeIntent,
     route: &MediaSessionRoute,
     floor_ms: i64,
+    reach_ms: i64,
 ) -> i64 {
-    let reach_ms = private_runway_lead_ms();
     let mut previous = None;
     loop {
         let named = match state
@@ -2138,8 +2192,10 @@ where
             .unwrap_or(i64::MAX);
     // These clients start their overlap on the offer. Start rendering a
     // future entry early, while it is still ineligible to offer.
-    let prime_lead = if runway_lead && known_fel {
-        SUCCESSOR_MAX_HEAD_START_MS
+    // A runway that was already late proves this title renders one, whatever
+    // its scan recorded.
+    let prime_lead = if runway_lead && (known_fel || run.memory().late_runways > 0) {
+        run.private_runway_lead_ms().saturating_sub(trial_budget_ms)
     } else {
         0
     };
@@ -2434,7 +2490,14 @@ where
                 .filter(|_| may_wait_for_private_runway)
             {
                 Some(window) => {
-                    await_named_runway_client(state, intent, &route, window.start).await
+                    await_named_runway_client(
+                        state,
+                        intent,
+                        &route,
+                        window.start,
+                        run.private_runway_lead_ms(),
+                    )
+                    .await
                 }
                 None => std::future::pending().await,
             }
@@ -2526,7 +2589,7 @@ where
         // A reused root has no window of its own to start at. Leave the lead a
         // trial would, so its runway need not be filled from under the viewer.
         None if runway_client => bounded_film_ms(
-            film_time_ms.saturating_add(private_runway_lead_ms()),
+            film_time_ms.saturating_add(run.private_runway_lead_ms()),
             source.duration_ms,
         ),
         _ => film_time_ms,

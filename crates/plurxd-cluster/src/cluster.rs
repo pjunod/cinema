@@ -2336,6 +2336,17 @@ impl Directory {
         Ok(false)
     }
 
+    /// Whether the applied Raft membership lists this node alone
+    /// ([`RosterSnapshot::is_sole_member`]). A standalone node has none.
+    pub async fn is_sole_member(&self) -> Result<bool, ClusterError> {
+        #[cfg(feature = "cluster")]
+        if let Some(inner) = &self.inner {
+            let snapshot = inner.snapshot().await.map_err(ClusterError)?;
+            return Ok(snapshot.is_sole_member());
+        }
+        Ok(false)
+    }
+
     /// The other committed voters with the voter facts of the same snapshot.
     /// A standalone node counts itself as the one voter it would be, as an
     /// unreplicated roster snapshot did, and is no committed voter.
@@ -2651,6 +2662,22 @@ mod tests {
         assert!(!snapshot.is_learner("node-1"), "no row for this node");
         assert!(!snapshot.is_learner("unknown"));
         assert!(!RosterSnapshot::standalone().is_learner("node-5"));
+    }
+
+    /// Only the applied membership says that the others left: not a missing
+    /// row, a member without a vote, or a removed node's own list.
+    #[test]
+    fn a_node_is_alone_only_when_raft_lists_it_and_no_other() {
+        let alone = |local, members: &[u64], voters: &[u64]| {
+            RosterSnapshot::for_tests(local, members, voters, Vec::new()).is_sole_member()
+        };
+        assert!(alone(1, &[1], &[1]));
+        assert!(!alone(1, &[1, 2], &[1, 2]), "a voter without a row");
+        assert!(!alone(1, &[1, 2], &[1]), "a learner");
+        assert!(!alone(1, &[2], &[2]), "removed");
+        assert!(!alone(1, &[1], &[]), "no vote");
+        assert!(!alone(1, &[], &[]), "nothing applied yet");
+        assert!(!RosterSnapshot::standalone().is_sole_member());
     }
 
     /// `Voters` carries the voter facts of the same snapshot.

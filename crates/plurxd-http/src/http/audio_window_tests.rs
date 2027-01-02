@@ -245,12 +245,9 @@ async fn a_dropped_audio_window_request_stops_its_decoder() {
         cpu,
         turn,
     );
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), decoding)
-            .await
-            .is_err(),
-        "the decoder is still waiting for its source"
-    );
+    if let Ok(early) = tokio::time::timeout(Duration::from_secs(1), decoding).await {
+        panic!("the decoder did not wait for its source: {early:?}");
+    }
     let released = async {
         while admissions.snapshot().software_used > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;

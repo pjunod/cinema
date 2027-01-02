@@ -635,6 +635,31 @@ class PolicyDefaults(LauncherCase):
         self.run_launcher()
         self.assert_caption_attached(2)
 
+    def test_a_bitmap_default_is_drawn_from_the_original_file(self):
+        self.server.redeem_body.update(audio=None, subtitle=None)
+        self.server.decision = transcode_decision(
+            method="direct_play", delivery={"mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"},
+            subtitles=[{"index": 2, "text": True, "default": False},
+                       {"index": 3, "text": False, "default": True}])
+        self.mpv.props(track_list=[{"type": "sub", "id": 1}, {"type": "sub", "id": 2}])
+        self.clock.at(6, self.mpv.close)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertIn(["set_property", "sid", 2], self.mpv.commands())
+        self.assertFalse([c for c in self.mpv.commands() if c[0] == "sub-add"])
+        self.assertFalse(self.server.calls("POST", f"/api/v1/files/{FILE_ID}/hls/sessions"))
+
+    def test_a_bitmap_default_never_becomes_a_burn_when_the_quality_changes(self):
+        playback = playback_module.Playback.__new__(playback_module.Playback)
+        playback.audio, playback.subtitle, playback.image_default = None, None, None
+        tracks = [{"index": 3, "text": False, "default": True}]
+        playback.mode, playback.decision = "direct", {"subtitles": tracks}
+        playback.apply_policy_defaults()
+        self.assertEqual((playback.subtitle, playback.image_default), (None, 3))
+        playback.mode = "transcode"
+        playback.apply_policy_defaults()
+        playback.plan_subtitle()
+        self.assertEqual((playback.subtitle, playback.image_default, playback.burn), (None, None, None))
+
     def test_a_bitmap_default_and_an_explicit_off_load_nothing(self):
         for subtitle, tracks in ((None, [{"index": 3, "text": False, "default": True}]),
                                  (-1, [{"index": 2, "text": True, "default": True}])):

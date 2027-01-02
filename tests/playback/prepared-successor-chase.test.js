@@ -143,7 +143,7 @@ function nativeHoldHarness({origin=0,rate=1,runway=40}={}){
   function frame(element,time,display,count){
     const entry=element.callbacks.entries().next().value;assert.ok(entry,"frame observer remains armed");
     element.callbacks.delete(entry[0]);element.currentTime=time;
-    entry[1](now,{mediaTime:time,expectedDisplayTime:display,presentedFrames:count});
+    entry[1](display,{mediaTime:time,expectedDisplayTime:display,presentedFrames:count});
   }
   return {ctx,player,state,incumbent,spare,timers,logs,failed,exposed,seeks,
     start(){ctx.notePreparedBuffer(player,state);},
@@ -222,8 +222,8 @@ test("alignment telemetry distinguishes seek timeout, buffer loss, and residual 
       element.currentTime=wanted;
       if(outcome==="buffer")element.readyState=2;
       // A latency that changes between seeks: the lead the second attempt
-      // takes from the first cannot cover it.
-      else h.incumbent.currentTime+=calls===0?0.1:0.25;
+      // takes from the first cannot cover it, nor can the decoded-frame step.
+      else h.incumbent.currentTime+=calls===0?0.1:0.3;
       calls++;
       return true;
     };
@@ -234,7 +234,7 @@ test("alignment telemetry distinguishes seek timeout, buffer loss, and residual 
     if(outcome==="buffer")assert.match(seeks[0].message,/ready_state=2 buffered=false/);
     if(outcome==="drift"){
       assert.match(seeks[0].message,/lead_ms=0 .*drift_ms=-100/);
-      assert.match(seeks[1].message,/lead_ms=21 .*drift_ms=-229/);
+      assert.match(seeks[1].message,/lead_ms=21 .*drift_ms=-279/);
     }
     assert.match(h.failed[0],/could not align: attempt=2/);
   }

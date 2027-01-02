@@ -188,7 +188,7 @@ internal fun isCompatibilityPlaybackError(errorCode: Int): Boolean = errorCode i
 /** AudioTrack errors are sink failures, not proof that the media codec is unsupported. */
 internal enum class AudioSinkFailure { InitFailed, WriteFailed, OffloadInitFailed, None }
 
-internal enum class AudioSinkRecovery { ReSnapshotAndRetry, UntunneledRetry, TranscodeRescue, FailDisconnected, Fail }
+internal enum class AudioSinkRecovery { ReSnapshotAndRetry, UntunneledRetry, ConvertSound, TranscodeRescue, FailDisconnected, Fail }
 
 internal fun audioSinkFailure(errorCode: Int): AudioSinkFailure = when (errorCode) {
     5001 -> AudioSinkFailure.InitFailed
@@ -210,6 +210,13 @@ internal fun audioSinkFailure(errorCode: Int): AudioSinkFailure = when (errorCod
  * off, so the failure that follows it takes the rest of the ladder; it can
  * come again only after a track of the other kind has turned tunnelling back
  * on.
+ *
+ * [bitstreamRefused] is a failed track that carried a bitstream this output
+ * advertises and had not refused before ([tv.plurx.app.data.PassthroughRefusals]).
+ * The format leaves the claim and the server is asked again, so only the sound
+ * changes; a transcode would give up the picture too, and could be sent the
+ * same bitstream. While a refusal stands it is not new, so this cannot
+ * repeat.
  */
 internal fun audioSinkAction(
     failure: AudioSinkFailure,
@@ -218,12 +225,15 @@ internal fun audioSinkAction(
     sinkRetryUsed: Boolean,
     transcodeRescueAlreadyUsed: Boolean,
     untunneledRetryAvailable: Boolean = false,
+    bitstreamRefused: () -> Boolean = { false },
 ): AudioSinkRecovery = when {
     failure == AudioSinkFailure.None -> AudioSinkRecovery.Fail
     !outputDevicePresent -> AudioSinkRecovery.FailDisconnected
     routeChangedSinceSnapshot && !sinkRetryUsed -> AudioSinkRecovery.ReSnapshotAndRetry
     untunneledRetryAvailable && failure in setOf(AudioSinkFailure.InitFailed, AudioSinkFailure.WriteFailed) ->
         AudioSinkRecovery.UntunneledRetry
+    failure in setOf(AudioSinkFailure.InitFailed, AudioSinkFailure.WriteFailed) && bitstreamRefused() ->
+        AudioSinkRecovery.ConvertSound
     failure in setOf(AudioSinkFailure.InitFailed, AudioSinkFailure.OffloadInitFailed) &&
         !transcodeRescueAlreadyUsed -> AudioSinkRecovery.TranscodeRescue
     else -> AudioSinkRecovery.Fail
@@ -293,6 +303,19 @@ internal object CreateRetry {
         "media_session_overloaded",
         "quality_catalog_unavailable",
     )
+}
+
+/**
+ * Is this create refusal one the ladder asks again (M5)?
+ *
+ * The server's own code is what says so. A bodiless 503 is not a "still
+ * building" answer — it is a 503 nobody explained — and retrying one would
+ * be guessing. A refusal that names the session this request already owns is
+ * the other case: the same request is how the server hands it over.
+ */
+internal fun createIsStillBuilding(failure: Throwable): Boolean {
+    val refusal = failure as? tv.plurx.app.data.RefusalException ?: return false
+    return refusal.code in CreateRetry.codes || refusal.pendingSessionId != null
 }
 
 internal sealed interface CreateRetryStep {

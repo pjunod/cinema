@@ -47,11 +47,53 @@ class HostCoverageGuards(unittest.TestCase):
         WRAPPER["select_fixture_subnet"]([{"dst": "default"}], [BRIDGE])
         for routes, networks in (
             ([{"dst": "100.64.0.0/10"}], [BRIDGE]),
-            ([{"dst": "100.127.251.2/32"}], [BRIDGE, {"IPAM": {"Config": [{"Subnet": "100.127.250.0/24"}]}}]),
+            ([{"dst": "100.127.251.2/32"}], [BRIDGE, {"IPAM": {"Config": [
+                {"Subnet": str(subnet)} for subnet in WRAPPER["FIXTURE_SUBNETS"] if str(subnet) != "100.127.251.0/24"]}}]),
             ([], [{"Name": "bridge", "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]}}]),
         ):
             with self.subTest(routes=routes, networks=networks), self.assertRaises(ValueError):
                 WRAPPER["select_fixture_subnet"](routes, networks)
+
+    def test_every_part_of_one_coverage_run_fits_on_one_host(self):
+        networks = [BRIDGE]
+        for _ in range(6):
+            subnet = WRAPPER["select_fixture_subnet"]([], networks)
+            networks.append({"IPAM": {"Config": [{"Subnet": str(subnet)}]}})
+        self.assertEqual(len({str(n["IPAM"]["Config"][0]["Subnet"]) for n in networks}), 7)
+
+    def race(self, failures):
+        """Docker where each listed failure hits one call and its rival then owns a subnet."""
+        taken, created = [BRIDGE], []
+
+        def docker(*command):
+            if command[:2] == ("network", "ls"):
+                return "listed"
+            kind = command[1]
+            if failures and failures[0][0] == kind:
+                _, message, rival = failures.pop(0)
+                if rival:
+                    taken.append({"IPAM": {"Config": [{"Subnet": rival}]}})
+                raise RuntimeError(message)
+            if kind == "inspect":
+                return json.dumps(taken)
+            created.append(command[command.index("--subnet") + 1])
+            return "created\n"
+
+        with patch.object(GLOBALS["time"], "sleep"):
+            subnet, identity = WRAPPER["create_fixture_network"](docker, lambda: [], "fixture", [])
+        self.assertEqual((identity, created), ("created", [str(subnet)]))
+        return str(subnet)
+
+    def test_losing_a_subnet_race_takes_the_next_free_subnet(self):
+        overlap = "docker failed (1): invalid pool request: Pool overlaps with other one on this address space"
+        self.assertEqual(self.race([("create", overlap, "100.127.250.0/24")]), "100.127.251.0/24")
+        self.assertEqual(self.race([("inspect", "docker failed (1): network abc not found", None)]), "100.127.250.0/24")
+
+    def test_other_docker_failures_and_endless_races_are_not_hidden(self):
+        with self.assertRaisesRegex(RuntimeError, "permission denied"):
+            self.race([("create", "docker failed (1): permission denied", None)])
+        with self.assertRaisesRegex(RuntimeError, "Pool overlaps"):
+            self.race([("create", "Pool overlaps", None)] * 100)
 
     def test_standard_docker_bounds_and_isolation_cannot_be_relaxed(self):
         mounts = {"/workspace/noirr/plurx": "/owned/source", "/opt/coverage-cache": "/owned/cache", "/opt/coverage-output": "/owned/output"}

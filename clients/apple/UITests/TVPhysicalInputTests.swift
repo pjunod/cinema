@@ -18,8 +18,8 @@ final class TVPhysicalInputTests: XCTestCase {
         let app = XCUIApplication()
         wakeDevice()
         app.launch()
-        let settings = app.viewerTab("Settings")
-        XCTAssertTrue(settings.waitForExistence(timeout: 30),
+        let settings = app.viewerTab("Settings", waiting: 30)
+        XCTAssertTrue(settings.exists,
                       "Apple TV must already be signed in")
         XCTAssertTrue(focus(settings, in: app), "Could not focus Settings tab")
         remote.press(.select)
@@ -160,8 +160,8 @@ final class TVPhysicalInputTests: XCTestCase {
         let app = XCUIApplication()
         wakeDevice()
         app.launch()
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 30),
+        let libraries = app.viewerTab("Libraries", waiting: 30)
+        XCTAssertTrue(libraries.exists,
                       "Apple TV must already be signed in")
         XCTAssertTrue(focus(libraries, in: app),
                       "Could not focus Libraries tab with remote")

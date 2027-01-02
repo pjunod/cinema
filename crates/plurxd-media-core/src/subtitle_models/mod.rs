@@ -195,6 +195,8 @@ struct GpuPart {
     reason: &'static str,
     /// Whether the automatic verification will try it again.
     open: bool,
+    /// When it may be tried, after something else killed the last try.
+    not_before: Option<tokio::time::Instant>,
     /// The proof is running now and holds a session of its own.
     proving: bool,
 }
@@ -330,6 +332,14 @@ impl Runtime {
     }
     /// Leave `model`'s GPU proof to do, under a new verification key.
     async fn open_gpu_part(&self, model: &str, reason: &'static str) {
+        self.open_gpu_part_at(model, reason, None).await;
+    }
+    async fn open_gpu_part_at(
+        &self,
+        model: &str,
+        reason: &'static str,
+        not_before: Option<tokio::time::Instant>,
+    ) {
         let attempt = self
             .gpu_attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -339,9 +349,28 @@ impl Runtime {
                 attempt,
                 reason,
                 open: true,
+                not_before,
                 proving: false,
             },
         );
+    }
+    /// Take the engine whose proof failed out of use. One that something else
+    /// killed is proved again after a pause, until it has been killed too often.
+    async fn gpu_proof_failed(&self, engine_sha256: Option<&str>, model: &str, reason: &str) {
+        let again = engine_sha256.and_then(|engine| {
+            if reason.ends_with(crate::subtitle_translation::KILLED) {
+                return self.translation.record_accelerator_killed(engine, model);
+            }
+            self.translation.record_accelerator_failure(engine, model);
+            None
+        });
+        if let Some(pause) = again {
+            let due = tokio::time::Instant::now() + pause;
+            self.open_gpu_part_at(model, "interrupted", Some(due)).await;
+        } else {
+            self.note_gpu_part(model, "gpu_self_test_failed", true)
+                .await;
+        }
     }
     async fn set_gpu_proving(&self, model: &str, proving: bool) {
         if let Some(part) = self.gpu_parts.write().await.get_mut(model) {
@@ -354,6 +383,10 @@ impl Runtime {
         self.gpu_part(model)
             .await
             .filter(|part| part.open && !part.proving)
+            .filter(|part| {
+                part.not_before
+                    .is_none_or(|at| at <= tokio::time::Instant::now())
+            })
     }
     /// Record why the open GPU proof has not happened, or, with `close`, why
     /// it will not be retried on its own.
@@ -1973,17 +2006,15 @@ pub async fn worker_pass(
                                 error = %reason,
                                 "GPU speech engine failed its self-test"
                             );
-                            if let Some(gpu) = &engines.accelerated {
-                                state
-                                    .local
-                                    .models
-                                    .translation
-                                    .record_accelerator_failure(&gpu.binary_sha256, &spec.id);
-                            }
+                            let engine = engines.accelerated.as_ref();
                             state
                                 .local
                                 .models
-                                .note_gpu_part(&spec.id, "gpu_self_test_failed", true)
+                                .gpu_proof_failed(
+                                    engine.map(|gpu| gpu.binary_sha256.as_str()),
+                                    &spec.id,
+                                    &reason,
+                                )
                                 .await;
                             "gpu_self_test_failed"
                         }
@@ -2122,6 +2153,9 @@ async fn hash_admitted_model(
 fn safe_operation_error(reason: &str) -> &'static str {
     let code = reason.rsplit(": ").next().unwrap_or(reason);
     let code = code.strip_prefix("accelerator_").unwrap_or(code);
+    if code == crate::subtitle_translation::KILLED {
+        return "inference_failed";
+    }
     if [
         "decode_failed",
         "no_speech_detected",
@@ -2272,6 +2306,36 @@ mod tests {
             .note_gpu_part("m", "gpu_self_test_failed", true)
             .await;
         assert!(models.gpu_part_to_schedule("m").await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_killed_gpu_proof_is_done_again_after_a_pause_but_not_for_ever() {
+        let root = crate::test_tempdir().expect("root");
+        let models = Runtime::new(root.path());
+        let pause = Duration::from_secs(600);
+        let killed = "storage task failed: accelerator_inference_killed";
+        models.open_gpu_part("m", "gpu_verification_pending").await;
+        for _ in 0..2 {
+            let before = models.gpu_part("m").await.expect("part").attempt;
+            models.gpu_proof_failed(Some("gpu"), "m", killed).await;
+            assert!(models.gpu_part_to_schedule("m").await.is_none());
+            tokio::time::advance(pause).await;
+            let again = models.gpu_part_to_schedule("m").await.expect("due");
+            assert_ne!(again.attempt, before, "a new verification");
+        }
+        models.gpu_proof_failed(Some("gpu"), "m", killed).await;
+        tokio::time::advance(pause * 9).await;
+        assert!(models.gpu_part_to_schedule("m").await.is_none());
+        assert!(models.translation.accelerator_failed("gpu", "m"));
+
+        // A crash of the engine's own is not tried again at all.
+        models.open_gpu_part("n", "gpu_verification_pending").await;
+        let crashed = killed.replace("killed", "failed");
+        models.gpu_proof_failed(Some("gpu"), "n", &crashed).await;
+        tokio::time::advance(pause * 9).await;
+        assert!(models.gpu_part_to_schedule("n").await.is_none());
+        // Outside the node log it is the failure it always was.
+        assert_eq!(safe_operation_error(killed), "inference_failed");
     }
     fn state(root: &Path) -> SubtitleWorkerFixture {
         SubtitleWorkerFixture::new(

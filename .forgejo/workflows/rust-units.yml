@@ -201,7 +201,7 @@ jobs:
           persist-credentials: false
       - name: Size Cargo parallelism from the container's limits
         run: python3 scripts/ci-cargo-jobs --profile archive >> "$GITHUB_ENV"
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/rust-native-deps
         with:
           desktop: "true"
@@ -800,8 +800,9 @@ jobs:
         run: |
           python3 -m validation.rust_units head-rerun \
             --archive target/rust-units/archive.tar.zst --log target/rust-units/head-nextest.log
-      # Fails like the merge-base check: the shard's failure stands. Without
-      # the output, as when an earlier step failed, the merge-base check runs.
+      # Succeeds only when every failure passed: the runner drops a failed
+      # job's outputs, and without this one the merge-base check runs. Green
+      # here clears nothing: the gate reads the verdict's failures.
       - name: Say which failures a second run reproduces
         id: recheck
         run: python3 -m validation.rust_units recheck --log target/rust-units/head-nextest.log
@@ -873,7 +874,7 @@ jobs:
           cp .config/nextest.toml "$tools/nextest.toml"
           cp target/rust-units/failures.json "$tools/failures.json"
           echo "RUST_UNITS_TOOLS=$tools" >> "$GITHUB_ENV"
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/rust-native-deps
         with:
           desktop: "true"

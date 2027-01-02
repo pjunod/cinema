@@ -769,6 +769,11 @@ pub(super) async fn validate_retained_forward(
         deadline,
     );
     current_reference(state, &headers, &wire.reference).await?;
+    let start = path.ends_with("/sessions");
+    #[cfg(test)]
+    if start {
+        state.source_http_starts.forwarded_start_pause.hold().await;
+    }
     let ledger = state
         .store
         .source_ingress_custody(&value)
@@ -776,6 +781,12 @@ pub(super) async fn validate_retained_forward(
         .map_err(|_| unavailable())?
         .ok_or_else(unavailable)?;
     let reg = registration(ingress)?;
+    // A Start whose work already failed finds its ledger sealed. It goes on
+    // to the owner's Start handler, which cannot register on a sealed ledger
+    // and answers with the failure itself, in a reply the ingress can verify.
+    if start && ledger.state.is_sealed() {
+        return Ok(());
+    }
     if ledger.state.is_sealed() || !ledger.state.open().any(|slot| slot == &reg) {
         return Err(unavailable());
     }
@@ -1084,6 +1095,18 @@ async fn register_local_locked(
         }
         SourceCustodyWrite::Refused | SourceCustodyWrite::ReconciledClosed => { tracing::warn!(target: "plurx::sharing", stage = "source_ingress.register.register_result", error_class = "refused_or_closed", "Source admission refused"); Err(unavailable()) },
     }
+}
+
+/// Whether this assignment's ledger takes no more connections: its owner is
+/// retiring, or has.
+pub(super) async fn custody_sealed(
+    state: &crate::state::AppState,
+    value: &SourceDispatchAssignment,
+) -> bool {
+    matches!(
+        state.store.source_ingress_custody(value).await,
+        Ok(Some(ledger)) if ledger.state.is_sealed()
+    )
 }
 
 pub(super) async fn retire_custody_with_mode(

@@ -102,7 +102,7 @@ rows before selecting PGS:
 | Row | Required baseline |
 |---|---|
 | `Method` | `Direct play` or `Remux · HLS`; not a transcode caused by subtitles |
-| `Dynamic range` | `Dolby Vision (rendering)` or `HDR10 (rendering)` |
+| `Dynamic range` | `Dolby Vision (delivered)` or `HDR10 (delivered)` |
 | `Source` | The expected HEVC/HDR source shape |
 
 Now open **Subtitles** and inspect the codec-confirmed PGS row before selecting

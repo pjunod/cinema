@@ -65,6 +65,9 @@ Maintainers can regenerate the bundled media with
 `python3 packaging/check-setup-clips.py` checks the decoded channels, timing,
 enhancement pattern and clip playback using FFmpeg, FFprobe and mpv with
 null outputs. Physical HDMI and visible output require a separate attended check.
+The Android app packages the same files for its own Setup check, so a changed
+clip changes both, and a renamed one must also be renamed in
+`clients/android/app/build.gradle.kts` and `SetupCheckModel.kt`.
 
 ## mpv configuration
 

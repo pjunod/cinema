@@ -1,8 +1,0 @@
-# Polling mpv for its displays held the core while the desktop stalled, and the film lost its sound.
-[[fixes]]
-id = "linux-player.display-names-poll-silences-film"
-commits = ["7bf160fcae2bd5fb07846809cdefd7acebb2659a", "e4fb254139e6cb72ab4612336df500e480293d4c"]
-source = "clients/linux-player/plurx_player/title_controls.py"
-source_anchor = "if not p.displays_known:"
-test = "clients/linux-player/tests/test_cinema_controls.py"
-test_anchor = "def test_title_displays_are_read_once_then_followed_by_notification(self):"
