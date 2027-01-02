@@ -240,8 +240,13 @@ pub(super) async fn source_decision(
     let policy =
         super::shared_source_limits::SourcePolicy::load(state, authority.grant, &snapshot.file)
             .await?;
+    // A missing source rate can require an encode even for Auto or a
+    // downgraded Original. Keep link-based quality selection in that case,
+    // while an explicit transcode remains independent of the measured rate.
+    let explicit_encode = input.force.as_deref() == Some("transcode");
     policy.narrow(&mut input.caps, &mut input.force, &mut snapshot.file);
     let q = stream::Caps {
+        shared_encode_only: !explicit_encode && input.force.as_deref() == Some("transcode"),
         shared_no_dv_processing: policy.block.effective.allow_dv_processing == Some(false),
         shared_max_kbps: policy.block.effective.max_bitrate_kbps,
         shared_max_height: policy.height_bound(None),
