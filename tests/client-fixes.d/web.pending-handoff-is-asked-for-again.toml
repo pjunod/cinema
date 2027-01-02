@@ -1,8 +1,0 @@
-# A continuous start answered with 503 media_session_handoff_pending.
-[[fixes]]
-id = "web.pending-handoff-is-asked-for-again"
-commits = ["2c6acc075e1b6433eaae3b5b6230978594a57df7"]
-source = "crates/plurxd/src/web/playback-policy.js"
-source_anchor = "function createRefusalSource(failure, context) {"
-test = "tests/playback/web-control.test.js"
-test_anchor = "a start the server has not handed over is asked for again, and released when it gives up"
