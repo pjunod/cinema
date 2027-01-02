@@ -1,0 +1,8 @@
+# A viewer opening a shared library attempted to read the management-only import limits.
+[[fixes]]
+id = "android.share-viewer-authority"
+commits = ["390f57d4fc515afd6d4bc32813ae3dde0a3b8978"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt"
+source_anchor = "val limits = shared?.library?.identity?.let { LocalCatalogueLimits.current[it] }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedLibraryGridTest.kt"
+test_anchor = "fun limitsGridDark()"
