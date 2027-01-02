@@ -219,25 +219,24 @@ internal class PlaybackPolicyState {
         saved = value
     }
 
-    suspend fun reconcile(client: SharedSharingManagementClient, confirmInitial: Boolean = false) {
-        if (saving) return
-        val request = revision
+    suspend fun reconcile(
+        client: SharedSharingManagementClient, expectedRevision: Long, confirmMismatch: Boolean = false,
+    ) {
         refresh.withLock {
             // Several rows may discover the same mismatch. A newer save or successful
             // confirmation supersedes the other comparisons made at this revision.
-            if (saving || revision != request || saved == null || (confirmInitial && revision != 0L)) return
+            if (saving || revision != expectedRevision || saved == null) return
             try {
                 val result = client.defaults()
                 client.requireCurrent()
-                if (saving || revision != request) return
+                if (saving || revision != expectedRevision) return
                 accept(result, replaceDraft = false)
-                // A GET dispatched after *both* initial responses also settles the case
-                // where the defaults were right all along and the share GET was late.
-                if (confirmInitial && revision == request) revision++
+                // Even an unchanged confirmation supersedes a stale effective reply.
+                if (confirmMismatch && revision == expectedRevision) revision++
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (!saving && revision == request) {
+                if (!saving && revision == expectedRevision) {
                     saved = null
                     conflict = true
                 }
@@ -351,7 +350,7 @@ internal fun ShareLimitsRow(
             client.requireCurrent()
             // Refresh inherited labels after a conflict or mutation, but keep the exact reply
             // and generation from this request. Other open editors own their drafts.
-            if (save || stale || row != null) policies.reconcile(client)
+            if (save || stale || row != null) policies.reconcile(client, requestRevision)
             client.requireCurrent()
             rowRevision = requestRevision
             row = result
@@ -380,15 +379,18 @@ internal fun ShareLimitsRow(
     Column(Modifier.fillMaxWidth().focusGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val defaults = policies.saved
         val current = row
-        val mismatch = current != null && defaults != null && policies.revision == 0L &&
+        val dispatchedAt = rowRevision
+        val mismatch = current != null && defaults != null && dispatchedAt == policies.revision &&
             current.withDefaults(defaults, source).effective != current.effective
         if (mismatch && !policies.saving) {
-            // Initial requests can complete in either order, including while a user
-            // is already editing. Refresh policy only; never reload the share draft.
-            LaunchedEffect(client, current) { policies.reconcile(client, confirmInitial = true) }
+            // A new page or a retry can first observe a remote change after a local save.
+            // Confirm against the revision at dispatch, leaving the open draft intact.
+            LaunchedEffect(client, current, dispatchedAt) {
+                policies.reconcile(client, dispatchedAt, confirmMismatch = true)
+            }
         }
         if (current != null) {
-            val shown = if (rowRevision == policies.revision) current else current.withDefaults(defaults, source)
+            val shown = if (dispatchedAt == policies.revision) current else current.withDefaults(defaults, source)
             ShareLimitsSummary(name, source, shown)
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {

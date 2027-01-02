@@ -47,7 +47,9 @@ class SharedLimitsScreenshotTest {
     private var workers: java.util.concurrent.ExecutorService? = null
     @Volatile private var rejectNextRead = false
     private val changes = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
-    private fun endpoint(path: String): String {
+    private fun endpoint(
+        path: String, page: List<String> = names.takeLast(2), next: String? = null,
+    ): String {
         val key = names.firstOrNull { path.endsWith("/${id(it)}/limits") }
         val code = "0123456789abcdef"
         return when {
@@ -76,7 +78,9 @@ class SharedLimitsScreenshotTest {
                     "lifecycle_generation":1,"endpoint_generation":1,"endpoints":[{"ipv4":"100.64.0.1","ts_fqdn":"fixture.home.ts.net",
                     "port":8443,"spki_sha256":"${"a".repeat(64)}"}]},"pairing_code":"$code"}"""
             }
-            path.endsWith("/sharing/exports") -> names.takeLast(2).joinToString(",", """{"exports":[""", "]}") {
+            path.endsWith("/sharing/exports") -> page.joinToString(
+                ",", """{"exports":[""", if (next == null) "]}" else """],"next":"$next"}""",
+            ) {
                 val uuid = id(it)
                 val name = it.replaceFirstChar { c -> c.uppercase() } + "'s Cinema"
                 val libraries = if (it == "rob") """["1"]""" else """["1","2"]"""
@@ -128,7 +132,81 @@ class SharedLimitsScreenshotTest {
         }
     }
 
-    private fun management(holdDana: Boolean = false, holdDefaults: Boolean = false, holdCheck: Boolean = false) {
+    private fun loadDanaAfterSave(retry: Boolean = false, height: Int = 480) {
+        save720p()
+        val remote = sourceHeight(height)
+        savedDefaults = remote
+        val effective = Json.parseToJsonElement(remote).jsonObject.getValue("source_default")
+        danaSnapshot = """{"limits":null,"effective":$effective,"generation":19}"""
+        compose.onNodeWithText(if (retry) "Reload limits" else "Load more recipients").performScrollTo().performClick()
+        compose.waitUntil(12_000) {
+            rig.settle()
+            compose.onAllNodesWithText("Limits").fetchSemanticsNodes().size == 5
+        }
+        compose.onNodeWithText("Up to ${height}p").assertExists()
+        // On retry Dana precedes Rob. On the second page she follows him.
+        compose.onAllNodesWithText("Limits")[if (retry) 3 else 4].performScrollTo().performClick()
+        rig.await("Limits for Dana's Cinema")
+        compose.onNode(hasClickAction() and hasText("Set for this share")).performScrollTo().performClick()
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun newPageConfirmsInheritedLimitsAfterSavingDefaults() {
+        management(paginate = true)
+        loadDanaAfterSave()
+        rig.await("Use my default (480p)")
+        compose.onNodeWithText("Up to 480p").assertExists()
+        compose.onNodeWithText("480p  ▾").assertExists()
+        assertEquals(2, defaultsReads.get())
+        assertEquals(0, shareWrites.get())
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun retryOfFirstShareReadChecksCurrentDefaultsAfterLocalSave() {
+        management(failDana = true)
+        rig.await("Reload limits")
+        loadDanaAfterSave(retry = true)
+        rig.await("Use my default (480p)")
+        compose.onNodeWithText("Up to 480p").assertExists()
+        assertEquals(2, defaultsReads.get())
+        assertEquals(0, shareWrites.get())
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun lateConfirmationFromSecondPageCannotOverwriteNextSave() {
+        management(paginate = true, holdCheck = true)
+        loadDanaAfterSave(height = 1440)
+        assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        compose.onNodeWithText("720p  ▾").performScrollTo().performClick()
+        compose.onNodeWithText("480p").performClick()
+        compose.onAllNodesWithText("Save limits")[0].performScrollTo().performClick()
+        rig.await("Up to 480p")
+        finishRead.countDown()
+        rig.await("Use my default (480p)")
+        compose.onNodeWithText("Up to 480p").assertExists()
+        assertEquals(2, defaultsReads.get())
+        assertEquals(0, shareWrites.get())
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h1400dp-port-mdpi")
+    fun failedPageConfirmationRecoversWithoutLosingDraft() {
+        management(paginate = true)
+        rejectNextRead = true
+        loadDanaAfterSave()
+        rig.await("Reload playback limits to see inherited values.")
+        compose.onNodeWithText("Reload limits").performScrollTo().performClick()
+        rig.await("Use my default (480p)")
+        compose.onNodeWithText("Up to 480p").assertExists()
+        compose.onNodeWithText("Limits for Dana's Cinema").assertExists()
+        assertEquals(3, defaultsReads.get())
+        assertEquals(0, shareWrites.get())
+    }
+
+    private fun management(
+        holdDana: Boolean = false, holdDefaults: Boolean = false, holdCheck: Boolean = false,
+        paginate: Boolean = false, failDana: Boolean = false,
+    ) {
+        var rejectDana = failDana
         val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
         val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
         if (holdDana || holdDefaults || holdCheck) {
@@ -136,7 +214,14 @@ class SharedLimitsScreenshotTest {
             http.executor = workers
         }
         http.createContext("/") { exchange ->
-            calls += exchange.requestURI.path
+            val path = exchange.requestURI.path
+            calls += path
+            if (rejectDana && path.endsWith("/${id("dana")}/limits")) {
+                rejectDana = false
+                exchange.sendResponseHeaders(503, -1)
+                exchange.close()
+                return@createContext
+            }
             if (exchange.requestMethod == "PUT" && exchange.requestURI.path.endsWith("/limits") &&
                 !exchange.requestURI.path.endsWith("/sharing/limits")) shareWrites.incrementAndGet()
             if (exchange.requestMethod == "GET" && exchange.requestURI.path.endsWith("/sharing/limits")) {
@@ -175,7 +260,11 @@ class SharedLimitsScreenshotTest {
                     return@createContext
                 }
             }
-            val bytes = endpoint(exchange.requestURI.path).toByteArray()
+            val bytes = when {
+                !paginate || !path.endsWith("/sharing/exports") -> endpoint(path)
+                exchange.requestURI.query == "after=${id("rob")}" -> endpoint(path, listOf("dana"))
+                else -> endpoint(path, listOf("rob"), next = id("rob"))
+            }.toByteArray()
             exchange.responseHeaders.add("Content-Type", "application/json")
             exchange.sendResponseHeaders(200, bytes.size.toLong())
             exchange.responseBody.use { it.write(bytes) }
@@ -188,7 +277,7 @@ class SharedLimitsScreenshotTest {
         try {
             compose.waitUntil(12_000) {
                 rig.settle()
-                compose.onAllNodesWithText("Limits").fetchSemanticsNodes().size == (if (holdDana) 4 else 5)
+                compose.onAllNodesWithText("Limits").fetchSemanticsNodes().size == (if (holdDana || paginate || failDana) 4 else 5)
             }
         } catch (timeout: Throwable) {
             val words = compose.onAllNodes(hasText("", substring = true)).fetchSemanticsNodes().map {
