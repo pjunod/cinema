@@ -164,6 +164,23 @@ now takes:
 | `cluster_daemon` | 21, 5 with coverage | 8.0 GiB | 10 GiB |
 | `worker_control_proof` | 26 | 2.0 GiB | 4 GiB |
 
+### Cargo jobs of full CI's other compiles
+
+These jobs build machine code, which needs more memory per compiler than Clippy
+(`plurx-core`: its library 8.0 GiB, its test build 9.8 GiB).
+
+| Job of `ci.yml` | Container | Cargo jobs | Why |
+|---|---|---|---|
+| `check`, Clippy step | 14 GiB | 2 (`--profile check`) | the fast gate's case: the 39 latest finished gates at this size (to 2027-01-01) had no OOM kill and at most 1 s of memory stall |
+| `check`, everything else | 14 GiB | 1 | two compilers can be `plurx-core`'s library and test build, 17.8 GiB |
+| `cluster_daemon` | 10 GiB | 1 | one compiler already peaks at 8.0 to 8.7 GiB |
+| `web_layout` | 10 GiB | 1 | the same server build as `vod_web`, in half the memory |
+| `cluster_wal`, `vod_web` | 20 GiB | 2 (`--profile archive`) | the archive's measured point; not yet measured in these jobs |
+
+Most of each build is one chain, `plurx-core`, `plurxd-media-core`,
+`plurxd-http`, `plurxd`, each waiting for the one before it. More jobs shorten it
+only as far as one compiler splits its code generation, so expect much less than half.
+
 `Report the build's memory use` prints the container peak and any OOM kill of
 every lane gate; the image probe in `rust-gate-image.yml` has no such step. An OOM kill there means that this size is wrong: go back to 16 GiB.
 
