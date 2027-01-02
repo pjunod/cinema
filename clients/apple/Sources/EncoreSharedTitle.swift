@@ -641,7 +641,7 @@ struct EncoreSharedTitle: View {
             notice: {
                 if let startError { Text(startError).font(.system(size: MarqueeTVMetrics.secondary)).foregroundStyle(Palette.accent).lineLimit(2) }
                 if let start = start(title), start.file?.fileBase != nil {
-                    SharedPlaybackPreview(start: start, server: server, offerOriginal: $offerOriginal,
+                    SharedPlaybackPreview(start: start, server: server, policy: library.playbackLimits, offerOriginal: $offerOriginal,
                                           admission: admission, prepare: prepare, play: play)
                 }
                 if problem == nil, let file { TrackChoiceCostNotice(file: file.media, selection: selection) }
@@ -771,7 +771,7 @@ struct EncoreSharedTitle: View {
                     Text(startError).font(.callout).foregroundStyle(StatusPalette.color(.danger)).fixedSize(horizontal: false, vertical: true)
                 }
                 if let start = start(title), start.file?.fileBase != nil {
-                    SharedPlaybackPreview(start: start, server: server, offerOriginal: $offerOriginal,
+                    SharedPlaybackPreview(start: start, server: server, policy: library.playbackLimits, offerOriginal: $offerOriginal,
                                           admission: admission, prepare: prepare, play: play)
                 }
                 if problem == nil, let file { TrackChoiceCostNotice(file: file.media, selection: selection) }

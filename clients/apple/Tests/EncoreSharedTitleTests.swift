@@ -287,7 +287,7 @@ final class EncoreSharedTitleTests: XCTestCase {
     private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
 
     /// `sidebar` is the iPad's other way to show its tabs.
-    private func show(_ id: Int, in library: SharedLibraryRow, sidebar: Bool = false, layout: ViewerLayout = .encore) throws -> Screen {
+    private func show(_ id: Int, in library: SharedLibraryRow, sidebar: Bool = false, layout: ViewerLayout = .encore, quality: PlaybackQuality = .auto) throws -> Screen {
         let suite = "EncoreSharedTitleTests.\(UUID())"
         suites.append(suite)
         let model = AppModel(startServices: false, settings: SettingsStore(defaults: UserDefaults(suiteName: suite)!),
@@ -305,6 +305,7 @@ final class EncoreSharedTitleTests: XCTestCase {
         model.phase = .ready
         model.homeLoading = false
         model.layout = layout
+        model.playbackQuality = quality
         model.features = .all
         model.hasSharedLibraries = true
         model.appearance = .dark
@@ -402,15 +403,21 @@ final class EncoreSharedTitleTests: XCTestCase {
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
         let answers = try XCTUnwrap(root["decisions"] as? [String: [String: Any]])
         watches[7] = nil
-        for (name, sharer) in [("grid", "Maya"), ("original", "Rob"), ("limited", "Maya"), ("link_bound", "Tom"),
+        for (name, sharer) in [("grid", "Maya"), ("original", "Rob"), ("limited", "Maya"), ("manual", "Maya"), ("link_bound", "Tom"),
                                ("not_offered", "Dana"), ("unknown", "Alex"), ("full", "Dana"), ("loading", "Maya")] {
-            limitScene = name
-            playbackPreview = answers[name] ?? [:]
-            if ["limited", "original", "link_bound"].contains(name) {
-                XCTAssertNotNil(answers[name])
+            // Compare the very same decision under Auto and a 1080p request.
+            let scene = name == "manual" ? "limited" : name
+            limitScene = scene
+            playbackPreview = answers[scene] ?? [:]
+            if ["limited", "original", "link_bound"].contains(scene) {
+                XCTAssertNotNil(answers[scene])
             }
+            // The combined 720p browse ceiling must not be attributed to Dana.
+            let policy = name == "not_offered"
+                ? SharedPlaybackLimits(maxHeight: 720).combined(with: SharedPlaybackLimits(maxHeight: 1080, whenOverLimit: "dont_offer"))
+                : SharedPlaybackLimits(maxHeight: 1080, maxBitrateKbps: 20000)
             let row = SharedLibraryRow(identity: films.identity, name: "Movies", sourceName: sharer + "’s Cinema",
-                                       kind: films.kind, playbackLimits: SharedPlaybackLimits(maxHeight: 1080, maxBitrateKbps: 20000))
+                                       kind: films.kind, playbackLimits: policy)
             let before = asked("/decision")
             let pending = DispatchSemaphore(value: 0)
             if name == "loading" {
@@ -420,7 +427,7 @@ final class EncoreSharedTitleTests: XCTestCase {
                 }
             }
             defer { pending.signal() }
-            let screen = try show(7, in: row)
+            let screen = try show(7, in: row, quality: name == "manual" ? .p1080 : .auto)
             if name != "grid" {
                 try await wait("Preview for \(name)") { self.asked("/decision") > before }
             }

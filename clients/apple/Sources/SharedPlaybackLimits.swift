@@ -55,6 +55,9 @@ struct SharedPlaybackLimits: Codable, Equatable, Hashable {
     // Browse policy is viewer-safe. Neither administrative action nor
     // concurrency settings are facts about the title or its delivered format.
     private(set) var notOffered = false
+    // The minimum is useful for the grid but cannot identify who refused.
+    // Retain only the sharer’s own ceiling for the refusal message.
+    private(set) var refusalHeight: Int?
     // Presentation state only. A missing sharer report is distinct from {}.
     private(set) var sourceUnknown = false
 
@@ -76,6 +79,9 @@ struct SharedPlaybackLimits: Codable, Equatable, Hashable {
                           allowDvProcessing: merge(allowDvProcessing, source?.allowDvProcessing))
         result.sourceUnknown = source == nil || source?.sourceUnknown == true || sourceUnknown
         result.notOffered = source?.whenOverLimit == "dont_offer" || source?.notOffered == true
+        if result.notOffered {
+            result.refusalHeight = source?.notOffered == true ? source?.refusalHeight : source?.maxHeight
+        }
         return result
     }
 
@@ -171,13 +177,13 @@ struct SharedDecisionLimits: Decodable {
         }.first
     }
 
-    func explanation(server: String) -> String {
+    func explanation(server: String, includeCeilings: Bool = false) -> String? {
         let clauses = [("source", server), ("receiver", "This server"), ("device", "This device")].compactMap { party, name -> String? in
-            guard !reasons(party).isEmpty else { return nil }
             let description = policy(party, quality: false)
+            guard !reasons(party).isEmpty || (includeCeilings && !description.isEmpty) else { return nil }
             return description.isEmpty ? "\(name) limits \(reasons(party).joined(separator: ", "))." : "\(name) allows \(description)."
         }
-        return clauses.isEmpty ? "The limits on this share require a different version." : clauses.joined(separator: " ")
+        return clauses.isEmpty ? nil : clauses.joined(separator: " ")
     }
 
     var playbackReason: String? {
@@ -284,7 +290,7 @@ struct SharedPlayVerdict: Equatable {
             ? String(server.dropLast("’s Cinema".count)) : "the sharer"
         switch code {
         case "sharing_limits_not_offered":
-            let ceiling = policy?.notOffered == true ? policy?.maxHeight : nil
+            let ceiling = policy?.refusalHeight
             let exceedsHeight = ceiling.map { (originalHeight ?? 0) > $0 } ?? false
             let ask = exceedsHeight ? originalHeight.map(SharedPlaybackLimits.height) : nil
             let changes = ask.map { "allow \($0) or conversion" } ?? "raise the limit or allow conversion"
@@ -303,19 +309,17 @@ struct SharedPlayVerdict: Equatable {
     }
 
     static func make(_ decision: SharedDecision, server: String, quality: PlaybackQuality = .auto) -> Self {
-        if let height = quality.rungHeight {
-            // Decision knows force=transcode only. Start sends the actual rung.
-            let limits = decision.presentation.limits
-            let policy: String
-            if let ceiling = limits?.effective.maxHeight, height > ceiling,
-               let party = limits?.boundBy["max_height"] ?? nil, ["source", "receiver"].contains(party) {
-                let owner = party == "source" ? server : "This server"
-                policy = " " + owner + " allows up to " + SharedPlaybackLimits.height(ceiling) + "."
-            } else {
-                policy = ""
+        if quality.rungHeight != nil {
+            // Decision gets force=transcode. Start alone knows the requested rung.
+            // The binding limits and link estimate remain useful independently.
+            var reason = "Play requests this resolution. The server chooses the final version and bitrate at start."
+            if let policy = decision.presentation.limits?.explanation(server: server, includeCeilings: true) {
+                reason += " " + policy
             }
+            let fit = decision.presentation.fit
+            let link = fit?.measured == true ? fit?.linkKbps.map(SharedPlaybackLimits.rate) : nil
             return Self(title: "Quality set to " + quality.label, route: decision.deliveryLabel,
-                        reason: "Play requests this resolution. The server chooses the final version and bitrate at start." + policy)
+                        reason: reason, rate: fit == nil ? nil : "Link to \(server): \(link ?? "Not measured yet")")
         }
         var verdict = automatic(decision, server: server)
         verdict.throughput = decision.presentation.fit
@@ -353,7 +357,7 @@ struct SharedPlayVerdict: Equatable {
             let names = [("source", server), ("receiver", "this server"), ("device", "this device")]
             let facts = version.joined(separator: " ")
             let by = names.compactMap { limits.reasons($0.0).isEmpty ? nil : $0.1 }.joined(separator: " and ")
-            let why = limits.explanation(server: server)
+            let why = limits.explanation(server: server) ?? "The limits on this share require a different version."
             let action = decision.method == "transcode" ? " It converts this title as you watch." : ""
             let left = originalFacts.map { $0 == "Dolby Vision" ? "DV" : $0 }
             let right = version + [delivered, method].compactMap { $0 }

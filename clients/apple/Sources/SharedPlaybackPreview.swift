@@ -4,6 +4,7 @@ struct SharedPlaybackPreview: View {
     @EnvironmentObject private var model: AppModel
     let start: SharedTitleStart
     let server: String
+    let policy: SharedPlaybackLimits?
     @Binding var offerOriginal: Bool
     let admission: (SharedTitleStart) -> RemoteNavigationCoordinator.Outcome?
     let prepare: (SharedTitleStart) -> Void
@@ -56,7 +57,6 @@ struct SharedPlaybackPreview: View {
                 result = .make(response.decision, server: server, quality: preference)
             } catch {
                 guard !Task.isCancelled else { return }
-                let policy = SharedItems.shared.library(containing: start.reference)?.playbackLimits
                 result = .failure((error as? APIError)?.refusalCode, server: server,
                                   policy: policy, originalHeight: file.height)
             }

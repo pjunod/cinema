@@ -1212,16 +1212,29 @@ struct SharedEncoreLibraryView: View {
     #endif
 }
 
+/// The companion prepares a plan for a later Play. A physical action starts
+/// its own plan immediately, even when the last cover was a preparation.
+enum SharedTitlePlayback {
+    case prepared(SharedPlaybackPlan)
+    case play(SharedPlaybackPlan)
+
+    @MainActor var player: SharedPlayerView {
+        switch self {
+        case .prepared(let plan): SharedPlayerView(plan: plan, requiresExplicitPlay: true)
+        case .play(let plan): SharedPlayerView(plan: plan)
+        }
+    }
+}
+
 struct SharedLibraryDetailView: View {
     let reference: SharedPlaybackReference
     let library: SharedLibraryRow
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @State private var remoteViewLifetime = UUID()
-    @State private var remotePreplay = false
     @State private var preparingRemote = false
     @State private var preparationTask: Task<Void, Never>?
-    @State private var playbackPlan: SharedPlaybackPlan?
+    @State private var playback: SharedTitlePlayback?
     @State private var detail: SharedLibraryDetail?
     @State private var related: [SharedLibraryItem] = []
     @State private var selectedFileID: String?
@@ -1259,7 +1272,6 @@ struct SharedLibraryDetailView: View {
                           prepare: { start in prepareRemote(start) },
                           play: { start in
                               guard !loading, !preparingRemote else { return }
-                              remotePreplay = false
                               Task { await play(start) }
                           },
                           reload: { quiet in
@@ -1325,12 +1337,12 @@ struct SharedLibraryDetailView: View {
         #if os(tvOS)
         .navigationTitle("")
         .fullScreenCover(
-            isPresented: Binding(get: { playbackPlan != nil }, set: { if !$0 { playbackPlan = nil } }),
+            isPresented: Binding(get: { playback != nil }, set: { if !$0 { playback = nil } }),
             // Play or Resume, Start over and the progress bar all depend on
             // where the viewer stopped.
             onDismiss: { dismissedPlayback = true; restorePlaybackFocus(); Task { await load(quiet: true) } }
         ) {
-            if let playbackPlan { SharedPlayerView(plan: playbackPlan, requiresExplicitPlay: remotePreplay).environmentObject(model) }
+            if let playback { playback.player.environmentObject(model) }
         }
         .onChange(of: loading) { _, _ in restorePlaybackFocus() }
         #else
@@ -1338,9 +1350,9 @@ struct SharedLibraryDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         // The player owns the whole screen, as it does for a title on this
         // server; a sheet left the page showing behind it.
-        .fullScreenCover(isPresented: Binding(get: { playbackPlan != nil }, set: { if !$0 { playbackPlan = nil } }),
+        .fullScreenCover(isPresented: Binding(get: { playback != nil }, set: { if !$0 { playback = nil } }),
                          onDismiss: { Task { await load(quiet: encoreLayout) } }) {
-            if let playbackPlan { SharedPlayerView(plan: playbackPlan, requiresExplicitPlay: remotePreplay).environmentObject(model) }
+            if let playback { playback.player.environmentObject(model) }
         }
         #endif
         // Runs on every return to the page; Encore keeps what it shows meanwhile.
@@ -1426,7 +1438,7 @@ struct SharedLibraryDetailView: View {
             }
             #endif
             if let file, detail.deliveryStatus == "available" {
-                SharedPlaybackPreview(start: start(file), server: SharedLibraryCopy.sourceName(library.sourceName), offerOriginal: $offerOriginal,
+                SharedPlaybackPreview(start: start(file), server: SharedLibraryCopy.sourceName(library.sourceName), policy: library.playbackLimits, offerOriginal: $offerOriginal,
                                       admission: { admission($0) }, prepare: { prepareRemote($0) }) { chosen in
                     Task { await play(chosen) }
                 }
@@ -1441,7 +1453,7 @@ struct SharedLibraryDetailView: View {
 
     private func playButton(_ file: SharedLibraryFile, detail: SharedLibraryDetail) -> some View {
         let title = SharedLibraryCopy.playTitle(detail.watch, fileDurationMs: file.durationMs)
-        return Button { remotePreplay = false; Task { await play(start(file)) } } label: {
+        return Button { Task { await play(start(file)) } } label: {
             Label(title, systemImage: "play.fill")
         }
         .sharedPrimaryButton()
@@ -1457,7 +1469,7 @@ struct SharedLibraryDetailView: View {
     @ViewBuilder
     private func startOverButton(_ file: SharedLibraryFile, detail: SharedLibraryDetail) -> some View {
         if SharedLibraryCopy.canResume(detail.watch, fileDurationMs: file.durationMs) {
-            Button { remotePreplay = false; Task { await play(start(file, fromStart: true)) } } label: {
+            Button { Task { await play(start(file, fromStart: true)) } } label: {
                 Label("Start over", systemImage: "arrow.counterclockwise")
             }
             .sharedActionButton()
@@ -1579,7 +1591,7 @@ struct SharedLibraryDetailView: View {
 
     #if os(tvOS)
     private func restorePlaybackFocus() {
-        guard dismissedPlayback, playbackPlan == nil, !loading else { return }
+        guard dismissedPlayback, playback == nil, !loading else { return }
         dismissedPlayback = false
         guard let opener = playbackFocusOpener else { return }
         playbackFocusOpener = nil
@@ -1643,12 +1655,13 @@ struct SharedLibraryDetailView: View {
                                                             fromStart: start.fromStart, selection: start.request,
                                                             qualityOverride: start.quality, current: current)
                 guard current() else { if remoteViewLifetime == lifetime { preparingRemote = false }; return }
-                remotePreplay = true; playbackPlan = plan; error = nil
+                playback = .prepared(plan); error = nil
             } catch { if current() { self.error = "This title couldn't be prepared. Try again." } }
             if remoteViewLifetime == lifetime { preparingRemote = false }
         }
     }
     private func play(_ start: SharedTitleStart) async {
+        guard !loading, !preparingRemote else { return }
         let lifetime = remoteViewLifetime, epoch = navigation.epoch
         func current() -> Bool { lifetime == remoteViewLifetime && epoch == navigation.epoch && !Task.isCancelled }
         loading = true; defer { if current() { loading = false } }
@@ -1660,7 +1673,7 @@ struct SharedLibraryDetailView: View {
             #if os(tvOS)
             playbackFocusOpener = start.file?.fileId
             #endif
-            playbackPlan = plan; error = nil
+            playback = .play(plan); error = nil
         } catch { if current() { self.error = error.localizedDescription } }
     }
     /// `quiet` re-reads the title behind what is already on screen, without

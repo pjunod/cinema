@@ -209,6 +209,56 @@ extension SharedPlaybackModelsTests {
         XCTAssertNil(try decision().presentation.limits)
     }
 
+    func testRefusalUsesOnlyTheSharersOwnCeiling() throws {
+        let receiver = SharedPlaybackLimits(maxHeight: 720)
+        func message(_ source: SharedPlaybackLimits?, height: Int = 2160) throws -> String {
+            let policy = receiver.combined(with: source)
+            XCTAssertEqual(policy.maxHeight, 720)
+            return try XCTUnwrap(SharedPlayVerdict.failure("sharing_limits_not_offered", server: "Dana’s Cinema",
+                                                          policy: policy, originalHeight: height).reason)
+        }
+        let source = SharedPlaybackLimits(maxHeight: 1080, whenOverLimit: "dont_offer")
+        // Attribution is local display state, never a field on the API.
+        let encoded = try JSONEncoder().encode(receiver.combined(with: source))
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(Set(fields.keys), ["maxHeight"])
+        let mixed = try message(source)
+        XCTAssertTrue(mixed.contains("Dana’s Cinema allows up to 1080p"))
+        XCTAssertFalse(mixed.contains("720p"))
+        XCTAssertFalse(try message(source, height: 1080).contains("allows up to"))
+        XCTAssertFalse(try message(SharedPlaybackLimits(whenOverLimit: "dont_offer")).contains("720p"))
+        XCTAssertFalse(try message(nil).contains("720p"))
+    }
+
+    func testManualRequestPreservesServerLimitsAndLinkFacts() throws {
+        let limited = try decision {
+            $0["limits"] = [
+                "effective": ["max_height": 1080, "max_bitrate_kbps": 20000, "allow_dolby_vision": false],
+                "bound_by": ["max_height": "source", "max_bitrate_kbps": "source", "allow_dolby_vision": "source"],
+                "reduced": ["resolution", "bitrate", "dolby_vision"]
+            ]
+            $0["fit"] = ["measured": true, "link_kbps": 38000, "delivered_kbps": 12000,
+                         "link_bound": false, "original_fits": false]
+        }
+        for quality in [PlaybackQuality.p1080, .p720] {
+            let card = SharedPlayVerdict.make(limited, server: "Maya’s Cinema", quality: quality)
+            XCTAssertTrue(card.title.contains(quality.label))
+            let reason = try XCTUnwrap(card.reason)
+            XCTAssertTrue(reason.contains("Maya’s Cinema allows up to 1080p and 20 Mb/s, without Dolby Vision"))
+            XCTAssertTrue(try XCTUnwrap(card.rate).contains("38 Mb/s"))
+            XCTAssertFalse([card.title, reason, card.rate, card.route].compactMap { $0 }.joined().contains("12 Mb/s"))
+            XCTAssertNil(card.comparison)
+            XCTAssertFalse(card.canTryOriginal)
+        }
+        let restricted = try decision {
+            $0["limits"] = ["effective": ["allow_hdr": false], "bound_by": ["allow_hdr": "receiver"], "reduced": ["hdr"]]
+            $0["fit"] = ["measured": false, "delivered_kbps": 12000, "link_bound": false]
+        }
+        let card = SharedPlayVerdict.make(restricted, server: "Maya", quality: .p720)
+        XCTAssertTrue(try XCTUnwrap(card.reason).contains("This server allows playback without HDR"))
+        XCTAssertTrue(try XCTUnwrap(card.rate).contains("Not measured yet"))
+    }
+
     func testViewerUnknownPolicyAndSingleRestrictionsAreNotUnlimited() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -229,6 +279,22 @@ extension SharedPlaybackModelsTests {
         XCTAssertEqual(streams.summary, "2 streams at once")
         XCTAssertNil(streams.combined(with: empty).maxStreams)
         XCTAssertEqual(SharedPlaybackLimits(whenOverLimit: "dont_offer").facts(), ["Don’t offer over-limit titles"])
+    }
+
+    @MainActor func testDismissingCompanionOriginalDoesNotGatePhysicalOriginal() async throws {
+        Session.shared.setCredentials(origin: "https://b.test", token: "fixture-bearer")
+        let context = try await fetch(base)
+        let subject = SharedPlaybackSubject(context: context, title: "Harbour Lights", resumeMs: 0, watchSequence: 0)
+        let plan = try SharedPlaybackPlan.make(subject: subject, decision: decision(),
+                                               caps: Caps.snapshot(displayPeak: .auto).document, quality: .original)
+        var cover: SharedTitlePlayback? = .prepared(plan)
+        XCTAssertTrue(try XCTUnwrap(cover).player.requiresExplicitPlay)
+        cover = nil
+        XCTAssertNil(cover)
+        cover = .play(plan)
+        XCTAssertFalse(try XCTUnwrap(cover).player.requiresExplicitPlay)
+        cover = .prepared(plan)
+        XCTAssertTrue(try XCTUnwrap(cover).player.requiresExplicitPlay)
     }
 
     @MainActor func testDirectedVersionsUseMeasuredRungsAndLeavePlainOriginalAvailable() async throws {
@@ -321,7 +387,7 @@ extension SharedPlaybackModelsTests {
         XCTAssertNotEqual(low.title, high.title)
         XCTAssertTrue(low.title.contains("480p"))
         XCTAssertTrue(high.title.contains("1080p"))
-        XCTAssertNil(low.rate)
+        XCTAssertEqual(low.rate, "Link to Tom: 10 Mb/s")
         XCTAssertNil(high.comparison)
         XCTAssertFalse(low.canTryOriginal)
         XCTAssertFalse(verdict.title.contains("4K"))
