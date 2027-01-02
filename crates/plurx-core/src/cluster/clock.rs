@@ -52,6 +52,92 @@ mod tests {
         guard
     }
 
+    /// An instantaneous wall reading.
+    fn read_at(at: Instant, wall_ms: Option<i64>) -> WallReading {
+        WallReading {
+            before: at,
+            wall_ms,
+            after: at,
+        }
+    }
+
+    /// Make the next check see the wall `ms` ahead of where it left off.
+    fn step_wall(guard: &ClusterClockGuard, ms: i64) {
+        let mut inner = guard.inner.lock().expect("clock state lock");
+        inner.anchor.as_mut().expect("fixture anchor").wall_ms -= ms;
+    }
+
+    /// Reads the real wall, pausing before the first `stalls` reads for longer
+    /// than the discontinuity tolerance.
+    fn stalled_wall(mut stalls: usize) -> impl FnMut() -> Option<i64> {
+        move || {
+            if stalls > 0 {
+                stalls -= 1;
+                std::thread::sleep(Duration::from_millis(
+                    CLOCK_LOCAL_DISCONTINUITY_TOLERANCE_MS as u64 + 50,
+                ));
+            }
+            wall_ms()
+        }
+    }
+
+    #[test]
+    fn stall_while_anchoring_is_not_a_discontinuity() {
+        let guard = ClusterClockGuard::with_wall(false, stalled_wall(1));
+        assert_eq!(guard.ticket().clock_generation, 0);
+        // The anchor is the later, settled reading, so a step still shows.
+        for (generation, step_ms) in [(1, 1_000), (2, -1_000)] {
+            step_wall(&guard, step_ms);
+            assert_eq!(guard.ticket().clock_generation, generation, "{step_ms}");
+        }
+    }
+
+    #[test]
+    fn stall_while_reanchoring_is_one_discontinuity() {
+        let guard = ClusterClockGuard::new(false);
+        step_wall(&guard, 15_000);
+        {
+            let mut inner = guard.inner.lock().expect("clock state lock");
+            ClusterClockGuard::continuity(&mut inner, WallReading::take(stalled_wall(1)));
+        }
+        assert_eq!(guard.ticket().clock_generation, 1);
+    }
+
+    #[test]
+    fn unsettled_reading_never_becomes_the_anchor() {
+        let guard = ClusterClockGuard::with_wall(false, stalled_wall(usize::MAX));
+        assert!(guard.inner.lock().expect("clock lock").anchor.is_none());
+        // Nothing to compare with, so the next check refuses and re-anchors.
+        assert_eq!(guard.ticket().clock_generation, 1);
+        assert_eq!(guard.ticket().clock_generation, 1);
+    }
+
+    #[test]
+    fn continuity_allows_both_brackets_and_nothing_more() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // Anchored somewhere in 0..=20 ms, read somewhere in 1000..=1400 ms:
+        // the clock ran for 980 to 1400 ms.
+        let anchor = WallAnchor {
+            before: at(0),
+            wall_ms: 50_000,
+            after: at(20),
+        };
+        for (advanced, continues) in [
+            (980 - 251, false),
+            (980 - 250, true),
+            (1_400 + 250, true),
+            (1_400 + 251, false),
+        ] {
+            let reading = WallReading {
+                before: at(1_000),
+                wall_ms: Some(50_000 + advanced),
+                after: at(1_400),
+            };
+            assert_eq!(anchor.continues_to(&reading), continues, "{advanced}");
+        }
+    }
+
     fn bounded(now: Instant) -> BTreeMap<String, PeerClockOffset> {
         BTreeMap::from([(
             "peer".into(),
@@ -148,11 +234,7 @@ mod tests {
         );
         // Existing real guard continuity mechanism sees a wall/monotonic
         // disagreement. Advisory mode must not redeem the original deadline.
-        guard
-            .inner
-            .lock()
-            .expect("original clock lock")
-            .anchor_wall_ms = Some(0);
+        step_wall(&guard, 15_000);
         assert!(matches!(
             deadline.entry_remaining(),
             Err(ClockRefusal::LocalDiscontinuity)
@@ -243,7 +325,7 @@ mod tests {
         let accepted = accepted_grant(&guard);
         accepted.entry_remaining().expect("accepted and live");
         // The cluster evidence is still bounded; only the local clock moved.
-        guard.inner.lock().expect("clock lock").anchor_wall_ms = Some(0);
+        step_wall(&guard, 15_000);
         assert!(matches!(
             accepted.entry_remaining(),
             Err(ClockRefusal::LocalDiscontinuity)
@@ -294,9 +376,8 @@ mod tests {
             let old = guard.ticket();
             {
                 let mut inner = guard.inner.lock().expect("clock state lock");
-                let before = Instant::now();
-                let current_wall = inner.anchor_wall_ms.expect("fixture anchor") + 15_000;
-                ClusterClockGuard::continuity(&mut inner, before, Some(current_wall), before);
+                let wall = inner.anchor.expect("fixture anchor").wall_ms + 15_000;
+                ClusterClockGuard::continuity(&mut inner, read_at(Instant::now(), Some(wall)));
                 assert_eq!(
                     inner.snapshot.clock_generation,
                     old.clock_generation + 1,
@@ -316,15 +397,15 @@ mod tests {
     fn fixed_anchor_and_unrepresentable_wall_invalidate() {
         let guard = enforced();
         let mut inner = guard.inner.lock().expect("clock state lock");
-        let mono = inner.anchor_mono;
-        let wall = inner.anchor_wall_ms.expect("fixture anchor");
+        let anchor = inner.anchor.expect("fixture anchor");
+        let (mono, wall) = (anchor.after, anchor.wall_ms);
         for delta in [100, 200] {
-            ClusterClockGuard::continuity(&mut inner, mono, Some(wall + delta), mono);
+            ClusterClockGuard::continuity(&mut inner, read_at(mono, Some(wall + delta)));
             assert_eq!(inner.snapshot.clock_generation, 0);
         }
-        ClusterClockGuard::continuity(&mut inner, mono, Some(wall + 300), mono);
+        ClusterClockGuard::continuity(&mut inner, read_at(mono, Some(wall + 300)));
         assert_eq!(inner.snapshot.clock_generation, 1);
-        ClusterClockGuard::continuity(&mut inner, mono, None, mono);
+        ClusterClockGuard::continuity(&mut inner, read_at(mono, None));
         assert_eq!(inner.snapshot.clock_generation, 2);
     }
 
@@ -515,9 +596,8 @@ mod tests {
                 }
                 "local/common-mode step" => {
                     let mut inner = guard.inner.lock().expect("clock state lock");
-                    let mono = Instant::now();
-                    let wall = inner.anchor_wall_ms.expect("fixture anchor") + 15_000;
-                    ClusterClockGuard::continuity(&mut inner, mono, Some(wall), mono);
+                    let wall = inner.anchor.expect("fixture anchor").wall_ms + 15_000;
+                    ClusterClockGuard::continuity(&mut inner, read_at(Instant::now(), Some(wall)));
                 }
                 "expiry" => {
                     let mut inner = guard.inner.lock().expect("clock state lock");
@@ -751,12 +831,9 @@ mod tests {
         let guard = enforced();
         publish_offset(&guard, 0, 1_000);
         let ticket = guard.acquire().expect("safe before common-mode step");
-        {
-            let mut inner = guard.inner.lock().expect("clock state lock");
-            // Relative peer offsets still say zero. Only synchronous local
-            // continuity at the actual policy read can invalidate this proof.
-            *inner.anchor_wall_ms.as_mut().expect("fixture anchor") += 15_000;
-        }
+        // Relative peer offsets still say zero. Only synchronous local
+        // continuity at the actual policy read can invalidate this proof.
+        step_wall(&guard, 15_000);
         assert_eq!(
             guard.revalidate(&ticket),
             Err(ClockRefusal::LocalDiscontinuity)
@@ -766,7 +843,7 @@ mod tests {
         publish_offset(&guard, 0, 1_000);
         {
             let mut inner = guard.inner.lock().expect("clock state lock");
-            inner.anchor_wall_ms = None;
+            inner.anchor = None;
         }
         assert_eq!(
             guard.acquire().err(),
@@ -820,7 +897,7 @@ mod tests {
                 }
                 "continuity" => {
                     let mut inner = guard.inner.lock().expect("clock state lock");
-                    inner.anchor_wall_ms = None;
+                    inner.anchor = None;
                     drop(inner);
                     assert_eq!(
                         guard.acquire().err(),
@@ -2064,8 +2141,8 @@ struct ClockInner {
     /// the per-round `state_generation` that measurement publication uses.
     admission_generation: u64,
     roster_proved: bool,
-    anchor_wall_ms: Option<i64>,
-    anchor_mono: Instant,
+    /// The fixed continuity anchor; `None` refuses the next check.
+    anchor: Option<WallAnchor>,
     standalone: bool,
     roster_observed_at: Option<Instant>,
     membership: Option<ClockMembershipIdentity>,
@@ -2098,10 +2175,97 @@ fn wall_ms() -> Option<i64> {
         .and_then(|value| i64::try_from(value.as_millis()).ok())
 }
 
+/// One wall-clock reading and the monotonic instants on either side of it. The
+/// wall was read somewhere inside that bracket; where is not known.
+#[derive(Clone, Copy, Debug)]
+struct WallReading {
+    before: Instant,
+    wall_ms: Option<i64>,
+    after: Instant,
+}
+
+impl WallReading {
+    /// A wider bracket means this thread was paused between the reads. It is
+    /// read again, because an anchor keeps its bracket for as long as it lives
+    /// and a wall step up to that width could hide inside it.
+    const SETTLED: Duration =
+        Duration::from_millis(CLOCK_LOCAL_DISCONTINUITY_TOLERANCE_MS as u64 / 10);
+    const ATTEMPTS: usize = 5;
+
+    /// Read until the bracket is settled, at most `ATTEMPTS` times. The last
+    /// reading is returned either way: unsettled, it still bounds one check,
+    /// but it never becomes an anchor.
+    fn take(mut wall: impl FnMut() -> Option<i64>) -> Self {
+        let mut attempt = 1;
+        loop {
+            let before = Instant::now();
+            let wall_ms = wall();
+            let after = Instant::now();
+            let reading = Self {
+                before,
+                wall_ms,
+                after,
+            };
+            if reading.settled() || attempt == Self::ATTEMPTS {
+                return reading;
+            }
+            attempt += 1;
+        }
+    }
+
+    fn settled(&self) -> bool {
+        self.after.saturating_duration_since(self.before) <= Self::SETTLED
+    }
+
+    fn anchor(&self) -> Option<WallAnchor> {
+        self.wall_ms
+            .filter(|_| self.settled())
+            .map(|wall_ms| WallAnchor {
+                before: self.before,
+                wall_ms,
+                after: self.after,
+            })
+    }
+}
+
+/// A settled, representable reading that later readings are compared with.
+#[derive(Clone, Copy, Debug)]
+struct WallAnchor {
+    before: Instant,
+    wall_ms: i64,
+    after: Instant,
+}
+
+impl WallAnchor {
+    /// Whether the wall advanced by what the monotonic clock allows between
+    /// the two readings. Both are brackets, so the least elapsed time runs
+    /// from the end of the anchor to the start of the reading, and the most
+    /// from the start of the anchor to the end of the reading.
+    fn continues_to(&self, reading: &WallReading) -> bool {
+        let Some(wall_ms) = reading.wall_ms else {
+            return false;
+        };
+        let advanced = i128::from(wall_ms) - i128::from(self.wall_ms);
+        let least = reading
+            .before
+            .saturating_duration_since(self.after)
+            .as_millis() as i128;
+        let most = reading
+            .after
+            .saturating_duration_since(self.before)
+            .as_millis() as i128;
+        let tolerance = i128::from(CLOCK_LOCAL_DISCONTINUITY_TOLERANCE_MS);
+        (least - tolerance..=most + tolerance).contains(&advanced)
+    }
+}
+
 impl ClusterClockGuard {
     #[must_use]
     pub fn new(replicated: bool) -> Self {
-        let mono = Instant::now();
+        Self::with_wall(replicated, wall_ms)
+    }
+
+    fn with_wall(replicated: bool, wall: impl FnMut() -> Option<i64>) -> Self {
         Self {
             membership_source: None,
             authority_reads: AtomicU64::new(0),
@@ -2133,8 +2297,7 @@ impl ClusterClockGuard {
                     readiness: ClockReadiness::default(),
                 },
                 roster_proved: !replicated,
-                anchor_wall_ms: wall_ms(),
-                anchor_mono: mono,
+                anchor: WallReading::take(wall).anchor(),
                 standalone: !replicated,
                 roster_observed_at: None,
                 membership: None,
@@ -2202,8 +2365,7 @@ impl ClusterClockGuard {
         // membership change is a grant-time refusal, never a capture one.
         self.refresh_membership(&mut inner);
         let generation = inner.snapshot.clock_generation;
-        let before = Instant::now();
-        let decision = Self::continuity(&mut inner, before, wall_ms(), Instant::now());
+        let decision = Self::continuity(&mut inner, WallReading::take(wall_ms));
         if decision.clock_generation != generation || self.boottime_ns()? < captured_ns {
             return Err(ClockRefusal::LocalDiscontinuity);
         }
@@ -2343,8 +2505,7 @@ impl ClusterClockGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.refresh_membership(&mut inner);
         let generation = inner.snapshot.clock_generation;
-        let before = Instant::now();
-        let decision = Self::continuity(&mut inner, before, wall_ms(), Instant::now());
+        let decision = Self::continuity(&mut inner, WallReading::take(wall_ms));
         let strict = if decision.clock_generation == generation {
             Self::acquisition_policy(&inner).and_then(|()| also(&inner))
         } else {
@@ -2369,10 +2530,7 @@ impl ClusterClockGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.refresh_membership(&mut inner);
-        let before = Instant::now();
-        let wall = wall_ms();
-        let after = Instant::now();
-        Self::continuity(&mut inner, before, wall, after)
+        Self::continuity(&mut inner, WallReading::take(wall_ms))
     }
 
     /// Prepare a pure acquisition proof from one serialized continuity/state
@@ -2419,8 +2577,8 @@ impl ClusterClockGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.refresh_membership(&mut inner);
         let generation = inner.snapshot.clock_generation;
-        let before = Instant::now();
-        let decision = Self::continuity(&mut inner, before, wall_ms(), Instant::now());
+        let reading = WallReading::take(wall_ms);
+        let decision = Self::continuity(&mut inner, reading);
         let membership = inner.membership.clone();
         let directory = inner.peer_directory.clone();
         let strict = (|| {
@@ -2441,7 +2599,8 @@ impl ClusterClockGuard {
         // Uncounted: the counted consumer boundary is `admit_fenced_removal`.
         self.decide(None, strict)?;
         let reachability_stable = inner.last_discontinuity.is_none_or(|changed| {
-            before
+            reading
+                .before
                 .checked_duration_since(changed)
                 .is_some_and(|age| age >= REMOVAL_REACHABILITY_STABILIZATION)
         });
@@ -2453,7 +2612,7 @@ impl ClusterClockGuard {
             peers: inner.snapshot.peers.clone(),
             directory,
             target,
-            captured_at: before,
+            captured_at: reading.before,
             reachability_stable,
         })
     }
@@ -2480,8 +2639,8 @@ impl ClusterClockGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.refresh_membership(&mut inner);
-        let now = Instant::now();
-        let current = Self::continuity(&mut inner, now, wall_ms(), Instant::now());
+        let reading = WallReading::take(wall_ms);
+        let current = Self::continuity(&mut inner, reading);
         if current.clock_generation != captured.decision.clock_generation {
             return Err(ClockRefusal::LocalDiscontinuity);
         }
@@ -2494,7 +2653,8 @@ impl ClusterClockGuard {
             return Err(ClockRefusal::GenerationChanged);
         }
         if !inner.roster_proved
-            || !now
+            || !reading
+                .after
                 .checked_duration_since(captured.captured_at)
                 .is_some_and(|age| age <= CLOCK_OBSERVATION_MAX_AGE)
         {
@@ -2645,8 +2805,7 @@ impl ClusterClockGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.refresh_membership(&mut inner);
-        let before = Instant::now();
-        let current = Self::continuity(&mut inner, before, wall_ms(), Instant::now());
+        let current = Self::continuity(&mut inner, WallReading::take(wall_ms));
         if current.clock_generation != ticket.decision.clock_generation {
             return Err(ClockRefusal::LocalDiscontinuity);
         }
@@ -2672,8 +2831,7 @@ impl ClusterClockGuard {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = Instant::now();
-        let current = Self::continuity(&mut inner, before, wall_ms(), Instant::now());
+        let current = Self::continuity(&mut inner, WallReading::take(wall_ms));
         if current.clock_generation != decision.clock_generation {
             return Err(ClockRefusal::LocalDiscontinuity);
         }
@@ -2900,27 +3058,11 @@ impl ClusterClockGuard {
         }
     }
 
-    fn continuity(
-        inner: &mut ClockInner,
-        before: Instant,
-        wall: Option<i64>,
-        after: Instant,
-    ) -> ClockDecisionTicket {
+    fn continuity(inner: &mut ClockInner, reading: WallReading) -> ClockDecisionTicket {
+        let after = reading.after;
         let valid = inner
-            .anchor_wall_ms
-            .zip(wall)
-            .is_some_and(|(anchor, current)| {
-                let delta = i128::from(current) - i128::from(anchor);
-                let lower = before
-                    .saturating_duration_since(inner.anchor_mono)
-                    .as_millis() as i128
-                    - i128::from(CLOCK_LOCAL_DISCONTINUITY_TOLERANCE_MS);
-                let upper = after
-                    .saturating_duration_since(inner.anchor_mono)
-                    .as_millis() as i128
-                    + i128::from(CLOCK_LOCAL_DISCONTINUITY_TOLERANCE_MS);
-                (lower..=upper).contains(&delta)
-            });
+            .anchor
+            .is_some_and(|anchor| anchor.continues_to(&reading));
         if !valid {
             inner.last_discontinuity = Some(after);
             inner.snapshot.clock_generation += 1;
@@ -2933,15 +3075,14 @@ impl ClusterClockGuard {
             inner.roster_proved = false;
             inner.roster_observed_at = None;
             inner.snapshot.readiness = ClockReadiness::default();
-            inner.anchor_wall_ms = wall;
-            inner.anchor_mono = before;
+            inner.anchor = reading.anchor();
         }
         Self::expire(inner, after);
         Self::recompute(inner);
         ClockDecisionTicket {
             clock_generation: inner.snapshot.clock_generation,
             state_generation: inner.snapshot.state_generation,
-            now_ms: wall.unwrap_or_default(),
+            now_ms: reading.wall_ms.unwrap_or_default(),
         }
     }
 
@@ -3145,9 +3286,7 @@ impl ClusterClockGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.refresh_membership(&mut inner);
-        let before = Instant::now();
-        let wall = wall_ms();
-        let ticket = Self::continuity(&mut inner, before, wall, Instant::now());
+        let ticket = Self::continuity(&mut inner, WallReading::take(wall_ms));
         if self.membership_source.is_some()
             && (inner.membership.is_none() || membership != inner.membership.as_ref())
         {
@@ -3205,9 +3344,7 @@ impl ClusterClockGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.refresh_membership(&mut inner);
-        let before = Instant::now();
-        let wall = wall_ms();
-        let current = Self::continuity(&mut inner, before, wall, Instant::now());
+        let current = Self::continuity(&mut inner, WallReading::take(wall_ms));
         if !inner.roster_proved
             || current.clock_generation != ticket.clock_generation
             || current.state_generation != ticket.state_generation
@@ -3298,8 +3435,8 @@ impl ClusterClockGuard {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(anchor) = inner.anchor_wall_ms.as_mut() {
-            *anchor += step_ms;
+        if let Some(anchor) = inner.anchor.as_mut() {
+            anchor.wall_ms += step_ms;
         }
     }
 
