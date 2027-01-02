@@ -621,7 +621,7 @@ private struct DiagnosticPresentation: ViewModifier {
     @ObservedObject var reports = DiagnosticReportModel.shared
     func body(content: Content) -> some View {
         #if os(tvOS)
-        content.fullScreenCover(isPresented: Binding(get: { reports.presented && reports.presenter == owner }, set: { if !$0 { reports.close() } }), onDismiss: { reports.restoreFocus(after: owner) }) { DiagnosticReportView() }
+        content.fullScreenCover(isPresented: Binding(get: { reports.presented && reports.presenter == owner }, set: { if !$0 { reports.close() } }), onDismiss: { reports.restoreFocus(after: owner) }) { DiagnosticReportView().ownsCoverFocus() }
         #else
         content.sheet(isPresented: Binding(get: { reports.presented && reports.presenter == owner }, set: { if !$0 { reports.close() } }), onDismiss: { reports.restoreFocus(after: owner) }) { DiagnosticReportView() }
         #endif
