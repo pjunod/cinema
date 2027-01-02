@@ -73,6 +73,13 @@ final class SharedPlayerController: ObservableObject {
     private weak var pressureItem: AVPlayerItem?
     private var previousRunwayMs: Int?
     private var reopenAfter: ContinuousClock.Instant?
+    // A seek may move the incumbent during a replacement. Only the owner
+    // of that replacement may start the next range, with the same selection.
+    private struct Reopen {
+        var seekMs: Int?
+        var installed = false
+    }
+    private var replacement: Reopen?
     private var automatic = false
     private var steppedDown = false
     private weak var recoveryItem: AVPlayerItem?
@@ -215,6 +222,10 @@ final class SharedPlayerController: ObservableObject {
 
     /// Apply the command first. The reporter coalesces demand independently.
     func control(_ intent: SharedControlIntent) async {
+        if replacement != nil {
+            _ = await performControl(intent)
+            return
+        }
         if preparing || source?.waitingForChange == true && preparation == nil {
             interruptChange()
             _ = await performControl(intent)
@@ -438,6 +449,24 @@ final class SharedPlayerController: ObservableObject {
             await cleanup.value
             throw CancellationError()
         }
+        let nextTimeline: SharedPlaybackTimeline
+        if case .hls(let started) = media {
+            let response = started.start.response
+            nextTimeline = SharedPlaybackTimeline(vod: response.vod, mediaOriginMs: response.mediaOriginMs,
+                startSeconds: response.startSeconds, requestedStartMs: Int(plan.subject.resumeMs))
+        } else {
+            nextTimeline = SharedPlaybackTimeline(vod: true, mediaOriginMs: 0, startSeconds: 0, requestedStartMs: 0)
+        }
+        let resume = replacement?.seekMs ?? Int(plan.subject.resumeMs)
+        if !nextTimeline.wholeTitle, resume != Int(plan.subject.resumeMs) {
+            // No seekable window has been established for this range. Retire
+            // the obsolete Start without ever displaying it or reporting on it.
+            unreleased.append(media)
+            await releaseUnreleased(client)
+            return
+        }
+        replacement?.seekMs = nil
+        replacement?.installed = true
         // Direct play reads the signed alias with no account header.
         let item = ServerTrust.playerItem(url: url)
         historyFrameObserved = false
@@ -446,20 +475,13 @@ final class SharedPlayerController: ObservableObject {
         source?.stop()
         source = nil
         self.plan = plan; playback = media; channel = nextChannel
-        if case .hls(let started) = media {
-            let response = started.start.response
-            timeline = SharedPlaybackTimeline(vod: response.vod, mediaOriginMs: response.mediaOriginMs,
-                startSeconds: response.startSeconds, requestedStartMs: Int(plan.subject.resumeMs))
-        } else {
-            timeline = SharedPlaybackTimeline(vod: true, mediaOriginMs: 0, startSeconds: 0, requestedStartMs: 0)
-        }
-        install(item, at: Int(plan.subject.resumeMs))
+        timeline = nextTimeline
+        install(item, at: resume)
         configureCaptions(plan,client:client)
         statusSummary = nil; reconnecting = false; notice = nil
         if let predecessor { unreleased.append(predecessor) }
-        let resume = plan.subject.resumeMs
-        lastPositionMs = Int(resume)
-        let attachMs = timeline.itemPositionMs(filmPositionMs: Int(resume))
+        lastPositionMs = resume
+        let attachMs = timeline.itemPositionMs(filmPositionMs: resume)
         if attachMs > 0 {
             await player.seek(to: CMTime(seconds: Double(attachMs) / 1000, preferredTimescale: 1000),
                               toleranceBefore: .zero, toleranceAfter: .zero)
@@ -521,9 +543,11 @@ final class SharedPlayerController: ObservableObject {
     private func performControl(_ intent: SharedControlIntent, permit: (() -> Bool)? = nil) async -> CinemaRemoteOutcome {
         guard !closing, !Task.isCancelled, permit?() ?? true, playback != nil else { return .unavailable }
         notice = nil
+        let incumbent = source
         await applyRenderer(intent)
         guard !closing, !Task.isCancelled, permit?() ?? true else { return .unavailable }
-        source?.transportChanged(intent)
+        // A replacement already published its own current position on attach.
+        if source === incumbent { source?.transportChanged(intent) }
         return .applied
     }
 
@@ -582,6 +606,7 @@ final class SharedPlayerController: ObservableObject {
         case .play: delivery.setSharedPlaying(true); playing = true
         case .pause: delivery.setSharedPlaying(false); playing = false; lastPositionMs = currentPositionMs()
         case .seek(let ms):
+            replacement?.seekMs = max(0, ms)
             captions.mediaChanged(seekTo: max(0,ms))
             let ranges = player.currentItem?.seekableTimeRanges.compactMap { value -> ClosedRange<Int>? in
                 let range = value.timeRangeValue
@@ -593,6 +618,8 @@ final class SharedPlayerController: ObservableObject {
                 usesDirectTimeline: playback?.isDirect == true, isVOD: timeline.wholeTitle,
                 isChangingStream: false, seekableRangesMs: ranges) {
             case .native(let itemMs):
+                // Once installed, this is already the destination player.
+                if replacement?.installed == true { replacement?.seekMs = nil }
                 let target = CMTime(value: CMTimeValue(itemMs), timescale: 1000)
                 if subtitleReplaySeekMs == ms {
                     // Replay samples the landed position before borrowing a track.
@@ -602,6 +629,7 @@ final class SharedPlayerController: ObservableObject {
                     player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
                 }
             case .reopen:
+                guard replacement == nil else { return }
                 await reopen(at: max(0, ms), change: nil)
             }
             lastPositionMs = currentPositionMs()
@@ -615,22 +643,31 @@ final class SharedPlayerController: ObservableObject {
     /// session. The predecessor is released once the new one is attached; B
     /// also supersedes it when the new session publishes.
     private func reopen(at positionMs: Int, change: SharedDirectedChange?) async {
-        guard let plan, let client, let predecessor = playback else { return }
+        guard let plan, let client, playback != nil, replacement == nil else { return }
+        replacement = Reopen()
+        defer { replacement = nil }
         await progressTask?.value
         do {
             let quality = change?.quality ?? plan.rawQuality
             let audio = change?.audioIndex ?? plan.rawAudioIndex
             let subtitle = change?.subtitleIndex ?? plan.request.subtitleBurn ?? plan.rawSubtitleIndex
-            let subject = SharedPlaybackSubject(context: plan.subject.context, title: plan.subject.title,
-                                                resumeMs: Int64(max(0, positionMs)), watchSequence: plan.subject.watchSequence)
             // A reopen always carries the admitted display, which supplies the peak
             // (even an unknown one), so the setting is never consulted here.
-            let decided = try await client.decision(context: subject.context,
+            let decided = try await client.decision(context: plan.subject.context,
                 selection: PrePlaySelection(audioIndex: audio, subtitleIndex: subtitle ?? PrePlaySelection.subtitleOff),
                 quality: quality, displayPeak: .auto, admittedDisplay: plan.caps.display)
-            let next = try SharedPlaybackPlan.make(subject: subject, decision: decided.decision, caps: decided.caps,
-                quality: quality, audioIndex: audio, subtitleIndex: subtitle, playbackId: plan.request.playbackId)
-            try await attach(next, client: client, predecessor: predecessor)
+            // A new Start is needed only for a newer seek outside the
+            // available range. Coalesce presses across each server await.
+            repeat {
+                guard !closing, !Task.isCancelled, let predecessor = playback else { return }
+                let target = replacement?.seekMs ?? max(0, positionMs)
+                replacement = Reopen()
+                let subject = SharedPlaybackSubject(context: plan.subject.context, title: plan.subject.title,
+                                                    resumeMs: Int64(target), watchSequence: plan.subject.watchSequence)
+                let next = try SharedPlaybackPlan.make(subject: subject, decision: decided.decision, caps: decided.caps,
+                    quality: quality, audioIndex: audio, subtitleIndex: subtitle, playbackId: plan.request.playbackId)
+                try await attach(next, client: client, predecessor: predecessor)
+            } while replacement?.seekMs != nil
         } catch is CancellationError {
         } catch APIError.http(let status) where [401, 403, 410].contains(status) {
             recoveryExhausted()

@@ -1,5 +1,9 @@
 package tv.plurx.app.player
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -19,21 +23,22 @@ import java.io.IOException
  */
 class SharedPreparedHandoffTest {
     /** An incumbent whose film clock runs in real time while playing, and a parked successor. */
-    private class Renderer(private val log: MutableList<String>) : SharedRenderer {
-        private var base = 0L; private var since = System.nanoTime(); var active = false
+    private class Renderer(private val log: MutableList<String>, private val now: () -> Long = { System.nanoTime() / 1_000_000 }) : SharedRenderer {
+        private var base = 0L; private var since = now(); var active = false
         var transfer: AutoCompletedTransfer? = null
         override fun latestTransfer() = transfer
         var durationMs = 900_000L
+        var seekable: LongRange? = null
         var successorDescriptor: tv.plurx.app.data.HlsStart? = null
         var successorAt: Long? = null; var switched = false; var successorReady = true; var frame: Long? = 1_800_000_000_000
-        fun position() = if (active) base + (System.nanoTime() - since) / 1_000_000 else base
-        private fun moveTo(value: Long) { base = value; since = System.nanoTime() }
+        fun position() = if (active) base + (now() - since) else base
+        private fun moveTo(value: Long) { base = value; since = now() }
         override fun attachHls(url: String, positionMs: Long, playWhenReady: Boolean, start: tv.plurx.app.data.HlsStart) { log += "attach hls $url @$positionMs"; moveTo(positionMs); active = playWhenReady }
         override fun attachDirect(url: String, positionMs: Long, playWhenReady: Boolean) { log += "attach direct $url" }
         override fun seekTo(positionMs: Long) { log += "seek $positionMs"; moveTo(positionMs) }
         override fun setPlaying(playing: Boolean) { moveTo(position()); active = playing }
         override fun snapshot() = SharedRendererSnapshot(position(), position() + 30_000, durationMs, active, RenderState.RENDERING,
-            framePresented = active && frame != null)
+            framePresented = active && frame != null, seekableFilmRangeMs = seekable)
         override fun release() { log += "release" }
         override fun prepareSuccessor(url: String, positionMs: Long, textEnabled: Boolean, start: tv.plurx.app.data.HlsStart) { log += "prepare successor $url"; successorAt = positionMs; successorDescriptor = start }
         override fun successorSnapshot() = successorAt?.let { at ->
@@ -112,6 +117,8 @@ class SharedPreparedHandoffTest {
 
     @Test fun replayRestoreAcceptsCommitAfterMiddleRetirement() = replayRestoreCommit(502, 410, 200)
 
+    @Test fun exceptionalCommitReplayAfterRetirementStopsUntilRetry() = replayRestoreCommit(502, 410, 504)
+
     private fun replayRestoreCommit(vararg replies: Int): Unit = runBlocking {
         val f = SharedFixture("431"); f.login()
         val renderer = Renderer(f.log)
@@ -121,11 +128,11 @@ class SharedPreparedHandoffTest {
             var attempts = 0
             f.control = { _, body ->
                 if (ack(body)?.get("state")?.jsonPrimitive?.content == "committed") {
-                    when (replies[attempts++]) {
+                    when (val status = replies[attempts++]) {
                         200 -> 200 to f.accepted(body)
                         410 -> 410 to """{"code":"session_ended"}"""
                         503 -> 503 to """{"code":"sharing_source_reconnecting","retry_after_ms":8000}"""
-                        else -> 502 to "{}"
+                        else -> status to "{}"
                     }
                 } else 200 to offer(f, body)
             }
@@ -141,7 +148,131 @@ class SharedPreparedHandoffTest {
             assertEquals(1, f.starts)
             assertEquals(replies.last() != 200, owner.retiredWhilePlaying.value)
             assertEquals(replies.last() == 200, renderer.active)
+            if (replies.last() == 504) {
+                assertEquals("Shared playback stopped responding.", owner.failure.value)
+                owner.retry()
+                assertEquals(2, f.starts)
+                assertNull(owner.selection.value?.subtitle)
+                assertFalse(owner.retiredWhilePlaying.value)
+                assertTrue(renderer.active)
+            }
         } finally { owner.stop() }
+    }
+
+    @Test fun commitReplaysWaitForEachReconnectDeadline() = deferredCommit(8_000)
+
+    @Test fun shortCommitDeferralAlsoReleasesCommands() = deferredCommit(2_000, transport = true)
+
+    @Test fun commitWaitLeavesLocalTransportAndCadenceFree() = deferredCommit(8_000, transport = true)
+
+    @Test fun revocationInterruptsMaximumCommitDelay() = deferredCommit(4_294_967_295L, revoke = true)
+
+    @Test fun stopInterruptsMaximumCommitDelay() = deferredCommit(4_294_967_295L, stop = true)
+
+    /** Drive only playback time. The real authenticated client still runs its I/O on worker threads. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun deferredCommit(waitMs: Long, transport: Boolean = false, revoke: Boolean = false, stop: Boolean = false): Unit = runBlocking {
+        val scheduler = TestCoroutineScheduler()
+        val f = SharedFixture("433"); f.login()
+        val renderer = Renderer(f.log) { scheduler.currentTime }
+        val owner = SharedPlaybackOwner(CoroutineScope(coroutineContext + StandardTestDispatcher(scheduler)),
+            { SharedDecisionClient.forTest(f.transport()) }, renderer, preparedHandoff = true, clock = { scheduler.currentTime })
+        val sent = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        fun pump() = scheduler.runCurrent()
+        try {
+            owner.start(f.plan(f.context(), selection = SharedSelection(PlaybackQuality.Auto, subtitle = 4)))
+            f.control = { _, body ->
+                if (ack(body)?.get("state")?.jsonPrimitive?.content == "committed") {
+                    sent += scheduler.currentTime
+                    if (sent.size < 3) (if (waitMs == 2_000L) 429 else 503) to """{"code":"sharing_source_reconnecting","retry_after_ms":$waitMs}"""
+                    else 200 to f.accepted(body)
+                } else if (renderer.switched) 200 to f.accepted(body)
+                else 200 to offer(f, body)
+            }
+            owner.restoreSubtitle(null)
+            until("first commit deferred") {
+                pump()
+                if (!renderer.switched) scheduler.advanceTimeBy(50)
+                owner.reconnecting.value
+            }
+            val first = scheduler.currentTime
+            assertEquals(listOf(first), sent.toList())
+            if (stop) {
+                val pending = owner.restoreSubtitle(4)
+                pump()
+                assertFalse(pending.isCompleted)
+                val cleanup = owner.beginStop()
+                withTimeout(1_000) {
+                    until("stop cleans both sessions") { pump(); cleanup.isCompleted }
+                }
+                assertTrue(pending.isCancelled)
+                assertTrue(f.log.contains("delete ${f.session(1)}"))
+                assertTrue(f.log.contains("delete ${f.session(9)}"))
+                assertFalse(renderer.active)
+                assertEquals(first, scheduler.currentTime)
+                assertEquals(1, sent.size)
+                return@runBlocking
+            }
+            if (revoke) {
+                owner.mediaAnswer(tv.plurx.app.data.SharedDeliveryAnswer(403, null))
+                assertFalse(renderer.active)
+                assertTrue(owner.revoked.value)
+                withTimeout(1_000) {
+                    until("revocation releases both pipelines without advancing time") {
+                        pump()
+                        f.log.contains("delete ${f.session(9)}")
+                    }
+                }
+                assertEquals(first, scheduler.currentTime)
+                assertEquals(1, sent.size)
+                assertEquals(1, f.starts)
+                return@runBlocking
+            }
+            if (transport) {
+                val before = f.controls
+                renderer.seekable = 0L..60_000L
+                withTimeout(1_000) {
+                    owner.setPlaying(false)
+                    owner.seek(32_000)
+                    owner.tickNow(true)
+                }
+                assertFalse(renderer.active)
+                assertEquals(32_000L, renderer.position())
+                assertEquals(before, f.controls)
+            }
+            repeat(2) { index ->
+                // Hold time at the old staging deadline until either the queued
+                // sample runs or an early replay actually reaches the I/O thread.
+                scheduler.advanceTimeBy(1_000)
+                pump()
+                val sample = owner.launch { tickNow(false) }
+                until("sample or early send") { pump(); sample.isCompleted || sent.size > index + 1 }
+                assertEquals(listOf(first, first + waitMs).take(index + 1), sent.toList())
+                scheduler.advanceTimeBy(waitMs - 1_001)
+                pump()
+                assertEquals(index + 1, sent.size)
+                scheduler.advanceTimeBy(1)
+                until("commit retry reaches Receiver") { pump(); sent.size == index + 2 }
+                // Queue behind the response before advancing the clock again.
+                val barrier = owner.launch { tickNow(false) }
+                until("response settles") { pump(); barrier.isCompleted }
+            }
+            until("successor committed") { pump(); owner.currentSession?.sessionId == f.session(9) }
+            assertEquals(listOf(first, first + waitMs, first + 2 * waitMs), sent.toList())
+            val commits = f.bodies.filter { it.first == "control ${f.session(1)}" }.takeLast(3).map { it.second }
+            assertEquals(1, commits.distinct().size)
+            assertEquals(1, f.starts)
+            assertFalse(owner.reconnecting.value)
+            assertEquals(!transport, renderer.active)
+            if (transport) {
+                val report = f.body("control ${f.session(9)}")
+                assertEquals("hold", report.getValue("demand").jsonPrimitive.content)
+                assertEquals(32_000L, report.getValue("seek_target_ms").jsonPrimitive.long)
+            }
+        } finally {
+            val stopped = owner.beginStop()
+            until("stop cancels any remaining delay") { pump(); stopped.isCompleted }
+        }
     }
 
     @Test fun pausedReplayRestoreRetirementWaitsForExplicitPlay(): Unit = runBlocking {

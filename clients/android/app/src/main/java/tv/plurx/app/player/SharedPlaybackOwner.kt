@@ -1,9 +1,9 @@
 package tv.plurx.app.player
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import tv.plurx.app.data.SharedDeliveryAnswer
@@ -11,6 +11,7 @@ import tv.plurx.app.data.SharedDeliveryFailure
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import tv.plurx.app.data.SharedBoundSession
 import tv.plurx.app.data.SharedControlChannel
@@ -171,7 +172,7 @@ internal class SharedPlaybackOwner(
     private var cleanup: Job? = null
     private var networkOperation: Job? = null
     val remoteStartAvailable: Boolean get() = !closing && plan == null && !commands.isLocked
-    val remoteTransportAvailable: Boolean get() = !closing && !stopped && session != null && !sessionEnded && !commands.isLocked
+    val remoteTransportAvailable: Boolean get() = !closing && !stopped && session != null && !sessionEnded && handoff?.settling != true && !commands.isLocked
     /** One identity per player, across reopens and handoffs: the same viewer continuing. */
     private val clientInstanceId = UUID.randomUUID().toString()
     private var plan: SharedPlaybackPlan? = null
@@ -207,8 +208,16 @@ internal class SharedPlaybackOwner(
         var hold: RendezvousHold? = null
         /** B answered `none` after the offer: the successor is withdrawn. */
         var withdrawn = false
+        var replayAtMs: Long? = null
+        var replays = 0
+        val interrupted = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<Unit>()
+        var transportChanged = false
+        var seekTargetMs: Long? = null
     }
     private var handoff: Handoff? = null
+    // The predecessor can be retired while the exposed successor still plays.
+    private val exposedSuccessor get() = handoff?.takeIf { it.settling && !it.interrupted.isCompleted }
     private class PendingChange(val selection: SharedSelection)
     private var pendingChange: PendingChange? = null
     private var reopening: Change? = null
@@ -311,7 +320,7 @@ internal class SharedPlaybackOwner(
 
     private suspend fun sample(now: Long, due: Boolean, progress: Boolean) {
         val current = session ?: return
-        if (stopped || sessionEnded) return
+        if (stopped || sessionEnded || handoff?.settling == true) return
         val view = renderer.snapshot()
         intent.executedSequence()?.let { intent.presentedVideoProgress(view.positionMs, it) }
         val stall = delivery.stalled(view.playing, view.renderState == RenderState.ENDED, view.framePresented, view.positionMs, now)
@@ -358,14 +367,32 @@ internal class SharedPlaybackOwner(
         }
     }
 
+    /** The commit owns the predecessor's last request until it settles.
+     * Wait outside the mutex so cadence and local transport can still run. */
+    private suspend fun afterSettlement(block: suspend () -> Unit) {
+        while (true) {
+            val finished = commands.withLock {
+                if (closing) return
+                val pending = handoff?.takeIf { it.settling }
+                if (pending == null) {
+                    block()
+                    return
+                }
+                pending.finished
+            }
+            finished.await()
+        }
+    }
+
     /** Apply supported local transport before waiting for any in-flight network work. */
     suspend fun seek(targetMs: Long) {
         if (stopped || closing || session == null) return
         val target = targetMs.coerceAtLeast(0)
-        val original = session
+        val settling = exposedSuccessor
+        val original = settling?.successor ?: session
         val view = renderer.snapshot()
         val hls = (original as? SharedStartedPlayback)?.start?.response
-        val local = !sessionEnded && (hls == null || sharedFilmLocalVod(hls) || view.seekableFilmRangeMs?.contains(target) == true)
+        val local = (!sessionEnded || settling != null) && (hls == null || sharedFilmLocalVod(hls) || view.seekableFilmRangeMs?.contains(target) == true)
         val turn = intent.beginSeek(target, view.positionMs).sequence
         delivery.guard.viewerSeek {
             if (local) {
@@ -373,21 +400,24 @@ internal class SharedPlaybackOwner(
                 intent.markExecuted(turn)
             }
         }
-        commands.withLock {
-            if (closing || stopped || turn != intent.generation()) return@withLock
+        if (local && settling != null) {
+            settling.seekTargetMs = target
+            settling.transportChanged = true
+            return
+        }
+        afterSettlement {
+            if (closing || stopped || turn != intent.generation()) return@afterSettlement
             val playing = renderer.snapshot().playing
             handoff?.let { live ->
-                if (!live.settling) {
-                    abandon(live, failed = false)
-                    if (!live.automatic) {
-                        reopen(live.next, target, playing, allowDirect = false, decided = live.result, change = live.change)
-                        return@withLock
-                    }
+                abandon(live, failed = false)
+                if (!live.automatic) {
+                    reopen(live.next, target, playing, allowDirect = false, decided = live.result, change = live.change)
+                    return@afterSettlement
                 }
             }
             if (!local || session !== original || sessionEnded) {
                 reopen(resumeSelection, target, playing, allowDirect = false)
-                return@withLock
+                return@afterSettlement
             }
             when (val result = control(state(view).copy(renderState = RenderState.SEEKING, seekTargetMs = target))) {
                 is SharedControlOutcome.Ended -> if (!stopped && turn == intent.generation())
@@ -399,16 +429,16 @@ internal class SharedPlaybackOwner(
     }
 
     /** A finite range ending before the title is not a watched completion. */
-    suspend fun rangeEnded(currentAttachment: () -> Boolean) = commands.withLock {
+    suspend fun rangeEnded(currentAttachment: () -> Boolean) = afterSettlement {
         // A restore or switch ahead of this callback can retire the binding
         // or replace the item, even on the very same ExoPlayer.
-        if (stopped || closing || sessionEnded || !currentAttachment()) return@withLock
+        if (stopped || closing || sessionEnded || !currentAttachment()) return@afterSettlement
         val view = renderer.snapshot()
         reopen(requireNotNull(plan).selection, view.positionMs, view.playing, allowDirect = false)
     }
 
-    suspend fun retry() = commands.withLock {
-        if (closing) return@withLock
+    suspend fun retry() = afterSettlement {
+        if (closing) return@afterSettlement
         handoff = null
         delivery.guard.invalidateForUserAction()
         val view = renderer.snapshot()
@@ -417,16 +447,20 @@ internal class SharedPlaybackOwner(
 
     private fun applyPlaying(playing: Boolean) {
         delivery.guard.setPlaybackRequested(intent, playing) {
-            if (!it || !sessionEnded) renderer.setPlaying(it)
+            if (!it || !sessionEnded || exposedSuccessor != null) renderer.setPlaying(it)
         }
     }
 
     suspend fun setPlaying(playing: Boolean) {
         if (closing || stopped || session == null) return
         applyPlaying(playing)
+        exposedSuccessor?.let {
+            it.transportChanged = true
+            return
+        }
         val turn = delivery.guard.observeStall().transport
-        commands.withLock {
-            if (closing || stopped || turn != delivery.guard.observeStall().transport) return@withLock
+        afterSettlement {
+            if (closing || stopped || turn != delivery.guard.observeStall().transport) return@afterSettlement
             val view = renderer.snapshot()
             val demand = if (playing) PlaybackDemand.ACTIVE else PlaybackDemand.HOLD
             when (val outcome = control(state(view).copy(demand = demand))) {
@@ -442,8 +476,8 @@ internal class SharedPlaybackOwner(
         val pending = PendingChange(requested)
         pendingChange = pending
         try {
-            commands.withLock {
-                if (closing || stopped) return@withLock
+            afterSettlement {
+                if (closing || stopped) return@afterSettlement
                 delivery.guard.invalidateForUserAction()
                 stage(requested, Origin.VIEWER)
             }
@@ -456,9 +490,9 @@ internal class SharedPlaybackOwner(
      * lock, after any earlier borrow, refusal or retirement has settled. */
     fun restoreSubtitle(subtitle: Int?): Job = scope.launch {
         runCatching {
-            commands.withLock {
-                if (closing || stopped) return@withLock
-                val from = handoff?.change?.viewer ?: selection.value ?: return@withLock
+            afterSettlement {
+                if (closing || stopped) return@afterSettlement
+                val from = handoff?.change?.viewer ?: selection.value ?: return@afterSettlement
                 stage(from.copy(subtitle = subtitle), Origin.REPLAY_RESTORE)
             }
         }.onFailure { report(it) }
@@ -554,8 +588,20 @@ internal class SharedPlaybackOwner(
             }
             commands.withLock { if (handoff === h) beginSuccessor(h) }
             while (handoff === h) {
-                delay(RENDEZVOUS_READY_POLL_MS)
-                commands.withLock { if (handoff === h) primeStep(h) }
+                val replayAt = h.replayAtMs
+                if (replayAt == null) {
+                    delay(RENDEZVOUS_READY_POLL_MS)
+                    commands.withLock { if (handoff === h) primeStep(h) }
+                } else {
+                    // Revocation and media retirement wake even a u32-max wait.
+                    val remaining = replayAt - clock()
+                    if (remaining > 0) withTimeoutOrNull(remaining) { h.interrupted.await() }
+                    commands.withLock {
+                        if (handoff !== h || closing) return
+                        if (h.interrupted.isCompleted || stopped) settleCommit(h, null)
+                        else if (clock() >= replayAt) settleCommit(h, requireNotNull(channel).replayLast())
+                    }
+                }
             }
         } catch (error: Throwable) {
             if (error is kotlinx.coroutines.CancellationException) throw error
@@ -567,6 +613,8 @@ internal class SharedPlaybackOwner(
                 if (again is kotlinx.coroutines.CancellationException) throw again
                 report(again)
             }
+        } finally {
+            h.finished.complete(Unit)
         }
     }
 
@@ -583,6 +631,9 @@ internal class SharedPlaybackOwner(
      * explicitly so neither outcome leaves a session behind.
      */
     private suspend fun settleUnknown(h: Handoff, successor: SharedStartedPlayback) {
+        // Also reached on a thrown control error after an earlier Ended.
+        // Reopen is forbidden then, but the exposed successor must stop too.
+        if (!stopped && sessionEnded && h.change.origin == Origin.REPLAY_RESTORE) retireBinding()
         handoff = null
         renderer.releasePredecessor()
         val view = renderer.snapshot()
@@ -670,7 +721,6 @@ internal class SharedPlaybackOwner(
      * a reopen that supersedes both sessions.
      */
     private suspend fun switchAndSettle(h: Handoff) {
-        val successor = requireNotNull(h.successor)
         renderer.switchToSuccessor()
         h.ledger.switched()
         val since = clock()
@@ -688,27 +738,24 @@ internal class SharedPlaybackOwner(
             fallBack(h); return
         }
         val commit = requireNotNull(h.ledger.committed(frame))
-        val control = requireNotNull(channel)
-        var outcome = exchange(state(renderer.snapshot()), commit)
-        var asked = 0
-        while (!stopped && (outcome is SharedControlOutcome.Unavailable || outcome is SharedControlOutcome.Ended) && asked++ < COMMIT_REPLAYS) {
-            delay(PREPARED_OFFER_STAGING_CADENCE_MS)
-            outcome = control.replayLast()
-            // A replay bypasses exchange(). Keep its retirement through a
-            // later unavailable reply. An accepted commit binds a new session.
-            if (outcome is SharedControlOutcome.Ended) sessionEnded = true
-        }
-        if (stopped) {
+        settleCommit(h, exchange(state(renderer.snapshot()), commit))
+    }
+
+    private suspend fun settleCommit(h: Handoff, outcome: SharedControlOutcome?) {
+        val successor = requireNotNull(h.successor)
+        if (outcome is SharedControlOutcome.Ended) sessionEnded = true
+        if (stopped || h.interrupted.isCompleted) {
             renderer.releasePredecessor()
             handoff = null
             runCatching { client.end(successor) }
             return
         }
-        // A retired predecessor can still acknowledge a replayed commit.
-        // Only after settlement fails do we stop the replay restore and
-        // wait for explicit input instead of starting a third session.
-        if (h.change.origin == Origin.REPLAY_RESTORE && outcome !is SharedControlOutcome.Accepted && sessionEnded)
-            retireBinding()
+        if ((outcome is SharedControlOutcome.Unavailable || outcome is SharedControlOutcome.Ended) &&
+            h.replays < COMMIT_REPLAYS) {
+            h.replays++
+            h.replayAtMs = maxOf(retryAtMs, clock() + PREPARED_OFFER_STAGING_CADENCE_MS)
+            return
+        }
         when (outcome) {
             is SharedControlOutcome.Accepted -> {
                 handoff = null
@@ -717,10 +764,20 @@ internal class SharedPlaybackOwner(
                     sharedControlCapabilities(next.caps, true), prepared = true, onAnswer = ::answer))
                 selection.value = h.change.viewer
                 renderer.releasePredecessor()
+                // A local pause or seek during the wait belongs on the new
+                // channel, never in a rewrite of the predecessor's commit.
+                if (h.transportChanged) {
+                    val current = state(renderer.snapshot())
+                    control(h.seekTargetMs?.let { current.copy(renderState = RenderState.SEEKING, seekTargetMs = it) } ?: current)
+                }
                 // No DELETE: B superseded the predecessor on this commit and
                 // its retirement owner sends the Source its End.
             }
-            is SharedControlOutcome.Refused -> { renderer.restorePredecessor(); fallBack(h) }
+            is SharedControlOutcome.Refused -> {
+                renderer.restorePredecessor()
+                if (sessionEnded && h.change.origin == Origin.REPLAY_RESTORE) retireBinding()
+                fallBack(h)
+            }
             else -> settleUnknown(h, successor)
         }
     }
@@ -786,6 +843,7 @@ internal class SharedPlaybackOwner(
             return
         }
         if (reply.terminal) {
+            handoff?.interrupted?.complete(Unit)
             revoked.value = true
             sessionEnded = true
             handoff?.takeUnless { it.settling }?.let {
@@ -808,6 +866,7 @@ internal class SharedPlaybackOwner(
     /** Stop consuming the retired binding. A later Play or seek can ask
      * for a newly authorized Start, but a late decoder failure cannot. */
     private fun retireBinding() {
+        handoff?.interrupted?.complete(Unit)
         sessionEnded = true
         // The retired binding cannot finish a reversible replay restore.
         // Keep the subtitle for Play/Try again, not the dead preparation.
@@ -875,11 +934,12 @@ internal class SharedPlaybackOwner(
     /** Media3 exhausted its per-load retries. Reopen through the same budget as a stagnant clock. */
     fun rendererFailed(httpStatus: Int?, message: String?): Job? {
         val current = session ?: return null
-        if (closing || stopped || sessionEnded || handoff?.settling == true) return null
+        if (closing || stopped) return null
         if (httpStatus == 401 || httpStatus == 403) {
             answer(SharedDeliveryAnswer(httpStatus, null))
             return null
         }
+        if (sessionEnded || handoff?.settling == true) return null
         if (current is SharedStartedDirect && (httpStatus == 404 || httpStatus == 410)) {
             if (!directRestartEarned) {
                 failure.value = message ?: "Shared playback failed"
@@ -889,7 +949,7 @@ internal class SharedPlaybackOwner(
         }
         return scope.launch {
             commands.withLock {
-                if (session !== current || closing || stopped || sessionEnded) return@withLock
+                if (session !== current || closing || stopped || sessionEnded || handoff?.settling == true) return@withLock
                 if (clock() < mediaRetryAtMs) recoveryPending = true
                 else recoverDelivery()
             }

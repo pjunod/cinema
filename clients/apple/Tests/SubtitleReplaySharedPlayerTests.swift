@@ -147,6 +147,11 @@ final class SubtitleReplaySharedPlayerTests: XCTestCase {
         var holdOff = false
         var beforeStart: (() async -> Void)?
         var demand: [String: String] = [:]
+        var beforeEnd: (() async -> Void)?
+        var firstReport: [String: (position: Int, subtitle: String)] = [:]
+        var starts: [(ms: Int, subtitle: Int?)] = []
+        var inFlight = 0
+        var ended: [String] = []
     }
 
     private struct Playing {
@@ -165,19 +170,21 @@ final class SubtitleReplaySharedPlayerTests: XCTestCase {
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
-    private func startData(_ number: Int) throws -> Data {
+    private func startData(_ number: Int, boundedStartMs: Int? = nil) throws -> Data {
         let id = "aaaaaaaa-aaaa-4aaa-8aaa-" + String(format: "%012d", number)
-        return try JSONSerialization.data(withJSONObject: ["session_id": id, "playlist_url": "/api/v1/hls/\(id)/master.m3u8", "vod": true,
-            "start_seconds": 0.0, "duration_ms": 1_200_000, "control": ["protocol": "plurx-playback-control-v1", "url": "/api/v1/hls/\(id)/control",
-            "generation": generation, "control_epoch": 4, "next_exchange_ms": 5_000, "lease_timeout_ms": 300_000]])
+        var reply: [String: Any] = ["session_id": id, "playlist_url": "/api/v1/hls/\(id)/master.m3u8", "vod": boundedStartMs == nil,
+            "start_seconds": Double(boundedStartMs ?? 0) / 1000, "duration_ms": 1_200_000, "control": ["protocol": "plurx-playback-control-v1", "url": "/api/v1/hls/\(id)/control",
+            "generation": generation, "control_epoch": 4, "next_exchange_ms": 5_000, "lease_timeout_ms": 300_000]]
+        if let boundedStartMs { reply["media_origin_ms"] = boundedStartMs - 1_000 }
+        return try JSONSerialization.data(withJSONObject: reply)
     }
 
     /// A shared title playing ten minutes in.
-    private func playing(subtitle: Int? = nil, video: Bool = false) async throws -> Playing {
+    private func playing(subtitle: Int? = nil, video: Bool = false, bounded: Bool = false) async throws -> Playing {
         let plan = try await plan(subtitle: subtitle)
         let server = Server()
         let decision = try decisionData(video: video)
-        let starts = try (1...8).map { try startData($0) }
+        let initial = try startData(1)
         let generation = generation
         SharedReplayHTTP.respond = { request in
             let path = request.url?.path ?? ""
@@ -187,6 +194,11 @@ final class SubtitleReplaySharedPlayerTests: XCTestCase {
                 let asksForSubtitles = String(decoding: selection, as: UTF8.self).contains("native")
                     && (sent["intent"] == nil || sent["intent"] is NSNull)
                 server.demand[path] = sent["demand"] as? String
+                if server.firstReport[path] == nil, let position = sent["position_ms"] as? Int,
+                   let selection = sent["selection"] as? [String: Any], let subtitle = selection["subtitle"] as? [String: Any],
+                   let mode = subtitle["mode"] as? String {
+                    server.firstReport[path] = (position, mode)
+                }
                 if server.holdOff && !asksForSubtitles {
                     return (503, Data(#"{"code":"sharing_source_reconnecting","retry_after_ms":5000}"#.utf8))
                 }
@@ -201,12 +213,24 @@ final class SubtitleReplaySharedPlayerTests: XCTestCase {
                     "effective_selection": ["quality_auto": false, "height": 0, "audio_offset_ms": 0, "codec": "source"]]))
             }
             if path.hasSuffix("/hls/sessions") {
-                await server.beforeStart?()
+                let body = Self.body(request)
+                let ms = Int(((body["start"] as? Double ?? 0) * 1000).rounded())
+                server.starts.append((ms, body["subtitle"] as? Int))
                 server.sessions += 1
-                return (200, starts[server.sessions - 1])
+                let number = server.sessions
+                server.inFlight += 1
+                XCTAssertEqual(server.inFlight, 1, "only one Start may own the replacement")
+                defer { server.inFlight -= 1 }
+                await server.beforeStart?()
+                return (200, try self.startData(number, boundedStartMs: bounded && number > 1 ? ms : nil))
             }
             if path.hasSuffix("/decision") { return (200, decision) }
-            return (200, starts[0])
+            if request.httpMethod == "DELETE" {
+                await server.beforeEnd?()
+                server.ended.append(path)
+                return (204, Data())
+            }
+            return (200, initial)
         }
         let client = try SharedDecisionClient(testConfiguration: configuration)
         let started = try await client.start(context: plan.subject.context, request: plan.request)
@@ -309,6 +333,62 @@ final class SubtitleReplaySharedPlayerTests: XCTestCase {
         XCTAssertEqual(shared.player.rate, 0)
         XCTAssertNil(subtitle(shared))
         await shared.controller.stop()
+    }
+
+    func testReplayFallbackKeepsTheLatestLocalSeekAndReportsOff() async throws {
+        try await seekDuringReplayRestore(bounded: false)
+    }
+
+    func testReplayFallbackSerializesOutOfRangeSeeksWithOff() async throws {
+        try await seekDuringReplayRestore(bounded: true)
+    }
+
+    func testReplayFallbackHonorsSeekDuringObsoleteRangeRelease() async throws {
+        try await seekDuringReplayRestore(bounded: true, seekDuringRelease: true)
+    }
+
+    private func seekDuringReplayRestore(bounded: Bool, seekDuringRelease: Bool = false) async throws {
+        let shared = try await playing(video: true, bounded: bounded)
+        let controller = shared.controller, server = shared.server
+        XCTAssertTrue(replay(shared))
+        try await until("borrowed") { subtitle(shared) == 3 && !controller.busy }
+        let incumbent = try XCTUnwrap(shared.player.currentItem)
+        server.beforeStart = {
+            // Hold the Off Start while newer transport intents reach the incumbent.
+            server.beforeStart = nil
+            XCTAssertTrue(controller.preparing)
+            await controller.control(.seek(targetMs: 660_000))
+            await controller.control(.seek(targetMs: 720_000))
+            XCTAssertTrue(shared.player.currentItem === incumbent)
+            if !bounded { XCTAssertEqual(controller.currentPositionMs(), 720_000) }
+        }
+        if seekDuringRelease {
+            server.beforeEnd = {
+                server.beforeEnd = nil
+                await controller.control(.seek(targetMs: 450_000))
+            }
+        }
+        // The bounded item's clock starts one second before the borrowed track at 570s.
+        play(shared, to: bounded ? 31_000 : 600_000)
+        try await until("fallback settled") { shared.player.currentItem !== incumbent && !controller.busy }
+        await controller.waitForReplayWorkForTesting()
+        let id = try XCTUnwrap(controller.playback?.sessionId)
+        let route = "/api/v1/hls/\(id)/control"
+        try await until("replacement reported") { server.firstReport[route] != nil }
+        let target = seekDuringRelease ? 450_000 : 720_000
+        XCTAssertEqual(controller.currentPositionMs(), target)
+        XCTAssertEqual(server.firstReport[route]?.position, target)
+        XCTAssertEqual(server.firstReport[route]?.subtitle, "off")
+        XCTAssertNil(subtitle(shared))
+        XCTAssertFalse(controller.subtitleReplay.isActive)
+        XCTAssertEqual(server.starts.dropFirst(2).map { $0.ms }, bounded ? [600_000, target] : [600_000])
+        XCTAssertTrue(server.starts.dropFirst(2).allSatisfy { $0.subtitle == nil })
+        if bounded {
+            let obsolete = "/api/v1/hls/aaaaaaaa-aaaa-4aaa-8aaa-000000000003"
+            XCTAssertEqual(server.ended.filter { $0 == obsolete }.count, 1)
+            XCTAssertNil(server.firstReport[obsolete + "/control"])
+        }
+        await controller.stop()
     }
 
     func testAutomaticStepDownSurvivesPreparedReplayAndReturn() async throws {
