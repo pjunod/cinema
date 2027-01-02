@@ -112,7 +112,8 @@ final class RemoteNavigationCoordinator: ObservableObject {
     private var destinations: [Destination] = []
     private var observedTab: HomeTab = .home
     private var observedPath: [Route] = []
-    private var presentations: [(UUID, String)] = []
+    /// `page` is set for a tab's own page, which covers nothing; nil for a cover.
+    private var presentations: [(token: UUID, scope: String, page: HomeTab?)] = []
     private var presentationControllers: [UUID: Set<ObjectIdentifier>] = [:]
     var presentationBlocked: () -> Bool = { true }
     /// Whether any sheet, cover or menu is on screen, this app's own included.
@@ -206,7 +207,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
         }
         return current
     }
-    var activeScope: String { modal?.scope ?? presentations.last?.1 ?? destinationScope }
+    var activeScope: String { modal?.scope ?? presentations.last?.scope ?? destinationScope }
     /// A native destination may claim only its exact surviving parent route.
     @discardableResult
     func attachDestination(token: UUID, parent: String, scope: String, opener: String?, dismiss: @escaping () -> Void) -> Bool {
@@ -241,18 +242,30 @@ final class RemoteNavigationCoordinator: ObservableObject {
         requestFocus(last.opener.flatMap { available.contains($0) ? $0 : nil } ?? available.first)
         return true
     }
-    func attachPresentation(_ token: UUID, scope: String, controllers: Set<ObjectIdentifier>) {
+    func attachPresentation(_ token: UUID, scope: String, controllers: Set<ObjectIdentifier>, isTabPage: Bool = false) {
         presentationControllers[token] = controllers
-        guard !presentations.contains(where: { $0.0 == token }), presentations.count < 8 else { return }
-        presentations.append((token, scope))
+        guard !presentations.contains(where: { $0.token == token }), presentations.count < 8 else { return }
+        presentations.append((token, scope, isTabPage ? selectedTab : nil))
         advanceContext()
         if modal?.scope != scope { requestFocus(nil) }
     }
+    #if os(tvOS)
+    private static let nativeTabBarKeepsFocus = true
+    #else
+    private static let nativeTabBarKeepsFocus = false
+    #endif
     func detachPresentation(_ token: UUID) {
         presentationControllers.removeValue(forKey: token)
-        if presentations.contains(where: { $0.0 == token }) {
-            presentations.removeAll { $0.0 == token }
+        if let index = presentations.firstIndex(where: { $0.token == token }) {
+            let page = presentations.remove(at: index).page
             advanceContext()
+            // A tab's page can be torn down after the viewer moved along the
+            // tab bar. It covered nothing, so focus stays on the bar, as in
+            // `synchronizeRoute`. A side panel choice still enters the page.
+            if Self.nativeTabBarKeepsFocus, let page, page != selectedTab, !destinationFocusChosen, modalReturn == nil, modal == nil {
+                requestFocus(nil, force: true)
+                return
+            }
             if modalReturn == nil && modal == nil { requestFocus(restoredFocus[activeScope]) }
         }
     }
