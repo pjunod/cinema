@@ -3220,6 +3220,67 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
 }
 
 #[test]
+fn a_verified_peer_fel_may_change_the_incumbents_audio_and_an_unbuilt_fallback_may_not() {
+    use crate::transcode::VodCopyLayout;
+    use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+    let mut source = staged_source_file();
+    source.audio_streams = vec![plurx_core::domain::AudioStream {
+        index: 0,
+        codec: "eac3".into(),
+        channels: Some(6),
+        sample_rate: Some(48_000),
+        ..Default::default()
+    }];
+    let mut incumbent = staged_candidate_request();
+    incumbent.presentation = crate::transcode::Presentation::Vod;
+    incumbent.audio_index = Some(0);
+    incumbent.audio_delivery = Some(AudioDelivery {
+        source_index: None,
+        action: AudioAction::Copy {
+            codec: "eac3".into(),
+            channels: 6,
+        },
+        downmix: None,
+        reason: "copied".into(),
+    });
+    let encoded = AudioDelivery {
+        source_index: None,
+        action: AudioAction::Encode {
+            codec: "aac".into(),
+            channels: 6,
+            layout: Some("5.1".into()),
+            bitrate_kbps: 320,
+            sample_rate: 48_000,
+        },
+        downmix: None,
+        reason: "encoded".into(),
+    };
+    let mut pending = incumbent.clone();
+    pending.kind = crate::transcode::SessionKind::Transcode { height: 2160 };
+    pending.split_audio = true;
+    pending.audio_delivery = Some(encoded.clone());
+    pending.prepare_vod_copy_layout();
+    assert_eq!(pending.vod_copy_layout, Some(VodCopyLayout::PendingEncodedV1));
+
+    let mut unbuilt = pending.clone();
+    assert_eq!(
+        super::preparation::settle_uncaptured_layout(&incumbent, &mut unbuilt, &source, false),
+        Err(super::preparation::PreparationStageRefusal::AudioConfigurationChanged)
+    );
+    assert_eq!(unbuilt.vod_copy_layout, Some(VodCopyLayout::PendingEncodedV1));
+
+    super::preparation::settle_uncaptured_layout(&incumbent, &mut pending, &source, true)
+        .expect("the peer rendered this soundtrack and the response names it");
+    assert_eq!(pending.vod_copy_layout, None);
+    assert!(!pending.split_audio);
+    assert_eq!(
+        pending.prepared_audio_delivery(&source),
+        Some(encoded),
+        "the response states the muxed soundtrack the peer verified"
+    );
+}
+
+#[test]
 fn create_cannot_accept_a_client_authored_audio_delivery() {
     let body: CreateSession = serde_json::from_value(serde_json::json!({"playback_id":"audio-authority", "audio_delivery":{"action":{"kind":"copy","codec":"eac3","channels":6},"reason":"forged"}})).expect("legacy-compatible unknown field handling");
     let request = body.into_request(1, 720);

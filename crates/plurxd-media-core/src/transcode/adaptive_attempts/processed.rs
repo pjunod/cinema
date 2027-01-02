@@ -618,9 +618,6 @@ impl TranscodeManager {
         let route: crate::media_sessions::RemoteStartRequest =
             serde_json::from_str(&stage.recipe_json)
                 .map_err(|error| format!("decoding staged FEL recipe: {error}"))?;
-        let response: crate::transcode::start_response::StartResponse =
-            serde_json::from_str(&stage.response_json)
-                .map_err(|error| format!("decoding staged FEL response: {error}"))?;
         let preview = pending.preview(&stage.session_id, entry.serving_generation())?;
         // The staged response carries the title scans' facts beside the
         // route (stage_prepared_successor_with_delivery_as), so the check
@@ -630,40 +627,25 @@ impl TranscodeManager {
             Some(&pending.file),
         )
         .await;
-        let enhancement = crate::transcode::session_description::session_enhancement_with_title(
-            Some(&pending.file),
-            &preview.kind,
-            preview.grade,
-            preview.processed_dv_profile,
-            preview.processed_fel,
-            None,
-            None,
-            None,
+        if !route.is_valid() {
+            return Err("staged Adopt carries an invalid FEL recipe".into());
+        }
+        if let Some(fact) = crate::transcode::session_description::deferred_fel_stage_mismatch(
+            &stage.response_json,
+            &preview,
+            route.candidate_id,
+            crate::playback_control::ControlBootstrap::new(
+                &stage.session_id,
+                &stage.incarnation_id,
+                adoption.key.owner_epoch,
+                crate::playback_control::VOD_LEASE_TIMEOUT_MS,
+            ),
+            &pending.file,
             title_scan.as_ref(),
-        );
-        if !route.is_valid()
-            || route.candidate_id != response.quality_candidate_id
-            || response.session_id != preview.session_id
-            || response.playlist_url != preview.playlist_url
-            || response.start_seconds != preview.start_seconds
-            || response.duration_ms != preview.duration_ms
-            || response.delivered_audio != preview.audio_delivery
-            || response.height != preview.target_height
-            || response.control
-                != crate::playback_control::ControlBootstrap::new(
-                    &stage.session_id,
-                    &stage.incarnation_id,
-                    adoption.key.owner_epoch,
-                    crate::playback_control::VOD_LEASE_TIMEOUT_MS,
-                )
-            || enhancement.is_none()
-            || crate::transcode::session_description::deferred_fel_stage_enhancement(
-                &stage.response_json,
-            ) != enhancement
-            || response.delivered_dynamic_range.as_deref() != Some("dolby_vision")
-            || response.delivered_dolby_vision_profile != Some(8)
-        {
-            return Err("staged Adopt response changed the verified FEL delivery".into());
+        ) {
+            return Err(format!(
+                "staged Adopt response changed the verified FEL delivery: {fact}"
+            ));
         }
         let user_id = adoption
             .binding

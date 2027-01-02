@@ -227,7 +227,7 @@ impl FragmentIndexOutcome {
     /// literally `Unsupported`.
     ///
     /// A budget failure recorded under an older failure policy is due once:
-    /// [`crate::content_analysis::INDEX_FAILURE_POLICY_REVISION`] 2 budgets a
+    /// [`crate::content_analysis::INDEX_FAILURE_POLICY_REVISION`] 2 budgeted a
     /// retry from what the failed attempt measured, which is the change those
     /// rows were waiting for. Only while the row still says so: an untyped
     /// record (`record_outcome`) replaces the typed disposition, and its legacy
@@ -238,7 +238,8 @@ impl FragmentIndexOutcome {
     /// Their only trace is the probe's own words, since a probe failure
     /// carries no exit category, and they may carry a retry deadline kept from
     /// an earlier transient failure. Budget failures are not reopened again:
-    /// revision 2's budget is the one they still run under.
+    /// from revision 2 on they had a retry budgeted from a measured read, and
+    /// one that still ran out is not worth another whole-file read.
     /// Revision 5 reopens the F+ first-packet identity's own deadline and
     /// outside kills, which every earlier revision recorded as a terminal
     /// `index_completion_unverified`. They too are known only by their words.
@@ -1726,7 +1727,7 @@ mod tests {
         old.typed_code = Some(IndexFailureCode::IndexBudgetExceeded);
         old.policy_revision = 2;
         assert_eq!(old.state(i64::MAX - 1), IndexOutcomeState::Due);
-        // Revision 3 already budgets from the measurement; a later revision
+        // Revision 3 already budgeted from the measurement; a later revision
         // about process kills does not spend another whole-file read on it.
         for revision in [3, INDEX_FAILURE_POLICY_REVISION] {
             old.policy_revision = revision;

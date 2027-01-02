@@ -1331,6 +1331,9 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	PLURX_EXPECT_TEST_COUNT=6 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  applied_mark::watch_tests --lib
+	PLURX_EXPECT_TEST_COUNT=3 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::checkpointer::tests --lib
 
 .PHONY: cluster-store-check
 # 8 MiB test threads: in a debug build, one poll of the hundred-step replicated

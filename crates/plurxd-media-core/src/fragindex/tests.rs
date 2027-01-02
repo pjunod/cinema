@@ -2060,7 +2060,9 @@ async fn a_shared_pass_that_runs_out_of_budget_fails_every_identity() {
         },
         None,
     );
-    // Paced to real time, a twelve-second film cannot be read in one.
+    // Paced to real time, a twelve-second film cannot be read in one, and
+    // this pass may take no longer.
+    pass.longest = Duration::from_secs(1);
     let input = pass.args.iter().position(|arg| arg == "-i").expect("-i");
     pass.args.insert(input, "-re".to_owned());
     let started = Instant::now();
@@ -2088,6 +2090,119 @@ async fn a_shared_pass_that_runs_out_of_budget_fails_every_identity() {
             "the paced shared pass must hit its budget: {failure:?}"
         );
     }
+}
+
+/// The builds of `videos` from one pass over the twelve-second fixture, read
+/// at twice real time under a budget half as long as that read.
+async fn built_past_the_budget(
+    file: &MediaFile,
+    videos: &[transcode::CopyVideoOptions],
+) -> Vec<IndexBuild> {
+    let temp = crate::test_tempdir().expect("tempdir");
+    let mut pass = shared_index_pass(
+        file,
+        videos
+            .iter()
+            .map(|video| IndexOutput::new(file, *video).expect("describable"))
+            .collect(),
+        Some(&file.path.to_string_lossy()),
+        VideoCompletionExpectation {
+            stream_index: 0,
+            duration_num: 12,
+            duration_den: 1,
+            provenance: CompletionProvenance::StreamSeconds,
+            source_object_version: "slow".to_owned(),
+        },
+        None,
+    );
+    let input = pass.args.iter().position(|arg| arg == "-i").expect("-i");
+    pass.args
+        .splice(input..input, ["-readrate".to_owned(), "2".to_owned()]);
+    let budget = Duration::from_secs(3);
+    let started = Instant::now();
+    let builds = build_with_args_shared(
+        file,
+        pass,
+        None,
+        None,
+        temp.path(),
+        budget,
+        Instant::now(),
+        None,
+        None,
+    )
+    .await;
+    assert!(started.elapsed() > budget, "the pass outlived its budget");
+    assert_eq!(builds.len(), videos.len());
+    builds
+}
+
+/// A budget is a guess at the read rate. A pass that outlives it while still
+/// indexing is finished, not killed and read again from its first byte.
+#[tokio::test]
+async fn a_slow_pass_that_keeps_indexing_outlives_its_budget() {
+    let mut file = hevc_file(None, None);
+    file.path = testfixtures::source("closed-gop");
+    file.duration_ms = Some(12_000);
+    let videos = video_identities(&file, None, false, false);
+    for build in built_past_the_budget(&file, &videos).await {
+        assert!(
+            matches!(build.outcome, IndexOutcome::Built(_)),
+            "{:?}",
+            build.outcome
+        );
+    }
+}
+
+/// The lead reports the pass's progress, and a lead refused at its first
+/// fragment reports none. Its siblings are still indexing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_lead_does_not_end_its_siblings_at_the_budget() {
+    let mut file = hevc_file(
+        Some("dolby_vision"),
+        Some("Dolby Vision · Profile 7 (HDR10-compatible)"),
+    );
+    file.dolby_vision.profile = Some(7);
+    file.dolby_vision.level = Some(6);
+    file.dolby_vision.bl_compat_id = Some(1);
+    // Labelled Profile 7, but without RPUs: nothing to convert.
+    file.path = testfixtures::source("closed-gop");
+    file.duration_ms = Some(12_000);
+    let mut videos = video_identities(&file, None, false, true);
+    videos.reverse();
+    assert!(videos.len() > 1 && videos[0].converts_dolby_vision());
+    let builds = built_past_the_budget(&file, &videos).await;
+    assert!(
+        matches!(builds[0].outcome, IndexOutcome::Unsupported(_)),
+        "{:?}",
+        builds[0].outcome
+    );
+    for build in &builds[1..] {
+        assert!(
+            matches!(build.outcome, IndexOutcome::Built(_)),
+            "{:?}",
+            build.outcome
+        );
+    }
+}
+
+#[test]
+fn a_spent_budget_ends_only_a_pass_that_stopped_or_reached_the_longest() {
+    let budget = Duration::from_secs(600);
+    let mut stalled = PassAllowance::new(budget, INDEX_PASS_LONGEST);
+    assert_eq!(stalled.extend(0), None, "nothing was indexed");
+    assert_eq!(stalled.extend(5_000), Some(INDEX_PASS_EXTENSION));
+    assert_eq!(stalled.extend(9_000), Some(INDEX_PASS_EXTENSION));
+    assert_eq!(stalled.extend(9_000), None, "nothing since the last check");
+    assert_eq!(stalled.allowed, budget + 2 * INDEX_PASS_EXTENSION);
+
+    let longest = budget + INDEX_PASS_EXTENSION + Duration::from_secs(7);
+    let mut slow = PassAllowance::new(budget, longest);
+    assert_eq!(slow.extend(1), Some(INDEX_PASS_EXTENSION));
+    assert_eq!(slow.extend(2), Some(Duration::from_secs(7)));
+    assert_eq!(slow.extend(3), None, "the longest pass is reached");
+    assert_eq!(slow.allowed, longest);
 }
 
 pub(super) fn hevc_file(hdr: Option<&str>, hdr_format: Option<&str>) -> MediaFile {
@@ -3101,7 +3216,7 @@ mod dv_title_companion {
             "argv carries no scan"
         );
         let spawn = source
-            .find(".spawn(source, runtime_cache, budget, cancel)")
+            .find(".spawn(source, runtime_cache, INDEX_PASS_LONGEST, cancel)")
             .expect("spawn with the runtime cache");
         let finish = source
             .find("let pending = ride.finish(file.id, task, lead_built, wait).await;")
