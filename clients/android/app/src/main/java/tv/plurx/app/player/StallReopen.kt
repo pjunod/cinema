@@ -12,6 +12,32 @@ import tv.plurx.app.data.HlsStart
 import tv.plurx.app.data.RefusalException
 import tv.plurx.app.data.StartupAllowance
 
+/**
+ * The one automatic reopen of a stalled playback that has no session. Only
+ * playing on past the stall, or a viewer's own action, earns another.
+ * A reopen starts at the keyframe before the stall, so being far *behind* it
+ * is where every reopen begins and proves nothing.
+ */
+internal class SessionlessStallRecovery(private val progressMs: Long = 5_000) {
+    private var stalledAtMs: Long? = null
+
+    /** Spend the reopen on a stall at [positionMs], or refuse a second one. */
+    fun claim(positionMs: Long): Boolean {
+        if (stalledAtMs != null) return false
+        stalledAtMs = positionMs
+        return true
+    }
+
+    fun playedTo(positionMs: Long) {
+        val stalledAt = stalledAtMs ?: return
+        if (positionMs - stalledAt >= progressMs) stalledAtMs = null
+    }
+
+    fun resetForViewer() {
+        stalledAtMs = null
+    }
+}
+
 /** Client-owned bound for repeated stall reopens at one resolved rung. */
 internal class StallReopenBudget(private val maxNonDowngrades: Int = 3) {
     var predecessorHeight: Int? = null

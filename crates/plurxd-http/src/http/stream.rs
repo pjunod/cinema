@@ -4310,6 +4310,12 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
     Ok(response)
 }
 
+/// One second, about 13 MB at 100 Mbit/s. The part of a film that froze a
+/// tablet had fragments of up to 64.6 MiB, and has at most 7.6 MiB cut so.
+/// The first fragment still waits (`delay_moov`) for a copied track that
+/// starts later than the others.
+const PROGRESSIVE_FRAGMENT_MICROSECONDS: &str = "1000000";
+
 /// Add a progressive copy's muxer options and its output, which also decide
 /// where its zero is.
 ///
@@ -4319,6 +4325,13 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
 ///
 /// After a seek the zero is the earliest packet, whose source time the
 /// response names in [`MEDIA_ORIGIN_MS_HEADER`].
+///
+/// A fragment holds all its pictures ahead of its sound, and a player has
+/// nothing to play until the sound arrives. Cut only at keyframes, a 4K film
+/// with ten seconds between them sends over 60 MB first, more than some
+/// players will buffer. So a fragment also ends after
+/// [`PROGRESSIVE_FRAGMENT_MICROSECONDS`]. Nothing on the server reads this
+/// body; the HLS copy recipes do, and keep one fragment per keyframe group.
 fn finish_progressive_args(args: &mut Vec<String>, start: Option<f64>, output: &str) {
     let start = start.unwrap_or(0.0);
     let negative_ts = if start > 0.0 { "make_zero" } else { "disabled" };
@@ -4328,6 +4341,8 @@ fn finish_progressive_args(args: &mut Vec<String>, start: Option<f64>, output: &
             negative_ts,
             "-movflags",
             "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+            "-frag_duration",
+            PROGRESSIVE_FRAGMENT_MICROSECONDS,
             "-f",
             "mp4",
             output,
