@@ -190,6 +190,22 @@ test("Shared launch refetches current delivery and retains string file identity 
  await assert.rejects(fixture.context.launch(ref,"9007199254740993",fixture.capture()));assert.equal(launches.length,1);
  fixture.context.AUTH_GENERATION++;await assert.rejects(fixture.context.launch(ref,"9007199254740993",fixture.capture()));assert.equal(launches.length,1);
 });
+test("next episode retains the Cinema label without forcing original quality",async()=>{
+ const fixture=harness(),plays=[];
+ const fileContext={source_file_id:"77"};
+ fixture.context.SHARED_DECISION={details:async()=>({
+   detail:{delivery_status:"available",item:{title:"Episode",reference:ref}},
+   files:[{context:fileContext,file:{duration_ms:75000}}]
+ })};
+ fixture.context.play=(...args)=>{plays.push(args[4]);};
+ fixture.context.playbackResumeMs=()=>0;
+ await fixture.context.sharedCatalogueLaunch(ref,null,()=>true,false,null,"Maya");
+ assert.equal(plays[0].sharedSourceName,"Maya");
+ assert.equal(plays[0].sharedOriginal,false);
+ await fixture.context.sharedCatalogueLaunchSelection(ref,"77",()=>true,false,null,"Maya",true);
+ assert.equal(plays[1].sharedSourceName,"Maya");
+ assert.equal(plays[1].sharedOriginal,true);
+});
 test("Shared launch resumes a partial rewatch without clearing watched history",async()=>{
  const fixture=harness(),launches=[],fileContext={source_file_id:"77"};
  const watch={position_ms:45000,duration_ms:90000,watched:true};

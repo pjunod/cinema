@@ -141,7 +141,7 @@ async function sharedCheckPlan(mount,ref,capture,trail,first,crumbs){
     if(original)original.onclick=async()=>{
       if(!current())return;
       original.disabled=true;
-      try{await sharedCatalogueLaunch(ref,first.file_id,current,false,crumbs,true,trail.source);}
+      try{await sharedCatalogueLaunchSelection(ref,first.file_id,current,false,crumbs,trail.source,true);}
       catch{if(current())target.textContent="Couldn’t play the original. Try Play.";}
       finally{if(current())original.disabled=false;}
     };
@@ -571,11 +571,16 @@ const SHARED_CATALOGUE_REOPEN=Object.freeze(["sharing_cursor_expired","sharing_q
 
 // Fresh B details mint the opaque context. Displayed cached file facts never
 // become a Play authority, and Source numbers never enter the Local router.
-async function sharedCataloguePlay(reference,fileId,capture,fromStart=false,crumbs=null,sourceName=""){
-  return sharedCatalogueLaunch(reference,sharedCatalogueId(fileId),()=>sharedCatalogueCurrent(capture),fromStart,crumbs,false,sourceName);
+async function sharedCataloguePlay(reference,fileId,capture,fromStart=false,crumbs=null,sharedSourceName=null){
+  return sharedCatalogueLaunch(reference,sharedCatalogueId(fileId),()=>sharedCatalogueCurrent(capture),fromStart,crumbs,sharedSourceName);
 }
 // A null file selects the first file of the fresh details (next episode).
-async function sharedCatalogueLaunch(reference,fileId,stillCurrent,fromStart=false,crumbs=null,original=false,sourceName=""){
+async function sharedCatalogueLaunch(reference,fileId,stillCurrent,fromStart=false,crumbs=null,sharedSourceName=null){
+  return sharedCatalogueLaunchSelection(reference,fileId,stillCurrent,fromStart,crumbs,sharedSourceName,false);
+}
+// The preview's override belongs to this launch. Auto-next and ordinary
+// Play use the same source identity and the current Quality preference.
+async function sharedCatalogueLaunchSelection(reference,fileId,stillCurrent,fromStart,crumbs,sharedSourceName,original){
   const ref=sharedCatalogueReference(reference),id=fileId===null?null:sharedCatalogueId(fileId);
   if(!stillCurrent())throw new Error("Shared page changed.");
   const fresh=await SHARED_DECISION.details(ref);
@@ -587,7 +592,7 @@ async function sharedCatalogueLaunch(reference,fileId,stillCurrent,fromStart=fal
   if(!Number.isSafeInteger(position)||position<0||!Number.isSafeInteger(duration)||duration<0)throw new Error("Shared timeline unavailable.");
   const resume=fromStart?0:playbackResumeMs(watch,duration);
   return play(selected.context.source_file_id,fresh.detail.item.title||"Shared item",resume,duration,
-    {...fresh.detail.item,runtime_ms:fresh.detail.item.presentation?.runtime_ms||duration,fileContext:selected.context,sharedReference:ref,sharedSourceName:sourceName,sharedOriginal:original,...(crumbs?{sharedCrumbs:crumbs}:{})});
+    {...fresh.detail.item,runtime_ms:fresh.detail.item.presentation?.runtime_ms||duration,fileContext:selected.context,sharedReference:ref,sharedSourceName,sharedOriginal:original,...(crumbs?{sharedCrumbs:crumbs}:{})});
 }
 // B-private explicit watched state; the server takes the next history
 // sequence, so a beat sent before this click cannot restore the old position.
